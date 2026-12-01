@@ -33,7 +33,8 @@
 #      entry. For gui alone (never evorch) two more crates need no entry: the
 #      CEF-free renderer-ipc, and process-guard, which only a normal dependency
 #      declared for cfg(target_os = "linux") may reach (the owner of the GUI's
-#      local preview helper; a relay to it is refused), and neither reaches
+#      local preview helper; only direct dependencies count, a relay to either
+#      is refused), and neither reaches
 #      another workspace crate. An entry whose dependency is gone is reported as stale
 #      (a warning; a failure when WORKBENCH_BOUNDARY_STALE_ALLOWLIST=fail).
 #      The walk from gui and evorch through crates outside the workspace is
@@ -451,7 +452,7 @@ fi
 # crates are checked by their own closure rules and an allowlisted dependency
 # is the ratchet's to remove. Dev edges count only at the root.
 relay_violations() {
-  awk -F'\t' -v roots=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " -v gui_free=" $GUI_ONLY_FREE_TARGETS " '
+  awk -F'\t' -v roots=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " '
     $1 == "W" { ws[$2] = 1 }
     $1 == "E" { n++; from[n] = $2; to[n] = $3; kind[n] = $4; note[n] = $5; out[$2] = out[$2] " " n }
     END {
@@ -467,7 +468,7 @@ relay_violations() {
             if (kind[i] == "dev" && node != root) continue
             t = to[i]
             if (t in ws) {
-              if (node == root || index(free, " " t " ") || (root == "gui" && index(gui_free, " " t " ")) || (t in reported)) continue
+              if (node == root || index(free, " " t " ") || (t in reported)) continue
               reported[t] = 1
               path = " -> " t " [" kind[i] "; " note[i] "]"; cur = node
               while (cur != root) {

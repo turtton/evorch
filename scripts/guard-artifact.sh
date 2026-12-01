@@ -83,19 +83,28 @@ prepare() {
   seal "$helper" "$out" test-helper "$profile" "$recipe"
 }
 bind() {
-  # Callers already bound beside the same helper in DEST (an earlier bind of other executables,
-  # e.g. the GUI after the core) stay, unless this bind names the same role and file again or the
-  # file no longer matches its recorded hash (verify would refuse the manifest).
+  # The callers to record in DEST: the ones bound now, plus those an earlier bind left beside it
+  # (e.g. the GUI after the core, whose guard helper is another build) that still match their
+  # recorded hash and size. They stay only when the earlier manifest names a compatible helper
+  # (same ABI, compat ID and target); the helper is pinned by compat ID, not by file hash. Callers
+  # that were rebuilt or are named again are dropped. Callers that would be lost under an
+  # incompatible manifest are refused instead, and the manifest is left untouched.
   keep_bound_callers() {
-    local dest=$1 sha=$2 fresh=$3 old='[]' file bytes csha role
-    if [[ -f "$dest/guard-bundle.json" && ! -L "$dest/guard-bundle.json" ]]; then
+    local dest=$1 bundle=$2 fresh=$3 old='[]' lost='' file bytes csha role manifest="$1/guard-bundle.json" compatible=0
+    if [[ -f "$manifest" && ! -L "$manifest" ]]; then
+      if [[ "$(jq -r '[.guard_abi,.guard_compat_id,.target] | @tsv' "$bundle")" == "$(jq -r 'select(.purpose == "development") | [.guard_abi,.guard_compat_id,.target] | @tsv' "$manifest" 2>/dev/null || true)" ]]; then compatible=1; fi
       while IFS=$'\t' read -r role file bytes csha; do
         [[ "$file" != */* && -n "$file" && -f "$dest/$file" && ! -L "$dest/$file" ]] || continue
         [[ "$(hash "$dest/$file")" == "$csha" && "$(size "$dest/$file")" == "$bytes" ]] || continue
+        jq -e --arg role "$role" --arg file "$file" 'any(.role == $role and .file == $file)' <<<"$fresh" >/dev/null && continue
         old=$(jq -c --arg role "$role" --arg file "$file" --argjson size "$bytes" --arg sha "$csha" '. + [{role:$role,file:$file,size_bytes:$size,sha256:$sha}]' <<<"$old")
-      done < <(jq -r --arg sha "$sha" 'select(.purpose == "development" and .helper.sha256 == $sha) | .callers[] | [.role,.file,.size_bytes,.sha256] | @tsv' "$dest/guard-bundle.json" 2>/dev/null || true)
+        lost="$lost $role:$file"
+      done < <(jq -r '.callers[]? | [.role,.file,.size_bytes,.sha256] | @tsv' "$manifest" 2>/dev/null || true)
     fi
-    jq -cn --argjson fresh "$fresh" --argjson old "$old" '$fresh + [$old[] | . as $o | select($fresh | any(.role == $o.role and .file == $o.file) | not)]'
+    if [[ $compatible == 0 && -n "$lost" ]]; then
+      die "$manifest binds callers ($lost ) to an incompatible guard helper and is left unchanged: rebuild them and bind them together with the new helper"
+    fi
+    jq -cn --argjson fresh "$fresh" --argjson old "$old" '$fresh + $old'
   }
   local bundle='' metadata=''
   while [[ $# -gt 0 ]]; do case "$1" in --bundle) bundle=$2; shift 2;; --build-metadata) metadata=$2; shift 2;; *) die "unknown bind argument $1";; esac; done
@@ -120,7 +129,7 @@ bind() {
   done <"$paths"
   while IFS= read -r dest; do
     callers=$(jq -sc --arg dir "$dest" 'map(select(.dir==$dir)|.caller)' "$grouped")
-    callers=$(keep_bound_callers "$dest" "$sha" "$callers")
+    callers=$(keep_bound_callers "$dest" "$bundle" "$callers")
     tmp=$(mktemp "$dest/.guard-bundle.XXXXXX")
     jq --arg rel ".evorch-guard/$sha/evorch-process-guard" --argjson callers "$callers" '.purpose="development" | .helper.file=$rel | .helper.build_args=(if .helper.profile == "release" then ["build","--locked","--release","-p","process-guard","--bin","evorch-process-guard"] else ["build","--locked","-p","process-guard","--bin","evorch-process-guard"] end) | .callers=$callers' "$bundle" >"$tmp"
     chmod 0444 "$tmp"; mv -f "$tmp" "$dest/guard-bundle.json"; verify "$dest/guard-bundle.json"

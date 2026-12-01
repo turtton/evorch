@@ -624,7 +624,7 @@ SPEC
 SPEC
 done
 
-run_case zero_lock_a_relay_to_renderer_ipc_is_allowed_for_gui ok "boundary check passed" <<SPEC
+run_case zero_lock_a_relay_to_renderer_ipc_is_refused_for_gui fail "gui reaches workspace crate renderer-ipc through a crate outside the workspace" <<SPEC
 {$WS, $EXT_RELAY, "deps": [$NO_GUI_HOST, {"from":"gui","to":"relay"},{"from":"relay","to":"renderer-ipc"}]}
 SPEC
 

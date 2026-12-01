@@ -387,7 +387,6 @@ fn two_actual_elf_layouts_ignore_environment_override() {
     for (role, relative) in [
         ("offline", "bin/evorch-offline"),
         ("core", "bin/.evorch-core-wrapped"),
-        ("gui", "libexec/evorch-gui-cef/evorch-gui"),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let exe = temp.path().join(relative);
@@ -407,14 +406,10 @@ fn two_actual_elf_layouts_ignore_environment_override() {
                     vec!["evorch-core", "process-guard"],
                     vec!["evorch-core", "evorch-process-guard"],
                 ),
-                "gui" => (GUI_PACKAGES.to_vec(), GUI_BINS.to_vec()),
                 role => unreachable!("{role}"),
             };
             for package in packages {
                 args.extend(["-p", package]);
-            }
-            if role == "gui" {
-                args.extend(["--features", "browser-cef/cef"]);
             }
             for bin in bins {
                 args.extend(["--bin", bin]);
@@ -433,18 +428,6 @@ fn two_actual_elf_layouts_ignore_environment_override() {
             .status()
             .unwrap();
         assert!(status.success(), "{role}");
-        // The running ELF is bound to its own role only.
-        for other in ["core", "offline", "gui"] {
-            if other == role {
-                continue;
-            }
-            let output = Command::new(&exe)
-                .args(["--exact", "installed_fixture"])
-                .env("GUARD_INSTALLED_FIXTURE", other)
-                .output()
-                .unwrap();
-            assert!(!output.status.success(), "{role} ELF bound as {other}");
-        }
         replace_json(&path, |j| j["callers"][0]["sha256"] = "0".repeat(64).into());
         let output = Command::new(&exe)
             .args(["--exact", "installed_fixture"])
@@ -456,4 +439,48 @@ fn two_actual_elf_layouts_ignore_environment_override() {
             "mismatched running caller must fail"
         );
     }
+}
+
+/// The GUI's real ELF (`libexec/evorch-gui-cef/evorch-gui`) binds to its own bundle as role `gui`
+/// only, ignores the environment override, and is refused under any other role or hash.
+#[test]
+fn gui_actual_elf_layout_binds_only_the_gui_role() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("libexec/evorch-gui-cef/evorch-gui");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o555)).unwrap();
+    let path = copy_bundle(exe.parent().unwrap());
+    let (size, sha) = digest(&mut fs::File::open(&exe).unwrap()).unwrap();
+    replace_json(&path, |j| {
+        j["purpose"] = "distribution".into();
+        j["helper"]["profile"] = "release".into();
+        j["callers"] =
+            serde_json::json!([{"role":"gui","file":"evorch-gui","size_bytes":size,"sha256":sha}]);
+        let mut args = vec!["build", "--locked", "--release"];
+        for package in GUI_PACKAGES {
+            args.extend(["-p", package]);
+        }
+        args.extend(["--features", "browser-cef/cef"]);
+        for bin in GUI_BINS {
+            args.extend(["--bin", bin]);
+        }
+        j["helper"]["build_args"] = serde_json::json!(args);
+    });
+    let run = |role: &str| {
+        Command::new(&exe)
+            .args(["--exact", "installed_fixture"])
+            .env("GUARD_INSTALLED_FIXTURE", role)
+            .env(process_guard::BUNDLE_ENV, "/no/env/override.json")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run("gui"));
+    for other in ["core", "offline"] {
+        assert!(!run(other), "gui ELF bound as {other}");
+    }
+    replace_json(&path, |j| j["callers"][0]["sha256"] = "0".repeat(64).into());
+    assert!(!run("gui"), "mismatched running caller must fail");
 }
