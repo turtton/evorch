@@ -2,7 +2,7 @@
 //! The producer gate holds capture reversible; cancellation proves the healthy
 //! loop resumes. public_restart_exec/cache cover the subsequent real exec/activation.
 use super::{
-    binding, command, compose,
+    Publication, binding, command, compose,
     composed::ComposedCore,
     support::{Conn, serve},
     target,
@@ -183,10 +183,7 @@ async fn public_restart_with_revoked_root(with_goal: bool) {
     let mut core = ComposedCore::with_model(model.clone()).await;
     target(&core).await;
     assert!(
-        matches!(
-            compose(&core),
-            crate::admin_composition::capability::Publication::Published
-        ),
+        matches!(compose(&core), Publication::Published),
         "restart composition was not installed"
     );
     core.host.admin.publish_for_test();
