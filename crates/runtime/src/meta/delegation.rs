@@ -23,6 +23,14 @@ pub(super) struct DelegateArgs {
     load_skills: Vec<String>,
     #[serde(default)]
     output_attachments: serde_json::Value,
+    #[serde(default, deserialize_with = "present_review_of")]
+    review_of: Option<crate::RunId>,
+}
+
+fn present_review_of<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<crate::RunId>, D::Error> {
+    crate::RunId::deserialize(de).map(Some)
 }
 
 /// Stable public role order shared by the schema and runtime validation.
@@ -270,6 +278,20 @@ pub(crate) fn spawn_delegate(
         Ok(target) => target,
         Err(message) => return Err(error(message)),
     };
+    let review_basis = if let Some(worker) = args.review_of {
+        if role != agents::Role::Reviewer || category.is_some() {
+            return Err(error(
+                "review_of is only allowed for target={\"role\":\"reviewer\"} without a category",
+            ));
+        }
+        Some(
+            runtime
+                .final_review_basis(state.caller_run_id(), worker, state.run_config())
+                .map_err(error)?,
+        )
+    } else {
+        None
+    };
     let load_skills = match validate_load_skills(state, &args.load_skills) {
         Ok(load_skills) => load_skills,
         Err(message) => return Err(error(message)),
@@ -289,6 +311,7 @@ pub(crate) fn spawn_delegate(
         interactive: args.interactive,
         name: args.name,
         category,
+        review_basis,
         allowed_skill_roots: state.allowed_skill_roots(&load_skills),
         load_skills,
         ..RunConfig::default()

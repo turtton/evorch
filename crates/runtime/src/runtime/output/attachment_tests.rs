@@ -15,6 +15,14 @@ impl AgentModel for Pending {
     ) -> Result<ChatResponse, RuntimeError> {
         std::future::pending().await
     }
+    fn review_models(
+        &self,
+        category: Option<&str>,
+    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
+        Ok(vec![config::ChainEntryConfig::route(
+            category.unwrap_or("no-category"),
+        )])
+    }
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "pending".into()
     }
@@ -963,4 +971,87 @@ async fn team_delegates_without_attachments_keep_unchecked_prompt_bytes() {
             cleanup(&runtime).await;
         }
     }
+}
+
+#[tokio::test]
+async fn final_review_requires_current_registered_worker_output_and_does_not_ack() {
+    let (runtime, root, planner) = fixture();
+    let worker = runtime
+        .delegate_background_as_child(
+            root,
+            Role::Worker,
+            "implement",
+            RunConfig {
+                category: Some("wide".into()),
+                ..RunConfig::default()
+            },
+        )
+        .unwrap();
+    let read = |caller, subject| runtime.final_review_basis(caller, subject, &RunConfig::default());
+    for (caller, subject) in [(root, root), (root, RunId::new(17)), (planner, worker)] {
+        assert!(
+            read(caller, subject)
+                .unwrap_err()
+                .starts_with("review_source_denied:")
+        );
+    }
+    assert!(
+        read(root, planner)
+            .unwrap_err()
+            .starts_with("review_source_not_worker:")
+    );
+    set(&runtime, worker, AgentRunPhase::Waiting, false, None);
+    assert!(
+        read(root, worker)
+            .unwrap_err()
+            .starts_with("review_source_not_ready:")
+    );
+    set(
+        &runtime,
+        worker,
+        AgentRunPhase::Waiting,
+        true,
+        Some("  ".into()),
+    );
+    assert!(
+        read(root, worker)
+            .unwrap_err()
+            .starts_with("review_source_output_missing:")
+    );
+    set(
+        &runtime,
+        worker,
+        AgentRunPhase::Waiting,
+        true,
+        Some("Complete".into()),
+    );
+    let basis = read(root, worker).unwrap();
+    assert_eq!(basis.worker, worker);
+    assert_eq!(basis.models, [config::ChainEntryConfig::route("wide")]);
+    {
+        let mut runs = lock_runs(&runtime.shared.runs);
+        let turn = runs.get_mut(&worker).unwrap().idle_turn.as_mut().unwrap();
+        assert!(!turn.notice.observed());
+        turn.attachable = false;
+    }
+    assert!(
+        read(root, worker)
+            .unwrap_err()
+            .starts_with("review_source_not_ready:")
+    );
+    set(
+        &runtime,
+        worker,
+        AgentRunPhase::Done,
+        false,
+        Some("Final output".into()),
+    );
+    assert_eq!(read(root, worker).unwrap(), basis);
+    lock_runs(&runtime.shared.runs).remove(&worker);
+    assert!(
+        read(root, worker)
+            .unwrap_err()
+            .starts_with("review_source_denied:")
+    );
+    cleanup(&runtime).await;
 }

@@ -39,6 +39,7 @@ pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, S
         &mut agents.orchestrator.models,
         &mut agents.explorer.models,
         &mut agents.worker.base.models,
+        &mut agents.worker.review_models,
         &mut agents.reviewer.base.models,
         &mut agents.roles.web_researcher.models,
         &mut agents.roles.planner.models,
@@ -54,7 +55,7 @@ pub fn rename_route_refs(agents: &mut AgentsConfig, renames: &BTreeMap<String, S
             .worker
             .categories
             .values_mut()
-            .map(|binding| &mut binding.models),
+            .flat_map(|category| [&mut category.binding.models, &mut category.review_models]),
     )
     .chain(
         agents
@@ -103,8 +104,29 @@ pub fn explicit_refs(agents: &AgentsConfig) -> Vec<(String, String)> {
                 .map(move |entry| (address.to_string(), entry.route.clone()))
         })
         .collect();
+    refs.extend(
+        agents
+            .worker
+            .review_models
+            .iter()
+            .map(|entry| ("worker.review_models".into(), entry.route.clone())),
+    );
+    for (category, binding) in &agents.worker.categories {
+        let address = format!("worker.categories.{category}");
+        refs.extend(
+            binding
+                .models
+                .iter()
+                .map(|entry| (address.clone(), entry.route.clone())),
+        );
+        refs.extend(
+            binding
+                .review_models
+                .iter()
+                .map(|entry| (format!("{address}.review_models"), entry.route.clone())),
+        );
+    }
     for (role, categories) in [
-        ("worker", &agents.worker.categories),
         ("reviewer", &agents.reviewer.categories),
         ("roles.advisor", &agents.roles.advisor.categories),
     ] {
@@ -123,6 +145,30 @@ pub fn chain_at_mut<'a>(
     agents: &'a mut AgentsConfig,
     address: &str,
 ) -> Option<&'a mut Vec<ChainEntryConfig>> {
+    if address == "worker.review_models" {
+        return Some(&mut agents.worker.review_models);
+    }
+    if let Some(category) = address.strip_prefix("worker.categories.") {
+        if let Some(category) = category.strip_suffix(".review_models") {
+            return Some(
+                &mut agents
+                    .worker
+                    .categories
+                    .entry(category.to_owned())
+                    .or_default()
+                    .review_models,
+            );
+        }
+        return Some(
+            &mut agents
+                .worker
+                .categories
+                .entry(category.to_owned())
+                .or_default()
+                .binding
+                .models,
+        );
+    }
     let binding = match address {
         "orchestrator" => &mut agents.orchestrator,
         "explorer" => &mut agents.explorer,
@@ -137,9 +183,7 @@ pub fn chain_at_mut<'a>(
         IMAGE_GENERATOR_ADDRESS => &mut agents.roles.image_generator,
         address => {
             let (categories, category) =
-                if let Some(category) = address.strip_prefix("worker.categories.") {
-                    (&mut agents.worker.categories, category)
-                } else if let Some(category) = address.strip_prefix("roles.advisor.categories.") {
+                if let Some(category) = address.strip_prefix("roles.advisor.categories.") {
                     (&mut agents.roles.advisor.categories, category)
                 } else {
                     (
@@ -272,7 +316,9 @@ impl AgentsConfig {
             });
         }
         let category_binding = match role {
-            "worker" => category.and_then(|name| self.worker.categories.get(name)),
+            "worker" => {
+                category.and_then(|name| self.worker.categories.get(name).map(|c| &c.binding))
+            }
             "reviewer" => category.and_then(|name| self.reviewer.categories.get(name)),
             "advisor" => category.and_then(|name| self.roles.advisor.categories.get(name)),
             _ => None,
@@ -363,8 +409,58 @@ impl std::ops::DerefMut for CategorizedRoleBindingConfig {
 pub struct WorkerBindingConfig {
     #[serde(flatten)]
     pub base: RoleBindingConfig,
+    /// Ordered final-review candidates; empty means not configured.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_models: Vec<ChainEntryConfig>,
     /// カテゴリ別のバインディング (キーは登録済みの worker カテゴリ名)。
-    pub categories: BTreeMap<String, CategoryBindingConfig>,
+    pub categories: BTreeMap<String, WorkerCategoryBindingConfig>,
+}
+
+impl AgentsConfig {
+    /// Validate only cross-chain route names. Distinct aliases need not be distinct models.
+    pub fn review_chain_overlap(&self, category: Option<&str>) -> Result<(), ConfigError> {
+        let (review, address) = self.worker.review_chain(category);
+        let worker = self.binding_for("worker", category)?;
+        if let Some(entry) = review
+            .iter()
+            .find(|r| worker.models.iter().any(|w| w.route == r.route))
+        {
+            return Err(ConfigError::InvalidField {
+                path: chain_path("", &address),
+                message: format!(
+                    "route `{}` is also in the effective Worker chain ({})",
+                    entry.route,
+                    category.unwrap_or("base")
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl WorkerBindingConfig {
+    /// The configured review chain and its setting address, without any implicit route.
+    pub fn review_chain(&self, category: Option<&str>) -> (&[ChainEntryConfig], String) {
+        if let Some(category) = category
+            && let Some(binding) = self.categories.get(category)
+            && !binding.review_models.is_empty()
+        {
+            return (
+                &binding.review_models,
+                format!("worker.categories.{category}.review_models"),
+            );
+        }
+        (&self.review_models, "worker.review_models".into())
+    }
+}
+
+/// The address convention keeps existing role-chain references intact.
+pub(crate) fn chain_path(prefix: &str, address: &str) -> String {
+    if address.ends_with(".review_models") {
+        format!("{prefix}agents.{address}")
+    } else {
+        format!("{prefix}agents.{address}.models")
+    }
 }
 
 /// 共通フィールドの読み取りは `worker.models` 等でも可能。変更は `base` 経由。
@@ -373,6 +469,40 @@ impl std::ops::Deref for WorkerBindingConfig {
 
     fn deref(&self) -> &Self::Target {
         &self.base
+    }
+}
+
+/// Worker category with a final-review chain separate from its execution binding.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerCategoryBindingConfig {
+    #[serde(flatten)]
+    pub binding: CategoryBindingConfig,
+    /// Empty inherits the Worker base review chain.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_models: Vec<ChainEntryConfig>,
+}
+
+impl From<CategoryBindingConfig> for WorkerCategoryBindingConfig {
+    fn from(binding: CategoryBindingConfig) -> Self {
+        Self {
+            binding,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::ops::Deref for WorkerCategoryBindingConfig {
+    type Target = CategoryBindingConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.binding
+    }
+}
+
+impl std::ops::DerefMut for WorkerCategoryBindingConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.binding
     }
 }
 
@@ -466,6 +596,54 @@ mod tests {
     use crate::{Config, ConfigError};
 
     #[test]
+    fn review_candidates_inherit_by_category_and_route_rewrites_do_not_touch_execution() {
+        let mut agents = Config::load_standalone_text(
+            r#"
+[agents.worker]
+review_models = [{route = "opposing", reasoning_effort = "high"}]
+[agents.worker.categories.wide]
+models = [{route = "implementation"}]
+review_models = [{route = "other"}]
+"#,
+        )
+        .unwrap()
+        .agents;
+        assert_eq!(
+            agents.worker.review_chain(Some("wide")).0,
+            [ChainEntryConfig::route("other")]
+        );
+        assert_eq!(
+            agents.worker.review_chain(Some("quick")).0,
+            [ChainEntryConfig::with_effort("opposing", "high")]
+        );
+        assert_eq!(
+            roles_using("other", &agents),
+            ["worker.categories.wide.review_models"]
+        );
+        rename_route_refs(
+            &mut agents,
+            &[("other".into(), "implementation".into())].into(),
+        );
+        assert!(agents.review_chain_overlap(Some("wide")).is_err());
+        assert!(agents.review_chain_overlap(None).is_ok());
+        assert_eq!(
+            agents
+                .binding_for("worker", Some("wide"))
+                .unwrap()
+                .head_route(),
+            "implementation"
+        );
+        chain_at_mut(&mut agents, "worker.categories.wide.review_models")
+            .unwrap()
+            .clear();
+        assert!(agents.review_chain_overlap(Some("wide")).is_ok());
+        assert_eq!(
+            agents.worker.review_chain(Some("wide")).0,
+            agents.worker.review_chain(None).0
+        );
+    }
+
+    #[test]
     fn explicit_refs_lists_all_roles_and_categories_with_matching_addresses() {
         // Given: every role and category explicitly selects the same logical model.
         let addresses = [
@@ -527,7 +705,8 @@ mod tests {
             CategoryBindingConfig {
                 models: vec![ChainEntryConfig::route("reason")],
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         // When: enumerating explicit references.
         let refs: BTreeMap<_, _> = explicit_refs(&agents).into_iter().collect();
@@ -636,7 +815,8 @@ models = [{ route = "old" }]
                     models: vec![ChainEntryConfig::route("old")],
                     preset: Some("old".into()),
                     ..Default::default()
-                },
+                }
+                .into(),
             );
         }
         for category in categories_for_role("advisor") {
@@ -653,6 +833,7 @@ models = [{ route = "old" }]
             .worker
             .categories
             .values_mut()
+            .map(|c| &mut c.binding)
             .chain(expected.roles.advisor.categories.values_mut())
         {
             binding.models = vec![ChainEntryConfig::route("new")];
@@ -672,7 +853,8 @@ models = [{ route = "old" }]
             CategoryBindingConfig {
                 preset: Some("quick-preset".into()),
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         let original = agents.clone();
         let renames = [

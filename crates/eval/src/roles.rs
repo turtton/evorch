@@ -78,12 +78,19 @@ fn chains(config: &Config, address: &str) -> RoleChains {
         "worker" => (
             to_json(&agents.worker),
             &agents.worker.base,
-            Some(&agents.worker.categories),
+            Some(
+                agents
+                    .worker
+                    .categories
+                    .values()
+                    .map(|c| &c.binding)
+                    .collect::<Vec<_>>(),
+            ),
         ),
         "reviewer" => (
             to_json(&agents.reviewer),
             &agents.reviewer.base,
-            Some(&agents.reviewer.categories),
+            Some(agents.reviewer.categories.values().collect()),
         ),
         "roles.web_researcher" => (
             to_json(&agents.roles.web_researcher),
@@ -94,7 +101,7 @@ fn chains(config: &Config, address: &str) -> RoleChains {
         "roles.advisor" => (
             to_json(&agents.roles.advisor),
             &agents.roles.advisor.base,
-            Some(&agents.roles.advisor.categories),
+            Some(agents.roles.advisor.categories.values().collect()),
         ),
         "roles.multimodal_looker" => (
             to_json(&agents.roles.multimodal_looker),
@@ -124,7 +131,7 @@ fn chains(config: &Config, address: &str) -> RoleChains {
             .collect()
     };
     let mut presets: Vec<String> = base.preset.iter().cloned().collect();
-    for category in categories.into_iter().flat_map(BTreeMap::values) {
+    for category in categories.into_iter().flatten() {
         routes.extend(category.models.iter().map(|entry| entry.route.clone()));
         presets.extend(category.preset.iter().cloned());
     }

@@ -90,10 +90,12 @@ fn worker_quick_binding() -> config::AgentsConfig {
                 config::CategoryBindingConfig {
                     models: vec![config::ChainEntryConfig::route("worker-quick")],
                     ..config::CategoryBindingConfig::default()
-                },
+                }
+                .into(),
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         },
         ..config::AgentsConfig::default()
     }

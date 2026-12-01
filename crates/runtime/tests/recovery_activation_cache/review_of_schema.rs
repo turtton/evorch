@@ -1,0 +1,69 @@
+//! Exact predecessor delegate spec from origin/main 52350cda, before review_of.
+use super::*;
+use providers::ToolSpec;
+
+pub(super) fn old_tools(current: &[ToolSpec]) -> Vec<ToolSpec> {
+    let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("tests/recovery_activation_cache/predecessor-review-of-tool.json");
+    let predecessor: ToolSpec = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    current
+        .iter()
+        .map(|tool| {
+            if tool.name == "delegate" {
+                predecessor.clone()
+            } else {
+                tool.clone()
+            }
+        })
+        .collect()
+}
+
+pub(super) fn assert_transition(
+    wire: Wire,
+    requests: &[Value],
+    boundary: usize,
+    old: &[ToolSpec],
+    new: &[ToolSpec],
+) {
+    assert_eq!(old, old_tools(new));
+    let delegate = new.iter().find(|tool| tool.name == "delegate").unwrap();
+    let old_delegate = old.iter().find(|tool| tool.name == "delegate").unwrap();
+    assert_ne!(old_delegate.description, delegate.description);
+    let mut expected = delegate.input_schema.clone();
+    assert!(
+        expected["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("review_of")
+            .is_some()
+    );
+    assert_eq!(old_delegate.input_schema, expected);
+    assert_eq!(
+        delegate.input_schema["properties"]["review_of"]["type"],
+        "string"
+    );
+    output_attachment_schema::assert_tools_only(wire, requests, boundary, old, new);
+}
+
+#[tokio::test]
+async fn planned_review_of_schema_boundary_reuses_the_successor_prefix() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        recover_case(false, true, true, false, wire, SchemaCase::ReviewOf).await;
+        for different_build in [false, true] {
+            recover_case(
+                false,
+                true,
+                different_build,
+                false,
+                wire,
+                SchemaCase::ReviewOfUnchanged,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_handoff_review_of_schema_boundary_reuses_the_successor_prefix() {
+    output_attachment_schema::non_handoff_schema_case(true).await;
+}

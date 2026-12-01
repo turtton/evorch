@@ -70,7 +70,11 @@ pub(crate) enum CompactionError {
 
 /// Resolve the identity of the next request, including an interactive override.
 pub(crate) fn selected_model(state: &LoopState) -> String {
-    let preference = state.channels.model_preference_rx.borrow().clone();
+    let preference = if state.task.config.review_basis.is_none() {
+        state.channels.model_preference_rx.borrow().clone()
+    } else {
+        None
+    };
     if let Some(preference) = preference {
         let model = preference.model.or_else(|| {
             state
@@ -85,10 +89,14 @@ pub(crate) fn selected_model(state: &LoopState) -> String {
             return format!("{}/{model}", preference.profile);
         }
     }
-    state.shared.model.selected_model_for_run(
-        &state.caller_run_id().to_string(),
+    state.shared.model.selected_model_for_invocation(
+        &crate::AgentInvocationContext {
+            run_id: state.caller_run_id().to_string(),
+            category: state.task.config.category.clone(),
+            review_basis: state.task.config.review_basis.clone(),
+            ..Default::default()
+        },
         state.run_role(),
-        state.task.config.category.as_deref(),
     )
 }
 
@@ -264,19 +272,27 @@ pub(crate) async fn compact_candidate(
     state.compaction.in_flight = true;
     state.channels.compaction_busy.store(true, Ordering::SeqCst);
     let model_preference = selected
+        .filter(|_| state.task.config.review_basis.is_none())
         .and_then(|selected| selected.split_once("/"))
         .map(|(profile, model)| crate::ModelPreference {
             profile: profile.into(),
             model: Some(model.into()),
             reasoning_effort: None,
         })
-        .or_else(|| state.channels.model_preference_rx.borrow().clone());
+        .or_else(|| {
+            if state.task.config.review_basis.is_none() {
+                state.channels.model_preference_rx.borrow().clone()
+            } else {
+                None
+            }
+        });
     let invocation = crate::AgentInvocationContext {
         btw: None,
         attempts: None,
         turn: Some(state.turn.clone()),
         run_id: state.caller_run_id().to_string(),
         category: state.task.config.category.clone(),
+        review_basis: state.task.config.review_basis.clone(),
         model_preference: model_preference.clone(),
         purpose: event_bus::RequestPurpose::Compaction,
     };
@@ -496,6 +512,7 @@ async fn summarize_range(
         role: state.run_role(),
         run_id: state.caller_run_id().to_string(),
         category: state.task.config.category.clone(),
+        review_basis: state.task.config.review_basis.clone(),
         model_preference,
         idle_timeout: std::time::Duration::from_secs(settings.summary_idle_timeout_secs),
         timeout: std::time::Duration::from_secs(settings.summary_timeout_secs),
@@ -570,7 +587,12 @@ pub(crate) async fn prepare_model_switch(
         run_id: state.caller_run_id().to_string(),
         turn: Some(state.turn.clone()),
         category: state.task.config.category.clone(),
-        model_preference: if state.input_selection_transition.is_some() {
+        review_basis: state.task.config.review_basis.clone(),
+        // The final-review router has already moved its pin to the next frozen
+        // candidate. Resolve by that pin, not an interactive override.
+        model_preference: if state.task.config.review_basis.is_some() {
+            None
+        } else if state.input_selection_transition.is_some() {
             state.channels.model_preference_rx.borrow().clone()
         } else {
             preference

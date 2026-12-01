@@ -1198,6 +1198,136 @@ async fn root_orchestrator_worker_delegates_keep_the_delegate_schema_and_wire_pr
 }
 
 #[tokio::test]
+async fn delegating_final_review_keeps_the_parent_wire_prefix() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        final_review_parent_prefix(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn final_review_parent_prefix() {
+    let mut h = harness_with_wire(
+        Wire::ChatCompletions,
+        vec![
+            call(
+                "implement",
+                "delegate",
+                json!({"target":{"role":"worker", "category":"wide"},"prompt":"Implement it"}),
+            ),
+            text_response("Implementation complete"),
+            call(
+                "final-review",
+                "delegate",
+                json!({"target":{"role":"reviewer"},"review_of":"run-2","prompt":"Review the implementation"}),
+            ),
+            text_response("Reviewed"),
+            text_response("Recorded verdict"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        vec![],
+        None,
+        0.9,
+        |cfg| {
+            let route = cfg.routing.routes["reviewer"].clone();
+            cfg.routing.routes.insert("opposing".into(), route);
+            cfg.agents
+                .worker
+                .categories
+                .entry("wide".into())
+                .or_default()
+                .review_models = vec![config::ChainEntryConfig::with_effort("opposing", "medium")];
+        },
+    );
+    let disk = storage::StorageConfig {
+        db_path: h._directory.path().join("final-review.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(disk.clone()).unwrap();
+    h.runtime = h
+        .runtime
+        .with_run_store(runtime::RunStore::open(&disk, storage.handle()).unwrap());
+    let root = h.runtime.delegate_background(
+        Role::Orchestrator,
+        "Coordinate implementation and review".into(),
+        RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(root, RunId::new(1));
+    let mut events = Vec::new();
+    loop {
+        let event = h.receiver.recv().await.unwrap();
+        let changed = &event.kind;
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: AgentRunPhase::Error,
+            ..
+        }) = changed
+        {
+            panic!("{run_id}: {event:?}");
+        }
+        let completed = matches!(changed, EventKind::Lifecycle(LifecycleEvent::TurnCompleted {run_id, ..}) if run_id == &root.to_string());
+        events.push(event);
+        if completed {
+            break;
+        }
+    }
+    let requests = chat_requests(&h);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3]["reasoning_effort"], "medium");
+    let mut child = h.runtime.list_agents().into_iter().filter(|entry| {
+        entry.parent_run_id == Some(root) && entry.role_name == Role::Reviewer.name()
+    });
+    let reviewer = child.next().unwrap().run_id;
+    let usage = completed_requests(&events, root);
+    assert_eq!(usage.len(), 3);
+    for (prev, next, i) in [(0, 2, 0), (2, 4, 1)] {
+        assert_append_only(CacheProtocol::OpenAi, &requests[prev], &requests[next]).unwrap();
+        assert!(usage[i].0 > 0 && usage[i + 1].1 >= usage[i].0, "{usage:?}");
+    }
+
+    // A different Worker supplies the correction, but the original Reviewer is
+    // resumed from disk (Done), not routed using the latest Worker's category.
+    h.mock.enqueue([
+        text_response("Correction complete"),
+        text_response("Review complete"),
+    ]);
+    let correction = h
+        .runtime
+        .delegate_background_as_child(
+            root,
+            Role::Worker,
+            "Fix the finding",
+            RunConfig {
+                category: Some("quick".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    through_phase(&mut h.receiver, correction, AgentRunPhase::Done).await;
+    h.runtime
+        .send_agent_message(
+            root,
+            reviewer,
+            event_bus::AgentMessageKind::Send,
+            "Review the corrected version",
+            None,
+        )
+        .unwrap();
+    let followup = through_phase(&mut h.receiver, reviewer, AgentRunPhase::Done).await;
+    let rereview = &chat_requests(&h)[6];
+    assert_eq!(rereview["reasoning_effort"], "medium");
+    assert_append_only(CacheProtocol::OpenAi, &requests[3], rereview).unwrap();
+    assert!(completed_requests(&followup, reviewer)[0].1 > 0);
+    assert_eq!(h.mock.remaining_scripts(), 0);
+}
+
+#[tokio::test]
 async fn inherited_question_answer_preserves_each_runs_wire_prefix_after_escalation() {
     let call = |id: &str, name: &str, input: Value| {
         ScriptedResponse::tool_call(id, MODEL, 0, id, name, [input.to_string()])

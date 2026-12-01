@@ -279,6 +279,7 @@ impl AgentRuntime {
                 &crate::AgentInvocationContext {
                     run_id: member.run_id.clone(),
                     category: config.category.clone(),
+                    review_basis: config.review_basis.clone(),
                     model_preference: config.model_preference.clone(),
                     ..Default::default()
                 },

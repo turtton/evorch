@@ -133,6 +133,7 @@ pub fn feature_settings() -> FeatureSettingsView {
 
 fn binding_value() -> BindingValue {
     BindingValue {
+        review_models: Vec::new(),
         models: vec![
             ChainEntry {
                 route: "fast".into(),

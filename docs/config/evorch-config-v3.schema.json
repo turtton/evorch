@@ -2119,7 +2119,7 @@
           "description": "カテゴリ別のバインディング (キーは登録済みの worker カテゴリ名)。",
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/$defs/CategoryBindingConfig"
+            "$ref": "#/$defs/WorkerCategoryBindingConfig"
           },
           "default": {}
         },
@@ -2141,6 +2141,46 @@
             "string",
             "null"
           ]
+        },
+        "review_models": {
+          "description": "Ordered final-review candidates; empty means not configured.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChainEntryConfig"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "WorkerCategoryBindingConfig": {
+      "description": "Worker category with a final-review chain separate from its execution binding.",
+      "type": "object",
+      "properties": {
+        "generation": {
+          "description": "生成パラメータの上書き。",
+          "$ref": "#/$defs/GenerationOverridesConfig",
+          "default": {}
+        },
+        "models": {
+          "description": "優先順に並べた route のチェーン。省略時はロール側の指定に従う。",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChainEntryConfig"
+          }
+        },
+        "preset": {
+          "description": "使用するプリセット名。省略時はロール側の指定に従う。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_models": {
+          "description": "Empty inherits the Worker base review chain.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChainEntryConfig"
+          }
         }
       },
       "additionalProperties": false

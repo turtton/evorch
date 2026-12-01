@@ -66,7 +66,7 @@ fn parts<'a>(agents: &'a AgentsConfig, address: &str) -> Option<RoleParts<'a>> {
     Some(match address {
         "orchestrator" => (&agents.orchestrator, None),
         "explorer" => (&agents.explorer, None),
-        "worker" => (&agents.worker.base, Some(&agents.worker.categories)),
+        "worker" => (&agents.worker.base, None),
         "reviewer" => (&agents.reviewer.base, Some(&agents.reviewer.categories)),
         "roles.web_researcher" => (&agents.roles.web_researcher, None),
         "roles.planner" => (&agents.roles.planner, None),
@@ -91,7 +91,7 @@ fn parts_mut<'a>(agents: &'a mut AgentsConfig, address: &str) -> Option<RolePart
     Some(match address {
         "orchestrator" => (&mut agents.orchestrator, None),
         "explorer" => (&mut agents.explorer, None),
-        "worker" => (&mut agents.worker.base, Some(&mut agents.worker.categories)),
+        "worker" => (&mut agents.worker.base, None),
         "reviewer" => (
             &mut agents.reviewer.base,
             Some(&mut agents.reviewer.categories),
@@ -265,6 +265,7 @@ fn chain_view(models: &[ChainEntryConfig]) -> Vec<ChainEntry> {
 fn role_value(binding: &RoleBindingConfig) -> BindingValue {
     BindingValue {
         models: chain_view(&binding.models),
+        review_models: Vec::new(),
         preset: binding.preset.clone(),
         generation: generation_view(&binding.generation),
     }
@@ -273,6 +274,7 @@ fn role_value(binding: &RoleBindingConfig) -> BindingValue {
 fn category_value(binding: &CategoryBindingConfig) -> BindingValue {
     BindingValue {
         models: chain_view(&binding.models),
+        review_models: Vec::new(),
         preset: binding.preset.clone(),
         generation: generation_view(&binding.generation),
     }
@@ -354,22 +356,37 @@ fn view_of(
         .map(|(address, key)| {
             let (binding, categories) =
                 parts(&profile.agents, address).expect("every listed role has parts");
+            let worker = (*address == "worker").then_some(&profile.agents.worker);
+            let mut binding = role_value(binding);
+            if let Some(worker) = worker {
+                binding.review_models = chain_view(&worker.review_models);
+            }
             RoleBinding {
                 role: (*address).to_owned(),
-                binding: role_value(binding),
-                categories: categories
-                    .map(|saved| {
-                        visible_categories(key)
-                            .map(|category| CategoryBinding {
-                                category: category.to_owned(),
-                                binding: saved
-                                    .get(category)
-                                    .map(category_value)
-                                    .unwrap_or_default(),
-                            })
-                            .collect()
+                binding,
+                categories: visible_categories(key)
+                    .map(|category| {
+                        let binding = if let Some(worker) = worker {
+                            worker
+                                .categories
+                                .get(category)
+                                .map(|binding| BindingValue {
+                                    review_models: chain_view(&binding.review_models),
+                                    ..category_value(&binding.binding)
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            categories
+                                .and_then(|saved| saved.get(category))
+                                .map(category_value)
+                                .unwrap_or_default()
+                        };
+                        CategoryBinding {
+                            category: category.to_owned(),
+                            binding,
+                        }
                     })
-                    .unwrap_or_default(),
+                    .collect(),
             }
         })
         .collect();
@@ -703,6 +720,19 @@ fn category_binding_of(
     })
 }
 
+fn review_chain_of(
+    key: &str,
+    value: &BindingValue,
+    path: &str,
+) -> Result<Vec<ChainEntryConfig>, SaveError> {
+    if key != "worker" && !value.review_models.is_empty() {
+        return Err(invalid(format!(
+            "{path}.review_models is only allowed on Worker bindings"
+        )));
+    }
+    chain_of(&value.review_models, &format!("{path}.review_models"))
+}
+
 /// The text that saves one role: its binding and the categories the request names. A visible
 /// category the request leaves out, or names without anything set, is removed; the categories
 /// the screens do not offer stay as they are.
@@ -713,6 +743,7 @@ pub(super) fn save_role_text(current: &str, save: &SaveRoleBinding) -> Result<St
     let path = format!("agents.{address}");
     let binding = role_binding_of(&save.binding, &path)?;
     let visible: Vec<&str> = visible_categories(key).collect();
+    let review_models = review_chain_of(key, &save.binding, &path)?;
     let mut categories = BTreeMap::new();
     for entry in &save.categories {
         let category = entry.category.as_str();
@@ -721,10 +752,11 @@ pub(super) fn save_role_text(current: &str, save: &SaveRoleBinding) -> Result<St
                 "Category '{category}' is not allowed for role '{key}'"
             )));
         }
-        let binding = category_binding_of(
-            &entry.binding,
-            &format!("agents.{key}.categories.{category}"),
-        )?;
+        let path = format!("agents.{address}.categories.{category}");
+        let binding = config::WorkerCategoryBindingConfig {
+            binding: category_binding_of(&entry.binding, &path)?,
+            review_models: review_chain_of(key, &entry.binding, &path)?,
+        };
         if categories.insert(category.to_owned(), binding).is_some() {
             return Err(invalid(format!("Category '{category}' is listed twice")));
         }
@@ -744,19 +776,31 @@ pub(super) fn save_role_text(current: &str, save: &SaveRoleBinding) -> Result<St
     let mut agents = target.selected.agents.clone();
     let (slot, slot_categories) = parts_mut(&mut agents, address).expect("a known role has parts");
     *slot = binding;
-    match slot_categories {
-        Some(saved) => {
-            saved.retain(|category, _| !visible.contains(&category.as_str()));
-            saved.extend(
-                categories
-                    .into_iter()
-                    .filter(|(_, binding)| *binding != CategoryBindingConfig::default()),
-            );
+    if key == "worker" {
+        agents.worker.review_models = review_models;
+        let saved = &mut agents.worker.categories;
+        saved.retain(|category, _| !visible.contains(&category.as_str()));
+        saved.extend(
+            categories
+                .into_iter()
+                .filter(|(_, binding)| *binding != config::WorkerCategoryBindingConfig::default()),
+        );
+    } else {
+        match slot_categories {
+            Some(saved) => {
+                saved.retain(|category, _| !visible.contains(&category.as_str()));
+                saved.extend(
+                    categories
+                        .into_iter()
+                        .map(|(key, binding)| (key, binding.binding))
+                        .filter(|(_, binding)| *binding != CategoryBindingConfig::default()),
+                );
+            }
+            None if !categories.is_empty() => {
+                return Err(invalid(format!("Role '{key}' has no categories")));
+            }
+            None => {}
         }
-        None if !categories.is_empty() => {
-            return Err(invalid(format!("Role '{key}' has no categories")));
-        }
-        None => {}
     }
     // A mismatch the file already has is not this role's to report.
     if let Some(problem) = problems(&agents)

@@ -75,7 +75,8 @@ fn production_composition_builds_config_driven_catalog() {
         CategoryBindingConfig {
             preset: Some(CATEGORY_APPENDIX_PRESET.to_owned()),
             ..CategoryBindingConfig::default()
-        },
+        }
+        .into(),
     );
     let sources = resolve_prompt_sources(&config, Some(user_dir.path()))
         .expect("同梱プリセットのみで解決できるはずです");

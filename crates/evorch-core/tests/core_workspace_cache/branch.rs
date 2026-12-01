@@ -80,7 +80,8 @@ impl BranchWorld {
             config::types::agents::CategoryBindingConfig {
                 models: vec![config::types::agents::ChainEntryConfig::route("quick")],
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         let model = workbench_host::bootstrap::models::compose_production_model(
             &config,

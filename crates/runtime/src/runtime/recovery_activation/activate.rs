@@ -355,6 +355,7 @@ impl AgentRuntime {
                 &crate::AgentInvocationContext {
                     run_id: id.to_string(),
                     category: candidate.entry.config.category.clone(),
+                    review_basis: candidate.entry.config.review_basis.clone(),
                     model_preference: source
                         .record
                         .recipe
@@ -542,6 +543,7 @@ impl AgentRuntime {
         if let Some(saved) = record.recipe.descriptor.as_ref()
             && (config.category != saved.category
                 || config.model_preference != saved.model_preference
+                || config.review_basis != saved.review_basis
                 || config.load_skills != saved.load_skills
                 || config.interactive != saved.interactive
                 || config.keep_alive != saved.keep_alive)

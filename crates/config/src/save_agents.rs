@@ -31,18 +31,23 @@ pub(crate) fn agents_document_table(agents: &AgentsConfig) -> Table {
         insert_binding(&mut agents_table, name, binding);
     }
 
-    for (role, base, bindings) in [
-        ("worker", &agents.worker.base, &agents.worker.categories),
-        (
-            "reviewer",
-            &agents.reviewer.base,
-            &agents.reviewer.categories,
-        ),
-    ] {
-        let table = categorized_table(base, bindings);
-        if !table.is_empty() {
-            agents_table.insert(role, Item::Table(table));
+    let mut worker = binding_table(&agents.worker.base);
+    insert_chain(&mut worker, "review_models", &agents.worker.review_models);
+    if !agents.worker.categories.is_empty() {
+        let mut categories = Table::new();
+        for (name, binding) in &agents.worker.categories {
+            let mut table = category_table(&binding.binding);
+            insert_chain(&mut table, "review_models", &binding.review_models);
+            categories.insert(name, Item::Table(table));
         }
+        worker.insert("categories", Item::Table(categories));
+    }
+    if !worker.is_empty() {
+        agents_table.insert("worker", Item::Table(worker));
+    }
+    let reviewer = categorized_table(&agents.reviewer.base, &agents.reviewer.categories);
+    if !reviewer.is_empty() {
+        agents_table.insert("reviewer", Item::Table(reviewer));
     }
 
     let mut roles = Table::new();
@@ -98,7 +103,7 @@ fn insert_binding(table: &mut Table, name: &str, binding: &RoleBindingConfig) {
 
 fn binding_table(binding: &RoleBindingConfig) -> Table {
     let mut table = Table::new();
-    insert_models(&mut table, &binding.models);
+    insert_chain(&mut table, "models", &binding.models);
     if let Some(preset) = &binding.preset {
         table.insert("preset", value(preset.as_str()));
     }
@@ -108,7 +113,7 @@ fn binding_table(binding: &RoleBindingConfig) -> Table {
 
 fn category_table(binding: &CategoryBindingConfig) -> Table {
     let mut table = Table::new();
-    insert_models(&mut table, &binding.models);
+    insert_chain(&mut table, "models", &binding.models);
     if let Some(preset) = &binding.preset {
         table.insert("preset", value(preset.as_str()));
     }
@@ -117,7 +122,7 @@ fn category_table(binding: &CategoryBindingConfig) -> Table {
 }
 
 /// チェーンを `models = [{ route = "...", reasoning_effort = "..." }]` の形で書く。空なら省略する。
-fn insert_models(table: &mut Table, models: &[ChainEntryConfig]) {
+fn insert_chain(table: &mut Table, key: &str, models: &[ChainEntryConfig]) {
     if models.is_empty() {
         return;
     }
@@ -130,7 +135,7 @@ fn insert_models(table: &mut Table, models: &[ChainEntryConfig]) {
         }
         entries.push(inline);
     }
-    table.insert("models", value(entries));
+    table.insert(key, value(entries));
 }
 
 fn insert_generation(table: &mut Table, generation: &GenerationOverridesConfig) {

@@ -16,6 +16,7 @@ pub(super) struct PredecessorCatalog {
     pub successor_tools: Mutex<Vec<ToolSpec>>,
     pub plan: bool,
     pub output_attachments: bool,
+    pub review_of: bool,
     pub question_listing: bool,
     pub ask_user: bool,
     pub lane_send: bool,
@@ -67,6 +68,9 @@ impl PredecessorCatalog {
         }
         if self.question_listing {
             return super::question_listing_schema::old_tools(successor);
+        }
+        if self.review_of {
+            return super::review_of_schema::old_tools(successor);
         }
         if self.output_attachments {
             return super::output_attachment_schema::old_tools(successor);
