@@ -16,6 +16,11 @@ const TAB_SHARE: f32 = 0.55;
 /// pager and a folded line below.
 const MAIN_LIST_TAB_SHARE: f32 = 0.75;
 
+/// The share for the list a tab is about when nothing is drawn below it that must stay in
+/// view: the list fills the tab, and the little that may follow it is reached by scrolling
+/// the tab.
+const WHOLE_TAB_SHARE: f32 = 1.0;
+
 #[derive(Clone, Copy)]
 struct TabHeight(f32);
 
@@ -100,15 +105,15 @@ pub(super) fn main_paged_list(
     next_page.is_some_and(|label| ui.button(label).clicked())
 }
 
-/// The rows of the list a tab is about, in an area that scrolls inside the same bound as
-/// [`main_paged_list`], with no pager below it: the caller ends the rows with
-/// [`end_of_list`] to read the next page once the end scrolls into view.
+/// The rows of the list a tab is about, in an area that scrolls and fills the tab, with no
+/// pager below it: the caller ends the rows with [`end_of_list`] to read the next page once
+/// the end scrolls into view.
 pub(super) fn main_list<R>(
     ui: &mut egui::Ui,
     id: &'static str,
     rows: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    bounded_list_sharing(ui, id, MAIN_LIST_TAB_SHARE, rows)
+    bounded_list_sharing(ui, id, WHOLE_TAB_SHARE, rows)
 }
 
 /// The end of a list's rows, drawn by `content`. Returns whether any of it is in the
@@ -147,6 +152,33 @@ mod tests {
         assert!(
             after.max.y <= LIST_MAX_HEIGHT + 40.0,
             "the control below a list sits within the window: {after:?}"
+        );
+    }
+
+    // Given: a tab whose main list is longer than the tab
+    // When: it is drawn
+    // Then: the list fills the tab down to its bottom edge, leaving no unused band
+    #[test]
+    fn the_main_list_of_a_tab_fills_the_tab() {
+        let height = 600.0;
+        let bottom = std::cell::Cell::new(0.0_f32);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(800.0, height))
+            .build_ui(|ui| {
+                in_tab(ui, |ui| {
+                    main_list(ui, "rows", |ui| {
+                        bottom.set(ui.clip_rect().max.y);
+                        for n in 0..500 {
+                            ui.label(format!("row {n}"));
+                        }
+                    });
+                });
+            });
+        harness.run();
+        assert!(
+            bottom.get() > height * 0.95,
+            "the list ends at {} of a {height} tall tab",
+            bottom.get()
         );
     }
 }

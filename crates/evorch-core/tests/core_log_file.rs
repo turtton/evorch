@@ -22,6 +22,15 @@ fn the_core_saves_connection_diagnostics_and_nothing_a_tool_logged() {
         "external checker failed"
     );
     tracing::error!(target: "providers::wire", "Authorization: Bearer sk-live-0123456789");
+    tracing::info!(
+        target: "thread_retention::tool_bodies",
+        outcome = "retry",
+        reason = "AdmissionChanged",
+        attempt = 2,
+        "tool body tick"
+    );
+    tracing::info!(target: "thread_retention", holds = "sk-live-0123456789", "auto archive tick");
+    tracing::error!(target: "thread_retention", error = "sk-live-0123456789", "retention failed");
     evorch_core::logging::flush_unbounded();
 
     let path = logs.join(format!("core-{}.log", std::process::id()));
@@ -31,6 +40,17 @@ fn the_core_saves_connection_diagnostics_and_nothing_a_tool_logged() {
         text.contains("connection task ended with an I/O error")
             && text.contains("conn=7")
             && text.contains("BrokenPipe"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tool body tick")
+            && text.contains("outcome=\"retry\"")
+            && text.contains("reason=\"AdmissionChanged\"")
+            && text.contains("attempt=2"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("auto archive tick") && !text.contains("retention failed"),
         "{text}"
     );
     assert!(

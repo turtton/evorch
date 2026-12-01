@@ -3,7 +3,8 @@ use crate::theme::tokens::palette;
 const HEALTHY_PERCENT: f64 = 50.0;
 const LOW_PERCENT: f64 = 20.0;
 
-/// The percentage stays in the label, tooltip and accessible value too.
+/// Bar colour by the remaining share; the percentage stays in the label, tooltip and
+/// accessible value too. Shared by the quota bars and the system footer's usage bars.
 pub fn remaining_fill(remaining_percent: f64) -> egui::Color32 {
     if remaining_percent > HEALTHY_PERCENT {
         palette().SUCCESS

@@ -25,13 +25,17 @@ const EOF_WAIT: Duration = Duration::from_secs(3);
 pub(super) enum Launcher {
     #[default]
     Installed,
-    #[cfg(test)]
+    /// A sealed bundle and renderer named by a composition root (end-to-end tests).
+    /// A product window uses `Installed` only.
     Injected {
         runtime: GuardRuntime,
         executable: PathBuf,
     },
     #[cfg(test)]
     Peer(Box<Peer>),
+    /// [`Self::Peer`] whose requests give up after `grace` beyond their own timeout.
+    #[cfg(test)]
+    PeerGrace(Box<Peer>, Duration),
 }
 
 #[cfg(test)]
@@ -49,13 +53,17 @@ impl Launcher {
         interrupt: &Arc<Interrupt>,
     ) -> Result<Generation, Error> {
         #[cfg(test)]
-        if let Self::Peer(serve) = self {
+        if let Some((serve, grace)) = match self {
+            Self::Peer(serve) => Some((serve, Duration::MAX / 2)),
+            Self::PeerGrace(serve, grace) => Some((serve, *grace)),
+            _ => None,
+        } {
             use std::os::unix::net::UnixStream;
             // Tests intentionally withhold replies. Only the stop event, not
             // the normal Hello/reply timeout, should unblock the worker.
             let config = ClientConfig {
                 hello_timeout: Duration::MAX,
-                reply_grace: Duration::MAX / 2,
+                reply_grace: grace,
                 ..config
             };
             let (control, peer_control) = UnixStream::pair().map_err(Error::start)?;
@@ -86,7 +94,10 @@ impl Launcher {
                     return Err(Error::CleanupUnconfirmed(error.to_string().into()));
                 }
                 profile.safe_to_remove = true;
-                return Err(Error::start(error));
+                return Err(Error::start(format!(
+                    "the renderer {} could not be started: {error}",
+                    executable.display()
+                )));
             }
         };
         Generation {
@@ -116,19 +127,23 @@ impl Launcher {
                 static RUNTIME: OnceLock<Result<GuardRuntime, Arc<str>>> = OnceLock::new();
                 let runtime = RUNTIME
                     .get_or_init(|| {
-                        GuardRuntime::bind_installed("gui").map_err(|e| e.to_string().into())
+                        GuardRuntime::bind_installed("gui").map_err(|e| {
+                            format!("the guard bundle of this program could not be used: {e}")
+                                .into()
+                        })
                     })
                     .clone()
                     .map_err(Error::Start)?;
                 Ok((runtime, executable))
             }
-            #[cfg(test)]
             Self::Injected {
                 runtime,
                 executable,
             } => Ok((runtime.clone(), executable.clone())),
             #[cfg(test)]
-            Self::Peer(_) => unreachable!("test peer supplies its own channels"),
+            Self::Peer(_) | Self::PeerGrace(..) => {
+                unreachable!("test peer supplies its own channels")
+            }
         }
     }
 }

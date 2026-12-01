@@ -20,6 +20,7 @@ mod review_of_schema;
 mod shell_poll_schema;
 mod wait_liveness;
 mod wait_schema;
+mod wait_union;
 
 #[derive(Clone, Copy)]
 enum SchemaCase {
@@ -27,6 +28,7 @@ enum SchemaCase {
     Wait,
     WaitLiveness,
     WaitLivenessUnchanged,
+    WaitUnion,
     ChildCompletion,
     ChildCompletionUnchanged,
     Plan,
@@ -305,6 +307,7 @@ async fn recover_case(
 ) {
     let wait_schema = matches!(schema_case, SchemaCase::Wait);
     let wait_liveness = matches!(schema_case, SchemaCase::WaitLiveness);
+    let wait_union = matches!(schema_case, SchemaCase::WaitUnion);
     let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let review_of = matches!(schema_case, SchemaCase::ReviewOf);
@@ -327,6 +330,7 @@ async fn recover_case(
     let schema_change = child_completion
         || shell_poll
         || wait_liveness
+        || wait_union
         || wait_schema
         || output_attachments
         || review_of
@@ -372,7 +376,7 @@ async fn recover_case(
         text_response("attachment read"),
         text_response("reuse after read"),
     ]);
-    if wait_liveness || child_completion {
+    if wait_liveness || child_completion || wait_union {
         script.insert(0, wait_liveness::legacy_call());
     }
     if output_attachments || review_of || plan_review_verdict {
@@ -459,6 +463,7 @@ async fn recover_case(
             lane_send,
             categories,
             wait_liveness,
+            wait_union,
             child_completion,
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
@@ -745,6 +750,7 @@ async fn recover_case(
         assert_eq!(evidence.boundary, changed_tool || schema_change);
         if wait_schema
             || wait_liveness
+            || wait_union
             || child_completion
             || question_listing
             || ask_user
@@ -821,6 +827,7 @@ async fn recover_case(
                 .unwrap();
             if wait_schema
                 || wait_liveness
+                || wait_union
                 || child_completion
                 || question_listing
                 || ask_user
@@ -1095,6 +1102,21 @@ async fn recover_case(
     if wait_schema {
         wait_schema::assert_transition(
             h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if wait_union {
+        wait_union::assert_transition(
+            h.wire,
+            false,
             &requests,
             after_index,
             &old_input.request.tools,

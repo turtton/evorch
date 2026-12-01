@@ -445,6 +445,13 @@ pub mod diagnostic_codes {
     pub const TOOL_ARGUMENTS_MALFORMED: &str = "ToolArgumentsMalformed";
     /// An attempted context compaction failed (provider call, summary, or limits).
     pub const COMPACTION_FAILED: &str = "CompactionFailed";
+    /// A compaction found no safe message range to replace, so nothing was cut. It
+    /// consumes no attempt budget; automatic occurrences are reported once until a
+    /// compaction commits.
+    pub const COMPACTION_NOTHING_TO_COMPACT: &str = "CompactionNothingToCompact";
+    /// A request could not be brought below the model window, so the run stopped
+    /// before sending it. The detail carries the same text as the run's terminal reason.
+    pub const CONTEXT_PREFLIGHT_EXHAUSTED: &str = "ContextPreflightExhausted";
     /// Post-run lesson extraction or review failed.
     pub const LEARNING_PIPELINE_FAILED: &str = "LearningPipelineFailed";
     /// A restoration checkpoint was persisted.
@@ -508,6 +515,9 @@ pub mod diagnostic_codes {
     pub const LANE_STALL_CHANGED: &str = "lane_stall_changed";
     /// A nudge input receipt committed; re-query the lane state.
     pub const LANE_NUDGE_ACCEPTED: &str = "lane_nudge_accepted";
+    /// A real user input reached a lane (or an answer or intervention was delivered to
+    /// it): its current close may have been cleared; re-query the lane.
+    pub const LANE_INPUT_ACCEPTED: &str = "lane_input_accepted";
     /// A lane's close was newly recorded (by its lead or by a person); re-query the lane.
     /// A close appends no ledger event, so this is the signal a lane view reads again on.
     pub const LANE_CLOSED: &str = "lane_closed";
@@ -527,6 +537,7 @@ pub mod diagnostic_codes {
     pub const ALL: &[&str] = &[
         LANE_STALL_CHANGED,
         LANE_NUDGE_ACCEPTED,
+        LANE_INPUT_ACCEPTED,
         LANE_CLOSED,
         LANE_UNCOLLECTED_CREATION_SUPPRESSED,
         LANE_RESTORE_RETRY_SUPPRESSED,
@@ -542,6 +553,8 @@ pub mod diagnostic_codes {
         CACHE_REGRESSION,
         TOOL_ARGUMENTS_MALFORMED,
         COMPACTION_FAILED,
+        COMPACTION_NOTHING_TO_COMPACT,
+        CONTEXT_PREFLIGHT_EXHAUSTED,
         LEARNING_PIPELINE_FAILED,
         CONTEXT_CHECKPOINT_SAVED,
         CONTEXT_SNAPSHOT_FAILED,

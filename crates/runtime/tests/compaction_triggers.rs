@@ -27,11 +27,21 @@ fn runtime_with(
     model: Arc<ScriptedModel>,
     settings: CompactionConfig,
 ) -> (AgentRuntime, Arc<EventBus>) {
-    let bus = Arc::new(EventBus::new(128));
-    let executor = Arc::new(ToolExecutor::with_standard_tools(
+    runtime_with_executor(model, settings, |_| {})
+}
+
+fn runtime_with_executor(
+    model: Arc<ScriptedModel>,
+    settings: CompactionConfig,
+    configure: impl FnOnce(&mut ToolExecutor),
+) -> (AgentRuntime, Arc<EventBus>) {
+    let bus = Arc::new(EventBus::new(4096));
+    let mut executor = ToolExecutor::with_standard_tools(
         Arc::clone(&bus),
         Arc::new(DirectSandbox::new_unchecked()),
-    ));
+    );
+    configure(&mut executor);
+    let executor = Arc::new(executor);
     let mut catalog = SystemPromptCatalog::builder();
     for role in [
         Role::Orchestrator,
@@ -874,4 +884,571 @@ async fn context_limit_retries_compaction_during_cooldown_before_stopping() {
         }
     ));
     assert_eq!(model.observed().await.len(), 2);
+}
+
+// Issue #1203: a goal turn made of a long tool loop and an oversized final answer has no
+// completed earlier turn to cut at, until the next instruction arrives.
+mod single_turn_overflow {
+    use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventReceiver, LifecycleEvent};
+    use providers::{ChatResponse, Usage};
+    use serde_json::json;
+    use tools::{Permissions, Tool, ToolError, ToolResult};
+
+    use super::*;
+
+    const FIXTURE_BODY: &str = "fixture-secret-body";
+    const FOLLOW_UP: &str = "follow-up-instruction";
+    const NOTHING_TO_COMPACT: &str = "CompactionNothingToCompact";
+    const PREFLIGHT_EXHAUSTED: &str = "ContextPreflightExhausted";
+
+    struct FixtureRead {
+        repeats: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for FixtureRead {
+        fn name(&self) -> &str {
+            "read"
+        }
+        fn schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {"index": {"type": "integer"}}})
+        }
+        fn permissions(&self) -> Permissions {
+            Permissions::read_only()
+        }
+        async fn execute(&self, _input: serde_json::Value) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::success(
+                format!("{FIXTURE_BODY} ").repeat(self.repeats),
+            ))
+        }
+    }
+
+    fn runtime_reading(
+        model: Arc<ScriptedModel>,
+        settings: CompactionConfig,
+        repeats: usize,
+    ) -> (AgentRuntime, Arc<EventBus>) {
+        runtime_with_executor(model, settings, |executor| {
+            executor
+                .register(Arc::new(FixtureRead { repeats }))
+                .expect("fixture read registers");
+        })
+    }
+
+    fn loop_messages(pairs: usize, repeats: usize) -> Vec<Message> {
+        (0..pairs)
+            .flat_map(|index| {
+                let id = format!("call-{index}");
+                [
+                    Message {
+                        role: MessageRole::Assistant,
+                        content: vec![ContentBlock::ToolUse {
+                            id: id.clone(),
+                            name: "read".into(),
+                            input: json!({"index": index}),
+                        }],
+                    },
+                    Message {
+                        role: MessageRole::User,
+                        content: vec![ContentBlock::ToolResult {
+                            tool_call_id: id,
+                            content: vec![ToolResultContent::Text {
+                                text: format!("{FIXTURE_BODY} ").repeat(repeats),
+                            }],
+                            is_error: false,
+                        }],
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    fn read_call(index: usize) -> ChatResponse {
+        support::tool_response(&format!("call-{index}"), "read", json!({"index": index}))
+    }
+
+    fn with_usage(mut response: ChatResponse, input: u64, output: u64) -> ChatResponse {
+        response.usage = Usage {
+            input_tokens: input,
+            output_tokens: output,
+            ..Usage::default()
+        };
+        response
+    }
+
+    async fn estimate_with<T>(
+        repeats: usize,
+        settings: &CompactionConfig,
+        history: impl FnOnce(&compaction_context::RequestContext) -> T,
+    ) -> T {
+        let probe =
+            compaction_context::probe(|model| runtime_reading(model, settings.clone(), repeats))
+                .await;
+        history(&probe)
+    }
+
+    /// Events up to and including the first phase change of `run` that `stop` accepts.
+    async fn through(
+        receiver: &mut EventReceiver,
+        run: RunId,
+        stop: fn(AgentRunPhase) -> bool,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        loop {
+            let event = receiver.recv().await.expect("event bus remains open");
+            let reached = matches!(
+                &event.kind,
+                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. })
+                    if run_id == &run.to_string() && stop(*to)
+            );
+            events.push(event);
+            if reached {
+                return events;
+            }
+        }
+    }
+
+    fn is_waiting(phase: AgentRunPhase) -> bool {
+        phase == AgentRunPhase::Waiting
+    }
+
+    fn is_terminal(phase: AgentRunPhase) -> bool {
+        matches!(
+            phase,
+            AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+        )
+    }
+
+    fn terminal(events: &[Event]) -> (AgentRunPhase, Option<String>) {
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                    to, reason, ..
+                }) if is_terminal(*to) => Some((*to, reason.clone())),
+                _ => None,
+            })
+            .expect("the run reached a terminal phase")
+    }
+
+    fn compacted(events: &[Event]) -> Vec<&CompactionEvent> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Compaction(event @ CompactionEvent::Compacted { .. }) => Some(event),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn diagnostics<'a>(events: &'a [Event], code: &str) -> Vec<&'a DiagnosticEvent> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Diagnostic(diagnostic) if diagnostic.code == code => Some(diagnostic),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn goal_then_follow_up(
+        runtime: &AgentRuntime,
+        receiver: &mut EventReceiver,
+        follow_up: &str,
+    ) -> (RunId, Vec<Event>) {
+        let review_storage = support::ReviewStorage::new();
+        review_storage.attach(runtime);
+        let run = runtime.delegate_background(
+            Role::Worker,
+            "goal".into(),
+            RunConfig {
+                interactive: true,
+                ..RunConfig::default()
+            },
+        );
+        let mut events = through(receiver, run, |phase| {
+            is_waiting(phase) || is_terminal(phase)
+        })
+        .await;
+        assert_eq!(terminal_or_waiting(&events), AgentRunPhase::Waiting);
+        runtime
+            .send_message(run, follow_up.into())
+            .expect("waiting run resumes");
+        events.extend(through(receiver, run, is_terminal).await);
+        (run, events)
+    }
+
+    fn terminal_or_waiting(events: &[Event]) -> AgentRunPhase {
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { to, .. }) => Some(*to),
+                _ => None,
+            })
+            .expect("a phase change was observed")
+    }
+
+    struct Store {
+        _directory: tempfile::TempDir,
+        config: storage::StorageConfig,
+        writer: recorder::storage_bridge::OwnedStorageBridge,
+    }
+
+    impl Store {
+        fn attach(bus: &Arc<EventBus>) -> Self {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let config = storage::StorageConfig {
+                db_path: directory.path().join("runs.db"),
+                ..Default::default()
+            };
+            let storage = storage::Storage::open(config.clone()).expect("storage opens");
+            let writer = recorder::storage_bridge::OwnedStorageBridge::spawn(
+                Arc::clone(bus),
+                storage,
+                |handle| recorder::storage_bridge::StorageBridge::new(handle, "compaction"),
+                Duration::from_secs(1),
+            )
+            .expect("storage bridge starts");
+            Self {
+                _directory: directory,
+                config,
+                writer,
+            }
+        }
+
+        /// What `evorch inspect events --run` shows: the persisted diagnostics of a run.
+        fn diagnostics(&mut self, run: RunId) -> Vec<DiagnosticEvent> {
+            self.writer.flush().expect("storage bridge flushes");
+            let database = storage::Database::open(&self.config).expect("store opens");
+            let (inspected, truncated) = database
+                .inspect_events(storage::inspect::EventScope::Run(&run.to_string()), 10_000)
+                .expect("events are inspectable");
+            assert!(!truncated);
+            let stored: Vec<_> = database
+                .events_all_ordered()
+                .expect("events are readable")
+                .into_iter()
+                .filter_map(|row| match row.event.kind {
+                    EventKind::Diagnostic(diagnostic)
+                        if diagnostic.run_id.as_deref() == Some(run.to_string().as_str()) =>
+                    {
+                        Some(diagnostic)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let inspected_diagnostics = inspected
+                .iter()
+                .filter(|event| event.kind == "Diagnostic")
+                .count();
+            assert_eq!(inspected_diagnostics, stored.len());
+            stored
+        }
+    }
+
+    // Given: a goal, a tool loop, an answer larger than the keep target, then a follow-up,
+    // and a provider that reports no usage / When: the resumed request would exceed the
+    // window / Then: the turn is summarized up to the follow-up, which is sent as is
+    #[tokio::test]
+    async fn follow_up_after_oversized_answer_compacts_and_finishes() {
+        let final_answer = "answer-line ".repeat(500);
+        let mut config = settings(1_000_000, 50, 1);
+        config.threshold = 1.0;
+        let before_answer = estimate_with(100, &config, |probe| {
+            let mut history = vec![
+                probe.system.clone(),
+                text_message(MessageRole::User, "goal"),
+            ];
+            history.extend(loop_messages(2, 100));
+            probe.estimate(&history)
+        })
+        .await;
+        config.context_window_tokens = before_answer + 700;
+        let model = Arc::new(ScriptedModel::new([
+            Ok(read_call(0)),
+            Ok(read_call(1)),
+            Ok(text_response(&final_answer, FinishReason::Stop)),
+            Ok(text_response("resumed-and-done", FinishReason::Stop)),
+        ]));
+        let (runtime, bus) = runtime_reading(Arc::clone(&model), config, 100);
+        let mut receiver = bus.subscribe();
+
+        let (_, events) = goal_then_follow_up(&runtime, &mut receiver, FOLLOW_UP).await;
+
+        assert_eq!(terminal(&events).0, AgentRunPhase::Done);
+        let compacted = compacted(&events);
+        assert_eq!(compacted.len(), 1);
+        let CompactionEvent::Compacted {
+            reason,
+            compacted_range_start,
+            compacted_range_end,
+            checkpoint_id,
+            ..
+        } = compacted[0]
+        else {
+            unreachable!("filtered to Compacted");
+        };
+        assert_eq!(*reason, CompactionReason::Automatic);
+        // system, goal | use, result, use, result, answer | follow-up
+        assert_eq!((*compacted_range_start, *compacted_range_end), (2, 7));
+        let observed = model.observed().await;
+        assert_eq!(observed.len(), 4);
+        let resumed = request_texts(&observed[3]);
+        assert!(resumed.contains(&"goal"));
+        assert!(resumed.contains(&FOLLOW_UP));
+        assert!(!resumed.contains(&final_answer.as_str()));
+        assert_eq!(checkpoint_ids(&observed[3]), vec![checkpoint_id.as_str()]);
+    }
+
+    // Given: the same shape, but the provider reports a small positive usage whose
+    // measurement plus the follow-up fits the window while the byte estimate does not
+    // When: the run resumes / Then: nothing is compacted and the request only appends
+    #[tokio::test]
+    async fn fresh_measured_usage_replaces_the_oversized_byte_estimate() {
+        let final_answer = "answer-line ".repeat(500);
+        let mut config = settings(1_000_000, 50, 1);
+        config.threshold = 1.0;
+        let before_answer = estimate_with(100, &config, |probe| {
+            let mut history = vec![
+                probe.system.clone(),
+                text_message(MessageRole::User, "goal"),
+            ];
+            history.extend(loop_messages(2, 100));
+            probe.estimate(&history)
+        })
+        .await;
+        let window = before_answer + 700;
+        config.context_window_tokens = window;
+        let model = Arc::new(ScriptedModel::new([
+            Ok(with_usage(read_call(0), 100, 10)),
+            Ok(with_usage(read_call(1), 200, 10)),
+            Ok(with_usage(
+                text_response(&final_answer, FinishReason::Stop),
+                window - 600,
+                100,
+            )),
+            Ok(with_usage(
+                text_response("resumed-and-done", FinishReason::Stop),
+                window - 500,
+                10,
+            )),
+        ]));
+        let (runtime, bus) = runtime_reading(Arc::clone(&model), config, 100);
+        let mut receiver = bus.subscribe();
+
+        let (_, events) = goal_then_follow_up(&runtime, &mut receiver, FOLLOW_UP).await;
+
+        assert_eq!(terminal(&events), (AgentRunPhase::Done, None));
+        assert!(compacted(&events).is_empty());
+        let observed = model.observed().await;
+        assert_eq!(observed.len(), 4);
+        let (previous, resumed) = (&observed[2], &observed[3]);
+        assert_eq!(&resumed[..previous.len()], previous.as_slice());
+        assert_eq!(
+            request_texts(std::slice::from_ref(&resumed[previous.len()])),
+            vec![final_answer.as_str()]
+        );
+        assert_eq!(resumed[previous.len()].role, MessageRole::Assistant);
+        assert!(request_texts(&resumed[previous.len() + 1..]).contains(&FOLLOW_UP));
+    }
+
+    // Given: a single turn that grows past the window with no earlier completed turn
+    // When: the next request is prepared / Then: no oversized request is sent, the
+    // nothing-to-compact warning is reported once, and the stored run explains the stop
+    #[tokio::test]
+    async fn no_safe_cut_stops_without_sending_and_is_explained_in_the_store() {
+        let mut config = settings(1_000_000, 50, 1);
+        config.threshold = 1.0;
+        let base = estimate_with(400, &config, |probe| {
+            probe.estimate(&[
+                probe.system.clone(),
+                text_message(MessageRole::User, "goal"),
+            ])
+        })
+        .await;
+        config.context_window_tokens = base + 500;
+        let model = Arc::new(ScriptedModel::new([
+            Ok(read_call(0)),
+            Ok(text_response("never-requested", FinishReason::Stop)),
+        ]));
+        let (runtime, bus) = runtime_reading(Arc::clone(&model), config, 400);
+        let mut store = Store::attach(&bus);
+        let mut receiver = bus.subscribe();
+        let run = runtime.delegate_background(Role::Worker, "goal".into(), RunConfig::default());
+
+        let events = through(&mut receiver, run, is_terminal).await;
+
+        let (phase, reason) = terminal(&events);
+        assert_eq!(phase, AgentRunPhase::Error);
+        let reason = reason.expect("terminal reason");
+        assert!(reason.starts_with("ContextWindowExhausted:"), "{reason}");
+        assert!(
+            reason.contains(
+                "compaction did not run or commit: compaction has no safe message range to replace"
+            ),
+            "{reason}"
+        );
+        assert!(!reason.contains("committed but"), "{reason}");
+        assert!(
+            reason.contains("estimate basis: serialized byte estimate"),
+            "{reason}"
+        );
+        assert!(reason.contains("tool_results="), "{reason}");
+        assert!(
+            reason.contains("largest visible message: index=3 serialized_bytes="),
+            "{reason}"
+        );
+        assert!(!reason.contains(FIXTURE_BODY));
+        assert_eq!(
+            model.observed().await.len(),
+            1,
+            "the oversized input was not sent"
+        );
+        let live = diagnostics(&events, NOTHING_TO_COMPACT);
+        assert_eq!(
+            live.len(),
+            1,
+            "the repeated automatic attempt is not repeated"
+        );
+        assert_eq!(live[0].severity, DiagnosticSeverity::Warning);
+        assert!(
+            live[0].detail.contains("reason=Automatic"),
+            "{}",
+            live[0].detail
+        );
+
+        let stored = store.diagnostics(run);
+        let exhausted: Vec<_> = stored
+            .iter()
+            .filter(|diagnostic| diagnostic.code == PREFLIGHT_EXHAUSTED)
+            .collect();
+        assert_eq!(exhausted.len(), 1);
+        assert_eq!(exhausted[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(exhausted[0].detail, reason);
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|diagnostic| diagnostic.code == NOTHING_TO_COMPACT)
+                .count(),
+            1
+        );
+        assert!(stored.iter().all(|d| !d.detail.contains(FIXTURE_BODY)));
+    }
+
+    // Given: a follow-up so large that even the compacted history exceeds the window
+    // When: compaction commits but cannot make the request fit / Then: the stop names the
+    // commits (before -> after) apart from a non-run, and nothing oversized is sent
+    #[tokio::test]
+    async fn insufficient_compaction_is_distinguished_from_no_compaction() {
+        let mut config = settings(1_000_000, 50, 1);
+        config.threshold = 1.0;
+        config.max_compactions_per_run = 2;
+        let base = estimate_with(1, &config, |probe| {
+            probe.estimate(&[
+                probe.system.clone(),
+                text_message(MessageRole::User, "goal"),
+            ])
+        })
+        .await;
+        config.context_window_tokens = base + 800;
+        let answer = "answer-line ".repeat(300);
+        let huge_follow_up = format!("{FOLLOW_UP} {}", "padding ".repeat(500));
+        let model = Arc::new(ScriptedModel::new([
+            Ok(text_response(&answer, FinishReason::Stop)),
+            Ok(text_response("never-requested", FinishReason::Stop)),
+        ]));
+        let (runtime, bus) = runtime_reading(Arc::clone(&model), config, 1);
+        let mut store = Store::attach(&bus);
+        let mut receiver = bus.subscribe();
+
+        let (run, events) = goal_then_follow_up(&runtime, &mut receiver, &huge_follow_up).await;
+
+        let (phase, reason) = terminal(&events);
+        assert_eq!(phase, AgentRunPhase::Error);
+        let reason = reason.expect("terminal reason");
+        assert!(reason.starts_with("ContextWindowExhausted:"), "{reason}");
+        let commits = compacted(&events);
+        assert!(!commits.is_empty());
+        assert_eq!(
+            reason
+                .matches("compaction committed but the context is still too large: ")
+                .count(),
+            commits.len(),
+            "{reason}"
+        );
+        for commit in commits {
+            let CompactionEvent::Compacted {
+                estimated_tokens_before,
+                estimated_tokens_after,
+                ..
+            } = commit
+            else {
+                unreachable!("filtered to Compacted");
+            };
+            assert!(
+                reason.contains(&format!(
+                    "still too large: {estimated_tokens_before} -> {estimated_tokens_after} tokens"
+                )),
+                "{reason}"
+            );
+        }
+        assert!(!reason.contains("not attempted"), "{reason}");
+        assert!(!reason.contains("padding"), "{reason}");
+        assert_eq!(
+            model.observed().await.len(),
+            1,
+            "the oversized input was not sent"
+        );
+        let stored = store.diagnostics(run);
+        assert!(stored.iter().any(|diagnostic| {
+            diagnostic.code == PREFLIGHT_EXHAUSTED
+                && diagnostic.severity == DiagnosticSeverity::Error
+                && diagnostic.detail == reason
+        }));
+    }
+
+    // Given: a single turn above the automatic threshold for four request boundaries,
+    // with nothing to cut / When: each boundary retries compaction / Then: one warning
+    #[tokio::test]
+    async fn nothing_to_compact_is_reported_once_across_boundaries() {
+        let mut config = settings(1_000_000, 50, 1);
+        let [one, two, five] = estimate_with(40, &config, |probe| {
+            // Boundary estimates after 1, 2 and 5 completed tool calls.
+            [1, 2, 5].map(|pairs| {
+                let mut history = vec![
+                    probe.system.clone(),
+                    text_message(MessageRole::User, "goal"),
+                ];
+                history.extend(loop_messages(pairs, 40));
+                probe.estimate(&history)
+            })
+        })
+        .await;
+        let window = five + 300;
+        config.context_window_tokens = window;
+        config.threshold = f64::midpoint(one as f64, two as f64) / window as f64;
+        let model = Arc::new(ScriptedModel::new(
+            (0..5)
+                .map(|index| Ok(read_call(index)))
+                .chain([Ok(text_response("finished", FinishReason::Stop))]),
+        ));
+        let (runtime, bus) = runtime_reading(Arc::clone(&model), config, 40);
+        let mut receiver = bus.subscribe();
+        let run = runtime.delegate_background(Role::Worker, "goal".into(), RunConfig::default());
+
+        let events = through(&mut receiver, run, is_terminal).await;
+
+        assert_eq!(terminal(&events), (AgentRunPhase::Done, None));
+        assert_eq!(model.observed().await.len(), 6);
+        assert!(compacted(&events).is_empty());
+        let warnings = diagnostics(&events, NOTHING_TO_COMPACT);
+        assert_eq!(warnings.len(), 1, "four boundaries exceeded the threshold");
+        assert_eq!(warnings[0].severity, DiagnosticSeverity::Warning);
+        assert_eq!(
+            warnings[0].run_id.as_deref(),
+            Some(run.to_string().as_str())
+        );
+    }
 }

@@ -1,8 +1,10 @@
 //! GUI-owned offline renderer. The handle exchanges state with one executor;
 //! it never binds, starts, calls into, or waits for the helper on the UI thread.
-//! D must invalidate the scope on disconnect or selection change, and discard
-//! its own textures then (or when a tab becomes unavailable).
+//! The Browser pane invalidates the scope on disconnect or selection change and
+//! discards its own textures then (or when a tab becomes unavailable).
 
+#[cfg(test)]
+pub(super) mod fake;
 mod interrupt;
 mod process;
 mod profile;
@@ -38,7 +40,20 @@ const IDLE: Duration = Duration::from_secs(30);
 // RendererClient offers nonblocking snapshots of each tab's latest frame and
 // of channel state, but not a combined wait with the owner mailbox.
 const OBSERVE: Duration = Duration::from_millis(16);
+// While a tab is shown and streaming, frames are looked for this often: at the 16 ms of an idle
+// helper the poll phase added a frame of delay to an input's reaction (a wheel step went from
+// 17-34 ms to 33-65 ms in the measurement of docs/renderer-measurement.md §11).
+const FRAME_POLL: Duration = Duration::from_millis(4);
 const CDP_TIMEOUT_MS: u32 = 5_000;
+
+/// What a card snapshot asks of the helper: a small fixed page, no streaming, one Capture.
+const SNAPSHOT_VIEWPORT: Viewport = Viewport {
+    width: 960,
+    height: 540,
+};
+const SNAPSHOT_FRAME_RATE: u8 = 30;
+const SNAPSHOT_OPEN_TIMEOUT_MS: u32 = 500;
+const SNAPSHOT_CAPTURE_TIMEOUT_MS: u32 = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -64,6 +79,12 @@ pub(super) enum Error {
     Cancelled,
     #[error("All {MAX_TABS} offline preview tabs are in use")]
     Full,
+    /// A card snapshot found the owner occupied by an explicit Open or another snapshot.
+    #[error("The offline renderer is busy with an Open or another snapshot")]
+    Busy,
+    /// An explicit Open took the place of a card snapshot that had not been captured yet.
+    #[error("The card snapshot gave way to an Open")]
+    Superseded,
     #[error("The offline renderer tab ended: {0:?}")]
     Gone(renderer_ipc::TabGoneReason),
     #[error(transparent)]
@@ -83,7 +104,7 @@ pub(super) enum Status {
     Ended(Error),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Capture { timeout_ms: u32 },
     Notices,
@@ -206,6 +227,27 @@ impl LocalPreview {
         )
     }
 
+    /// A window composed by an end-to-end test: the sealed bundle and renderer it names stand in
+    /// for the installed ones. A product window uses [`Self::new`], which never reads a bundle
+    /// from the environment.
+    pub fn from_bundle(
+        config_dir: PathBuf,
+        wake: impl Fn() + Send + 'static,
+        bundle: &std::path::Path,
+        executable: PathBuf,
+    ) -> std::io::Result<Self> {
+        let runtime = process_guard::GuardRuntime::from_bundle(bundle)?;
+        Self::start(
+            config_dir,
+            wake,
+            Launcher::Injected {
+                runtime,
+                executable,
+            },
+            Some(PreviewOwnerLease::acquire()?),
+        )
+    }
+
     fn start(
         config_dir: PathBuf,
         wake: impl Fn() + Send + 'static,
@@ -275,9 +317,75 @@ impl LocalPreview {
         if let Some(error) = &state.cleanup_error {
             return Err(error.clone());
         }
+        // A card snapshot in the fourth place is not a refusal: the Open waits for it to be
+        // set aside and closed (see `State::next`).
+        if state.panes() >= MAX_TABS {
+            return Err(Error::Full);
+        }
+        Ok(self.insert(&mut state, SlotKind::Pane, open))
+    }
+
+    /// Whether a card snapshot could start now, asked before the page is read so that a page
+    /// is not read for nothing. `Wait` ends when a place is free again.
+    pub fn snapshot_room(&self, scope: Scope) -> SnapshotRoom {
+        let state = self.shared.state.lock().unwrap();
+        if state.stopping || state.scope != Some(scope) {
+            return SnapshotRoom::Wait;
+        }
+        if state.helper_lost || state.cleanup_error.is_some() {
+            return SnapshotRoom::Lost;
+        }
+        let snapshot = state
+            .tabs
+            .values()
+            .any(|slot| slot.kind == SlotKind::Snapshot);
+        if snapshot || state.tabs.len() >= MAX_TABS || state.open_waiting() {
+            SnapshotRoom::Wait
+        } else {
+            SnapshotRoom::Free
+        }
+    }
+
+    /// A card snapshot: the page is opened at a fixed size without streaming, captured once and
+    /// closed by the worker, which then hands the PNG over. It never takes a place an Open
+    /// could use: refused (`Full`, `Busy`) when all places are taken, when an Open waits, or
+    /// when another snapshot exists. Refusal is not failure.
+    pub fn open_snapshot(&self, scope: Scope, html: Vec<u8>) -> Result<Tab, Error> {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.stopping || state.scope != Some(scope) {
+            return Err(Error::Cancelled);
+        }
+        if let Some(error) = &state.cleanup_error {
+            return Err(error.clone());
+        }
+        if state.helper_lost {
+            return Err(Error::Start(
+                "the offline renderer ended unexpectedly".into(),
+            ));
+        }
+        if state
+            .tabs
+            .values()
+            .any(|slot| slot.kind == SlotKind::Snapshot)
+        {
+            return Err(Error::Busy);
+        }
         if state.tabs.len() >= MAX_TABS {
             return Err(Error::Full);
         }
+        if state.open_waiting() {
+            return Err(Error::Busy);
+        }
+        let open = Open {
+            html,
+            viewport: SNAPSHOT_VIEWPORT,
+            frame_rate: SNAPSHOT_FRAME_RATE,
+            timeout_ms: SNAPSHOT_OPEN_TIMEOUT_MS,
+        };
+        Ok(self.insert(&mut state, SlotKind::Snapshot, open))
+    }
+
+    fn insert(&self, state: &mut State, kind: SlotKind, open: Open) -> Tab {
         state.last_tab += 1;
         let id = TabId(state.last_tab);
         let output = Arc::new(Mutex::new(TabOutput {
@@ -288,6 +396,7 @@ impl LocalPreview {
         state.tabs.insert(
             id,
             Slot {
+                kind,
                 output: Arc::clone(&output),
                 open: Some(open),
                 opened: false,
@@ -300,11 +409,11 @@ impl LocalPreview {
             },
         );
         self.shared.changed.notify_one();
-        Ok(Tab {
+        Tab {
             id,
             output,
             shared: Arc::clone(&self.shared),
-        })
+        }
     }
 
     /// Signal immediately; the completion handle is for the caller outside
@@ -369,9 +478,30 @@ struct State {
     tabs: BTreeMap<TabId, Slot>,
     stopping: bool,
     cleanup_error: Option<Error>,
+    /// The helper ended without being asked to (it crashed, its connection or a close failed):
+    /// no card snapshot starts a helper again until an explicit Open has.
+    helper_lost: bool,
+}
+
+/// What [`LocalPreview::snapshot_room`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapshotRoom {
+    Free,
+    /// Occupied for now: asked again when a place is free.
+    Wait,
+    /// The helper ended unasked: no snapshot starts one.
+    Lost,
+}
+
+/// A Browser pane tab, or the one card snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKind {
+    Pane,
+    Snapshot,
 }
 
 struct Slot {
+    kind: SlotKind,
     output: Output,
     open: Option<Open>,
     opened: bool,
@@ -384,10 +514,23 @@ struct Slot {
 }
 
 impl Slot {
+    /// Frames of this tab are wanted: shown, streaming, and not being closed.
+    fn wanted(&self) -> bool {
+        self.visible && self.streaming && !self.cancelled
+    }
+
     fn cancel(&mut self) {
         self.cancelled = true;
         self.inputs.clear();
         self.end(Error::Cancelled);
+    }
+
+    /// A card snapshot gives way to an Open: the same as a cancellation, but the owner of the
+    /// snapshot is told it was set aside, not abandoned.
+    fn supersede(&mut self) {
+        self.cancelled = true;
+        self.inputs.clear();
+        self.end(Error::Superseded);
     }
 
     fn end(&mut self, error: Error) {
@@ -401,14 +544,42 @@ impl Slot {
 
 enum Work {
     Open(Open),
-    Close { submitted: bool },
+    Close {
+        submitted: bool,
+    },
     Streaming(bool),
     Resize(Viewport),
     Action(Action),
     Input(Input),
+    /// The single Capture of the card snapshot, its close, and the hand-over of the PNG.
+    SnapshotCapture,
 }
 
 impl State {
+    /// Places taken by Browser pane tabs (a slot being closed still counts until confirmed).
+    fn panes(&self) -> usize {
+        self.tabs
+            .values()
+            .filter(|slot| slot.kind == SlotKind::Pane)
+            .count()
+    }
+
+    /// An explicit Open has asked and not been sent yet.
+    fn open_waiting(&self) -> bool {
+        self.tabs
+            .values()
+            .any(|slot| slot.kind == SlotKind::Pane && slot.open.is_some() && !slot.cancelled)
+    }
+
+    /// Places the helper holds or may hold: an Open sent (its answer lost or not), a tab open,
+    /// or a close not yet confirmed.
+    fn placed(&self) -> usize {
+        self.tabs
+            .values()
+            .filter(|slot| slot.open.is_none())
+            .count()
+    }
+
     fn next(&mut self) -> Option<(TabId, Work)> {
         // CloseSession can wait for CEF to close the browser. Stop streaming
         // first, even if the close or a scope change is what hid the tab.
@@ -425,15 +596,48 @@ impl State {
                 },
             ));
         }
-        if let Some((id, open)) = self
+        // An explicit Open goes before everything a card snapshot wants. A snapshot that has
+        // opened gives up its Capture and its place first (also the fourth place, which
+        // Opens are not refused for), and the Open is sent once that close is confirmed.
+        if let Some(id) = self
             .tabs
-            .iter_mut()
-            .find_map(|(&id, slot)| slot.open.take().map(|open| (id, open)))
+            .iter()
+            .find(|(_, slot)| slot.kind == SlotKind::Pane && slot.open.is_some())
+            .map(|(&id, _)| id)
         {
+            // A snapshot that already opened leaves its Capture unsent and its place at once.
+            if let Some(snapshot) = self.tabs.values_mut().find(|slot| {
+                slot.kind == SlotKind::Snapshot && slot.open.is_none() && !slot.cancelled
+            }) {
+                snapshot.supersede();
+                return self.next();
+            }
+            if self.placed() < MAX_TABS {
+                let open = self.tabs.get_mut(&id).and_then(|slot| slot.open.take());
+                return open.map(|open| (id, Work::Open(open)));
+            }
+        }
+        // The one Capture of a snapshot that opened. It is not delayed by input of a pane
+        // tab: only an Open that waits (above) leaves it unsent.
+        if let Some(id) = self
+            .tabs
+            .iter()
+            .find(|(_, slot)| slot.kind == SlotKind::Snapshot && slot.opened && !slot.cancelled)
+            .map(|(&id, _)| id)
+        {
+            return Some((id, Work::SnapshotCapture));
+        }
+        if let Some((id, open)) = self.tabs.iter_mut().find_map(|(&id, slot)| {
+            if slot.kind == SlotKind::Snapshot {
+                slot.open.take().map(|open| (id, open))
+            } else {
+                None
+            }
+        }) {
             return Some((id, Work::Open(open)));
         }
         self.tabs.iter_mut().find_map(|(&id, slot)| {
-            if !slot.opened {
+            if !slot.opened || slot.kind != SlotKind::Pane {
                 return None;
             }
             let work = if slot.streaming != slot.visible {
@@ -497,8 +701,13 @@ impl Worker {
                 continue;
             }
             if worker.generation.is_some() {
-                let wait = worker.idle_until.map_or(OBSERVE, |until| {
-                    OBSERVE.min(until.saturating_duration_since(Instant::now()))
+                let observe = if state.tabs.values().any(|slot| slot.wanted()) {
+                    FRAME_POLL
+                } else {
+                    OBSERVE
+                };
+                let wait = worker.idle_until.map_or(observe, |until| {
+                    observe.min(until.saturating_duration_since(Instant::now()))
                 });
                 drop(shared.changed.wait_timeout(state, wait).unwrap());
             } else {
@@ -564,7 +773,10 @@ impl Worker {
                 .get_or_insert_with(|| Arc::clone(&config.frame_pool))
                 .clone();
             match launcher.start(config_dir, config, &shared.interrupt) {
-                Ok(generation) => self.generation = Some(generation),
+                Ok(generation) => {
+                    self.generation = Some(generation);
+                    shared.state.lock().unwrap().helper_lost = false;
+                }
                 Err(error @ Error::CleanupUnconfirmed(_)) => {
                     fail_all(shared, error, true);
                     return true;
@@ -582,6 +794,7 @@ impl Worker {
             .client();
         let session = SessionId(tab.0);
         let disabling = matches!(work, Work::Streaming(false));
+        let enabling = matches!(work, Work::Streaming(true));
         let update = match work {
             Work::Open(open) => {
                 // Avoid sending the body if scope changed during bind or Hello.
@@ -605,6 +818,17 @@ impl Worker {
             }
             Work::Close { .. } => {
                 self.release(shared, tab, Error::Cancelled);
+                return true;
+            }
+            Work::SnapshotCapture => {
+                if !is_live(shared, tab) {
+                    self.release(shared, tab, Error::Cancelled);
+                    return true;
+                }
+                let result = client
+                    .capture_png(tab, SNAPSHOT_CAPTURE_TIMEOUT_MS)
+                    .map_err(Error::from);
+                self.release_snapshot(shared, tab, result);
                 return true;
             }
             Work::Streaming(enabled) => client
@@ -636,17 +860,7 @@ impl Worker {
         };
         match update {
             Ok(update) => commit_update(shared, tab, update),
-            Err(error) => {
-                if let Some(slot) = shared.state.lock().unwrap().tabs.get_mut(&tab) {
-                    if !slot.cancelled {
-                        slot.end(error.into());
-                    }
-                    slot.cancelled = true;
-                    // Retire this session without retrying a failed disable
-                    // or overtaking another tab's pending disable.
-                    slot.disable_failed = disabling;
-                }
-            }
+            Err(error) => fail_update(shared, tab, error.into(), enabling, disabling),
         }
         true
     }
@@ -663,14 +877,45 @@ impl Worker {
         }
     }
 
+    /// The snapshot is over, with its PNG or why not: close its session first, so that the
+    /// picture is handed over only once the tab is gone. A close that is not confirmed ends the
+    /// generation, and with it the snapshot.
+    fn release_snapshot(&mut self, shared: &Shared, tab: TabId, result: Result<Vec<u8>, Error>) {
+        let client = self.generation.as_ref().unwrap().client();
+        if let Err(close_error) = client.close_session(SessionId(tab.0)) {
+            self.retire(shared, Some(close_error.into()));
+        } else {
+            finish_snapshot(shared, tab, result);
+        }
+    }
+
     fn retire(&mut self, shared: &Shared, cause: Option<Error>) {
         self.idle_until = None;
+        if cause.is_some() {
+            shared.state.lock().unwrap().helper_lost = true;
+        }
         if let Some(generation) = self.generation.take()
             && let Err(error) = generation.stop()
         {
             fail_all(shared, error, true);
         } else if let Some(error) = cause {
             fail_all(shared, error, false);
+        }
+    }
+}
+
+/// The helper did not confirm `work`: retire the tab. A disable that failed is not retried
+/// and does not overtake another tab's pending disable. An enable whose answer was lost may
+/// still have taken effect, so one disable is tried before the session is closed.
+fn fail_update(shared: &Shared, tab: TabId, error: Error, enabling: bool, disabling: bool) {
+    if let Some(slot) = shared.state.lock().unwrap().tabs.get_mut(&tab) {
+        if !slot.cancelled {
+            slot.end(error);
+        }
+        slot.cancelled = true;
+        slot.disable_failed = disabling;
+        if enabling {
+            slot.streaming = true;
         }
     }
 }
@@ -709,6 +954,22 @@ fn is_live(shared: &Shared, tab: TabId) -> bool {
         .tabs
         .get(&tab)
         .is_some_and(|slot| !slot.cancelled)
+}
+
+/// Removes the confirmed-closed snapshot slot and leaves its result for the owner of the handle,
+/// unless that owner has already let go.
+fn finish_snapshot(shared: &Shared, tab: TabId, result: Result<Vec<u8>, Error>) {
+    let Some(slot) = shared.state.lock().unwrap().tabs.remove(&tab) else {
+        return;
+    };
+    if slot.cancelled {
+        return;
+    }
+    let mut out = slot.output.lock().unwrap();
+    if let Err(error) = &result {
+        out.status = Status::Ended(error.clone());
+    }
+    out.action = ActionState::Done(result.map(ActionResult::Capture));
 }
 
 fn finish_tab(shared: &Shared, tab: TabId, error: Error) {

@@ -25,6 +25,7 @@ fn thread(title: &str, revision: u64) -> ThreadSummary {
         lead_thread: None,
         branch_origin: None,
         lane: false,
+        plan_progress: None,
         revision: Revision(revision),
         updated_at: UnixMillis(0),
     }

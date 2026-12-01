@@ -1348,3 +1348,145 @@ fn a_held_write_that_is_let_go_completes_as_if_it_was_never_held() {
         assert_consistent(&f, 1, 1);
     }
 }
+
+fn leaf_counts(
+    f: &Fixture,
+    threads: &[&str],
+) -> std::collections::HashMap<String, storage::conversation_plan::PlanLeafCounts> {
+    let ids: Vec<String> = threads.iter().map(|id| (*id).to_owned()).collect();
+    storage::Database::open(&f.config)
+        .unwrap()
+        .conversation_plan_leaf_counts(&ids)
+        .unwrap()
+}
+
+fn counts(completed: u32, total: u32) -> storage::conversation_plan::PlanLeafCounts {
+    storage::conversation_plan::PlanLeafCounts { completed, total }
+}
+
+// Given: a plan of one parent with two children and one more leaf, in two threads
+// When: the leaf counts are read for both threads and for an unplanned one in one call
+// Then: only leaves are counted, each thread keeps its own numbers, and the unplanned one
+//       and an empty input have no entry
+#[test]
+fn leaf_counts_count_leaves_only_per_thread_and_skip_threads_without_a_plan() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let first = seed(&h);
+    assert_eq!(
+        leaf_counts(&f, &[THREAD, "thread-none"]),
+        [(THREAD.to_owned(), counts(0, 3))].into()
+    );
+    h.update_conversation_plan(update(
+        THREAD,
+        1,
+        vec![set_status(&id_of(&first, "b"), PlanTaskStatus::Completed)],
+    ))
+    .unwrap();
+    h.update_conversation_plan(update(
+        "thread-c",
+        0,
+        vec![
+            PlanOperation::Add {
+                client_ref: "x".into(),
+                parent: None,
+                position: None,
+                title: "heavy".into(),
+                description: None,
+                weight: Some(PlanWeight::new(100).unwrap()),
+                status: Some(PlanTaskStatus::Completed),
+            },
+            PlanOperation::Add {
+                client_ref: "y".into(),
+                parent: None,
+                position: None,
+                title: "light".into(),
+                description: None,
+                weight: Some(PlanWeight::new(1).unwrap()),
+                status: None,
+            },
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        leaf_counts(&f, &[THREAD, "thread-c", "thread-none"]),
+        [
+            (THREAD.to_owned(), counts(1, 3)),
+            ("thread-c".to_owned(), counts(1, 2)),
+        ]
+        .into()
+    );
+    assert!(leaf_counts(&f, &[]).is_empty());
+}
+
+// Given: a plan with every leaf completed, then one that is cleared
+// When: the leaf counts are read
+// Then: N/N while complete; a cleared plan has no entry, and a new task starts at 0/1
+#[test]
+fn leaf_counts_follow_completion_and_a_cleared_plan_has_none() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let first = seed(&h);
+    let mut revision = 1;
+    for name in ["b", "c", "d"] {
+        h.update_conversation_plan(update(
+            THREAD,
+            revision,
+            vec![set_status(&id_of(&first, name), PlanTaskStatus::Completed)],
+        ))
+        .unwrap();
+        revision += 1;
+    }
+    assert_eq!(leaf_counts(&f, &[THREAD])[THREAD], counts(3, 3));
+    h.update_conversation_plan(update(THREAD, revision, vec![PlanOperation::Clear]))
+        .unwrap();
+    assert!(leaf_counts(&f, &[THREAD]).is_empty());
+    h.update_conversation_plan(update(THREAD, revision + 1, vec![add("n", None, "new")]))
+        .unwrap();
+    assert_eq!(leaf_counts(&f, &[THREAD])[THREAD], counts(0, 1));
+}
+
+// Given: a plan that is moved to another thread by a rebind
+// When: the leaf counts are read for both threads
+// Then: the numbers follow the plan
+#[test]
+fn leaf_counts_follow_a_rebound_plan() {
+    let f = Fixture::new();
+    let h = f.handle();
+    seed(&h);
+    assert!(h.rebind_conversation_plan(THREAD, "thread-moved").unwrap());
+    assert_eq!(
+        leaf_counts(&f, &[THREAD, "thread-moved"]),
+        [("thread-moved".to_owned(), counts(0, 3))].into()
+    );
+}
+
+// Given: a stored progress that does not decode or claims more completed leaves than leaves
+// When: the leaf counts are read together with a good plan
+// Then: the damaged rows have no entry and the good one is read
+#[test]
+fn a_damaged_stored_progress_is_skipped_and_does_not_fail_the_read() {
+    let f = Fixture::new();
+    let h = f.handle();
+    seed(&h);
+    h.update_conversation_plan(update("thread-c", 0, vec![add("a", None, "c")]))
+        .unwrap();
+    h.update_conversation_plan(update("thread-d", 0, vec![add("a", None, "d")]))
+        .unwrap();
+    let sql = f.sql();
+    sql.execute(
+        "UPDATE conversation_plans SET progress_json = 'not json' WHERE thread_id = 'thread-c'",
+        [],
+    )
+    .unwrap();
+    sql.execute(
+        "UPDATE conversation_plans SET progress_json = json_set(progress_json, \
+         '$.leaf_counts.completed', 5) WHERE thread_id = 'thread-d'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        leaf_counts(&f, &[THREAD, "thread-c", "thread-d"]),
+        [(THREAD.to_owned(), counts(0, 3))].into()
+    );
+}

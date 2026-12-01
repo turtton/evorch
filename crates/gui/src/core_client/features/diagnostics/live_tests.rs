@@ -133,6 +133,7 @@ fn thread_reply(
         conversation: value(1, main),
         current_root_latest: None,
         conversation_average: Default::default(),
+        lanes: Default::default(),
     });
     FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::ThreadUsage(
         Box::new(ReadOutcome {
@@ -332,11 +333,16 @@ fn a_busy_run_does_not_set_the_pace_of_the_thread_reads() {
 }
 
 // Given: notices naming runs / When: the cache says whose they are
-// Then: only a run of the selected thread, or one the cache does not know, asks again
+// Then: only a run of the selected thread, of a lane (whose cost the thread's answer holds,
+//       whoever manages it) or one the cache does not know, asks again
 #[test]
 fn a_notice_asks_again_only_when_it_may_concern_the_selected_thread() {
     let mut feature = DiagnosticsFeature::default();
-    let cache = cache_of(&["t1", "t2"], &[("mine", "t1"), ("other", "t2")]);
+    let mut cache = cache_of(
+        &["t1", "t2", "lane"],
+        &[("mine", "t1"), ("other", "t2"), ("lane-run", "lane")],
+    );
+    cache.threads.get_mut("lane").unwrap().lane = true;
     let t0 = Instant::now();
     let first = maintain_with(&mut feature, &cache, Some("t1"), shown(), t0);
     let get = thread_query(&first[0]).unwrap().clone();
@@ -350,8 +356,18 @@ fn a_notice_asks_again_only_when_it_may_concern_the_selected_thread() {
     assert!(maintain_with(&mut feature, &cache, Some("t1"), shown(), later).is_empty());
 
     feature.event(&changed(&["mine"]));
+    let again = maintain_with(&mut feature, &cache, Some("t1"), shown(), later);
+    assert_eq!(again.len(), 1);
+    let get = thread_query(&again[0]).unwrap().clone();
+    feature.reply(
+        again[0].tag,
+        thread_reply(&get, OperationState::Ready, 1, 1),
+    );
+
+    feature.event(&changed(&["lane-run"]));
+    let much_later = later + 30 * SECOND;
     assert_eq!(
-        maintain_with(&mut feature, &cache, Some("t1"), shown(), later).len(),
+        maintain_with(&mut feature, &cache, Some("t1"), shown(), much_later).len(),
         1
     );
 }

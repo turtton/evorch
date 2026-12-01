@@ -10,6 +10,7 @@
 //! client state (`Selection`, drafts).
 mod body_search;
 mod dialogs;
+mod plan_bar;
 mod search;
 mod sidebar;
 mod skills;
@@ -2165,6 +2166,7 @@ mod tests {
             lead_thread: None,
             branch_origin: None,
             lane: false,
+            plan_progress: None,
             revision: Revision(1),
             updated_at: workbench_protocol::wire::UnixMillis(1),
         }

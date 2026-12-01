@@ -23,6 +23,19 @@
     "title": "Fix login",
     "updated_at": "1793799134000"
   },
+  "planned_thread": {
+    "id": "thr-planned",
+    "lead_thread": "thr-lead",
+    "plan_progress": {
+      "completed": 3,
+      "total": 7
+    },
+    "project": "proj-1",
+    "revision": "12",
+    "state": "waiting_for_user",
+    "title": "Fix login",
+    "updated_at": "1793799134000"
+  },
   "thread_summary": {
     "id": "thr-1",
     "lead_thread": "thr-lead",

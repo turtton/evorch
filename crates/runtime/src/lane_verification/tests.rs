@@ -472,6 +472,131 @@ async fn a_new_close_tells_the_hosts_to_read_the_lane_again_and_one_that_stood_d
     assert_eq!(closes(&mut seen), 0);
     f.cleanup().await;
 }
+/// What the hosts hear about `lane`: a lane-delivery diagnostic on its thread
+/// with the input code, and a brief revision ledger event.
+fn host_signals(
+    seen: &mut event_bus::EventReceiver,
+    lane: &crate::lanes::LaneOpened,
+) -> (usize, usize) {
+    let (mut diagnostics, mut revisions) = (0, 0);
+    for event in seen.drain_pending_snapshot() {
+        match &event.kind {
+            EventKind::Diagnostic(d)
+                if d.source == "lane_delivery"
+                    && d.code == event_bus::event::diagnostic_codes::LANE_INPUT_ACCEPTED
+                    && d.thread_id.as_deref() == Some(lane.thread_id.as_str()) =>
+            {
+                diagnostics += 1;
+            }
+            EventKind::Ledger(event_bus::LedgerEvent::LaneBriefRevised { lane_id, .. })
+                if *lane_id == lane.lane_id =>
+            {
+                revisions += 1;
+            }
+            _ => {}
+        }
+    }
+    (diagnostics, revisions)
+}
+#[tokio::test]
+async fn a_user_input_that_clears_the_close_tells_the_hosts_to_read_the_lane_again() {
+    let mut f = Fixture::new(Mode::Approve).await;
+    let v = f.verify().await;
+    f.runtime
+        .wait(v.reviewer_run_id.parse().unwrap())
+        .await
+        .unwrap();
+    f.close(&v).await.unwrap();
+    let lane_id = f.lane.lane_id.clone();
+    assert!(
+        f.storage
+            .handle()
+            .current_lane_close(lane_id.clone())
+            .unwrap()
+            .is_some()
+    );
+    let mut seen = f.runtime.event_bus().subscribe();
+    f.runtime
+        .send_message(f.lane.root_run_id, "please continue the lane".into())
+        .unwrap();
+    let lane_root = f.lane.root_run_id;
+    f.phase(lane_root, AgentRunPhase::Waiting).await;
+    assert!(
+        f.storage
+            .handle()
+            .current_lane_close(lane_id)
+            .unwrap()
+            .is_none()
+    );
+    let (inputs, _) = host_signals(&mut seen, &f.lane);
+    assert_eq!(inputs, 1);
+    f.cleanup().await;
+}
+#[tokio::test]
+async fn a_brief_revision_that_clears_the_close_is_announced_and_a_supplement_is_not() {
+    let f = Fixture::new(Mode::Approve).await;
+    let v = f.verify().await;
+    f.runtime
+        .wait(v.reviewer_run_id.parse().unwrap())
+        .await
+        .unwrap();
+    f.close(&v).await.unwrap();
+    let lane = f.storage.handle().lane(&f.lane.lane_id).unwrap().unwrap();
+    let instruct = |operation_id: &str, brief_revision, action| {
+        f.runtime
+            .send_lane_instruction(
+                f.lead,
+                crate::lane_instructions::LaneInstructionRequest {
+                    operation_id: operation_id.into(),
+                    lane_id: f.lane.lane_id.clone(),
+                    expected_management_revision: lane.management_revision,
+                    expected_brief_revision: brief_revision,
+                    action,
+                },
+            )
+            .unwrap()
+    };
+    let mut seen = f.runtime.event_bus().subscribe();
+    instruct(
+        "supplement",
+        lane.brief_revision,
+        crate::lane_instructions::LaneInstructionAction::Supplement {
+            message: "also mind the edge case".into(),
+        },
+    );
+    assert_eq!(host_signals(&mut seen, &f.lane), (0, 0));
+    assert!(
+        f.storage
+            .handle()
+            .current_lane_close(f.lane.lane_id.clone())
+            .unwrap()
+            .is_some()
+    );
+    let mut revised = lane.brief.clone();
+    revised.objective = "a different deliverable".into();
+    let revision = |operation_id| {
+        instruct(
+            operation_id,
+            lane.brief_revision,
+            crate::lane_instructions::LaneInstructionAction::ReviseBrief {
+                brief: revised.clone(),
+            },
+        )
+    };
+    revision("revise");
+    assert!(
+        f.storage
+            .handle()
+            .current_lane_close(f.lane.lane_id.clone())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host_signals(&mut seen, &f.lane), (0, 1));
+    // A retry is answered from the receipt and announces nothing again.
+    assert!(revision("revise").operation.replayed);
+    assert_eq!(host_signals(&mut seen, &f.lane), (0, 0));
+    f.cleanup().await;
+}
 #[tokio::test]
 async fn a_changed_artifact_and_a_new_report_do_not_rewrite_evidence_and_a_stale_close_is_rejected()
 {

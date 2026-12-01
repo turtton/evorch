@@ -1498,6 +1498,7 @@ dependencies = [
  "evorch-core",
  "gui",
  "image",
+ "libc",
  "mock-openai",
  "model",
  "providers",

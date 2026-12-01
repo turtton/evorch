@@ -2996,6 +2996,19 @@ async fn compaction_restarts_cache_with_catalog(
     catalog_capabilities: Option<Value>,
     reason: CompactionReason,
 ) -> Harness {
+    compaction_restarts_cache_keeping(wire, catalog_capabilities, reason, 1)
+        .await
+        .0
+}
+
+/// The shared compaction scenario with `keep_recent_tokens` as given; also returns the
+/// observed events.
+async fn compaction_restarts_cache_keeping(
+    wire: Wire,
+    catalog_capabilities: Option<Value>,
+    reason: CompactionReason,
+    keep_recent_tokens: u64,
+) -> (Harness, Vec<Event>, RunId) {
     let review_storage = support::ReviewStorage::new();
     let automatic = reason == CompactionReason::Automatic;
     let old_reply =
@@ -3016,7 +3029,10 @@ async fn compaction_restarts_cache_with_catalog(
         Vec::new(),
         None,
         0.5,
-        model_tool_descriptions_cache::configure,
+        move |config| {
+            model_tool_descriptions_cache::configure(config);
+            config.compaction.keep_recent_tokens = keep_recent_tokens;
+        },
     );
     let run = harness.runtime.delegate_background(
         Role::Worker,
@@ -3044,7 +3060,53 @@ async fn compaction_restarts_cache_with_catalog(
         EventKind::Compaction(CompactionEvent::Compacted {reason: actual, ..}) if *actual == reason)));
     verify_trace(&harness, run, &events, 1);
     model_tool_descriptions_cache::assert_overrides(&harness);
-    harness
+    (harness, events, run)
+}
+
+// Given: an automatic compaction whose keep target is smaller than the oversized last answer,
+// so no safe boundary exists at or before the target
+// When: the follow-up arrives / Then: the fallback cut is the one history replacement, the
+// follow-up stays outside the compacted range, and the next turns reuse the new wire prefix
+#[tokio::test]
+async fn automatic_fallback_compaction_replaces_history_once_then_warms_a_new_prefix() {
+    for wire in [Wire::ChatCompletions, Wire::Responses] {
+        let (harness, events, run) =
+            compaction_restarts_cache_keeping(wire, None, CompactionReason::Automatic, 100).await;
+
+        let ranges: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Compaction(CompactionEvent::Compacted {
+                    compacted_range_start,
+                    compacted_range_end,
+                    ..
+                }) => Some((*compacted_range_start, *compacted_range_end)),
+                _ => None,
+            })
+            .collect();
+        // system, goal | read call, read result, oversized answer | follow-up
+        assert_eq!(ranges, vec![(2, 5)]);
+        if matches!(wire, Wire::Responses) {
+            // The Responses wire carries the run-derived affinity key: it is the same
+            // non-empty key before the compaction, on the replacement request and after it.
+            let requests: Vec<_> = harness
+                .mock
+                .recorded_requests()
+                .into_iter()
+                .filter(|request| request.path == wire.path())
+                .map(|request| request.body)
+                .filter(|body| !is_compaction_trigger_request(body))
+                .collect();
+            assert!(requests.len() >= 5, "{}", requests.len());
+            for (index, request) in requests.iter().enumerate() {
+                assert_eq!(
+                    request["prompt_cache_key"],
+                    run.to_string(),
+                    "request {index}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -6573,9 +6635,9 @@ fn lite_rejected_keys(value: &Value, path: &str, found: &mut Vec<String>) {
 }
 
 // Given: a Responses Lite profile and an Orchestrator, whose catalog carries `wait` (its
-// run_id / run_ids exclusivity is a oneOf of `not` branches in the canonical definition)
+// run_id / run_ids union carries no exclusivity combinator in the canonical definition)
 // When: the run makes several tool round trips and answers
-// Then: on every request the converted `wait` schema is the same bytes, has lost the oneOf /
+// Then: on every request the converted `wait` schema is the same bytes, has no oneOf /
 // `not` the backend rejects but keeps its properties, and tools, history and cache affinity stay
 // a stable prefix that the mock reports as cached
 #[tokio::test]

@@ -517,7 +517,10 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
         writer.flush_usage_now().unwrap();
     };
     write(vec![
-        request("b", "root-2", 2, 3_000, Some(840)),
+        UsageRequestRecord {
+            cache_read_tokens: 60,
+            ..request("b", "root-2", 2, 3_000, Some(840))
+        },
         UsageRequestRecord {
             purpose: Some("agent".into()),
             ..request("a", "root-2", 2, 1_000, Some(1_560))
@@ -534,9 +537,18 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     let timing = |tokens_per_second_x10, ttft_ms| RequestTiming {
         tokens_per_second_x10,
         ttft_ms,
+        ..Default::default()
+    };
+    let with_tokens = |timing: RequestTiming, input_tokens, cache_read_tokens| RequestTiming {
+        input_tokens: Some(input_tokens),
+        cache_read_tokens: Some(cache_read_tokens),
+        ..timing
     };
     let run = w.read(|| ask_run_usage(&w, "r", "root-2")).data.unwrap();
-    assert_eq!(run.latest, timing(Some(333), Some(840)));
+    assert_eq!(
+        run.latest,
+        with_tokens(timing(Some(333), Some(840)), 100, 60)
+    );
     assert_eq!(run.average, timing(Some(500), Some(1_200)));
     let read_thread = |id| w.read(|| ask_thread_usage(&w, id, "t")).data.unwrap();
     let thread = read_thread("before-child");
@@ -580,7 +592,7 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     let zero_duration = read_thread("zero-duration");
     assert_eq!(
         zero_duration.current_root_latest.unwrap().latest,
-        timing(None, None)
+        with_tokens(timing(None, None), 100, 0)
     );
     assert_eq!(
         zero_duration.conversation_average,
@@ -717,4 +729,140 @@ fn a_saved_run_without_a_thread_or_a_request_has_zero_usage_that_is_incomplete()
         .unwrap();
     assert_eq!(run.total.totals, Default::default());
     assert!(run.total.incomplete);
+}
+
+/// A lane of `origin` whose thread is `thread`, with one saved root run `root`.
+fn open_lane(w: &World, origin: &str, thread: &str, root: &str) {
+    use storage::lanes::{LaneBrief, LanePolicy, LaneWorkspaceDeclaration, NewLane};
+    let writer = w.store.handle();
+    writer
+        .create_lane(NewLane {
+            lane_id: format!("lane-of-{thread}"),
+            thread_id: thread.into(),
+            origin_thread_id: origin.into(),
+            origin_run_id: "root-1".into(),
+            creation_key: format!("open-{thread}"),
+            brief: LaneBrief {
+                objective: "work".into(),
+                inputs: vec![],
+                deliverables: vec!["artifact".into()],
+                acceptance_criteria: vec!["test".into()],
+                constraints: vec![],
+                workspace: LaneWorkspaceDeclaration {
+                    branch: None,
+                    worktree: None,
+                    notes: None,
+                },
+                report_policy: LanePolicy::Attached,
+                verification_requirements: Default::default(),
+            },
+            start_seed: "seed".into(),
+            project_id: None,
+            project_root: Some("/repo".into()),
+            title: None,
+            at_ns: 1,
+        })
+        .unwrap();
+    writer
+        .upsert_run_context(&run_row(root, None, thread))
+        .unwrap();
+    writer
+        .record_usage_requests(vec![request_of(
+            &format!("q-{root}"),
+            Some(root),
+            Some(0.5),
+            now_ns(),
+        )])
+        .unwrap();
+}
+
+// Given: thread `t` opened a lane that spent $0.50, and the lane is then detached
+// When: the usage of `t`, of another thread and of the lane thread itself is read
+// Then: the lane stays in what `t` opened (it is not in `total`, and not in another thread's)
+//       even though nobody manages it any more
+#[test]
+fn a_thread_reports_the_lanes_it_opened_even_after_they_are_detached() {
+    use storage::lane_management::{
+        LaneAttachGuard, LaneManagementAction, LaneManagementActor, LaneManagementRequest,
+    };
+    let w = seeded_world(now_ns());
+    open_lane(&w, "t", "lane-t", "lane-root");
+    let lanes_of = |id: &str, thread: &str| {
+        let usage = w.read(|| ask_thread_usage(&w, id, thread)).data.unwrap();
+        (usage.lanes, usage.total)
+    };
+
+    let (lanes, total) = lanes_of("opened", "t");
+    assert_eq!(lanes.lanes, 1);
+    assert_eq!(lanes.total.totals.requests, 1);
+    assert_eq!(lanes.total.totals.recorded_cost_micro_usd, 500_000);
+    assert_eq!(
+        total.totals.requests, 4,
+        "the lane is not in the thread's own total"
+    );
+    assert_eq!(lanes_of("other", "other").0.lanes, 0);
+    assert_eq!(lanes_of("itself", "lane-t").0.lanes, 0);
+
+    w.store
+        .handle()
+        .apply_lane_management_transition(
+            LaneManagementRequest {
+                operation_id: "detach".into(),
+                lane_id: "lane-of-lane-t".into(),
+                expected_management_revision: 1,
+                action: LaneManagementAction::Detach,
+            },
+            LaneManagementActor::User,
+            Some(LaneAttachGuard {
+                pinned: false,
+                archived: false,
+            }),
+            2,
+        )
+        .unwrap();
+    let (lanes, _) = lanes_of("detached", "t");
+    assert_eq!(lanes.lanes, 1);
+    assert_eq!(lanes.total.totals.recorded_cost_micro_usd, 500_000);
+}
+
+// Given: thread `t` opened a lane that spent $0.50, and a person then closes it (the close
+//        that schedules its archive)
+// When: the usage of `t` is read before and after the close
+// Then: the closed lane's cost stays in what `t` opened
+#[test]
+fn a_closed_lane_keeps_its_cost_in_the_thread_that_opened_it() {
+    use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+    let w = seeded_world(now_ns());
+    open_lane(&w, "t", "lane-c", "lane-c-root");
+    let lanes_of = |id: &str| w.read(|| ask_thread_usage(&w, id, "t")).data.unwrap().lanes;
+    let before = lanes_of("before");
+    assert_eq!(before.lanes, 1);
+    assert_eq!(before.total.totals.recorded_cost_micro_usd, 500_000);
+
+    let writer = w.store.handle();
+    let context = writer.lane_close_context("lane-of-lane-c".into()).unwrap();
+    writer
+        .close_lane(CloseLane {
+            closer: LaneCloser::Human {
+                surface: "gui".into(),
+                client_id: None,
+            },
+            kind: LaneCloseKind::HumanClosed,
+            lane_id: context.lane_id,
+            ready_seq: None,
+            expected_management_revision: context.management_revision,
+            expected_request_revision: context.request_revision,
+            note: "done".into(),
+            verification_id: None,
+            at_ns: 3,
+        })
+        .unwrap();
+    assert!(
+        writer
+            .current_lane_close("lane-of-lane-c".into())
+            .unwrap()
+            .is_some(),
+        "the lane is closed"
+    );
+    assert_eq!(lanes_of("after"), before);
 }

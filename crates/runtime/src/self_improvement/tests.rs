@@ -106,6 +106,8 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("CacheRegression", TransientOrExternal),
         ("ToolArgumentsMalformed", TransientOrExternal),
         ("CompactionFailed", TransientOrExternal),
+        ("CompactionNothingToCompact", Ignored),
+        ("ContextPreflightExhausted", Ignored),
         ("LaneUncollectedCreationSuppressed", HarnessImprovement),
         ("LaneRestoreRetrySuppressed", TransientOrExternal),
         ("ContextCheckpointSaved", Ignored),
@@ -136,6 +138,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("UnexpectedModelSwitch", Ignored),
         ("lane_stall_changed", Ignored),
         ("lane_nudge_accepted", Ignored),
+        ("lane_input_accepted", Ignored),
         ("lane_closed", Ignored),
         ("future-code", Ignored),
     ];

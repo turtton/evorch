@@ -40,7 +40,7 @@ mod run_usage;
 mod thread_usage;
 mod usage;
 
-pub(crate) use thread_usage::{cost_hint, cost_text};
+pub(crate) use thread_usage::{cost_hint, cost_text, total_cost};
 
 pub const TODAY_REFRESH: Duration = Duration::from_secs(60);
 

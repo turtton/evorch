@@ -17,7 +17,7 @@ pub struct CompactionConfig {
     pub context_window_tokens: u64,
     /// モデル ID ごとのコンテキストウィンドウ上限トークン数。
     pub model_overrides: BTreeMap<String, u64>,
-    /// 圧縮せずに保持する直近トークン数。
+    /// 圧縮後に保持する直近トークン数の目標。安全な境界がなければ、これを下回る量しか保持しないことがある。
     pub keep_recent_tokens: u64,
     /// 圧縮後に再圧縮を抑制するターン数。
     pub cooldown_turns: u32,

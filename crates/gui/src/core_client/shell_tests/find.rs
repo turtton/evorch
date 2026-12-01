@@ -1040,40 +1040,32 @@ fn ctrl_f_is_left_to_a_terminal_that_has_the_keyboard() {
     );
 }
 
+#[cfg(target_os = "linux")]
 /// Serves the renderer until quiet, keeping the page input it was sent as (method, params).
 fn serve_page(
     screen: &mut Screen,
     renderer: &mut english_panes::Renderer,
     inputs: &mut Vec<(String, serde_json::Value)>,
 ) {
-    screen.serve(&mut |shared, action| {
-        if let Action::Feature(FeatureAction {
-            request:
-                FeatureRequest::Command(Command::Browser(
-                    workbench_protocol::namespaces::browser::BrowserCommand::RendererCdp {
-                        method,
-                        params,
-                        ..
-                    },
-                )),
-            ..
-        }) = &action
-            && method.starts_with("Input.")
-        {
-            inputs.push((method.clone(), params.clone()));
-        }
-        renderer.serve(shared, action);
-    });
+    screen.run_preview(renderer);
+    inputs.extend(
+        renderer
+            .inputs
+            .drain(..)
+            .filter(|(method, _)| method.starts_with("Input.")),
+    );
 }
 
 // Given: a preview page that the person clicked, so that it has the keyboard
 // When: Ctrl+F (and Cmd+F, as macOS reports it) is pressed
 // Then: the key reaches the page as a raw key press of F with the Ctrl (or Meta) bit, and the bar
 //       does not open; once the cursor is back in the composer the same key opens the bar
+#[cfg(target_os = "linux")]
 #[test]
 fn ctrl_f_is_left_to_a_preview_page_that_has_the_keyboard() {
     let mut screen = screen(SIZE);
     english_panes::open_the_report(&mut screen);
+    screen.browser_online(true);
     let mut renderer = english_panes::Renderer::default();
     let mut inputs = Vec::new();
     screen.harness.get_by_label("Open preview").click();

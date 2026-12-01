@@ -370,8 +370,9 @@ pub struct LaneLimit<'a> {
     /// What the limit left out anywhere below a kept row, by the row's thread: a folded
     /// row adds it to what its shown descendants roll up.
     pub omitted_below: HashMap<&'a str, Hidden>,
-    /// By the index in `rows` of the last row of a thread's subtree, the threads whose
-    /// lane controls follow it, innermost first.
+    /// By the index in `rows` of the last row of a thread's shown lanes (the thread's own
+    /// row when none is shown), the threads whose lane controls follow it, innermost first.
+    /// So the controls come before the thread's forks.
     pub controls: HashMap<usize, Vec<&'a str>>,
 }
 
@@ -386,9 +387,10 @@ fn subtree_end(rows: &[(ThreadRow<'_>, usize)], index: usize) -> usize {
             .count()
 }
 
-/// Puts the lanes of every thread in the order the sidebar lists them: the ones whose
-/// close stands (`closed`) after the others, each group newest first. Other children
-/// keep their places.
+/// Puts the lanes of every thread in the order the sidebar lists them: the lanes first, the
+/// ones whose close stands (`closed`) after the others, each group newest first; then the
+/// other children in their order. The lane controls follow the lanes, so they come before
+/// every fork.
 ///
 /// "Newest" is the thread's `updated_at`, the core's latest activity of the thread. The
 /// core does not report when the user or the lead last wrote to a lane.
@@ -415,13 +417,8 @@ pub fn order_lanes<'a>(
             let row = &subtree[0].0;
             (closed(row), std::cmp::Reverse(row.summary.updated_at.get()))
         });
-        let mut lanes = lanes.into_iter();
-        for subtree in subtrees {
-            let subtree = if is_lane(subtree) {
-                lanes.next().unwrap_or(subtree)
-            } else {
-                subtree
-            };
+        let others = subtrees.iter().copied().filter(|s| !is_lane(s));
+        for subtree in lanes.into_iter().chain(others) {
             out.push(subtree[0]);
             level(&subtree[1..], closed, out);
         }
@@ -450,6 +447,8 @@ pub fn limit_lanes<'a>(
             open: view(row.id()) != LaneView::Collapsed,
             depth: depth + 1,
         };
+        // Where the lanes shown end: the controls follow.
+        let mut lanes_end = lead + 1;
         let mut child = lead + 1;
         while child < end {
             let next = subtree_end(rows, child);
@@ -459,7 +458,9 @@ pub fn limit_lanes<'a>(
                     LaneView::Collapsed => false,
                     LaneView::Shown(limit) => group.total <= limit,
                 };
-                if !shown {
+                if shown {
+                    lanes_end = next;
+                } else {
                     group.omitted_lanes += 1;
                     for index in child..next {
                         dropped[index] = true;
@@ -476,7 +477,7 @@ pub fn limit_lanes<'a>(
         }
         if group.total > 0 {
             groups.insert(row.id(), group);
-            ends.push((lead, end));
+            ends.push((lead, lanes_end));
         }
     }
     let mut position = vec![None; rows.len()];
@@ -507,8 +508,8 @@ pub fn limit_lanes<'a>(
     }
     let mut controls: HashMap<usize, Vec<&'a str>> = HashMap::new();
     // A deeper thread starts later in tree order, so reading backwards gives innermost first.
-    for &(lead, end) in ends.iter().rev() {
-        if let Some(last) = (lead..end).rev().find_map(|index| position[index]) {
+    for &(lead, lanes_end) in ends.iter().rev() {
+        if let Some(last) = (lead..lanes_end).rev().find_map(|index| position[index]) {
             controls.entry(last).or_default().push(rows[lead].0.id());
         }
     }
@@ -587,6 +588,7 @@ mod tests {
             lead_thread: None,
             branch_origin: None,
             lane: false,
+            plan_progress: None,
             revision: Revision(1),
             updated_at: UnixMillis(updated),
         }
@@ -982,8 +984,27 @@ mod tests {
         let group = limited.groups["lead"];
         assert_eq!((group.total, group.omitted_lanes, group.open), (7, 2, true));
         assert_eq!(group.omitted.count, 2);
-        // The controls follow the last row of the lead's subtree.
-        assert_eq!(limited.controls[&(limited.rows.len() - 1)], ["lead"]);
+        // The controls follow the last lane shown, before the fork.
+        assert_eq!(limited.controls[&5], ["lead"]);
+    }
+
+    // Given: a lead whose fork is newer than its lanes
+    // When: the lanes are ordered and limited
+    // Then: the lanes come first and the fork after them, so the controls, which follow the
+    //       last lane shown, come before the fork; with the list collapsed they follow the lead
+    #[test]
+    fn the_lane_controls_come_before_a_fork_newer_than_the_lanes() {
+        let mut world = lead_with_lanes(3);
+        world.cache.threads.get_mut("fork").unwrap().updated_at = UnixMillis(9_999);
+        let tree = world.tree();
+        let ordered = order_lanes(&tree.main, |_| false);
+        assert_eq!(ids(&ordered), ["lead", "l3", "l2", "l1", "fork"]);
+        let page = limit_lanes(&ordered, |_| LaneView::Shown(2));
+        assert_eq!(ids(&page.rows), ["lead", "l3", "l2", "fork"]);
+        assert_eq!(page.controls[&2], ["lead"]);
+        let collapsed = limit_lanes(&ordered, |_| LaneView::Collapsed);
+        assert_eq!(ids(&collapsed.rows), ["lead", "fork"]);
+        assert_eq!(collapsed.controls[&0], ["lead"]);
     }
 
     // Given: a lead with seven lanes in each view

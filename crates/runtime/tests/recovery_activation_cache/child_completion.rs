@@ -18,7 +18,9 @@ pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
                 .clone();
             // The categories were reorganized after this capture; their transition is the
             // `category_schema` scenario's, so this one keeps the schema of the build under test.
-            if tool.name == "delegate" {
+            // The same holds for `wait`: its run_id / run_ids union schema is the
+            // `wait_liveness` scenario's.
+            if matches!(tool.name.as_str(), "delegate" | "wait") {
                 old.input_schema.clone_from(&tool.input_schema);
             }
             old
@@ -93,5 +95,5 @@ async fn planned_child_completion_description_change_is_tools_only_and_unchanged
 
 #[tokio::test]
 async fn non_handoff_child_completion_descriptions_preserve_history_and_reuse_prefix() {
-    wait_liveness::non_handoff_catalog(true).await;
+    wait_liveness::non_handoff_catalog(wait_liveness::Predecessor::ChildCompletion, false).await;
 }

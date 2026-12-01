@@ -35,7 +35,7 @@ mod quota;
 pub use quota::*;
 mod usage;
 pub use usage::{
-    GetLiveUsage, GetRunUsage, GetThreadUsage, LIVE_USAGE_MINUTES, LiveUsage,
+    GetLiveUsage, GetRunUsage, GetThreadUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
     MAX_QUOTA_WINDOW_USAGES, MAX_USAGE_CHANGED_RUNS, QuotaWindowUsage, RequestTiming, RootTiming,
     RunUsage, ThreadUsage, UsageChange, UsageValue,
 };

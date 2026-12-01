@@ -175,6 +175,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // compaction: every failure comes from the summary model, provider-side
         // compaction, or summary size limits; the structural summarizer cannot fail.
         COMPACTION_FAILED => TransientOrExternal,
+        // compaction: no safe cut or a context that cannot fit the window; the run's
+        // own terminal reason already reaches the run-error intake, so these are evidence only.
+        COMPACTION_NOTHING_TO_COMPACT | CONTEXT_PREFLIGHT_EXHAUSTED => Ignored,
         // run_context: successful checkpoint is routine telemetry.
         CONTEXT_CHECKPOINT_SAVED => Ignored,
         // sandbox/network/MCP: access decisions and scope policy, not internal faults.
@@ -189,7 +192,7 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // eval: a requested evaluation ended; its failures are the replays', not the harness's.
         EVALUATION_FINISHED => Ignored,
         // Lane ledger re-query hints are routine state notifications, not faults.
-        LANE_STALL_CHANGED | LANE_NUDGE_ACCEPTED | LANE_CLOSED => Ignored,
+        LANE_STALL_CHANGED | LANE_NUDGE_ACCEPTED | LANE_INPUT_ACCEPTED | LANE_CLOSED => Ignored,
         // budget_tracker: the lead kept opening lanes without collecting terminal
         // reports and the harness refused further creation; the guidance or
         // threshold may be at fault, so it is a harness improvement candidate.

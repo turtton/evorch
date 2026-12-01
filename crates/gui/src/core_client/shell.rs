@@ -89,6 +89,9 @@ pub enum Effect {
     PullRequestChip(super::features::pull_requests::PullRequestChipAction),
     /// A card shows the output of a shell job nobody asked the core for in this projection.
     ShellOutput(super::transcript_shell_output::TailKey),
+    /// A page card is in view in this frame: its picture is wanted. The newest wanted pages are
+    /// taken one at a time (see `features/browser/snapshot.rs`).
+    SnapshotCandidate(workbench_protocol::namespaces::artifacts::ArtifactRef),
     /// Edit or Restore pressed on a queued follow-up, or the failure of one dismissed, for the
     /// execution feature.
     Queue(super::features::execution::queued_input::Intent),
