@@ -21,7 +21,7 @@ use storage::thread_search::{
 };
 use storage::threads::{ThreadCursor, ThreadRow};
 
-use super::conversation::{ScanStats, Stream, guarded, guarded_text, scan_runs};
+use super::conversation::{ScanStats, Stream, guarded, guarded_text, is_plan_block, scan_runs};
 use super::cursor::{self, CursorError, Position, Resume};
 use super::normalize::UNTRUSTED_NOTE;
 use super::{
@@ -468,6 +468,9 @@ pub(super) fn run_with_limits(
                 }
                 let (_, candidate) = stream.pop().expect("peeked");
                 budget.charge(&candidate);
+                if is_plan_block(&candidate) {
+                    continue;
+                }
                 // Index text was redacted when extracted; redact again with
                 // this caller's redactor so a pattern cannot probe a secret.
                 let text = scope.redact(&candidate.text);

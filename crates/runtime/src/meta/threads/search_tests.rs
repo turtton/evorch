@@ -871,11 +871,18 @@ fn default_conversation_explicit_tools_and_position_dedup() {
         None,
         vec![
             user(vec![text("literal alpha beta")]),
-            assistant(vec![ContentBlock::ToolUse {
-                id: "c1".into(),
-                name: "shell".into(),
-                input: json!({"command": "explicit toolneedle"}),
-            }]),
+            assistant(vec![
+                ContentBlock::ToolUse {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    input: json!({"command": "explicit toolneedle"}),
+                },
+                ContentBlock::ToolUse {
+                    id: "c2".into(),
+                    name: "shell".into(),
+                    input: json!({"command": "second"}),
+                },
+            ]),
             user(vec![
                 ContentBlock::ToolResult {
                     tool_call_id: "c1".into(),
@@ -2144,11 +2151,18 @@ fn corpus_messages(run: u64) -> Vec<Message> {
     };
     vec![
         user(vec![text(&corpus_text(run, 0))]),
-        assistant(vec![ContentBlock::ToolUse {
-            id: "c1".into(),
-            name: "shell".into(),
-            input: json!({"command": corpus_text(run, 1)}),
-        }]),
+        assistant(vec![
+            ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "shell".into(),
+                input: json!({"command": corpus_text(run, 1)}),
+            },
+            ContentBlock::ToolUse {
+                id: "c2".into(),
+                name: "shell".into(),
+                input: json!({"command": "second"}),
+            },
+        ]),
         user(vec![result("c1", 2, false), result("c2", 3, true)]),
         assistant(vec![text(&corpus_text(run, 4))]),
     ]
@@ -2861,3 +2875,6 @@ fn archived_threads_leave_every_candidate_route_but_explicit_reads_still_work() 
     f.set_archived("sibling", false);
     assert!(everything().0.contains("sibling"));
 }
+
+#[path = "plan_io_tests.rs"]
+mod plan_io;
