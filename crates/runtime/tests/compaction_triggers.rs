@@ -44,7 +44,7 @@ fn runtime_with(
     for family in [
         "family-claude",
         "family-openai-reasoning",
-        "family-gpt5",
+        "family-gpt",
         "family-gemini",
         "family-kimi",
         "family-generic",

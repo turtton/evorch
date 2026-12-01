@@ -422,3 +422,9 @@ mock-openai と scripted model を使って、次を決定的にテストする�
 - role/category の再設計は対象外とし、妨げない。
 - モデルごとの system 全文の差し替えと、tool の引数 schema 内の説明の変更は含めない。
 - AGENTS.md の Cache correctness gate と Compatibility policy は変更しない。
+
+## 追補: モデル用指示 preset の比較
+
+共通 appendix に加え、chain entry の `preset` と binding 固有の `family_presets` を overlay で比較できる。予備候補や最終 Reviewer 向け entry を含む参照本文を pin の digest に含める。preset の参照だけを変えた差はモデル設定差ではない。provider の出力設定用 `preset` とは別である。
+
+run 開始時に本文を固定し、既存の role-chain 境界でのみ選び直す（ADR 0030 の追補）。checkpoint を明示モデルで replay する場合は保存済み System をそのまま使う。ツール説明と系統ごとのツール追記は引き続き run 開始時のものを使う。

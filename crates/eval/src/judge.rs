@@ -304,6 +304,7 @@ impl Judge {
             },
         ];
         let invocation = AgentInvocationContext {
+            model_system_destination: None,
             review_basis: None,
             btw: None,
             attempts: None,

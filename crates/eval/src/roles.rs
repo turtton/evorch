@@ -159,6 +159,7 @@ pub fn model_settings(config: &Config, address: &str) -> serde_json::Value {
         match value {
             serde_json::Value::Object(map) => {
                 map.remove("preset");
+                map.remove("family_presets");
                 map.values_mut().for_each(strip_presets);
             }
             serde_json::Value::Array(items) => items.iter_mut().for_each(strip_presets),
@@ -343,4 +344,33 @@ mod tests {
         assert_eq!(family_line("claude-sonnet"), "claude");
         assert_eq!(family_line(&family(&model("gpt-9.1-codex"), None)), "gpt");
     }
+}
+#[test]
+fn instruction_presets_are_not_model_settings_on_any_chain() {
+    let base = Config::load_standalone_text(
+        r#"
+            [agents.worker]
+            models = [{route = "work", reasoning_effort = "high"}]
+            review_models = [{route = "review"}]
+        "#,
+    )
+    .unwrap();
+    let mut preset = base.clone();
+    preset.agents.worker.base.models[0].preset = Some("work-entry".into());
+    preset.agents.worker.review_models[0].preset = Some("review-entry".into());
+    preset
+        .agents
+        .worker
+        .base
+        .family_presets
+        .insert("gpt".into(), "family".into());
+    assert_eq!(
+        model_settings(&base, "worker"),
+        model_settings(&preset, "worker")
+    );
+    preset.agents.worker.base.models[0].reasoning_effort = Some("low".into());
+    assert_ne!(
+        model_settings(&base, "worker"),
+        model_settings(&preset, "worker")
+    );
 }

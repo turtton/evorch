@@ -7,6 +7,7 @@ use event_bus::{Event, EventBus, FaultEvent, SkillDiagnosticKind};
 
 use crate::prompt::{
     AvailableAgent, CatalogBuildInput, PromptCompositionError, SystemPromptCatalog, build_catalog,
+    build_catalog_with_review_entries,
 };
 use crate::skill::{
     SkillDiagnostic, SkillRegistry, SkillScope, discover_with_builtin, repo_skill_dirs,
@@ -28,6 +29,7 @@ pub struct SourceSnapshot {
     pub registry: Arc<SkillRegistry>,
     /// 今回または直前に正常構築できた catalog。初期構築失敗なら None。
     pub catalog: Option<Arc<SystemPromptCatalog>>,
+    pub(crate) preset_error: Option<String>,
 }
 
 struct SourceState {
@@ -120,18 +122,31 @@ impl SkillCatalogSource {
     /// requested name when it fails, never here. Without `repo_root` the load
     /// stays an unknown skill.
     pub fn snapshot_for(&self, repo_root: Option<&Path>, repo_skills: bool) -> SourceSnapshot {
+        self.snapshot_for_config(repo_root, repo_skills, None, &[])
+    }
+
+    pub(crate) fn snapshot_for_config(
+        &self,
+        repo_root: Option<&Path>,
+        repo_skills: bool,
+        config: Option<&config::Config>,
+        review_entries: &[config::ChainEntryConfig],
+    ) -> SourceSnapshot {
         let (snapshot, diagnostics, error) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let registry = Arc::new(self.discover_for(repo_root, repo_skills));
-            let catalog = build_catalog(&CatalogBuildInput {
-                config: &self.config,
-                user_presets_dir: self.user_presets_dir.as_deref(),
-                available_agents: &self.available_agents,
-                available_skills: &registry.available_skills(),
-            });
+            let catalog = build_catalog_with_review_entries(
+                &CatalogBuildInput {
+                    config: config.unwrap_or(&self.config),
+                    user_presets_dir: self.user_presets_dir.as_deref(),
+                    available_agents: &self.available_agents,
+                    available_skills: &registry.available_skills(),
+                },
+                review_entries,
+            );
             let error = match catalog {
                 Ok(catalog) => {
                     state.catalog = Some(Arc::new(catalog));
@@ -150,6 +165,18 @@ impl SkillCatalogSource {
                 SourceSnapshot {
                     registry: Arc::clone(&state.registry),
                     catalog: state.catalog.clone(),
+                    preset_error: error
+                        .as_ref()
+                        .filter(|error| {
+                            config.is_some()
+                                || matches!(
+                                    error,
+                                    PromptCompositionError::PresetResolution(
+                                        config::ConfigError::InvalidField { .. }
+                                    )
+                                )
+                        })
+                        .map(ToString::to_string),
                 },
                 diagnostics,
                 error,

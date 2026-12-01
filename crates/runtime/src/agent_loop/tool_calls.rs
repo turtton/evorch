@@ -1834,7 +1834,7 @@ pub(crate) fn retain_backed_tools(specs: &mut Vec<ToolSpec>, artifact_pages: boo
 pub(crate) fn append_subagent_context_note(specs: &mut [ToolSpec], family: crate::ModelFamily) {
     if !matches!(
         family,
-        crate::ModelFamily::Gpt5 | crate::ModelFamily::OpenAiReasoning
+        crate::ModelFamily::Gpt | crate::ModelFamily::OpenAiReasoning
     ) {
         return;
     }
@@ -2205,10 +2205,7 @@ mod tests {
     // Then: subagent context note が含まれる
     #[test]
     fn delegate_specs_include_context_note_for_gpt_family() {
-        for family in [
-            crate::ModelFamily::Gpt5,
-            crate::ModelFamily::OpenAiReasoning,
-        ] {
+        for family in [crate::ModelFamily::Gpt, crate::ModelFamily::OpenAiReasoning] {
             let mut specs = standard_tool_specs();
             append_subagent_context_note(&mut specs, family);
 

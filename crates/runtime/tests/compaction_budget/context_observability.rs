@@ -255,6 +255,7 @@ async fn context_observation_uses_the_new_models_window_on_the_retried_request()
                 Ok(response)
             } else {
                 Err(runtime::RuntimeError::ModelSwitch {
+                    member: None,
                     selected: "new".into(),
                     resummarize: false,
                 })

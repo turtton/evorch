@@ -107,6 +107,7 @@ fn binding_table(binding: &RoleBindingConfig) -> Table {
     if let Some(preset) = &binding.preset {
         table.insert("preset", value(preset.as_str()));
     }
+    insert_family_presets(&mut table, &binding.family_presets);
     insert_generation(&mut table, &binding.generation);
     table
 }
@@ -117,8 +118,19 @@ fn category_table(binding: &CategoryBindingConfig) -> Table {
     if let Some(preset) = &binding.preset {
         table.insert("preset", value(preset.as_str()));
     }
+    insert_family_presets(&mut table, &binding.family_presets);
     insert_generation(&mut table, &binding.generation);
     table
+}
+
+fn insert_family_presets(table: &mut Table, presets: &std::collections::BTreeMap<String, String>) {
+    if !presets.is_empty() {
+        let mut inline = InlineTable::new();
+        for (family, preset) in presets {
+            inline.insert(family, preset.as_str().into());
+        }
+        table.insert("family_presets", value(inline));
+    }
 }
 
 /// チェーンを `models = [{ route = "...", reasoning_effort = "..." }]` の形で書く。空なら省略する。
@@ -132,6 +144,9 @@ fn insert_chain(table: &mut Table, key: &str, models: &[ChainEntryConfig]) {
         inline.insert("route", entry.route.as_str().into());
         if let Some(effort) = &entry.reasoning_effort {
             inline.insert("reasoning_effort", effort.as_str().into());
+        }
+        if let Some(preset) = &entry.preset {
+            inline.insert("preset", preset.as_str().into());
         }
         entries.push(inline);
     }

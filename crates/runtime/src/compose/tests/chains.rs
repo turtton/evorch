@@ -155,6 +155,7 @@ type Requests = Arc<Mutex<Vec<ChatRequest>>>;
 fn advisor_model(errors: Vec<Option<ProviderError>>) -> (RoutedModel, Vec<Requests>) {
     let (mut model, requests) = fixture(errors);
     model.agents.roles.advisor.models = vec![config::ChainEntryConfig {
+        preset: None,
         route: "oracle".into(),
         reasoning_effort: None,
     }];

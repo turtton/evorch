@@ -93,7 +93,30 @@ fn appendix_body<'a>(sources: &'a AgentPromptSources, preset: &str) -> &'a str {
 pub fn build_catalog(
     input: &CatalogBuildInput<'_>,
 ) -> Result<SystemPromptCatalog, PromptCompositionError> {
-    let sources = resolve_prompt_sources(input.config, input.user_presets_dir)?;
+    build_catalog_with_review_entries(input, &[])
+}
+
+pub(crate) fn build_catalog_with_review_entries(
+    input: &CatalogBuildInput<'_>,
+    review_entries: &[config::ChainEntryConfig],
+) -> Result<SystemPromptCatalog, PromptCompositionError> {
+    let mut sources = resolve_prompt_sources(input.config, input.user_presets_dir)?;
+    let dir = input.user_presets_dir.map(|dir| dir.join("presets"));
+    for (index, entry) in review_entries.iter().enumerate() {
+        if let Some(name) = &entry.preset
+            && !sources.appendices.contains_key(name)
+        {
+            let (text, origin) = config::PresetStore::resolve_with_origin(name, dir.as_deref())
+                .map_err(|error| config::ConfigError::InvalidField {
+                    path: format!("review_basis.models[{index}].preset"),
+                    message: error.to_string(),
+                })?;
+            if matches!(origin, config::PresetOrigin::User(_)) {
+                sources.user_overrides.insert(name.clone());
+            }
+            sources.appendices.insert(name.clone(), text);
+        }
+    }
     let mut builder = SystemPromptCatalog::builder();
     for (role, binding) in role_bindings(input.config) {
         let baseline_key = role.name().to_lowercase();
@@ -162,6 +185,7 @@ pub fn build_catalog(
     ));
     builder
         .triggers(triggers)
+        .model_preset_sources(sources.appendices, sources.user_overrides)
         .build()
         .map_err(PromptCompositionError::from)
 }

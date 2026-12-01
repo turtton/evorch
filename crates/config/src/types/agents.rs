@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
-use crate::agent_categories::{CATEGORIES, category_for_role};
+use crate::agent_categories::{CATEGORIES, CategoryId, category_for_role};
 
 /// ロール別のエージェントバインディング設定。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
@@ -19,6 +19,7 @@ pub struct AgentsConfig {
     /// worker ロールのバインディング。
     pub worker: WorkerBindingConfig,
     /// reviewer ロールのバインディング。
+    #[schemars(schema_with = "reviewer_binding_schema")]
     pub reviewer: CategorizedRoleBindingConfig,
     pub roles: AdditionalRoleBindings,
 }
@@ -219,7 +220,7 @@ pub const IMAGE_GENERATOR_ADDRESS: &str = "roles.image_generator";
 
 /// 設定上のアドレスと全 9 ロール、および agent として起動しない compactor と
 /// image_generator のバインディングを列挙する。
-fn role_bindings(agents: &AgentsConfig) -> [(&str, &RoleBindingConfig); 11] {
+pub(crate) fn role_bindings(agents: &AgentsConfig) -> [(&str, &RoleBindingConfig); 11] {
     [
         ("orchestrator", &agents.orchestrator),
         ("explorer", &agents.explorer),
@@ -246,10 +247,12 @@ pub struct AdditionalRoleBindings {
     pub evaluator: RoleBindingConfig,
     /// 要約 (compaction) にだけ使うチェーン。agent としては起動しない。
     /// `models` が空なら、実行中ロールのチェーンで要約する (ADR 0030)。
+    #[schemars(schema_with = "specialized_role_binding_schema")]
     pub compactor: RoleBindingConfig,
     /// 画像生成にだけ使うチェーン。agent としては起動しない (ADR 0038)。
     /// 候補はすべて `image_generation` のモデル。`models` が空なら画像生成は無効で、
     /// ロール名の route への暗黙のフォールバックはしない。
+    #[schemars(schema_with = "specialized_role_binding_schema")]
     pub image_generator: RoleBindingConfig,
 }
 
@@ -336,9 +339,16 @@ impl AgentsConfig {
             Some(found) => merge_generation(&binding.generation, &found.generation),
             None => binding.generation.clone(),
         };
+        let family_presets = match category {
+            None => binding.family_presets.clone(),
+            Some(_) => category_binding
+                .map(|found| found.family_presets.clone())
+                .unwrap_or_default(),
+        };
         Ok(ResolvedAgentBinding {
             models,
             preset,
+            family_presets,
             generation,
         })
     }
@@ -368,6 +378,10 @@ pub struct RoleBindingConfig {
     /// 使用するプリセット名。本文ではなく参照のみを記述する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// 現在の binding にのみ属する、モデル系統別の指示 preset。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(schema_with = "family_presets_schema")]
+    pub family_presets: BTreeMap<String, String>,
     /// 生成パラメータの上書き。
     pub generation: GenerationOverridesConfig,
 }
@@ -516,6 +530,10 @@ pub struct CategoryBindingConfig {
     /// 使用するプリセット名。省略時はロール側の指定に従う。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// 現在の binding にのみ属する、モデル系統別の指示 preset。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(schema_with = "family_presets_schema")]
+    pub family_presets: BTreeMap<String, String>,
     /// 生成パラメータの上書き。
     pub generation: GenerationOverridesConfig,
 }
@@ -539,6 +557,46 @@ pub struct ChainEntryConfig {
     /// この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// この経路プールに属するメンバー向けの指示 preset。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+}
+
+fn properties(schema: &mut schemars::Schema) -> &mut serde_json::Map<String, serde_json::Value> {
+    schema
+        .ensure_object()
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("binding schema has properties")
+}
+
+fn without_model_presets(
+    mut schema: schemars::Schema,
+    generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    let mut entry = ChainEntryConfig::json_schema(generator);
+    properties(&mut entry).remove("preset");
+    let binding = properties(&mut schema);
+    binding.remove("family_presets");
+    binding.get_mut("models").expect("binding has models")["items"] =
+        serde_json::to_value(entry).expect("chain entry schema serializes");
+    schema
+}
+
+fn specialized_role_binding_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    without_model_presets(RoleBindingConfig::json_schema(generator), generator)
+}
+
+fn reviewer_binding_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = CategorizedRoleBindingConfig::json_schema(generator);
+    let internal = without_model_presets(CategoryBindingConfig::json_schema(generator), generator);
+    let categories = properties(&mut schema)
+        .get_mut("categories")
+        .expect("Reviewer binding has categories");
+    categories["properties"] = serde_json::json!({
+        (CategoryId::ToolExecution.as_str()): internal,
+    });
+    schema
 }
 
 impl ChainEntryConfig {
@@ -546,7 +604,7 @@ impl ChainEntryConfig {
     pub fn route(route: impl Into<String>) -> Self {
         Self {
             route: route.into(),
-            reasoning_effort: None,
+            ..Self::default()
         }
     }
 
@@ -555,6 +613,7 @@ impl ChainEntryConfig {
         Self {
             route: route.into(),
             reasoning_effort: Some(reasoning_effort.into()),
+            ..Self::default()
         }
     }
 }
@@ -578,6 +637,9 @@ pub struct ResolvedAgentBinding {
     pub models: Vec<ChainEntryConfig>,
     /// 実際に使用するプリセット名 (未指定なら None)。
     pub preset: Option<String>,
+    /// 当該 binding にだけ属するモデル系統別の指示 preset。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub family_presets: BTreeMap<String, String>,
     /// マージ済みの生成パラメータ上書き。
     pub generation: GenerationOverridesConfig,
 }
@@ -587,6 +649,14 @@ impl ResolvedAgentBinding {
     pub fn head_route(&self) -> &str {
         self.models.first().map_or("", |entry| entry.route.as_str())
     }
+}
+
+fn family_presets_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "propertyNames": { "enum": crate::prompt_sources::FAMILY_NAMES },
+        "additionalProperties": { "type": "string" }
+    })
 }
 
 #[cfg(test)]

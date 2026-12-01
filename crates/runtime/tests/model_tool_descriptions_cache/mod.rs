@@ -725,7 +725,7 @@ async fn initial_family_is_intentionally_frozen_when_binding_changes_before_rest
     h.runtime.wait(run).await.unwrap();
     assert_eq!(
         saved(&h, run).tool_descriptions.unwrap().family,
-        runtime::ModelFamily::Gpt5
+        runtime::ModelFamily::Gpt
     );
     let mut current = recovery_activation_cache::settings(&h);
     current.providers.get_mut("fallback").unwrap().models =

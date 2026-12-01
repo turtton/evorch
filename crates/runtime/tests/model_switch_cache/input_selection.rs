@@ -64,6 +64,19 @@ async fn scenario(restart: bool) {
     );
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(directory.path().join(config::PROJECT_CONFIG_DIR)).unwrap();
+    let preset_dir = directory
+        .path()
+        .join(config::PROJECT_CONFIG_DIR)
+        .join("presets");
+    std::fs::create_dir_all(&preset_dir).unwrap();
+    let family_preset = preset_dir.join("explicit-model.md");
+    const ORIGINAL: &str = "The instruction selected for the initial explicit model.";
+    std::fs::write(&family_preset, ORIGINAL).unwrap();
+    std::fs::write(
+        preset_dir.join("role-default.md"),
+        "Only for a new run on Role default.",
+    )
+    .unwrap();
     std::fs::write(
         config::project_main_config_path(directory.path()),
         format!(
@@ -88,7 +101,8 @@ profile = "primary"
 [agents.worker.generation]
 max_tokens = 321
 [agents.worker]
-models = [{{ route = "primary" }}]
+models = [{{ route = "primary", preset = "role-default" }}]
+family_presets = {{ generic = "explicit-model" }}
 [compaction]
 context_window_tokens = 1000000
 threshold = 0.9
@@ -238,6 +252,7 @@ summarizer = "structural"
                 )
                 .unwrap();
             drop(runtime);
+            std::fs::write(&family_preset, "New build sees another generation.").unwrap();
             (runtime, events) = process();
             let db = storage::Database::open(&storage_config).unwrap();
             let proof = support::inherited_fixture_proof(&db, &storage.handle())
@@ -300,6 +315,12 @@ summarizer = "structural"
     }
     let requests = chat_requests(&mock);
     assert_eq!(requests.len(), choices.len() * 2);
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(ORIGINAL)
+    );
     assert!(
         observed.iter().all(|e| !matches!(
             e.kind,

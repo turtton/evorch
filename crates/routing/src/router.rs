@@ -19,6 +19,19 @@ pub struct ResolvedRoute {
     pub model_id: String,
 }
 
+/// Identity shared by runtime pins and model instruction selection.
+pub type MemberKey = (String, String);
+
+pub fn member_key(profile: &str, model: &str) -> MemberKey {
+    (profile.to_owned(), model.to_owned())
+}
+
+impl ResolvedRoute {
+    pub fn member_key(&self) -> MemberKey {
+        member_key(&self.profile, &self.model_id)
+    }
+}
+
 /// ルーティング設定・プロバイダプロファイル・モデルカタログを用いて
 /// ロールのチェーンを具体ルートへ解決します。
 #[derive(Clone)]
@@ -208,11 +221,10 @@ impl Router {
         let members = chain.members();
         let order: Vec<usize> = match affinity.pinned(session_id, chain.key()) {
             Some(pin) if !members.is_empty() => {
+                let key = member_key(&pin.profile, &pin.model);
                 let located = members
                     .get(pin.position)
-                    .filter(|member| {
-                        member.target.profile == pin.profile && member.target.model_id == pin.model
-                    })
+                    .filter(|member| member.target.member_key() == key)
                     .map(|_| pin.position)
                     .or_else(|| chain.position_of(&pin.profile, &pin.model));
                 match located {

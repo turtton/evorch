@@ -131,6 +131,7 @@ async fn restored_checkpoint_with_unknown_edit_interface_resummarizes_once() {
                     )
                     .await,
                 Err(RuntimeError::ModelSwitch {
+                    member: (!explicit).then(|| routing::member_key("local", "gpt-5.5")),
                     selected: "local/gpt-5.5".into(),
                     resummarize: true
                 })
@@ -206,6 +207,7 @@ async fn unknown_edit_history_uses_only_incompatible_tool_calls_as_switch_eviden
                 assert_eq!(
                     result,
                     Err(RuntimeError::ModelSwitch {
+                        member: Some(routing::member_key("local", "mock-model")),
                         selected: "local/mock-model".into(),
                         resummarize: true
                     })
@@ -728,6 +730,7 @@ async fn same_profile_same_family_fallback_still_resummarizes_when_edit_tools_ch
     assert_eq!(
         call(&model, "same-family").await,
         Err(RuntimeError::ModelSwitch {
+            member: Some(routing::member_key("local", "gpt-5.5")),
             selected: "local/gpt-5.5".into(),
             resummarize: true,
         }),
@@ -866,7 +869,7 @@ async fn planned_preview_matches_provider_wire_for_edit_patch_switchable_readonl
                     artifacts: false,
                     run_js: false,
                     run_js_settings: &Default::default(),
-                    family: crate::ModelFamily::Gpt5,
+                    family: crate::ModelFamily::Gpt,
                 },
             );
             let mut preview = crate::edit_tools::preview(

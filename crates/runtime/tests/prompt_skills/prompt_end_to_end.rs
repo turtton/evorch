@@ -234,7 +234,7 @@ fn user_family_overrides_are_selected_by_model_without_leaking_other_families() 
     let cases = [
         ("claude", "claude-opus-4-1"),
         ("openai-reasoning", "o3"),
-        ("gpt5", "gpt-5"),
+        ("gpt", "gpt-5"),
         ("gemini", "gemini-2.5-pro"),
         ("kimi", "kimi-k2"),
         ("generic", "totally-unknown-model"),
@@ -275,19 +275,19 @@ fn user_family_overrides_are_selected_by_model_without_leaking_other_families() 
 }
 
 /// 同梱の role×family preset 名と、その本文を一意に識別する見出し。
-const REVIEWER_GPT5_PRESET: &str = "role-reviewer-gpt5";
+const REVIEWER_GPT5_PRESET: &str = "role-reviewer-gpt";
 const REVIEWER_GPT5_HEADING: &str = "## 指摘の重要度";
 
 // Given: 同梱プリセットのみで production 経路から構築したカタログ
 // When: Reviewer / Worker を category・model を変えて system_prompt_sections_for する
-// Then: 同梱の role-reviewer-gpt5 は category なしの Reviewer × GPT-5 以降 (gpt-6.1-sol を含む)
+// Then: 同梱の role-reviewer-gpt は category なしの Reviewer × GPT-5 以降 (gpt-6.1-sol を含む)
 //       にだけ入り、それ以外 (category あり・別ロール・Claude・gpt-4o) には入らない
 #[test]
 fn bundled_reviewer_gpt5_preset_applies_only_to_plain_reviewer_on_gpt_family() {
     let user_dir = empty_user_dir();
     let config = bound_config();
     let sources = resolve_prompt_sources(&config, Some(user_dir.path())).unwrap();
-    let body = sources.role_family_sections[&("reviewer".to_owned(), "gpt5".to_owned())].clone();
+    let body = sources.role_family_sections[&("reviewer".to_owned(), "gpt".to_owned())].clone();
     assert!(body.starts_with(REVIEWER_GPT5_HEADING));
     let catalog = production_catalog(&config, &user_dir).unwrap();
 
@@ -326,7 +326,7 @@ fn bundled_reviewer_gpt5_preset_applies_only_to_plain_reviewer_on_gpt_family() {
     }
 }
 
-// Given: role-reviewer-gpt5 をユーザー上書きした設定ディレクトリ
+// Given: role-reviewer-gpt をユーザー上書きした設定ディレクトリ
 // When: 上書き前後のカタログで Reviewer / gpt-6.1-sol の各セクションを比較する
 // Then: RoleFamily 層だけが上書き本文に差し替わり、他の層は同一
 #[test]

@@ -65,6 +65,9 @@ pub struct RoutePinRecord {
 /// (`_invocation`)。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentInvocationContext {
+    /// System destination for this Agent request, not the router's next pin.
+    #[doc(hidden)]
+    pub model_system_destination: Option<routing::MemberKey>,
     /// モデル呼び出しを行う run の ID ([`crate::RunId`] の表示形式)。
     pub run_id: String,
     pub model_preference: Option<ModelPreference>,
@@ -97,6 +100,21 @@ pub struct RecoveryModelSnapshot {
 /// (routing profiles) がモデル解決に使う引数である。
 #[async_trait]
 pub trait AgentModel: Send + Sync {
+    #[doc(hidden)]
+    fn prompt_config(&self) -> Option<&config::Config> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn initial_prompt_selection(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+        _requires_tools: bool,
+    ) -> Result<Option<crate::InitialPromptSelection>, RuntimeError> {
+        Ok(None)
+    }
+
     /// Pure, fail-closed recovery check. No provider/tool calls or shared route mutation.
     ///
     /// Callers must load and publish any output-limit catalog needed to prove
@@ -696,6 +714,7 @@ mod tests {
         ];
 
         let invocation = AgentInvocationContext {
+            model_system_destination: None,
             review_basis: None,
             btw: None,
             attempts: None,

@@ -258,6 +258,7 @@ fn chain_view(models: &[ChainEntryConfig]) -> Vec<ChainEntry> {
         .map(|entry| ChainEntry {
             route: entry.route.clone(),
             reasoning_effort: entry.reasoning_effort.clone(),
+            preset: entry.preset.clone(),
         })
         .collect()
 }
@@ -267,6 +268,7 @@ fn role_value(binding: &RoleBindingConfig) -> BindingValue {
         models: chain_view(&binding.models),
         review_models: Vec::new(),
         preset: binding.preset.clone(),
+        family_presets: binding.family_presets.clone(),
         generation: generation_view(&binding.generation),
     }
 }
@@ -276,6 +278,7 @@ fn category_value(binding: &CategoryBindingConfig) -> BindingValue {
         models: chain_view(&binding.models),
         review_models: Vec::new(),
         preset: binding.preset.clone(),
+        family_presets: binding.family_presets.clone(),
         generation: generation_view(&binding.generation),
     }
 }
@@ -672,6 +675,7 @@ fn chain_of(models: &[ChainEntry], path: &str) -> Result<Vec<ChainEntryConfig>, 
             Ok(ChainEntryConfig {
                 route: route.to_owned(),
                 reasoning_effort: entry.reasoning_effort.clone(),
+                preset: entry.preset.clone(),
             })
         })
         .collect()
@@ -700,6 +704,7 @@ fn role_binding_of(value: &BindingValue, path: &str) -> Result<RoleBindingConfig
     Ok(RoleBindingConfig {
         models: chain_of(&value.models, &format!("{path}.models"))?,
         preset: value.preset.clone(),
+        family_presets: value.family_presets.clone(),
         generation: generation_of(&value.generation, &format!("{path}.generation"))?,
     })
 }
@@ -711,11 +716,13 @@ fn category_binding_of(
     let RoleBindingConfig {
         models,
         preset,
+        family_presets,
         generation,
     } = role_binding_of(value, path)?;
     Ok(CategoryBindingConfig {
         models,
         preset,
+        family_presets,
         generation,
     })
 }

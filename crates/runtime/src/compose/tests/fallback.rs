@@ -68,6 +68,7 @@ pub(super) fn fixture_with(
     } else {
         model.agents.worker.base.models = (0..candidates.len())
             .map(|index| config::ChainEntryConfig {
+                preset: None,
                 route: format!("route-{index}"),
                 reasoning_effort: efforts.get(index).copied().flatten().map(str::to_owned),
             })
@@ -333,6 +334,7 @@ async fn fallback_emits_from_to_on_streaming_and_nonstreaming_paths() {
         let mut rx = bus.subscribe();
         model.event_bus = Some(bus.clone());
         let invocation = AgentInvocationContext {
+            model_system_destination: None,
             review_basis: None,
             btw: None,
             attempts: None,
@@ -453,6 +455,7 @@ async fn explicit_preference_never_falls_back_on_timeout() {
     // Given
     let (model, requests) = fixture(vec![Some(ProviderError::Timeout), None]);
     let invocation = AgentInvocationContext {
+        model_system_destination: None,
         review_basis: None,
         btw: None,
         attempts: None,
@@ -483,6 +486,7 @@ async fn explicit_preference_never_falls_back_on_http_400() {
         None,
     ]);
     let invocation = AgentInvocationContext {
+        model_system_destination: None,
         review_basis: None,
         btw: None,
         attempts: None,
@@ -583,6 +587,7 @@ async fn failing_route_pool_falls_back_to_the_next_chain_entry() {
     };
     model.agents.worker.base.models = ["route-a", "route-b"]
         .map(|route| config::ChainEntryConfig {
+            preset: None,
             route: route.into(),
             reasoning_effort: None,
         })

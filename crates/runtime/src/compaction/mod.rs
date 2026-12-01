@@ -287,6 +287,7 @@ pub(crate) async fn compact_candidate(
             }
         });
     let invocation = crate::AgentInvocationContext {
+        model_system_destination: None,
         btw: None,
         attempts: None,
         turn: Some(state.turn.clone()),
@@ -572,16 +573,53 @@ pub(crate) async fn prepare_model_switch(
     state: &mut LoopState,
     selected: &str,
     resummarize: bool,
+    member: Option<routing::MemberKey>,
 ) -> Result<(), CompactionError> {
     let mut candidate = state.context.clone();
-    let preference = selected
-        .split_once('/')
+    let selecting_input = state
+        .input_selection_transition
+        .as_ref()
+        .is_some_and(|transition| !transition.prepared);
+    let mut destination = member;
+    if selecting_input && destination.is_none() && candidate.model_system.is_some() {
+        destination = state
+            .shared
+            .model
+            .initial_prompt_selection(
+                &crate::AgentInvocationContext {
+                    run_id: state.caller_run_id().to_string(),
+                    category: state.task.config.category.clone(),
+                    review_basis: state.task.config.review_basis.clone(),
+                    model_preference: state.channels.model_preference_rx.borrow().clone(),
+                    ..Default::default()
+                },
+                state.run_role(),
+                !state.tool_specs.is_empty(),
+            )
+            .map_err(|error| CompactionError::PrepareFailed(error.to_string()))?
+            .map(|actual| actual.target.member_key());
+    }
+    let preference = destination
+        .as_ref()
+        .map(|(profile, model)| (profile.as_str(), model.as_str()))
+        .or_else(|| selected.split_once('/'))
         .map(|(profile, model)| crate::ModelPreference {
             profile: profile.into(),
             model: Some(model.into()),
             reasoning_effort: None,
         });
+    if let (Some(frozen), Some(destination)) = (&mut candidate.model_system, destination) {
+        let result = if selecting_input {
+            frozen.accept_e1(destination)
+        } else if frozen.destination() != destination {
+            frozen.apply(&mut candidate.messages, destination)
+        } else {
+            Ok(())
+        };
+        result.map_err(|error| CompactionError::PrepareFailed(error.into()))?;
+    }
     let invocation = crate::AgentInvocationContext {
+        model_system_destination: None,
         btw: None,
         attempts: None,
         run_id: state.caller_run_id().to_string(),
@@ -592,7 +630,7 @@ pub(crate) async fn prepare_model_switch(
         // candidate. Resolve by that pin, not an interactive override.
         model_preference: if state.task.config.review_basis.is_some() {
             None
-        } else if state.input_selection_transition.is_some() {
+        } else if selecting_input {
             state.channels.model_preference_rx.borrow().clone()
         } else {
             preference

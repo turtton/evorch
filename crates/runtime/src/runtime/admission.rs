@@ -525,6 +525,7 @@ impl AgentRuntime {
                     }
             );
             let invocation = crate::AgentInvocationContext {
+                model_system_destination: None,
                 btw: None,
                 attempts: None,
                 turn: None,

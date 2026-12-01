@@ -653,7 +653,7 @@ fn prompts_with_baseline(baseline: &str) -> Arc<SystemPromptCatalog> {
     for family in [
         "family-claude",
         "family-openai-reasoning",
-        "family-gpt5",
+        "family-gpt",
         "family-gemini",
         "family-kimi",
         "family-generic",

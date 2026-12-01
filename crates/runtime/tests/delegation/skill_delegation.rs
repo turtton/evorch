@@ -43,7 +43,7 @@ fn complete_catalog() -> SystemPromptCatalog {
     for family in [
         "claude",
         "openai-reasoning",
-        "gpt5",
+        "gpt",
         "gemini",
         "kimi",
         "generic",

@@ -18,6 +18,7 @@ pub use assembly::{
 pub use catalog::{
     CatalogSection, SystemPromptCatalog, SystemPromptCatalogBuilder, SystemPromptCatalogError,
 };
+pub(crate) use composition::build_catalog_with_review_entries;
 pub use composition::{CatalogBuildInput, PromptCompositionError, build_catalog};
 pub use family::{ModelFamily, classify};
 pub use intent_gate_policy::{
@@ -29,3 +30,4 @@ pub use key_triggers::{
     AvailableAgent, AvailableSkill, TriggerSource, default_role_triggers, render_key_triggers,
     triggers_from_availability,
 };
+pub(crate) mod model_preset;

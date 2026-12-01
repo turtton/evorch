@@ -40,6 +40,7 @@ impl AgentModel for TextOnlyModel {
         }
         if messages.iter().any(carries_blob) {
             return Err(RuntimeError::ModelSwitch {
+                member: None,
                 selected: "fallback/text-model".into(),
                 resummarize: true,
             });

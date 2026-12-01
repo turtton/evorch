@@ -71,6 +71,7 @@ pub fn chain(routes: &[&str]) -> BindingValue {
         models: routes
             .iter()
             .map(|route| ChainEntry {
+                preset: None,
                 route: (*route).into(),
                 reasoning_effort: None,
             })

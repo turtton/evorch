@@ -106,6 +106,8 @@ pub enum RuntimeError {
         selected: String,
         /// 切り替え先が checkpoint の compaction ブロックを再送できず、要約し直しが必要か。
         resummarize: bool,
+        /// Structured destination for an actual chain member, not an explicit override.
+        member: Option<routing::MemberKey>,
     },
 
     /// Typed control result: prepare a replay boundary before sending.

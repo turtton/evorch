@@ -185,6 +185,7 @@ when focused local cache validation is needed.
   the new member, the re-summary or compaction prepared for it is that
   boundary's one history replacement, and later turns must preserve the new
   member's prefix.
+  A role-chain member transition may additionally re-select, only at the boundary of the first request to the new member, the model-dependent System sections fixed at run start (the family baseline and the model-specific preset). This exception does not permit changes to any other System content, tools, their order or descriptions, sent history, ToolResults, or the cache affinity key. Any required re-summary or compaction is the same single history replacement prepared at that boundary, and later requests must preserve the new prefix.
 - A verified planned core handoff to a different build may introduce a
   one-request tool-schema cache boundary only when that build changes the
   effective tool schemas or their order. Record the old/new build identities

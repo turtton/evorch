@@ -4,7 +4,7 @@
 //! 混入を、型へのデシリアライズより前に完全な config path 付きで拒否します。
 
 use crate::ConfigError;
-use crate::agent_categories::{categories_for_role, category_for_role};
+use crate::agent_categories::{CategoryId, categories_for_role, category_for_role};
 use crate::types::EditToolConfig;
 
 const RESTART_TARGET_KEYS: &[&str] = &["path", "argv", "result_suffix", "resolve_timeout_secs"];
@@ -88,7 +88,7 @@ const COOLDOWN_KEYS: &[&str] = &["quota_secs", "rate_limit_secs"];
 const FALLBACK_KEYS: &[&str] = &["max_retry_after_wait_secs"];
 const ROLE_PROFILE_KEYS: &[&str] = &["agents", "routing"];
 const ROUTE_CANDIDATE_KEYS: &[&str] = &["profile", "model", "auto"];
-const CHAIN_ENTRY_KEYS: &[&str] = &["route", "reasoning_effort"];
+const CHAIN_ENTRY_KEYS: &[&str] = &["route", "reasoning_effort", "preset"];
 const PANEL_KEYS: &[&str] = &["layout", "keybinds"];
 const DIAGNOSTICS_KEYS: &[&str] = &[
     "log_level",
@@ -206,12 +206,25 @@ const WORKER_BINDING_KEYS: &[&str] = &[
     "models",
     "review_models",
     "preset",
+    "family_presets",
     "generation",
     "categories",
 ];
-const WORKER_CATEGORY_KEYS: &[&str] = &["models", "review_models", "preset", "generation"];
-const ROLE_BINDING_KEYS: &[&str] = &["models", "preset", "generation", "categories"];
-const CATEGORY_BINDING_KEYS: &[&str] = &["models", "preset", "generation"];
+const WORKER_CATEGORY_KEYS: &[&str] = &[
+    "models",
+    "review_models",
+    "preset",
+    "family_presets",
+    "generation",
+];
+const ROLE_BINDING_KEYS: &[&str] = &[
+    "models",
+    "preset",
+    "family_presets",
+    "generation",
+    "categories",
+];
+const CATEGORY_BINDING_KEYS: &[&str] = &["models", "preset", "family_presets", "generation"];
 const GENERATION_KEYS: &[&str] = &["temperature", "max_tokens"];
 const CREDENTIAL_LIKE_KEYS: &[&str] = &[
     "api_key",
@@ -1083,6 +1096,10 @@ fn validate_role_bindings(
             },
         )?;
         validate_chain_entries(binding, &role_path, "models")?;
+        validate_family_presets(binding, &role_path)?;
+        if prefix != agents_path && matches!(role.as_str(), "compactor" | "image_generator") {
+            reject_model_presets(binding, &role_path)?;
+        }
         if worker {
             validate_chain_entries(binding, &role_path, "review_models")?;
         }
@@ -1099,6 +1116,38 @@ fn validate_role_bindings(
             role == "advisor"
         };
         validate_role_categories(binding, &role_path, categorized.then_some(role.as_str()))?;
+    }
+    Ok(())
+}
+
+fn reject_model_presets(binding: &toml::value::Table, path: &str) -> Result<(), ConfigError> {
+    let invalid = |field: &str| ConfigError::InvalidField {
+        path: format!("{path}.{field}"),
+        message: "this binding does not use model instruction presets".into(),
+    };
+    if binding.contains_key("family_presets") {
+        return Err(invalid("family_presets"));
+    }
+    if let Some(models) = binding.get("models").and_then(toml::Value::as_array)
+        && let Some(index) = models
+            .iter()
+            .position(|entry| entry.get("preset").is_some())
+    {
+        return Err(invalid(&format!("models[{index}].preset")));
+    }
+    Ok(())
+}
+
+fn validate_family_presets(binding: &toml::value::Table, path: &str) -> Result<(), ConfigError> {
+    if let Some(families) = binding
+        .get("family_presets")
+        .and_then(toml::Value::as_table)
+    {
+        check_keys(
+            families,
+            &format!("{path}.family_presets"),
+            crate::prompt_sources::FAMILY_NAMES,
+        )?;
     }
     Ok(())
 }
@@ -1149,6 +1198,10 @@ fn validate_role_categories(
             },
         )?;
         validate_chain_entries(category_binding, &category_path, "models")?;
+        validate_family_presets(category_binding, &category_path)?;
+        if role == "reviewer" && category == CategoryId::ToolExecution.as_str() {
+            reject_model_presets(category_binding, &category_path)?;
+        }
         if review {
             validate_chain_entries(category_binding, &category_path, "review_models")?;
         }

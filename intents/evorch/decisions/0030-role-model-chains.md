@@ -114,3 +114,13 @@ models = [
 - [features/context-engine](../features/context-engine/overview.md)
 
 > [ADR 0046](0046-development-roles-and-review-rounds.md) により一部改訂: 最終レビューのモデル候補は Reviewer 自身でなく、対象 Worker の binding にある対抗候補列から解決する。
+
+## 追補: モデル系統別の System 指示
+
+Run の開始時に、実際の invocation で解決したメンバーから family 基礎文とモデル用 preset を選ぶ。モデル用 preset は entry の `preset`、当該 binding の `family_presets`、同梱既定の順で一つだけ選ぶ。明示的な初回モデル指定は entry の指定を借りない。Reviewer base の同梱既定は `gpt`（GPT-5 以降）だけに適用する。
+
+開始時の全候補と全 6 系統の本文を、単一 System 内の置換範囲および適用済み宛先と共に保存する。固定表の上限は直列化後 131,072 バイト。共有 preset、category、Intent Gate、rules や skills などは切り替えない。routing は live のままで、既知宛先は固定済みの選択、未知宛先は固定済みの系統表を使う。
+
+実際のチェーンメンバーが変わる場合だけ、preflight と実送信前に照合し、送信前に二枠を選び直す。元の履歴を再要約または compact する必要があれば同じ境界で準備し、候補 System と replay 状態を一緒に確定する。pin は次に試す宛先であって、適用済みの証拠ではない。fork は固定表を継ぐが pin は継がない。固定表のない旧 run は選び直さずに継続する。
+
+E1 の往復、通常の compaction、Responses scope の変更、tools-only 境界は System の選び直しを許さない。ツール説明、ツールの順序、開始時系統に依存するツール追記と compaction 方針文、affinity key はこの追補によって変えない。

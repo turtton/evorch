@@ -116,6 +116,7 @@ pub(crate) async fn reclassify(model: &Arc<dyn AgentModel>, message: &str) -> Re
         }],
     };
     let invocation = AgentInvocationContext {
+        model_system_destination: None,
         review_basis: None,
         btw: None,
         attempts: None,

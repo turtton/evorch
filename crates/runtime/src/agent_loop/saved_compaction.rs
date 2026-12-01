@@ -11,7 +11,8 @@ impl LoopState {
     ) -> Self {
         let weak = Arc::downgrade(&runtime.shared);
         let project = runtime.shared.run_project(&config);
-        let mut shared = loop_shared(&weak, project.as_deref()).expect("runtime held");
+        let mut shared =
+            crate::runtime::loop_shared_for(&weak, project.as_deref(), None).expect("runtime held");
         shared.resolve_compaction().await;
         let image_model = shared
             .model
@@ -61,6 +62,7 @@ impl LoopState {
             restored.snapshot_revision,
         );
         context.provenance = restored.provenance;
+        context.model_system = restored.model_system;
         let mut state = Self::new(task, shared, channels, context, image_model, policy);
         state.continuity = restored.continuity;
         state.told_directories = *restored.allowed_directories;

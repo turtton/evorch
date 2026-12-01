@@ -23,4 +23,5 @@ pub use error::RoutingError;
 pub use failure::{FailureKind, is_transient, retry_after};
 pub use health::{Cooldown, ProviderHealth};
 pub use profile::ProviderProfile;
+pub use router::{MemberKey, member_key};
 pub use router::{ResolvedRoute, Router, pin};

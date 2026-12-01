@@ -95,6 +95,8 @@ pub struct ChainEntry {
     pub route: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 impl ChainEntry {
@@ -102,6 +104,9 @@ impl ChainEntry {
         check_line("chain.route", &self.route, MAX_NAME_BYTES, false)?;
         if let Some(effort) = &self.reasoning_effort {
             check_line("chain.reasoning_effort", effort, MAX_REFERENCE, false)?;
+        }
+        if let Some(preset) = &self.preset {
+            check_line("chain.preset", preset, MAX_REFERENCE, false)?;
         }
         Ok(())
     }
@@ -174,6 +179,8 @@ pub struct BindingValue {
     pub review_models: Vec<ChainEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub family_presets: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub generation: GenerationOverrides,
 }
@@ -192,6 +199,16 @@ impl BindingValue {
             .try_for_each(ChainEntry::validate)?;
         if let Some(preset) = &self.preset {
             check_line("binding.preset", preset, MAX_REFERENCE, false)?;
+        }
+        check_count("binding.family_presets", self.family_presets.len(), 6)?;
+        for (family, preset) in &self.family_presets {
+            if !matches!(
+                family.as_str(),
+                "claude" | "openai-reasoning" | "gpt" | "gemini" | "kimi" | "generic"
+            ) {
+                return Err(invalid("binding.family_presets", "unknown model family"));
+            }
+            check_line("binding.family_presets", preset, MAX_REFERENCE, false)?;
         }
         self.generation.validate()
     }
@@ -584,6 +601,7 @@ mod tests {
         assert!(control.validate().is_err());
         let mut chain = BindingValue {
             models: vec![ChainEntry {
+                preset: None,
                 route: "fast".into(),
                 reasoning_effort: None,
             }],

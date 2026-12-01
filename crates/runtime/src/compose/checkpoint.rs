@@ -91,7 +91,23 @@ impl RoutedModel {
                 role,
                 &self.existing_run_router(&invocation.run_id, !input.request.tools.is_empty()),
             )?;
-            let member = choice.chain.member(choice.position);
+            let next = choice.chain.member(choice.position);
+            let member = if invocation.model_system_destination.as_ref()
+                == Some(&next.target.member_key())
+                && next.target.member_key() != input.member_key()
+            {
+                // The next prompt is already prepared. Verify the actual
+                // recorded wire against its own chain entry, not the next pin.
+                let sent = input.member_key();
+                choice
+                    .chain
+                    .members()
+                    .iter()
+                    .find(|member| member.target.member_key() == sent)
+                    .ok_or_else(incompatible)?
+            } else {
+                next
+            };
             (
                 member.target.clone(),
                 binding.generation,

@@ -11,9 +11,10 @@ pub enum ModelFamily {
     /// OpenAI の reasoning 系 (o1 / o3 / o4)。
     OpenAiReasoning,
     /// OpenAI の GPT-5 以降 (`gpt-<N>`、N ≥ 5)。
-    ///
-    /// variant 名と `family-gpt5` キーは GPT-5 の導入時のまま維持している。
-    Gpt5,
+    // Frozen tool descriptions hash the serialized family. Keep the wire
+    // spelling for old snapshots; config and classification use `gpt`.
+    #[serde(rename = "Gpt5")]
+    Gpt,
     /// Google Gemini 系。
     Gemini,
     /// Moonshot Kimi 系。
@@ -23,6 +24,12 @@ pub enum ModelFamily {
 }
 
 impl ModelFamily {
+    pub(crate) fn config_key(&self) -> &'static str {
+        self.base_section_key()
+            .strip_prefix("family-")
+            .expect("family key prefix")
+    }
+
     /// ファミリに対応するプリセットの base section キー。
     ///
     /// [`ModelFamily::Unknown`] は汎用プリセット `family-generic` に対応する。
@@ -30,7 +37,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Claude => "family-claude",
             ModelFamily::OpenAiReasoning => "family-openai-reasoning",
-            ModelFamily::Gpt5 => "family-gpt5",
+            ModelFamily::Gpt => "family-gpt",
             ModelFamily::Gemini => "family-gemini",
             ModelFamily::Kimi => "family-kimi",
             ModelFamily::Unknown => "family-generic",
@@ -53,7 +60,7 @@ pub fn classify(model_id: &str) -> ModelFamily {
     if id.contains("claude") {
         ModelFamily::Claude
     } else if config::gpt_generation(&id).is_some_and(|generation| generation >= 5) {
-        ModelFamily::Gpt5
+        ModelFamily::Gpt
     } else if id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") {
         ModelFamily::OpenAiReasoning
     } else if id.contains("gemini") {
@@ -81,8 +88,8 @@ mod tests {
             ("o1-preview", ModelFamily::OpenAiReasoning),
             ("o3-mini", ModelFamily::OpenAiReasoning),
             ("o4-mini", ModelFamily::OpenAiReasoning),
-            ("gpt-5", ModelFamily::Gpt5),
-            ("gpt-5-codex", ModelFamily::Gpt5),
+            ("gpt-5", ModelFamily::Gpt),
+            ("gpt-5-codex", ModelFamily::Gpt),
             ("gemini-2.5-pro", ModelFamily::Gemini),
             ("GEMINI-2.0-flash", ModelFamily::Gemini),
             ("kimi-k2", ModelFamily::Kimi),
@@ -99,8 +106,8 @@ mod tests {
     #[test]
     fn classify_ignores_profile_prefix_in_composed_model_ids() {
         let cases = [
-            ("openai/gpt-5", ModelFamily::Gpt5),
-            ("openai/gpt-5-codex", ModelFamily::Gpt5),
+            ("openai/gpt-5", ModelFamily::Gpt),
+            ("openai/gpt-5-codex", ModelFamily::Gpt),
             ("openai/o3-mini", ModelFamily::OpenAiReasoning),
             ("cli-proxy-api/kimi-k3", ModelFamily::Kimi),
             ("google/gemini-2.5-pro", ModelFamily::Gemini),
@@ -114,7 +121,7 @@ mod tests {
 
     // Given: GPT-5 以降 (世代 N >= 5) の model id (gpt-6.x と将来世代、profile 接頭辞付きを含む)
     // When: classify する
-    // Then: 世代の小数点以下・サフィックス・大文字小文字によらず Gpt5 に分類される
+    // Then: 世代の小数点以下・サフィックス・大文字小文字によらず Gpt に分類される
     #[test]
     fn classify_maps_gpt_generation_five_and_later_to_gpt5() {
         let cases = [
@@ -133,7 +140,7 @@ mod tests {
         for model_id in cases {
             assert_eq!(
                 classify(model_id),
-                ModelFamily::Gpt5,
+                ModelFamily::Gpt,
                 "model_id = {model_id}"
             );
         }

@@ -295,7 +295,7 @@ mod tests {
             },
             &AgentInvocationContext::default(),
             Role::Worker,
-            ModelFamily::Gpt5,
+            ModelFamily::Gpt,
             &registry(),
         )
     }
@@ -315,7 +315,7 @@ mod tests {
                 &Routed { profile, model },
                 &AgentInvocationContext::default(),
                 Role::Worker,
-                ModelFamily::Gpt5,
+                ModelFamily::Gpt,
                 &registry(),
             )
             .unwrap();
@@ -330,7 +330,7 @@ mod tests {
         let decoded: FrozenToolDescriptions = serde_json::from_str(&encoded).unwrap();
         decoded.validate().unwrap();
         assert_eq!(decoded, empty);
-        assert_eq!(decoded.family, ModelFamily::Gpt5);
+        assert_eq!(decoded.family, ModelFamily::Gpt);
         assert!(decoded.descriptions.is_empty());
     }
     #[test]
@@ -405,7 +405,7 @@ mod tests {
             &model,
             &Default::default(),
             Role::Worker,
-            ModelFamily::Gpt5,
+            ModelFamily::Gpt,
             &["read".into()].into(),
         )
         .unwrap();

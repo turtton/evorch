@@ -183,7 +183,7 @@ mod tests {
                             artifacts: false,
                             run_js,
                             run_js_settings: &settings,
-                            family: crate::ModelFamily::Gpt5,
+                            family: crate::ModelFamily::Gpt,
                         },
                     )
                 };
@@ -261,7 +261,7 @@ mod tests {
                     artifacts: false,
                     run_js: true,
                     run_js_settings: &settings,
-                    family: crate::ModelFamily::Gpt5,
+                    family: crate::ModelFamily::Gpt,
                 },
             )
         };
@@ -326,7 +326,7 @@ mod tests {
                         visible_tool_specs(base.clone(), &policy, enabled, child, enabled);
                     retain_backed_tools(&mut legacy, enabled);
                     super::super::run_js_host::apply_run_js_specs(&mut legacy, enabled, &settings);
-                    append_subagent_context_note(&mut legacy, crate::ModelFamily::Gpt5);
+                    append_subagent_context_note(&mut legacy, crate::ModelFamily::Gpt);
                     assert_eq!(
                         compose(
                             base,
@@ -339,7 +339,7 @@ mod tests {
                                 artifacts: enabled,
                                 run_js: enabled,
                                 run_js_settings: &settings,
-                                family: crate::ModelFamily::Gpt5
+                                family: crate::ModelFamily::Gpt
                             }
                         ),
                         legacy
@@ -397,7 +397,7 @@ mod tests {
                         visible_tool_specs(live_specs.clone(), &policy, true, child, true);
                     retain_backed_tools(&mut legacy, true);
                     super::super::run_js_host::apply_run_js_specs(&mut legacy, enabled, &settings);
-                    append_subagent_context_note(&mut legacy, crate::ModelFamily::Gpt5);
+                    append_subagent_context_note(&mut legacy, crate::ModelFamily::Gpt);
                     let composed = compose(
                         preview.clone(),
                         &policy,
@@ -409,7 +409,7 @@ mod tests {
                             artifacts: true,
                             run_js: enabled,
                             run_js_settings: &settings,
-                            family: crate::ModelFamily::Gpt5,
+                            family: crate::ModelFamily::Gpt,
                         },
                     );
                     assert_eq!(composed, legacy);

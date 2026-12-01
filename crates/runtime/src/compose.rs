@@ -330,6 +330,7 @@ pub struct RoutedModel {
     cooldown_policy: config::CooldownConfig,
     health_by_run: Mutex<BTreeMap<String, RunHealth>>,
     agents: config::AgentsConfig,
+    prompt_config: Option<config::Config>,
     admission_routes: Vec<routing::ResolvedRoute>,
     /// フォールバックの一周で Retry-After を待つ上限。
     max_retry_after_wait: std::time::Duration,
@@ -397,6 +398,7 @@ impl RoutedModel {
             checkpoint_inputs: Mutex::default(),
             recovery_output_limits: Mutex::default(),
             agents,
+            prompt_config: None,
             admission_routes: Vec::new(),
             max_retry_after_wait: std::time::Duration::from_secs(
                 config::FallbackConfig::default().max_retry_after_wait_secs,
@@ -686,6 +688,24 @@ impl RoutedModel {
         role: Role,
         router: &routing::Router,
     ) -> Result<ResolvedInvocation, RuntimeError> {
+        self.resolve_invocation_in(
+            invocation,
+            role,
+            router,
+            &mut self
+                .affinity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn resolve_invocation_in(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        router: &routing::Router,
+        affinity: &mut SessionAffinity,
+    ) -> Result<ResolvedInvocation, RuntimeError> {
         if invocation.review_basis.is_some() && invocation.model_preference.is_some() {
             return Err(model_error(
                 "model preference cannot override a final-review chain",
@@ -739,24 +759,14 @@ impl RoutedModel {
                 }
             }
             None => {
-                let pinned_before = self
-                    .affinity
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                let pinned_before = affinity
                     .pinned(
                         &invocation.run_id,
                         &chain_key(role, invocation.category.as_deref()),
                     )
-                    .map(|pin| (pin.profile.clone(), pin.model.clone()));
-                let (binding, choice) = self.resolve_binding_in(
-                    &mut self
-                        .affinity
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    invocation,
-                    role,
-                    router,
-                )?;
+                    .map(|pin| routing::member_key(&pin.profile, &pin.model));
+                let (binding, choice) =
+                    self.resolve_binding_in(affinity, invocation, role, router)?;
                 let member = choice.chain.member(choice.position);
                 ResolvedInvocation {
                     route: member.target.clone(),
@@ -842,6 +852,7 @@ impl RoutedModel {
         route: &routing::ResolvedRoute,
         pinned_before: Option<&(String, String)>,
         messages: &[Message],
+        chain_member: bool,
     ) -> Option<bool> {
         if invocation.purpose != event_bus::RequestPurpose::Agent {
             return None;
@@ -877,10 +888,14 @@ impl RoutedModel {
             || incompatible_history
             || edit_switch
             || (carries_compaction && !self.providers[&route.profile].client.replays_compaction());
+        let target = route.member_key();
         let switching = edit_switch
-            || pinned_before.is_some_and(|(profile, model)| {
-                *profile != route.profile || *model != route.model_id
-            });
+            || pinned_before.is_some_and(|pin| *pin != target)
+            || (chain_member
+                && invocation
+                    .model_system_destination
+                    .as_ref()
+                    .is_some_and(|applied| *applied != target));
         (resummarize || switching).then_some(resummarize)
     }
 
@@ -1015,9 +1030,14 @@ impl RoutedModel {
                     "candidate cannot preserve tool calling",
                 ));
             }
-            if let Some(resummarize) =
-                self.switch_requirement(invocation, role, &route, pinned_before.as_ref(), messages)
-            {
+            if let Some(resummarize) = self.switch_requirement(
+                invocation,
+                role,
+                &route,
+                pinned_before.as_ref(),
+                messages,
+                chain.is_some(),
+            ) {
                 if let (Some(chain), Some(position)) = (chain.as_ref(), position) {
                     routing::pin(
                         &mut self
@@ -1032,6 +1052,7 @@ impl RoutedModel {
                 return Err(RuntimeError::ModelSwitch {
                     selected: format!("{}/{}", route.profile, route.model_id),
                     resummarize,
+                    member: chain.as_ref().map(|_| route.member_key()),
                 });
             }
             let accepts_images = self
@@ -1256,6 +1277,60 @@ struct FallbackAttempt<'a> {
 
 #[async_trait]
 impl AgentModel for RoutedModel {
+    fn prompt_config(&self) -> Option<&config::Config> {
+        self.prompt_config.as_ref()
+    }
+
+    fn initial_prompt_selection(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        requires_tools: bool,
+    ) -> Result<Option<crate::InitialPromptSelection>, RuntimeError> {
+        let router = self.existing_run_router(&invocation.run_id, requires_tools);
+        let mut affinity = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let resolved = self.resolve_invocation_in(invocation, role, &router, &mut affinity)?;
+        let binding = self.binding_for_invocation(
+            role,
+            invocation.category.as_deref(),
+            invocation.review_basis.as_ref(),
+        )?;
+        let all = self.router.chain(
+            chain_key(role, invocation.category.as_deref()),
+            &binding.models,
+        );
+        // An explicit model can start without a route for the role default.
+        let members = match all {
+            Ok(chain) => chain.members().to_vec(),
+            Err(_)
+                if invocation.model_preference.is_some()
+                    && binding.models.iter().all(|entry| entry.preset.is_none()) =>
+            {
+                Vec::new()
+            }
+            Err(error) => {
+                return Err(route_resolution_error(
+                    error,
+                    role,
+                    invocation.category.as_deref(),
+                    &binding.models,
+                ));
+            }
+        };
+        Ok(Some(crate::InitialPromptSelection {
+            target: resolved.route,
+            member: resolved
+                .chain
+                .map(|choice| choice.chain.member(choice.position).clone()),
+            members,
+            binding,
+        }))
+    }
+
     fn validate_checkpoint_compatibility(
         &self,
         invocation: &AgentInvocationContext,
@@ -1624,7 +1699,9 @@ impl AgentModel for RoutedModel {
             &resolved.route,
             resolved.pinned_before.as_ref(),
             messages,
+            resolved.chain.is_some(),
         ) {
+            let member = resolved.chain.as_ref().map(|_| resolved.route.member_key());
             if let Some(choice) = resolved.chain {
                 routing::pin(
                     &mut self
@@ -1639,6 +1716,7 @@ impl AgentModel for RoutedModel {
             return Err(RuntimeError::ModelSwitch {
                 selected: format!("{}/{}", resolved.route.profile, resolved.route.model_id),
                 resummarize,
+                member,
             });
         }
         let scope = self.resolve_replay_scope(invocation, role, tools).await?;
@@ -2104,6 +2182,7 @@ pub fn compose_routed_model(
         std::time::Duration::from_secs(config.routing.fallback.max_retry_after_wait_secs);
     model.configured_windows = configured_windows(config);
     model.provider_configs = config.providers.clone();
+    model.prompt_config = Some(config.clone());
     model.model_presets = config.model_presets.clone();
     model.metadata_catalog_dir = model_catalog_dir;
     model.event_bus = event_bus;
