@@ -1,5 +1,6 @@
 //! Quota state and footer rendering, isolated from Live/scoped usage (E4 PR3).
 use super::{FeatureContext, FeatureReply, Pending, Visibility};
+use crate::panes::quota_footer::remaining_fill;
 use crate::panes::usage_widgets::section;
 use crate::theme::{
     text::muted,
@@ -100,25 +101,12 @@ const SERVICES: [(wire::QuotaProvider, &str); 6] = [
     (wire::QuotaProvider::OpencodeGo, "OpenCode Go"),
     (wire::QuotaProvider::Neuralwatt, "Neuralwatt"),
 ];
-const HEALTHY_PERCENT: f64 = 50.0;
-const LOW_PERCENT: f64 = 20.0;
 
 fn service_name(provider: wire::QuotaProvider) -> &'static str {
     SERVICES
         .iter()
         .find(|(p, _)| *p == provider)
         .map_or("Quota", |(_, name)| name)
-}
-
-/// Bar colour by the remaining share; the percentage stays in the tooltip and accessible value.
-fn remaining_fill(remaining_percent: f64) -> egui::Color32 {
-    if remaining_percent > HEALTHY_PERCENT {
-        palette().SUCCESS
-    } else if remaining_percent >= LOW_PERCENT {
-        palette().WARNING_FG
-    } else {
-        palette().ERROR_FG
-    }
 }
 
 /// One entry per service: its selected profile's windows as bars. A service with several
@@ -875,21 +863,6 @@ mod tests {
     }
 
     #[test]
-    fn bar_fill_tracks_remaining_quota_thresholds() {
-        let p = palette();
-        for (remaining, expected) in [
-            (100.0, p.SUCCESS),
-            (50.1, p.SUCCESS),
-            (50.0, p.WARNING_FG),
-            (20.0, p.WARNING_FG),
-            (19.9, p.ERROR_FG),
-            (0.0, p.ERROR_FG),
-        ] {
-            assert_eq!(remaining_fill(remaining), expected, "{remaining}%");
-        }
-    }
-
-    #[test]
     fn reset_discards_replies_from_the_previous_connection() {
         use super::super::{DiagnosticsFeature, Feature};
         let mut feature = DiagnosticsFeature::default();
@@ -916,7 +889,8 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_uses_only_fixed_issue_text() {
+    fn tooltip_names_the_issue_in_fixed_text_and_never_the_http_status() {
+        // Given: every issue code, the HTTP one carrying the status the core saw
         for code in [
             wire::QuotaIssueCode::Credentials,
             wire::QuotaIssueCode::ReauthenticationRequired,
@@ -933,10 +907,12 @@ mod tests {
                 windows: vec![],
                 issue: Some(wire::QuotaIssue {
                     code,
-                    http_status: None,
+                    http_status: (code == wire::QuotaIssueCode::Http).then_some(503),
                 }),
             };
-            assert!(tooltip(&q).contains(issue_text(code)));
+            let text = tooltip(&q);
+            assert!(text.contains(issue_text(code)), "{code:?}: {text}");
+            assert!(!text.contains("503"), "{code:?}: {text}");
         }
     }
 }
