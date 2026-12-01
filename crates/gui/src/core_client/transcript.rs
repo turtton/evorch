@@ -76,8 +76,11 @@ fn thread_rows<'a>(
     prefix.iter().copied().chain(own)
 }
 
+/// Whether the cut has something of the thread on screen: a row, a running tool, or the
+/// reply that is being composed (a preview is what the person is reading until its commit).
 pub(super) fn has_thread_rows(cache: &Cache, thread: &ThreadId) -> bool {
     rows_match(cache, thread, &branching::inheritance(cache, thread), drawn)
+        || !composing::shown(cache, Scope::Thread(thread)).is_empty()
 }
 
 fn rows_match(

@@ -122,6 +122,13 @@ pub struct State {
     /// A snapshot of this many threads and runs, paged by the limit each query asks for
     /// (the subscribe returns the first 50), instead of the fixed pages above.
     pub sized_snapshot: Option<(usize, usize)>,
+    /// Name the items of a sized snapshot alike in every cut, so that a thread stays the
+    /// same one across cuts and a window can keep it selected.
+    pub stable_item_ids: bool,
+    /// Items and bytes of a sized snapshot the core has put on the wire, pages and the
+    /// subscribe's first page together.
+    pub served_items: usize,
+    pub served_bytes: usize,
     /// Answer a committed-history read with one message.
     pub answer_history: bool,
     pub items_per_page: usize,
@@ -221,6 +228,9 @@ impl FakeCore {
                 hold_snapshot_page: false,
                 snapshot_continuations: 0,
                 sized_snapshot: None,
+                stable_item_ids: false,
+                served_items: 0,
+                served_bytes: 0,
                 answer_history: false,
                 items_per_page: 0,
                 park_snapshot_pages: false,
@@ -365,6 +375,7 @@ impl FakeCore {
         let connections = self.shared.connections.lock().unwrap();
         for page in parked {
             let result = snapshot_page(self.epoch, &self.state(), &page.query);
+            count_served(&mut self.state(), &result);
             let frame = ServerFrame::Reply(ReplyEnvelope {
                 request_id: page.request_id,
                 result,
@@ -518,6 +529,20 @@ fn snapshot_name(ordinal: usize) -> String {
     format!("snap-{ordinal}")
 }
 
+/// What a sized snapshot's page put on the wire, for [`State::served_items`] and bytes.
+fn count_served(state: &mut State, reply: &ReplyResult) {
+    if state.sized_snapshot.is_none() {
+        return;
+    }
+    if let ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+        workbench_protocol::namespaces::ProjectionReply::Snapshot(page),
+    ))) = reply
+    {
+        state.served_items += page.page.items.len();
+        state.served_bytes += serde_json::to_vec(&page.page.items).map_or(0, |v| v.len());
+    }
+}
+
 /// The page a snapshot query asks for: `page-N` of the cut it names.
 fn snapshot_page(
     epoch: u64,
@@ -538,7 +563,11 @@ fn snapshot_page(
                 snapshot_id: query.snapshot_id.clone(),
                 high_water: cursor(epoch, state.snapshot_sequence),
                 page: sized_page(
-                    query.snapshot_id.as_str(),
+                    if state.stable_item_ids {
+                        "snap"
+                    } else {
+                        query.snapshot_id.as_str()
+                    },
                     sized,
                     offset,
                     query.page.limit as usize,
@@ -619,7 +648,11 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
         }
         RequestBody::Query(Query::Projection(
             workbench_protocol::namespaces::projection::ProjectionQuery::ReadSnapshot(query),
-        )) => Reaction::Reply(snapshot_page(shared.epoch, &state, query)),
+        )) => {
+            let reply = snapshot_page(shared.epoch, &state, query);
+            count_served(&mut state, &reply);
+            Reaction::Reply(reply)
+        }
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::OperationStatus { .. }))
             if state.hold_operation_status =>
         {
@@ -641,13 +674,25 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
             state.started.push((conn, sid.clone()));
             let continues = state.hold_snapshot_page || state.snapshot_continuations > 0;
             let snapshot = snapshot_name(state.subscribes.len());
+            let items_name = if state.stable_item_ids {
+                "snap".to_owned()
+            } else {
+                snapshot.clone()
+            };
+            if let Some(sized) = state.sized_snapshot
+                && !replay
+            {
+                let first = sized_page(&items_name, sized, 0, 50);
+                state.served_items += first.items.len();
+                state.served_bytes += serde_json::to_vec(&first.items).map_or(0, |v| v.len());
+            }
             Reaction::Reply(ReplyResult::Success(ReplyPayload::SubscriptionStarted(
                 SubscriptionStarted {
                     subscription_id: sid,
                     snapshot_id: (!replay).then(|| SnapshotId::new(snapshot.as_str()).unwrap()),
                     high_water: cursor(shared.epoch, state.snapshot_sequence),
                     initial_page: (!replay).then(|| match state.sized_snapshot {
-                        Some(sized) => sized_page(&snapshot, sized, 0, 50),
+                        Some(sized) => sized_page(&items_name, sized, 0, 50),
                         None => workbench_protocol::views::Page {
                             items: (0..state.items_per_page)
                                 .map(|item| {
@@ -673,7 +718,7 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 "run": "run-1",
                 "index": "1",
                 "role": "assistant",
-                "content": {"type": "inline", "payload": {"text": "the newest reply"}},
+                "content": {"type": "inline", "payload": {"text": format!("The newest reply of cut {}", state.subscribes.len())}},
             }))
             .unwrap();
             Reaction::Reply(ReplyResult::Success(ReplyPayload::Query(

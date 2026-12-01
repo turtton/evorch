@@ -436,6 +436,39 @@ fn a_reply_being_composed_stays_in_the_held_view_and_is_not_carried_into_the_new
 }
 
 #[test]
+fn a_reply_being_composed_alone_holds_the_transcript_during_refresh() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(&screen, "thr-1", vec![], false, None);
+    screen.shared.lock().unwrap().cache.composing.replace(
+        ThreadId::new("thr-1").unwrap(),
+        RunId::new("run-1").unwrap(),
+        Some("half a reply".into()),
+    );
+    screen.settle();
+    assert!(shows(&screen, "Composing…"));
+
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(
+        shows(&screen, "Composing…"),
+        "with no row yet, the preview is what is held until the first page is in"
+    );
+
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", "Reply after the preview")],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, "Reply after the preview"));
+    assert!(
+        !shows(&screen, "Composing…"),
+        "nothing of the old cut is carried over"
+    );
+}
+#[test]
 fn a_running_tool_card_alone_holds_the_transcript_during_refresh() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     page(&screen, "thr-1", vec![], false, None);

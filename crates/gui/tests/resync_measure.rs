@@ -3,6 +3,9 @@
 //!
 //! `cargo nextest run -p gui --test resync_measure --run-ignored only --no-capture`
 //!
+//! The time until the person sees the new cut is measured with the window drawn, in
+//! `core_client::shell_tests::resync_visible`.
+//!
 //! A fake core on a real Unix socket serves a snapshot of the sizes asked for; the wire
 //! (connections, handshakes, `ReadSnapshot` queries) is counted on the core's side.
 #![cfg(target_os = "linux")]
@@ -224,18 +227,6 @@ fn report(name: &str, mut samples: Vec<f64>) {
     );
 }
 
-/// The size of a sized snapshot as the wire carries it: its items, and what they weigh.
-fn describe(threads: usize, runs: usize) -> (usize, usize) {
-    let bytes = (0..threads + runs)
-        .map(|index| {
-            serde_json::to_vec(&sized_item("snap-1", index, threads))
-                .unwrap()
-                .len()
-        })
-        .sum();
-    (threads + runs, bytes)
-}
-
 /// Round trips of one snapshot read of 15,050 small items (50 in the first page).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "measurement"]
@@ -249,10 +240,14 @@ async fn round_trips_of_a_large_snapshot() {
     let gui = Gui::start(world.launcher());
     gui.until(|s| s.connected && s.cache.threads.len() == 328 && s.cache.runs.len() == 14_722)
         .await;
-    let (items, bytes) = describe(328, 14_722);
-    let (queries, subscribes) = {
+    let (items, bytes, queries, subscribes) = {
         let state = core.state();
-        (read_snapshot_queries(&state), state.subscribes.len())
+        (
+            state.served_items,
+            state.served_bytes,
+            read_snapshot_queries(&state),
+            state.subscribes.len(),
+        )
     };
     println!(
         "MEASURE round_trips: items={items} bytes={bytes} read_snapshot_queries={queries} subscribes={subscribes}"
@@ -313,64 +308,4 @@ async fn false_disconnects_while_the_snapshot_is_paged() {
         "MEASURE false_disconnect: episodes={EPISODES} extra_connections={extra_connections} gui_loss_episodes={loss_episodes} core_starts={starts} mixed_cut_episodes={incomplete}"
     );
     report("first_terminal_to_install(2 terminals)", to_install);
-}
-
-/// 20 episodes of a terminal in a running session of the size the incident had (328 threads,
-/// 7,500 runs): terminal pushed, new session installed, the selected thread's first
-/// history page in the new cut.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measurement"]
-async fn terminal_to_install_and_history() {
-    const EPISODES: usize = 20;
-    let world = world();
-    let core = world.core();
-    {
-        let mut state = core.state();
-        state.sized_snapshot = Some((328, 7_500));
-        state.answer_history = true;
-    }
-    let gui = Gui::start(world.launcher());
-    gui.until(|s| s.connected && s.cache.runs.len() == 7_500)
-        .await;
-    let thread = workbench_protocol::ids::ThreadId::new("selected").unwrap();
-    let (mut install, mut history) = (Vec::new(), Vec::new());
-    for _ in 0..EPISODES {
-        let before = gui.shared.lock().unwrap().projection;
-        let queries_before = read_snapshot_queries(&core.state());
-        let subscribes_before = core.state().subscribes.len();
-        let started = Instant::now();
-        core.push(terminal(
-            workbench_protocol::events::ResyncReason::EpochChanged,
-        ));
-        gui.until(|s| s.projection > before).await;
-        let installed = started.elapsed();
-        gui.actions
-            .send(Action::History(thread.clone(), None, false))
-            .await
-            .unwrap();
-        gui.until(|s| s.cache.history.contains_key("selected"))
-            .await;
-        let shown = started.elapsed();
-        install.push(ms(installed));
-        history.push(ms(shown));
-        assert_eq!(core.state().subscribes.len(), subscribes_before + 1);
-        let _ = queries_before;
-    }
-    let (items, bytes) = describe(328, 7_500);
-    let pages = read_snapshot_queries(&core.state());
-    println!(
-        "MEASURE snapshot: items={items} bytes={bytes} read_snapshot_queries_total={pages} episodes={} (per snapshot: {} pages incl. the subscribe's)",
-        EPISODES + 1,
-        pages / (EPISODES + 1) + 1
-    );
-    let handshakes = core.state().handshakes;
-    println!(
-        "MEASURE connections: handshakes={handshakes} starts={} loss_lines={}",
-        world.starts(),
-        gui.log.count("lost the connection to the core")
-    );
-    report("terminal_to_install", install);
-    report("terminal_to_history_in_new_cut", history);
-    gui.stop().await;
-    core.stop();
 }

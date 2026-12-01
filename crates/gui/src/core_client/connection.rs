@@ -479,7 +479,27 @@ pub async fn serve(
                 Some(opened) => Ok(opened),
                 None => {
                     launch_progress::note(&shared, &ctx, LaunchProgress::reading_state);
-                    open_session(&client).await
+                    resyncs.started();
+                    // While a cut that is being replaced is still on screen, what is done
+                    // on it is refused (and the input kept) for the whole read, pages
+                    // included; Reconnect and Shutdown are still heard.
+                    match open_refusing(&client, resyncs.active(), &mut actions, &shared, &ctx)
+                        .await
+                    {
+                        Opening::Done(opened) => opened,
+                        Opening::Reconnect => {
+                            resyncs.left();
+                            reconnect_requested = true;
+                            break 'session;
+                        }
+                        Opening::Stop => {
+                            resyncs.left();
+                            data.stop(&shared, &ctx).await;
+                            discard_unused(&client, &shared).await;
+                            release_own(&client, &shared).await;
+                            return;
+                        }
+                    }
                 }
             };
             // A cut that could not be completed, or a subscription the core ended with
@@ -538,6 +558,7 @@ pub async fn serve(
                         OpenFailed::Ended(..) => unreachable!(),
                     };
                     tracing::warn!(stage, %error, "could not rebuild the core session");
+                    resyncs.failed();
                     auto.connect_only();
                     update(&shared, &ctx, |s| {
                         s.disconnect();
@@ -606,7 +627,9 @@ pub async fn serve(
                     event = stream.next() => {
                         let Some(event) = event else { break };
                         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
-                        if let UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) = &event.event {
+                        if let UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) = &event.event
+                            && stands(&client, &shared)
+                        {
                             // Not delivered: the cut on screen (its live tools and what the
                             // model was writing included) stays as it was until the new one
                             // is complete, and the session is read again on this connection.
@@ -630,7 +653,9 @@ pub async fn serve(
                                 tracing::info!(stage = "session", ended_by = %ending, "the core ended the subscription; reading the session again");
                                 ended_by = Some(ending);
                             }
-                            resync = !orderly;
+                            // A restart that was announced, or a connection that is gone,
+                            // is not read again here: the loss below tells which it was.
+                            resync = !orderly && stands(&client, &shared);
                             break;
                         }
                     }
@@ -984,6 +1009,39 @@ enum OpenFailed {
     Resync(Cause, Read),
 }
 
+/// How [`open_refusing`] ended.
+enum Opening {
+    Done(Result<Opened, OpenFailed>),
+    Reconnect,
+    Stop,
+}
+
+/// [`open_session`], answering the window's actions meanwhile when `refusing`: a cut that
+/// is being replaced is still on screen, and nothing may be sent on its authority (an
+/// answer, an approval, a body read) once the new one is installed. Each is refused and
+/// the input it came from kept, as in a pause between two reads; Reconnect and Shutdown
+/// are heard. Dropping the read on either releases its subscription.
+async fn open_refusing(
+    client: &WorkbenchClient,
+    refusing: bool,
+    actions: &mut mpsc::Receiver<Action>,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+) -> Opening {
+    let open = open_session(client);
+    tokio::pin!(open);
+    loop {
+        tokio::select! {
+            opened = &mut open => return Opening::Done(opened),
+            action = actions.recv(), if refusing => match action {
+                None | Some(Action::Shutdown) => return Opening::Stop,
+                Some(Action::Reconnect) => return Opening::Reconnect,
+                Some(action) => refuse_while_disconnected(shared, ctx, action),
+            },
+        }
+    }
+}
+
 async fn open_session(client: &WorkbenchClient) -> Result<Opened, OpenFailed> {
     let mut stream = client
         .subscribe(Subscribe {
@@ -1019,24 +1077,29 @@ fn resyncable(
     client: &WorkbenchClient,
     shared: &Arc<Mutex<Shared>>,
 ) -> Option<(Cause, Read)> {
-    if !matches!(
-        client.connection_state(),
-        workbench_client::ConnectionState::Connected
-    ) {
+    if !stands(client, shared) {
         return None;
     }
     match failure {
         OpenFailed::Resync(cause, read) => Some((*cause, *read)),
         OpenFailed::Ended(events, read) => match events.last()?.event {
-            UiEvent::Projection(ProjectionEvent::ResyncRequired { reason })
-                if !planned_restart_seen(client, shared) =>
-            {
+            UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
                 Some((Cause::Core(reason), *read))
             }
             _ => None,
         },
         OpenFailed::Subscribe(_) | OpenFailed::Snapshot(_) => None,
     }
+}
+
+/// The same test for a read in a running session and one in the snapshot: the transport
+/// stands and the core has not announced a restart (that is the restart wait's, not a
+/// resync's).
+fn stands(client: &WorkbenchClient, shared: &Arc<Mutex<Shared>>) -> bool {
+    matches!(
+        client.connection_state(),
+        workbench_client::ConnectionState::Connected
+    ) && !planned_restart_seen(client, shared)
 }
 
 /// The core's own evidence that it is restarting on purpose.

@@ -87,16 +87,37 @@ fn pace(attempt: u32) -> Duration {
     }
 }
 
+/// One read of the session started by this episode: the subscription that was actually
+/// sent after an end, and what it was started for.
+#[derive(Clone, Copy)]
+struct Attempt {
+    cause: Cause,
+    /// What the read that ended before it had taken.
+    from: Read,
+    number: u32,
+    delay: Duration,
+}
+
 /// The run of re-reads from the first end until a session is installed (or the
 /// connection is given up, which is not a completion).
+///
+/// One line is written for every subscription that was sent again, when its read ends:
+/// `reason` is what it was started for, `attempt` its number in this episode, `pages`,
+/// `buffer_events` and `buffer_bytes` what it read, `from_*` what the read before it had
+/// taken when it ended, and `outcome` how it ended. A pause
+/// that is cut short by a reconnect or a stop starts nothing and writes nothing.
 #[derive(Default)]
 pub(super) struct Episode {
     first: Option<Instant>,
-    attempts: u32,
+    /// The end that a read follows, and the pause before it, until it is sent.
+    pending: Option<(Cause, Read, Duration)>,
+    current: Option<Attempt>,
+    started: u32,
 }
 
 impl Episode {
-    /// A read ended and another follows on this connection. Returns the pause before it.
+    /// A read ended and another is to follow on this connection. Returns the pause
+    /// before it. The read that ended is a line of its own when it was itself a re-read.
     pub(super) fn abandoned(
         &mut self,
         now: Instant,
@@ -105,46 +126,111 @@ impl Episode {
         read: Read,
     ) -> Duration {
         self.first.get_or_insert(now);
-        self.attempts = self.attempts.saturating_add(1);
-        let delay = pace(self.attempts);
-        tracing::info!(
-            stage = "resync",
-            event = "retry",
-            reason = cause.id(),
-            during = during.id(),
-            attempt = self.attempts,
-            pages = read.pages,
-            buffer_events = read.events,
-            buffer_bytes = read.bytes,
-            delay_ms = millis(delay),
-            "reading the session again on the same connection"
-        );
-        delay
-    }
-
-    /// A session was installed. After at least one re-read, one line says how long the
-    /// whole episode took, from the first end. Reads that were never installed are not a
-    /// completion and carry no time.
-    pub(super) fn installed(&mut self, now: Instant, read: Read) {
-        if let Some(first) = self.first.take() {
+        if let Some(attempt) = self.current.take() {
             tracing::info!(
                 stage = "resync",
-                event = "installed",
-                attempts = self.attempts,
+                event = "reread",
+                outcome = "ended",
+                reason = attempt.cause.id(),
+                attempt = attempt.number,
                 pages = read.pages,
                 buffer_events = read.events,
                 buffer_bytes = read.bytes,
+                delay_ms = millis(attempt.delay),
+                from_pages = attempt.from.pages,
+                from_buffer_events = attempt.from.events,
+                from_buffer_bytes = attempt.from.bytes,
+                ended_by = cause.id(),
+                ended_during = during.id(),
+                "a read of the session on the same connection ended"
+            );
+        }
+        let delay = pace(self.started.saturating_add(1));
+        self.pending = Some((cause, read, delay));
+        delay
+    }
+
+    /// The subscription of the next read is being sent now.
+    pub(super) fn started(&mut self) {
+        // A read that ended in a way the episode does not follow up is not left open.
+        self.failed();
+        if let Some((cause, from, delay)) = self.pending.take() {
+            self.started = self.started.saturating_add(1);
+            self.current = Some(Attempt {
+                cause,
+                from,
+                number: self.started,
+                delay,
+            });
+        }
+    }
+
+    /// A session was installed. The line of the read that did it carries the time of the
+    /// whole episode, from the first end. Reads that were never installed carry no time.
+    pub(super) fn installed(&mut self, now: Instant, read: Read) {
+        if let (Some(attempt), Some(first)) = (self.current.take(), self.first) {
+            tracing::info!(
+                stage = "resync",
+                event = "reread",
+                outcome = "installed",
+                reason = attempt.cause.id(),
+                attempt = attempt.number,
+                pages = read.pages,
+                buffer_events = read.events,
+                buffer_bytes = read.bytes,
+                delay_ms = millis(attempt.delay),
+                from_pages = attempt.from.pages,
+                from_buffer_events = attempt.from.events,
+                from_buffer_bytes = attempt.from.bytes,
                 episode_ms = millis(now.saturating_duration_since(first)),
                 "the session was read again on the same connection"
             );
         }
-        self.attempts = 0;
+        *self = Self::default();
+    }
+
+    /// The read failed in a way that is not another resync (the connection is retried
+    /// as before). Its line has no read numbers; the episode goes on from the same cause.
+    pub(super) fn failed(&mut self) {
+        if let Some(attempt) = self.current.take() {
+            tracing::info!(
+                stage = "resync",
+                event = "reread",
+                outcome = "failed",
+                reason = attempt.cause.id(),
+                attempt = attempt.number,
+                delay_ms = millis(attempt.delay),
+                from_pages = attempt.from.pages,
+                from_buffer_events = attempt.from.events,
+                from_buffer_bytes = attempt.from.bytes,
+                "a read of the session on the same connection failed"
+            );
+            self.pending = Some((attempt.cause, attempt.from, attempt.delay));
+        }
     }
 
     /// The connection is given up (lost, stopped, restarted): the episode never completes.
     pub(super) fn left(&mut self) {
-        self.first = None;
-        self.attempts = 0;
+        if let Some(attempt) = self.current.take() {
+            tracing::info!(
+                stage = "resync",
+                event = "reread",
+                outcome = "left",
+                reason = attempt.cause.id(),
+                attempt = attempt.number,
+                delay_ms = millis(attempt.delay),
+                from_pages = attempt.from.pages,
+                from_buffer_events = attempt.from.events,
+                from_buffer_bytes = attempt.from.bytes,
+                "a read of the session on the same connection was left"
+            );
+        }
+        *self = Self::default();
+    }
+
+    /// Whether a re-read is under way: the screen still shows a cut that is being replaced.
+    pub(super) fn active(&self) -> bool {
+        self.first.is_some()
     }
 }
 
@@ -225,7 +311,8 @@ mod tests {
     }
 
     #[test]
-    fn each_re_read_is_one_line_and_the_install_carries_the_time_from_the_first_end_once() {
+    fn each_sent_subscription_is_one_line_and_the_install_carries_the_time_from_the_first_end_once()
+    {
         let start = Instant::now();
         let lines = captured(|| {
             let mut episode = Episode::default();
@@ -234,19 +321,22 @@ mod tests {
                 events: 256,
                 bytes: 1000,
             };
+            // The original read ends: nothing was re-read yet, so there is no line.
             assert_eq!(
                 episode.abandoned(start, During::Snapshot, Cause::BufferEvents, read),
                 Duration::ZERO
             );
+            episode.started();
             assert_eq!(
                 episode.abandoned(
                     start + Duration::from_millis(40),
                     During::Snapshot,
                     Cause::Core(ResyncReason::SlowSubscriber),
-                    Read::default(),
+                    read,
                 ),
                 Duration::from_millis(200)
             );
+            episode.started();
             episode.installed(
                 start + Duration::from_millis(900),
                 Read {
@@ -258,43 +348,58 @@ mod tests {
             // Nothing after an install that followed no end.
             episode.installed(start + Duration::from_secs(5), Read::default());
         });
-        assert_eq!(lines.len(), 3, "{lines:#?}");
-        assert!(lines[0].contains("event=\"retry\""), "{}", lines[0]);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("outcome=\"ended\""), "{}", lines[0]);
         assert!(lines[0].contains("reason=\"buffer_events\""));
+        assert!(lines[0].contains("ended_by=\"core_slow_subscriber\""));
         assert!(lines[0].contains("attempt=1"));
         assert!(lines[0].contains("pages=3"));
         assert!(lines[0].contains("buffer_events=256"));
         assert!(lines[0].contains("buffer_bytes=1000"));
+        assert!(!lines[0].contains("episode_ms"), "{}", lines[0]);
+        assert!(lines[1].contains("outcome=\"installed\""), "{}", lines[1]);
         assert!(lines[1].contains("reason=\"core_slow_subscriber\""));
         assert!(lines[1].contains("attempt=2"));
         assert!(lines[1].contains("delay_ms=200"));
-        assert!(lines[2].contains("event=\"installed\""), "{}", lines[2]);
-        assert!(lines[2].contains("attempts=2"));
+        assert!(lines[1].contains("pages=7"));
+        assert!(lines[1].contains("from_buffer_events=256"));
         assert!(
-            lines[2].contains("episode_ms=900"),
+            lines[1].contains("episode_ms=900"),
             "from the first end, not the last: {}",
-            lines[2]
-        );
-        assert!(lines[2].contains("pages=7"));
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line[..].contains("episode_ms") && line.contains("retry")),
-            "an attempt that was not installed has no completion time"
+            lines[1]
         );
     }
 
     #[test]
-    fn leaving_the_connection_ends_the_episode_without_a_completion() {
+    fn a_pause_that_is_cut_short_starts_no_read_and_writes_no_line() {
         let now = Instant::now();
         let lines = captured(|| {
             let mut episode = Episode::default();
             episode.abandoned(now, During::Session, Cause::ReadSnapshot, Read::default());
+            assert!(episode.active());
+            episode.left();
+            assert!(!episode.active());
+        });
+        assert!(lines.is_empty(), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_read_that_is_left_or_fails_for_another_reason_is_a_line_without_a_completion_time() {
+        let now = Instant::now();
+        let lines = captured(|| {
+            let mut episode = Episode::default();
+            episode.abandoned(now, During::Session, Cause::ReadSnapshot, Read::default());
+            episode.started();
+            episode.failed();
+            episode.started();
             episode.left();
             episode.installed(now + Duration::from_secs(3), Read::default());
         });
-        assert_eq!(lines.len(), 1, "{lines:#?}");
-        assert!(lines[0].contains("during=\"session\""));
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("outcome=\"failed\""), "{}", lines[0]);
         assert!(lines[0].contains("reason=\"read_snapshot\""));
+        assert!(lines[1].contains("outcome=\"left\""), "{}", lines[1]);
+        assert!(lines[1].contains("attempt=2"));
+        assert!(lines.iter().all(|line| !line.contains("episode_ms")));
     }
 }
