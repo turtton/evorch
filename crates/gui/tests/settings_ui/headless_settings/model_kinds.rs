@@ -93,6 +93,7 @@ fn route_candidates_offer_only_models_of_the_route_kind() {
             profile: "openai".into(),
             model: Some("dall-e-3".into()),
             auto: false,
+            ..Default::default()
         });
     let choices = model.model_choices("image", 1);
     assert_eq!(choices.models, ["gpt-image-1", "dall-e-3"]);
@@ -108,6 +109,7 @@ fn route_candidates_offer_only_models_of_the_route_kind() {
             profile: "openai".into(),
             model: Some("gpt-image-1".into()),
             auto: false,
+            ..Default::default()
         }
     );
     assert_eq!(model.new_candidate("chat").model, None);
@@ -155,6 +157,7 @@ fn a_route_created_for_the_image_generator_starts_on_an_image_model() {
             profile: "openai".into(),
             model: Some("gpt-image-1".into()),
             auto: false,
+            ..Default::default()
         }]
     );
     model

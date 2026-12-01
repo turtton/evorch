@@ -22,6 +22,21 @@ pub struct ProviderProfile {
 }
 
 impl ProviderProfile {
+    /// Why this profile's protocol cannot carry `attributes` (the one shared judgement of
+    /// what an adapter can send; see [`config::ApiProtocolConfig::attribute_problem`]).
+    pub fn attribute_problem(&self, attributes: config::ModelAttributes) -> Option<String> {
+        let protocol = match self.api_protocol {
+            model::ApiProtocol::AnthropicMessages => config::ApiProtocolConfig::AnthropicMessages,
+            model::ApiProtocol::OpenAiResponses => config::ApiProtocolConfig::OpenAiResponses,
+            model::ApiProtocol::OpenAiCompletions => config::ApiProtocolConfig::OpenAiCompletions,
+            model::ApiProtocol::OpenAiCodexResponses => {
+                config::ApiProtocolConfig::OpenAiCodexResponses
+            }
+            model::ApiProtocol::CursorAgent => config::ApiProtocolConfig::CursorAgent,
+        };
+        protocol.attribute_problem(attributes)
+    }
+
     /// `model_id` (プロファイル名を除いたモデル ID) に提示する編集ツールを返します。
     ///
     /// model entry > プロファイル > 既定判定の順で、既定判定にはこのプロファイルの
@@ -275,10 +290,6 @@ mod tests {
         );
         assert_eq!(
             profile.edit_tool_for("model-a"),
-            config::EditToolConfig::ApplyPatch
-        );
-        assert_eq!(
-            profile.edit_tool_for("model-a+fast"),
             config::EditToolConfig::ApplyPatch
         );
         assert_eq!(

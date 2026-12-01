@@ -426,6 +426,12 @@ fn named(profile: &str, model: Option<&str>) -> String {
     model.map_or_else(|| profile.to_owned(), |model| format!("{profile}/{model}"))
 }
 
+/// `named` with the speed and Daybreak that tell two candidates of one model apart.
+fn named_with(profile: &str, model: Option<&str>, attributes: Option<&str>) -> String {
+    let name = named(profile, model);
+    attributes.map_or(name.clone(), |attributes| format!("{name} [{attributes}]"))
+}
+
 /// Provider and run-state events a reader should see in the transcript, with the text the
 /// core wrote for them. The set is closed: any other event is not a transcript row.
 fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
@@ -458,8 +464,10 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
         EventKind::Provider(ProviderEvent::FallbackTriggered {
             from_provider,
             from_model,
+            from_attributes,
             to_provider,
             to_model,
+            to_attributes,
             failure: kind,
             session_id,
             ..
@@ -468,14 +476,19 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
             Role::Notice,
             format!(
                 "Switched from {} to {} after {}",
-                named(from_provider, from_model.as_deref()),
-                named(to_provider, Some(to_model)),
+                named_with(
+                    from_provider,
+                    from_model.as_deref(),
+                    from_attributes.as_deref()
+                ),
+                named_with(to_provider, Some(to_model), to_attributes.as_deref()),
                 failure(kind)
             ),
         ),
         EventKind::Provider(ProviderEvent::CooldownStarted {
             profile,
             model,
+            attributes,
             failure: kind,
             cooldown_ms,
             run_id: Some(run),
@@ -484,7 +497,7 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
             Role::Notice,
             format!(
                 "Paused {} after {} {}",
-                named(profile, model.as_deref()),
+                named_with(profile, model.as_deref(), attributes.as_deref()),
                 failure(kind),
                 cooldown_ms.map_or_else(
                     || "until reconfigured".to_owned(),

@@ -9,6 +9,7 @@ pub mod cursor_model;
 pub mod edit_tool;
 pub mod eval;
 pub mod misc;
+pub mod model_attributes;
 pub mod model_preset;
 pub mod orchestration;
 pub mod panel;
@@ -45,6 +46,7 @@ pub use misc::{
     DiagnosticPersistence, DiagnosticsConfig, MetricsConfig, PermissionConfig,
     SelfImprovementConfig,
 };
+pub use model_attributes::{DaybreakAccess, ModelAttributes, ModelSpeed};
 pub use model_preset::ModelPresetConfig;
 pub use orchestration::OrchestrationConfig;
 pub use panel::PanelConfig;
@@ -55,7 +57,7 @@ pub use provider::{
 pub use pull_requests::PullRequestsConfig;
 pub use role_profile::{
     DEFAULT_ROLE_PROFILE, RoleProfileConfig, chain_kind_problems, is_valid_role_profile_name,
-    route_mixing_problems, scope_kind_problems,
+    route_attribute_problems, route_mixing_problems, scope_kind_problems,
 };
 pub use routing::{
     ChainPurpose, CooldownConfig, FallbackConfig, RouteCandidateConfig, RoutingConfig,

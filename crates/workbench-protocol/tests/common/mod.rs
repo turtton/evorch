@@ -119,6 +119,8 @@ pub fn pref() -> ModelPreference {
         profile: "default".into(),
         model: Some("gpt".into()),
         reasoning_effort: Some("high".into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 

@@ -216,6 +216,7 @@ fn rejected_event_preserves_events_rows_and_session_bytes() {
                 run_id: None,
                 purpose: None,
                 reasoning_tokens: None,
+                access_program: None,
             }
             .into(),
         ),

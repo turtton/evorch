@@ -109,6 +109,7 @@ fn request(messages: Vec<Message>, tools: Vec<ToolSpec>) -> ChatRequest {
         tool_choice: None,
         observation: None,
         responses_replay: None,
+        access_program: None,
     }
 }
 

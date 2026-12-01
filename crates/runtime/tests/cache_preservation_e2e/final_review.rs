@@ -149,6 +149,7 @@ async fn answering_a_completed_final_reviewer_preserves_its_model_and_wire_prefi
             position: 1,
             profile: "local".into(),
             model: MODEL.into(),
+            attributes: Default::default(),
         }],
     );
     assert_eq!(project_model.route_pins(&rid)[0].position, 1);

@@ -187,6 +187,7 @@ fn canonical_request_maps_to_chat_completions_json() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
 
     let wire = to_wire_request(&request, true);
@@ -289,6 +290,7 @@ fn image_result_request() -> ChatRequest {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     }
 }
 

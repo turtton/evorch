@@ -29,6 +29,19 @@ pub struct ModelRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_type: Option<ProviderTypeConfig>,
     pub model: String,
+    /// Speed and Daybreak of the candidate. Two candidates of one model differ by them.
+    #[serde(default, skip_serializing_if = "config::ModelAttributes::is_default")]
+    pub attributes: config::ModelAttributes,
+}
+
+impl ModelRef {
+    /// `profile/model`, followed by the attributes when a candidate sets any.
+    pub fn label(&self) -> String {
+        match runtime::attributes_label(self.attributes) {
+            Some(attributes) => format!("{}/{} [{attributes}]", self.profile, self.model),
+            None => format!("{}/{}", self.profile, self.model),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,10 +242,17 @@ pub fn role_models(config: &Config, address: &str) -> Vec<ModelRef> {
                     .clone()
                     .or_else(|| profile.map(|profile| profile.default_model.clone()))
                     .unwrap_or_default(),
+                attributes: candidate.attributes(),
             }
         })
         .collect();
-    models.sort_by(|left, right| (&left.profile, &left.model).cmp(&(&right.profile, &right.model)));
+    models.sort_by(|left, right| {
+        (&left.profile, &left.model, left.attributes).cmp(&(
+            &right.profile,
+            &right.model,
+            right.attributes,
+        ))
+    });
     models.dedup();
     models
 }
@@ -287,6 +307,8 @@ mod tests {
                 profile: "claude".into(),
                 model: None,
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }],
         );
         config.routing.routes.insert(
@@ -295,6 +317,8 @@ mod tests {
                 profile: "claude".into(),
                 model: Some(worker_model.into()),
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }],
         );
         config.agents.worker.base = RoleBindingConfig {
@@ -334,6 +358,7 @@ mod tests {
             profile: "p".into(),
             provider_type: None,
             model: name.into(),
+            attributes: Default::default(),
         };
 
         // When / Then: the name's line is compared, ignoring provider prefixes.

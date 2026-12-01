@@ -78,8 +78,6 @@ struct CodexModel {
     #[serde(default, deserialize_with = "lenient")]
     available_access_programs: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "lenient")]
-    additional_speed_tiers: Vec<serde_json::Value>,
-    #[serde(default, deserialize_with = "lenient")]
     use_responses_lite: bool,
     #[serde(default, deserialize_with = "lenient")]
     default_reasoning_level: Option<String>,
@@ -115,21 +113,6 @@ pub struct CodexModelCapabilities {
     pub support_verbosity: bool,
     /// `support_verbosity` が真のモデルの既定 verbosity。
     pub default_verbosity: Option<String>,
-    /// catalog entry が `priority` service tier を広告しているか。取得済みの entry では
-    /// 常に `Some` で、`service_tiers` に `priority` がある場合だけ `Some(true)`
-    /// （`additional_speed_tiers` の `fast` は UI 向けの fast 対応で、wire の広告ではない）。
-    /// `None` は entry を取得していない（catalog なし・失敗・未掲載）ことを表し、
-    /// 従来どおり要求された tier をそのまま送る。
-    pub priority_tier: Option<bool>,
-}
-
-impl CodexModelCapabilities {
-    /// `priority` tier を送ってよいか。取得済み entry が広告している場合と、entry を
-    /// 取得していない場合 ([`Self::priority_tier`] が `None`) に真。
-    #[must_use]
-    pub fn accepts_service_tier(&self) -> bool {
-        self.priority_tier != Some(false)
-    }
 }
 
 impl Default for CodexModelCapabilities {
@@ -141,7 +124,6 @@ impl Default for CodexModelCapabilities {
             supports_reasoning_summary_parameter: true,
             support_verbosity: false,
             default_verbosity: None,
-            priority_tier: None,
         }
     }
 }
@@ -156,8 +138,6 @@ pub struct CodexModelInfo {
     pub slug: String,
     /// Context window advertised by this Codex backend, when available.
     pub context_window: Option<u64>,
-    /// priority tierまたは旧fast tierの対応が広告されているか。
-    pub supports_fast: bool,
     /// 要求形状を決める能力情報。
     pub capabilities: CodexModelCapabilities,
     /// The catalog's display name, when it gives a usable one.
@@ -248,7 +228,8 @@ impl AdvertisedValues {
 }
 
 /// A Daybreak program a request can name (`access_programs.cyber`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DaybreakProgram {
     Blue,
     Red,
@@ -266,6 +247,35 @@ impl DaybreakProgram {
 }
 
 impl CodexModelInfo {
+    /// Why the catalog rules out the speed and Daybreak a request names, or `None` when
+    /// both can be sent. Only a value the catalog establishes as unsupported refuses;
+    /// an unknown one (missing, empty or unreadable list) is sent as asked. Standard speed
+    /// and Daybreak Off are no attribute and are never judged.
+    #[must_use]
+    pub fn attribute_refusal(
+        &self,
+        tier: Option<event_bus::ServiceTier>,
+        program: Option<DaybreakProgram>,
+    ) -> Option<String> {
+        if let Some(tier) = tier
+            && self.service_tier_support(tier.as_str()) == CatalogSupport::Unsupported
+        {
+            return Some(format!(
+                "the model's service_tiers do not list `{}`",
+                tier.as_str()
+            ));
+        }
+        if let Some(program) = program
+            && self.daybreak_support(program) == CatalogSupport::Unsupported
+        {
+            return Some(format!(
+                "the model's available_access_programs.cyber does not list `{}`",
+                program.wire_value()
+            ));
+        }
+        None
+    }
+
     /// Whether this model's `service_tiers` establishes that `tier` can be requested. A list
     /// that was read completely and lacks the tier is [`CatalogSupport::Unsupported`], an empty
     /// one included; `additional_speed_tiers` and the model name are no evidence.
@@ -392,12 +402,6 @@ fn codex_model_info(model: CodexModel, secrets: &[&str]) -> CodexModelInfo {
             .and_then(|programs| programs.get("cyber")),
         |program| program.as_str().map(str::to_owned),
     );
-    let advertises_priority = service_tiers.contains(SERVICE_TIER_PRIORITY);
-    let supports_fast = advertises_priority
-        || model
-            .additional_speed_tiers
-            .iter()
-            .any(|tier| tier.as_str() == Some("fast"));
     let display_reasoning_levels = model
         .supported_reasoning_levels
         .iter()
@@ -428,7 +432,6 @@ fn codex_model_info(model: CodexModel, secrets: &[&str]) -> CodexModelInfo {
         supports_reasoning_summary_parameter: model.supports_reasoning_summary_parameter,
         support_verbosity: model.support_verbosity,
         default_verbosity: model.default_verbosity.filter(|level| !level.is_empty()),
-        priority_tier: Some(advertises_priority),
     };
     CodexModelInfo {
         slug: model.slug,
@@ -436,7 +439,6 @@ fn codex_model_info(model: CodexModel, secrets: &[&str]) -> CodexModelInfo {
             .context_window
             .filter(|window| *window > 0)
             .or(model.max_context_window.filter(|window| *window > 0)),
-        supports_fast,
         capabilities,
         display_name: model
             .display_name

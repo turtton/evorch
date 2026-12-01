@@ -38,6 +38,7 @@ fn request(run_id: Option<&str>) -> ChatRequest {
             turn: None,
             attempts: None,
         }),
+        access_program: None,
     }
 }
 

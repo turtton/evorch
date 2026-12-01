@@ -55,6 +55,8 @@ async fn http_failure_switches_provider_and_keeps_session_on_fallback() {
                 profile: name.into(),
                 model: None,
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             })
             .to_vec(),
     );

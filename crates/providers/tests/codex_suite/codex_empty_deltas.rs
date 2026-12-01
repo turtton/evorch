@@ -57,6 +57,7 @@ async fn empty_deltas_are_noops_and_reasoning_alone_has_no_ttft() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
     // When: complete over real HTTP and terminate event collection with a sentinel.
     let response = client

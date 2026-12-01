@@ -32,6 +32,7 @@ fn image_payload_reaches_each_wire_protocol() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
     let openai = serde_json::to_value(providers::wire::openai::to_wire_request(&request, false))
         .expect("openai");

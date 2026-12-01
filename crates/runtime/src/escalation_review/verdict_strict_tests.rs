@@ -28,6 +28,7 @@ fn opaque_reasoning() -> ContentBlock {
             service_tier: None,
             endpoint_fingerprint: "test-endpoint".into(),
             account: providers::ResponsesAccount::Unavailable,
+            access_program: None,
         },
     }
 }

@@ -85,6 +85,7 @@ impl ScriptedModel {
                 reasoning_tokens: None,
                 purpose: Some(invocation.purpose),
                 service_tier: None,
+                access_program: None,
             }));
         }
     }

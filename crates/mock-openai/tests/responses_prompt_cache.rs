@@ -167,6 +167,7 @@ fn chat_request(messages: Vec<Message>) -> ChatRequest {
             run_id: "run-1".into(),
             purpose: Default::default(),
         }),
+        access_program: None,
     }
 }
 

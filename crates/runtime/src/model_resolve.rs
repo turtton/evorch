@@ -104,7 +104,7 @@ pub fn resolve_catalog_match<'a>(
     provider_id: Option<&str>,
     provider_type: Option<config::ProviderTypeConfig>,
 ) -> Option<(&'a ModelMetadata, CatalogMatch)> {
-    let (model_id, _) = config::types::provider::parse_model_speed(&entry.id);
+    let model_id = entry.id.as_str();
     explicit_entry(entry, catalog)
         .or_else(|| {
             provider_type
@@ -170,7 +170,7 @@ pub fn cursor_docs_pricing(
     {
         return None;
     }
-    let (model_id, _) = config::types::provider::parse_model_speed(&entry.id);
+    let model_id = entry.id.as_str();
     config::types::cursor_model::cursor_docs_pricing(model_id)
 }
 
@@ -185,7 +185,7 @@ pub fn cursor_docs_context_window(
     {
         return None;
     }
-    let (model_id, _) = config::types::provider::parse_model_speed(&entry.id);
+    let model_id = entry.id.as_str();
     config::types::cursor_model::cursor_docs_context_window(model_id)
 }
 
@@ -303,9 +303,8 @@ pub(crate) fn image_input_models(
             if metadata.modalities.input.is_empty() {
                 continue;
             }
-            let (base, _) = config::types::provider::parse_model_speed(&entry.id);
             models.insert(
-                format!("{name}/{base}"),
+                format!("{name}/{}", entry.id),
                 metadata
                     .modalities
                     .input
@@ -376,13 +375,6 @@ async fn load_codex_windows(
                 for model in models {
                     if let Some(window) = model.context_window.filter(|window| *window > 0) {
                         windows.insert(format!("{name}/{}", model.slug), window);
-                        windows.insert(
-                            format!(
-                                "{name}/{}",
-                                config::types::provider::fast_variant_id(&model.slug)
-                            ),
-                            window,
-                        );
                     }
                 }
             }

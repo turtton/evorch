@@ -187,6 +187,7 @@ fn event_and_record_inputs_both_keep_the_unreported_flag() {
             run_id: None,
             reasoning_tokens: None,
             purpose: None,
+            access_program: None,
         })
     };
     assert!(
@@ -264,7 +265,34 @@ fn manual_model(id: &str) -> crate::roles::ModelRef {
         profile: "manual".into(),
         provider_type: Some(ProviderTypeConfig::OpenAiCompatible),
         model: id.into(),
+        attributes: Default::default(),
     }
+}
+
+fn manual_model_at(id: &str, speed: config::ModelSpeed) -> crate::roles::ModelRef {
+    crate::roles::ModelRef {
+        attributes: config::ModelAttributes::new(speed, config::DaybreakAccess::Off),
+        ..manual_model(id)
+    }
+}
+
+#[test]
+fn an_ultrafast_candidate_has_no_ceiling_because_no_price_is_known_for_it() {
+    // Given: a model with standard and fast prices.
+    let mut entry = manual_entry();
+    entry.fast_price = Some(config::types::provider::ModelPricing {
+        input: Some(2.0),
+        output: Some(20.0),
+        cache_read: Some(0.2),
+        cache_write: Some(25.0),
+    });
+    let table = manual_table(entry);
+
+    // When / Then: ultrafast is priced at neither set, so the ceiling is unknown.
+    assert_eq!(
+        table.ceiling_per_million(&manual_model_at("m", config::ModelSpeed::Ultrafast)),
+        None
+    );
 }
 
 fn manual_entry() -> config::ModelEntryConfig {
@@ -314,7 +342,7 @@ fn a_fast_model_is_priced_at_its_fast_rates_and_an_unknown_price_makes_the_ceili
     // (here the cache write) has no ceiling rather than a lower one.
     assert_eq!(table.ceiling_per_million(&manual_model("m")), Some(12.0));
     assert_eq!(
-        table.ceiling_per_million(&manual_model("m+fast")),
+        table.ceiling_per_million(&manual_model_at("m", config::ModelSpeed::Fast)),
         Some(25.0)
     );
     let mut missing = manual_entry();
@@ -332,7 +360,10 @@ fn a_fast_model_without_any_fast_prices_has_no_ceiling_instead_of_the_standard_o
 
     // When / Then: the standard id has its ceiling, the fast id has none.
     assert_eq!(table.ceiling_per_million(&manual_model("m")), Some(12.0));
-    assert_eq!(table.ceiling_per_million(&manual_model("m+fast")), None);
+    assert_eq!(
+        table.ceiling_per_million(&manual_model_at("m", config::ModelSpeed::Fast)),
+        None
+    );
 }
 
 #[test]
@@ -350,5 +381,8 @@ fn a_fast_model_missing_part_of_its_fast_prices_has_no_ceiling() {
     // When / Then: the standard set's cache write is not borrowed, so the fast id has no
     // ceiling, while the standard id keeps its own.
     assert_eq!(table.ceiling_per_million(&manual_model("m")), Some(12.0));
-    assert_eq!(table.ceiling_per_million(&manual_model("m+fast")), None);
+    assert_eq!(
+        table.ceiling_per_million(&manual_model_at("m", config::ModelSpeed::Fast)),
+        None
+    );
 }

@@ -86,6 +86,7 @@ impl RoutedModel {
                         .model
                         .clone()
                         .unwrap_or_else(|| provider.profile.default_model.clone()),
+                    attributes: config::ModelAttributes::new(preference.speed, preference.daybreak),
                 }
             }
             None => {
@@ -162,7 +163,7 @@ impl RoutedModel {
     }
 
     fn route_failure(&self, route: &routing::ResolvedRoute) -> Option<RouteFailure> {
-        let (base, _) = config::types::provider::parse_model_speed(&route.model_id);
+        let base = route.model_id.as_str();
         if let Some(provider) = self.providers.get(&route.profile)
             && !provider.profile.models.is_empty()
             && !provider.profile.models.contains(&route.model_id)

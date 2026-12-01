@@ -51,12 +51,12 @@ impl FrozenToolDescriptions {
             .unwrap_or_default();
         let (profile, route_model_id, service_tier) = identity
             .map(|id| {
-                let (_, speed) = config::types::provider::parse_model_speed(&id.model_id);
-                (
-                    Some(id.profile),
-                    Some(id.model_id),
-                    (speed == config::types::provider::ModelSpeed::Fast).then(|| "priority".into()),
-                )
+                let tier = match id.attributes.speed {
+                    config::ModelSpeed::Standard => None,
+                    config::ModelSpeed::Fast => Some("priority".into()),
+                    config::ModelSpeed::Ultrafast => Some("ultrafast".into()),
+                };
+                (Some(id.profile), Some(id.model_id), tier)
             })
             .unwrap_or_default();
         let mut snapshot = Self {
@@ -251,6 +251,7 @@ mod tests {
     struct Routed {
         profile: &'static str,
         model: &'static str,
+        speed: config::ModelSpeed,
     }
     #[async_trait::async_trait]
     impl AgentModel for Routed {
@@ -271,6 +272,7 @@ mod tests {
                     .and_then(|p| p.model.as_deref())
                     .unwrap_or(self.model)
                     .into(),
+                attributes: config::ModelAttributes::new(self.speed, config::DaybreakAccess::Off),
             }))
         }
         async fn complete(
@@ -292,6 +294,7 @@ mod tests {
             &Routed {
                 profile: "p",
                 model: "m",
+                speed: config::ModelSpeed::Standard,
             },
             &AgentInvocationContext::default(),
             Role::Worker,
@@ -312,7 +315,11 @@ mod tests {
         ] {
             let selected = FrozenToolDescriptions::select(
                 &settings,
-                &Routed { profile, model },
+                &Routed {
+                    profile,
+                    model,
+                    speed: config::ModelSpeed::Standard,
+                },
                 &AgentInvocationContext::default(),
                 Role::Worker,
                 ModelFamily::Gpt,
@@ -332,6 +339,52 @@ mod tests {
         assert_eq!(decoded, empty);
         assert_eq!(decoded.family, ModelFamily::Gpt);
         assert!(decoded.descriptions.is_empty());
+    }
+    /// A snapshot written by a build before speed/Daybreak attributes. Its hash is a literal,
+    /// not recomputed, so a change to what the hash covers for standard speed fails here:
+    /// the restored run would otherwise see a corrupt snapshot or a changed tool set.
+    #[test]
+    fn a_snapshot_saved_before_model_attributes_keeps_its_hash() {
+        let saved = r#"{"version":1,"profile":"p","route_model_id":"m","service_tier":null,"descriptions":{"read":"Saved description"},"hash":"99a3a6859b9d42f45389d9c2829ba7346900a56878c04427e75f2a24e99f678f","family":"Gpt5"}"#;
+        let decoded: FrozenToolDescriptions = serde_json::from_str(saved).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(decoded.canonical_hash().unwrap(), decoded.hash);
+        let selected = snapshot([("read".into(), "Saved description".into())].into()).unwrap();
+        assert_eq!(selected, decoded);
+    }
+    #[test]
+    fn a_speed_attribute_is_frozen_as_the_tier_it_sends_and_changes_the_hash() {
+        let map = ToolDescriptions::from([("read".into(), "Read".into())]);
+        let settings = ModelToolDescriptions::from([("p".into(), [("m".into(), map)].into())]);
+        let select = |speed| {
+            FrozenToolDescriptions::select(
+                &settings,
+                &Routed {
+                    profile: "p",
+                    model: "m",
+                    speed,
+                },
+                &AgentInvocationContext::default(),
+                Role::Worker,
+                ModelFamily::Gpt,
+                &registry(),
+            )
+            .unwrap()
+        };
+        let standard = select(config::ModelSpeed::Standard);
+        let fast = select(config::ModelSpeed::Fast);
+        let ultrafast = select(config::ModelSpeed::Ultrafast);
+        assert_eq!(standard.service_tier, None);
+        assert_eq!(fast.service_tier.as_deref(), Some("priority"));
+        assert_eq!(ultrafast.service_tier.as_deref(), Some("ultrafast"));
+        // The slug and its descriptions are the same for all three; only the tier differs.
+        for frozen in [&fast, &ultrafast] {
+            assert_eq!(frozen.route_model_id.as_deref(), Some("m"));
+            assert_eq!(frozen.descriptions, standard.descriptions);
+            assert_ne!(frozen.hash, standard.hash);
+            frozen.validate().unwrap();
+        }
+        assert_ne!(fast.hash, ultrafast.hash);
     }
     #[test]
     fn corruption_never_falls_back_to_current_config() {
@@ -394,6 +447,7 @@ mod tests {
         let model = Routed {
             profile: "p",
             model: "m",
+            speed: config::ModelSpeed::Standard,
         };
         let settings = [(
             "p".into(),

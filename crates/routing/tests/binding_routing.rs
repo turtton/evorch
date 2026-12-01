@@ -39,6 +39,7 @@ fn candidate(profile: &str, model: Option<&str>) -> config::RouteCandidateConfig
         profile: profile.to_string(),
         model: model.map(str::to_string),
         auto: false,
+        ..Default::default()
     }
 }
 
@@ -136,6 +137,7 @@ fn agents_binding_logical_model_resolves_via_router_to_profile_and_model() {
         ResolvedRoute {
             profile: "profile-a".to_string(),
             model_id: "model-quick".to_string(),
+            attributes: Default::default(),
         }
     );
     assert_eq!(
@@ -183,6 +185,7 @@ fn binding_driven_fallback_keeps_same_model_other_profile_as_next_candidate() {
         ResolvedRoute {
             profile: "profile-a".to_string(),
             model_id: "model-shared".to_string(),
+            attributes: Default::default(),
         },
         "同一実モデルでも宣言順先頭のプロファイルが選ばれる"
     );
@@ -197,6 +200,7 @@ fn binding_driven_fallback_keeps_same_model_other_profile_as_next_candidate() {
         ResolvedRoute {
             profile: "profile-b".to_string(),
             model_id: "model-shared".to_string(),
+            attributes: Default::default(),
         },
         "実モデルを変えずに別プロファイルへフォールバックする"
     );

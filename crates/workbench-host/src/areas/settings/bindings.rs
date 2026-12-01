@@ -343,6 +343,8 @@ fn view_of(
                     model: candidate.model.clone(),
                     auto: candidate.auto,
                     kind: candidate.kind(&config.providers).map(kind_of),
+                    speed: crate::model_attributes::speed_to_wire(candidate.speed),
+                    daybreak: crate::model_attributes::daybreak_to_wire(candidate.daybreak),
                 })
                 .collect(),
             efforts: route_efforts(config, candidates),
@@ -538,6 +540,8 @@ fn candidates_of(
                     .filter(|model| !model.is_empty())
                     .map(str::to_owned),
                 auto: candidate.auto,
+                speed: crate::model_attributes::speed_from_wire(candidate.speed),
+                daybreak: crate::model_attributes::daybreak_from_wire(candidate.daybreak),
             })
         })
         .collect()

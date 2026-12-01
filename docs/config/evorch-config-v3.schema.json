@@ -1034,6 +1034,26 @@
         }
       ]
     },
+    "DaybreakAccess": {
+      "description": "Codex の Daybreak (`access_programs.cyber`)。",
+      "oneOf": [
+        {
+          "description": "何も指定しない。`access_programs` をキーごと送らない。",
+          "type": "string",
+          "const": "off"
+        },
+        {
+          "description": "`daybreak_blue`。",
+          "type": "string",
+          "const": "blue"
+        },
+        {
+          "description": "`daybreak_red`。",
+          "type": "string",
+          "const": "red"
+        }
+      ]
+    },
     "DiagnosticPersistence": {
       "description": "任意の診断イベントを永続化するレベル。会話や監査イベントには適用しません。",
       "type": "string",
@@ -1486,6 +1506,26 @@
         }
       },
       "additionalProperties": false
+    },
+    "ModelSpeed": {
+      "description": "モデル処理速度。Fast のクォータ消費は標準の約 2〜2.5 倍。",
+      "oneOf": [
+        {
+          "description": "標準処理。`service_tier` を送らない。",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "優先処理 (`service_tier = \"priority\"`)。",
+          "type": "string",
+          "const": "fast"
+        },
+        {
+          "description": "Codex の ultrafast tier (`service_tier = \"ultrafast\"`)。Codex 専用。",
+          "type": "string",
+          "const": "ultrafast"
+        }
+      ]
     },
     "OrchestrationConfig": {
       "description": "オーケストレーションの境界設定。\n\nすべての上限は正の値でなければならない。",
@@ -1965,6 +2005,10 @@
           "description": "同じモデルの自動グルーピングで追加された候補か。",
           "type": "boolean"
         },
+        "daybreak": {
+          "description": "Codex の Daybreak。省略時は `off`。同じ profile・モデルでも違えば別の候補になる。",
+          "$ref": "#/$defs/DaybreakAccess"
+        },
         "model": {
           "description": "モデル ID の上書き指定。省略時はプロファイルの `default_model` を使用する。",
           "type": [
@@ -1976,6 +2020,10 @@
           "description": "使用するプロバイダプロファイル名。",
           "type": "string",
           "default": ""
+        },
+        "speed": {
+          "description": "処理速度。省略時は `standard`。同じ profile・モデルでも速度が違えば別の候補になる。",
+          "$ref": "#/$defs/ModelSpeed"
         }
       },
       "additionalProperties": false

@@ -33,6 +33,8 @@ fn model(urls: &[(&str, String)], bus: Arc<EventBus>) -> Arc<RoutedModel> {
                 profile: (*name).into(),
                 model: None,
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             })
             .collect(),
     );
@@ -161,6 +163,8 @@ async fn unverified_fallback_never_spawned_and_emits_provider_unavailable() {
             profile: "fallback".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     };
@@ -375,6 +379,7 @@ async fn codex_catalog_is_shared_across_composition_preflights() {
             .preflight_routes(&[routing::ResolvedRoute {
                 profile: "codex".into(),
                 model_id: "gpt-4o".into(),
+                attributes: Default::default(),
             }])
             .await
             .unwrap();
@@ -412,6 +417,7 @@ async fn codex_catalog_success_reports_hardcoded_client_version() {
         .preflight_routes(&[routing::ResolvedRoute {
             profile: "codex".into(),
             model_id: "gpt-4o".into(),
+            attributes: Default::default(),
         }])
         .await
         .unwrap();
@@ -460,6 +466,7 @@ async fn codex_catalog_api_errors_are_not_unadvertised_or_secret_bearing() {
             .preflight_routes(&[routing::ResolvedRoute {
                 profile: "codex".into(),
                 model_id: "gpt-4o".into(),
+                attributes: Default::default(),
             }])
             .await
             .unwrap_err()

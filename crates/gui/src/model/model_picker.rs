@@ -223,6 +223,8 @@ pub fn profile_options(profiles: &[ProfileSummary]) -> Vec<ModelPreference> {
                     profile: profile.name.clone(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }]
             } else {
                 models
@@ -231,6 +233,8 @@ pub fn profile_options(profiles: &[ProfileSummary]) -> Vec<ModelPreference> {
                         profile: profile.name.clone(),
                         model: Some(model),
                         reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     })
                     .collect()
             }
@@ -315,6 +319,8 @@ mod tests {
             profile: profile.into(),
             model: Some(model.into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }
     }
 
@@ -498,6 +504,8 @@ mod tests {
                 profile: "claude".into(),
                 model: model.map(str::to_owned),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             };
             assert_eq!(
                 effort_choices(&preference, &profiles),

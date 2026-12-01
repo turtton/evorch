@@ -139,6 +139,8 @@ fn preflight_config(fixture: &Fixture, base_url: String) -> Config {
                 profile: "primary".into(),
                 model: Some("gpt-4o".into()),
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }],
         );
     }
@@ -263,6 +265,8 @@ async fn preflight_checks_user_simulator_before_starting_replays() {
             profile: "primary".into(),
             model: Some("missing".into()),
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }],
     );
     config.eval.user_simulator = Some(config::RoleBindingConfig {

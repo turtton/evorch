@@ -71,6 +71,8 @@ async fn sample(concurrency: usize) -> f64 {
                 profile: "offline".into(),
                 model: None,
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             },
         });
     for _ in 0..concurrency {

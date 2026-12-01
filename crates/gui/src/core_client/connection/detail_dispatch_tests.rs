@@ -231,6 +231,8 @@ async fn a_change_before_dispatch_has_the_same_result_before_or_after_queueing_a
         profile: "work".into(),
         model: None,
         reasoning_effort: None,
+        daybreak: Default::default(),
+        speed: Default::default(),
     });
     let family = FamilyIdentity {
         key: thread("root"),

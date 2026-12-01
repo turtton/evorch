@@ -526,6 +526,7 @@ mod tests {
                     run_id: None,
                     purpose: None,
                     reasoning_tokens: None,
+                    access_program: None,
                 }
                 .into(),
             ),

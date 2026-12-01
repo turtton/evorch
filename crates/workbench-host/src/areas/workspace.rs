@@ -421,6 +421,8 @@ impl WorkspaceArea {
             let selection = workspace_state::ModelPreference {
                 profile: p.profile.clone(),
                 model: p.model.clone(),
+                speed: crate::model_attributes::speed_to_saved(p.speed),
+                daybreak: crate::model_attributes::daybreak_to_saved(p.daybreak),
                 reasoning_effort: p.reasoning_effort.clone(),
             };
             service
@@ -478,6 +480,8 @@ impl WorkspaceArea {
                 runtime::ModelPreferenceUpdate::explicit(runtime::ModelPreference {
                     profile: p.profile,
                     model: p.model,
+                    speed: crate::model_attributes::speed_from_saved(p.speed),
+                    daybreak: crate::model_attributes::daybreak_from_saved(p.daybreak),
                     reasoning_effort: p.reasoning_effort,
                 })
             }),
@@ -1260,6 +1264,8 @@ impl Service {
             .validate_model_preference(&runtime::ModelPreference {
                 profile: selection.profile.clone(),
                 model: selection.model.clone(),
+                speed: crate::model_attributes::speed_from_saved(selection.speed),
+                daybreak: crate::model_attributes::daybreak_from_saved(selection.daybreak),
                 reasoning_effort: selection.reasoning_effort.clone(),
             })
             .map_err(|e| WorkspaceRejection::Invalid {
@@ -1393,6 +1399,8 @@ impl Service {
                         Some(workspace_state::ModelPreference {
                             profile: p.profile.clone(),
                             model: p.model.clone(),
+                            speed: crate::model_attributes::speed_wire_to_saved(p.speed),
+                            daybreak: crate::model_attributes::daybreak_wire_to_saved(p.daybreak),
                             reasoning_effort: p.reasoning_effort.clone(),
                         })
                     }
@@ -1667,6 +1675,8 @@ impl Service {
                         workbench_protocol::commands::ModelPreference {
                             profile: p.profile.clone(),
                             model: p.model.clone(),
+                            speed: crate::model_attributes::speed_saved_to_wire(p.speed),
+                            daybreak: crate::model_attributes::daybreak_saved_to_wire(p.daybreak),
                             reasoning_effort: p.reasoning_effort.clone(),
                         },
                     )

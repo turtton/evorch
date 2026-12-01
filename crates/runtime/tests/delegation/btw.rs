@@ -166,6 +166,7 @@ impl AgentModel for PublishingModel {
                         run_id: invocation.run_id.clone(),
                         purpose: invocation.purpose,
                     }),
+                    access_program: None,
                 },
                 Arc::clone(&self.client) as Arc<dyn ProviderClient>,
                 ProviderAuth::new(SECRET),

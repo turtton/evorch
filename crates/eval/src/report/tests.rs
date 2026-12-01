@@ -36,6 +36,7 @@ fn model(profile: &str, provider_type: ProviderTypeConfig, model: &str) -> Model
         profile: profile.into(),
         provider_type: Some(provider_type),
         model: model.into(),
+        attributes: Default::default(),
     }
 }
 

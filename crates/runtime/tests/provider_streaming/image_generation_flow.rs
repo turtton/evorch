@@ -168,6 +168,8 @@ async fn image_model(server: &MockServer, bus: Arc<EventBus>) -> Arc<dyn AgentMo
                     profile: "images".into(),
                     model: Some("gpt-image-2".into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
             ..Default::default()

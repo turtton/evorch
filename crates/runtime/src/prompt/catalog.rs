@@ -593,11 +593,15 @@ mod tests {
             target: routing::ResolvedRoute {
                 profile: "profile".into(),
                 model_id: model.into(),
+                attributes: Default::default(),
             },
             reasoning_effort: None,
         };
         let main = make_member(0, "main", "gpt-6.2-sol");
-        let backup = make_member(1, "backup", "gpt-6.2-sol+fast");
+        let fast =
+            config::ModelAttributes::new(config::ModelSpeed::Fast, config::DaybreakAccess::Off);
+        let mut backup = make_member(1, "backup", "gpt-6.2-sol");
+        backup.target.attributes = fast;
         let mut start = crate::InitialPromptSelection {
             target: main.target.clone(),
             member: Some(main.clone()),
@@ -630,10 +634,25 @@ mod tests {
         assert_eq!(category.initial(&start).preset.unwrap().name, "entry");
 
         start.binding = cfg.agents.binding_for("reviewer", None).unwrap();
-        start.members[1]
-            .target
-            .model_id
-            .clone_from(&start.target.model_id);
+        // Two rows of one chain entry that differ only by speed are two members of that entry,
+        // each fixed to the entry's preset.
+        let mut same_entry = make_member(0, "main", "gpt-6.2-sol");
+        same_entry.target.attributes = fast;
+        let with_fast_row = vec![start.members[0].clone(), same_entry];
+        let kept = crate::InitialPromptSelection {
+            members: with_fast_row,
+            target: start.target.clone(),
+            member: start.member.clone(),
+            binding: start.binding.clone(),
+        };
+        let table = catalog
+            .freeze_model_presets(Role::Reviewer, None, &kept)
+            .unwrap();
+        assert_eq!(table.members.len(), 2, "one row per distinct member");
+        assert!(table.members.iter().all(|(_, selection)| {
+            selection.preset.as_ref().map(|preset| preset.name.as_str()) == Some("entry")
+        }));
+        start.members[1].target.attributes = Default::default();
         let failure = catalog
             .freeze_model_presets(Role::Reviewer, None, &start)
             .unwrap_err()

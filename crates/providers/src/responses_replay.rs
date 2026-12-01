@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{ChatRequest, ContentBlock, ProviderError, Role, ServiceTier};
+use crate::{ChatRequest, ContentBlock, DaybreakProgram, ProviderError, Role, ServiceTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +16,7 @@ pub enum ResponsesDialect {
 pub enum ResponsesSpeed {
     Standard,
     Fast,
+    Ultrafast,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,9 @@ pub struct ResolvedResponsesScope {
     pub wire_model: String,
     pub speed: ResponsesSpeed,
     pub service_tier: Option<ServiceTier>,
+    /// A scope saved before Daybreak existed has none, which reads as Off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_program: Option<DaybreakProgram>,
     pub endpoint_fingerprint: String,
     pub account: ResponsesAccount,
 }
@@ -95,6 +99,7 @@ impl ResolvedResponsesScope {
             wire_model: request.model.clone(),
             speed: context.map_or(ResponsesSpeed::Standard, |c| c.speed),
             service_tier: request.service_tier,
+            access_program: request.access_program,
             endpoint_fingerprint: format!(
                 "{:x}",
                 Sha256::digest(endpoint.unwrap_or_default().as_bytes())
@@ -199,6 +204,9 @@ mod tests {
         b.service_tier = None;
         variants.push(b);
         let mut b = a.clone();
+        b.access_program = Some(DaybreakProgram::Blue);
+        variants.push(b);
+        let mut b = a.clone();
         b.endpoint_fingerprint.push('2');
         variants.push(b);
         let mut b = a.clone();
@@ -226,5 +234,54 @@ mod tests {
                 .get("responses_replay")
                 .is_none()
         );
+    }
+
+    // A scope saved by a build without Daybreak has no `access_program`. It reads as Off and
+    // compares equal to the scope the current build resolves for the same standard request, so
+    // an update alone does not change the scope; asking for Blue does.
+    #[test]
+    fn a_scope_saved_before_daybreak_reads_as_off_and_only_a_program_changes_it() {
+        let request: ChatRequest =
+            serde_json::from_value(json!({"model":"m","messages":[]})).unwrap();
+        let account = ResponsesAccount::Codex {
+            identity: "account-A".into(),
+        };
+        let current = ResolvedResponsesScope::resolve(
+            &request,
+            ResponsesDialect::Codex,
+            Some("work"),
+            "https://example.test/responses",
+            account,
+        );
+        let mut saved = serde_json::to_value(&current).unwrap();
+        assert!(
+            saved
+                .as_object_mut()
+                .unwrap()
+                .remove("access_program")
+                .is_none(),
+            "an Off scope writes no program, as the older build did"
+        );
+        let restored: ResolvedResponsesScope = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored, current);
+        assert_eq!(restored.access_program, None);
+
+        let mut blue = request.clone();
+        blue.access_program = Some(DaybreakProgram::Blue);
+        blue.responses_replay = Some(ResponsesReplayContext {
+            route_model: "m".into(),
+            speed: ResponsesSpeed::Standard,
+            expected_scope: Some(restored.clone()),
+        });
+        assert!(matches!(
+            validate_request_scope(
+                &blue,
+                &ResolvedResponsesScope {
+                    access_program: Some(DaybreakProgram::Blue),
+                    ..restored
+                }
+            ),
+            Err(ProviderError::ResponsesScopeChanged { .. })
+        ));
     }
 }

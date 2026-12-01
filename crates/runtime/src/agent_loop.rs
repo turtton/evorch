@@ -606,7 +606,7 @@ pub(crate) async fn run_agent(
         );
     }
     state.input_selection_transition = input_selection_transition;
-    if let Some((profile, model)) = state
+    if let Some(member) = state
         .context
         .model_system
         .as_ref()
@@ -620,7 +620,7 @@ pub(crate) async fn run_agent(
                 ..Default::default()
             },
             state.task.role,
-            &format!("{profile}/{model}"),
+            &format!("{}/{}", member.profile, member.model),
         );
     }
     if state
@@ -1463,8 +1463,13 @@ impl LoopState {
                     member,
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     self.model_switches += 1;
-                    if let Err(error) =
-                        compaction::prepare_model_switch(self, &selected, resummarize, member).await
+                    if let Err(error) = compaction::prepare_model_switch(
+                        self,
+                        &selected,
+                        resummarize,
+                        member.map(|member| *member),
+                    )
+                    .await
                     {
                         if let Some(kind) = self.interrupted() {
                             self.finish_interrupted(kind);
@@ -1781,8 +1786,13 @@ impl LoopState {
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     // The router already moved the pin; prepare the history and send again.
                     self.model_switches += 1;
-                    if let Err(error) =
-                        compaction::prepare_model_switch(self, &selected, resummarize, member).await
+                    if let Err(error) = compaction::prepare_model_switch(
+                        self,
+                        &selected,
+                        resummarize,
+                        member.map(|member| *member),
+                    )
+                    .await
                     {
                         if let Some(kind) = self.interrupted() {
                             self.finish_interrupted(kind);

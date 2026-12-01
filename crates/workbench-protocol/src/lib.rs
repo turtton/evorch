@@ -27,6 +27,7 @@ pub mod lane_attention;
 pub mod lane_management;
 pub mod limits;
 pub mod management;
+pub mod model_attributes;
 pub mod namespaces;
 pub mod operation;
 pub mod queries;

@@ -317,6 +317,8 @@ async fn streaming_preference_and_project_changes_apply_only_after_the_tool_wave
         profile: "old-account".into(),
         model: Some("old-model".into()),
         reasoning_effort: Some("low".into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     let run = runtime.delegate_background(
         Role::WebResearcher,
@@ -334,6 +336,8 @@ async fn streaming_preference_and_project_changes_apply_only_after_the_tool_wave
                 profile: "new-account".into(),
                 model: Some("new-model".into()),
                 reasoning_effort: Some("high".into()),
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
         )
         .unwrap();

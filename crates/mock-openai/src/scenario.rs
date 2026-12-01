@@ -7,6 +7,11 @@ const CREATED: u64 = 1_700_000_000;
 #[derive(Debug, Clone)]
 enum ResponseKind {
     Text,
+    /// A Responses stream that ends in `response.failed` carrying this error code.
+    Failed {
+        code: String,
+        message: String,
+    },
     Compaction {
         encrypted_content: String,
     },
@@ -288,6 +293,19 @@ impl ScriptedResponse {
         }
     }
 
+    /// A Responses stream that starts with HTTP 200 and ends in a `response.failed`
+    /// event whose `response.error` carries `code` and `message`. Chat Completions
+    /// renders an empty text instead.
+    pub fn failed_stream(id: &str, model: &str, code: &str, message: &str) -> Self {
+        Self {
+            kind: ResponseKind::Failed {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            },
+            ..Self::text_stream(id, model, std::iter::empty::<&str>())
+        }
+    }
+
     fn as_chat_function(&self) -> Option<Self> {
         let ResponseKind::CustomToolCall { index, id, name } = &self.kind else {
             return None;
@@ -343,7 +361,9 @@ impl ScriptedResponse {
             let fragment = self.fragments.get(position).map_or("", String::as_str);
             let mut delta = match &self.kind {
                 ResponseKind::CustomToolCall { .. } => unreachable!("custom call normalized above"),
-                ResponseKind::Text | ResponseKind::Compaction { .. } => {
+                ResponseKind::Text
+                | ResponseKind::Failed { .. }
+                | ResponseKind::Compaction { .. } => {
                     json!({"content": fragment})
                 }
                 ResponseKind::ToolCall { index, id, name } => {
@@ -396,6 +416,14 @@ impl ScriptedResponse {
             "response": {"id": self.id, "object": "response", "status": "in_progress",
                 "model": self.model, "output": []},
         }))];
+        if let ResponseKind::Failed { code, message } = &self.kind {
+            frames.push(frame(json!({
+                "type": "response.failed",
+                "response": {"id": self.id, "object": "response", "status": "failed",
+                    "model": self.model, "error": {"code": code, "message": message}},
+            })));
+            return frames;
+        }
         let mut items: Vec<_> = self
             .reasoning
             .iter()
@@ -403,6 +431,7 @@ impl ScriptedResponse {
             .collect();
         let mut main = Vec::new();
         let main_index = match &self.kind {
+            ResponseKind::Failed { .. } => unreachable!("a failed stream returns above"),
             ResponseKind::Text => {
                 let index = self.text_output_index;
                 for fragment in &self.fragments {
@@ -503,7 +532,7 @@ impl ScriptedResponse {
         let content = self.fragments.concat();
         let message = match &self.kind {
             ResponseKind::CustomToolCall { .. } => unreachable!("custom call normalized above"),
-            ResponseKind::Text | ResponseKind::Compaction { .. } => {
+            ResponseKind::Text | ResponseKind::Failed { .. } | ResponseKind::Compaction { .. } => {
                 json!({"role": "assistant", "content": content})
             }
             ResponseKind::ToolCall { id, name, .. } => json!({
@@ -524,7 +553,9 @@ impl ScriptedResponse {
 
     const fn finish_reason(&self) -> &'static str {
         match &self.kind {
-            ResponseKind::Text | ResponseKind::Compaction { .. } => "stop",
+            ResponseKind::Text | ResponseKind::Failed { .. } | ResponseKind::Compaction { .. } => {
+                "stop"
+            }
             ResponseKind::ToolCall { .. } | ResponseKind::CustomToolCall { .. } => "tool_calls",
         }
     }

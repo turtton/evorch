@@ -160,6 +160,8 @@ fn candidate(model: Option<&str>) -> RouteCandidate {
         provider_profile: "work".into(),
         model: model.map(Into::into),
         auto: false,
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 
@@ -187,6 +189,8 @@ pub fn binding_settings() -> BindingSettingsView {
                 model: Some("model-a".into()),
                 auto: false,
                 kind: Some(ModelKind::Chat),
+                daybreak: Default::default(),
+                speed: Default::default(),
             }],
             efforts: vec!["low".into(), "high".into()],
             explicit_users: vec!["worker".into(), "worker.categories.wide".into()],
@@ -333,10 +337,14 @@ pub fn samples() -> AreaSamples {
                 worker: RoleModelChoice {
                     model: "work/model-a".into(),
                     reasoning_effort: Some("high".into()),
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 },
                 orchestrator: RoleModelChoice {
                     model: "work/model-b".into(),
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 },
             })),
             QueryReply::Settings(SettingsReply::Settings(Box::new(snapshot()))),

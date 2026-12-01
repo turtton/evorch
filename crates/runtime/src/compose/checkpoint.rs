@@ -51,15 +51,16 @@ impl RoutedModel {
                 .chain(key.clone(), &binding.models)
                 .map_err(model_error)?;
             self.ensure_chat_chain(&chain)?;
+            let pinned = routing::member_key(&pin.profile, &pin.model, pin.attributes);
             if !chain
                 .members()
                 .iter()
-                .any(|m| m.target.profile == pin.profile && m.target.model_id == pin.model)
+                .any(|m| m.target.member_key() == pinned)
             {
                 return Err(incompatible());
             }
             if let Some(current) = scratch.pinned(&invocation.run_id, &key)
-                && (current.profile != pin.profile || current.model != pin.model)
+                && current.member_key() != pinned
             {
                 return Err(incompatible());
             }
@@ -70,6 +71,7 @@ impl RoutedModel {
                     position: pin.position,
                     profile: pin.profile.clone(),
                     model: pin.model.clone(),
+                    attributes: pin.attributes,
                 },
             );
         }
@@ -118,7 +120,7 @@ impl RoutedModel {
             .providers
             .get(&route.profile)
             .ok_or_else(incompatible)?;
-        let (model, speed) = config::types::provider::parse_model_speed(&route.model_id);
+        let model = route.model_id.as_str();
         let affinity = if provider.profile.api_protocol == model::ApiProtocol::OpenAiCodexResponses
         {
             providers::provider::codex::run_cache_affinity(&invocation.run_id)
@@ -132,7 +134,8 @@ impl RoutedModel {
             || affinity != input.affinity_key
             || generation.temperature != input.request.temperature
             || reasoning != input.request.reasoning_effort
-            || replay_service_tier(speed) != input.request.service_tier
+            || replay_service_tier(route.attributes.speed) != input.request.service_tier
+            || access_program(route.attributes.daybreak) != input.request.access_program
             || self.checkpoint_output_limit(
                 &invocation.run_id,
                 &route,

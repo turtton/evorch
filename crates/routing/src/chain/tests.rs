@@ -286,6 +286,7 @@ fn new_session_resolves_from_head_and_pins_position() {
             position: 0,
             profile: "kimi".into(),
             model: "kimi-model".into(),
+            attributes: Default::default(),
         })
     );
 }
@@ -350,6 +351,7 @@ fn pin_to_removed_member_resumes_from_its_former_position() {
             position: 2,
             profile: "removed".into(),
             model: "gone".into(),
+            attributes: Default::default(),
         },
     );
 
@@ -369,8 +371,211 @@ fn shifted_pin_is_relocated_by_member_identity() {
             position: 0,
             profile: "bedrock".into(),
             model: "bedrock-model".into(),
+            attributes: Default::default(),
         },
     );
 
     assert_eq!(router.resolve_chain(&mut affinity, "run-1", &chain), Ok(3));
+}
+
+fn candidate(
+    profile: &str,
+    speed: config::ModelSpeed,
+    daybreak: config::DaybreakAccess,
+) -> config::RouteCandidateConfig {
+    config::RouteCandidateConfig {
+        profile: profile.to_owned(),
+        speed,
+        daybreak,
+        ..Default::default()
+    }
+}
+
+fn standard(profile: &str) -> config::RouteCandidateConfig {
+    candidate(profile, Default::default(), Default::default())
+}
+
+fn blue(profile: &str) -> config::RouteCandidateConfig {
+    candidate(profile, Default::default(), config::DaybreakAccess::Blue)
+}
+
+fn attribute_router(
+    candidates: Vec<config::RouteCandidateConfig>,
+    health: Option<Arc<ProviderHealth>>,
+) -> Router {
+    let names: std::collections::BTreeSet<_> = candidates
+        .iter()
+        .map(|candidate| candidate.profile.clone())
+        .collect();
+    let mut catalog = ModelCatalog::new();
+    for name in &names {
+        catalog.merge_models_dev(vec![CatalogEntry {
+            model_id: format!("{name}-model"),
+            provider: model::ProviderType::OpenAi,
+            context_window: 64_000,
+            max_output_tokens: 8_000,
+            capabilities: CatalogCapabilities {
+                tool_calling: true,
+                reasoning: false,
+                prompt_cache: false,
+            },
+            price: None,
+            availability: Availability::Available,
+            source: CatalogSource::ModelsDev,
+            attributes_confirmed: true,
+        }]);
+    }
+    let routing = config::RoutingConfig {
+        routes: [("sol".to_owned(), candidates)].into_iter().collect(),
+        ..Default::default()
+    };
+    let router = Router::new(
+        names.iter().map(|name| profile(name)).collect(),
+        &routing,
+        catalog,
+    )
+    .expect("router");
+    match health {
+        Some(health) => router.with_health(health),
+        None => router,
+    }
+}
+
+/// Positions the cycle sends to after `origin` failed, in order, when every member fails.
+fn positions_after(router: &Router, chain: &Chain, origin: usize, transient: bool) -> Vec<usize> {
+    let mut cycle = FallbackCycle::new(chain, origin);
+    cycle.record_failure(origin, transient, None);
+    let mut tried = Vec::new();
+    while let FallbackStep::Try(position) = cycle.next(router, chain, WAIT) {
+        tried.push(position);
+        cycle.record_failure(position, transient, None);
+    }
+    tried
+}
+
+// Given: one profile and slug listed twice, plain and Blue
+// When: the plain member fails
+// Then: Blue is a new fallback target, and a transient failure then retries the origin last
+#[test]
+fn members_that_differ_only_in_attributes_are_separate_fallback_targets() {
+    let router = attribute_router(vec![standard("a"), blue("a")], None);
+    let chain = chain(&router, &[ChainEntryConfig::route("sol")]);
+
+    assert_eq!(chain.members().len(), 2);
+    assert_eq!(positions_after(&router, &chain, 0, false), [1]);
+    assert_eq!(positions_after(&router, &chain, 0, true), [1, 0]);
+}
+
+// Given: rows that repeat a member exactly, or that differ only by effort (two chain entries
+// over one route), next to a row whose attributes differ
+// When: a cycle runs
+// Then: only the attribute-different row is a new target; repeats add no attempt and the cycle ends
+#[test]
+fn repeated_rows_are_not_new_targets_but_an_attribute_difference_is() {
+    let router = attribute_router(
+        vec![standard("a"), standard("a"), blue("a"), blue("a")],
+        None,
+    );
+    let first = chain(&router, &[ChainEntryConfig::route("sol")]);
+    assert_eq!(positions_after(&router, &first, 0, false), [2]);
+    assert_eq!(positions_after(&router, &first, 0, true), [2, 0]);
+
+    let router = attribute_router(vec![standard("a")], None);
+    let efforts = chain(
+        &router,
+        &[
+            ChainEntryConfig::with_effort("sol", "high"),
+            ChainEntryConfig::with_effort("sol", "low"),
+        ],
+    );
+    assert_eq!(
+        positions_after(&router, &efforts, 0, false),
+        Vec::<usize>::new()
+    );
+    // A transient failure retries the origin once at the end of the cycle, never the duplicate row.
+    assert_eq!(positions_after(&router, &efforts, 0, true), [0]);
+}
+
+// Given: a 429 recorded for one profile and slug
+// When: the chain holds that slug with several attributes, plus another slug and profile
+// Then: every attribute of the limited slug waits until the deadline; the others stay usable
+#[test]
+fn a_429_cools_every_attribute_of_its_slug_but_not_another_slug_or_profile() {
+    let health = Arc::new(ProviderHealth::default());
+    let now = Instant::now();
+    let limited = candidate("a", config::ModelSpeed::Fast, Default::default());
+    health.record_failure(
+        "a",
+        "a-model",
+        FailureKind::RateLimited,
+        Some(Duration::from_secs(30)),
+        now,
+    );
+    let router = attribute_router(
+        vec![limited, standard("a"), blue("a"), standard("b")],
+        Some(health.clone()),
+    );
+    let chain = chain(&router, &[ChainEntryConfig::route("sol")]);
+
+    assert_eq!(positions_after(&router, &chain, 0, true), [3]);
+    let mut affinity = SessionAffinity::default();
+    assert_eq!(router.resolve_chain(&mut affinity, "run-1", &chain), Ok(3));
+    assert!(health.is_cooling_down("a", "a-model", now + Duration::from_secs(29)));
+    assert!(!health.is_cooling_down("a", "a-model", now + Duration::from_secs(30)));
+    assert!(!health.is_cooling_down("a", "other-model", now));
+    assert!(!health.is_cooling_down("b", "a-model", now));
+}
+
+// Given: the Blue member of a profile stopped by a refused program
+// When: the chain is resolved and cycled
+// Then: that member alone is passed over; the standard member of the same profile and slug and
+// the Red member are used
+#[test]
+fn a_stopped_member_is_passed_over_alone() {
+    let health = Arc::new(ProviderHealth::default());
+    let red = candidate("a", Default::default(), config::DaybreakAccess::Red);
+    let router = attribute_router(
+        vec![blue("a"), standard("a"), red.clone()],
+        Some(health.clone()),
+    );
+    let chain = chain(&router, &[ChainEntryConfig::route("sol")]);
+    let stopped = crate::member_key("a", "a-model", blue("a").attributes());
+    health.record_member_stop(&stopped);
+
+    assert!(health.is_member_stopped(&stopped));
+    assert!(!health.is_member_stopped(&crate::member_key("a", "a-model", Default::default())));
+    assert!(!health.is_member_stopped(&crate::member_key("a", "a-model", red.attributes())));
+    assert!(!health.is_cooling_down("a", "a-model", Instant::now()));
+    let mut affinity = SessionAffinity::default();
+    assert_eq!(router.resolve_chain(&mut affinity, "run-1", &chain), Ok(1));
+    assert_eq!(positions_after(&router, &chain, 1, false), [2]);
+}
+
+// Given: a run pinned to the Blue member
+// When: the list is reordered, then the Blue row is removed
+// Then: the pin follows the Blue member, and never lands on the plain member that now holds
+// its old position
+#[test]
+fn a_blue_pin_follows_its_member_when_the_list_is_reordered_or_loses_it() {
+    let pinned = attribute_router(vec![standard("a"), blue("a")], None);
+    let before = chain(&pinned, &[ChainEntryConfig::route("sol")]);
+    let mut affinity = SessionAffinity::default();
+    crate::pin(&mut affinity, "run-1", &before, 1);
+
+    let reordered = attribute_router(vec![blue("a"), standard("a")], None);
+    let after = chain(&reordered, &[ChainEntryConfig::route("sol")]);
+    assert_eq!(
+        reordered.resolve_chain(&mut affinity, "run-1", &after),
+        Ok(0)
+    );
+
+    let mut affinity = SessionAffinity::default();
+    crate::pin(&mut affinity, "run-1", &before, 1);
+    let removed = attribute_router(vec![standard("a"), standard("b")], None);
+    let without = chain(&removed, &[ChainEntryConfig::route("sol")]);
+    assert_eq!(
+        removed.resolve_chain(&mut affinity, "run-1", &without),
+        Ok(1),
+        "the pin resumes as a fallback from its old position; it is not taken by the plain member"
+    );
 }

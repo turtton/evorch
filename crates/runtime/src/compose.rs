@@ -617,7 +617,7 @@ impl RoutedModel {
     /// 具体モデルの context window。設定を優先し、次にルーターのカタログ、最後に models.dev
     /// のキャッシュ (Cursor docs 表は models.dev に無いモデルの予備)。不明なら `None`。
     fn context_window(&self, route: &routing::ResolvedRoute) -> Option<u64> {
-        let (base_model_id, _) = config::types::provider::parse_model_speed(&route.model_id);
+        let base_model_id = route.model_id.as_str();
         self.configured_windows
             .get(&format!("{}/{base_model_id}", route.profile))
             .or_else(|| self.configured_windows.get(base_model_id))
@@ -637,13 +637,12 @@ impl RoutedModel {
     /// models.dev のキャッシュが読み込み済み (共有セル、なければ btw 用のローカル読み取り) ならそれで、なければ予備の表だけで解決した window。
     fn metadata_window(&self, profile: &str, model_id: &str) -> Option<u64> {
         let provider = self.provider_configs.get(profile)?;
-        let (base_model_id, _) = config::types::provider::parse_model_speed(model_id);
         let entry = provider
             .models
             .iter()
-            .find(|entry| entry.id == model_id || entry.id == base_model_id)
+            .find(|entry| entry.id == model_id)
             .cloned()
-            .unwrap_or_else(|| config::ModelEntryConfig::enabled(base_model_id));
+            .unwrap_or_else(|| config::ModelEntryConfig::enabled(model_id));
         let catalog = self
             .metadata_catalog
             .get()
@@ -746,10 +745,19 @@ impl RoutedModel {
                         kind,
                     });
                 }
+                let attributes =
+                    config::ModelAttributes::new(preference.speed, preference.daybreak);
+                if let Some(problem) = provider.profile.attribute_problem(attributes) {
+                    return Err(model_error(format!(
+                        "the selected model `{}/{model_id}`: {problem}",
+                        preference.profile
+                    )));
+                }
                 ResolvedInvocation {
                     route: routing::ResolvedRoute {
                         profile: preference.profile.clone(),
                         model_id: model_id.clone(),
+                        attributes,
                     },
                     generation: config::GenerationOverridesConfig::default(),
                     reasoning_effort: preference.reasoning_effort.clone(),
@@ -764,7 +772,7 @@ impl RoutedModel {
                         &invocation.run_id,
                         &chain_key(role, invocation.category.as_deref()),
                     )
-                    .map(|pin| routing::member_key(&pin.profile, &pin.model));
+                    .map(routing::RoutePin::member_key);
                 let (binding, choice) =
                     self.resolve_binding_in(affinity, invocation, role, router)?;
                 let member = choice.chain.member(choice.position);
@@ -778,6 +786,71 @@ impl RoutedModel {
                 }
             }
         })
+    }
+
+    /// Why the speed and Daybreak of `route` cannot be sent, or `None` when they can. A
+    /// protocol that cannot carry them and a catalog that rules them out refuse; a catalog
+    /// that is silent does not (the request is sent as asked).
+    async fn attribute_refusal(
+        &self,
+        provider: &routing::ComposedProvider,
+        route: &routing::ResolvedRoute,
+        service_tier: Option<providers::ServiceTier>,
+    ) -> Result<Option<String>, RuntimeError> {
+        if route.attributes.is_default() && service_tier.is_none() {
+            return Ok(None);
+        }
+        if let Some(problem) = provider.profile.attribute_problem(route.attributes) {
+            return Ok(Some(problem));
+        }
+        let probe = ChatRequest {
+            tool_choice: None,
+            model: route.model_id.clone(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            service_tier,
+            access_program: access_program(route.attributes.daybreak),
+            output_schema: None,
+            observation: None,
+            responses_replay: None,
+        };
+        provider
+            .client
+            .attribute_refusal(&provider.auth, &probe)
+            .await
+            .map_err(provider_error)
+    }
+
+    /// Records that Codex refused the Daybreak of `route`: only this member (profile, model,
+    /// speed and daybreak) stops, for the life of the run's health. The profile and the
+    /// same model's other attributes stay usable, and nothing is persisted.
+    fn record_member_stop(
+        &self,
+        route: &routing::ResolvedRoute,
+        run_id: &str,
+        bus: Option<&EventBus>,
+    ) {
+        let cooldown = self
+            .run_health(run_id)
+            .shared
+            .record_member_stop(&route.member_key());
+        tracing::warn!(profile = %cooldown.profile, model = ?cooldown.model,
+            attributes = ?cooldown.attributes, "provider member stopped: access program not enabled");
+        if let Some(bus) = bus.or(self.event_bus.as_deref()) {
+            bus.emit(event_bus::Event::new(
+                event_bus::ProviderEvent::CooldownStarted {
+                    profile: cooldown.profile,
+                    model: cooldown.model,
+                    attributes: cooldown.attributes.and_then(attributes_label),
+                    failure: event_bus::ProviderFailureKind::Auth,
+                    cooldown_ms: None,
+                    run_id: Some(run_id.to_owned()),
+                },
+            ));
+        }
     }
 
     /// 失敗をクールダウンへ記録し、開始・延長したら観測イベントを発行する。
@@ -805,6 +878,7 @@ impl RoutedModel {
                 event_bus::ProviderEvent::CooldownStarted {
                     profile: cooldown.profile,
                     model: cooldown.model,
+                    attributes: cooldown.attributes.and_then(attributes_label),
                     failure: failure.into(),
                     cooldown_ms: cooldown
                         .duration
@@ -824,19 +898,19 @@ impl RoutedModel {
     ) -> Result<Option<providers::ResolvedResponsesScope>, RuntimeError> {
         let route = self.resolve_invocation(invocation, role, tools)?.route;
         let provider = &self.providers[&route.profile];
-        let (base, speed) = config::types::provider::parse_model_speed(&route.model_id);
         let request = ChatRequest {
             tool_choice: None,
-            model: base.into(),
+            model: route.model_id.clone(),
             messages: Vec::new(),
             tools: Vec::new(),
             temperature: None,
             max_tokens: None,
             reasoning_effort: None,
-            service_tier: tier.unwrap_or_else(|| replay_service_tier(speed)),
+            service_tier: tier.unwrap_or_else(|| replay_service_tier(route.attributes.speed)),
+            access_program: access_program(route.attributes.daybreak),
             output_schema: None,
             observation: None,
-            responses_replay: Some(replay_metadata(&route.model_id, speed)),
+            responses_replay: Some(replay_metadata(&route)),
         };
         provider
             .client
@@ -850,7 +924,7 @@ impl RoutedModel {
         invocation: &AgentInvocationContext,
         role: Role,
         route: &routing::ResolvedRoute,
-        pinned_before: Option<&(String, String)>,
+        pinned_before: Option<&routing::MemberKey>,
         messages: &[Message],
         chain_member: bool,
     ) -> Option<bool> {
@@ -938,27 +1012,42 @@ impl RoutedModel {
         let mut cycle: Option<routing::FallbackCycle> = None;
         let mut failures = Vec::new();
         loop {
-            let (base_model_id, speed) =
-                config::types::provider::parse_model_speed(&route.model_id);
+            let base_model_id = route.model_id.as_str();
             let provider =
                 self.providers
                     .get(&route.profile)
                     .ok_or_else(|| RuntimeError::Model {
                         reason: "resolved provider profile is unavailable".to_string(),
                     })?;
-            if !self.verify_candidates().await.contains(&route.profile) {
-                let failure = self
-                    .verification
-                    .get()
-                    .and_then(|results| results.get(&route.profile))
-                    .and_then(|result| result.as_ref().err())
-                    .map_or_else(
-                        || "profile was not verified".to_owned(),
-                        ToString::to_string,
-                    );
+            let service_tier = benchmark.map_or_else(
+                || replay_service_tier(route.attributes.speed),
+                |settings| settings.service_tier,
+            );
+            // The speed and Daybreak are judged before any scope resolution or send, from the
+            // wire's own snapshot: a candidate the catalog rules out receives no inference HTTP.
+            let unavailable = if self.verify_candidates().await.contains(&route.profile) {
+                self.attribute_refusal(provider, &route, service_tier)
+                    .await?
+                    .map(|reason| format!("unsupported: {reason}"))
+            } else {
+                Some(
+                    self.verification
+                        .get()
+                        .and_then(|results| results.get(&route.profile))
+                        .and_then(|result| result.as_ref().err())
+                        .map_or_else(
+                            || "profile was not verified".to_owned(),
+                            ToString::to_string,
+                        ),
+                )
+            };
+            if let Some(failure) = unavailable {
                 let detail = format!(
-                    "profile={} model={}: {failure}",
-                    route.profile, route.model_id
+                    "profile={} model={}{}: {failure}",
+                    route.profile,
+                    route.model_id,
+                    attributes_label(route.attributes)
+                        .map_or_else(String::new, |label| format!(" attributes={label}"))
                 );
                 let detail = if provider.auth.api_key.is_empty() {
                     detail
@@ -1052,7 +1141,7 @@ impl RoutedModel {
                 return Err(RuntimeError::ModelSwitch {
                     selected: format!("{}/{}", route.profile, route.model_id),
                     resummarize,
-                    member: chain.as_ref().map(|_| route.member_key()),
+                    member: chain.as_ref().map(|_| Box::new(route.member_key())),
                 });
             }
             let accepts_images = self
@@ -1060,7 +1149,7 @@ impl RoutedModel {
                 .await;
             let mut request = ChatRequest {
                 tool_choice: None,
-                responses_replay: Some(replay_metadata(&route.model_id, speed)),
+                responses_replay: Some(replay_metadata(&route)),
                 output_schema: output_schema.cloned(),
                 model: base_model_id.to_owned(),
                 messages: images::for_model(messages, &tools, accepts_images),
@@ -1073,10 +1162,8 @@ impl RoutedModel {
                         .await
                 },
                 reasoning_effort: reasoning_effort.clone(),
-                service_tier: benchmark.map_or_else(
-                    || replay_service_tier(speed),
-                    |settings| settings.service_tier,
-                ),
+                service_tier,
+                access_program: access_program(route.attributes.daybreak),
                 observation: Some(ObservationContext {
                     attempts: invocation.attempts.clone(),
                     turn: invocation.turn.clone(),
@@ -1183,14 +1270,27 @@ impl RoutedModel {
                     selected: format!("{}/{}", route.profile, route.model_id),
                 });
             }
-            let failure = routing::FailureKind::classify(&error, provider.profile.provider_type);
-            self.record_cooldown(
+            // A refused Daybreak is separated from a general 403 before the chain is looked at,
+            // so an explicit selection stops that member too.
+            let failure = if routing::is_access_program_denial(
+                &error,
                 &route,
-                failure,
-                routing::retry_after(&error),
-                &invocation.run_id,
-                bus,
-            );
+                provider.profile.provider_type,
+            ) {
+                self.record_member_stop(&route, &invocation.run_id, bus);
+                routing::FailureKind::Auth
+            } else {
+                let failure =
+                    routing::FailureKind::classify(&error, provider.profile.provider_type);
+                self.record_cooldown(
+                    &route,
+                    failure,
+                    routing::retry_after(&error),
+                    &invocation.run_id,
+                    bus,
+                );
+                failure
+            };
             let exhausted = || RuntimeError::Model {
                 reason: failures.join("; fell back to "),
             };
@@ -1254,8 +1354,10 @@ impl RoutedModel {
                 event_bus::ProviderEvent::FallbackTriggered {
                     from_provider: from.profile.clone(),
                     from_model: Some(from.model_id.clone()),
+                    from_attributes: attributes_label(from.attributes),
                     to_provider: member.target.profile.clone(),
                     to_model: member.target.model_id.clone(),
+                    to_attributes: attributes_label(member.target.attributes),
                     logical_model: member.route.clone(),
                     session_id: invocation.run_id.clone(),
                     failure: step.failure.into(),
@@ -1475,7 +1577,7 @@ impl AgentModel for RoutedModel {
             reasoning_effort,
             ..
         } = self.resolve_invocation(invocation, role, tools)?;
-        let (_, speed) = config::types::provider::parse_model_speed(&route.model_id);
+        let speed = route.attributes.speed;
         let protocol = self.providers[&route.profile].profile.api_protocol;
         let max_tokens = self
             .output_limit(&invocation.run_id, &route, generation.max_tokens)
@@ -1488,6 +1590,8 @@ impl AgentModel for RoutedModel {
             preference: crate::ModelPreference {
                 profile: route.profile,
                 model: Some(route.model_id.clone()),
+                speed: route.attributes.speed,
+                daybreak: route.attributes.daybreak,
                 reasoning_effort,
             },
             generation,
@@ -1554,7 +1658,32 @@ impl AgentModel for RoutedModel {
         let Some(compactor) = provider.client.compactor() else {
             return Ok(None);
         };
-        let (base_model_id, speed) = config::types::provider::parse_model_speed(&route.model_id);
+        // A compaction is sent with the member's speed and Daybreak, so it is judged first,
+        // from the same snapshot as an ordinary generation and before any scope resolution:
+        // a member the catalog rules out receives no compaction HTTP. The reason goes back
+        // to the summarizer path like any other official-compaction failure.
+        if let Some(reason) = self
+            .attribute_refusal(
+                provider,
+                &route,
+                replay_service_tier(route.attributes.speed),
+            )
+            .await?
+        {
+            return Err(RuntimeError::Model {
+                reason: format!(
+                    "profile={} model={}{}: unsupported: {reason}",
+                    route.profile,
+                    route.model_id,
+                    attributes_label(route.attributes)
+                        .map_or_else(String::new, |label| format!(" attributes={label}"))
+                )
+                .chars()
+                .take(500)
+                .collect(),
+            });
+        }
+        let base_model_id = route.model_id.as_str();
         let model_allows_tools = !matches!(
             self.router
                 .catalog()
@@ -1571,7 +1700,7 @@ impl AgentModel for RoutedModel {
             .await;
         let mut request = ChatRequest {
             tool_choice: None,
-            responses_replay: Some(replay_metadata(&route.model_id, speed)),
+            responses_replay: Some(replay_metadata(&route)),
             model: base_model_id.to_owned(),
             messages: images::for_model(messages, &tools, accepts_images),
             tools,
@@ -1580,7 +1709,8 @@ impl AgentModel for RoutedModel {
                 .output_limit(&invocation.run_id, &route, generation.max_tokens)
                 .await,
             reasoning_effort,
-            service_tier: replay_service_tier(speed),
+            service_tier: replay_service_tier(route.attributes.speed),
+            access_program: access_program(route.attributes.daybreak),
             output_schema: None,
             observation: Some(ObservationContext {
                 attempts: None,
@@ -1624,7 +1754,18 @@ impl AgentModel for RoutedModel {
                         .collect();
                     request.responses_replay.as_mut().unwrap().expected_scope = Some(*actual);
                 }
-                Err(error) => return Err(provider_error(error)),
+                Err(error) => {
+                    // Only an exact refusal of the access program stops the member; the
+                    // summarizer fallback above this call is unchanged.
+                    if routing::is_access_program_denial(
+                        &error,
+                        &route,
+                        provider.profile.provider_type,
+                    ) {
+                        self.record_member_stop(&route, &invocation.run_id, None);
+                    }
+                    return Err(provider_error(error));
+                }
             }
         }
         Err(RuntimeError::Model {
@@ -1701,7 +1842,10 @@ impl AgentModel for RoutedModel {
             messages,
             resolved.chain.is_some(),
         ) {
-            let member = resolved.chain.as_ref().map(|_| resolved.route.member_key());
+            let member = resolved
+                .chain
+                .as_ref()
+                .map(|_| Box::new(resolved.route.member_key()));
             if let Some(choice) = resolved.chain {
                 routing::pin(
                     &mut self
@@ -1847,6 +1991,22 @@ impl AgentModel for RoutedModel {
         }
     }
 
+    fn selected_attributes_for_invocation(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> config::ModelAttributes {
+        let router = self.existing_run_router(&invocation.run_id, false);
+        let mut scratch = self
+            .affinity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.resolve_binding_in(&mut scratch, invocation, role, &router)
+            .map(|(_, choice)| choice.chain.member(choice.position).target.attributes)
+            .unwrap_or_default()
+    }
+
     fn selected_reasoning_effort(&self, role: Role, category: Option<&str>) -> Option<String> {
         let (_, choice) = self.resolve_unscoped_binding(role, category).ok()?;
         choice
@@ -1886,6 +2046,7 @@ impl AgentModel for RoutedModel {
                 position: pin.position,
                 profile: pin.profile,
                 model: pin.model,
+                attributes: pin.attributes,
             })
             .collect()
     }
@@ -1918,6 +2079,7 @@ impl AgentModel for RoutedModel {
                     position: pin.position,
                     profile: pin.profile.clone(),
                     model: pin.model.clone(),
+                    attributes: pin.attributes,
                 },
             );
         }
@@ -1942,10 +2104,9 @@ impl AgentModel for RoutedModel {
 
     fn catalog_context_window(&self, selected_model: &str) -> Option<u64> {
         let (_, model_id) = selected_model.split_once('/')?;
-        let (base_model_id, _) = config::types::provider::parse_model_speed(model_id);
         self.router
             .catalog()
-            .get(base_model_id)
+            .get(model_id)
             .map(|entry| entry.context_window)
             .filter(|window| *window > 0)
     }
@@ -1972,8 +2133,8 @@ struct ResolvedInvocation {
     chain: Option<ChainChoice>,
     /// Whether the member that answers becomes the run's pin; summaries leave it alone.
     pin_on_success: bool,
-    /// The run's pinned (profile, model) before this request, to detect a switch.
-    pinned_before: Option<(String, String)>,
+    /// The run's pinned member before this request, to detect a switch.
+    pinned_before: Option<routing::MemberKey>,
 }
 
 /// A role's expanded chain and the member chosen for this request.
@@ -2034,27 +2195,45 @@ fn route_resolution_error(
     }
 }
 
-fn replay_service_tier(
-    speed: config::types::provider::ModelSpeed,
-) -> Option<providers::ServiceTier> {
+fn replay_service_tier(speed: config::ModelSpeed) -> Option<providers::ServiceTier> {
     match speed {
-        config::types::provider::ModelSpeed::Fast => Some(providers::ServiceTier::Priority),
-        config::types::provider::ModelSpeed::Standard => None,
+        config::ModelSpeed::Standard => None,
+        config::ModelSpeed::Fast => Some(providers::ServiceTier::Priority),
+        config::ModelSpeed::Ultrafast => Some(providers::ServiceTier::Ultrafast),
     }
 }
 
-fn replay_metadata(
-    route_model: &str,
-    speed: config::types::provider::ModelSpeed,
-) -> providers::ResponsesReplayContext {
+fn access_program(daybreak: config::DaybreakAccess) -> Option<providers::DaybreakProgram> {
+    match daybreak {
+        config::DaybreakAccess::Off => None,
+        config::DaybreakAccess::Blue => Some(providers::DaybreakProgram::Blue),
+        config::DaybreakAccess::Red => Some(providers::DaybreakProgram::Red),
+    }
+}
+
+fn replay_metadata(route: &routing::ResolvedRoute) -> providers::ResponsesReplayContext {
     providers::ResponsesReplayContext {
-        route_model: route_model.into(),
-        speed: match speed {
-            config::types::provider::ModelSpeed::Fast => providers::ResponsesSpeed::Fast,
-            config::types::provider::ModelSpeed::Standard => providers::ResponsesSpeed::Standard,
+        route_model: route.model_id.clone(),
+        speed: match route.attributes.speed {
+            config::ModelSpeed::Standard => providers::ResponsesSpeed::Standard,
+            config::ModelSpeed::Fast => providers::ResponsesSpeed::Fast,
+            config::ModelSpeed::Ultrafast => providers::ResponsesSpeed::Ultrafast,
         },
         expected_scope: None,
     }
+}
+
+/// The speed and Daybreak of a member for events and diagnostics (`fast`, `blue`,
+/// `fast+blue`); `None` for standard / off, which names no attribute.
+pub fn attributes_label(attributes: config::ModelAttributes) -> Option<String> {
+    let parts: Vec<&str> = [
+        (!attributes.speed.is_default()).then(|| attributes.speed.as_str()),
+        (!attributes.daybreak.is_default()).then(|| attributes.daybreak.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("+"))
 }
 
 fn provider_error(error: providers::ProviderError) -> RuntimeError {
@@ -2170,6 +2349,7 @@ pub fn compose_routed_model(
                     .model
                     .clone()
                     .unwrap_or_else(|| provider.profile.default_model.clone()),
+                attributes: candidate.attributes(),
             })
         })
         .collect();

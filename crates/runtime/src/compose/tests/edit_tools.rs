@@ -109,6 +109,7 @@ async fn restored_checkpoint_with_unknown_edit_interface_resummarizes_once() {
                     position: 0,
                     profile: "local".into(),
                     model: "gpt-5.5".into(),
+                    attributes: Default::default(),
                 }],
             );
             let invocation = AgentInvocationContext {
@@ -118,6 +119,8 @@ async fn restored_checkpoint_with_unknown_edit_interface_resummarizes_once() {
                     profile: "local".into(),
                     model: Some("gpt-5.5".into()),
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }),
                 ..Default::default()
             };
@@ -131,7 +134,11 @@ async fn restored_checkpoint_with_unknown_edit_interface_resummarizes_once() {
                     )
                     .await,
                 Err(RuntimeError::ModelSwitch {
-                    member: (!explicit).then(|| routing::member_key("local", "gpt-5.5")),
+                    member: (!explicit).then(|| Box::new(routing::member_key(
+                        "local",
+                        "gpt-5.5",
+                        Default::default()
+                    ))),
                     selected: "local/gpt-5.5".into(),
                     resummarize: true
                 })
@@ -177,6 +184,7 @@ async fn unknown_edit_history_uses_only_incompatible_tool_calls_as_switch_eviden
                     position: 0,
                     profile: "local".into(),
                     model: "mock-model".into(),
+                    attributes: Default::default(),
                 }],
             );
             let messages = old_tool
@@ -207,7 +215,11 @@ async fn unknown_edit_history_uses_only_incompatible_tool_calls_as_switch_eviden
                 assert_eq!(
                     result,
                     Err(RuntimeError::ModelSwitch {
-                        member: Some(routing::member_key("local", "mock-model")),
+                        member: Some(Box::new(routing::member_key(
+                            "local",
+                            "mock-model",
+                            Default::default()
+                        ))),
                         selected: "local/mock-model".into(),
                         resummarize: true
                     })
@@ -286,6 +298,8 @@ async fn explicit_model_change_resummarizes_once_and_summaries_do_not_reset_it()
             profile: "local".into(),
             model: Some("gpt-5.5".into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     };
@@ -339,6 +353,7 @@ async fn selected_edit_tool_follows_the_run_pin_and_frozen_benchmark_route() {
             position: 1,
             profile: "profile-1".into(),
             model: "model-1".into(),
+            attributes: Default::default(),
         }],
     );
     assert_eq!(
@@ -455,16 +470,19 @@ async fn compatible_model_entry_can_select_apply_patch() {
 }
 
 #[tokio::test]
-async fn fast_model_entry_override_is_shared_by_requests_preview_and_frozen_benchmarks() {
-    let (mut model, requests) = routed_model(Ok(response()), "gpt-5.5+fast", None);
+async fn fast_candidate_uses_its_slugs_edit_tool_for_requests_preview_and_frozen_benchmarks() {
+    let (mut model, requests) = routed_model_with_speed(
+        Ok(response()),
+        "gpt-5.5",
+        None,
+        None,
+        config::ModelSpeed::Fast,
+    );
     openai(&mut model);
     let selection = &mut model.providers.get_mut("local").unwrap().profile.edit_tool;
     selection
         .models
-        .insert("gpt-5.5".into(), EditToolConfig::ApplyPatch);
-    selection
-        .models
-        .insert("gpt-5.5+fast".into(), EditToolConfig::Edit);
+        .insert("gpt-5.5".into(), EditToolConfig::Edit);
     call(&model, "fast").await.unwrap();
     assert_eq!(
         names(&requests.lock().unwrap()[0].tools),
@@ -507,15 +525,21 @@ async fn fast_model_entry_override_is_shared_by_requests_preview_and_frozen_benc
 }
 
 #[tokio::test]
-async fn fast_model_entry_override_is_used_for_official_compaction() {
-    let (mut model, requests) = routed_model(Ok(response()), "gpt-5.5+fast", None);
+async fn fast_candidate_uses_its_slugs_edit_tool_for_official_compaction() {
+    let (mut model, requests) = routed_model_with_speed(
+        Ok(response()),
+        "gpt-5.5",
+        None,
+        None,
+        config::ModelSpeed::Fast,
+    );
     openai(&mut model);
     let provider = model.providers.get_mut("local").unwrap();
     provider
         .profile
         .edit_tool
         .models
-        .insert("gpt-5.5+fast".into(), EditToolConfig::Edit);
+        .insert("gpt-5.5".into(), EditToolConfig::Edit);
     provider.client = Arc::new(super::official_compaction::OfficialClient {
         requests: requests.clone(),
         fail: false,
@@ -590,6 +614,8 @@ async fn unsupported_capability_still_sends_no_tools() {
                     profile: "local".into(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }),
                 ..Default::default()
             },
@@ -613,6 +639,8 @@ async fn unsupported_capability_still_sends_no_tools() {
                     profile: "local".into(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }),
                 ..Default::default()
             },
@@ -651,6 +679,8 @@ async fn gpt5_to_non_gpt_fallback_rebuilds_the_full_authorized_set() {
                         profile: format!("profile-{i}"),
                         model: None,
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     })
                     .collect(),
             )]),
@@ -709,6 +739,8 @@ async fn same_profile_same_family_fallback_still_resummarizes_when_edit_tools_ch
                         profile: "local".into(),
                         model: Some(model.into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     })
                     .collect(),
             )]),
@@ -730,7 +762,11 @@ async fn same_profile_same_family_fallback_still_resummarizes_when_edit_tools_ch
     assert_eq!(
         call(&model, "same-family").await,
         Err(RuntimeError::ModelSwitch {
-            member: Some(routing::member_key("local", "gpt-5.5")),
+            member: Some(Box::new(routing::member_key(
+                "local",
+                "gpt-5.5",
+                Default::default()
+            ))),
             selected: "local/gpt-5.5".into(),
             resummarize: true,
         }),

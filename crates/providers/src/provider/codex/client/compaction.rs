@@ -136,6 +136,24 @@ impl CompactionStream {
                 }));
             }
             "response.failed" | "response.incomplete" | "error" => {
+                // The code is kept only when it is exactly the refusal of the access program, so
+                // the caller can stop that member; any other failure stays as opaque as before.
+                let code = match event {
+                    "response.failed" => value["response"]["error"]["code"].as_str(),
+                    "error" => value["error"]["code"]
+                        .as_str()
+                        .or_else(|| value["code"].as_str()),
+                    _ => None,
+                };
+                if code == Some(crate::error::ACCESS_PROGRAM_NOT_ENABLED) {
+                    return Err(ProviderError::Http {
+                        status: 400,
+                        body: format!(
+                            "{}: the requested access program is not enabled",
+                            crate::error::ACCESS_PROGRAM_NOT_ENABLED
+                        ),
+                    });
+                }
                 return Err(invalid("Codex compaction が完了せず失敗しました"));
             }
             // message / reasoning / function_call などは通常生成として扱わない。

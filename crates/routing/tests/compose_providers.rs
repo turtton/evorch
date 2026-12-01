@@ -113,6 +113,8 @@ fn compose_builds_clients_and_router_with_discovered_models() {
             profile: PROFILE.to_string(),
             model: None,
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }],
     );
     let composed = compose_providers(&config, deps(populated_env())).expect("composeに成功する");
@@ -201,6 +203,8 @@ fn compose_respects_explicit_routes() {
                 profile: PROFILE.to_string(),
                 model: None,
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }],
         )]),
     };

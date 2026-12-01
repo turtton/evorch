@@ -69,6 +69,32 @@ pub(crate) enum CompactionError {
     PrepareFailed(String),
 }
 
+/// Speed and Daybreak of the next request's member. The identity string of
+/// [`selected_model`] carries neither, so a summary or compaction sent to that member asks
+/// for them: the switch destination first, then an interactive override, then the pin.
+fn selected_attributes(
+    state: &LoopState,
+    member: Option<&routing::MemberKey>,
+) -> config::ModelAttributes {
+    if let Some(member) = member {
+        return member.attributes;
+    }
+    if state.task.config.review_basis.is_none()
+        && let Some(preference) = state.channels.model_preference_rx.borrow().clone()
+    {
+        return config::ModelAttributes::new(preference.speed, preference.daybreak);
+    }
+    state.shared.model.selected_attributes_for_invocation(
+        &crate::AgentInvocationContext {
+            run_id: state.caller_run_id().to_string(),
+            category: state.task.config.category.clone(),
+            review_basis: state.task.config.review_basis.clone(),
+            ..Default::default()
+        },
+        state.run_role(),
+    )
+}
+
 /// Resolve the identity of the next request, including an interactive override.
 pub(crate) fn selected_model(state: &LoopState) -> String {
     let preference = if state.task.config.review_basis.is_none() {
@@ -285,10 +311,15 @@ pub(crate) async fn compact_candidate(
     let model_preference = selected
         .filter(|_| state.task.config.review_basis.is_none())
         .and_then(|selected| selected.split_once("/"))
-        .map(|(profile, model)| crate::ModelPreference {
-            profile: profile.into(),
-            model: Some(model.into()),
-            reasoning_effort: None,
+        .map(|(profile, model)| {
+            let attributes = selected_attributes(state, None);
+            crate::ModelPreference {
+                profile: profile.into(),
+                model: Some(model.into()),
+                speed: attributes.speed,
+                daybreak: attributes.daybreak,
+                reasoning_effort: None,
+            }
         })
         .or_else(|| {
             if state.task.config.review_basis.is_none() {
@@ -611,13 +642,16 @@ pub(crate) async fn prepare_model_switch(
             .map_err(|error| CompactionError::PrepareFailed(error.to_string()))?
             .map(|actual| actual.target.member_key());
     }
+    let attributes = selected_attributes(state, destination.as_ref());
     let preference = destination
         .as_ref()
-        .map(|(profile, model)| (profile.as_str(), model.as_str()))
+        .map(|key| (key.profile.as_str(), key.model.as_str()))
         .or_else(|| selected.split_once('/'))
         .map(|(profile, model)| crate::ModelPreference {
             profile: profile.into(),
             model: Some(model.into()),
+            speed: attributes.speed,
+            daybreak: attributes.daybreak,
             reasoning_effort: None,
         });
     if let (Some(frozen), Some(destination)) = (&mut candidate.model_system, destination) {

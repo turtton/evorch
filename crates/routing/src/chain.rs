@@ -62,12 +62,11 @@ impl Chain {
         }
     }
 
-    /// (プロファイル, 具体モデル) が一致する最初のメンバーの位置。
-    pub fn position_of(&self, profile: &str, model: &str) -> Option<usize> {
-        let key = crate::member_key(profile, model);
+    /// 同じ (プロファイル, 具体モデル, 速度, Daybreak) の最初のメンバーの位置。
+    pub fn position_of(&self, key: &crate::MemberKey) -> Option<usize> {
         self.members
             .iter()
-            .position(|member| member.target.member_key() == key)
+            .position(|member| member.target.member_key() == *key)
     }
 
     /// `origin` の次から試す順序。`origin` 自身は含まない。
@@ -120,7 +119,7 @@ struct Failure {
 pub struct FallbackCycle {
     origin: usize,
     order: VecDeque<usize>,
-    tried: BTreeSet<(String, String)>,
+    tried: BTreeSet<crate::MemberKey>,
     failures: Vec<Option<Failure>>,
     last_failed: Option<usize>,
     retries: VecDeque<usize>,
@@ -236,7 +235,7 @@ impl FallbackCycle {
     }
 }
 
-fn member_key(chain: &Chain, position: usize) -> (String, String) {
+fn member_key(chain: &Chain, position: usize) -> crate::MemberKey {
     let target = &chain.members[position].target;
     target.member_key()
 }

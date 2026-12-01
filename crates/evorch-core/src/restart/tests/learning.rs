@@ -59,6 +59,8 @@ async fn cancelled_learning_preparation(direct_stop: bool) {
                 profile: "offline".into(),
                 model: None,
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             },
         });
     let source = runtime.delegate_background(

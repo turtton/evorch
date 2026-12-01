@@ -71,6 +71,18 @@ pub struct RouteCandidate {
     /// Added by the automatic grouping of the same model.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
+    /// Absent means standard.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::ModelSpeed::is_default"
+    )]
+    pub speed: crate::model_attributes::ModelSpeed,
+    /// Absent means off.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::DaybreakAccess::is_default"
+    )]
+    pub daybreak: crate::model_attributes::DaybreakAccess,
 }
 
 impl RouteCandidate {
@@ -267,6 +279,18 @@ pub struct RouteCandidateView {
     pub auto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ModelKind>,
+    /// Absent means standard.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::ModelSpeed::is_default"
+    )]
+    pub speed: crate::model_attributes::ModelSpeed,
+    /// Absent means off.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::DaybreakAccess::is_default"
+    )]
+    pub daybreak: crate::model_attributes::DaybreakAccess,
 }
 
 impl RouteCandidateView {
@@ -276,6 +300,8 @@ impl RouteCandidateView {
             provider_profile: self.provider_profile.clone(),
             model: self.model.clone(),
             auto: self.auto,
+            speed: self.speed,
+            daybreak: self.daybreak,
         }
     }
 }
@@ -582,6 +608,8 @@ mod tests {
                     provider_profile: "local".into(),
                     model: None,
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 })
                 .collect(),
         }
@@ -655,6 +683,8 @@ mod tests {
                     model: Some("m".into()),
                     auto: true,
                     kind: Some(ModelKind::Chat),
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
                 efforts: vec!["high".into()],
                 explicit_users: vec!["worker".into()],

@@ -76,6 +76,7 @@ fn request() -> ChatRequest {
             run_id: "cursor-contract".into(),
             ..Default::default()
         }),
+        access_program: None,
     }
 }
 fn client(server: &MockServer) -> CursorClient {

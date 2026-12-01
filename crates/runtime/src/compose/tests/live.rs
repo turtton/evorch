@@ -101,6 +101,8 @@ fn compose_routed_model_matches_compose_runtime_output() {
                             profile: "local".into(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         }],
                     )
                 })

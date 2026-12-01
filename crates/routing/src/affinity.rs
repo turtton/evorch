@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 /// チェーン内でピンしたメンバー。
 ///
 /// `position` は展開したチェーン ([`crate::Chain`]) 上の位置で、設定が変わって
-/// 位置がずれた場合は (プロファイル, 具体モデル) で引き直します。
+/// 位置がずれた場合は (プロファイル, 具体モデル, 速度, Daybreak) で引き直します。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RoutePin {
     /// 展開したチェーン上の位置。
@@ -14,6 +14,15 @@ pub struct RoutePin {
     pub profile: String,
     /// 具体モデル ID。
     pub model: String,
+    /// 速度と Daybreak。
+    pub attributes: config::ModelAttributes,
+}
+
+impl RoutePin {
+    /// ピンしたメンバーの識別。
+    pub fn member_key(&self) -> crate::MemberKey {
+        crate::member_key(&self.profile, &self.model, self.attributes)
+    }
 }
 
 /// セッションごとに、チェーンからピンしたメンバーへの対応を管理します。
@@ -81,6 +90,7 @@ mod tests {
             position,
             profile: profile.into(),
             model: model.into(),
+            attributes: Default::default(),
         }
     }
 

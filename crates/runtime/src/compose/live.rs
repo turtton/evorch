@@ -346,6 +346,15 @@ impl AgentModel for SwitchableModel {
             .selected_model_for_invocation(invocation, role)
     }
 
+    fn selected_attributes_for_invocation(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+    ) -> config::ModelAttributes {
+        self.current()
+            .selected_attributes_for_invocation(invocation, role)
+    }
+
     fn selected_model_for_run(&self, run_id: &str, role: Role, category: Option<&str>) -> String {
         self.current()
             .selected_model_for_run(run_id, role, category)

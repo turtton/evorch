@@ -439,6 +439,8 @@ async fn indexed_search_preserves_http_wire_prefix_and_input_derived_cache() {
                     profile: "local".into(),
                     model: Some(MODEL.into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
             ..Default::default()

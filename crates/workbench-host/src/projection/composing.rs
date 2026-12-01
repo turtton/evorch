@@ -406,6 +406,8 @@ mod tests {
                 session_id: run_id(),
                 failure: ProviderFailureKind::Server,
                 request_id: None,
+                from_attributes: None,
+                to_attributes: None,
             }
             .into(),
         ];

@@ -108,6 +108,7 @@ impl AgentModel for SelectionModel {
                 output_schema: None,
                 observation: None,
                 responses_replay: None,
+                access_program: None,
             },
         };
         self.inputs
@@ -139,6 +140,8 @@ fn explicit() -> ModelPreferenceUpdate {
         profile: "p".into(),
         model: Some("chosen".into()),
         reasoning_effort: Some("custom".into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     })
 }
 

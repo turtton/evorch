@@ -37,6 +37,8 @@ fn tool_router(catalog: ModelCatalog, models: [&str; 2]) -> Router {
                         profile: profile.into(),
                         model: Some(model.into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     })
                     .collect(),
             )]),
@@ -66,6 +68,7 @@ fn resolves_k3_when_discovered_capability_is_unknown() {
         Ok(ResolvedRoute {
             profile: "kimi".into(),
             model_id: "k3".into(),
+            attributes: Default::default(),
         })
     );
 }
@@ -92,40 +95,9 @@ fn resolves_kimi_k3_when_first_candidate_is_unavailable() {
         Ok(ResolvedRoute {
             profile: "neuralwatt".into(),
             model_id: "kimi-k3".into(),
+            attributes: Default::default(),
         })
     );
-}
-
-#[test]
-fn resolves_fast_variant_when_base_capability_is_unknown() {
-    // Given: discovered fast variants have no confirmed capabilities of their own.
-    for (first_availability, profile, model_id) in [
-        (Availability::Available, "kimi", "k3+fast"),
-        (Availability::Unavailable, "neuralwatt", "kimi-k3+fast"),
-    ] {
-        let mut catalog = discovered_catalog();
-        catalog.merge_discovered(vec!["k3+fast".into(), "kimi-k3+fast".into()]);
-        let mut first = catalog.get("k3+fast").expect("discovered variant").clone();
-        first.availability = first_availability;
-        catalog.merge_models_dev(vec![first]);
-        let router = tool_router(catalog, ["k3+fast", "kimi-k3+fast"]);
-
-        // When: resolving a speed variant with tool calling required.
-        let result = router.resolve(
-            &mut SessionAffinity::default(),
-            "run",
-            &LogicalModelId::from("kimi-k3"),
-        );
-
-        // Then: capability checks use the base ID while selection preserves the variant.
-        assert_eq!(
-            result,
-            Ok(ResolvedRoute {
-                profile: profile.into(),
-                model_id: model_id.into(),
-            })
-        );
-    }
 }
 
 fn discovered_catalog() -> ModelCatalog {
@@ -144,31 +116,31 @@ fn discovered_catalog() -> ModelCatalog {
 }
 
 #[test]
-fn skips_explicitly_unsupported_base_including_fast_variants() {
+fn skips_explicitly_unsupported_base() {
     // Given: only the first base model explicitly declares tools unsupported.
-    for models in [["k3", "kimi-k3"], ["k3+fast", "kimi-k3+fast"]] {
-        let mut catalog = discovered_catalog();
-        catalog.merge_discovered(models.map(String::from).into());
-        let mut unsupported = catalog.get("k3").expect("discovered base").clone();
-        unsupported.capabilities.tool_calling = false;
-        unsupported.attributes_confirmed = true;
-        catalog.merge_models_dev(vec![unsupported]);
-        let router = tool_router(catalog, models);
+    let models = ["k3", "kimi-k3"];
+    let mut catalog = discovered_catalog();
+    catalog.merge_discovered(models.map(String::from).into());
+    let mut unsupported = catalog.get("k3").expect("discovered base").clone();
+    unsupported.capabilities.tool_calling = false;
+    unsupported.attributes_confirmed = true;
+    catalog.merge_models_dev(vec![unsupported]);
+    let router = tool_router(catalog, models);
 
-        // When: resolving either standard or fast candidates.
-        let result = router.resolve(
-            &mut SessionAffinity::default(),
-            "run",
-            &LogicalModelId::from("kimi-k3"),
-        );
+    // When: resolving the candidates.
+    let result = router.resolve(
+        &mut SessionAffinity::default(),
+        "run",
+        &LogicalModelId::from("kimi-k3"),
+    );
 
-        // Then: the unsupported base is skipped even when its variant is unknown.
-        assert_eq!(
-            result,
-            Ok(ResolvedRoute {
-                profile: "neuralwatt".into(),
-                model_id: models[1].into(),
-            })
-        );
-    }
+    // Then: the unsupported base is skipped even when the next candidate is unknown.
+    assert_eq!(
+        result,
+        Ok(ResolvedRoute {
+            profile: "neuralwatt".into(),
+            model_id: models[1].into(),
+            attributes: Default::default(),
+        })
+    );
 }

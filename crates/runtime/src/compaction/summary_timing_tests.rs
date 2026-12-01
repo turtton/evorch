@@ -87,6 +87,8 @@ fn summarizer(interval: u64, chunks: u32) -> ModelSummarizer {
             profile: "kimi".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         idle_timeout: Duration::from_secs(settings.summary_idle_timeout_secs),
         timeout: Duration::from_secs(settings.summary_timeout_secs),

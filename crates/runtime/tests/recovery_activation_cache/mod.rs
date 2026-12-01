@@ -78,6 +78,8 @@ pub(super) fn settings(h: &Harness) -> Config {
             profile: "fallback".into(),
             model: None,
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         });
     current
         .routing
@@ -88,6 +90,8 @@ pub(super) fn settings(h: &Harness) -> Config {
             profile: "fallback".into(),
             model: None,
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         });
     current.agents.orchestrator.generation.temperature = Some(0.25);
     current.agents.orchestrator.generation.max_tokens = Some(321);
@@ -523,6 +527,7 @@ async fn recover_case(
         position: 1,
         profile: "fallback".into(),
         model: MODEL.into(),
+        attributes: Default::default(),
     };
     // Persist a real fallback pin. Its production creation path is independently
     // covered by compose::tests::checkpoint::recovery_validates_fallback_pin… .

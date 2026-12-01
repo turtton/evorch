@@ -108,10 +108,14 @@ mod tests {
             worker: RoleModelChoice {
                 model: long.into(),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             },
             orchestrator: RoleModelChoice {
                 model: long.into(),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             },
         };
         for row in [160.0, 240.0, 400.0] {
@@ -150,6 +154,8 @@ mod tests {
                 profile: "p".into(),
                 model: None,
                 reasoning_effort: Some("custom".into()),
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
         ] {
             assert_eq!(choice(preference(&value)), value);

@@ -27,6 +27,8 @@ fn settings(model: &str) -> BenchmarkModelSettings {
             profile: "mock".into(),
             model: Some(model.into()),
             reasoning_effort: Some("high".into()),
+            daybreak: Default::default(),
+            speed: Default::default(),
         },
         generation: config::GenerationOverridesConfig {
             temperature: Some(0.25),

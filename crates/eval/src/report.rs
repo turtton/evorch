@@ -949,6 +949,7 @@ fn self_preference(
                 .get(&change.profile)
                 .map(|profile| profile.provider_type),
             model: change.route_model_id.clone(),
+            attributes: config::ModelAttributes::default(),
         };
         if judge_lines.contains(&line(&model)) {
             shared.insert(format!(

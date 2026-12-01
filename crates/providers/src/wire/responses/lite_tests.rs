@@ -16,7 +16,6 @@ fn astra() -> CodexModelCapabilities {
             .into(),
         support_verbosity: true,
         default_verbosity: Some("low".into()),
-        priority_tier: Some(true),
         ..CodexModelCapabilities::default()
     }
 }
@@ -269,23 +268,74 @@ fn verbosity_follows_the_model_default_only_when_supported() {
     );
 }
 
-// Given: a priority request / When: the model's catalog entry was fetched and advertises
-// priority, does not, or no entry was fetched (`None`: no catalog, failure, unlisted)
-// Then: it is omitted exactly for a fetched entry that does not advertise priority
-#[test]
-fn service_tier_is_sent_only_for_an_advertised_priority_or_an_unfetched_entry() {
-    for (advertised, expected) in [
-        (Some(true), Some("priority")),
-        (None, Some("priority")),
-        (Some(false), None),
-    ] {
-        let model = CodexModelCapabilities {
-            priority_tier: advertised,
-            ..CodexModelCapabilities::default()
-        };
-        let value = wire_with(&request(&[]), Some(model));
-        assert_eq!(value["service_tier"].as_str(), expected, "{advertised:?}");
+fn attribute_request(tier: Option<&str>, program: Option<&str>) -> ChatRequest {
+    let mut value = json!({
+        "model": "gpt-6-astra",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+    });
+    if let Some(tier) = tier {
+        value["service_tier"] = json!(tier);
     }
+    if let Some(program) = program {
+        value["access_program"] = json!(program);
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+// Given: a request that names a speed / When: the Codex wire body is built, whatever the
+// catalog entry says (a standard one, a bare default, none)
+// Then: the tier is sent as named and nothing is filtered by the catalog; standard sends no key
+#[test]
+fn service_tier_is_sent_as_named_whatever_the_catalog_entry_says() {
+    for (tier, expected) in [
+        (None, None),
+        (Some("priority"), Some("priority")),
+        (Some("ultrafast"), Some("ultrafast")),
+    ] {
+        for model in [None, Some(CodexModelCapabilities::default()), Some(astra())] {
+            let value = wire_with(&attribute_request(tier, None), model);
+            assert_eq!(value["service_tier"].as_str(), expected, "{tier:?}");
+            assert!(value.get("access_programs").is_none(), "{value}");
+        }
+    }
+}
+
+// Given: a Daybreak request / When: the Codex wire body is built
+// Then: the program is the top-level `access_programs.cyber`; Off adds no key at all
+#[test]
+fn daybreak_is_sent_as_the_top_level_cyber_program_and_off_sends_nothing() {
+    for (program, expected) in [
+        (None, None),
+        (Some("blue"), Some("daybreak_blue")),
+        (Some("red"), Some("daybreak_red")),
+    ] {
+        let value = wire_with(&attribute_request(None, program), Some(astra()));
+        assert_eq!(
+            value
+                .pointer("/access_programs/cyber")
+                .and_then(Value::as_str),
+            expected,
+            "{program:?}"
+        );
+        assert_eq!(value.get("access_programs").is_some(), expected.is_some());
+    }
+}
+
+// Given: a request that names a speed and a Daybreak / When: the OpenAI dialect builds
+// Then: it sends the tier (the shared fast rule) but never a Codex access program
+#[test]
+fn openai_dialect_never_sends_an_access_program() {
+    let value = serde_json::to_value(to_wire_request(
+        &attribute_request(Some("priority"), Some("blue")),
+        &ResponsesRequestOptions {
+            dialect: ResponsesDialect::OpenAi,
+            prompt_cache_key: None,
+            codex_model: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(value["service_tier"], "priority");
+    assert!(value.get("access_programs").is_none(), "{value}");
 }
 
 // Given: capabilities that would change a Codex request / When: the OpenAI dialect builds

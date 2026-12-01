@@ -1,6 +1,6 @@
 //! 失敗したプロファイル・モデルを一定期間候補から外すクールダウンを管理します (ADR 0030)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ pub struct Cooldown {
     pub profile: String,
     /// 止めた実モデル ID。プロファイル全体なら `None`。
     pub model: Option<String>,
+    /// 速度・Daybreak まで絞って止めた場合の属性。profile やモデル単位なら `None`。
+    pub attributes: Option<config::ModelAttributes>,
     /// クールダウンの長さ。runtime の再構成まで続く場合は `None`。
     pub duration: Option<Duration>,
 }
@@ -31,6 +33,8 @@ pub struct ProviderHealth {
     policy: config::CooldownConfig,
     /// 対象 → 期限。
     until: Mutex<BTreeMap<CooldownKey, Option<Instant>>>,
+    /// メンバー識別単位の停止。期限は持たず、この状態と同じ寿命で続く。
+    stopped_members: Mutex<BTreeSet<crate::MemberKey>>,
 }
 
 impl ProviderHealth {
@@ -39,7 +43,31 @@ impl ProviderHealth {
         Self {
             policy,
             until: Mutex::default(),
+            stopped_members: Mutex::default(),
         }
+    }
+
+    /// Daybreak の利用が拒否されたメンバーだけを、この状態の寿命まで止める。
+    /// 同じ profile・モデルの他の属性や、profile 全体は止めない。永続化しない。
+    pub fn record_member_stop(&self, key: &crate::MemberKey) -> Cooldown {
+        self.stopped_members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone());
+        Cooldown {
+            profile: key.profile.clone(),
+            model: Some(key.model.clone()),
+            attributes: Some(key.attributes),
+            duration: None,
+        }
+    }
+
+    /// メンバー識別単位で止められているか。
+    pub fn is_member_stopped(&self, key: &crate::MemberKey) -> bool {
+        self.stopped_members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(key)
     }
 
     /// 失敗を記録し、クールダウンを開始・延長した場合はその内容を返します。
@@ -106,6 +134,7 @@ impl ProviderHealth {
         Cooldown {
             profile: profile.to_owned(),
             model,
+            attributes: None,
             duration,
         }
     }
@@ -172,6 +201,7 @@ mod tests {
                 profile: "kimi".into(),
                 model: None,
                 duration: Some(Duration::from_secs(600)),
+                attributes: Default::default(),
             })
         );
         assert!(health.is_cooling_down("kimi", "kimi-for-coding", now + Duration::from_secs(599)));

@@ -288,6 +288,8 @@ async fn benchmark_never_silently_strips_tools() {
             profile: "local".into(),
             model: Some("custom".into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     };
@@ -309,4 +311,79 @@ async fn benchmark_never_silently_strips_tools() {
             .is_err()
     );
     assert!(requests.lock().unwrap().is_empty());
+}
+
+// A frozen candidate takes the same judgement of what an adapter can send as the
+// configuration check and the live route: `ApiProtocolConfig::attribute_problem`. The
+// expectations are listed by protocol, not derived from that function.
+#[tokio::test]
+async fn benchmark_freezes_a_speed_exactly_where_the_adapter_sends_that_tier() {
+    use model::ApiProtocol::{
+        AnthropicMessages, CursorAgent, OpenAiCodexResponses, OpenAiCompletions, OpenAiResponses,
+    };
+    let cases = [
+        (AnthropicMessages, false, false),
+        (CursorAgent, false, false),
+        (OpenAiCompletions, true, false),
+        (OpenAiResponses, true, false),
+        (OpenAiCodexResponses, true, true),
+    ];
+    for (protocol, fast, ultrafast) in cases {
+        for (speed, tier, accepted) in [
+            (
+                config::ModelSpeed::Fast,
+                providers::ServiceTier::Priority,
+                fast,
+            ),
+            (
+                config::ModelSpeed::Ultrafast,
+                providers::ServiceTier::Ultrafast,
+                ultrafast,
+            ),
+        ] {
+            let (mut model, requests) = routed_model(Ok(response()), "model-a", None);
+            let profile = &mut model.providers.get_mut("local").unwrap().profile;
+            profile.api_protocol = protocol;
+            let attributes = config::ModelAttributes::new(speed, config::DaybreakAccess::Off);
+            assert_eq!(
+                profile.attribute_problem(attributes).is_none(),
+                accepted,
+                "{protocol:?} {speed:?}: the shared judgement"
+            );
+            let model = Arc::new(model);
+            let mut settings = model
+                .benchmark_settings(&AgentInvocationContext::default(), Role::Worker, &[])
+                .await
+                .unwrap();
+            // Neither generation field reaches the Codex or Cursor wire.
+            settings.generation = Default::default();
+            // A checkpoint records the speed and the tier that speed sent, together.
+            settings.preference.speed = speed;
+            settings.service_tier = Some(tier);
+            let frozen = model.freeze_for_benchmark(settings);
+            assert_eq!(frozen.is_ok(), accepted, "{protocol:?} {speed:?}");
+            let Ok(frozen) = frozen else {
+                assert!(requests.lock().unwrap().is_empty());
+                continue;
+            };
+            let tools = vec![ToolSpec {
+                description_overridden: false,
+                name: "read".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+            }];
+            frozen
+                .complete(
+                    &AgentInvocationContext::default(),
+                    Role::Worker,
+                    &[],
+                    &tools,
+                )
+                .await
+                .unwrap();
+            let recorded = requests.lock().unwrap();
+            assert_eq!(recorded[0].model, "model-a", "{protocol:?} {speed:?}");
+            assert_eq!(recorded[0].service_tier, Some(tier), "{protocol:?}");
+        }
+    }
 }

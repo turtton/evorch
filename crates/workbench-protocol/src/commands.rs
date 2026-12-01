@@ -65,6 +65,18 @@ pub struct ModelPreference {
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Absent means standard.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::ModelSpeed::is_default"
+    )]
+    pub speed: crate::model_attributes::ModelSpeed,
+    /// Absent means off.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::DaybreakAccess::is_default"
+    )]
+    pub daybreak: crate::model_attributes::DaybreakAccess,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
 }

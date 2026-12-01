@@ -246,10 +246,6 @@ pub struct RunEffect {
     pub fallbacks: Vec<String>,
 }
 
-fn base_model(id: &str) -> &str {
-    config::types::provider::parse_model_speed(id).0
-}
-
 /// What `entry`'s replay used of the description changes in `changes`.
 ///
 /// A description counts as applied only when all four hold:
@@ -322,7 +318,7 @@ pub fn effect_of(changes: &Changes, entry: Option<&RunEntry>) -> RunEffect {
                     .profile
                     .as_deref()
                     .zip(applied.route_model_id.as_deref())
-                    .map(|(profile, model)| (profile.to_owned(), base_model(model).to_owned()));
+                    .map(|(profile, model)| (profile.to_owned(), model.to_owned()));
                 fixed.entry(address).or_default().insert(identity);
             }
         }
@@ -343,7 +339,7 @@ pub fn effect_of(changes: &Changes, entry: Option<&RunEntry>) -> RunEffect {
             let sent = used
                 .profile
                 .as_deref()
-                .map(|profile| (profile.to_owned(), base_model(&used.model).to_owned()));
+                .map(|profile| (profile.to_owned(), used.model.clone()));
             match fixed.get(address).map(|set| set.iter().collect::<Vec<_>>()) {
                 Some(identities) if identities.len() == 1 && identities[0].is_some() => {
                     if sent.as_ref() != identities[0].as_ref() {

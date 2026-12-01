@@ -26,7 +26,7 @@ pub(super) fn resolve(
     let Some(capability) = provider.client.hosted_web_search() else {
         return Ok(None);
     };
-    let (model_id, _) = config::types::provider::parse_model_speed(&resolved.route.model_id);
+    let model_id = resolved.route.model_id.as_str();
     Ok(Some(Arc::new(HostedSearchProvider {
         provider_name: capability.provider_name(),
         client: Arc::clone(&provider.client),

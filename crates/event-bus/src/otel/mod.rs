@@ -632,6 +632,7 @@ mod tests {
             run_id: None,
             purpose: None,
             reasoning_tokens: None,
+            access_program: None,
         })
     }
 
@@ -928,6 +929,8 @@ mod tests {
                 session_id: "session-1".to_owned(),
                 failure: ProviderFailureKind::Timeout,
                 request_id: None,
+                from_attributes: None,
+                to_attributes: None,
             }),
             Event::new(ProviderEvent::ProviderFallback {
                 from_provider: "primary".to_owned(),
@@ -1210,6 +1213,7 @@ mod tests {
             run_id: None,
             purpose: None,
             reasoning_tokens: None,
+            access_program: None,
         })
     }
 

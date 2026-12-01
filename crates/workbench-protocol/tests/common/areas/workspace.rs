@@ -153,6 +153,8 @@ pub fn samples() -> AreaSamples {
                         profile: "default".into(),
                         model: None,
                         reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     },
                 ),
                 chat_role: Some("worker".into()),

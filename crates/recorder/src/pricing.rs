@@ -17,6 +17,7 @@ pub struct TokenUsage {
 pub fn speed(service_tier: Option<event_bus::ServiceTier>) -> ModelSpeed {
     match service_tier {
         Some(event_bus::ServiceTier::Priority) => ModelSpeed::Fast,
+        Some(event_bus::ServiceTier::Ultrafast) => ModelSpeed::Ultrafast,
         None => ModelSpeed::Standard,
     }
 }
@@ -73,7 +74,7 @@ fn api_catalog_entry<'a>(
         .and_then(|reference| reference.split_once('/'))
         .filter(|(provider, _)| providers.contains(provider))
         .and_then(|(provider, model)| catalog.find(provider, model));
-    let (model_id, _) = config::types::provider::parse_model_speed(&entry.id);
+    let model_id = entry.id.as_str();
     referenced.or_else(|| in_api(model_id)).or_else(|| {
         let plan = runtime::model_resolve::resolve_catalog_entry(
             entry,

@@ -126,7 +126,9 @@ pub(super) fn models_under_evaluation(sides: &[(Config, Config)]) -> Vec<roles::
                 .flat_map(|address| roles::role_models(config, address))
         })
         .collect();
-    found.sort_by(|a, b| (&a.profile, &a.model).cmp(&(&b.profile, &b.model)));
+    found.sort_by(|a, b| {
+        (&a.profile, &a.model, a.attributes).cmp(&(&b.profile, &b.model, b.attributes))
+    });
     found.dedup();
     found
 }
@@ -141,7 +143,7 @@ pub(super) fn dearest_price(table: &PriceTable, models: &[roles::ModelRef]) -> R
         table
             .ceiling_per_million(model)
             .map(|price| dearest.max(price))
-            .ok_or_else(|| format!("{}/{} has no known price", model.profile, model.model))
+            .ok_or_else(|| format!("{} has no known price", model.label()))
     })
 }
 

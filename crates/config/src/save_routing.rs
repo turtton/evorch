@@ -45,6 +45,12 @@ pub(crate) fn routing_document_table(routing: &RoutingConfig) -> Table {
             if candidate.auto {
                 table.insert("auto", value(true));
             }
+            if !candidate.speed.is_default() {
+                table.insert("speed", value(candidate.speed.as_str()));
+            }
+            if !candidate.daybreak.is_default() {
+                table.insert("daybreak", value(candidate.daybreak.as_str()));
+            }
             tables.push(table);
         }
         if candidates.is_empty() {

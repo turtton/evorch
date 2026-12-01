@@ -116,6 +116,8 @@ async fn learning_queue_completes_without_candidates_after_extractor_finishes() 
         profile: "quick".into(),
         model: None,
         reasoning_effort: None,
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     let runtime = runtime::AgentRuntime::new(bus, executor, model.clone())
         .with_run_store(RunStore::open(&config, store.handle()).unwrap())
@@ -177,6 +179,8 @@ async fn standalone_queue_without_runtime_learning_is_refused_before_admission()
             profile: "quick".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         },
     );
     let refused = queue

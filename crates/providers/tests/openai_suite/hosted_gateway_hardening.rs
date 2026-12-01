@@ -41,6 +41,7 @@ fn request() -> ChatRequest {
             turn: None,
             attempts: None,
         }),
+        access_program: None,
     }
 }
 

@@ -36,7 +36,15 @@ pub(super) async fn models_catalog(models: &[(&str, u64)]) -> Arc<catalog::Model
 }
 
 pub(super) async fn fixture(model_id: &str) -> (RoutedModel, Arc<Mutex<Vec<ChatRequest>>>) {
-    let (mut model, requests) = routed_model(Ok(response()), model_id, None);
+    fixture_at(model_id, config::ModelSpeed::Standard).await
+}
+
+pub(super) async fn fixture_at(
+    model_id: &str,
+    speed: config::ModelSpeed,
+) -> (RoutedModel, Arc<Mutex<Vec<ChatRequest>>>) {
+    let (mut model, requests) =
+        routed_model_with_speed(Ok(response()), model_id, None, None, speed);
     model.agents.worker.base.generation.max_tokens = None;
     model.provider_configs.insert(
         "local".into(),
@@ -96,23 +104,22 @@ async fn explicit_then_preset_then_catalog_resolve_positive_output_limits() {
 }
 
 #[tokio::test]
-async fn fast_variant_uses_base_catalog_and_exact_preset_before_base_preset() {
-    for (exact, expected) in [(false, 128_000), (true, 48_000)] {
-        let (mut model, requests) = fixture("catalog-model+fast").await;
-        if exact {
-            preset(&mut model, "local", "catalog-model+fast", 48_000);
+async fn fast_candidate_uses_its_slugs_catalog_limit_and_preset() {
+    // The model ID is the real slug, so speed changes neither the catalog entry nor the preset.
+    for (preset_limit, expected) in [(None, 128_000), (Some(32_000), 32_000)] {
+        let (mut model, requests) = fixture_at("catalog-model", config::ModelSpeed::Fast).await;
+        if let Some(limit) = preset_limit {
+            preset(&mut model, "local", "catalog-model", limit);
         }
         complete(&model, "fast").await.unwrap();
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded[0].model, "catalog-model");
         assert_eq!(recorded[0].max_tokens, Some(expected));
+        assert_eq!(
+            recorded[0].service_tier,
+            Some(providers::ServiceTier::Priority)
+        );
     }
-    let (mut model, requests) = fixture("catalog-model+fast").await;
-    model.provider_configs.get_mut("local").unwrap().models =
-        vec![config::ModelEntryConfig::enabled("catalog-model")];
-    preset(&mut model, "local", "catalog-model", 32_000);
-    complete(&model, "base-preset").await.unwrap();
-    assert_eq!(requests.lock().unwrap()[0].max_tokens, Some(32_000));
 }
 
 #[tokio::test]
@@ -218,6 +225,8 @@ async fn preferences_keep_identical_model_ids_in_different_profiles_separate() {
                         profile: profile.into(),
                         model: Some("catalog-model".into()),
                         reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }),
                     ..Default::default()
                 },

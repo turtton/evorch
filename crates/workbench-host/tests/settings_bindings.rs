@@ -397,6 +397,8 @@ fn candidate(profile: &str, model: Option<&str>) -> RouteCandidate {
         provider_profile: profile.into(),
         model: model.map(Into::into),
         auto: false,
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 

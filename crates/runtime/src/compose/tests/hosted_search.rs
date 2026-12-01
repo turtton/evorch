@@ -147,6 +147,8 @@ fn invocation(run: &str, profile: &str, effort: &str) -> AgentInvocationContext 
             profile: profile.into(),
             model: None,
             reasoning_effort: Some(effort.into()),
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     }

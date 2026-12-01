@@ -64,7 +64,21 @@ impl ProviderInput {
             .map_or(self.request.model.as_str(), |metadata| {
                 metadata.route_model.as_str()
             });
-        routing::member_key(&self.profile, model)
+        let speed = match self.replay.as_ref().map(|metadata| metadata.speed) {
+            None | Some(providers::ResponsesSpeed::Standard) => config::ModelSpeed::Standard,
+            Some(providers::ResponsesSpeed::Fast) => config::ModelSpeed::Fast,
+            Some(providers::ResponsesSpeed::Ultrafast) => config::ModelSpeed::Ultrafast,
+        };
+        let daybreak = match self.request.access_program {
+            None => config::DaybreakAccess::Off,
+            Some(providers::DaybreakProgram::Blue) => config::DaybreakAccess::Blue,
+            Some(providers::DaybreakProgram::Red) => config::DaybreakAccess::Red,
+        };
+        routing::member_key(
+            &self.profile,
+            model,
+            config::ModelAttributes::new(speed, daybreak),
+        )
     }
 }
 
@@ -150,5 +164,83 @@ impl ResumeIntent {
             return Err("invalid resume intent identity/version".into());
         }
         Ok(intent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A provider input as a build before speed and Daybreak attributes saved it: neither the
+    /// request nor the replay metadata names an attribute. The literal is the old on-disk form.
+    const LEGACY_INPUT: &str = r#"{
+        "profile": "codex-personal",
+        "protocol": "openai-responses",
+        "edit_tool": "apply-patch",
+        "affinity_key": "run-1",
+        "request": {"model": "gpt-6-sol", "messages": [], "output_schema": null},
+        "replay": {"route_model": "gpt-6-sol", "speed": "standard", "expected_scope": null}
+    }"#;
+
+    fn key(
+        profile: &str,
+        model: &str,
+        speed: config::ModelSpeed,
+        daybreak: config::DaybreakAccess,
+    ) -> routing::MemberKey {
+        routing::member_key(
+            profile,
+            model,
+            config::ModelAttributes::new(speed, daybreak),
+        )
+    }
+
+    #[test]
+    fn a_provider_input_saved_without_attributes_is_the_standard_off_member() {
+        let input: ProviderInput = serde_json::from_str(LEGACY_INPUT).unwrap();
+        assert_eq!(
+            input.member_key(),
+            key(
+                "codex-personal",
+                "gpt-6-sol",
+                config::ModelSpeed::Standard,
+                config::DaybreakAccess::Off
+            )
+        );
+    }
+
+    #[test]
+    fn the_member_is_read_from_what_was_sent_not_from_the_current_config() {
+        let mut input: ProviderInput = serde_json::from_str(LEGACY_INPUT).unwrap();
+        input.request.access_program = Some(providers::DaybreakProgram::Red);
+        input.replay.as_mut().unwrap().speed = providers::ResponsesSpeed::Ultrafast;
+        // A saved request without replay metadata still reads its slug and program.
+        let mut bare = input.clone();
+        bare.replay = None;
+        assert_eq!(
+            input.member_key(),
+            key(
+                "codex-personal",
+                "gpt-6-sol",
+                config::ModelSpeed::Ultrafast,
+                config::DaybreakAccess::Red
+            )
+        );
+        assert_eq!(
+            bare.member_key(),
+            key(
+                "codex-personal",
+                "gpt-6-sol",
+                config::ModelSpeed::Standard,
+                config::DaybreakAccess::Red
+            )
+        );
+        // The round trip keeps the attributes, and standard/off still writes the old form.
+        let saved: ProviderInput =
+            serde_json::from_str(&serde_json::to_string(&input).unwrap()).unwrap();
+        assert_eq!(saved.member_key(), input.member_key());
+        let legacy: ProviderInput = serde_json::from_str(LEGACY_INPUT).unwrap();
+        let written = serde_json::to_value(&legacy).unwrap();
+        assert!(written["request"].get("access_program").is_none());
     }
 }

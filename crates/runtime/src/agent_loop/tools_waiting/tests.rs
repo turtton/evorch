@@ -467,6 +467,7 @@ async fn tools_waiting_cache_prefix_and_batch_order_survive_persist_load_and_res
         tool_choice: None,
         observation: None,
         responses_replay: None,
+        access_program: None,
     };
     crate::recovery_cache_test_support::assert_wait_cache(
         &request(&provider_prefix),

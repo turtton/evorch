@@ -1,4 +1,4 @@
-use providers::{CODEX_CLIENT_VERSION, ProviderAuth, ProviderError};
+use providers::{CODEX_CLIENT_VERSION, CatalogSupport, ProviderAuth, ProviderError};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -64,19 +64,25 @@ async fn catalog_advertises_fast_support_leniently() {
     )
     .await
     .expect("catalog");
-    // Then: 広告されたpriorityまたはfastだけが対応扱いになる。
+    // Then: service_tiers が priority を広告したモデルだけが対応で、読み切れた一覧に無ければ非対応、
+    // 一覧が無い・読めないモデルは不明のまま (additional_speed_tiers は根拠にしない)。
     let actual: Vec<_> = models
         .iter()
-        .map(|info| (info.slug.as_str(), info.supports_fast))
+        .map(|info| {
+            (
+                info.slug.as_str(),
+                info.service_tier_support(providers::SERVICE_TIER_PRIORITY),
+            )
+        })
         .collect();
     assert_eq!(
         actual,
         [
-            ("priority", true),
-            ("legacy", true),
-            ("standard", false),
-            ("other", false),
-            ("null", false)
+            ("priority", CatalogSupport::Supported),
+            ("legacy", CatalogSupport::Unknown),
+            ("standard", CatalogSupport::Unknown),
+            ("other", CatalogSupport::Unsupported),
+            ("null", CatalogSupport::Unknown)
         ]
     );
     assert_eq!(models[0].context_window, Some(272_000));
@@ -234,9 +240,7 @@ async fn catalog_capabilities_follow_the_0166_models_json() {
         assert!(caps.supports_reasoning_summary_parameter);
         assert!(caps.support_verbosity);
         assert_eq!(caps.default_verbosity.as_deref(), Some("low"));
-        assert_eq!(caps.priority_tier, Some(true));
         assert_eq!(lite.context_window, Some(272_000));
-        assert!(lite.supports_fast);
     }
     assert!(!gpt55.capabilities.use_responses_lite);
     assert_eq!(
@@ -245,20 +249,15 @@ async fn catalog_capabilities_follow_the_0166_models_json() {
     );
 }
 
-/// What a fetched entry with no capability fields describes: the legacy defaults, and no
-/// advertised `priority` tier.
+/// What a fetched entry with no capability fields describes: the legacy defaults.
 fn fetched_default() -> providers::CodexModelCapabilities {
-    providers::CodexModelCapabilities {
-        priority_tier: Some(false),
-        ..providers::CodexModelCapabilities::default()
-    }
+    providers::CodexModelCapabilities::default()
 }
 
 #[tokio::test]
-async fn catalog_without_capability_fields_keeps_the_legacy_shape_except_for_tiers() {
+async fn catalog_without_capability_fields_keeps_the_legacy_shape() {
     // Given: an older catalog entry that lists only the slug
-    // When / Then: its capabilities equal the default except that the fetched entry does not
-    // advertise priority (the wire stops sending it); the rest keeps the legacy request shape
+    // When / Then: its capabilities equal the default, so the request keeps the legacy shape
     let models = fetch(serde_json::json!({"models": [{"slug": "plain"}]})).await;
     assert_eq!(models[0].capabilities, fetched_default());
     assert!(models[0].capabilities.supports_reasoning_summary_parameter);
@@ -289,7 +288,7 @@ async fn catalog_tolerates_malformed_capability_fields() {
 }
 
 #[tokio::test]
-async fn catalog_context_window_falls_back_to_max_and_priority_follows_advertised_tiers() {
+async fn catalog_context_window_falls_back_to_max_and_priority_support_follows_advertised_tiers() {
     // Given: windows with and without a usable context_window, and tier advertisements
     let models = fetch(serde_json::json!({"models": [
         {"slug": "max-only", "max_context_window": 500},
@@ -308,22 +307,20 @@ async fn catalog_context_window_falls_back_to_max_and_priority_follows_advertise
     assert_eq!(windows[..3], [Some(500), Some(400), Some(272)]);
     let tiers: Vec<_> = models
         .iter()
-        .map(|model| model.capabilities.priority_tier)
+        .map(|model| model.service_tier_support(providers::SERVICE_TIER_PRIORITY))
         .collect();
-    // Only `service_tiers` advertises a wire tier; `fast` alone is the UI's fast support.
+    // Only `service_tiers` is evidence; `additional_speed_tiers` and the name are not.
     assert_eq!(
         tiers[3..],
         [
-            Some(false),
-            Some(false),
-            Some(false),
-            Some(true),
-            Some(false),
-            Some(false)
+            CatalogSupport::Unknown,
+            CatalogSupport::Unsupported,
+            CatalogSupport::Unsupported,
+            CatalogSupport::Supported,
+            CatalogSupport::Unknown,
+            CatalogSupport::Unsupported
         ]
     );
-    let fast: Vec<_> = models.iter().map(|model| model.supports_fast).collect();
-    assert_eq!(fast[3..], [false, false, false, true, true, true]);
 }
 
 #[tokio::test]
@@ -344,16 +341,16 @@ async fn malformed_tier_lists_advertise_nothing_without_rejecting_the_catalog() 
     assert_eq!(models.len(), 5);
     let view: Vec<_> = models
         .iter()
-        .map(|model| (model.capabilities.priority_tier, model.supports_fast))
+        .map(|model| model.service_tier_support(providers::SERVICE_TIER_PRIORITY))
         .collect();
     assert_eq!(
         view,
         [
-            (Some(false), false),
-            (Some(false), false),
-            (Some(false), false),
-            (Some(true), true),
-            (Some(true), true)
+            CatalogSupport::Unknown,
+            CatalogSupport::Unknown,
+            CatalogSupport::Unknown,
+            CatalogSupport::Supported,
+            CatalogSupport::Supported
         ]
     );
     let astra = &models[4].capabilities;

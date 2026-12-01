@@ -381,6 +381,8 @@ async fn exercise(oauth: bool, effort: Option<&str>) {
             profile: "claude".into(),
             model: Some("claude-sonnet-4-6".into()),
             reasoning_effort: effort.map(str::to_owned),
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     };
@@ -696,6 +698,8 @@ async fn claude_api_key_effort_change_is_a_boundary_and_the_new_setting_is_reuse
                 profile: "claude".into(),
                 model: Some("claude-sonnet-4-6".into()),
                 reasoning_effort: Some(effort.into()),
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
             ..Default::default()
         };
@@ -840,6 +844,8 @@ impl Conversation {
                     profile: "claude".into(),
                     model: Some("claude-sonnet-4-6".into()),
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }),
                 ..Default::default()
             },

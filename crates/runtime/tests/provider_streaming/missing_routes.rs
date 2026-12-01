@@ -84,6 +84,8 @@ async fn missing_worker_route_composes_but_complete_fails_before_any_http_reques
                     profile: "local".into(),
                     model: None,
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             );
         }
@@ -176,6 +178,8 @@ async fn unavailable_candidate_reports_existing_route_before_any_http_request() 
             profile: "local".into(),
             model: Some("ghost-model".into()),
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }],
     );
     let model = compose_routed_model(
@@ -259,6 +263,8 @@ async fn explicit_model_preference_remains_authoritative_without_routes() {
                     profile: "local".into(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }),
                 purpose: Default::default(),
             },

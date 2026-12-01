@@ -97,9 +97,45 @@ pub enum ThreadRunPhase {
 pub struct ModelPreference {
     pub profile: String,
     pub model: Option<String>,
+    /// Speed chosen with the explicit model. A record saved before it existed is standard.
+    #[serde(default, skip_serializing_if = "ModelSpeed::is_default")]
+    pub speed: ModelSpeed,
+    /// Daybreak chosen with the explicit model. A record saved before it existed is off.
+    #[serde(default, skip_serializing_if = "DaybreakAccess::is_default")]
+    pub daybreak: DaybreakAccess,
     /// Reasoning effort chosen with the explicit model; `None` uses the provider default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSpeed {
+    #[default]
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+impl ModelSpeed {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaybreakAccess {
+    #[default]
+    Off,
+    Blue,
+    Red,
+}
+
+impl DaybreakAccess {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Off)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -63,6 +63,8 @@ fn runtime(urls: &[(&str, String)], bus: &Arc<EventBus>) -> AgentRuntime {
                 profile: (*name).into(),
                 model: None,
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             })
             .collect(),
     );
@@ -161,6 +163,8 @@ async fn unknown_profile_emits_one_correlated_provider_unavailable_without_start
                 profile: "absent".into(),
                 model: Some("gpt-4o".into()),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
             ..Default::default()
         },
@@ -217,6 +221,8 @@ async fn unadvertised_selected_model_creates_no_worker_or_completion() {
             profile: "primary".into(),
             model: Some("gpt-4o".into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
     )
     .await;

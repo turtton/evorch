@@ -236,7 +236,7 @@ async fn provider_window_beats_catalog_but_not_manual_or_compaction_override() {
 }
 
 #[tokio::test]
-async fn codex_models_response_supplies_runtime_window_for_base_and_fast() {
+async fn codex_models_response_supplies_runtime_window_by_real_slug() {
     use providers::provider::codex::tokens::TokenBundle;
     use sandbox::CredentialStore;
     use wiremock::matchers::{header, method, path, query_param};
@@ -281,10 +281,7 @@ async fn codex_models_response_supplies_runtime_window_for_base_and_fast() {
                 service: "test".into(),
                 account: "test-key".into(),
             },
-            models: vec![
-                ModelEntryConfig::enabled("gpt-6-astra"),
-                ModelEntryConfig::enabled("gpt-6-astra+fast"),
-            ],
+            models: vec![ModelEntryConfig::enabled("gpt-6-astra")],
             default_model: "gpt-6-astra".into(),
             ..Default::default()
         },
@@ -292,11 +289,9 @@ async fn codex_models_response_supplies_runtime_window_for_base_and_fast() {
     let store: std::sync::Arc<dyn CredentialStore> = store;
     let windows = load_codex_windows(&config, &store, &providers::CodexCatalogCache::new()).await;
     assert_eq!(windows["codex/gpt-6-astra"], 272_000);
-    assert_eq!(windows["codex/gpt-6-astra+fast"], 272_000);
     let mut settings = CompactionSettings::default();
     apply_model_windows(&config, None, &windows, &mut settings);
     assert_eq!(settings.catalog_windows["codex/gpt-6-astra"], 272_000);
-    assert_eq!(settings.catalog_windows["codex/gpt-6-astra+fast"], 272_000);
 }
 
 #[tokio::test]

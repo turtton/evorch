@@ -841,6 +841,7 @@ fn retention_preview_matches_apply_and_disabled_retention_preserves_observations
             reasoning_tokens: None,
             purpose: None,
             service_tier: None,
+            access_program: None,
         }),
         provider(ProviderEvent::CacheReuseObserved {
             request_id: "req".into(),

@@ -47,6 +47,7 @@ pub(crate) struct AttemptObserver {
     observation: Option<ObservationContext>,
     purpose_override: Option<event_bus::RequestPurpose>,
     service_tier: Option<ServiceTier>,
+    access_program: Option<&'static str>,
     reasoning_effort: Option<String>,
     started_at: tokio::time::Instant,
     started_emitted: bool,
@@ -81,6 +82,7 @@ impl AttemptObserver {
             observation,
             purpose_override: None,
             service_tier: None,
+            access_program: None,
             reasoning_effort: None,
             started_at: tokio::time::Instant::now(),
             started_emitted: false,
@@ -107,6 +109,12 @@ impl AttemptObserver {
     /// wire へ実際に載せるサービス階層を完了イベントへ記録する。
     pub(crate) fn with_service_tier(mut self, service_tier: Option<ServiceTier>) -> Self {
         self.service_tier = service_tier;
+        self
+    }
+
+    /// wire へ実際に載せる Daybreak を完了イベントへ記録する。
+    pub(crate) fn with_access_program(mut self, program: Option<crate::DaybreakProgram>) -> Self {
+        self.access_program = program.map(crate::DaybreakProgram::wire_value);
         self
     }
 
@@ -216,6 +224,7 @@ impl AttemptObserver {
             reasoning_tokens: usage.reasoning_tokens,
             purpose: self.observation_purpose(),
             service_tier: self.service_tier,
+            access_program: self.access_program.map(str::to_owned),
             usage_reported: !self.usage_missing,
         });
         self.terminal_emitted = true;

@@ -6,6 +6,8 @@ fn preference(profile: &str, model: &str, effort: &str) -> ModelPreference {
         profile: profile.into(),
         model: Some(model.into()),
         reasoning_effort: Some(effort.into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 
@@ -172,6 +174,8 @@ summarizer = "structural"
                 profile: (*profile).into(),
                 model: Some((*model).into()),
                 reasoning_effort: effort.map(str::to_owned),
+                daybreak: Default::default(),
+                speed: Default::default(),
             })
         } else {
             ModelPreferenceUpdate::RoleDefault

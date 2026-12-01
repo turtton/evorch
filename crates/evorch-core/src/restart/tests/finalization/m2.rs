@@ -308,6 +308,7 @@ async fn final_business_event_and_usage_are_durable_without_periodic_flush() {
             run_id: Some("final-run".into()),
             reasoning_tokens: None,
             purpose: None,
+            access_program: None,
         }));
         Ok(())
     });

@@ -135,6 +135,23 @@ fn routed_model_with_effort(
     route_model: Option<&str>,
     reasoning_effort: Option<&str>,
 ) -> (RoutedModel, Arc<Mutex<Vec<ChatRequest>>>) {
+    routed_model_with_speed(
+        result,
+        default_model,
+        route_model,
+        reasoning_effort,
+        Default::default(),
+    )
+}
+
+/// Like [`routed_model_with_effort`], with the only candidate of the route running at `speed`.
+fn routed_model_with_speed(
+    result: Result<ChatResponse, ProviderError>,
+    default_model: &str,
+    route_model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    speed: config::ModelSpeed,
+) -> (RoutedModel, Arc<Mutex<Vec<ChatRequest>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let profile = profile(
         default_model,
@@ -153,6 +170,8 @@ fn routed_model_with_effort(
                     profile: "local".to_string(),
                     model: route_model.map(ToString::to_string),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed,
                 }],
             )]),
         },
@@ -379,6 +398,7 @@ async fn preflight_chain_preserves_live_affinity_without_inference() {
         [routing::ResolvedRoute {
             profile: "local".into(),
             model_id: "route-model".into(),
+            attributes: Default::default(),
         }]
     );
     assert_eq!(*model.affinity.lock().unwrap(), before);

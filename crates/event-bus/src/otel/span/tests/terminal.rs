@@ -42,6 +42,7 @@ fn request_success_ends_with_usage_and_finish_reason_attributes() {
             run_id: Some("run-1".to_owned()),
             purpose: None,
             reasoning_tokens: None,
+            access_program: None,
         },
         3,
     ));
@@ -102,6 +103,7 @@ fn unreported_usage_leaves_the_usage_attributes_off_the_span() {
             run_id: Some("run-1".to_owned()),
             purpose: None,
             reasoning_tokens: None,
+            access_program: None,
         },
         3,
     ));

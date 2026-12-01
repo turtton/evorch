@@ -66,6 +66,16 @@ impl Failure {
             (None, Some(message)) => message.clone(),
             (None, None) => "stream failure event received".to_owned(),
         };
+        // Only the extracted code can make this a denial. A message or a colon inside a code
+        // that happens to read as the denial's code would stop a candidate it does not concern.
+        let body =
+            if crate::error::body_error_code_is(&body, crate::error::ACCESS_PROGRAM_NOT_ENABLED)
+                && self.code.as_deref() != Some(crate::error::ACCESS_PROGRAM_NOT_ENABLED)
+            {
+                format!("stream failure event with a code that is not exact {body}")
+            } else {
+                body
+            };
         let http = |status| ProviderError::Http {
             status,
             body: body.clone(),

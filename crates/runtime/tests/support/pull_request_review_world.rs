@@ -489,6 +489,8 @@ pub async fn provider_run_with(
                         profile: "local".into(),
                         model: Some(MODEL.into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }],
                 ),
                 (
@@ -497,6 +499,8 @@ pub async fn provider_run_with(
                         profile: "local".into(),
                         model: Some(MODEL.into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }],
                 ),
             ]),

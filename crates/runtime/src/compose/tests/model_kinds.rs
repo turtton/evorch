@@ -151,6 +151,8 @@ async fn a_selected_image_model_is_refused_before_sending() {
             profile: "profile-1".into(),
             model: Some("model-1".into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
     )
     .await;

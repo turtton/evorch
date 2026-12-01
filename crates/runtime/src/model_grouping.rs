@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use catalog::{ModelCatalog, ModelMetadata};
-use config::types::provider::{ModelSpeed, parse_model_speed};
 use config::{
     AgentsConfig, MetadataSource, ModelEntryConfig, ModelKind, ProviderProfileConfig,
     RouteCandidateConfig, RoutingConfig,
@@ -67,13 +66,10 @@ pub struct StaleAutoCandidate {
     pub actual: GroupKey,
 }
 
-/// The tier a model ID names: evorch's `+fast`, or a provider's `-fast` / `-flex` /
-/// `-eco` / `-free` / `-highspeed` segment.
+/// The tier a model ID names: a provider's `-fast` / `-flex` / `-eco` / `-free` /
+/// `-highspeed` segment. The speed attribute of a candidate is not part of the ID.
 pub fn tier_of(model_id: &str) -> Tier {
-    let (base, speed) = parse_model_speed(model_id);
-    if speed == ModelSpeed::Fast {
-        return Tier::Fast;
-    }
+    let base = model_id;
     let name = base.rsplit('/').next().unwrap_or(base).to_ascii_lowercase();
     let segments: BTreeSet<_> = name.split(['-', ':', '_', '@', '.']).collect();
     [
@@ -95,14 +91,13 @@ pub fn group_key(
     model_id: &str,
     catalog: &ModelCatalog,
 ) -> Option<GroupKey> {
-    let (base, _) = parse_model_speed(model_id);
     let entry = profile
         .models
         .iter()
-        .find(|entry| entry.id == model_id || entry.id == base)
+        .find(|entry| entry.id == model_id)
         .cloned()
-        .unwrap_or_else(|| ModelEntryConfig::enabled(base));
-    let canonical = canonical_entry(&entry, base, profile_name, profile, catalog)?
+        .unwrap_or_else(|| ModelEntryConfig::enabled(model_id));
+    let canonical = canonical_entry(&entry, model_id, profile_name, profile, catalog)?
         .canonical_model_id
         .clone()?;
     Some(GroupKey {
@@ -255,6 +250,7 @@ pub fn plan_for_profile(
                     profile: profile_name.to_owned(),
                     model: Some(id.clone()),
                     auto: true,
+                    ..Default::default()
                 };
                 purposes
                     .iter()
@@ -270,6 +266,7 @@ pub fn plan_for_profile(
                     profile: profile_name.to_owned(),
                     model: Some(model.clone()),
                     auto: true,
+                    ..Default::default()
                 },
             }),
             _ => plan.conflicts.push(AutoConflict {
