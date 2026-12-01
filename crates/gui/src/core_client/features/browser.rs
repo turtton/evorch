@@ -141,6 +141,8 @@ pub struct BrowserFeature {
     connection: u64,
     selection: u64,
     reading: Option<Reading>,
+    frames_shown: u64,
+    results_taken: u64,
     next_read: u64,
     requests: Vec<UiRequest>,
     wake: Option<Instant>,
@@ -179,6 +181,8 @@ impl BrowserFeature {
             connection: 1,
             selection: 1,
             reading: None,
+            frames_shown: 0,
+            results_taken: 0,
             next_read: 0,
             requests: Vec::new(),
             wake: None,
@@ -221,6 +225,18 @@ impl BrowserFeature {
             Local::Running(local) => Some(local.shutdown()),
             _ => None,
         }
+    }
+
+    /// How many frames of the local renderer were put on screen so far (an end-to-end test
+    /// watches it advance).
+    pub fn frames_shown(&self) -> u64 {
+        self.frames_shown
+    }
+
+    /// How many answers of the local renderer to Capture, Notices and Inspect arrived so far (an
+    /// end-to-end test waits for the next one after it asked).
+    pub fn results_taken(&self) -> u64 {
+        self.results_taken
     }
 
     /// How many previews have a picture on screen.
@@ -425,7 +441,7 @@ impl BrowserFeature {
     fn fail(p: &mut Preview, reason: String, unavailable: bool) {
         p.drop_page();
         if unavailable {
-            p.source = p.head.take().map(|head| Source::head(&head));
+            p.source = p.head.take().map(|(head, cut)| Source::head(&head, cut));
             p.phase = Phase::Unavailable(reason);
         } else {
             p.head = None;
@@ -534,6 +550,7 @@ impl BrowserFeature {
                 match bgra_to_image(&frame) {
                     Ok(image) => {
                         p.shown = Some([frame.width, frame.height]);
+                        self.frames_shown += 1;
                         p.picture
                             .show(egui_ctx, "browser-preview", image, Some(frame.seq));
                         p.status = None;
@@ -542,6 +559,7 @@ impl BrowserFeature {
                 }
             }
             if let Some(result) = tab.take_result() {
+                self.results_taken += 1;
                 let asked = p.in_flight.take();
                 match result {
                     Ok(ActionResult::Capture(png)) => {
@@ -690,7 +708,10 @@ impl Feature for BrowserFeature {
         }
         match result {
             Ok((artifact, page)) if artifact == p.artifact => {
-                p.head = Some(page[..page.len().min(MAX_SOURCE_BYTES)].to_vec());
+                p.head = Some((
+                    page[..page.len().min(MAX_SOURCE_BYTES)].to_vec(),
+                    page.len() > MAX_SOURCE_BYTES,
+                ));
                 p.page = Some(page);
                 p.phase = Phase::Starting;
             }

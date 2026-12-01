@@ -466,6 +466,20 @@ renderer:
 - `an_agents_inspection_works_without_a_gui_and_beside_one`: an agent's page answers
   with no GUI, beside a window's preview, and after the window is gone.
 
+- `both_open_entries_run_the_page_in_the_windows_own_helper_without_the_core_renderer`:
+  a real GUI process (a copy of the test executable bound as the `gui` caller of the guard bundle, so
+  `bind_installed("gui")` runs as in the product) opens a page larger than 256 KiB, with its control after
+  the first 256 KiB, an image and a CSS background, from the conversation's card and then from the Artifacts
+  view. With each it runs the page, clicks, types (a paste is not forwarded), resizes, asks for Notices,
+  Capture and Inspect, and closes. A proxy in front of the core's socket records the window's requests: none
+  is a renderer request, and the window opens no data connection. The page reaches neither a loopback
+  listener nor WebRTC.
+- `a_window_without_its_renderer_shows_the_reason_and_the_source_and_starts_nothing`: with no bundle beside
+  the executable, a caller altered after binding, or no helper where it is said to be, the pane says why and
+  shows the first 256 KiB of the source; no process runs below the window and the core's renderer is not asked.
+- `a_killed_window_takes_only_its_own_helper_with_it`: one of two windows is killed; its helper tree ends,
+  an agent's page in the core's renderer still answers, and the other window shows new frames.
+
 The first test also asserts that none of it reached the core's renderer (it stays
 stopped and holds no tab). The window starts its own helper under the guard bundle
 (`EVORCH_PROCESS_GUARD_BUNDLE`) that `scripts/guard-cargo.sh` supplies.

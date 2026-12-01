@@ -1093,12 +1093,17 @@ async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryRe
 }
 
 /// The outcome of the read reaches the Browser pane only while it is still the read it waits for.
+/// A completion of another read (one already finished when its scope was replaced) is dropped: it
+/// says nothing about the read that is waiting now.
 fn deliver_html(s: &mut Shared, completion: html_artifact::HtmlReadCompletion) {
-    let current = s.features.html_scope();
-    let result = completion.into_current(current);
-    if let Some(scope) = current {
-        s.features.html_read(scope, result);
+    let Some(scope) = s.features.html_scope() else {
+        return;
+    };
+    if completion.scope() != scope {
+        return;
     }
+    let result = completion.into_current(Some(scope));
+    s.features.html_read(scope, result);
 }
 
 async fn send_feature(
@@ -2180,6 +2185,80 @@ pub(super) mod tests {
         assert_eq!(state.drafts["t"].text, "");
         assert!(!state.sending.contains("t"));
         assert_eq!(state.attachment_drafts["t"].len(), 1);
+    }
+
+    /// Remembers what the Browser pane was told about its page reads.
+    struct HtmlProbe {
+        waiting: html_artifact::HtmlReadScope,
+        told: Arc<Mutex<Vec<html_artifact::HtmlReadScope>>>,
+    }
+
+    impl super::super::features::Feature for HtmlProbe {
+        fn id(&self) -> FeatureId {
+            FeatureId::Browser
+        }
+        fn title(&self) -> &'static str {
+            "probe"
+        }
+        fn html_scope(&self) -> Option<html_artifact::HtmlReadScope> {
+            Some(self.waiting)
+        }
+        fn html_read(
+            &mut self,
+            scope: html_artifact::HtmlReadScope,
+            _result: Result<
+                (
+                    workbench_protocol::namespaces::artifacts::ArtifactRef,
+                    Vec<u8>,
+                ),
+                html_artifact::HtmlReadError,
+            >,
+        ) {
+            self.told.lock().unwrap().push(scope);
+        }
+    }
+
+    // Given: the Browser pane waits for a new read, and the old read had already finished
+    //        (its completion was dequeued) when the pane gave it up
+    // When: the old completion is delivered, then the new one
+    // Then: the old one says nothing to the pane (it must not end the new read as cancelled),
+    //       and the new one reaches it
+    #[tokio::test]
+    async fn a_finished_read_of_an_old_scope_does_not_end_the_new_read() {
+        use html_artifact::{HtmlArtifactReader, HtmlReadScope};
+        let scope = |tab| HtmlReadScope {
+            connection: 1,
+            selection: 1,
+            tab,
+        };
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        shared.lock().unwrap().features.install(Box::new(HtmlProbe {
+            waiting: scope(2),
+            told: told.clone(),
+        }));
+        let artifact = workbench_protocol::namespaces::artifacts::ArtifactRef {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new("t").unwrap(),
+            artifact_id: format!("artifact-{:032x}", 1),
+            digest: "a".repeat(64),
+        };
+        let (client, core) = connect().await;
+        // The core goes away: every read ends at once, with an error.
+        drop(core);
+        let mut reader = HtmlArtifactReader::default();
+        reader.start(&client, scope(1), artifact.clone());
+        let old = reader.next().await;
+        reader.start(&client, scope(2), artifact);
+        let new = reader.next().await;
+        let ctx = egui::Context::default();
+        update(&shared, &ctx, |s| deliver_html(s, old));
+        assert!(
+            told.lock().unwrap().is_empty(),
+            "the old completion was dropped"
+        );
+        update(&shared, &ctx, |s| deliver_html(s, new));
+        assert_eq!(*told.lock().unwrap(), [scope(2)]);
     }
 
     /// Remembers what the features were told, in order.

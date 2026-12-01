@@ -11,7 +11,7 @@ use gui::core_client::{
 };
 use runtime::artifacts::{ArtifactPages as _, ArtifactRecord, CaptureRequest, store_with_refs};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use workbench_host::areas::browser::run_pages::RuntimePages;
@@ -143,6 +143,17 @@ pub fn use_real_helper() {
 /// A core whose thread `t1` holds one artifact per entry of `pages` (title, bytes, media
 /// type), and whose run `r1` opened the first one for itself (a tab no client owns).
 pub async fn start(pages: &[(&str, Vec<u8>, &str)]) -> Env {
+    start_with(pages, false, &[]).await
+}
+
+/// [`start`], and with `presented` the conversation also holds the presentation of every artifact
+/// (the card a conversation shows, with its Open button). `assets` are files of the workspace
+/// next to the pages, which a page names by path and the capture inlines.
+pub async fn start_with(
+    pages: &[(&str, Vec<u8>, &str)],
+    presented: bool,
+    assets: &[(&str, Vec<u8>)],
+) -> Env {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     let (config, repo) = (root.join("config"), root.join("repo"));
@@ -190,6 +201,9 @@ pub async fn start(pages: &[(&str, Vec<u8>, &str)]) -> Env {
         }])
         .unwrap();
     let store = store_with_refs(config.join("artifacts"), writer).unwrap();
+    for (name, bytes) in assets {
+        std::fs::write(repo.join(name), bytes).unwrap();
+    }
     let mut artifacts = Vec::new();
     for (index, (title, bytes, _)) in pages.iter().enumerate() {
         let file = repo.join(format!("{index}-{title}"));
@@ -217,6 +231,38 @@ pub async fn start(pages: &[(&str, Vec<u8>, &str)]) -> Env {
             },
             record,
         ));
+    }
+    if presented {
+        let shown = artifacts
+            .iter()
+            .zip(pages)
+            .map(
+                |((reference, record), (title, _, media))| event_bus::PresentedArtifact {
+                    artifact_id: reference.artifact_id.clone(),
+                    title: (*title).into(),
+                    caption: None,
+                    media_type: (*media).into(),
+                    path: store.blob_path(record).to_string_lossy().into_owned(),
+                    byte_len: record.byte_len,
+                    sha256: record.sha256.clone(),
+                },
+            )
+            .collect();
+        boot.composition
+            .storage_writer
+            .append_event(
+                None,
+                &event_bus::Event::new(event_bus::ToolEvent::ArtifactsPresented {
+                    run_id: RUN.into(),
+                    presentation: event_bus::ArtifactPresentation {
+                        presentation_id: "presentation-1".into(),
+                        title: None,
+                        caption: None,
+                        artifacts: shown,
+                    },
+                }),
+            )
+            .unwrap();
     }
     let pages_of_runs = RuntimePages::new(boot.host.lock().unwrap().renderer_owner());
 
@@ -288,29 +334,45 @@ pub struct Window {
     pub actor: tokio::task::JoinHandle<()>,
 }
 
-/// Gives the window's Browser pane the renderer it runs pages in: the sealed guard bundle and
-/// `evorch-renderer` the job prepared. This is the production owner of the window's helper, with
-/// the bundle named by the test composition instead of the installed one.
-fn configure_local_preview(env: &Env, shared: &Arc<Mutex<Shared>>) {
-    let bundle = std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE").expect(
-        "EVORCH_PROCESS_GUARD_BUNDLE names the sealed guard bundle (scripts/guard-cargo.sh)",
-    );
-    let renderer = std::env::var_os("EVORCH_RENDERER_EXE")
-        .expect("EVORCH_RENDERER_EXE names the built evorch-renderer");
-    let config = env.root.join("gui-config");
-    std::fs::create_dir_all(&config).unwrap();
-    let mut state = shared.lock().unwrap();
-    let changed = state.changed.clone();
-    state
-        .features
-        .browser_mut()
-        .expect("the browser feature")
-        .configure_preview_with_bundle(
-            config,
-            Arc::new(move || changed.notify_one()),
-            bundle.into(),
-            renderer.into(),
-        );
+/// Where a window connects: a core's identity and socket, and the conversation it shows.
+#[derive(Clone)]
+pub struct Connect {
+    pub identity: core_instance::ConfigIdentity,
+    pub socket: PathBuf,
+    pub project: ProjectId,
+    pub thread: ThreadId,
+}
+
+/// What runs the pages of a window's Browser pane.
+pub enum Preview {
+    /// The sealed guard bundle and `evorch-renderer` this job prepared are named by the test
+    /// composition (the window's owner is the production one, started with that bundle).
+    Injected(PathBuf),
+    /// The window as the product configures it: the helper is bound with
+    /// `bind_installed("gui")` from the bundle beside this executable and started on the first
+    /// Open. The process must be a caller of that bundle (see `bound_copy`).
+    Product(PathBuf),
+    /// Nothing is configured: every page falls back to its source.
+    None,
+}
+
+impl Env {
+    pub fn connect(&self) -> Connect {
+        self.connect_via(&self.socket)
+    }
+    /// The same core, through another socket (a tap that records the wire).
+    pub fn connect_via(&self, socket: &Path) -> Connect {
+        Connect {
+            identity: self.identity.clone(),
+            socket: socket.to_path_buf(),
+            project: self.project.clone(),
+            thread: self.thread.clone(),
+        }
+    }
+    /// The configuration directory of the core's identity (a GUI process names it to connect).
+    pub fn identity_dir(&self) -> PathBuf {
+        self.root.join("identity")
+    }
 }
 
 pub fn open_window(
@@ -318,16 +380,26 @@ pub fn open_window(
     size: egui::Vec2,
     renderer: Option<impl egui_kittest::TestRenderer + 'static>,
 ) -> Window {
+    let config = env.root.join("gui-config");
+    open_window_with(env.connect(), size, renderer, Preview::Injected(config))
+}
+
+pub fn open_window_with(
+    connect: Connect,
+    size: egui::Vec2,
+    renderer: Option<impl egui_kittest::TestRenderer + 'static>,
+    preview: Preview,
+) -> Window {
     let launcher = core_launcher::Launcher::with_socket(
-        env.identity.clone(),
+        connect.identity,
         core_launcher::CoreBinary::explicit(&std::env::current_exe().unwrap()).unwrap(),
         gui::core_client::client_config(),
-        env.socket.clone(),
+        connect.socket,
     )
     .unwrap();
     let (actions, rx) = tokio::sync::mpsc::channel(64);
     let shared = Arc::new(Mutex::new(Shared::default()));
-    configure_local_preview(env, &shared);
+    configure_local_preview(&shared, preview);
     let actor = tokio::spawn(serve(
         launcher,
         rx,
@@ -337,8 +409,8 @@ pub fn open_window(
     let mut screen = CoreClientScreen::new(
         shared.clone(),
         actions.clone(),
-        Some(env.project.clone()),
-        Some(env.thread.clone()),
+        Some(connect.project),
+        Some(connect.thread),
     );
     let mut builder = Harness::builder().with_size(size);
     if let Some(renderer) = renderer {
@@ -353,7 +425,206 @@ pub fn open_window(
     }
 }
 
+fn configure_local_preview(shared: &Arc<Mutex<Shared>>, preview: Preview) {
+    let mut state = shared.lock().unwrap();
+    let changed = state.changed.clone();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || changed.notify_one());
+    let browser = state.features.browser_mut().expect("the browser feature");
+    match preview {
+        Preview::Injected(config) => {
+            let bundle = std::env::var_os("EVORCH_PROCESS_GUARD_BUNDLE").expect(
+                "EVORCH_PROCESS_GUARD_BUNDLE names the sealed guard bundle (scripts/guard-cargo.sh)",
+            );
+            let renderer = std::env::var_os("EVORCH_RENDERER_EXE")
+                .expect("EVORCH_RENDERER_EXE names the built evorch-renderer");
+            std::fs::create_dir_all(&config).unwrap();
+            browser.configure_preview_with_bundle(config, wake, bundle.into(), renderer.into());
+        }
+        Preview::Product(config) => {
+            std::fs::create_dir_all(&config).unwrap();
+            browser.configure_preview(config, wake);
+        }
+        Preview::None => {}
+    }
+}
+
+/// A copy of this test executable, bound as the GUI caller of a guard bundle beside it, as the
+/// installed `evorch-gui` is bound to the bundle of its distribution. A process started from
+/// the copy reaches `bind_installed("gui")` the way the product does. With `bound` false the
+/// copy has no bundle beside it at all.
+pub fn gui_copy(dir: &Path, name: &str, bound: bool) -> PathBuf {
+    let directory = dir.join(name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let copy = directory.join("gui");
+    std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+    if bound {
+        test_support::guard_bundle::bind_copy(&copy, "gui").unwrap();
+    }
+    copy
+}
+
+/// A proxy in front of the core's socket that records what a window sends: every request frame
+/// of every connection the window makes, as it is on the wire.
+pub struct WireTap {
+    pub socket: PathBuf,
+    pub wire: Arc<Mutex<Wire>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+pub struct Wire {
+    /// Connections the window made to the core.
+    pub connections: usize,
+    /// Of those, connections that do not speak the control protocol (a data plane).
+    pub other_connections: usize,
+    /// The request frames (after the handshake), in the order they were sent.
+    pub requests: Vec<serde_json::Value>,
+}
+
+impl Wire {
+    /// Every request type whose name speaks of the renderer (the sessions, tabs, frames, CDP,
+    /// capture and data bindings of the core's renderer), as it appears anywhere in a request.
+    pub fn renderer_calls(&self) -> Vec<String> {
+        fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(name) = map.get("type").and_then(|v| v.as_str())
+                        && name.contains("renderer")
+                    {
+                        found.push(name.to_owned());
+                    }
+                    map.values().for_each(|v| walk(v, found));
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        self.requests.iter().for_each(|r| walk(r, &mut found));
+        found
+    }
+
+    /// The `kind/payload` text of every request, to look for what must not be in it.
+    pub fn texts(&self) -> Vec<String> {
+        self.requests.iter().map(|r| r.to_string()).collect()
+    }
+    /// How many requests carry `needle` (case-insensitive).
+    pub fn count(&self, needle: &str) -> usize {
+        let needle = needle.to_lowercase();
+        self.texts()
+            .iter()
+            .filter(|t| t.to_lowercase().contains(&needle))
+            .count()
+    }
+}
+
+impl Drop for WireTap {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+pub fn tap(env: &Env, name: &str) -> WireTap {
+    use std::os::unix::fs::PermissionsExt as _;
+    let socket = env
+        .socket
+        .parent()
+        .unwrap()
+        .join(format!("tap-{name}.sock"));
+    let _ = std::fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    let upstream = env.socket.clone();
+    let task = tokio::spawn({
+        let wire = wire.clone();
+        async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(relay(client, upstream.clone(), wire.clone()));
+            }
+        }
+    });
+    WireTap { socket, wire, task }
+}
+
+async fn relay(client: tokio::net::UnixStream, upstream: PathBuf, wire: Arc<Mutex<Wire>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use workbench_protocol::framing::FrameDecoder;
+    let Ok(server) = tokio::net::UnixStream::connect(upstream).await else {
+        return;
+    };
+    wire.lock().unwrap().connections += 1;
+    let (mut from_client, mut to_client) = client.into_split();
+    let (mut from_server, mut to_server) = server.into_split();
+    let down = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+    });
+    let mut decoder = Some(FrameDecoder::new(u32::MAX));
+    let mut first = true;
+    let mut chunk = [0u8; 16 * 1024];
+    while let Ok(read) = from_client.read(&mut chunk).await {
+        if read == 0 || to_server.write_all(&chunk[..read]).await.is_err() {
+            break;
+        }
+        let Some(frames) = decoder.as_mut() else {
+            continue;
+        };
+        frames.push(&chunk[..read]);
+        loop {
+            match frames.next_payload() {
+                Ok(Some(payload)) => {
+                    let value = serde_json::from_slice::<serde_json::Value>(&payload);
+                    let mut wire = wire.lock().unwrap();
+                    match value {
+                        Ok(value) if value.get("kind").is_some() => wire.requests.push(value),
+                        // The handshake is the connection's first frame.
+                        Ok(_) if first => {}
+                        _ => {
+                            wire.other_connections += 1;
+                            decoder = None;
+                            break;
+                        }
+                    }
+                    first = false;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    wire.lock().unwrap().other_connections += 1;
+                    decoder = None;
+                    break;
+                }
+            }
+        }
+    }
+    let _ = to_server.shutdown().await;
+    let _ = down.await;
+}
+
 impl Window {
+    /// How many frames of the Browser pane's local renderer were shown so far.
+    pub fn frames_shown(&self) -> u64 {
+        self.shared
+            .lock()
+            .unwrap()
+            .features
+            .browser_mut()
+            .map_or(0, |browser| browser.frames_shown())
+    }
+
+    /// How many answers to Capture, Notices and Inspect the Browser pane received so far.
+    pub fn results_taken(&self) -> u64 {
+        self.shared
+            .lock()
+            .unwrap()
+            .features
+            .browser_mut()
+            .map_or(0, |browser| browser.results_taken())
+    }
+
     /// How many previews of the Browser pane have a picture on screen.
     pub fn pictures_shown(&self) -> usize {
         self.shared
@@ -378,4 +649,64 @@ impl Window {
             notification.await;
         }
     }
+}
+
+/// The file of the workspace the interactive page names as an image and as a CSS background.
+pub const ASSET: &str = "pixel.png";
+
+pub fn asset_png() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
+/// Bytes of padding before the page's control and scripts: more than the 256 KiB the source view
+/// shows, so a page that works proves the whole text reached the renderer.
+pub const PADDING_BYTES: usize = 300 * 1024;
+
+/// A self-contained page that reports what it has seen as the text of its heading (which the
+/// accessibility outline shows): its image and CSS background loaded (inlined by the capture),
+/// a loopback fetch and WebRTC refused, and the size, click, key and text it was given. Its
+/// control sits after [`PADDING_BYTES`] of comments, over the top left of the page.
+pub fn interactive_page(loopback_port: u16) -> String {
+    let padding = "<!-- padding padding padding padding padding padding padding padding -->\n"
+        .repeat(PADDING_BYTES / 72 + 1);
+    format!(
+        r##"<!doctype html><html><head><meta charset="utf-8"><title>fixture</title>
+<style>
+html, body {{ margin: 0; background: #fff }}
+#bg {{ position: fixed; left: 700px; top: 0; width: 40px; height: 40px; background: url({ASSET}) }}
+#go {{ position: fixed; left: 0; top: 0; width: 600px; height: 500px; font-size: 24px }}
+</style></head>
+<body><h1 id="s">booting</h1><img id="im" src="{ASSET}" width="8" height="8"><div id="bg"></div>
+<input id="t">
+{padding}<button id="go">go</button>
+<script>
+const report = {{}};
+const heading = document.getElementById('s');
+const show = () => {{
+  heading.textContent = Object.entries(report).map(([k, v]) => k + '=' + v).join(' ');
+}};
+report.w = innerWidth;
+report.rtc = typeof RTCPeerConnection === 'undefined' ? 'removed' : 'present';
+document.getElementById('im').decode().then(() => {{ report.img = 'ok'; show(); }}, () => {{ report.img = 'bad'; show(); }});
+const background = /url\("?([^")]+)"?\)/.exec(getComputedStyle(document.getElementById('bg')).backgroundImage);
+const probe = new Image();
+probe.onload = () => {{ report.css = 'ok'; show(); }};
+probe.onerror = () => {{ report.css = 'bad'; show(); }};
+probe.src = background ? background[1] : '';
+fetch('http://127.0.0.1:{loopback_port}/').then(() => {{ report.net = 'LEAK'; show(); }}, () => {{ report.net = 'blocked'; show(); }});
+addEventListener('resize', () => {{ report.w = innerWidth; show(); }});
+document.getElementById('go').addEventListener('click', () => {{
+  report.click = 'yes';
+  document.getElementById('t').focus();
+  show();
+}});
+addEventListener('keydown', (event) => {{ report.key = event.key; show(); }});
+document.getElementById('t').addEventListener('input', (event) => {{ report.typed = event.target.value; show(); }});
+show();
+</script></body></html>"##
+    )
 }

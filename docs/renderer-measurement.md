@@ -899,6 +899,11 @@ soak の間は記録を最新 4096 件だけにし（回数は別の counter で
 
 ### 10.6 再現手順
 
+**この手順は、単位 D・E より前の revision `793ff2da`（main）の `display_measure` に対するものである。**
+単位 D・E の head では、`display_measure` には `open_and_scroll_small_artifact`（§11）だけが残り、
+下の `s720_*`、`lifecycle_resize_hide_close_open_again`、`operation_budget_is_exhausted_by_resizes_and_recovers_after_the_ttl`、
+`soak_720p_with_periodic_operations` は無い。§10 の値を再現するときは、`git checkout 793ff2da` した worktree で行う。
+
 ```sh
 # build（sandbox、release）
 .agents/skills/sandbox-build/scripts/with-dev-env.sh cargo build --release --offline -p evorch-renderer
@@ -1046,7 +1051,10 @@ desktop preview を GUI 所有の helper へ移した後（単位 D・E の PR�
 | 終了時 PSS（self / helper tree） | 128.8 / 328.0 MiB | 129.7 / 330.2 MiB | 118.5 / 329.3 MiB | 118.0 / 329.6 MiB |
 | helper tree の process 数 | 11 | 11 | 11 | 11 |
 
-- **移行前より遅くなった値は無い。** warm の Open は約 145 ms から約 98 ms へ、cold は基準の 2 run の範囲（580〜2083 ms）以下だった。
+- **この比較（2 run ずつ、共有 workstation）では、体感できる悪化を認めなかった。** warm の Open は約 145 ms から約 98〜113 ms へ、cold は約 500 ms で、基準の 2 run の範囲（580〜2083 ms）以下だった。
+  ただし値ごとに見ると、②の wheel の p95 は 33.8〜34.0 ms から 33.9〜34.1 ms へ、約 0.3 ms 増えた run がある（frame の周期に量子化された範囲内で、有意とは言えない）。
+  ① の cold には、製品の caller 検証（`bind_installed("gui")`。測定では test が bundle を直接渡す）が含まれていない。
+  製品経路での cold の値は、この表からは分からない。
   warm が速いのは、core の renderer の session・tab 作成・data plane の購読を経ないためと考えられる。原因の切り分けは行っていない。
   cold の run 間の差は、基準と同様に切り分けていない。
 - 終了時の PSS は、self が約 10 MiB 減り、helper tree はほぼ同じだった。self の減った分の内訳は切り分けていない。

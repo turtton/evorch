@@ -64,6 +64,11 @@ pub struct HtmlReadCompletion {
 }
 
 impl HtmlReadCompletion {
+    /// The read this completion belongs to.
+    pub fn scope(&self) -> HtmlReadScope {
+        self.scope
+    }
+
     /// Check at delivery against the live scope, not a copy taken before an
     /// await. A switch or close may race completed I/O. Deliver in the same
     /// state transition as the check, without another await.

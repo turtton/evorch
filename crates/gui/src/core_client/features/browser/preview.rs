@@ -108,16 +108,18 @@ pub(super) struct Source {
 }
 
 impl Source {
-    /// The first [`MAX_SOURCE_BYTES`] of `html`, never cut inside a character.
-    pub fn head(html: &[u8]) -> Self {
-        let mut cut = html.len() > MAX_SOURCE_BYTES;
-        let text = String::from_utf8_lossy(&html[..html.len().min(MAX_SOURCE_BYTES)]);
-        let text = if cut {
-            // A character split by the cut reads as one replacement character at the end.
-            text.trim_end_matches('\u{FFFD}')
-        } else {
-            &text
+    /// The head of a page: at most [`MAX_SOURCE_BYTES`] of `html` (the page may have been cut
+    /// to that before, which `cut` says), and never cut inside a character.
+    pub fn head(html: &[u8], cut: bool) -> Self {
+        let mut cut = cut || html.len() > MAX_SOURCE_BYTES;
+        let html = &html[..html.len().min(MAX_SOURCE_BYTES)];
+        let html = match std::str::from_utf8(html) {
+            // A character split by the cut at the end is left out, not shown as a replacement.
+            Err(error) if error.error_len().is_none() => &html[..error.valid_up_to()],
+            _ => html,
         };
+        let text = String::from_utf8_lossy(html);
+        let text = &*text;
         let lines = text
             .lines()
             .map(
@@ -141,8 +143,9 @@ pub(super) struct Preview {
     pub phase: Phase,
     /// The verified page until the local renderer takes it.
     pub page: Option<Vec<u8>>,
-    /// The head of the page, kept until the renderer shows it: the fallback needs it.
-    pub head: Option<Vec<u8>>,
+    /// The head of the page (bytes, and whether the page was longer), kept until the renderer
+    /// shows it: the fallback needs it.
+    pub head: Option<(Vec<u8>, bool)>,
     pub source: Option<Source>,
     pub tab: Option<Tab>,
     /// The page size the renderer last confirmed.

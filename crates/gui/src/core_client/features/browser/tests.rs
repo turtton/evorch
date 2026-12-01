@@ -1056,7 +1056,7 @@ mod flow {
     #[test]
     fn the_source_shown_is_bounded_and_never_cut_inside_a_character() {
         let long = "あ".repeat(MAX_SOURCE_BYTES);
-        let source = Source::head(long.as_bytes());
+        let source = Source::head(long.as_bytes(), false);
         assert!(source.cut);
         let shown: usize = source.lines.iter().map(|l| l.len()).sum();
         assert!(shown <= MAX_SOURCE_BYTES + 4);
@@ -1064,7 +1064,7 @@ mod flow {
             .map(|_| "x".repeat(10_000))
             .collect::<Vec<_>>()
             .join("\n");
-        let source = Source::head(lines.as_bytes());
+        let source = Source::head(lines.as_bytes(), false);
         assert!(source.cut);
         assert!(
             source
@@ -1072,7 +1072,28 @@ mod flow {
                 .iter()
                 .all(|l| l.chars().count() <= preview::MAX_SOURCE_LINE_CHARS + 1)
         );
-        assert!(!Source::head(b"short\nsource").cut);
+        assert!(!Source::head(b"short\nsource", false).cut);
+        // A page cut before (the pane keeps only its head) is still said to be cut, and a
+        // character split by that cut is left out, not shown as a replacement character.
+        let split = &"あ".as_bytes()[..2];
+        let source = Source::head([b"x\n".as_slice(), split].concat().as_slice(), true);
+        assert!(source.cut);
+        assert_eq!(source.lines, ["x"]);
+    }
+
+    // Given: a page longer than the source limit made of short lines, and no renderer
+    // Then: the pane shows the first part of it and says it was cut
+    #[test]
+    fn a_long_page_of_short_lines_says_it_was_cut_in_the_fallback() {
+        let mut comp = Comp::new();
+        comp.with(|f| f.local = Local::Unconfigured);
+        let page = "<p>line</p>\n".repeat(MAX_SOURCE_BYTES / 4);
+        assert!(page.len() > MAX_SOURCE_BYTES);
+        comp.harness.state_mut().features.open_preview(artifact(1));
+        comp.pump_with(page.as_bytes());
+        comp.with(|f| assert!(f.previews[0].source.as_ref().unwrap().cut));
+        comp.harness
+            .get_by_label_contains("Showing the first 256 KiB");
     }
 
     // Given: a running preview
