@@ -338,4 +338,105 @@ mod tests {
             assert_eq!(ProviderFailureKind::from(failure), expected);
         }
     }
+
+    fn denial(status: u16, body: &str) -> providers::ProviderError {
+        providers::ProviderError::Http {
+            status,
+            body: body.into(),
+        }
+    }
+
+    fn target(daybreak: config::DaybreakAccess) -> crate::ResolvedRoute {
+        crate::ResolvedRoute {
+            profile: "codex".into(),
+            model_id: "gpt".into(),
+            attributes: config::ModelAttributes::new(config::ModelSpeed::Standard, daybreak),
+        }
+    }
+
+    // Given: a refused program on 403 (and the same code flattened from a stream failure to 400),
+    // also behind an exhausted retry / When: judged for a Codex member / Then: only a non-Off
+    // member of a Codex profile with the exact code is a denial
+    #[test]
+    fn only_an_exact_denial_of_a_non_off_codex_member_is_separated_from_auth() {
+        use model::ProviderType::{KimiSubscription, OpenAi, OpenAiCodex};
+        let code = "access_program_not_enabled";
+        let denied = [
+            denial(403, &format!("{code}: not enabled")),
+            denial(400, &format!("{code}: not enabled")),
+            denial(403, &format!(r#"{{"error":{{"code":"{code}"}}}}"#)),
+            providers::ProviderError::RetriesExhausted {
+                attempts: 3,
+                last: Box::new(denial(403, &format!("{code}: not enabled"))),
+            },
+        ];
+        for error in &denied {
+            assert!(
+                super::is_access_program_denial(
+                    error,
+                    &target(config::DaybreakAccess::Blue),
+                    OpenAiCodex
+                ),
+                "{error}"
+            );
+            assert!(
+                super::is_access_program_denial(
+                    error,
+                    &target(config::DaybreakAccess::Red),
+                    OpenAiCodex
+                ),
+                "{error}"
+            );
+            // Off asked for nothing, so a refusal is a general failure of the profile.
+            assert!(
+                !super::is_access_program_denial(
+                    error,
+                    &target(config::DaybreakAccess::Off),
+                    OpenAiCodex
+                ),
+                "{error}"
+            );
+            assert!(
+                !super::is_access_program_denial(
+                    error,
+                    &target(config::DaybreakAccess::Blue),
+                    OpenAi
+                ),
+                "{error}"
+            );
+            assert!(
+                !super::is_access_program_denial(
+                    error,
+                    &target(config::DaybreakAccess::Blue),
+                    KimiSubscription
+                ),
+                "{error}"
+            );
+        }
+        let general = [
+            denial(403, "forbidden"),
+            denial(403, r#"{"error":{"code":"account_deactivated"}}"#),
+            denial(403, &format!("a message that merely mentions {code}")),
+            denial(401, &format!("{code}: not enabled")),
+            denial(402, &format!("{code}: not enabled")),
+            providers::ProviderError::RetriesExhausted {
+                attempts: 3,
+                last: Box::new(denial(503, "unavailable")),
+            },
+        ];
+        for error in &general {
+            assert!(
+                !super::is_access_program_denial(
+                    error,
+                    &target(config::DaybreakAccess::Blue),
+                    OpenAiCodex
+                ),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            FailureKind::classify(&denial(403, "forbidden"), OpenAiCodex),
+            FailureKind::Auth
+        );
+    }
 }

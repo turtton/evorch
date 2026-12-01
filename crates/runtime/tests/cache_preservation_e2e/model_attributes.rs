@@ -363,3 +363,345 @@ async fn an_explicit_denied_blue_errors_and_automatic_then_reaches_the_standard_
     assert_eq!(program_of(&sent[1]), None);
     assert!(sent.iter().all(|body| body["model"] == MODEL));
 }
+
+fn user_message() -> [providers::Message; 1] {
+    [providers::Message {
+        role: providers::Role::User,
+        content: vec![providers::ContentBlock::Text {
+            text: "hello".into(),
+        }],
+    }]
+}
+
+async fn complete_once(
+    harness: &Harness,
+    run_id: &str,
+    preference: Option<ModelPreference>,
+) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+    let invocation = AgentInvocationContext {
+        run_id: run_id.into(),
+        model_preference: preference,
+        ..Default::default()
+    };
+    harness
+        .fixed_model
+        .as_ref()
+        .expect("routed Codex model")
+        .complete(&invocation, Role::Worker, &user_message(), &[])
+        .await
+}
+
+// Given: standard/off, whatever the catalog advertises. Standard and off are never judged
+// by the catalog, so the body is the one a build without attributes sent: neither
+// `service_tier` nor `access_programs` appears, even as a key. The three catalogs are an
+// account that lists only Blue with no tier (the case a "needs a `standard` advertisement"
+// check would refuse), one that advertises everything, and one with no capability data.
+#[tokio::test]
+async fn standard_and_off_send_the_legacy_body_whatever_the_catalog_advertises() {
+    let catalogs = [
+        blue_only_catalog(),
+        json!({"service_tiers": [{"id": "priority"}, {"id": "ultrafast"}],
+            "available_access_programs": {"cyber": ["standard", "daybreak_blue", "daybreak_red"]}}),
+        json!({}),
+    ];
+    let mut bodies = Vec::new();
+    for catalog in catalogs {
+        let harness = harness_for(vec![plain()], catalog, vec![text_response("answer")]);
+        complete_once(&harness, "x1", None)
+            .await
+            .expect("standard/off is always sendable");
+        let sent = posts(&harness);
+        assert_eq!(sent.len(), 1);
+        for key in ["service_tier", "access_programs"] {
+            assert!(sent[0].get(key).is_none(), "{key} must not be a key at all");
+        }
+        bodies.push(sent[0].clone());
+    }
+    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(bodies[0], bodies[2]);
+}
+
+enum Outcome {
+    /// Sent as asked: the wire carries this `service_tier` and `access_programs.cyber`.
+    Sent(Option<&'static str>, Option<&'static str>),
+    /// The catalog rules the candidate out: no inference request for it at all.
+    Skipped,
+}
+
+// Supported, unsupported and unknown, per axis and combined. Unsupported means the catalog was
+// read completely and lacks the value (an empty tier list counts); unknown means it says
+// nothing usable. Unknown is sent as asked; unsupported never reaches the network.
+#[tokio::test]
+async fn catalog_support_decides_whether_a_candidate_is_sent_at_all() {
+    use config::{DaybreakAccess as D, ModelSpeed as S};
+    let cases: Vec<(&str, Value, S, D, Outcome)> = vec![
+        (
+            "fast, empty tier list",
+            json!({"service_tiers": []}),
+            S::Fast,
+            D::Off,
+            Outcome::Skipped,
+        ),
+        (
+            "fast, listed",
+            json!({"service_tiers": [{"id": "priority"}]}),
+            S::Fast,
+            D::Off,
+            Outcome::Sent(Some("priority"), None),
+        ),
+        (
+            "fast, tiers absent",
+            json!({}),
+            S::Fast,
+            D::Off,
+            Outcome::Sent(Some("priority"), None),
+        ),
+        (
+            "ultrafast, only priority listed",
+            json!({"service_tiers": [{"id": "priority"}]}),
+            S::Ultrafast,
+            D::Off,
+            Outcome::Skipped,
+        ),
+        (
+            "ultrafast, listed",
+            json!({"service_tiers": [{"id": "ultrafast"}]}),
+            S::Ultrafast,
+            D::Off,
+            Outcome::Sent(Some("ultrafast"), None),
+        ),
+        (
+            "blue, only standard listed",
+            json!({"available_access_programs": {"cyber": ["standard"]}}),
+            S::Standard,
+            D::Blue,
+            Outcome::Skipped,
+        ),
+        (
+            "blue, listed",
+            json!({"available_access_programs": {"cyber": ["daybreak_blue"]}}),
+            S::Standard,
+            D::Blue,
+            Outcome::Sent(None, Some("daybreak_blue")),
+        ),
+        (
+            "blue, programs absent",
+            json!({}),
+            S::Standard,
+            D::Blue,
+            Outcome::Sent(None, Some("daybreak_blue")),
+        ),
+        (
+            "blue, empty list is unknown",
+            json!({"available_access_programs": {"cyber": []}}),
+            S::Standard,
+            D::Blue,
+            Outcome::Sent(None, Some("daybreak_blue")),
+        ),
+        (
+            "red, only blue listed",
+            json!({"available_access_programs": {"cyber": ["daybreak_blue"]}}),
+            S::Standard,
+            D::Red,
+            Outcome::Skipped,
+        ),
+        (
+            "red, listed",
+            json!({"available_access_programs": {"cyber": ["daybreak_red"]}}),
+            S::Standard,
+            D::Red,
+            Outcome::Sent(None, Some("daybreak_red")),
+        ),
+        (
+            "fast+blue, tier missing from a complete list",
+            json!({"service_tiers": [], "available_access_programs": {"cyber": ["daybreak_blue"]}}),
+            S::Fast,
+            D::Blue,
+            Outcome::Skipped,
+        ),
+        (
+            "fast+blue, program missing from a complete list",
+            json!({"service_tiers": [{"id": "priority"}], "available_access_programs": {"cyber": ["standard"]}}),
+            S::Fast,
+            D::Blue,
+            Outcome::Skipped,
+        ),
+        (
+            "fast+blue, both listed",
+            json!({"service_tiers": [{"id": "priority"}], "available_access_programs": {"cyber": ["daybreak_blue"]}}),
+            S::Fast,
+            D::Blue,
+            Outcome::Sent(Some("priority"), Some("daybreak_blue")),
+        ),
+        (
+            "fast+blue, one listed and one unknown",
+            json!({"service_tiers": [{"id": "priority"}]}),
+            S::Fast,
+            D::Blue,
+            Outcome::Sent(Some("priority"), Some("daybreak_blue")),
+        ),
+    ];
+    for (name, catalog, speed, daybreak, outcome) in cases {
+        let member = candidate(speed, daybreak);
+        // In a chain a ruled-out candidate is passed over without an HTTP request.
+        let chain = harness_for(
+            vec![member.clone(), plain()],
+            catalog.clone(),
+            vec![text_response("answer")],
+        );
+        complete_once(&chain, "matrix", None).await.expect(name);
+        let sent = posts(&chain);
+        assert_eq!(sent.len(), 1, "{name}");
+        let pinned = chain.fixed_model.as_ref().unwrap().route_pins("matrix");
+        let position = pinned.first().map(|pin| pin.position);
+        match outcome {
+            Outcome::Sent(tier, program) => {
+                assert_eq!(position, Some(0), "{name}");
+                assert_eq!(
+                    sent[0].get("service_tier").and_then(Value::as_str),
+                    tier,
+                    "{name}"
+                );
+                assert_eq!(program_of(&sent[0]), program, "{name}");
+            }
+            Outcome::Skipped => {
+                assert_eq!(position, Some(1), "{name}: the chain moved on");
+                assert!(sent[0].get("service_tier").is_none(), "{name}");
+                assert!(
+                    program_of(&sent[0]).is_none(),
+                    "{name}: served by the plain member"
+                );
+                // Alone, or chosen explicitly, it fails with a reason and still sends nothing.
+                let alone = harness_for(vec![member], catalog, vec![text_response("never")]);
+                let error = complete_once(&alone, "matrix-alone", None)
+                    .await
+                    .expect_err(name);
+                assert!(!error.to_string().is_empty(), "{name}");
+                assert!(posts(&alone).is_empty(), "{name}: no inference request");
+            }
+        }
+    }
+}
+
+fn usage_of(events: &[Event], run: RunId) -> Vec<(u64, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(id),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if id == &run.to_string() => Some((*input_tokens, *cache_read_tokens)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The keys that make up a request's cache identity besides its history.
+const SETTINGS: [&str; 8] = [
+    "instructions",
+    "model",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "include",
+    "prompt_cache_key",
+];
+
+fn assert_same_settings(left: &Value, right: &Value, what: &str) {
+    for key in SETTINGS {
+        assert_eq!(left.get(key), right.get(key), "{what}: {key}");
+    }
+}
+
+// Given: one Blue member and no switch. Consecutive turns keep every setting, the tool schemas
+// and order, the affinity key and the Blue program, and the second turn reuses the first's
+// prefix in the input-derived cache.
+#[tokio::test]
+async fn consecutive_turns_on_one_attribute_keep_settings_prefix_and_affinity() {
+    let (mut harness, _db) = with_store(harness_for(
+        vec![blue()],
+        blue_only_catalog(),
+        vec![text_response("one"), text_response("two")],
+    ));
+    let (run, mut events) = first_turn(&mut harness, "steady").await;
+    events.extend(next_turn(&mut harness, run, "second").await);
+    let sent = posts(&harness);
+    assert_eq!(sent.len(), 2);
+    assert_same_settings(&sent[0], &sent[1], "steady turns");
+    assert_eq!(sent[0]["access_programs"], sent[1]["access_programs"]);
+    assert_eq!(program_of(&sent[1]), Some("daybreak_blue"));
+    assert_append_only(Wire::Codex.protocol(), &sent[0], &sent[1]).unwrap();
+    let usage = usage_of(&events, run);
+    assert_eq!(usage.len(), 2);
+    assert!(usage[0].1 == 0 && usage[0].0 > 0, "{usage:?}");
+    assert!(usage[1].1 >= usage[0].0, "the prefix is reused: {usage:?}");
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::Provider(ProviderEvent::FallbackTriggered { .. })
+    )));
+    finish(&harness, run).await;
+}
+
+// Given: a run that used standard/off, then an outage that moves it to the Blue member of the
+// same profile and slug. The move is the one cache boundary: the Blue request carries the same
+// history, settings and affinity key (only the program differs) and the cache does not reuse
+// the standard member's prefix. The next turn on Blue is append-only and reuses the Blue prefix.
+#[tokio::test]
+async fn moving_to_another_attribute_crosses_the_cache_boundary_once() {
+    let (mut harness, _db) = with_store(harness_for(
+        vec![plain(), blue()],
+        blue_only_catalog(),
+        vec![
+            text_response("one"),
+            text_response("two"),
+            text_response("three"),
+        ],
+    ));
+    let (run, mut events) = first_turn(&mut harness, "boundary").await;
+    harness.mock.fail_responses(0, 3, service_unavailable());
+    events.extend(next_turn(&mut harness, run, "second").await);
+    events.extend(next_turn(&mut harness, run, "third").await);
+    let sent = posts(&harness);
+    assert_eq!(sent.len(), 6, "one standard turn, 3 refused, 2 Blue turns");
+    let (standard_turn, refused, blue_first, blue_next) = (&sent[0], &sent[3], &sent[4], &sent[5]);
+    assert_eq!(program_of(refused), None);
+    assert_eq!(program_of(blue_first), Some("daybreak_blue"));
+    assert_eq!(program_of(blue_next), Some("daybreak_blue"));
+    let mut without_program = blue_first.clone();
+    without_program
+        .as_object_mut()
+        .unwrap()
+        .remove("access_programs");
+    assert_eq!(
+        &without_program, refused,
+        "only the program differs at the boundary"
+    );
+    assert_same_settings(standard_turn, blue_first, "across the boundary");
+    assert_append_only(Wire::Codex.protocol(), blue_first, blue_next).unwrap();
+    assert_same_settings(blue_first, blue_next, "after the boundary");
+    let usage = usage_of(&events, run);
+    assert_eq!(usage.len(), 3, "{usage:?}");
+    assert!(usage[0].1 == 0, "{usage:?}");
+    assert!(
+        usage[1].1 < usage[0].0,
+        "the standard member's prefix is not reused across the boundary: {usage:?}"
+    );
+    assert!(
+        usage[2].1 >= usage[1].0,
+        "the next turn reuses the new prefix: {usage:?}"
+    );
+    let fallbacks = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                EventKind::Provider(ProviderEvent::FallbackTriggered { .. })
+            )
+        })
+        .count();
+    assert_eq!(fallbacks, 1);
+    finish(&harness, run).await;
+}
