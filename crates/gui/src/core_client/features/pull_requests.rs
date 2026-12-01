@@ -29,8 +29,8 @@ use super::layout::bounded_list;
 use super::settings::SettingsIntent;
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::panes::pull_request_widgets::{
-    self as widgets, BarChoice, BarMemory, BarView, CandidateChoice, PullRequestBadge, READ_FAILED,
-    Status, candidate_offer, now_ns,
+    self as widgets, BarChoice, BarMemory, BarView, CandidateChoice, PrTab, PullRequestBadge,
+    READ_FAILED, Status, candidate_offer, now_ns,
 };
 use crate::theme::icons;
 use crate::theme::text::{h3, muted};
@@ -232,6 +232,9 @@ struct Entry {
     error: Option<String>,
     memory: BarMemory,
     expanded: bool,
+    /// The tab of the expanded details, shared by the conversation bar and the Pull requests
+    /// tab. It is the screen's own: choosing one sends nothing to the core.
+    tab: PrTab,
 }
 
 fn read_failed(entry: &Entry) -> Option<Status> {
@@ -580,6 +583,10 @@ impl PullRequestsFeature {
         let Some(entry) = self.threads.get_mut(&thread) else {
             return;
         };
+        if let BarChoice::SelectTab(tab) = choice {
+            entry.tab = tab;
+            return;
+        }
         if choice == BarChoice::ToggleExpanded {
             entry.expanded = !entry.expanded;
             return;
@@ -596,7 +603,7 @@ impl PullRequestsFeature {
         }
         let controls = view::controls(&view, now_ns());
         let command = match choice {
-            BarChoice::ToggleExpanded => None,
+            BarChoice::ToggleExpanded | BarChoice::SelectTab(_) => None,
             BarChoice::Refresh => Some(PullRequestsCommand::RefreshPullRequest(
                 RefreshPullRequest {
                     operation_id: new_operation(),
@@ -779,6 +786,7 @@ impl PullRequestsFeature {
             view,
             view::BarShape {
                 expanded: entry.expanded,
+                tab: entry.tab,
                 collapsible: true,
                 actions_enabled: !self.running() && entry.error.is_none(),
                 now_ns: now_ns(),
@@ -848,6 +856,10 @@ impl PullRequestsFeature {
             collapsible: false,
             actions_enabled: can_write,
             now_ns: now_ns(),
+            tab: self
+                .threads
+                .get(&thread)
+                .map_or_else(PrTab::default, |entry| entry.tab),
         };
         let seen = BarSeen::of(&view);
         match view::bar_view(&view, shape) {
@@ -1045,8 +1057,19 @@ impl Feature for PullRequestsFeature {
                         if view.thread == thread =>
                     {
                         let link_revision = view.link.as_ref().map(|link| link.link_revision.get());
+                        let previous_revision = entry
+                            .view
+                            .as_ref()
+                            .and_then(|view| view.link.as_ref())
+                            .map(|link| link.link_revision.get());
+                        // A tab chosen for one link is not carried to another (or to none).
+                        if previous_revision != link_revision {
+                            entry.tab = PrTab::default();
+                        }
                         if entry.memory.observe(link_revision, view::glyph(&view)) {
                             entry.expanded = true;
+                            // A move into failure opens on the checks, the thing to read.
+                            entry.tab = PrTab::Checks;
                         }
                         if link_revision.is_none() {
                             entry.expanded = false;

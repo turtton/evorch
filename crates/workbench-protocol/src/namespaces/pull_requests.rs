@@ -84,6 +84,8 @@ pub const MAX_LOCATOR_BYTES: usize = 512;
 pub const MAX_HEAD_BYTES: usize = 128;
 /// Longest text of one label of the facts (a branch, a check name).
 pub const MAX_LABEL_BYTES: usize = 1024;
+/// Longest pull request description a reply carries (the storage's limit).
+pub const MAX_BODY_BYTES: usize = 16 * 1024;
 /// The automatic fix notices one budget allows (the storage's limit).
 pub const AUTO_FIX_LIMIT: u32 = 3;
 
@@ -195,6 +197,10 @@ pub struct SnapshotView {
     /// The title, for display only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The pull request description (Markdown), for display only: the core cleaned it
+    /// (redacted, bounded, no control characters) and a client draws it passively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<UnixMillis>,
     /// The failure of the last attempt, when it failed. The facts above are
@@ -306,6 +312,9 @@ impl ThreadPullRequest {
             }
             if let Some(title) = &snapshot.title {
                 check_line("title", title, MAX_LABEL_BYTES, true)?;
+            }
+            if let Some(body) = &snapshot.body {
+                check_text("body", body, MAX_BODY_BYTES, false)?;
             }
             if let Some(failure) = &snapshot.last_failure {
                 check_line("failure_kind", &failure.kind, MAX_NAME_BYTES, false)?;

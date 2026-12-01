@@ -462,6 +462,17 @@ impl Log {
             .collect()
     }
 
+    /// The lines that name the epoch a subscription was ended by: the key that matches the
+    /// core's own `previous_epoch` line.
+    fn ended_epochs(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("the core ended the subscription"))
+            .map(|line| field(line, "ended_epoch"))
+            .collect()
+    }
+
     /// How many times the actor went into a pause before reading the session again.
     fn pauses(&self) -> usize {
         String::from_utf8(self.0.lock().unwrap().clone())
@@ -1414,6 +1425,9 @@ async fn every_line_carries_what_its_own_read_had_taken_and_the_one_before_it_ap
         bytes(&lines[1], "buffer_bytes")
     );
     assert!(lines.iter().all(|line| !line.contains("episode_ms")));
+    // Every end the core made, in a running session or while a snapshot was read, leaves the
+    // epoch it ended by, though none of them is a lost connection.
+    assert_eq!(log.ended_epochs(), ["7", "7", "7"]);
     core.state().park_snapshot_pages = false;
     core.release_snapshot_pages();
     core.stop();

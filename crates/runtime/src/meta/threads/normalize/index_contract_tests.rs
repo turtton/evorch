@@ -73,7 +73,7 @@ fn comparable_normalized(messages: &[Message], redactor: &SecretRedactor) -> Vec
         }
     }
     let (record, _) = fixture(&text_only);
-    normalize(&record, redactor)
+    decode(&record, redactor)
         .unwrap()
         .messages
         .into_iter()

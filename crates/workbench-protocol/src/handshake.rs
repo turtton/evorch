@@ -29,10 +29,11 @@ impl ProtocolVersion {
     /// adds the credential fingerprint (`CredentialSlot::fingerprint`); version 7 adds the
     /// thread list's plan progress (`ThreadSummary::plan_progress`); version 8 adds the latest
     /// request's token counts to `RequestTiming` and the cost of a thread's lanes to
-    /// `ThreadUsage`. Each is an unknown field to a peer one version behind, so earlier
+    /// `ThreadUsage`; version 9 adds the pull request description
+    /// (`SnapshotView::body`). Each is an unknown field to a peer one version behind, so earlier
     /// versions are not spoken at all and a mismatched core and client fail the handshake
     /// instead of the first decode.
-    pub const CURRENT: Self = Self(8);
+    pub const CURRENT: Self = Self(9);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

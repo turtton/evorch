@@ -69,4 +69,5 @@ test-socket-dir = { path = "../test-socket-dir" }
 storage = { path = "../storage", features = ["test-support"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

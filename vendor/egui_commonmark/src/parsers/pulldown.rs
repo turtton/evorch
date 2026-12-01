@@ -84,6 +84,8 @@ pub struct CommonMarkViewerInternal {
     is_blockquote: bool,
     checkbox_events: Vec<CheckboxClickEvent>,
     deferred_scroll_to_heading: Option<String>,
+    /// Draw only what cannot reach outside the widget: see [`passive_events`].
+    passive: bool,
 }
 
 pub(crate) struct CheckboxClickEvent {
@@ -108,8 +110,42 @@ impl CommonMarkViewerInternal {
             is_blockquote: false,
             checkbox_events: Vec::new(),
             deferred_scroll_to_heading: None,
+            passive: false,
         }
     }
+
+    /// A viewer for text nobody on this side vouches for: images and raw HTML are never
+    /// drawn or loaded, however deep in a table, quote or list they sit.
+    pub fn new_passive() -> Self {
+        Self {
+            passive: true,
+            ..Self::new()
+        }
+    }
+}
+
+/// Removes every image (from its start to its end event, so its alt text goes too, whatever
+/// the destination scheme or link type) and every raw HTML event from the parser output. The
+/// filter sits on the one stream that tables, quotes and list items all read from, so no
+/// nested path can bypass it.
+fn passive_events<'a>(
+    events: impl Iterator<Item = (pulldown_cmark::Event<'a>, Range<usize>)>,
+) -> impl Iterator<Item = (pulldown_cmark::Event<'a>, Range<usize>)> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut image_depth = 0usize;
+    events.filter(move |(event, _)| match event {
+        Event::Start(Tag::Image { .. }) => {
+            image_depth += 1;
+            false
+        }
+        Event::End(TagEnd::Image) => {
+            image_depth = image_depth.saturating_sub(1);
+            false
+        }
+        _ if image_depth > 0 => false,
+        Event::Html(_) | Event::InlineHtml(_) | Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => false,
+        _ => true,
+    })
 }
 
 fn parser_options_extras(
@@ -145,13 +181,18 @@ impl CommonMarkViewerInternal {
             let height = ui.text_style_height(&TextStyle::Body);
             ui.set_row_height(height);
 
-            let mut events = pulldown_cmark::Parser::new_ext(
+            let parsed = pulldown_cmark::Parser::new_ext(
                 text,
                 parser_options_extras(options.math_fn.is_some(), options.enable_scroll_to_heading),
             )
-            .into_offset_iter()
-            .enumerate()
-            .peekable();
+            .into_offset_iter();
+            let parsed: Box<dyn Iterator<Item = (pulldown_cmark::Event, Range<usize>)>> =
+                if self.passive {
+                    Box::new(passive_events(parsed))
+                } else {
+                    Box::new(parsed)
+                };
+            let mut events = parsed.enumerate().peekable();
 
             while let Some((index, (e, src_span))) = events.next() {
                 let start_position = ui.next_widget_position();

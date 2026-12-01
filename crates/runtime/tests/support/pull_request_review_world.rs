@@ -47,10 +47,17 @@ pub fn now_ns() -> i64 {
 /// review was sent.
 pub const TITLE_PREFIX: &str = "Title for ";
 
-/// A title for display only.
+/// What every [`display`] description starts with, so a test can look for it in what an agent or
+/// a review was sent.
+pub const BODY_MARKER: &str = "BODY-NEEDLE-4f2a";
+
+/// A title and a Markdown description, for display only.
 pub fn display(title: &str) -> storage::pull_requests::PullRequestDisplay {
     storage::pull_requests::PullRequestDisplay {
         title: storage::pull_requests::DisplayTitle::from_untrusted(title),
+        body: storage::pull_requests::DisplayBody::from_untrusted(&format!(
+            "{BODY_MARKER} {title}\n\n- a list item"
+        )),
     }
 }
 
@@ -322,6 +329,15 @@ impl World {
             .unwrap()
             .and_then(|snapshot| snapshot.display.title)
             .map(|title| title.as_str().to_owned())
+    }
+
+    pub fn stored_body(&self) -> Option<String> {
+        self.storage
+            .handle()
+            .pull_request_snapshot(&key())
+            .unwrap()
+            .and_then(|snapshot| snapshot.display.body)
+            .map(|body| body.as_str().to_owned())
     }
 
     pub fn stored_head(&self) -> String {

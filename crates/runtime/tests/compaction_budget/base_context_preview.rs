@@ -598,3 +598,183 @@ async fn orchestrator_lane_selection_criteria_appear_once_per_composed_prompt() 
     runtime.cancel(lane.root_run_id).unwrap();
     runtime.cancel(lead).unwrap();
 }
+
+/// The preset or category overlay a section was composed from, if it names one.
+fn preset_name(section: &runtime::base_context::ContextSection) -> Option<&str> {
+    match &section.source {
+        ContextSource::Preset { name }
+        | ContextSource::BundledPreset { name }
+        | ContextSource::UserPreset { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+// Given: a lead, an independent lane root and a conversation Worker, all offered the plan tools
+// When: previewing each composed system prompt and effective tools
+// Then: the plan tools are offered once each, and the instruction that tells a run when to use
+//       them is carried once, by the section the role's preset selection names (the Orchestrator
+//       baseline for the lead and the lane root, the conversation overlay for the Worker); a run
+//       that is not a conversation root gets neither. The effective tools of a real run are
+//       exactly the previewed ones, and replacing the Orchestrator preset removes the
+//       instruction from the system prompt without touching the tools.
+#[tokio::test]
+async fn plan_usage_instruction_has_one_source_per_role_and_tools_stay_the_same() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        db_path: directory.path().join("events.db"),
+        ..StorageConfig::default()
+    };
+    let storage = Storage::open(config.clone()).unwrap();
+    let fixture = Fixture::new();
+    let model = Arc::new(ScriptedModel::new([
+        Ok(text_response("lead idle", FinishReason::Stop)),
+        Ok(text_response("lane idle", FinishReason::Stop)),
+    ]));
+    let runtime = fixture
+        .runtime(model.clone(), ProjectTrust::Approved)
+        .with_run_store(RunStore::open(&config, storage.handle()).unwrap());
+    let lead = runtime
+        .delegate_chat(
+            "lead-thread",
+            Role::Orchestrator,
+            "LEAD".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..RunConfig::default()
+            },
+        )
+        .unwrap();
+    let lane = runtime
+        .open_lane(
+            lead,
+            "lane-key",
+            event_bus::LaneBrief {
+                verification_requirements: Default::default(),
+                objective: "independent lane".into(),
+                inputs: vec![],
+                deliverables: vec!["artifact".into()],
+                acceptance_criteria: vec!["review".into()],
+                constraints: vec![],
+                workspace: Default::default(),
+                report_policy: event_bus::LanePolicy::Attached,
+            },
+        )
+        .unwrap();
+    let preview = |request: BaseContextRequest| runtime.preview_base_context(request);
+    let lead_report = preview(BaseContextRequest {
+        conversation: true,
+        thread_id: Some("lead-thread".into()),
+        ..BaseContextRequest::new(Role::Orchestrator)
+    })
+    .await
+    .unwrap();
+    let lane_report = preview(BaseContextRequest {
+        conversation: true,
+        thread_id: Some(lane.thread_id.clone()),
+        ..BaseContextRequest::new(Role::Orchestrator)
+    })
+    .await
+    .unwrap();
+    let worker_report = preview(BaseContextRequest {
+        conversation: true,
+        category: Some("conversation".into()),
+        ..BaseContextRequest::new(Role::Worker)
+    })
+    .await
+    .unwrap();
+    let plain_report = preview(BaseContextRequest::new(Role::Worker))
+        .await
+        .unwrap();
+
+    let system_of = |report: &runtime::base_context::BaseContextReport| {
+        [joined(report, false), joined(report, true)].join("\n\n")
+    };
+    let carriers = |report: &runtime::base_context::BaseContextReport| {
+        report
+            .sections
+            .iter()
+            .filter(|section| section.text.contains("plan_update"))
+            .map(|section| (section.kind, preset_name(section).map(str::to_owned)))
+            .collect::<Vec<_>>()
+    };
+    let named = |report: &runtime::base_context::BaseContextReport, tool: &str| {
+        report.tools.iter().filter(|t| t.name == tool).count()
+    };
+
+    for (who, report, kind, preset) in [
+        (
+            "lead",
+            &lead_report,
+            ContextSectionKind::RoleBaseline,
+            "role-orchestrator",
+        ),
+        (
+            "lane root",
+            &lane_report,
+            ContextSectionKind::RoleBaseline,
+            "role-orchestrator",
+        ),
+        (
+            "conversation Worker",
+            &worker_report,
+            ContextSectionKind::CategoryOverlay,
+            "category-conversation",
+        ),
+    ] {
+        assert_eq!(
+            carriers(report),
+            [(kind, Some(preset.to_owned()))],
+            "{who}: one section carries the plan instruction"
+        );
+        assert_eq!(system_of(report).matches("plan_update").count(), 1, "{who}");
+        assert_eq!(named(report, "plan_read"), 1, "{who}");
+        assert_eq!(named(report, "plan_update"), 1, "{who}");
+    }
+    // The lane root's runtime-generated guidance is appended to the same baseline, not a second carrier.
+    assert_ne!(system_of(&lead_report), system_of(&lane_report));
+
+    assert!(carriers(&plain_report).is_empty());
+    assert_eq!(named(&plain_report, "plan_read"), 0);
+    assert_eq!(named(&plain_report, "plan_update"), 0);
+
+    // The real run offers the previewed definitions.
+    let observed = model.wait_for_request(0).await;
+    assert!(!observed.is_empty());
+    let sent = model.observed_tools().await;
+    for tool in ["plan_read", "plan_update"] {
+        let previewed = lead_report.tools.iter().find(|t| t.name == tool).unwrap();
+        let actual = sent[0].iter().find(|t| t.name == tool).unwrap();
+        assert_eq!(actual.description, previewed.description);
+        assert_eq!(actual.input_schema, previewed.input_schema);
+    }
+
+    // A replaced Orchestrator preset replaces the instruction; the tool definitions are unchanged.
+    std::fs::write(
+        fixture.user_dir.path().join("presets/role-orchestrator.md"),
+        "USER-ORCHESTRATOR-BASELINE\n",
+    )
+    .unwrap();
+    let replaced_runtime =
+        fixture.runtime(Arc::new(ScriptedModel::new([])), ProjectTrust::Approved);
+    let replaced = replaced_runtime
+        .preview_base_context(BaseContextRequest {
+            conversation: true,
+            ..BaseContextRequest::new(Role::Orchestrator)
+        })
+        .await
+        .unwrap();
+    assert!(system_of(&replaced).contains("USER-ORCHESTRATOR-BASELINE"));
+    assert!(carriers(&replaced).is_empty());
+    for tool in ["plan_read", "plan_update"] {
+        let definition = |report: &runtime::base_context::BaseContextReport| {
+            report.tools.iter().find(|t| t.name == tool).cloned()
+        };
+        assert!(definition(&replaced).is_some());
+        assert_eq!(definition(&replaced), definition(&lead_report), "{tool}");
+    }
+
+    runtime.cancel(lane.root_run_id).unwrap();
+    runtime.cancel(lead).unwrap();
+}

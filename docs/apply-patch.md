@@ -36,8 +36,13 @@ default_model = "gpt-oss-120b"
 
 The first matching rule wins:
 
-1. The model entry's `edit_tool`. A `+fast` ID uses its own entry when one
-   exists, and otherwise the entry of the ID without `+fast`.
+1. The model entry's `edit_tool`. On current `main`, a `+fast` ID uses its own
+   entry when one exists and otherwise the entry of the ID without `+fast`.
+   **Planned in PR2 (`feat/codex-model-attributes`, #1227):** the `+fast` suffix
+   is retired and any remaining `+fast` ID is treated as an ordinary literal
+   model ID (exact match only); `speed` and `daybreak` route attributes do not
+   affect `edit_tool` selection. See
+   [Migrating from `+fast`](providers.md#migrating-from-fast-planned-in-pr2).
 2. The profile's `edit_tool`.
 3. The default: `apply-patch` when the provider type is `openai` or
    `openai-codex` and the model ID is `gpt-<N>` with N ≥ 5, where N is the

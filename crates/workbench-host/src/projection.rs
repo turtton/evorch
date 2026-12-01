@@ -39,6 +39,104 @@ struct Replay {
     cursor: EventCursor,
     event: UiEvent,
     bytes: usize,
+    /// Thread/project scopes that stopped seeing the event's subject when it
+    /// was published (a question rerouted away from them). A cursor older than
+    /// this entry cannot resume in such a scope: replay would never carry the
+    /// loss, so the client would keep a DTO the scope no longer shows. The
+    /// list lives and is evicted with its entry, so it is bounded by the replay
+    /// limits and is empty for every other event.
+    lost: Vec<SubscriptionScope>,
+}
+/// Why the projection ended every subscription by moving its epoch. It is
+/// written to the core log, one line per epoch change, so that a client that
+/// lost its stream (`ResyncRequired: EpochChanged`) can be matched afterwards to
+/// the cause on the core side. It carries counts and fixed codes only: never a
+/// subject id, a body, or a free-text error, which the log must not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InvalidateReason {
+    /// [`Projection::invalidate`] called from outside the projection.
+    Explicit,
+    /// The host event bus dropped `dropped` events this receiver had not read.
+    BusLagged { dropped: u64 },
+    /// The approval registry dropped `dropped` changes this receiver had not read.
+    ApprovalLagged { dropped: u64 },
+    /// Reading the models failed.
+    RefreshFailed { code: ErrorCode },
+    /// A committed message was rewritten or reordered under the body cursor.
+    BodiesRewritten,
+    /// Advancing the body cursor failed.
+    BodiesFailed { code: ErrorCode },
+    /// Subjects a cut, a replay entry or a queued event may still show were
+    /// removed (or a thread changed project): see [`Removal`].
+    Removed(Removal),
+}
+/// How many subjects a model refresh found removed, per kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Removal {
+    /// Threads present in both models whose project differs.
+    threads_moved: usize,
+    threads_gone: usize,
+    runs_gone: usize,
+    questions_gone: usize,
+    approvals_gone: usize,
+    receipts_gone: usize,
+}
+impl Removal {
+    fn between(old: &Models, new: &Models) -> Self {
+        let mut removal = Self::default();
+        for (id, old) in &old.threads {
+            match new.threads.get(id) {
+                None => removal.threads_gone += 1,
+                Some(new) if new.summary.project != old.summary.project => {
+                    removal.threads_moved += 1;
+                }
+                Some(_) => {}
+            }
+        }
+        removal.runs_gone = old
+            .runs
+            .keys()
+            .filter(|id| !new.runs.contains_key(*id))
+            .count();
+        // A vanished question is a true removal. A changed target (for
+        // example Lead -> User after a lane policy change) is not: the
+        // question and its new value still exist, so it is published as an
+        // ordinary QuestionChanged and only the thread/project scopes that
+        // stop seeing it are revoked (`revoke_scopes`; #1026).
+        removal.questions_gone = old
+            .questions
+            .keys()
+            .filter(|id| !new.questions.contains_key(*id))
+            .count();
+        removal.approvals_gone = old
+            .approvals
+            .keys()
+            .filter(|id| !new.approvals.contains_key(*id))
+            .count();
+        removal.receipts_gone = old
+            .receipts
+            .keys()
+            .filter(|id| !new.receipts.contains_key(*id))
+            .count();
+        removal
+    }
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+impl InvalidateReason {
+    /// The fixed identifier logged as `reason`.
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Explicit => "Explicit",
+            Self::BusLagged { .. } => "BusLagged",
+            Self::ApprovalLagged { .. } => "ApprovalLagged",
+            Self::RefreshFailed { .. } => "RefreshFailed",
+            Self::BodiesRewritten => "BodiesRewritten",
+            Self::BodiesFailed { .. } => "BodiesFailed",
+            Self::Removed(_) => "Removed",
+        }
+    }
 }
 /// Frozen cuts survive connection closure, but not epoch invalidation.
 const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -46,6 +144,9 @@ const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOTS: usize = 4;
 struct Frozen {
     id: SnapshotId,
+    /// What the cut was taken for. A scope that loses sight of a question
+    /// revokes only its own cuts; every other cut is read to the end.
+    scope: SubscriptionScope,
     items: Vec<SnapshotItem>,
     revision: Revision,
     high_water: EventCursor,
@@ -94,8 +195,25 @@ impl State {
         }
     }
     fn publish(&mut self, event: UiEvent, limits: SubscriptionLimits) {
+        self.publish_losing(event, Vec::new(), limits);
+    }
+    /// Publishes `event`, which took the subject away from the scopes in
+    /// `lost`. Their subscribers and cuts must already be revoked (see
+    /// [`Self::revoke_scopes`]); the entry only keeps older cursors from
+    /// resuming in them.
+    fn publish_losing(
+        &mut self,
+        event: UiEvent,
+        lost: Vec<SubscriptionScope>,
+        limits: SubscriptionLimits,
+    ) {
         let cursor = self.next_cursor();
-        let bytes = serde_json::to_vec(&event).expect("event").len() + 256;
+        let bytes = serde_json::to_vec(&event).expect("event").len()
+            + 256
+            + lost
+                .iter()
+                .map(|scope| serde_json::to_vec(scope).expect("scope").len())
+                .sum::<usize>();
         self.subscribers.retain(|s| s.queue.strong_count() > 0);
         for s in &self.subscribers {
             if matches_scope(&self.models, &s.scope, &event)
@@ -117,6 +235,7 @@ impl State {
             cursor,
             event,
             bytes,
+            lost,
         });
         while self.replay.len() > limits.replay_events || self.replay_bytes > limits.replay_bytes {
             if let Some(old) = self.replay.pop_front() {
@@ -124,7 +243,64 @@ impl State {
             }
         }
     }
-    fn invalidate(&mut self, limits: SubscriptionLimits) {
+    /// Ends what the thread/project scopes in `lost` hold of a subject they
+    /// can no longer see, without touching any other scope or the epoch:
+    /// their frozen cuts are dropped (a page read says the snapshot expired)
+    /// and their subscribers end with `ResyncRequired(CursorTooOld)`, which
+    /// discards the queue not yet sent. The terminal cursor keeps the epoch
+    /// and advances the sequence, so a client cannot drop it as a duplicate.
+    /// Offline cursors are handled by the `lost` list of the replay entry.
+    fn revoke_scopes(&mut self, lost: &[SubscriptionScope], limits: SubscriptionLimits) {
+        if lost.is_empty() {
+            return;
+        }
+        let cuts_before = self.snapshots.len();
+        self.snapshots.retain(|cut| !lost.contains(&cut.scope));
+        let cuts = cuts_before - self.snapshots.len();
+        let (revoked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.subscribers)
+            .into_iter()
+            .partition(|s| lost.contains(&s.scope));
+        self.subscribers = kept;
+        // Cuts alone are a revocation too (their pages now say the snapshot
+        // expired), but with no stream to end the cursor does not advance.
+        if revoked.is_empty() && cuts == 0 {
+            return;
+        }
+        let cursor = if revoked.is_empty() {
+            self.cursor()
+        } else {
+            self.next_cursor()
+        };
+        // Not an epoch change: a separate event, so that a log reader never
+        // counts it among the full invalidations.
+        tracing::info!(
+            event = "scope_revoked",
+            reason = "QuestionScopeLost",
+            epoch = self.epoch,
+            sequence = cursor.sequence.get(),
+            scopes = lost.len(),
+            subscribers = revoked.len(),
+            snapshots = cuts,
+            "projection scope revoked: ending its subscriptions only, epoch unchanged (ResyncRequired: CursorTooOld)"
+        );
+        for s in revoked {
+            if let Some(queue) = s.queue.upgrade() {
+                queue.push(
+                    EventEnvelope {
+                        subscription_id: s.id,
+                        cursor,
+                        caused_by_request_id: None,
+                        event: UiEvent::Projection(ProjectionEvent::ResyncRequired {
+                            reason: ResyncReason::CursorTooOld,
+                        }),
+                    },
+                    limits,
+                );
+            }
+        }
+    }
+    fn invalidate(&mut self, reason: &InvalidateReason, limits: SubscriptionLimits) {
+        let previous_epoch = self.epoch;
         self.epoch = self.epoch.checked_add(1).expect("epoch exhausted");
         self.epoch_tx.send_replace(self.epoch);
         self.sequence = 0;
@@ -132,13 +308,42 @@ impl State {
         self.composing
             .invalidate(event_bus::EventMeta::now().monotonic);
         self.shell_jobs.clear();
+        let replay_events = self.replay.len();
         self.replay.clear();
         self.replay_bytes = 0;
+        let cuts = self.snapshots.len();
         self.snapshots.clear();
         let cursor = self.cursor();
+        // One line per epoch change, and the only one. Every field is always
+        // present (zero or empty when the reason has no such detail), so the
+        // lines can be counted and summed without knowing the reason.
+        let (dropped, code, removal) = match reason {
+            InvalidateReason::BusLagged { dropped }
+            | InvalidateReason::ApprovalLagged { dropped } => (*dropped, None, Removal::default()),
+            InvalidateReason::RefreshFailed { code } | InvalidateReason::BodiesFailed { code } => {
+                (0, Some(*code), Removal::default())
+            }
+            InvalidateReason::Removed(removal) => (0, None, *removal),
+            InvalidateReason::Explicit | InvalidateReason::BodiesRewritten => {
+                (0, None, Removal::default())
+            }
+        };
         tracing::info!(
+            event = "epoch_changed",
+            reason = reason.id(),
+            previous_epoch,
             epoch = self.epoch,
             subscribers = self.subscribers.len(),
+            snapshots = cuts,
+            replay_events,
+            dropped,
+            error_code = %code.map_or_else(|| "none".to_owned(), |code| format!("{code:?}")),
+            threads_moved = removal.threads_moved,
+            threads_gone = removal.threads_gone,
+            runs_gone = removal.runs_gone,
+            questions_gone = removal.questions_gone,
+            approvals_gone = removal.approvals_gone,
+            receipts_gone = removal.receipts_gone,
             "projection epoch changed: ending every subscription (ResyncRequired: EpochChanged)"
         );
         for s in self.subscribers.drain(..) {
@@ -237,8 +442,8 @@ impl RefreshWakeups {
                         wakeups.activities.push(event);
                     }
                 }
-                Err(RecvError::Lagged(_)) => {
-                    projection.invalidate();
+                Err(RecvError::Lagged(dropped)) => {
+                    projection.invalidate_for(&InvalidateReason::BusLagged { dropped });
                     wakeups.activities.clear();
                     wakeups.lagged = true;
                     wakeups.dirty = true;
@@ -419,10 +624,10 @@ impl Projection {
                         pending.dirty = true;
                         observed.push(approval.id);
                     }
-                    (this, Change::Approval(Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))) => {
+                    (this, Change::Approval(Err(tokio::sync::broadcast::error::RecvError::Lagged(dropped)))) => {
                         pending.activities.clear();
                         pending.dirty = true;
-                        this.invalidate();
+                        this.invalidate_for(&InvalidateReason::ApprovalLagged { dropped });
                     }
                     (_this, Change::Approval(Err(tokio::sync::broadcast::error::RecvError::Closed))) => {
                         approvals_closed = true;
@@ -437,8 +642,8 @@ impl Projection {
                         let activities = std::mem::take(&mut pending.activities);
                         let approvals = std::mem::take(&mut observed);
                         Self::in_background(this, move |p| {
-                            if p.refresh_models_observed(&approvals).is_err() {
-                                p.invalidate();
+                            if let Err(error) = p.refresh_models_observed(&approvals) {
+                                p.invalidate_for(&InvalidateReason::RefreshFailed { code: error.code });
                                 return;
                             }
                             for event in activities {
@@ -546,7 +751,10 @@ impl Projection {
         })
     }
     pub fn invalidate(&self) {
-        self.state.lock().unwrap().invalidate(self.limits);
+        self.invalidate_for(&InvalidateReason::Explicit);
+    }
+    fn invalidate_for(&self, reason: &InvalidateReason) {
+        self.state.lock().unwrap().invalidate(reason, self.limits);
     }
     /// Reads the models and publishes every committed message before returning.
     pub fn refresh(&self) -> Result<(), WorkbenchError> {
@@ -631,7 +839,11 @@ impl Projection {
                 }
             }
         } else {
-            state.invalidate(self.limits);
+            let reason = match &result {
+                Ok(_) => InvalidateReason::BodiesRewritten,
+                Err(error) => InvalidateReason::BodiesFailed { code: error.code },
+            };
+            state.invalidate(&reason, self.limits);
         }
         result.map(drop)
     }
@@ -727,6 +939,9 @@ impl Projection {
             thread.summary.revision = queries::revision(&thread.summary);
         }
         let mut changes = Vec::new();
+        // Per question whose target moved: the thread/project scopes that no
+        // longer see it. Computed against the models being replaced.
+        let mut losses: Vec<(String, Vec<SubscriptionScope>)> = Vec::new();
         for (id, value) in &next.threads {
             if state.models.threads.get(id) != Some(value) {
                 changes.push(UiEvent::Workspace(WorkspaceEvent::ThreadChanged {
@@ -743,6 +958,14 @@ impl Projection {
         }
         for (id, value) in &next.questions {
             if state.models.questions.get(id) != Some(value) {
+                if let Some(old) = state.models.questions.get(id)
+                    && old.target != value.target
+                {
+                    let lost = question_scopes_lost(&state.models, old, &next, value);
+                    if !lost.is_empty() {
+                        losses.push((id.clone(), lost));
+                    }
+                }
                 changes.push(UiEvent::Questions(QuestionsEvent::QuestionChanged {
                     question: value.clone(),
                 }));
@@ -778,44 +1001,39 @@ impl Projection {
         }
         // An old snapshot/replay/queued DTO must never resurrect a deleted
         // subject, or retain a question after its routing scope changed.
-        let removed = state.models.threads.iter().any(|(id, old)| {
-            next.threads
-                .get(id)
-                .is_none_or(|new| new.summary.project != old.summary.project)
-        }) || state
-            .models
-            .runs
-            .keys()
-            .any(|id| !next.runs.contains_key(id))
-            // A changed target (for example Lead -> User after a lane policy
-            // change) invalidates everything, like a vanished ID. That is an
-            // intended simplification (#1026): it is rare, the resync is
-            // cheaper since #1043, and #1005 handles the lost history on the
-            // GUI side. If it becomes noticeable, reconsider a resync scoped
-            // to the question's subject.
-            || state.models.questions.iter().any(|(id, old)| {
-                next.questions
-                    .get(id)
-                    .is_none_or(|new| new.target != old.target)
-            })
-            || state
-                .models
-                .approvals
-                .keys()
-                .any(|id| !next.approvals.contains_key(id))
-            || state
-                .models
-                .receipts
-                .keys()
-                .any(|id| !next.receipts.contains_key(id));
+        let removal = Removal::between(&state.models, &next);
+        let removed = !removal.is_empty();
         state.models = next;
         state.models_ready = true;
         *self.status.lock().unwrap() = state.models.status();
+        // Refresh, visibility, revocation and publication are one boundary: the
+        // state lock is held throughout. A true removal supersedes the scoped
+        // revocation, as it ends every subscription and cut anyway.
+        let mut revoked = Vec::new();
         if removed {
-            state.invalidate(self.limits);
+            state.invalidate(&InvalidateReason::Removed(removal), self.limits);
+        } else {
+            for (_, lost) in &losses {
+                for scope in lost {
+                    if !revoked.contains(scope) {
+                        revoked.push(scope.clone());
+                    }
+                }
+            }
+            state.revoke_scopes(&revoked, self.limits);
         }
         for event in changes {
-            state.publish(event, self.limits);
+            let lost = match &event {
+                UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) if !removed => {
+                    losses
+                        .iter()
+                        .find(|(id, _)| id == question.id.as_str())
+                        .map(|(_, lost)| lost.clone())
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            state.publish_losing(event, lost, self.limits);
         }
         Ok(())
     }
@@ -1149,6 +1367,12 @@ impl Projection {
                     .map_or(after.sequence == cursor.sequence, |first| {
                         after.sequence.get().saturating_add(1) >= first.cursor.sequence.get()
                     })
+                // A reroute that took a question away from this scope after
+                // `after` is not in this scope's replay, so resuming would keep
+                // the stale DTO: take a snapshot instead.
+                && !state.replay.iter().any(|entry| {
+                    entry.cursor.sequence > after.sequence && entry.lost.contains(&request.scope)
+                })
         });
         let (snapshot_id, initial_page) = if replayable {
             (None, None)
@@ -1205,6 +1429,7 @@ impl Projection {
                 .page(id.as_str(), &items, &PageRequest::default(), revision)?;
             state.snapshots.push_back(Frozen {
                 id: id.clone(),
+                scope: request.scope.clone(),
                 items,
                 revision,
                 high_water: cursor,
@@ -1580,6 +1805,50 @@ fn matches_scope(models: &Models, scope: &SubscriptionScope, event: &UiEvent) ->
                 .is_some_and(|t| &t.summary.project == project)
         }),
     }
+}
+/// The thread and project scopes that see `old` but not `new`, its value after
+/// a reroute. A scope sees a question exactly when `matches_scope` routes
+/// `QuestionChanged` to it: the requester's thread, a Lead target's thread, and
+/// the project of either, so the difference of the two audiences is what
+/// changes, not the kind of target. `All` always sees it and `Management`
+/// never does, so neither can lose it.
+fn question_scopes_lost(
+    old_models: &Models,
+    old: &QuestionView,
+    new_models: &Models,
+    new: &QuestionView,
+) -> Vec<SubscriptionScope> {
+    let old_event = UiEvent::Questions(QuestionsEvent::QuestionChanged {
+        question: old.clone(),
+    });
+    let new_event = UiEvent::Questions(QuestionsEvent::QuestionChanged {
+        question: new.clone(),
+    });
+    let mut candidates = Vec::new();
+    let lead = match &old.target {
+        QuestionTarget::Lead { lead_thread, .. } => Some(lead_thread),
+        QuestionTarget::User => None,
+    };
+    for thread in std::iter::once(&old.requester.thread).chain(lead) {
+        candidates.push(SubscriptionScope::Thread {
+            thread: thread.clone(),
+        });
+        if let Some(known) = old_models.threads.get(thread.as_str()) {
+            candidates.push(SubscriptionScope::Project {
+                project: known.summary.project.clone(),
+            });
+        }
+    }
+    let mut lost = Vec::new();
+    for scope in candidates {
+        if !lost.contains(&scope)
+            && matches_scope(old_models, &scope, &old_event)
+            && !matches_scope(new_models, &scope, &new_event)
+        {
+            lost.push(scope);
+        }
+    }
+    lost
 }
 fn snapshot_items(models: &Models, scope: &SubscriptionScope) -> Vec<SnapshotItem> {
     let mut items = vec![SnapshotItem::CoreStatus(models.status())];

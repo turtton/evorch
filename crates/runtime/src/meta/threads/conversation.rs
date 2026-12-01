@@ -17,7 +17,7 @@ use storage::thread_search::{
     CandidatePosition, ConversationCandidate, ConversationScan, MAX_SEARCH_BATCH_RUNS, ScanLimits,
 };
 
-use super::normalize::Ref;
+use super::normalize::{Ref, is_plan_io};
 use super::{Members, STORE_ERROR, Scope};
 
 /// Blocks fetched per statement at most.
@@ -154,6 +154,8 @@ impl<'s> Stream<'s> {
             self.after = None;
             self.batch = end;
         }
+        // Plan tool blocks stay in the buffer so the scan budget pays for every
+        // row it reads; `search` skips them before matching or collecting.
         self.buffer.extend(
             chunk
                 .blocks
@@ -161,6 +163,20 @@ impl<'s> Stream<'s> {
                 .map(|block| (batch + block.position.seq, block)),
         );
         Ok(())
+    }
+}
+
+/// An indexed tool block that is a plan tool's input or output, or a result
+/// whose tool is unknown. Index tool names are resolved at extraction, like
+/// [`super::normalize`] does for the saved messages. Such a block is charged to
+/// the scan budget but never matched, counted or shown.
+pub(super) fn is_plan_block(block: &ConversationCandidate) -> bool {
+    match block.kind {
+        IndexBlockKind::ToolUse => is_plan_io(false, block.tool_name.as_deref()),
+        IndexBlockKind::ToolResult | IndexBlockKind::ToolError => {
+            is_plan_io(true, block.tool_name.as_deref())
+        }
+        IndexBlockKind::Text | IndexBlockKind::WorkingNote => false,
     }
 }
 

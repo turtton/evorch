@@ -8,7 +8,7 @@ use workbench_protocol::namespaces::pull_requests::{
 use workbench_protocol::wire::UnixMillis;
 
 use crate::panes::pull_request_widgets::{
-    AutoFixControls, AutoFixInput, BarView, CheckRow, CiCounts, FactsRows, PrGlyph,
+    AutoFixControls, AutoFixInput, BarView, CheckRow, CiCounts, FactsRows, PrGlyph, PrTab,
     PullRequestBadge, auto_fix_controls_of, checks_pending, ci_words, glyph_from, mismatches_of,
     statuses_of, verdict_of_labels,
 };
@@ -118,6 +118,7 @@ pub(crate) struct BarShape {
     pub collapsible: bool,
     pub actions_enabled: bool,
     pub now_ns: i64,
+    pub tab: PrTab,
 }
 
 pub(crate) fn bar_view(view: &ThreadPullRequest, shape: BarShape) -> Option<BarView<'_>> {
@@ -130,6 +131,8 @@ pub(crate) fn bar_view(view: &ThreadPullRequest, shape: BarShape) -> Option<BarV
         number: Some(link.pull_request.number),
         label: Some(label(&link.pull_request)),
         title: snapshot.and_then(|snapshot| snapshot.title.as_deref()),
+        body: snapshot.and_then(|snapshot| snapshot.body.as_deref()),
+        tab: shape.tab,
         glyph: glyph(view).unwrap_or(PrGlyph::Unknown),
         ci: ci(view),
         statuses: statuses_of(

@@ -179,7 +179,7 @@ pub fn compare(previous: Option<&PullRequestFacts>, next: &PullRequestFacts) -> 
 }
 
 /// Whether what is kept for display only differs. A difference is a reason to show again
-/// ([`PullRequestChangedField::Display`]), never for a notification: the title is not a fact
+/// ([`PullRequestChangedField::Display`]), never for a notification: the title and the description are not facts
 /// of the pull request and nothing but a display reads it.
 #[must_use]
 pub fn display_changed(previous: &PullRequestDisplay, next: &PullRequestDisplay) -> bool {

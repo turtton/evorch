@@ -314,6 +314,29 @@ impl<'f> CommonMarkViewer<'f> {
         inner_response
     }
 
+    /// Shows rendered markdown that nobody on this side vouches for, such as the text of a
+    /// third party. Images and raw HTML are removed from the parsed events before anything is
+    /// drawn (so nothing is loaded), and nothing here opens a link unless the user clicks it
+    /// and [`Self::link_filter_fn`] accepts its destination.
+    pub fn show_passive(
+        self,
+        ui: &mut egui::Ui,
+        cache: &mut CommonMarkCache,
+        text: &str,
+    ) -> egui::InnerResponse<()> {
+        egui_commonmark_backend::prepare_show(cache, ui.ctx());
+
+        let (response, _) = parsers::pulldown::CommonMarkViewerInternal::new_passive().show(
+            ui,
+            cache,
+            &self.options,
+            text,
+            None,
+        );
+
+        response
+    }
+
     /// Shows markdown inside a [`ScrollArea`].
     /// This function is much more performant than just calling [`show`] inside a [`ScrollArea`],
     /// because it only renders elements that are visible.

@@ -286,7 +286,11 @@ fn tool_body_retention_reference_first_cursor_wrap_and_restart_reaches_tail() {
         let mut cursor = Cursor::default();
         let mut found = false;
         for _ in 0..8 {
-            if let Some(c) = db.tool_body_candidate(&mut cursor, restart).unwrap() {
+            if let Some(c) = db
+                .tool_body_candidate(&mut cursor, restart, &Default::default())
+                .unwrap()
+                .candidate
+            {
                 assert_eq!(c.thread_id, "t");
                 found = true;
                 break;
@@ -1058,4 +1062,73 @@ fn short_archived_scans_with_fresh_startup_seeds_reach_later_events_and_threads(
         };
         assert_eq!(input.as_ref(), Some(&json!(REMOVED)));
     }
+}
+
+fn completed_in(run: &str, output: String) -> ToolEvent {
+    ToolEvent::ToolCompleted {
+        tool_name: "shell".into(),
+        call_id: "call".into(),
+        is_error: true,
+        output: Some(output),
+        detail: None,
+        run_id: Some(run.into()),
+        parent_call_id: Some("parent".into()),
+    }
+}
+
+#[test]
+fn tool_body_candidate_passes_excluded_threads_inside_one_bounded_window() {
+    use std::collections::BTreeSet;
+    let (db, _) = fixture();
+    db.conn
+        .execute_batch(
+            "INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source) VALUES('u','r2',0,0,'host'); INSERT INTO thread_runs VALUES('r2','u','r2',0);",
+        )
+        .unwrap();
+    for _ in 0..300 {
+        add(&db, completed("a".repeat(2048), None));
+    }
+    let u = add(&db, completed_in("r2", "b".repeat(2048)));
+    let excluded: BTreeSet<String> = ["t".to_owned()].into();
+    // `now` 0 starts the walk before the first reference.
+    let mut plain = Cursor::default();
+    let first = db
+        .tool_body_candidate(&mut plain, 0, &BTreeSet::new())
+        .unwrap();
+    assert_eq!(first.candidate.map(|c| c.thread_id), Some("t".into()));
+    assert_eq!(first.skipped_refs, 0);
+
+    // A fully excluded window stops at 256 raw references, not at the first other
+    // thread further on, and does not wrap.
+    let mut cursor = Cursor::default();
+    let miss = db.tool_body_candidate(&mut cursor, 0, &excluded).unwrap();
+    assert_eq!(
+        (miss.candidate, miss.skipped_refs, miss.wrapped),
+        (None, EVENT_ROWS, false)
+    );
+    // The next window passes the rest of the excluded thread and returns the other one
+    // in the same call, with the cursor on the returned reference.
+    let hit = db.tool_body_candidate(&mut cursor, 0, &excluded).unwrap();
+    let c = hit.candidate.unwrap();
+    assert_eq!((c.thread_id.as_str(), c.run_id.as_str()), ("u", "r2"));
+    assert_eq!((c.event_id, hit.skipped_refs), (u, 300 - EVENT_ROWS));
+    assert_eq!(cursor.event_id, u);
+    // Past the end the call reports the wrap, and never as a candidate.
+    let end = db.tool_body_candidate(&mut cursor, 0, &excluded).unwrap();
+    assert_eq!(
+        (end.candidate, end.skipped_refs, end.wrapped),
+        (None, 0, true)
+    );
+    assert_eq!(
+        cursor,
+        Cursor {
+            event_id: -1,
+            blob_id: -1
+        }
+    );
+    // Without the exclusion the same walk offers the thread again (a set only delays).
+    let again = db
+        .tool_body_candidate(&mut cursor, 0, &BTreeSet::new())
+        .unwrap();
+    assert_eq!(again.candidate.map(|c| c.thread_id), Some("t".into()));
 }

@@ -24,11 +24,15 @@ use tracing_subscriber::{
 
 const LOG_NAME: &str = "core";
 pub(crate) const RESTART_DIAGNOSTIC_TARGET: &str = "evorch_core::restart_diagnostic";
+/// One line per tool body retention tick (fixed codes, counts and a parsed run ID).
+/// Only this target is saved: the broader `thread_retention` ones carry free text.
+const TOOL_BODY_RETENTION_TARGET: &str = "thread_retention::tool_bodies";
 
 static LOGGER: OnceLock<Logger<RotatingLog>> = OnceLock::new();
 
 /// The only targets whose lines are saved: the connections and the lifecycle of
-/// this crate. The lines name ids, error kinds and I/O errors, not request or
+/// this crate, and the few modules of other crates that say why a client lost its
+/// stream. The lines name ids, counts, error kinds and I/O errors, not request or
 /// tool content.
 pub fn saved_targets() -> Targets {
     Targets::new()
@@ -37,8 +41,17 @@ pub fn saved_targets() -> Targets {
         .with_target("clean_stop", Level::INFO)
         .with_target("evorch_core::logging", Level::INFO)
         .with_target("runtime::archive_cache", Level::INFO)
+        // Why a client lost its stream: `workbench_host::projection` logs each epoch
+        // change and scope revocation as fixed codes and counts; the other three
+        // modules log one WARN each (slow subscriber, bus lag, endpoint record).
+        // Whole crates stay unsaved, as they log what they were given.
+        .with_target("workbench_host::projection", Level::INFO)
+        .with_target("workbench_host::subscriptions", Level::WARN)
+        .with_target("event_bus::bus", Level::WARN)
+        .with_target("evorch_core::backend::endpoint", Level::WARN)
         .with_target("sandbox::cpu_budget", Level::DEBUG)
         .with_target(RESTART_DIAGNOSTIC_TARGET, Level::WARN)
+        .with_target(TOOL_BODY_RETENTION_TARGET, Level::INFO)
 }
 
 /// A layer that writes the saved targets, in plain text, to `writer`.

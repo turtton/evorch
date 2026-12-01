@@ -2,12 +2,13 @@
 mod online;
 mod tool_bodies;
 use crate::CommandHost;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use storage::thread_retention::decision::DecisionStats;
 use storage::thread_retention::{AutoArchiveAuthority, AutoArchivePolicy};
+pub use tool_bodies::ToolBodyTick;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionReport {
@@ -17,6 +18,9 @@ pub struct RetentionReport {
     pub decision: Option<DecisionStats>,
     pub inspected_runs: usize,
     pub tool_bodies: Option<storage::thread_retention::tool_bodies::Progress>,
+    /// What this tick did for tool bodies (also the one `thread_retention::tool_bodies`
+    /// log line); `None` when tool body retention is off or the tick ended before it.
+    pub tool_body_tick: Option<ToolBodyTick>,
     pub published: usize,
     pub attachment_calls: usize,
     pub scratch_hints: usize,
@@ -39,9 +43,26 @@ impl RetentionReport {
         }
     }
 }
-/// The only state kept between ticks is where the next scan starts: every verdict is
-/// taken from the canonical sources inside one tick. One family decision, one
-/// publication, one `remove_thread` and one scratch member at most per tick.
+/// What is kept between ticks is where the next scan starts, plus two volatile
+/// tool body items: the unit being continued or retried (its source, thread, run,
+/// position and consecutive-failure count, never an eligibility verdict) and a small
+/// set of idle-source threads just seen protected. Every verdict is taken from the
+/// canonical sources inside one tick: a retry re-reads canonical state, sidebar, live
+/// state, snapshot, fence and the writer request. One family decision, one
+/// publication, one `remove_thread` and one scratch member at most per tick, and one
+/// tool body unit.
+///
+/// Tool body units: a failure that re-evaluation can change (`AdmissionChanged`, a
+/// foreground lock held after the candidate was chosen, canonical/snapshot/writer
+/// errors, `CanonicalThreadChanged`, a writer pass that did not advance) keeps the
+/// unit at the same position and is retried by the next tick; the 8th consecutive
+/// failure at one position drops it (at most 7 retries) and the normal alternating
+/// scan resumes. Protections are consumed at once, as is every other hold. The
+/// idle-source set holds at most 16 thread IDs, is cleared every 16 idle selector
+/// calls, at a cursor wrap and with the coordinator, and only delays candidates: the
+/// writer still decides every rewrite. When tool body retention is on, each tick
+/// writes at most one line to the `thread_retention::tool_bodies` target (fixed
+/// codes and numbers only), which the core saves to its log file.
 pub struct AutoArchiveCoordinator {
     pub(crate) config: storage::StorageConfig,
     root: PathBuf,
@@ -55,9 +76,10 @@ pub struct AutoArchiveCoordinator {
     online_policy: Option<storage::thread_retention::ThreadRetentionPolicy>,
     tool_body_days: u32,
     tool_body_cursor: storage::thread_retention::tool_bodies::Cursor,
-    tool_body_run: Option<(String, String, i64)>,
-    /// Which source produced `tool_body_run`: the archived-thread scan or the blob scan.
-    tool_body_archived: bool,
+    tool_body_run: Option<tool_bodies::ToolBodyUnit>,
+    /// Idle-source threads just seen protected (volatile, bounded, see the type doc).
+    tool_body_idle_skip: BTreeSet<String>,
+    tool_body_idle_calls: u32,
     tool_body_archived_turn: bool,
     tool_body_archived_cursor: storage::thread_retention::tool_bodies::ArchivedCursor,
     delete_turn: bool,
@@ -96,7 +118,8 @@ impl AutoArchiveCoordinator {
             tool_body_days: 0,
             tool_body_cursor: Default::default(),
             tool_body_run: None,
-            tool_body_archived: false,
+            tool_body_idle_skip: BTreeSet::new(),
+            tool_body_idle_calls: 0,
             // A core may get only one tick before stopping. Give both sources a
             // chance at that tick, independent of the archive event-ID offset.
             tool_body_archived_turn: startup_seed & 1 == 0,
@@ -151,12 +174,14 @@ impl AutoArchiveCoordinator {
         // attachment access, so another process holding any of them is never disturbed.
         let Some(authority) = authority else {
             report.hold("AuthorityUnavailable");
+            self.tool_body_not_attempted(&mut report, "preflight", "AuthorityUnavailable");
             self.log(&report);
             return report;
         };
         if let Err(error) = authority.validate(&self.config.db_path, &self.root) {
             report.hold("AuthorityUnavailable");
             report.failure(error);
+            self.tool_body_not_attempted(&mut report, "preflight", "AuthorityUnavailable");
             return report;
         }
         let slot = self.send_slot.clone();
@@ -164,6 +189,7 @@ impl AutoArchiveCoordinator {
         let host_arc = host;
         let Ok(host) = host_arc.try_lock() else {
             report.hold("ForegroundPending");
+            self.tool_body_not_attempted(&mut report, "preflight", "ForegroundPending");
             return report;
         };
         if !host
@@ -172,6 +198,7 @@ impl AutoArchiveCoordinator {
             .accepts_auto_archive_authority(authority, &self.root)
         {
             report.hold("AuthorityUnavailable");
+            self.tool_body_not_attempted(&mut report, "preflight", "AuthorityUnavailable");
             return report;
         }
         let binding = host.areas.workspace.auto_archive_binding();
@@ -182,6 +209,7 @@ impl AutoArchiveCoordinator {
             Ok(db) => db,
             Err(error) => {
                 report.failure(error);
+                self.tool_body_not_attempted(&mut report, "preflight", "DatabaseOpenError");
                 return report;
             }
         };
@@ -215,6 +243,7 @@ impl AutoArchiveCoordinator {
                     Ok(hints) => report.scratch_hints += hints,
                     Err(error) => report.failure(error),
                 }
+                self.tool_body_not_attempted(&mut report, "preflight", "CloseProjection");
                 self.log(&report);
                 return report;
             }

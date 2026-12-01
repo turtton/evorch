@@ -99,8 +99,15 @@ pub(super) fn fetched(number: u64, facts: PullRequestFacts) -> FetchedPullReques
 /// `fetched` with a title for display.
 pub(super) fn titled(mut fetched: FetchedPullRequest, title: &str) -> FetchedPullRequest {
     fetched.display = storage::pull_requests::PullRequestDisplay {
+        body: None,
         title: storage::pull_requests::DisplayTitle::from_untrusted(title),
     };
+    fetched
+}
+
+/// `fetched` with a description for display.
+pub(super) fn described(mut fetched: FetchedPullRequest, body: &str) -> FetchedPullRequest {
+    fetched.display.body = storage::pull_requests::DisplayBody::from_untrusted(body);
     fetched
 }
 

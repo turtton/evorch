@@ -1,9 +1,11 @@
+use super::threads::normalize::is_plan_io;
 use super::{DispatchResult, error, parse, serialize};
 use crate::RunId;
 use crate::agent_loop::LoopState;
 use crate::continuity::HistorySource;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const CHUNK_BYTES: usize = 4096;
 
@@ -24,7 +26,7 @@ pub(super) fn read(state: &LoopState, input: Value) -> DispatchResult {
         Err(reason) => return error(reason),
     };
     let source = args.source.as_deref().unwrap_or("self");
-    let (source_run_id, records) = if source == "self" {
+    let (source_run_id, mut records) = if source == "self" {
         (
             state.caller_run_id().to_string(),
             crate::continuity::evidence_records(&state.context.messages),
@@ -47,6 +49,7 @@ pub(super) fn read(state: &LoopState, input: Value) -> DispatchResult {
             &state.continuity.sources,
         ));
     };
+    hide_plan_io(&mut records);
     match page(
         source,
         &source_run_id,
@@ -57,6 +60,44 @@ pub(super) fn read(state: &LoopState, input: Value) -> DispatchResult {
     ) {
         Ok(value) => serialize(&value),
         Err(reason) => error(reason),
+    }
+}
+
+/// Replaces plan tool input and output, and results whose tool is unknown, with
+/// a placeholder. Records are kept, so offsets, counts and the other records
+/// read exactly as before.
+fn hide_plan_io(records: &mut [Value]) {
+    let mut tools: HashMap<String, Option<String>> = HashMap::new();
+    for content in records.iter().map(|record| &record["content"]) {
+        if content["type"] == "tool_use"
+            && let (Some(id), Some(name)) = (content["id"].as_str(), content["name"].as_str())
+        {
+            tools
+                .entry(id.to_owned())
+                .and_modify(|old| {
+                    if old.as_deref() != Some(name) {
+                        *old = None;
+                    }
+                })
+                .or_insert_with(|| Some(name.to_owned()));
+        }
+    }
+    for record in records {
+        let content = &record["content"];
+        let hidden = match content["type"].as_str() {
+            Some("tool_use") => is_plan_io(false, content["name"].as_str()),
+            Some("tool_result") => {
+                let name = content["tool_call_id"]
+                    .as_str()
+                    .and_then(|id| tools.get(id))
+                    .and_then(Option::as_deref);
+                is_plan_io(true, name)
+            }
+            _ => false,
+        };
+        if hidden {
+            record["content"] = json!({"type":"omitted","reason":"conversation_plan_io"});
+        }
     }
 }
 
@@ -301,5 +342,117 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn plan_history() -> Vec<providers::Message> {
+        use providers::{ContentBlock, Message, Role, ToolResultContent};
+        let result = |id: &str, body: &str| ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text { text: body.into() }],
+            is_error: false,
+        };
+        let call = |id: &str, name: &str, input: Value| ContentBlock::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input,
+        };
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "ORDINARYTEXT".into(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    call("u", "plan_update", json!({"title":"PLANCANARY-IN"})),
+                    call("r", "plan_read", json!({})),
+                    call("s", "shell", json!({"cmd":"OTHERTOOLINPUT"})),
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    result("u", "PLANCANARY-UPDATE"),
+                    result("r", "PLANCANARY-READ"),
+                    result("s", "OTHERTOOLRESULT"),
+                    result("lost", "PLANCANARY-ORPHAN"),
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn plan_input_and_output_are_replaced_in_place_for_self_and_handoff_records() {
+        let records = crate::continuity::evidence_records(&plan_history());
+        // A handoff source is frozen JSON, read back at call time.
+        let frozen: Vec<Value> =
+            serde_json::from_str(&serde_json::to_string(&records).unwrap()).unwrap();
+        for mut records in [records, frozen] {
+            let before = records.len();
+            hide_plan_io(&mut records);
+            assert_eq!(records.len(), before);
+            let mut shown = String::new();
+            let mut offset = 0;
+            while offset < records.len() {
+                let result = page("self", "run-1", &records, offset, 4, 0).unwrap();
+                assert_eq!(result["record_count"], before);
+                shown.push_str(&result["records"].to_string());
+                match result["next_offset"].as_u64() {
+                    Some(next) => offset = next as usize,
+                    None => break,
+                }
+            }
+            assert!(!shown.contains("PLANCANARY"), "{shown}");
+            assert!(!shown.contains("plan_update"), "{shown}");
+            assert!(!shown.contains("plan_read"), "{shown}");
+            for kept in ["ORDINARYTEXT", "OTHERTOOLINPUT", "OTHERTOOLRESULT"] {
+                assert!(shown.contains(kept), "{kept}: {shown}");
+            }
+            assert_eq!(shown.matches("conversation_plan_io").count(), 5, "{shown}");
+            // Positions of the kept records do not move.
+            assert_eq!(records[3]["content"]["name"], "shell");
+            assert_eq!(records[3]["block_index"], 2);
+        }
+    }
+
+    #[test]
+    fn a_call_id_used_by_two_tools_hides_its_result() {
+        use providers::{ContentBlock, Message, Role, ToolResultContent};
+        let mut records = crate::continuity::evidence_records(&[
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "x".into(),
+                        name: "shell".into(),
+                        input: json!({}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "x".into(),
+                        name: "read".into(),
+                        input: json!({}),
+                    },
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_call_id: "x".into(),
+                    content: vec![ToolResultContent::Text {
+                        text: "AMBIGUOUS".into(),
+                    }],
+                    is_error: false,
+                }],
+            },
+        ]);
+        hide_plan_io(&mut records);
+        assert!(
+            !serde_json::to_string(&records)
+                .unwrap()
+                .contains("AMBIGUOUS")
+        );
+        assert_eq!(records[0]["content"]["name"], "shell");
     }
 }

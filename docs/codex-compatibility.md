@@ -41,9 +41,17 @@ every dialect-specific rule lives in `impl ResponsesDialect`.
 ### Request body
 
 Field order follows `ResponsesApiRequest` in `common.rs`:
-`model`, `stream`, `service_tier`, `input`, `tools`, `tool_choice`,
-`parallel_tool_calls`, `reasoning`, `store`, `include`, `prompt_cache_key`, `text`.
-evorch does not emit `stream_options` or `client_metadata`.
+`model`, `stream`, `service_tier`, `access_programs` (PR2), `input`, `tools`,
+`tool_choice`, `parallel_tool_calls`, `reasoning`, `store`, `include`,
+`prompt_cache_key`, `text`. evorch does not emit `stream_options` or
+`client_metadata`.
+
+> **Pending in PR2 (`feat/codex-model-attributes`, #1227):** The per-candidate
+> `speed` / `daybreak` wire rules, pre-send catalog gating, and
+> `access_program_not_enabled` handling described as planned/PR2 below take
+> effect once `feat/codex-model-attributes` merges to `main`. Until then,
+> `main` keeps the legacy `+fast` and `service_tier` behavior without sending
+> `access_programs`.
 
 | Field | Behavior |
 | --- | --- |
@@ -58,7 +66,8 @@ evorch does not emit `stream_options` or `client_metadata`.
 | `include` | `["reasoning.encrypted_content"]`, on the compaction request too; matches |
 | `prompt_cache_key` | For a request that belongs to a run, the same run-derived UUIDv5 as `session-id` (Codex's default session-derived policy); unchanged within the run, so it is not a cache boundary. Omitted when there is no run. The key scopes the provider cache to a run: a delegated, forked or rewound run has its own run ID and therefore its own key, so it does not reuse its parent's cache (difference: Codex derives the key from the session, which a fork can inherit) |
 | `text` | `verbosity` is the model's `default_verbosity` when the catalog says the model supports verbosity; `format` only for structured output, with evorch's schema name and strict flag (difference). No per-request verbosity setting exists yet |
-| `service_tier` | Sent when requested (priority). When the model's catalog entry was fetched, it is sent only if the entry's `service_tiers` contains `priority`; a missing or empty list, other tiers, and a bare `additional_speed_tiers: ["fast"]` (the UI's fast support, not a wire advertisement) all omit it with a warning, as Codex checks the advertised tiers. With no fetched entry (no catalog, failed read, model not listed) it is sent as requested. The attempt observation records the tier actually sent |
+| `service_tier` | On `main`: sent when requested (`priority`), omitted with a warning when the fetched catalog entry's `service_tiers` lacks `priority`, and sent as requested when no entry was fetched. **Planned in PR2 (`feat/codex-model-attributes`, #1227)**: set by the route candidate's `speed` attribute (`standard` omits the key; `fast` sends `"priority"`; `ultrafast` sends `"ultrafast"`). `standard` is never catalog-checked. Before sending a non-default tier (prior to scope resolution or switch preparation), evorch checks the immutable wire snapshot's `service_tiers[].id`: a completely read list lacking the tier (including `[]`) skips inference HTTP as a non-transient candidate failure and advances fallback (an explicit or exhausted selection fails with a reason); a missing or unreadable list, a partially readable list without a matching id, or an unretrieved/unlisted model sends the requested tier as asked — **an intentional difference from upstream Codex**, which drops unadvertised or unknown tiers back to default (`additional_speed_tiers: ["fast"]` is never wire evidence). The attempt observation records the tier actually sent |
+| `access_programs` | **Planned in PR2 (`feat/codex-model-attributes`, #1227)**: top-level `{"cyber": "<value>"}` set by the route candidate's `daybreak` attribute (`off` omits `access_programs` entirely instead of sending `"standard"`, an intentional difference from upstream Codex's `program_for_turn`; `blue` sends `"daybreak_blue"`; `red` sends `"daybreak_red"`). `off` is never catalog-checked. Before sending `blue` or `red`, evorch checks `available_access_programs.cyber` in the immutable wire snapshot: a completely read nonempty list lacking the value skips inference HTTP and advances fallback; a missing or empty (`[]`) list, or a partial/unreadable list without a matching entry, sends `access_programs` as asked — **an intentional difference from upstream Codex**, which omits the program when metadata is missing or empty. The attempt observation records `access_program` |
 | `max_output_tokens`, `temperature` | Never sent for Codex; matches |
 
 ### Model catalog and request shape
@@ -67,10 +76,18 @@ The model catalog (`GET {base}/models?client_version=0.166.0`, with the same
 `version` header) decides the request shape per model. `CodexModelInfo.capabilities`
 keeps what the shape needs: `use_responses_lite`, `default_reasoning_level`,
 `supported_reasoning_levels`, `supports_reasoning_summary_parameter`,
-`support_verbosity`, `default_verbosity`, and whether `priority` is advertised. Every
-capability field is optional and malformed values (including malformed
-`service_tiers` / `additional_speed_tiers` lists, which then advertise nothing) fall back
-to their defaults, so an unfamiliar catalog never blocks requests. The catalog is read
+`support_verbosity`, and `default_verbosity`, while `CodexModelInfo` also tracks
+advertised `service_tiers` and `available_access_programs.cyber` (used by PR2's
+pre-send attribute check once `feat/codex-model-attributes` merges; on `main`,
+`priority` still uses the legacy omission check). Every capability field is optional.
+For PR2's advertisement lists, unreadable or partly malformed data does not prove
+that an unlisted value is unsupported: a requested value found in the readable
+entries is supported, while an absent value in a partial or unreadable list is
+unknown and is sent as requested. A completely read `service_tiers` list proves
+absence (including `[]`); Daybreak requires a completely read, nonempty
+`available_access_programs.cyber` list to prove absence (`[]` is unknown).
+`additional_speed_tiers` is not wire evidence. Thus unfamiliar catalog data does
+not block requests. The catalog is read
 from the same normalized base URL as `/responses` (`https://chatgpt.com/backend-api/codex`
 for a bare host or a base ending in `/responses`). The usable context window is `context_window`
 or, when that is missing or zero, `max_context_window`.
@@ -209,13 +226,13 @@ shipped in the CLI, not a backend response.
 | --- | --- | --- | --- |
 | Catalog entry `service_tiers: [{id, name, description}]` | source: `protocol/src/openai_models.rs` `ModelServiceTier`, `ModelInfo::supports_service_tier` | source: same shape (`ModelServiceTier` identical) | read per entry; a list that was read completely and lacks an id is "unsupported", a missing or unreadable list is "unknown"; an empty or blank id is no advertisement, so it leaves an absent id "unknown" |
 | `priority` tier wire value | source: `protocol/src/config_types.rs` `ServiceTier::Fast.request_value()` is `"priority"` | source: same | sent as `service_tier: "priority"` (unchanged) |
-| `ultrafast` tier | source: only a string, gated by the `UltrafastMode` feature in `core/src/config/mod.rs`; no enum | source: also dropped to the default tier when the catalog does not list it (`core/src/session/model_catalog_settings.rs`) | read from the catalog like `priority`; not sent yet |
-| Request field | source: `codex-api/src/common.rs` `ResponsesApiRequest.access_programs`, serialized as `{"cyber": "<value>"}` (`AccessPrograms`); values `standard`, `daybreak_blue`, `daybreak_red` in `protocol/src/turn_input.rs` | source: same field; the request struct also gains `prompt_cache_options` and `request_country`, which evorch does not send | not sent yet |
+| `ultrafast` tier | source: only a string, gated by the `UltrafastMode` feature in `core/src/config/mod.rs`; no enum | source: also dropped to the default tier when the catalog does not list it (`core/src/session/model_catalog_settings.rs`) | read from the catalog like `priority`; not sent on `main`. **Planned in PR2 (`feat/codex-model-attributes`, #1227)**: sent as `service_tier: "ultrafast"` when `speed = "ultrafast"` (skipped before inference HTTP if the completely read list lacks `"ultrafast"`, sent as asked if unknown) |
+| Request field | source: `codex-api/src/common.rs` `ResponsesApiRequest.access_programs`, serialized as `{"cyber": "<value>"}` (`AccessPrograms`); values `standard`, `daybreak_blue`, `daybreak_red` in `protocol/src/turn_input.rs` | source: same field; the request struct also gains `prompt_cache_options` and `request_country`, which evorch does not send | not sent on `main`. **Planned in PR2 (`feat/codex-model-attributes`, #1227)**: sent as `{"cyber": "daybreak_blue" \| "daybreak_red"}` when `daybreak` is `blue` / `red` |
 | ChatGPT-auth requests forward the program | source: `core/src/cyber_access_program.rs` `for_auth`, called from `core/src/client.rs` | source: same | client-side evidence only, not proof that the backend accepts it |
 | Catalog `available_access_programs.cyber` | source: `protocol/src/openai_models/access_programs.rs`; values this client does not know are dropped while reading, so a list of only unknown values reads as empty | source: same, plus a saved-choice helper | read per program; a list of only unknown values is a complete list without the program; an empty or blank entry is no advertisement, so it leaves an absent program "unknown" |
-| Program choice when Daybreak is off | source: `tui/src/daybreak.rs` `program_for_turn` sends `standard` when the model advertises it, nothing when the list is missing or empty | source: file identical | difference kept on purpose: nothing is sent for off |
+| Program choice when Daybreak is off | source: `tui/src/daybreak.rs` `program_for_turn` sends `standard` when the model advertises it, nothing when the list is missing or empty | source: file identical | difference kept on purpose: nothing is sent for off (`access_programs` omitted entirely) |
 | Account availability | source: `tui/src/daybreak.rs` `availability` (any advertisement is available; empty catalog is unknown; every model with a nonempty list and no advertisement is "not available") | source: identical | the same rule, per program (Blue and Red apart), over the whole catalog before hiding or cutting |
-| Missing or empty metadata | source: Codex sends neither tier nor program | source: same | planned difference, not built yet (no program is sent today and `priority` keeps its current rule): a request that names a program or tier whose support is only unknown will be sent as asked |
+| Missing or empty metadata | source: Codex sends neither tier nor program | source: same | intentional difference, **planned in PR2 (`feat/codex-model-attributes`, #1227)** (no program is sent on `main` and `priority` keeps its current rule): when support for a requested tier or program is only unknown, evorch sends it as asked rather than dropping to default |
 | Catalog values for the account | observed on 2026-12-01 (below) | observed for 0.171.0 only, in the earlier study (not repeated) | the ACCOUNT card reads whatever the backend returns and shows "Unknown" when it says nothing |
 
 #### Observed for 0.166.0
@@ -237,17 +254,16 @@ record holds no secret and is not committed.
 | Does 0.166.0 recognise the code? | **No.** Nothing under `codex-rs` handles `access_program_not_enabled`; an HTTP 403 ends as `CodexErr::UnexpectedStatus` (`codex-api/src/api_bridge.rs`). The one mention is the app-server test `app-server/tests/suite/v2/cyber_access_program.rs` (API-key session): status 403, body `{"error":{"type":"invalid_request_error","code":"access_program_not_enabled","message":…}}`. |
 | Does 0.171.0 recognise it? | **Yes**, in two shapes. HTTP: status 403 and a code read from the body at `/detail/code` or `/error/code` (the first found), else from the decoded `x-error-json` response header (`codex-api/src/api_bridge.rs`). Stream: an `error` or `response.failed` event whose code is `access_program_not_enabled` (`codex-api/src/error.rs`, test in `codex-api/src/sse/responses_error_tests.rs`). The 403 test `core/tests/suite/websocket_fallback.rs` uses the body `{"detail":{"code":"access_program_not_enabled"}}` and expects no further retry. |
 | Observed at the subscription backend? | **Unverified in every version.** No real denial with this code was captured; the shapes above come from client source and its tests. The 0.166.0 request observed on 2026-12-01 was refused in a different shape (HTTP 200, stream `invalid_access_program`; see "Observed for 0.166.0"). |
-| What reaches evorch | `ProviderError::Http { status, body }`: the status and the body text only. Response headers are dropped (`http.rs` `map_response_error`), so the `x-error-json` code is not available. A stream failure is flattened (`wire/responses/sse/failure.rs`) to `Http { status: 400, body: "<code>: <message>" }` for every code outside its table, so an in-stream `access_program_not_enabled` has **status 400**, not 403. |
-| What evorch's code extraction reads | `error.code`, a top-level `code`, or the `code: message` prefix (`error.rs` `body_error_code_is`). It does **not** read `detail.code`. |
+| What reaches evorch | On `main`: `ProviderError::Http { status, body }` carries status and body text only (response headers dropped by `http.rs` `map_response_error`), and a stream failure is flattened (`wire/responses/sse/failure.rs`) to `Http { status: 400, body: "<code>: <message>" }`. **Planned in PR2 (`feat/codex-model-attributes`, #1227)**: on HTTP 403, `CodexClient::send_response` inspects `/detail/code`, `/error/code`, and the base64-decoded `x-error-json` header (`error.code`), normalizing an exact `access_program_not_enabled` match to `access_program_not_enabled: the requested access program is not enabled` while leaving all other 403 bodies untouched. Stream `response.failed` / `error` events remain flattened to HTTP 400 with `code: message` |
+| What evorch's code extraction reads | On `main`: `error.code`, top-level `code`, or `code: message` (`error.rs` `body_error_code_is`), without `detail.code`. **Planned in PR2 (`feat/codex-model-attributes`, #1227)**: `ProviderError::is_access_program_not_enabled` checks exact code `access_program_not_enabled` on HTTP 403 and stream-flattened HTTP 400 (including `RetriesExhausted.last`) after the Codex HTTP normalization above; substring matches are ignored. Routing (`is_access_program_denial`) separates this from general profile `Auth` only for non-`off` Codex candidates and stops only that `(profile, model, speed, daybreak)` `MemberKey` for the run's health lifetime |
 
-Consequences, to be settled before the 403 classification is built: a 403 with the
-`{"detail":{"code":…}}` body that 0.171.0's own test uses would not match the extraction
-and would be classified as a general authentication failure that stops the whole profile;
-an in-stream denial arrives as status 400 and does not meet a "403 and exact code" rule.
-Neither shape has been confirmed against the real backend, so a fixture written for
-either one is not evidence of production behavior. Open decisions: the shapes to accept
-(`error.code`, `detail.code`, stream code, header), the status to require for the stream
-case, and whether to capture a real denial.
+All four 403/stream shapes (`error.code`, `detail.code`, `x-error-json`, and
+`response.failed`) remain **source-derived from `rust-v0.171.0` and unverified
+against the real subscription backend**. PR2's mock fixtures test how evorch
+classifies those shapes and isolates only the denied non-`off` `MemberKey` (while
+general 403s, near-miss codes, `off` candidates, and 401s continue to trigger
+profile-wide `Auth` cooldowns); they are not evidence of production backend
+behavior until a real denial is captured.
 
 ## Intentional differences
 

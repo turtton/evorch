@@ -1,5 +1,8 @@
 //! Production workers are unchanged; fake-model bootstrap fixtures opt in.
 #[cfg(all(test, feature = "test-support"))]
+#[path = "tool_body_retry_tests.rs"]
+mod retry_tests;
+#[cfg(all(test, feature = "test-support"))]
 #[path = "tool_body_retention_tests.rs"]
 mod tests;
 use super::*;

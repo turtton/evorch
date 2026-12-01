@@ -4,8 +4,9 @@
 use super::{begin_fetch, clear_unshared, commit_failure, commit_success, get};
 use crate::Database;
 use crate::pull_requests::{
-    DisplayTitle, FetchErrorKind, FetchFailure, LinkPullRequest, NewPullRequestCandidate,
-    PullRequestDisplay, PullRequestFacts, PullRequestKey, PullRequestState, ReviewDecision,
+    DisplayBody, DisplayTitle, FetchErrorKind, FetchFailure, LinkPullRequest,
+    NewPullRequestCandidate, PullRequestDisplay, PullRequestFacts, PullRequestKey,
+    PullRequestState, ReviewDecision,
 };
 use crate::repo::pull_requests as repo;
 
@@ -25,6 +26,7 @@ fn facts() -> PullRequestFacts {
 fn display(title: &str) -> PullRequestDisplay {
     PullRequestDisplay {
         title: DisplayTitle::from_untrusted(title),
+        body: DisplayBody::from_untrusted(&format!("Body of {title}\n\n- item")),
     }
 }
 
@@ -90,6 +92,16 @@ fn a_fetch_started_before_the_facts_were_cleared_cannot_write_them_back() {
             .as_str(),
         "Add the title"
     );
+    assert_eq!(
+        get(conn, &with_facts)
+            .unwrap()
+            .unwrap()
+            .display
+            .body
+            .unwrap()
+            .as_str(),
+        "Body of Add the title\n\n- item"
+    );
 
     // When: retention clears what only the deleted thread referenced.
     assert_eq!(clear_unshared(conn, "gone", 100).unwrap(), 2);
@@ -128,6 +140,7 @@ fn a_fetch_started_before_the_facts_were_cleared_cannot_write_them_back() {
         let snapshot = get(conn, key).unwrap().unwrap();
         assert!(snapshot.facts.is_none(), "{key:?}");
         assert!(snapshot.display.title.is_none(), "{key:?}");
+        assert!(snapshot.display.body.is_none(), "{key:?}");
         assert!(snapshot.last_attempt.is_none(), "{key:?}");
     }
 
@@ -139,4 +152,8 @@ fn a_fetch_started_before_the_facts_were_cleared_cannot_write_them_back() {
     let stored = get(conn, &with_facts).unwrap().unwrap();
     assert!(stored.facts.is_some());
     assert_eq!(stored.display.title.unwrap().as_str(), "after");
+    assert_eq!(
+        stored.display.body.unwrap().as_str(),
+        "Body of after\n\n- item"
+    );
 }

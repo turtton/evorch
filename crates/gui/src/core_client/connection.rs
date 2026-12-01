@@ -461,6 +461,9 @@ pub async fn serve(
         // and the pause before the next one.
         let mut resyncs = reread::Episode::default();
         let mut resync_pace = std::time::Duration::ZERO;
+        // The epoch in the cursor of that notice, to match `previous_epoch` of the core log
+        // line that says why the epoch changed.
+        let mut ended_epoch: Option<u64> = None;
         'session: while resync {
             data.stop(&shared, &ctx).await;
             resync = false;
@@ -530,7 +533,11 @@ pub async fn serve(
                 if let OpenFailed::Ended(events) = failure
                     && let Some(last) = events.last()
                 {
-                    ended_by = Some(format!("{:?}", last.event));
+                    let ending = format!("{:?}", last.event);
+                    let epoch = last.cursor.core_epoch.get();
+                    tracing::info!(stage = "snapshot", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
+                    ended_by = Some(ending);
+                    ended_epoch = Some(epoch);
                 }
                 resync_pace = resyncs.ended(
                     std::time::Instant::now(),
@@ -576,6 +583,7 @@ pub async fn serve(
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
                     ended_by = None;
+                    ended_epoch = None;
                     stream
                 }
                 Err(
@@ -643,6 +651,7 @@ pub async fn serve(
                     for event in events {
                         if event.event.ends_subscription() {
                             ended_by = Some(format!("{:?}", event.event));
+                            ended_epoch = Some(event.cursor.core_epoch.get());
                         }
                         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
                         update(&shared, &ctx, |s| {
@@ -681,20 +690,29 @@ pub async fn serve(
                             // model was writing included) stays as it was until the new one
                             // is complete, and the session is read again on this connection.
                             let ending = format!("{:?}", event.event);
+                            let epoch = event.cursor.core_epoch.get();
+                            // The key that matches the core's `previous_epoch` line, as for
+                            // an ending that is not read again in place.
+                            tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
                             resync_pace = resyncs
                                 .session_ended(std::time::Instant::now(), Cause::Core(*reason));
                             update(&shared, &ctx, |s| s.status = reread::RESYNCING.into());
                             ended_by = Some(ending);
+                            ended_epoch = Some(epoch);
                             resync = true;
                             break;
                         }
-                        let ending = event.event.ends_subscription().then(|| format!("{:?}", event.event));
+                        let ending = event
+                            .event
+                            .ends_subscription()
+                            .then(|| (format!("{:?}", event.event), event.cursor.core_epoch.get()));
                         let mut valid = false;
                         update(&shared, &ctx, |s| valid = s.deliver_event(event));
                         if !valid {
-                            if let Some(ending) = ending {
-                                tracing::info!(stage = "session", ended_by = %ending, "the core ended the subscription; reading the session again");
+                            if let Some((ending, epoch)) = ending {
+                                tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
                                 ended_by = Some(ending);
+                                ended_epoch = Some(epoch);
                             }
                             // A restart that was announced, or a connection that is gone,
                             // is not read again here: the loss below tells which it was.
@@ -860,6 +878,7 @@ pub async fn serve(
                 resync,
                 abnormal,
                 ended_by: ended_by.as_deref(),
+                ended_epoch,
             },
         );
         data.stop(&shared, &ctx).await;

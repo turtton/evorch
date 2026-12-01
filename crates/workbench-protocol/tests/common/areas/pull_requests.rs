@@ -75,6 +75,7 @@ pub fn thread_view() -> ThreadPullRequest {
                 review_decision: ReviewDecision::ReviewRequired,
             }),
             title: Some("Add the thing".into()),
+            body: Some("## Summary\n\n- Adds the thing".into()),
             fetched_at: Some(UnixMillis(1_700_000_001_000)),
             last_failure: Some(FetchFailureView {
                 kind: "rate_limited".into(),

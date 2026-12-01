@@ -118,7 +118,7 @@ async fn an_accept_that_contradicts_the_hello_is_a_protocol_violation() {
     type Mutate = fn(&mut ServerHello);
     let cases: [(&str, Mutate); 4] = [
         ("unoffered version", |h| {
-            h.protocol_version = ProtocolVersion(9)
+            h.protocol_version = ProtocolVersion(99)
         }),
         ("missing required capability", |h| {
             h.capabilities.retain(|c| *c != Capability::Queries)
