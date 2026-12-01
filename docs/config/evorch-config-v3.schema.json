@@ -320,7 +320,45 @@
         },
         "compactor": {
           "description": "要約 (compaction) にだけ使うチェーン。agent としては起動しない。\n`models` が空なら、実行中ロールのチェーンで要約する (ADR 0030)。",
-          "$ref": "#/$defs/RoleBindingConfig",
+          "type": "object",
+          "properties": {
+            "generation": {
+              "description": "生成パラメータの上書き。",
+              "$ref": "#/$defs/GenerationOverridesConfig",
+              "default": {}
+            },
+            "models": {
+              "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+              "type": "array",
+              "items": {
+                "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
+                "type": "object",
+                "properties": {
+                  "reasoning_effort": {
+                    "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "route": {
+                    "description": "参照する `routing.routes` の名前。",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "preset": {
+              "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false,
           "default": {
             "generation": {}
           }
@@ -333,7 +371,45 @@
         },
         "image_generator": {
           "description": "画像生成にだけ使うチェーン。agent としては起動しない (ADR 0038)。\n候補はすべて `image_generation` のモデル。`models` が空なら画像生成は無効で、\nロール名の route への暗黙のフォールバックはしない。",
-          "$ref": "#/$defs/RoleBindingConfig",
+          "type": "object",
+          "properties": {
+            "generation": {
+              "description": "生成パラメータの上書き。",
+              "$ref": "#/$defs/GenerationOverridesConfig",
+              "default": {}
+            },
+            "models": {
+              "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+              "type": "array",
+              "items": {
+                "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
+                "type": "object",
+                "properties": {
+                  "reasoning_effort": {
+                    "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "route": {
+                    "description": "参照する `routing.routes` の名前。",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "preset": {
+              "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false,
           "default": {
             "generation": {}
           }
@@ -379,7 +455,98 @@
         },
         "reviewer": {
           "description": "reviewer ロールのバインディング。",
-          "$ref": "#/$defs/CategorizedRoleBindingConfig",
+          "type": "object",
+          "properties": {
+            "categories": {
+              "description": "ロールに属するカテゴリ別のバインディング。",
+              "type": "object",
+              "properties": {
+                "tool-execution": {
+                  "description": "カテゴリ 1 件分のバインディング設定。",
+                  "type": "object",
+                  "properties": {
+                    "generation": {
+                      "description": "生成パラメータの上書き。",
+                      "$ref": "#/$defs/GenerationOverridesConfig",
+                      "default": {}
+                    },
+                    "models": {
+                      "description": "優先順に並べた route のチェーン。省略時はロール側の指定に従う。",
+                      "type": "array",
+                      "items": {
+                        "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
+                        "type": "object",
+                        "properties": {
+                          "reasoning_effort": {
+                            "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "route": {
+                            "description": "参照する `routing.routes` の名前。",
+                            "type": "string",
+                            "default": ""
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    },
+                    "preset": {
+                      "description": "使用するプリセット名。省略時はロール側の指定に従う。",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/CategoryBindingConfig"
+              },
+              "default": {}
+            },
+            "family_presets": {
+              "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "propertyNames": {
+                "enum": [
+                  "claude",
+                  "openai-reasoning",
+                  "gpt",
+                  "gemini",
+                  "kimi",
+                  "generic"
+                ]
+              }
+            },
+            "generation": {
+              "description": "生成パラメータの上書き。",
+              "$ref": "#/$defs/GenerationOverridesConfig",
+              "default": {}
+            },
+            "models": {
+              "description": "優先順に並べた route のチェーン。省略時はロール名 (小文字) の route 1 要素。",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChainEntryConfig"
+              }
+            },
+            "preset": {
+              "description": "使用するプリセット名。本文ではなく参照のみを記述する。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false,
           "default": {
             "categories": {},
             "generation": {}

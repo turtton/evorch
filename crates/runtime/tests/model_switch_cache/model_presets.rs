@@ -296,6 +296,93 @@ async fn reload_retargets_only_at_wire_boundaries_using_the_start_generation() {
 }
 
 #[tokio::test]
+async fn credential_in_unselected_preset_rejects_before_persisting_or_sending() {
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(Vec::new(), vec![A.into()]);
+    let config = Config::load_standalone_text(&format!(
+        r#"
+        [providers.local]
+        type = "openai-compatible"
+        base_url = "{}"
+        api_key_env = "{KEY_ENV}"
+        models = ["{A}", "{B}"]
+        default_model = "{A}"
+        [routing.routes]
+        first = [{{ profile = "local", model = "{A}" }}]
+        reserve = [{{ profile = "local", model = "{B}" }}]
+        [agents.worker]
+        models = [{{ route = "first" }}, {{ route = "reserve", preset = "reserve" }}]
+        "#,
+        mock.base_url()
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let presets = dir.path().join("presets");
+    std::fs::create_dir(&presets).unwrap();
+    let synthetic_credential = ["sk", "-", &"a".repeat(48)].concat();
+    let body = format!("Fallback only. Credential: {synthetic_credential}");
+    std::fs::write(presets.join("reserve.md"), &body).unwrap();
+    let storage_config = storage::StorageConfig {
+        db_path: dir.path().join("model-presets.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(storage_config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(256));
+    let mut events = bus.subscribe();
+    let runtime = compose_runtime(RuntimeComposition {
+        config: &config,
+        bus: bus.clone(),
+        executor: Arc::new(ToolExecutor::new(bus.clone())),
+        credential_store: Arc::new(
+            FileCredentialStore::open(dir.path().join("credentials")).unwrap(),
+        ),
+        env: Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")])),
+        model_source: ModelSource::Configured,
+        workspace: None,
+        model_catalog_dir: Some(test_support::model_catalog_dir()),
+        user_config_dir: Some(dir.path().to_owned()),
+    })
+    .unwrap()
+    .runtime
+    .with_run_store(runtime::RunStore::open(&storage_config, storage.handle()).unwrap());
+    let run = runtime.delegate_background(
+        Role::Worker,
+        "Must not be sent".into(),
+        RunConfig::default(),
+    );
+    let (phase, reason) = loop {
+        let event = events.recv().await.unwrap();
+        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to, reason, ..
+        }) = event.kind
+            && run_id == run.to_string()
+            && matches!(
+                to,
+                AgentRunPhase::Error | AgentRunPhase::Stopped | AgentRunPhase::Done
+            )
+        {
+            break (to, reason);
+        }
+    };
+    assert_eq!(phase, AgentRunPhase::Error);
+    let reason = reason.unwrap();
+    assert!(reason.contains("frozen model presets contain secret material"));
+    assert!(!reason.contains(&synthetic_credential));
+    assert!(!reason.contains("Fallback only."));
+    assert!(chat_requests(&mock).is_empty());
+    if let Some(record) = runtime
+        .with_storage_reader(|db| db.run_context(&run.to_string()))
+        .unwrap()
+        .unwrap()
+    {
+        // Terminal error bookkeeping may save a descriptor, but never the
+        // rejected table or its content.
+        assert!(!record.config_json.contains("model_system"));
+        assert!(!record.config_json.contains(&synthetic_credential));
+        assert!(!record.config_json.contains("Fallback only."));
+    }
+}
+
+#[tokio::test]
 async fn anthropic_system_transitions_to_responses_instructions_then_reuses_prefix() {
     const GPT: &str = "gpt-6.2-sol";
     let claude = MockServer::start().await;

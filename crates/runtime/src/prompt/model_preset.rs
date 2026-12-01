@@ -202,7 +202,7 @@ impl FrozenModelSystem {
         };
         let slot = result.slot();
         result.end += slot.len();
-        result.validate_size()?;
+        result.validate_snapshot()?;
         let gap = if result.prefix && result.suffix {
             "\n\n"
         } else {
@@ -226,17 +226,29 @@ impl FrozenModelSystem {
         }
     }
 
-    fn validate_size(&self) -> Result<(), &'static str> {
-        let bytes =
-            serde_json::to_vec(self).map_err(|_| "cannot serialize frozen model presets")?;
-        if bytes.len() > MAX_BYTES {
+    fn validate_snapshot(&self) -> Result<(), &'static str> {
+        let json =
+            serde_json::to_string(self).map_err(|_| "cannot serialize frozen model presets")?;
+        if json.len() > MAX_BYTES {
             return Err("frozen model presets exceed 131,072 bytes");
+        }
+        // This descriptor bypasses history redaction. Check the exact JSON as
+        // well as unescaped text, including bodies that may never be sent.
+        let redactor = secret_guard::SecretRedactor::from_env();
+        if redactor.detect(&json).is_some()
+            || self
+                .table
+                .bodies
+                .values()
+                .any(|body| redactor.detect(&body.text).is_some())
+        {
+            return Err("frozen model presets contain secret material");
         }
         Ok(())
     }
 
     pub(crate) fn validate(&self, messages: &[Message]) -> Result<(), &'static str> {
-        self.validate_size()?;
+        self.validate_snapshot()?;
         self.table.validate()?;
         if self.pending_wire && (!self.applied_chain || self.e1_destination.is_some()) {
             return Err("invalid frozen model preset transition");
@@ -266,7 +278,7 @@ impl FrozenModelSystem {
     pub(crate) fn accept_e1(&mut self, destination: MemberKey) -> Result<(), &'static str> {
         self.e1_destination = Some(destination);
         self.pending_wire = false;
-        self.validate_size()
+        self.validate_snapshot()
     }
 
     pub(crate) fn prepared_member(&self) -> Option<MemberKey> {
@@ -303,7 +315,7 @@ impl FrozenModelSystem {
             text.replace_range(self.start..self.end, &new);
             self.end = self.start + new.len();
         }
-        self.validate_size()
+        self.validate_snapshot()
     }
 }
 
@@ -429,6 +441,21 @@ mod tests {
                 initial.as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn rejects_preexisting_secret_bearing_snapshot_even_if_current_system_has_no_secret() {
+        let source = selection(route("claude-opus-4-6"));
+        let (frozen, text) =
+            FrozenModelSystem::assemble(table("safe reserve".into()), &source, "role", "").unwrap();
+        let mut json = serde_json::to_value(frozen).unwrap();
+        json["table"]["bodies"]["family-gpt"]["text"] =
+            ["sk", "-", &"a".repeat(48)].concat().into();
+        let restored: FrozenModelSystem = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            restored.validate(&[message(text)]),
+            Err("frozen model presets contain secret material")
+        );
     }
 
     #[test]

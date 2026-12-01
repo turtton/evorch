@@ -4,7 +4,7 @@
 //! 混入を、型へのデシリアライズより前に完全な config path 付きで拒否します。
 
 use crate::ConfigError;
-use crate::agent_categories::{categories_for_role, category_for_role};
+use crate::agent_categories::{CategoryId, categories_for_role, category_for_role};
 use crate::types::EditToolConfig;
 
 const RESTART_TARGET_KEYS: &[&str] = &["path", "argv", "result_suffix", "resolve_timeout_secs"];
@@ -1098,20 +1098,7 @@ fn validate_role_bindings(
         validate_chain_entries(binding, &role_path, "models")?;
         validate_family_presets(binding, &role_path)?;
         if prefix != agents_path && matches!(role.as_str(), "compactor" | "image_generator") {
-            if binding.contains_key("family_presets") {
-                return Err(unsupported_model_preset(format!(
-                    "{role_path}.family_presets"
-                )));
-            }
-            if let Some(models) = binding.get("models").and_then(toml::Value::as_array) {
-                for (i, entry) in models.iter().enumerate() {
-                    if entry.get("preset").is_some() {
-                        return Err(unsupported_model_preset(format!(
-                            "{role_path}.models[{i}].preset"
-                        )));
-                    }
-                }
-            }
+            reject_model_presets(binding, &role_path)?;
         }
         if worker {
             validate_chain_entries(binding, &role_path, "review_models")?;
@@ -1133,11 +1120,22 @@ fn validate_role_bindings(
     Ok(())
 }
 
-fn unsupported_model_preset(path: String) -> ConfigError {
-    ConfigError::InvalidField {
-        path,
-        message: "model instruction presets are only allowed on conversational roles".into(),
+fn reject_model_presets(binding: &toml::value::Table, path: &str) -> Result<(), ConfigError> {
+    let invalid = |field: &str| ConfigError::InvalidField {
+        path: format!("{path}.{field}"),
+        message: "this binding does not use model instruction presets".into(),
+    };
+    if binding.contains_key("family_presets") {
+        return Err(invalid("family_presets"));
     }
+    if let Some(models) = binding.get("models").and_then(toml::Value::as_array)
+        && let Some(index) = models
+            .iter()
+            .position(|entry| entry.get("preset").is_some())
+    {
+        return Err(invalid(&format!("models[{index}].preset")));
+    }
+    Ok(())
 }
 
 fn validate_family_presets(binding: &toml::value::Table, path: &str) -> Result<(), ConfigError> {
@@ -1201,6 +1199,9 @@ fn validate_role_categories(
         )?;
         validate_chain_entries(category_binding, &category_path, "models")?;
         validate_family_presets(category_binding, &category_path)?;
+        if role == "reviewer" && category == CategoryId::ToolExecution.as_str() {
+            reject_model_presets(category_binding, &category_path)?;
+        }
         if review {
             validate_chain_entries(category_binding, &category_path, "review_models")?;
         }

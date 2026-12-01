@@ -85,6 +85,75 @@ fn strict_config_rejects_unknown_family_and_non_conversational_model_presets() {
     }
 }
 
+#[test]
+fn strict_config_rejects_model_presets_on_the_tool_execution_reviewer() {
+    for prefix in ["", "role_profiles.alternate."] {
+        for (fields, rejected) in [
+            (
+                "family_presets = { gpt = \"only-for-agents\" }",
+                "family_presets",
+            ),
+            (
+                "models = [{ route = \"review\" }, { route = \"backup\", preset = \"only-for-agents\" }]",
+                "models[1].preset",
+            ),
+        ] {
+            let path = format!("{prefix}agents.reviewer.categories.tool-execution");
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("config.toml"),
+                format!("[{path}]\n{fields}"),
+            )
+            .unwrap();
+            let error = Config::load_strict(&config::LoadOptions {
+                user_config_dir: Some(dir.path().to_owned()),
+                read_env: false,
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InvalidField { path: ref field, .. } if *field == format!("{path}.{rejected}")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_exposes_model_presets_only_on_conversational_bindings() {
+    let schema = serde_json::to_value(schemars::schema_for!(config::AgentsConfig)).unwrap();
+    let properties = &schema["properties"];
+    let internal_categories = &properties["reviewer"]["properties"]["categories"];
+    let internal = &internal_categories["properties"]["tool-execution"]["properties"];
+    let roles = &schema["$defs"]["AdditionalRoleBindings"]["properties"];
+    for binding in [
+        internal,
+        &roles["compactor"]["properties"],
+        &roles["image_generator"]["properties"],
+    ] {
+        assert!(binding.get("family_presets").is_none());
+        assert!(binding.get("preset").is_some());
+        let entry = &binding["models"]["items"];
+        assert_eq!(entry["additionalProperties"], false);
+        assert!(entry["properties"].get("preset").is_none());
+        assert!(entry["properties"].get("route").is_some());
+    }
+    assert_eq!(
+        internal_categories["additionalProperties"]["$ref"],
+        "#/$defs/CategoryBindingConfig"
+    );
+    assert!(
+        schema["$defs"]["CategoryBindingConfig"]["properties"]
+            .get("family_presets")
+            .is_some()
+    );
+    assert!(
+        schema["$defs"]["ChainEntryConfig"]["properties"]
+            .get("preset")
+            .is_some()
+    );
+}
+
 // Given: 同梱プリセット名 / When: ユーザー上書きなしで解決する
 // Then: 同梱本文が返り、上書き無しのディレクトリ指定でも同じ結果になる
 #[test]

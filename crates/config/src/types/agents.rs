@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
-use crate::agent_categories::{CATEGORIES, category_for_role};
+use crate::agent_categories::{CATEGORIES, CategoryId, category_for_role};
 
 /// ロール別のエージェントバインディング設定。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
@@ -19,6 +19,7 @@ pub struct AgentsConfig {
     /// worker ロールのバインディング。
     pub worker: WorkerBindingConfig,
     /// reviewer ロールのバインディング。
+    #[schemars(schema_with = "reviewer_binding_schema")]
     pub reviewer: CategorizedRoleBindingConfig,
     pub roles: AdditionalRoleBindings,
 }
@@ -246,10 +247,12 @@ pub struct AdditionalRoleBindings {
     pub evaluator: RoleBindingConfig,
     /// 要約 (compaction) にだけ使うチェーン。agent としては起動しない。
     /// `models` が空なら、実行中ロールのチェーンで要約する (ADR 0030)。
+    #[schemars(schema_with = "specialized_role_binding_schema")]
     pub compactor: RoleBindingConfig,
     /// 画像生成にだけ使うチェーン。agent としては起動しない (ADR 0038)。
     /// 候補はすべて `image_generation` のモデル。`models` が空なら画像生成は無効で、
     /// ロール名の route への暗黙のフォールバックはしない。
+    #[schemars(schema_with = "specialized_role_binding_schema")]
     pub image_generator: RoleBindingConfig,
 }
 
@@ -557,6 +560,43 @@ pub struct ChainEntryConfig {
     /// この経路プールに属するメンバー向けの指示 preset。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+}
+
+fn properties(schema: &mut schemars::Schema) -> &mut serde_json::Map<String, serde_json::Value> {
+    schema
+        .ensure_object()
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("binding schema has properties")
+}
+
+fn without_model_presets(
+    mut schema: schemars::Schema,
+    generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    let mut entry = ChainEntryConfig::json_schema(generator);
+    properties(&mut entry).remove("preset");
+    let binding = properties(&mut schema);
+    binding.remove("family_presets");
+    binding.get_mut("models").expect("binding has models")["items"] =
+        serde_json::to_value(entry).expect("chain entry schema serializes");
+    schema
+}
+
+fn specialized_role_binding_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    without_model_presets(RoleBindingConfig::json_schema(generator), generator)
+}
+
+fn reviewer_binding_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = CategorizedRoleBindingConfig::json_schema(generator);
+    let internal = without_model_presets(CategoryBindingConfig::json_schema(generator), generator);
+    let categories = properties(&mut schema)
+        .get_mut("categories")
+        .expect("Reviewer binding has categories");
+    categories["properties"] = serde_json::json!({
+        (CategoryId::ToolExecution.as_str()): internal,
+    });
+    schema
 }
 
 impl ChainEntryConfig {
