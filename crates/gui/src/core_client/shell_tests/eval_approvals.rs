@@ -7,31 +7,41 @@ use serde_json::json;
 
 use super::*;
 
-/// The Evaluator's text for a one-sample evaluation, at its full length.
+/// The Evaluator's text for a target and two regression samples, at its full length.
 const SUMMARY: &str = include_str!("../../../visual-support/eval-start-summary.txt");
+/// The overview sent with it: three samples and three role changes.
+const OVERVIEW: &str = include_str!("../../../visual-support/eval-start-overview.json");
 
+fn start_input_with(overview: serde_json::Value) -> String {
+    json!({"kind": "eval_start", "summary": SUMMARY, "overview": overview}).to_string()
+}
+
+/// A target sample alone, with one role change.
 fn start_input() -> String {
-    json!({
-        "kind": "eval_start",
-        "summary": SUMMARY,
-        "overview": {
-            "estimated_total": "$1.9200",
-            "replays": 4,
-            "samples": [{
-                "thread_id": "thr-1", "purpose": "target",
-                "problem": "ログイン後のリダイレクトが next を無視する",
-                "repeat": 2, "replays": 4, "original_cost": "$0.4800", "estimated_cost": "$1.9200",
-            }],
-            "changed_roles": [{
-                "role": "worker", "baseline": ["codex/gpt-5.2"], "candidate": ["codex/gpt-5.3-codex"],
-            }],
-            "changed_tool_descriptions": [],
-            "affected_roles": ["worker"],
-            "models": ["codex/gpt-5.2", "codex/gpt-5.3-codex"],
-            "common_overlay": false,
-        },
-    })
-    .to_string()
+    start_input_with(json!({
+        "estimated_total": "$1.9200",
+        "replays": 4,
+        "samples": [{
+            "thread_id": "thr-1", "purpose": "target",
+            "problem": "ログイン後のリダイレクトが next を無視する",
+            "repeat": 2, "replays": 4, "original_cost": "$0.4800", "estimated_cost": "$1.9200",
+        }],
+        "changed_roles": [{
+            "role": "worker", "baseline": ["codex/gpt-5.2"], "candidate": ["codex/gpt-5.3-codex"],
+        }],
+        "changed_tool_descriptions": [],
+        "affected_roles": ["worker"],
+        "models": ["codex/gpt-5.2", "codex/gpt-5.3-codex"],
+        "common_overlay": false,
+    }))
+}
+
+/// Two regression samples beside the target, three role changes and a tool description.
+fn start_input_with_regressions() -> String {
+    let mut overview: serde_json::Value = serde_json::from_str(OVERVIEW).unwrap();
+    overview["changed_tool_descriptions"] =
+        json!([{"tool": "apply_patch", "model": "codex/gpt-5.3-codex"}]);
+    start_input_with(overview)
 }
 
 /// thr-1, in a window of `size`, waiting on ap-1, an approval of `tool`, and nothing else;
@@ -172,6 +182,25 @@ fn another_approval_waits_for_show_full_input() {
     assert!(approve_disabled(&screen));
 }
 
+/// The labels of `screen` that must be in sight, whose rects are not above the
+/// conversation's header nor below its composer.
+fn assert_in_sight(screen: &Screen, labels: &[&str]) {
+    let top = screen
+        .harness
+        .get_by_label_contains("Total cost (incl. subagents)")
+        .rect()
+        .max
+        .y;
+    let bottom = screen.harness.get_by_label("Queue").rect().min.y;
+    for label in labels {
+        let rect = screen.harness.get_by_label(label).rect();
+        assert!(
+            rect.min.y >= top && rect.max.y <= bottom,
+            "{label} at {rect:?} is outside the transcript {top}..{bottom}"
+        );
+    }
+}
+
 // Given: thr-1 in a 1024×768 window, waiting on an eval_start approval
 // When: its whole input, with a full-length request text and the overview, has been read
 // Then: the cost with what it leaves out, the sample, the role change and Approve are in
@@ -197,20 +226,7 @@ fn an_evaluation_start_shows_its_cost_samples_and_changes_with_approve() {
     screen
         .harness
         .get_by_label_contains("the simulated user and the judge are billed separately");
-    let top = screen
-        .harness
-        .get_by_label_contains("Total cost (incl. subagents)")
-        .rect()
-        .max
-        .y;
-    let bottom = screen.harness.get_by_label("Queue").rect().min.y;
-    for label in ["Estimated cost", "Approve"] {
-        let rect = screen.harness.get_by_label(label).rect();
-        assert!(
-            rect.min.y >= top && rect.max.y <= bottom,
-            "{label} at {rect:?} is outside the transcript {top}..{bottom}"
-        );
-    }
+    assert_in_sight(&screen, &["Estimated cost", "$1.9200", "Approve"]);
     let raw = start_input();
     assert!(screen.harness.query_by_label(&raw).is_none());
     assert!(!approve_disabled(&screen));
@@ -218,6 +234,39 @@ fn an_evaluation_start_shows_its_cost_samples_and_changes_with_approve() {
     screen.harness.get_by_label("Raw input").click();
     screen.harness.run_steps(3);
     screen.harness.get_by_label(&raw);
+}
+
+// Given: thr-1 in a 1024×768 window, waiting on an eval_start approval with two regression
+//        samples, three role changes and a tool description change
+// When: its whole input has been read
+// Then: the cost, the target sample, the first role change and Approve are in sight
+//       together; the other samples and changes scroll within their lists
+#[test]
+fn an_evaluation_with_regression_samples_keeps_its_overview_beside_approve() {
+    let mut screen = screen_asking("eval_start", egui::vec2(1024.0, 768.0), true);
+    settled(&mut screen);
+    read(&mut screen, start_input_with_regressions());
+    for label in [
+        "Samples · 2 regression",
+        "Regression · thr-4 — ランディングページの文言を更新する",
+        "roles.planner: codex/gpt-5.2 → claude/claude-sonnet-5-5",
+        "apply_patch tool description for codex/gpt-5.3-codex",
+    ] {
+        screen.harness.get_by_label(label);
+    }
+    assert_in_sight(
+        &screen,
+        &[
+            "Estimated cost",
+            "$2.8400",
+            "Samples · 2 regression",
+            "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
+            "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
+            "Approve",
+        ],
+    );
+    assert!(!approve_disabled(&screen));
+    screen.capture("eval-start-approval-regressions");
 }
 
 // Given: an eval_apply_config approval and an eval_start one whose overview is of another shape

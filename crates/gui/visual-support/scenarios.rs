@@ -105,7 +105,7 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         required: &[
             "Tool approval needed",
             "Estimated cost",
-            "$1.9200",
+            "$2.8400",
             "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
             "Raw input",
             "Approve",
@@ -1073,9 +1073,11 @@ fn set_composing_fixture(shared: &mut Shared) {
     );
 }
 
-/// What the Evaluator writes for a one-sample evaluation, at its full length: the card
-/// must keep its overview and its Approve button in sight with all of it.
+/// What the Evaluator writes for a target and two regression samples, at its full length:
+/// the card must keep its overview and its Approve button in sight with all of it.
 const EVAL_START_SUMMARY: &str = include_str!("eval-start-summary.txt");
+/// The overview the Evaluator sends with it: three samples and three role changes.
+const EVAL_START_OVERVIEW: &str = include_str!("eval-start-overview.json");
 
 /// thr-1 waits on an `eval_start` approval whose whole input has been read, instead of the
 /// attention scenario's shell approval and question.
@@ -1090,22 +1092,8 @@ fn set_eval_start_fixture(shared: &mut Shared) {
     let input = json!({
         "kind": "eval_start",
         "summary": EVAL_START_SUMMARY,
-        "overview": {
-            "estimated_total": "$1.9200",
-            "replays": 4,
-            "samples": [{
-                "thread_id": "thr-1", "purpose": "target",
-                "problem": "ログイン後のリダイレクトが next を無視する",
-                "repeat": 2, "replays": 4, "original_cost": "$0.4800", "estimated_cost": "$1.9200",
-            }],
-            "changed_roles": [{
-                "role": "worker", "baseline": ["codex/gpt-5.2"], "candidate": ["codex/gpt-5.3-codex"],
-            }],
-            "changed_tool_descriptions": [],
-            "affected_roles": ["worker"],
-            "models": ["codex/gpt-5.2", "codex/gpt-5.3-codex"],
-            "common_overlay": false,
-        },
+        "overview": serde_json::from_str::<serde_json::Value>(EVAL_START_OVERVIEW)
+            .expect("the fixture is valid"),
     });
     approval.input_bytes = workbench_protocol::wire::ByteOffset(input.to_string().len() as u64);
     cache
