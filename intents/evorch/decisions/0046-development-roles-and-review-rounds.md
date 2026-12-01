@@ -122,6 +122,8 @@ Planner は **role の base binding のみ**を使う。Planner の category も
 
 **依存順序：採択 → PR1 と利用設定の切替 → PR2・PR3 → PR4 → 新フローの運用開始。** category を設定だけで増減する後続作業の着手条件は §3 に定めた一つだけであり、この列に自動で PR5 を足さない。
 
+PR2 は保留する（issue #1179）。現行コードには、提出型 Planner の scratch が他の run の実効 RW 範囲と run の存続中ずっと重ならないことを保証する強制点がないため、PR1・PR3・PR4 は PR2 に依存せず先に進め、PR4 では Planner を本文型のままにする。
+
 ### 0. 採択・設定の事前確認
 
 - 採択時に ADR 0002・0030・0035・0040 と scratch の運用文書から該当箇所を参照できるようにする。ADR・運用文書・`AGENTS.md` は原則 `main`、コードは worktree と PR に分ける。機能がない段階で稼働中の role 指示を先行変更しない。
@@ -137,6 +139,8 @@ Planner は **role の base binding のみ**を使う。Planner の category も
 - **cache：** 新規 run は新 preset と schema。既送信 run は system を差し替えず、再起動時に変わった実効 catalog だけを tools-only 境界で扱う。旧 instructions に従った廃止 ID の新規委譲には、有効な選択肢を通常のエラーとして返す。別のモデル・scope に黙って移さない。
 
 ### PR2 — Planner の編集・隔離 shell を専用 scratch に閉じ、ファイルを提出できるようにする
+
+PR2 は保留する（issue #1179）。現行コードには、提出型 Planner の scratch が他の run の実効 RW 範囲と run の存続中ずっと重ならないことを保証する強制点がないため、PR1・PR3・PR4 は PR2 に依存せず先に進め、PR4 では Planner を本文型のままにする。
 
 - **run と権限の持ち主：** `crates/runtime/src/{run,policy,agent_loop}.rs` で、新規のファイル提出型 Planner にだけ runtime が提出モードを設定する。通常復元の run 記述と planned resume で同じモードを復元し、記録がない旧 Planner は本文型にする。role 名・現在の preset・草稿の存在からモードを推測しない。`Role::Planner` 全体を一律に Worker 相当にしない。
 - **scratch と回収：** `runtime/src/scratch.rs` の準備・実行登録・shell 利用追跡に、提出型だけ `ScratchKey::Run(当該Plannerのrun_id)` を使う経路を接続する。通常の thread の key 解決は変えない。既存の管理親の下に `r.<run_id>` を置き、利用者に示す `$TMPDIR` と「専用／共有」の説明を実態に合わせる。並行 2 Planner の書込み先が異なること、使用中に掃除しないこと、排他的 sweep で試作も配下ごと回収されることを試す。提出済み本文は scratch の削除後も既存出力として扱い、未提出草稿が消えた復元では再作成を求める。attach­ments・別の live thread・他の所有者の領域に回収対象を広げない。

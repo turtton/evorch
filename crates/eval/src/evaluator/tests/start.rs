@@ -320,9 +320,59 @@ async fn a_declined_evaluation_starts_nothing() {
     ] {
         assert!(summary.contains(expected), "{expected:?} in {summary}");
     }
+    // The same facts as fields, for a client to lay out at a glance.
+    let overview = &shown["overview"];
+    assert_eq!(overview["estimated_total"], "$8.0000");
+    assert_eq!(overview["replays"], 4);
+    let sample = &overview["samples"][0];
+    assert_eq!(sample["thread_id"], "thread-1");
+    assert_eq!(sample["purpose"], "target");
+    assert_eq!(sample["problem"], "skipped the failing test");
+    assert_eq!(
+        (&sample["repeat"], &sample["replays"]),
+        (&json!(2), &json!(4))
+    );
+    assert_eq!(sample["original_cost"], "$2.0000");
+    assert_eq!(sample["estimated_cost"], "$8.0000");
+    assert_eq!(overview["changed_roles"][0]["role"], "worker");
+    assert_eq!(overview["models"], json!(["main/gpt-test"]));
+    assert_eq!(overview["common_overlay"], false);
     assert!(result.is_error && result.content.contains("nothing was started"));
     assert!(!fixture.user.path().join("eval").exists());
     assert_eq!(fixture.pending_notices(), 0);
+}
+
+#[tokio::test]
+async fn the_overview_lists_a_changed_role_s_models_in_the_order_it_tries_them() {
+    // Given: a pinned sample and a candidate whose worker route falls back from
+    // one model to an earlier-sorting one.
+    let fixture = Fixture::new();
+    fixture.with_routes();
+    fixture.thread("thread-1").await;
+    fixture.pin("thread-1", "skipped the failing test").await;
+    let candidate = "[routing.routes]\nworker = [{ profile = \"main\", model = \"zz-test\" }, { profile = \"main\", model = \"aa-test\" }]\n";
+
+    // When: the user is asked to approve the evaluation.
+    let approval = fixture.answer_approval(false);
+    fixture
+        .call_in_run(
+            "eval_start",
+            json!({"thread_id": "thread-1", "candidate": candidate}),
+        )
+        .await;
+    let shown = approval.await.unwrap();
+
+    // Then: the overview's worker change leads with the model the worker runs
+    // on, while the summary keeps its sorted list.
+    let worker = &shown["overview"]["changed_roles"][0];
+    assert_eq!(worker["role"], "worker");
+    assert_eq!(worker["baseline"], json!(["main/gpt-test"]));
+    assert_eq!(worker["candidate"], json!(["main/zz-test", "main/aa-test"]));
+    let summary = shown["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("main/aa-test, main/zz-test"),
+        "sorted in {summary}"
+    );
 }
 
 #[tokio::test]

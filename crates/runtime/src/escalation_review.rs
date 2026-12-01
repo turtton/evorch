@@ -793,6 +793,7 @@ impl QuickModelReviewer {
             },
         ];
         let invocation = AgentInvocationContext {
+            review_basis: None,
             btw: None,
             attempts: Some(audit.attempt_log()),
             turn: None,

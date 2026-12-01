@@ -587,6 +587,7 @@ pub(crate) async fn run_agent(
             &AgentInvocationContext {
                 run_id: state.task.run_id.to_string(),
                 category: state.task.config.category.clone(),
+                review_basis: state.task.config.review_basis.clone(),
                 model_preference: state.channels.model_preference_rx.borrow().clone(),
                 ..Default::default()
             },
@@ -843,10 +844,14 @@ pub(crate) async fn run_agent(
             .as_ref()
             .map(|checkpoint| checkpoint.selected_model.clone())
             .unwrap_or_else(|| {
-                state
-                    .shared
-                    .model
-                    .selected_model(state.task.role, state.task.config.category.as_deref())
+                if state.task.config.review_basis.is_some() {
+                    compaction::selected_model(&state)
+                } else {
+                    state
+                        .shared
+                        .model
+                        .selected_model(state.task.role, state.task.config.category.as_deref())
+                }
             });
         let run_js_settings = state
             .runtime()
@@ -858,6 +863,7 @@ pub(crate) async fn run_agent(
                 run_id: state.task.run_id.to_string(),
                 model_preference: state.channels.model_preference_rx.borrow().clone(),
                 category: state.task.config.category.clone(),
+                review_basis: state.task.config.review_basis.clone(),
                 ..Default::default()
             };
             match crate::tool_descriptions::FrozenToolDescriptions::select(
@@ -1302,6 +1308,7 @@ impl LoopState {
                 attempts: None,
                 turn: Some(self.turn.clone()),
                 category: self.task.config.category.clone(),
+                review_basis: self.task.config.review_basis.clone(),
                 run_id: self.task.run_id.to_string(),
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,
@@ -1440,6 +1447,7 @@ impl LoopState {
                 attempts: None,
                 turn: Some(self.turn.clone()),
                 category: self.task.config.category.clone(),
+                review_basis: self.task.config.review_basis.clone(),
                 run_id: self.task.run_id.to_string(),
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,

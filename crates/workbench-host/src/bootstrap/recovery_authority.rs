@@ -159,6 +159,7 @@ impl CurrentAuthorityProvider<'_> {
                 current
                     .model_preference
                     .clone_from(&descriptor.model_preference);
+                current.review_basis.clone_from(&descriptor.review_basis);
                 if execution && let Some(category) = &descriptor.category {
                     let role = runtime::Role::from_name(&record.role)
                         .map_err(|_| CurrentAuthorityProblem::CurrentSettingsRequired)?;
@@ -172,8 +173,11 @@ impl CurrentAuthorityProvider<'_> {
                     current.category = Some(category.clone());
                 }
                 if record.run_id != record.root {
-                    current.interactive = false;
-                    current.keep_alive = false;
+                    // Retain completion mode for the explicitly scoped Reviewer itself,
+                    // not the root's conversation mode or any saved execution authority.
+                    current.interactive =
+                        descriptor.review_basis.is_some() && descriptor.interactive;
+                    current.keep_alive = descriptor.review_basis.is_some() && descriptor.keep_alive;
                     current.conversation = false;
                 }
                 Ok((record.run_id, current))

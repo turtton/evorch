@@ -57,9 +57,11 @@ impl RoutedModel {
     ) -> Result<(config::types::agents::ResolvedAgentBinding, ChainChoice), RuntimeError> {
         self.resolve_binding_in(
             &mut SessionAffinity::default(),
-            "",
+            &AgentInvocationContext {
+                category: category.map(str::to_owned),
+                ..Default::default()
+            },
             role,
-            category,
             &self.router,
         )
     }

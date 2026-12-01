@@ -205,6 +205,16 @@ fn save_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> 
     }))
 }
 
+fn edit_provider(id: &str, expected: SettingsRevision, input: ProviderInput) -> SettingsCommand {
+    let original_name = input.name().to_owned();
+    SettingsCommand::SaveProvider(Box::new(SaveProvider {
+        operation_id: op(id),
+        expected_revision: expected,
+        original_name: Some(original_name),
+        provider: input,
+    }))
+}
+
 fn denied() -> OperationState {
     OperationState::Failed {
         code: ErrorCode::PermissionDenied,
@@ -931,7 +941,7 @@ async fn a_quota_only_save_does_not_wait_for_a_reload_but_a_model_change_does() 
     let revision = f.snapshot().revision;
     let same = codex(Some(false));
     let state = f
-        .finish("quota-1", save_provider("quota-1", revision, same))
+        .finish("quota-1", edit_provider("quota-1", revision, same))
         .await;
     assert_eq!(state, OperationState::Ready);
     assert!(f.file().contains("show_quota = false"), "{}", f.file());
@@ -947,7 +957,7 @@ async fn a_quota_only_save_does_not_wait_for_a_reload_but_a_model_change_does() 
         models.push(model("gpt-5.5", true));
     }
     let state = f
-        .finish("quota-2", save_provider("quota-2", revision, changed))
+        .finish("quota-2", edit_provider("quota-2", revision, changed))
         .await;
     assert_eq!(state, OperationState::Ready);
     assert!(f.snapshot().pending_apply());
@@ -955,7 +965,7 @@ async fn a_quota_only_save_does_not_wait_for_a_reload_but_a_model_change_does() 
     // And a quota-only save on top of a pending one does not make it applied.
     let revision = f.snapshot().revision;
     let state = f
-        .finish("quota-3", save_provider("quota-3", revision, codex(None)))
+        .finish("quota-3", edit_provider("quota-3", revision, codex(None)))
         .await;
     assert_eq!(state, OperationState::Ready);
     assert!(
@@ -999,7 +1009,7 @@ async fn model_kind_and_context_are_saved_and_an_image_model_is_no_default() {
         });
     }
     let state = f
-        .finish("kinds", save_provider("kinds", revision, input))
+        .finish("kinds", edit_provider("kinds", revision, input))
         .await;
     assert_eq!(state, OperationState::Ready);
     let local = f
@@ -1025,7 +1035,7 @@ async fn model_kind_and_context_are_saved_and_an_image_model_is_no_default() {
         });
     }
     let state = f
-        .finish("bad-default", save_provider("bad-default", revision, input))
+        .finish("bad-default", edit_provider("bad-default", revision, input))
         .await;
     assert_eq!(
         state,
@@ -1293,7 +1303,7 @@ async fn a_quota_save_of_a_provider_with_default_models_writes_no_kind_and_waits
     let state = f
         .finish(
             "quota-defaults",
-            save_provider(
+            edit_provider(
                 "quota-defaults",
                 revision,
                 unedited_codex(&view, Some(false)),
@@ -1354,7 +1364,7 @@ async fn a_save_does_not_write_a_drop_in_context_window_into_the_file() {
     let state = f
         .finish(
             "quota-ctx",
-            save_provider("quota-ctx", revision, unedited_codex(&view, Some(false))),
+            edit_provider("quota-ctx", revision, unedited_codex(&view, Some(false))),
         )
         .await;
     assert_eq!(state, OperationState::Ready);
@@ -1369,7 +1379,7 @@ async fn a_save_does_not_write_a_drop_in_context_window_into_the_file() {
         models[0].context_override = Some(300_000);
     }
     let state = f
-        .finish("edit-ctx", save_provider("edit-ctx", revision, edited))
+        .finish("edit-ctx", edit_provider("edit-ctx", revision, edited))
         .await;
     assert_eq!(state, OperationState::Ready);
     assert!(f.file().contains("context_window = 300000"), "{}", f.file());

@@ -81,11 +81,12 @@ impl Drop for HeldSummary {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn force_during_compaction_leaves_only_the_committed_compaction_boundary() {
-    switch_preserves_current_note_and_new_prefix(false, Some(ForceAt::ManualCompaction)).await;
+    switch_preserves_current_note_and_new_prefix(false, Some(ForceAt::ManualCompaction), false)
+        .await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn force_during_role_switch_leaves_only_the_committed_switch_boundary() {
-    switch_preserves_current_note_and_new_prefix(true, Some(ForceAt::ModelSwitch)).await;
+    switch_preserves_current_note_and_new_prefix(true, Some(ForceAt::ModelSwitch), false).await;
 }

@@ -74,6 +74,7 @@ fn summarizer(interval: u64, chunks: u32) -> ModelSummarizer {
     let settings = CompactionSettings::from(&config::CompactionConfig::default());
     assert_eq!(settings, CompactionSettings::default());
     ModelSummarizer {
+        review_basis: None,
         turn: None,
         model: Arc::new(SlowStream {
             interval: Duration::from_secs(interval),
@@ -200,6 +201,7 @@ async fn summarize_with(usage_reported: bool, goal: &str) -> (Usage, Vec<Message
         usage_reported,
     });
     let summarizer = ModelSummarizer {
+        review_basis: None,
         model: model.clone(),
         ..summarizer(1, 0)
     };

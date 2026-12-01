@@ -2164,10 +2164,20 @@ impl AgentRuntime {
             .name
             .clone()
             .unwrap_or_else(|| role.name().to_string());
-        let model = self
-            .shared
-            .model_for(&config)
-            .selected_model(role, config.category.as_deref());
+        let route_model = self.shared.model_for(&config);
+        let model = if let Some(basis) = &config.review_basis {
+            route_model.selected_model_for_invocation(
+                &crate::AgentInvocationContext {
+                    run_id: run_id.to_string(),
+                    category: config.category.clone(),
+                    review_basis: Some(basis.clone()),
+                    ..Default::default()
+                },
+                role,
+            )
+        } else {
+            route_model.selected_model(role, config.category.as_deref())
+        };
         let (phase_tx, phase_rx) = watch::channel(AgentRunPhase::Pending);
         let (message_count_tx, message_count_rx) = watch::channel(0);
         let (inbox_tx, inbox_rx) = mpsc::channel(INBOX_CAPACITY);
@@ -2453,6 +2463,7 @@ impl AgentRuntime {
                         run_id: run_id.to_string(),
                         model_preference: task.config.model_preference.clone(),
                         category: task.config.category.clone(),
+                        review_basis: task.config.review_basis.clone(),
                         purpose: event_bus::RequestPurpose::Agent,
                     };
                     let mut cancellation = channels.cancel_rx.clone();

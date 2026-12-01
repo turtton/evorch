@@ -68,6 +68,7 @@ fn chat_requests(mock: &StreamingMockOpenAi) -> Vec<Value> {
 async fn switch_preserves_current_note_and_new_prefix(
     compacts: bool,
     force_at: Option<force::ForceAt>,
+    final_review: bool,
 ) {
     let review_storage = support::ReviewStorage::new();
     // Given: a worker chain whose primary answers two turns and then fails, and a
@@ -219,20 +220,52 @@ summary_idle_timeout_secs = 60
     std::fs::create_dir(&shared).unwrap();
     runtime.set_project_root(root.clone()).unwrap();
     runtime.set_project_allowed_directories(root, vec![shared.clone()]);
+    let (role, review_basis) = if final_review {
+        (
+            Role::Reviewer,
+            Some(runtime::ReviewBasis {
+                worker: runtime::RunId::new(1),
+                models: vec![
+                    config::ChainEntryConfig::route("primary"),
+                    config::ChainEntryConfig::route("small"),
+                ],
+            }),
+        )
+    } else {
+        (Role::Worker, None)
+    };
     let run = runtime.delegate_background(
-        Role::Worker,
+        role,
         "Preserve this original goal".into(),
         RunConfig {
             interactive: true,
+            review_basis,
             ..Default::default()
         },
     );
     let mut events = Vec::new();
     let mut through = async |phase: AgentRunPhase| loop {
-        let event = receiver.recv().await.unwrap();
-        let reached = matches!(&event.kind,
-            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. })
-                if run_id == &run.to_string() && *to == phase);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), receiver.recv())
+            .await
+            .unwrap_or_else(|_| panic!("waiting for {phase:?}; events received: {}", events.len()))
+            .unwrap();
+        let reached = match &event.kind {
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                reason,
+                ..
+            }) if run_id == &run.to_string() => {
+                if matches!(
+                    to,
+                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                ) {
+                    assert_eq!(*to, phase, "unexpected terminal phase: {reason:?}");
+                }
+                *to == phase
+            }
+            _ => false,
+        };
         events.push(event);
         if reached {
             break;
@@ -472,10 +505,17 @@ summary_idle_timeout_secs = 60
 
 #[tokio::test]
 async fn fallback_to_a_smaller_window_compacts_once_then_preserves_the_new_prefix() {
-    switch_preserves_current_note_and_new_prefix(true, None).await;
+    switch_preserves_current_note_and_new_prefix(true, None, false).await;
 }
 
 #[tokio::test]
 async fn fallback_without_compaction_presents_current_note_then_preserves_the_new_prefix() {
-    switch_preserves_current_note_and_new_prefix(false, None).await;
+    switch_preserves_current_note_and_new_prefix(false, None, false).await;
+}
+
+#[tokio::test]
+async fn final_review_fallback_reuses_its_new_prefix_with_and_without_compaction() {
+    for compacts in [false, true] {
+        switch_preserves_current_note_and_new_prefix(compacts, None, true).await;
+    }
 }

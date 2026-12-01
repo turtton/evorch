@@ -1,7 +1,7 @@
 use providers::ProviderError;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::RoutedModel;
+use super::{FallbackAttempt, RoutedModel, model_error};
 
 enum RouteFailure {
     Unlisted(String),
@@ -65,6 +65,9 @@ impl RoutedModel {
         invocation: &crate::AgentInvocationContext,
         role: agents::Role,
     ) -> Result<(), crate::RuntimeError> {
+        if invocation.review_basis.is_some() {
+            return self.admit_review_candidates(invocation, role).await;
+        }
         let selected = match &invocation.model_preference {
             Some(preference) => {
                 let provider = self.providers.get(&preference.profile).ok_or_else(|| {
@@ -86,12 +89,7 @@ impl RoutedModel {
                 }
             }
             None => {
-                let (_, choice) = self.resolve_binding(
-                    &invocation.run_id,
-                    role,
-                    invocation.category.as_deref(),
-                    false,
-                )?;
+                let (_, choice) = self.resolve_binding(invocation, role, false)?;
                 choice.chain.member(choice.position).target.clone()
             }
         };
@@ -107,6 +105,60 @@ impl RoutedModel {
         }
         self.report_unverified_routes(&selected, invocation);
         Ok(())
+    }
+
+    async fn admit_review_candidates(
+        &self,
+        invocation: &crate::AgentInvocationContext,
+        role: agents::Role,
+    ) -> Result<(), crate::RuntimeError> {
+        if invocation.model_preference.is_some() {
+            return Err(model_error(
+                "model preference cannot override a final-review chain",
+            ));
+        }
+        let router = self.existing_run_router(&invocation.run_id, true);
+        let (_, choice) = self.resolve_binding(invocation, role, true)?;
+        self.verify_candidates().await;
+        let mut position = choice.position;
+        let mut cycle = None;
+        loop {
+            let selected = &choice.chain.member(position).target;
+            let Some(failure) = self.route_failure(selected) else {
+                routing::pin(
+                    &mut self
+                        .affinity
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    &invocation.run_id,
+                    &choice.chain,
+                    position,
+                );
+                self.report_unverified_routes(selected, invocation);
+                return Ok(());
+            };
+            let detail = match failure {
+                RouteFailure::Unlisted(reason) | RouteFailure::Unavailable(reason) => reason,
+            };
+            let step = FallbackAttempt {
+                failed: position,
+                from: selected,
+                failure: routing::FailureKind::Other,
+                transient: false,
+                retry_after: None,
+            };
+            let Some(next) = self
+                .advance_fallback(&router, &choice.chain, &mut cycle, step, invocation, None)
+                .await
+            else {
+                return Err(self.provider_unavailable(
+                    &selected.profile,
+                    format!("final-review candidates exhausted: {detail}"),
+                    invocation,
+                ));
+            };
+            position = next;
+        }
     }
 
     fn route_failure(&self, route: &routing::ResolvedRoute) -> Option<RouteFailure> {

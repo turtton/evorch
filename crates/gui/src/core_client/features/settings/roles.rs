@@ -338,6 +338,10 @@ fn detail(
             },
             context,
         );
+        if role.key == "worker" {
+            block_title(ui, "Final-review model chain");
+            review_chain_editor(ui, &mut binding.review_models, false, context);
+        }
         if let Some(categories) = categories {
             category_overrides(ui, role, binding, categories, state, context, &mut action);
         }
@@ -672,6 +676,9 @@ fn override_summary(ui: &mut egui::Ui, binding: &CategoryBindingConfig, context:
             ui.label(muted(effort));
         }
     }
+    if let Some(entry) = binding.review_models.first() {
+        ui.label(muted(format!("final review: {}", entry.route)));
+    }
     if let Some(preset) = &binding.preset {
         ui.label(muted(format!("preset {preset}")));
     }
@@ -685,6 +692,30 @@ fn override_summary(ui: &mut egui::Ui, binding: &CategoryBindingConfig, context:
     if !tuning.is_empty() {
         ui.label(muted(tuning.join(" · ")));
     }
+}
+
+fn review_chain_editor(
+    ui: &mut egui::Ui,
+    models: &mut Vec<ChainEntryConfig>,
+    inherit: bool,
+    context: &Context,
+) {
+    chain_editor(
+        ui,
+        models,
+        &Chain {
+            name: "Final-review route",
+            routes: &context.conversation,
+            requirement: CHAT_ROUTES,
+            inherit_label: if inherit {
+                "Inherit Worker final-review chain"
+            } else {
+                "Not configured"
+            },
+            focus_head: false,
+        },
+        context,
+    );
 }
 
 /// Edits one category override in place, under its row, where it stays beside the role it
@@ -731,6 +762,10 @@ fn category_editor(
                             *action = Some(RolesAction::CreateRoute(effective.to_owned()));
                         }
                     });
+                }
+                if role.key == "worker" {
+                    ui.label(medium("Final-review model chain"));
+                    review_chain_editor(ui, &mut draft.review_models, true, context);
                 }
                 optional_text(ui, "Category preset reference", &mut draft.preset);
                 generation(ui, &mut draft.generation);

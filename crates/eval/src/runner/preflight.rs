@@ -135,16 +135,13 @@ pub(super) async fn check(
         bindings.insert(Binding::base(&role.role));
         for (_, config) in &configs {
             if let Ok(config) = config {
-                let categories = match role.role.as_str() {
-                    "worker" => Some(&config.agents.worker.categories),
-                    "reviewer" => Some(&config.agents.reviewer.categories),
-                    "roles.advisor" => Some(&config.agents.roles.advisor.categories),
-                    _ => None,
+                let categories: Vec<_> = match role.role.as_str() {
+                    "worker" => config.agents.worker.categories.keys().collect(),
+                    "reviewer" => config.agents.reviewer.categories.keys().collect(),
+                    "roles.advisor" => config.agents.roles.advisor.categories.keys().collect(),
+                    _ => Vec::new(),
                 };
-                for category in categories
-                    .into_iter()
-                    .flat_map(|categories| categories.keys())
-                {
+                for category in categories {
                     bindings.insert(Binding {
                         role: role.role.clone(),
                         category: Some(category.clone()),

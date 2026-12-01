@@ -204,6 +204,7 @@ async fn complete(model: &RoutedModel, run_id: &str) -> Result<ChatResponse, Run
     model
         .complete(
             &AgentInvocationContext {
+                review_basis: None,
                 btw: None,
                 attempts: None,
                 turn: None,

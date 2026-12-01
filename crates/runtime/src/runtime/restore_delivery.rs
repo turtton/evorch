@@ -218,6 +218,7 @@ impl AgentRuntime {
                 interactive: descriptor.interactive,
                 keep_alive: descriptor.keep_alive,
                 category: descriptor.category,
+                review_basis: descriptor.review_basis,
                 load_skills: descriptor.load_skills,
                 model_preference: descriptor.model_preference,
                 project_root: descriptor.project_root,
@@ -228,6 +229,11 @@ impl AgentRuntime {
                 self.execution_hook(HookPoint::RestoreMessagePrepared, &execution);
             }
             let scratch_key = self.restored_scratch_publication_key(recipient, parent);
+            let route_model = if config.review_basis.is_some() {
+                self.shared.model_for(&config)
+            } else {
+                Arc::clone(&self.shared.model)
+            };
             let mut intents = self
                 .shared
                 .spawn_intents
@@ -268,9 +274,7 @@ impl AgentRuntime {
             if let Some(reason) = self.continuation_refusal(recipient, runs.get(&recipient)) {
                 return Err(fail(reason));
             }
-            self.shared
-                .model
-                .restore_route_pins(&recipient.to_string(), &descriptor.route_pins);
+            route_model.restore_route_pins(&recipient.to_string(), &descriptor.route_pins);
             let execution = Self::prepare_restored_execution(recipient, parent, &intents)?;
             // The writer only upserts the already-read record; no storage read holds runs.
             let expected = restored.snapshot_revision.get().ok_or_else(|| {

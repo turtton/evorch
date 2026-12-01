@@ -90,7 +90,7 @@ impl Config {
             for (address, route) in super::agents::explicit_refs(agents) {
                 if !routing.routes.contains_key(&route) {
                     problems.push(crate::ConfigError::InvalidField {
-                        path: format!("{prefix}agents.{address}.models"),
+                        path: super::agents::chain_path(prefix, &address),
                         message: format!(
                             "unknown route `{route}`; define [[{prefix}routing.routes.{route}]]"
                         ),
@@ -229,6 +229,18 @@ pub fn chain_kind_problems(
             .into_iter()
             .map(move |address| (address, route.clone(), true))
     });
+    for category in std::iter::once(None)
+        .chain(crate::agent_categories::public_worker_categories().map(|c| Some(c.id.as_str())))
+    {
+        if let Err(crate::ConfigError::InvalidField { path, message }) =
+            agents.review_chain_overlap(category)
+        {
+            problems.push(crate::ConfigError::InvalidField {
+                path: format!("{prefix}{path}"),
+                message,
+            });
+        }
+    }
     for (address, route, implicit) in explicit.chain(implicit) {
         let Some(candidates) = routing.routes.get(&route) else {
             continue;
@@ -244,7 +256,7 @@ pub fn chain_kind_problems(
                 format!("route `{route}`")
             };
             problems.push(crate::ConfigError::InvalidField {
-                path: format!("{prefix}agents.{address}.models"),
+                path: super::agents::chain_path(prefix, &address),
                 message: format!("{source}: {problem}; {}", purpose.requirement()),
             });
         }

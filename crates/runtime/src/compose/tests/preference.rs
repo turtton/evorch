@@ -58,6 +58,7 @@ async fn preferred(
     model
         .complete(
             &AgentInvocationContext {
+                review_basis: None,
                 btw: None,
                 attempts: None,
                 turn: None,

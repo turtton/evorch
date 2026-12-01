@@ -167,6 +167,14 @@ pub struct PromptOrigin {
     pub skills: Vec<String>,
 }
 
+/// Frozen routing input for an explicitly delegated final Reviewer, not execution authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewBasis {
+    pub worker: RunId,
+    pub models: Vec<config::ChainEntryConfig>,
+}
+
 /// AgentRun の実行設定。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunConfig {
@@ -209,6 +217,9 @@ pub struct RunConfig {
     pub conversation: bool,
     /// Trusted runtime authority; not accepted by model-facing delegation tools.
     pub purpose: RunPurpose,
+    /// Set by the runtime at final-review delegation, never copied from the parent.
+    #[doc(hidden)]
+    pub review_basis: Option<ReviewBasis>,
     /// Explicit model selection for this run; absent means normal routing.
     pub model_preference: Option<crate::ModelPreference>,
     /// ユーザー入力を待ち受ける対話モードか。既定は `false` (非対話)。

@@ -3670,6 +3670,7 @@ mod sidebar_lanes;
 mod branching;
 mod composer;
 mod english_panes;
+mod eval_approvals;
 mod execution_tabs;
 mod features;
 mod launch_splash;

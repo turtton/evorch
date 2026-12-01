@@ -244,7 +244,8 @@ async fn category_explicit_output_limit_overrides_model_metadata() {
                 ..Default::default()
             },
             ..Default::default()
-        },
+        }
+        .into(),
     );
     model
         .complete(

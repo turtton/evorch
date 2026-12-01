@@ -50,8 +50,9 @@ mod projection_tests;
 /// Protect an already selected display window using contiguous, already read
 /// text on either side. Each side supplies up to the maximum credential
 /// length plus one adjacent character for boundary detection. If the left cut
-/// splits a backslash run, preserve its known parity. If the start of that
-/// run is unknown, omit the window even when its display may be harmless.
+/// splits a backslash run, preserve its parity only if its start is visible
+/// within the supplied context. Use [`project_window_with_origin`] if the
+/// first byte of the left context is known to be the start of the input.
 ///
 /// The result keeps only the interval shared by the fixed points of the
 /// window, the window with right context, and the window with both contexts.
@@ -65,12 +66,16 @@ pub fn project_window(
     display: &str,
     right: &str,
 ) -> FixedPointText {
-    project_window_with_origin(redactor, left, display, right, true)
+    match bounded_context(left, right, redactor.max_credential_len()) {
+        Some((left, right)) => project_bounded_window(left, display, right, redactor),
+        None => omit_window(redactor),
+    }
 }
 
 /// As [`project_window`], but a physical left cut may have lost the start of
 /// an initial backslash run. Such a window is always omitted rather than
 /// inferring whether the missing origin would change its safe display.
+/// Set `starts_at_origin` only when no input precedes `left`.
 pub fn project_window_with_origin(
     redactor: &SecretRedactor,
     left: &str,
@@ -79,12 +84,15 @@ pub fn project_window_with_origin(
     starts_at_origin: bool,
 ) -> FixedPointText {
     let original_left = left;
-    let Some((left, right)) = bounded_context(left, right, redactor.max_credential_len()) else {
-        return FixedPointText {
-            text: omission_text(redactor),
-            replacements: 0,
-            omitted: true,
-        };
+    let max = redactor.max_credential_len();
+    let (left, right) = match bounded_context(left, right, max) {
+        Some(context) => context,
+        None if starts_at_origin => {
+            // The run reaches the first retained byte, which is its known start.
+            let (_, end) = context_edges(left, right, max);
+            (left, &right[..end])
+        }
+        None => return omit_window(redactor),
     };
     let unknown_initial_run = !starts_at_origin
         && original_left[..original_left.len() - left.len()]
@@ -92,13 +100,17 @@ pub fn project_window_with_origin(
             .all(|byte| byte == b'\\')
         && (left.starts_with('\\') || (left.is_empty() && display.starts_with('\\')));
     if unknown_initial_run {
-        return FixedPointText {
-            text: omission_text(redactor),
-            replacements: 0,
-            omitted: true,
-        };
+        return omit_window(redactor);
     }
     project_bounded_window(left, display, right, redactor)
+}
+
+fn omit_window(redactor: &SecretRedactor) -> FixedPointText {
+    FixedPointText {
+        text: omission_text(redactor),
+        replacements: 0,
+        omitted: true,
+    }
 }
 
 fn project_bounded_window(
@@ -162,6 +174,7 @@ fn context_edges(left: &str, right: &str, max: usize) -> (usize, usize) {
     (left_edge - adjacent, right_edge + next)
 }
 
+/// Returns `None` when the left cut splits a run extending to the start of `left`.
 fn bounded_context<'a>(left: &'a str, right: &'a str, max: usize) -> Option<(&'a str, &'a str)> {
     let (mut start, end) = context_edges(left, right, max);
     let bytes = left.as_bytes();

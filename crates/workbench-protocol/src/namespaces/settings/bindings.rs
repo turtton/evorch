@@ -169,6 +169,9 @@ pub struct BindingValue {
     /// The chain, in order. Empty: not set here (the role is inherited).
     #[serde(default)]
     pub models: Vec<ChainEntry>,
+    /// Worker-only final-review candidates; an empty chain is not set here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_models: Vec<ChainEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     #[serde(default)]
@@ -179,6 +182,14 @@ impl BindingValue {
     fn validate(&self) -> Result<(), ValidationError> {
         check_count("binding.models", self.models.len(), MAX_CHAIN_ENTRIES)?;
         self.models.iter().try_for_each(ChainEntry::validate)?;
+        check_count(
+            "binding.review_models",
+            self.review_models.len(),
+            MAX_CHAIN_ENTRIES,
+        )?;
+        self.review_models
+            .iter()
+            .try_for_each(ChainEntry::validate)?;
         if let Some(preset) = &self.preset {
             check_line("binding.preset", preset, MAX_REFERENCE, false)?;
         }

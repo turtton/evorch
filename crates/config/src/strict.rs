@@ -202,6 +202,14 @@ const EVAL_BUDGET_KEYS: &[&str] = &[
     "max_elapsed_secs",
 ];
 const EVAL_BINDINGS: &[&str] = &["user_simulator", "judge"];
+const WORKER_BINDING_KEYS: &[&str] = &[
+    "models",
+    "review_models",
+    "preset",
+    "generation",
+    "categories",
+];
+const WORKER_CATEGORY_KEYS: &[&str] = &["models", "review_models", "preset", "generation"];
 const ROLE_BINDING_KEYS: &[&str] = &["models", "preset", "generation", "categories"];
 const CATEGORY_BINDING_KEYS: &[&str] = &["models", "preset", "generation"];
 const GENERATION_KEYS: &[&str] = &["temperature", "max_tokens"];
@@ -401,7 +409,7 @@ fn validate_eval(root: &toml::value::Table) -> Result<(), ConfigError> {
         };
         let path = format!("eval.{name}");
         check_keys(binding, &path, CATEGORY_BINDING_KEYS)?;
-        validate_chain_entries(binding, &path)?;
+        validate_chain_entries(binding, &path, "models")?;
         if let Some(generation) = binding.get("generation").and_then(toml::Value::as_table) {
             check_keys(generation, &format!("{path}.generation"), GENERATION_KEYS)?;
         }
@@ -623,7 +631,7 @@ fn strip_eval(eval: &mut toml::value::Table, ignored: &mut Vec<String>) {
         };
         let path = format!("eval.{name}");
         retain_known(binding, &path, CATEGORY_BINDING_KEYS, ignored);
-        strip_chain_entries(binding, &path, ignored);
+        strip_chain_entries(binding, &path, "models", ignored);
         if let Some(generation) = binding
             .get_mut("generation")
             .and_then(toml::Value::as_table_mut)
@@ -705,8 +713,21 @@ fn strip_role_binding(value: &mut toml::Value, path: &str, role: &str, ignored: 
     let Some(binding) = value.as_table_mut() else {
         return;
     };
-    retain_known(binding, path, ROLE_BINDING_KEYS, ignored);
-    strip_chain_entries(binding, path, ignored);
+    let worker = role == "worker";
+    retain_known(
+        binding,
+        path,
+        if worker {
+            WORKER_BINDING_KEYS
+        } else {
+            ROLE_BINDING_KEYS
+        },
+        ignored,
+    );
+    strip_chain_entries(binding, path, "models", ignored);
+    if worker {
+        strip_chain_entries(binding, path, "review_models", ignored);
+    }
     if let Some(generation) = binding
         .get_mut("generation")
         .and_then(toml::Value::as_table_mut)
@@ -733,8 +754,21 @@ fn strip_role_binding(value: &mut toml::Value, path: &str, role: &str, ignored: 
                 continue;
             };
             let category_path = format!("{categories_path}.{name}");
-            retain_known(category, &category_path, CATEGORY_BINDING_KEYS, ignored);
-            strip_chain_entries(category, &category_path, ignored);
+            let review = worker && crate::agent_categories::is_public_worker_category(name);
+            retain_known(
+                category,
+                &category_path,
+                if review {
+                    WORKER_CATEGORY_KEYS
+                } else {
+                    CATEGORY_BINDING_KEYS
+                },
+                ignored,
+            );
+            strip_chain_entries(category, &category_path, "models", ignored);
+            if review {
+                strip_chain_entries(category, &category_path, "review_models", ignored);
+            }
             if let Some(generation) = category
                 .get_mut("generation")
                 .and_then(toml::Value::as_table_mut)
@@ -750,18 +784,20 @@ fn strip_role_binding(value: &mut toml::Value, path: &str, role: &str, ignored: 
     }
 }
 
-fn strip_chain_entries(binding: &mut toml::value::Table, path: &str, ignored: &mut Vec<String>) {
-    let Some(models) = binding
-        .get_mut("models")
-        .and_then(toml::Value::as_array_mut)
-    else {
+fn strip_chain_entries(
+    binding: &mut toml::value::Table,
+    path: &str,
+    key: &str,
+    ignored: &mut Vec<String>,
+) {
+    let Some(models) = binding.get_mut(key).and_then(toml::Value::as_array_mut) else {
         return;
     };
     for (index, entry) in models.iter_mut().enumerate() {
         if let Some(entry) = entry.as_table_mut() {
             retain_known(
                 entry,
-                &format!("{path}.models[{index}]"),
+                &format!("{path}.{key}[{index}]"),
                 CHAIN_ENTRY_KEYS,
                 ignored,
             );
@@ -769,13 +805,17 @@ fn strip_chain_entries(binding: &mut toml::value::Table, path: &str, ignored: &m
     }
 }
 
-fn validate_chain_entries(binding: &toml::value::Table, path: &str) -> Result<(), ConfigError> {
-    let Some(models) = binding.get("models").and_then(toml::Value::as_array) else {
+fn validate_chain_entries(
+    binding: &toml::value::Table,
+    path: &str,
+    key: &str,
+) -> Result<(), ConfigError> {
+    let Some(models) = binding.get(key).and_then(toml::Value::as_array) else {
         return Ok(());
     };
     for (index, entry) in models.iter().enumerate() {
         if let Some(entry) = entry.as_table() {
-            check_keys(entry, &format!("{path}.models[{index}]"), CHAIN_ENTRY_KEYS)?;
+            check_keys(entry, &format!("{path}.{key}[{index}]"), CHAIN_ENTRY_KEYS)?;
         }
     }
     Ok(())
@@ -1032,8 +1072,20 @@ fn validate_role_bindings(
             validate_role_bindings(binding, &role_path, agents_path)?;
             continue;
         }
-        check_keys(binding, &role_path, ROLE_BINDING_KEYS)?;
-        validate_chain_entries(binding, &role_path)?;
+        let worker = prefix == agents_path && role == "worker";
+        check_keys(
+            binding,
+            &role_path,
+            if worker {
+                WORKER_BINDING_KEYS
+            } else {
+                ROLE_BINDING_KEYS
+            },
+        )?;
+        validate_chain_entries(binding, &role_path, "models")?;
+        if worker {
+            validate_chain_entries(binding, &role_path, "review_models")?;
+        }
         if let Some(generation) = binding.get("generation").and_then(toml::Value::as_table) {
             check_keys(
                 generation,
@@ -1085,8 +1137,21 @@ fn validate_role_categories(
         let Some(category_binding) = value.as_table() else {
             continue;
         };
-        check_keys(category_binding, &category_path, CATEGORY_BINDING_KEYS)?;
-        validate_chain_entries(category_binding, &category_path)?;
+        let review =
+            role == "worker" && crate::agent_categories::is_public_worker_category(category);
+        check_keys(
+            category_binding,
+            &category_path,
+            if review {
+                WORKER_CATEGORY_KEYS
+            } else {
+                CATEGORY_BINDING_KEYS
+            },
+        )?;
+        validate_chain_entries(category_binding, &category_path, "models")?;
+        if review {
+            validate_chain_entries(category_binding, &category_path, "review_models")?;
+        }
         if let Some(generation) = category_binding
             .get("generation")
             .and_then(toml::Value::as_table)

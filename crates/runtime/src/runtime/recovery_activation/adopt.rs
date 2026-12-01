@@ -90,6 +90,7 @@ impl AgentRuntime {
                     &crate::AgentInvocationContext {
                         run_id: source.record.run_id.to_string(),
                         category: config.category.clone(),
+                        review_basis: config.review_basis.clone(),
                         model_preference: source
                             .record
                             .recipe

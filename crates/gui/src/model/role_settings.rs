@@ -39,6 +39,7 @@ pub struct Generation {
 pub struct Binding {
     /// The chain; empty means inherited.
     pub models: Vec<ChainEntry>,
+    pub review_models: Vec<ChainEntry>,
     pub preset: Option<String>,
     pub generation: Generation,
 }
@@ -58,6 +59,14 @@ impl Binding {
                     reasoning_effort: entry.reasoning_effort.clone(),
                 })
                 .collect(),
+            review_models: value
+                .review_models
+                .iter()
+                .map(|entry| ChainEntry {
+                    route: entry.route.clone(),
+                    reasoning_effort: entry.reasoning_effort.clone(),
+                })
+                .collect(),
             preset: value.preset.clone(),
             generation: Generation {
                 temperature: value.generation.temperature_value().ok().flatten(),
@@ -70,6 +79,14 @@ impl Binding {
         BindingValue {
             models: self
                 .models
+                .iter()
+                .map(|entry| WireChainEntry {
+                    route: entry.route.clone(),
+                    reasoning_effort: entry.reasoning_effort.clone(),
+                })
+                .collect(),
+            review_models: self
+                .review_models
                 .iter()
                 .map(|entry| WireChainEntry {
                     route: entry.route.clone(),
@@ -139,6 +156,12 @@ impl Agents {
                     .iter()
                     .map(|entry| (address.clone(), entry.route.clone())),
             );
+            refs.extend(
+                binding
+                    .review_models
+                    .iter()
+                    .map(|e| (format!("{address}.review_models"), e.route.clone())),
+            );
         }
         for (address, categories) in &self.categories {
             for (category, binding) in categories {
@@ -146,6 +169,12 @@ impl Agents {
                     (
                         format!("{address}.categories.{category}"),
                         entry.route.clone(),
+                    )
+                }));
+                refs.extend(binding.review_models.iter().map(|e| {
+                    (
+                        format!("{address}.categories.{category}.review_models"),
+                        e.route.clone(),
                     )
                 }));
             }
@@ -165,7 +194,7 @@ impl Agents {
         }
         let categories = self.categories.values_mut().flat_map(BTreeMap::values_mut);
         for binding in self.roles.values_mut().chain(categories) {
-            for entry in &mut binding.models {
+            for entry in binding.models.iter_mut().chain(&mut binding.review_models) {
                 if let Some(name) = renames.get(&entry.route) {
                     entry.route.clone_from(name);
                 }
@@ -419,11 +448,22 @@ impl RoleSettingsModel {
     pub fn validate_role(&self, role: &RoleInfo) -> Result<(), String> {
         let (binding, categories) = parts(&self.agents, role.address);
         validate_chain(&format!("agents.{}.models", role.address), &binding.models)?;
+        validate_chain(
+            &format!("agents.{}.review_models", role.address),
+            &binding.review_models,
+        )?;
         validate_generation(&binding.generation, role.address)?;
         for (category, binding) in categories.into_iter().flatten() {
             validate_chain(
                 &format!("agents.{}.categories.{category}.models", role.key),
                 &binding.models,
+            )?;
+            validate_chain(
+                &format!(
+                    "agents.{}.categories.{category}.review_models",
+                    role.address
+                ),
+                &binding.review_models,
             )?;
             validate_generation(
                 &binding.generation,
@@ -591,6 +631,7 @@ pub const ROLES: [RoleInfo; 11] = [
 ];
 
 static NO_BINDING: Binding = Binding {
+    review_models: Vec::new(),
     models: Vec::new(),
     preset: None,
     generation: Generation {
