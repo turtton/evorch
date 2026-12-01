@@ -130,8 +130,11 @@ pub(super) enum HistoryArrival {
     Settled,
 }
 
-/// Whether a replacement transcript can take over. Only drawable rows count;
-/// a commit delivered with the snapshot can show before the first page.
+/// Whether a replacement transcript can take over: the selected thread's newest page has
+/// been read in the new projection. A commit delivered with the snapshot (or after it) is
+/// not that: it puts a row in the history while the rows before it are still on their
+/// way, so showing it alone would be a transcript that never existed. Only drawable rows
+/// count once the page is in.
 pub(super) fn history_arrival(cache: &Cache, thread: &ThreadId) -> HistoryArrival {
     use branching::{Inheritance, Pull};
     let id = thread.as_str();
@@ -141,13 +144,13 @@ pub(super) fn history_arrival(cache: &Cache, thread: &ThreadId) -> HistoryArriva
     {
         return HistoryArrival::Settled;
     }
-    let inherited = branching::inheritance(cache, thread);
-    if rows_match(cache, thread, &inherited, can_replace_held_row) || cache.older_read_failed(id) {
-        return HistoryArrival::Settled;
-    }
     if !cache.older.contains_key(id) {
         // The selected thread's first page has its own loader.
         return HistoryArrival::Reading(None);
+    }
+    let inherited = branching::inheritance(cache, thread);
+    if rows_match(cache, thread, &inherited, can_replace_held_row) || cache.older_read_failed(id) {
+        return HistoryArrival::Settled;
     }
     let top = match inherited {
         Inheritance::Reading(pull) => return HistoryArrival::Reading(pull),

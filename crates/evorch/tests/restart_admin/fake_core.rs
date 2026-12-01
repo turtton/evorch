@@ -50,6 +50,40 @@ pub struct Seen {
     pub body: RequestBody,
 }
 
+/// A page query the core was asked to hold back.
+#[derive(Clone, Debug)]
+pub struct ParkedPage {
+    pub conn: usize,
+    pub request_id: workbench_protocol::ids::RequestId,
+    pub query: workbench_protocol::queries::ReadSnapshot,
+}
+
+/// The thread a snapshot page of this fake carries: named by the cut (the subscribe it
+/// answers), the page and the place on it, so a reader can tell which cut an item is of.
+pub fn snapshot_thread(
+    snapshot: &str,
+    page: usize,
+    item: usize,
+) -> workbench_protocol::views::ThreadSummary {
+    use workbench_protocol::{
+        ids::{ProjectId, ThreadId},
+        views::{ThreadState, ThreadSummary},
+        wire::UnixMillis,
+    };
+    ThreadSummary {
+        id: ThreadId::new(format!("{snapshot}-p{page}-i{item}")).unwrap(),
+        project: ProjectId::new("p").unwrap(),
+        title: "t".into(),
+        state: ThreadState::Idle,
+        lead_thread: None,
+        branch_origin: None,
+        lane: false,
+        plan_progress: None,
+        revision: Revision(1),
+        updated_at: UnixMillis(0),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum OnRequest {
     /// Accept the restart: a pending receipt.
@@ -82,6 +116,27 @@ pub struct State {
     /// Offer a second snapshot page that is never answered, so that the snapshot
     /// stays unread while the core says something else.
     pub hold_snapshot_page: bool,
+    /// Pages after the initial one that the snapshot of every subscription has; each is
+    /// answered with [`State::items_per_page`] threads.
+    pub snapshot_continuations: usize,
+    /// A snapshot of this many threads and runs, paged by the limit each query asks for
+    /// (the subscribe returns the first 50), instead of the fixed pages above.
+    pub sized_snapshot: Option<(usize, usize)>,
+    /// Answer a committed-history read with one message.
+    pub answer_history: bool,
+    pub items_per_page: usize,
+    /// Park the page queries instead of answering them; [`FakeCore::release_snapshot_pages`]
+    /// answers every parked one, late, as the core of the cut it was asked for would.
+    pub park_snapshot_pages: bool,
+    pub parked_pages: Vec<ParkedPage>,
+    /// Refuse this many page queries as stale (`ResyncRequired`).
+    pub refuse_snapshot_pages: usize,
+    /// The sequence of the cut every snapshot is taken at.
+    pub snapshot_sequence: u64,
+    /// The subscription each subscribe started, by connection.
+    pub started: Vec<(usize, SubscriptionId)>,
+    /// Handshakes accepted: one per connection a client made.
+    pub handshakes: usize,
     /// Read operation queries but never answer them.
     pub hold_operation_status: bool,
     pub blockers: Option<ShellBlockers>,
@@ -164,6 +219,16 @@ impl FakeCore {
                 fail_subscribes: 0,
                 reject_handshake: false,
                 hold_snapshot_page: false,
+                snapshot_continuations: 0,
+                sized_snapshot: None,
+                answer_history: false,
+                items_per_page: 0,
+                park_snapshot_pages: false,
+                parked_pages: Vec::new(),
+                refuse_snapshot_pages: 0,
+                snapshot_sequence: 1,
+                started: Vec::new(),
+                handshakes: 0,
                 hold_operation_status: false,
                 blockers: None,
                 quarantine: None,
@@ -269,21 +334,42 @@ impl FakeCore {
 
     /// Push an event to every live subscription.
     pub fn push(&self, event: UiEvent) {
+        let sequence = {
+            let mut s = self.shared.sequence.lock().unwrap();
+            *s += 1;
+            *s
+        };
+        self.push_at(sequence, event);
+    }
+
+    /// Push an event to every live subscription at this sequence of the core's epoch.
+    pub fn push_at(&self, sequence: u64, event: UiEvent) {
         let subs = self.shared.subscription_ids.lock().unwrap().clone();
         let connections = self.shared.connections.lock().unwrap();
         for (conn, tx, _) in connections.iter() {
             for subscription_id in subs.get(conn).into_iter().flatten() {
-                let sequence = {
-                    let mut s = self.shared.sequence.lock().unwrap();
-                    *s += 1;
-                    *s
-                };
                 let frame = ServerFrame::Event(Box::new(EventEnvelope {
                     subscription_id: subscription_id.clone(),
                     cursor: cursor(self.epoch, sequence),
                     caused_by_request_id: None,
                     event: event.clone(),
                 }));
+                let _ = tx.send(encode_frame(&frame, u32::MAX).unwrap());
+            }
+        }
+    }
+
+    /// Answer every page query that was parked, in the order they came.
+    pub fn release_snapshot_pages(&self) {
+        let parked = std::mem::take(&mut self.state().parked_pages);
+        let connections = self.shared.connections.lock().unwrap();
+        for page in parked {
+            let result = snapshot_page(self.epoch, &self.state(), &page.query);
+            let frame = ServerFrame::Reply(ReplyEnvelope {
+                request_id: page.request_id,
+                result,
+            });
+            if let Some((_, tx, _)) = connections.iter().find(|(conn, ..)| *conn == page.conn) {
                 let _ = tx.send(encode_frame(&frame, u32::MAX).unwrap());
             }
         }
@@ -387,6 +473,104 @@ fn lifecycle_reply(reply: LifecycleReply) -> ReplyResult {
     ReplyResult::Success(ReplyPayload::Query(QueryReply::Lifecycle(reply)))
 }
 
+/// The `index`th item of a sized snapshot: the threads first, then the runs.
+pub fn sized_item(
+    snapshot: &str,
+    index: usize,
+    threads: usize,
+) -> workbench_protocol::events::SnapshotItem {
+    use workbench_protocol::events::SnapshotItem;
+    if index < threads {
+        return SnapshotItem::Thread(snapshot_thread(snapshot, 0, index));
+    }
+    SnapshotItem::Run(
+        serde_json::from_value(serde_json::json!({
+            "id": format!("{snapshot}-r{index}"),
+            "thread": format!("{snapshot}-p0-i{}", index % threads.max(1)),
+            "role": "worker",
+            "phase": "done",
+            "revision": "1",
+        }))
+        .unwrap(),
+    )
+}
+
+/// The page of a sized snapshot that starts after `offset` items, `limit` at most.
+pub fn sized_page(
+    snapshot: &str,
+    sized: (usize, usize),
+    offset: usize,
+    limit: usize,
+) -> workbench_protocol::views::Page<workbench_protocol::events::SnapshotItem> {
+    let total = sized.0 + sized.1;
+    let end = (offset + limit).min(total);
+    workbench_protocol::views::Page {
+        items: (offset..end)
+            .map(|index| sized_item(snapshot, index, sized.0))
+            .collect(),
+        next_cursor: (end < total)
+            .then(|| workbench_protocol::ids::PageCursor::new(format!("off-{end}")).unwrap()),
+        snapshot_revision: Revision(0),
+    }
+}
+
+fn snapshot_name(ordinal: usize) -> String {
+    format!("snap-{ordinal}")
+}
+
+/// The page a snapshot query asks for: `page-N` of the cut it names.
+fn snapshot_page(
+    epoch: u64,
+    state: &State,
+    query: &workbench_protocol::queries::ReadSnapshot,
+) -> ReplyResult {
+    use workbench_protocol::{events::SnapshotItem, queries::SnapshotPage, views::Page};
+    if let Some(sized) = state.sized_snapshot {
+        let offset = query
+            .page
+            .cursor
+            .as_ref()
+            .and_then(|cursor| cursor.as_str().strip_prefix("off-"))
+            .and_then(|number| number.parse::<usize>().ok())
+            .unwrap_or(0);
+        return ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+            workbench_protocol::namespaces::ProjectionReply::Snapshot(SnapshotPage {
+                snapshot_id: query.snapshot_id.clone(),
+                high_water: cursor(epoch, state.snapshot_sequence),
+                page: sized_page(
+                    query.snapshot_id.as_str(),
+                    sized,
+                    offset,
+                    query.page.limit as usize,
+                ),
+            }),
+        )));
+    }
+    let page = query
+        .page
+        .cursor
+        .as_ref()
+        .and_then(|cursor| cursor.as_str().strip_prefix("page-"))
+        .and_then(|number| number.parse::<usize>().ok())
+        .unwrap_or(1);
+    let snapshot = query.snapshot_id.as_str();
+    ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+        workbench_protocol::namespaces::ProjectionReply::Snapshot(SnapshotPage {
+            snapshot_id: query.snapshot_id.clone(),
+            high_water: cursor(epoch, state.snapshot_sequence),
+            page: Page {
+                items: (0..state.items_per_page)
+                    .map(|item| SnapshotItem::Thread(snapshot_thread(snapshot, page, item)))
+                    .collect(),
+                next_cursor: (page < state.snapshot_continuations).then(|| {
+                    workbench_protocol::ids::PageCursor::new(format!("page-{}", page + 1)).unwrap()
+                }),
+                snapshot_revision: Revision(0),
+            },
+        }),
+    )))
+}
+
 enum Reaction {
     Reply(ReplyResult),
     Close,
@@ -413,6 +597,29 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
         RequestBody::Query(Query::Projection(
             workbench_protocol::namespaces::projection::ProjectionQuery::ReadSnapshot(_),
         )) if state.hold_snapshot_page => Reaction::Silent,
+        RequestBody::Query(Query::Projection(
+            workbench_protocol::namespaces::projection::ProjectionQuery::ReadSnapshot(query),
+        )) if state.park_snapshot_pages => {
+            state.parked_pages.push(ParkedPage {
+                conn,
+                request_id: request.request_id.clone(),
+                query: query.clone(),
+            });
+            Reaction::Silent
+        }
+        RequestBody::Query(Query::Projection(
+            workbench_protocol::namespaces::projection::ProjectionQuery::ReadSnapshot(_),
+        )) if state.refuse_snapshot_pages > 0 => {
+            state.refuse_snapshot_pages -= 1;
+            Reaction::Reply(ReplyResult::Error(WorkbenchError::new(
+                ErrorCode::ResyncRequired,
+                "snapshot expired or its epoch changed",
+                RetryAdvice::AfterResync,
+            )))
+        }
+        RequestBody::Query(Query::Projection(
+            workbench_protocol::namespaces::projection::ProjectionQuery::ReadSnapshot(query),
+        )) => Reaction::Reply(snapshot_page(shared.epoch, &state, query)),
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::OperationStatus { .. }))
             if state.hold_operation_status =>
         {
@@ -431,19 +638,54 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 SubscriptionId::new(format!("s{conn}-{}", ids.entry(conn).or_default().len()))
                     .unwrap();
             ids.entry(conn).or_default().push(sid.clone());
+            state.started.push((conn, sid.clone()));
+            let continues = state.hold_snapshot_page || state.snapshot_continuations > 0;
+            let snapshot = snapshot_name(state.subscribes.len());
             Reaction::Reply(ReplyResult::Success(ReplyPayload::SubscriptionStarted(
                 SubscriptionStarted {
                     subscription_id: sid,
-                    snapshot_id: (!replay).then(|| SnapshotId::new("snap").unwrap()),
-                    high_water: cursor(shared.epoch, 1),
-                    initial_page: (!replay).then(|| workbench_protocol::views::Page {
-                        items: vec![],
-                        next_cursor: state
-                            .hold_snapshot_page
-                            .then(|| workbench_protocol::ids::PageCursor::new("page-2").unwrap()),
-                        snapshot_revision: Revision(0),
+                    snapshot_id: (!replay).then(|| SnapshotId::new(snapshot.as_str()).unwrap()),
+                    high_water: cursor(shared.epoch, state.snapshot_sequence),
+                    initial_page: (!replay).then(|| match state.sized_snapshot {
+                        Some(sized) => sized_page(&snapshot, sized, 0, 50),
+                        None => workbench_protocol::views::Page {
+                            items: (0..state.items_per_page)
+                                .map(|item| {
+                                    workbench_protocol::events::SnapshotItem::Thread(
+                                        snapshot_thread(&snapshot, 0, item),
+                                    )
+                                })
+                                .collect(),
+                            next_cursor: continues.then(|| {
+                                workbench_protocol::ids::PageCursor::new("page-1").unwrap()
+                            }),
+                            snapshot_revision: Revision(0),
+                        },
                     }),
                 },
+            )))
+        }
+        RequestBody::Query(Query::Conversation(
+            workbench_protocol::namespaces::ConversationQuery::ReadCommittedHistory(read),
+        )) if state.answer_history => {
+            let message = serde_json::from_value(serde_json::json!({
+                "thread": read.thread.as_str(),
+                "run": "run-1",
+                "index": "1",
+                "role": "assistant",
+                "content": {"type": "inline", "payload": {"text": "the newest reply"}},
+            }))
+            .unwrap();
+            Reaction::Reply(ReplyResult::Success(ReplyPayload::Query(
+                QueryReply::Conversation(
+                    workbench_protocol::namespaces::ConversationReply::CommittedHistory(
+                        workbench_protocol::views::Page {
+                            items: vec![message],
+                            next_cursor: None,
+                            snapshot_revision: Revision(0),
+                        },
+                    ),
+                ),
             )))
         }
         RequestBody::Control(Control::Unsubscribe { subscription_id }) => {
@@ -614,6 +856,7 @@ async fn serve(
                         } else { HandshakeReply::Accepted(hello(&shared)) };
                         let reply = encode_frame(&reply, u32::MAX).unwrap();
                         if write.write_all(&reply).await.is_err() { return }
+                        shared.state.lock().unwrap().handshakes += 1;
                         accepted = true;
                         continue;
                     }
