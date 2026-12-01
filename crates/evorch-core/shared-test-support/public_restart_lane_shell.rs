@@ -39,7 +39,7 @@ pub(super) fn scripts(env: &IsolatedEnv, gate: &ResponseGate) -> Vec<ScriptedRes
     ]
 }
 
-pub(super) fn trust(env: &IsolatedEnv) {
+pub(crate) fn trust(env: &IsolatedEnv) {
     let path = env.config_dir().join("sidebar.json");
     let mut sidebar: workspace_state::SidebarState =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

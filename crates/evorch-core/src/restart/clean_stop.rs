@@ -1,5 +1,4 @@
-//! Linux clean stop engine. The serve loop, signal reader and cold startup do
-//! not call this module yet.
+//! Linux clean stop engine, owned by the lifecycle after accepting a stop.
 use super::*;
 use runtime::quiesce::CleanStopAttempt;
 use std::time::Duration;
@@ -21,6 +20,7 @@ pub(crate) type CleanStopRecipes =
 pub enum CleanStopOrigin {
     Internal,
     Signal,
+    SignalReaderFailed,
 }
 
 #[derive(Clone)]
@@ -96,6 +96,16 @@ impl CleanStop {
     }
 
     fn stage(&self, progress: CleanStopProgress) {
+        let stage = match progress {
+            CleanStopProgress::NaturalWait => "natural",
+            CleanStopProgress::Interrupted => "interrupt",
+            CleanStopProgress::Reaping => "reap",
+            CleanStopProgress::Storage => "storage",
+            CleanStopProgress::Sealed { .. } => "sealed",
+            CleanStopProgress::Unsealed { .. } => "unsealed",
+            CleanStopProgress::Unconfirmed { .. } => "unconfirmed",
+        };
+        tracing::info!(target: "clean_stop", stage, elapsed_ms = self.operation.accepted.elapsed().as_millis() as u64);
         self.operation.phase.send_replace(progress);
     }
 }
@@ -112,14 +122,17 @@ impl RestartCoordinator {
         host: &mut BootstrappedHost,
         origin: CleanStopOrigin,
         signals: u64,
-        metadata: RestartMetadata,
+        metadata: Result<RestartMetadata, String>,
         source: CleanStopRecipes,
     ) -> Result<CleanStop, String> {
         let accepted = Instant::now();
-        if (origin == CleanStopOrigin::Internal) != (signals == 0) {
+        if (origin == CleanStopOrigin::Signal) != (signals > 0) {
             return Err("clean stop origin did not match actual signal receipt".into());
         }
-        if metadata.purpose != RestartPurpose::CleanStop {
+        if metadata
+            .as_ref()
+            .is_ok_and(|m| m.purpose != RestartPurpose::CleanStop)
+        {
             return Err("clean stop cannot use planned restart metadata".into());
         }
         if let Some(operation) = &self.0.state.lock().unwrap().clean_stop {
@@ -164,6 +177,7 @@ impl RestartCoordinator {
             self.publish(&mut state, RestartPhase::ShuttingDown);
             (operation, prior)
         };
+        operation.stage(CleanStopProgress::NaturalWait);
         let mut exit = host.take_clean_stop_exit(&self.0.gate)?;
         let core = self.clone();
         let owner = operation.clone();
@@ -220,7 +234,7 @@ struct Finalizer {
     core: RestartCoordinator,
     owner: CleanStop,
     attempt: CleanStopAttempt,
-    metadata: RestartMetadata,
+    metadata: Result<RestartMetadata, String>,
     source: CleanStopRecipes,
     storage: storage::StorageConfig,
     exit: CleanStopExit,
@@ -229,7 +243,7 @@ struct Finalizer {
 }
 
 impl Finalizer {
-    async fn natural_wait(&mut self) {
+    async fn natural_wait(&mut self) -> &'static str {
         let mut stop = self.owner.operation.end_natural.subscribe();
         let mut runtime = self.core.0.runtime.subscribe_restart_state();
         let natural = tokio::time::sleep_until(self.owner.operation.accepted + NATURAL_WAIT);
@@ -239,14 +253,15 @@ impl Finalizer {
                 self.core.0.runtime.clean_stop_safe_points(&self.attempt),
                 Ok(false)
             ) {
-                return;
+                return "checkpoint";
             }
             tokio::select! {
-                _ = &mut natural => return,
+                _ = &mut natural => return "deadline",
                 _ = stop.changed() => {},
                 _ = runtime.changed() => {},
             }
         }
+        "signal"
     }
 
     async fn run(mut self) {
@@ -259,7 +274,12 @@ impl Finalizer {
                 commit.abandon();
             }
         });
-        self.natural_wait().await;
+        let trigger = if self.metadata.is_ok() {
+            self.natural_wait().await
+        } else {
+            "unavailable"
+        };
+        tracing::info!(target: "clean_stop", trigger, "clean stop natural wait ended");
         let runtime = self.core.0.runtime.clone();
         let interrupted = runtime
             .interrupt_clean_stop(&self.attempt, deadline)
@@ -277,6 +297,7 @@ impl Finalizer {
         let prepared = async {
             interrupted?;
             drain?;
+            let metadata = self.metadata.clone()?;
             let invocations = self.invocations.clone();
             let excluded_cli =
                 tokio::task::spawn_blocking(move || invocations.settle_for_clean_stop())
@@ -305,8 +326,7 @@ impl Finalizer {
             .map_err(|_| "clean stop preparation expired".to_string())??;
             self.core.0.gate.close_clean_capture_ingress();
             self.core.0.gate.drained().await;
-            let recipes = (&mut self.source).await?;
-            Ok::<_, String>((capture, recipes, excluded_cli))
+            Ok::<_, String>((capture, excluded_cli, metadata))
         }
         .await;
         self.core.0.gate.close_clean_capture_ingress();
@@ -318,13 +338,22 @@ impl Finalizer {
             self.core.0.preparing.evaluations.shutdown(),
             self.core.0.gate.drained()
         );
-        let prepared = prepared.and_then(|capture| {
+        let prepared = async {
+            let (capture, excluded_cli, metadata) = prepared?;
             retired?;
             reaped?;
             joined.map_err(text)?;
             evaluated.map_err(text)?;
-            Ok(capture)
-        });
+            // An interrupted model can still be finalizing a snapshot at the
+            // cut. The frozen acknowledgement decides eligibility; only read
+            // authoritative recipes after those last dispatch tails have joined.
+            if Instant::now() >= deadline {
+                return Err("clean stop recipe observation expired".into());
+            }
+            let recipes = (&mut self.source).await?;
+            Ok::<_, String>((capture, recipes, excluded_cli, metadata))
+        }
+        .await;
 
         let writer = self.exit.writer();
         let prior_aborted = if let Some(prior) = self.prior {
@@ -337,10 +366,8 @@ impl Finalizer {
         } else {
             Ok(())
         };
-        let pending_metadata = self.metadata.clone();
-        let metadata = pending_metadata.clone();
         let captured = match prepared.and_then(|capture| prior_aborted.map(|()| capture)) {
-            Ok((capture, recipes, excluded_cli)) if Instant::now() < deadline => {
+            Ok((capture, recipes, excluded_cli, metadata)) if Instant::now() < deadline => {
                 attempted_create = true;
                 let writer = writer.clone();
                 tokio::task::spawn_blocking(move || {
@@ -391,7 +418,10 @@ impl Finalizer {
         };
         expiration.abort();
         let _ = expiration.await;
-        if attempted_create && let CleanStopProgress::Unsealed { id, reason } = &mut outcome {
+        if attempted_create
+            && let Ok(pending_metadata) = self.metadata.clone()
+            && let CleanStopProgress::Unsealed { id, reason } = &mut outcome
+        {
             commit.abandon();
             let writer = self.exit.writer();
             let storage = self.storage.clone();

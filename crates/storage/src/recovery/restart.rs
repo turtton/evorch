@@ -182,6 +182,13 @@ pub enum RestartMutation {
         run_id: String,
         incarnation: String,
     },
+    ConsumeColdTools {
+        run_id: String,
+        incarnation: String,
+        boot: clean_stop::ColdBoot,
+        seal_revision: u64,
+        seal_digest: String,
+    },
     BootProgress(handoff::RestartBootProgress),
     Commit,
     Arm {
@@ -526,7 +533,22 @@ pub(super) fn mutate(
         RestartMutation::ConsumeTools {
             run_id,
             incarnation,
-        } => tools::consume(conn, &tx, &run_id, &incarnation)?,
+        } => {
+            if tx.metadata.planned_target().is_none() || tx.ready_at_ms.is_none() {
+                return Err(invalid("planned tool boundary before Ready"));
+            }
+            tools::consume(conn, &tx, &run_id, &incarnation)?;
+        }
+        RestartMutation::ConsumeColdTools {
+            run_id,
+            incarnation,
+            boot,
+            seal_revision,
+            seal_digest,
+        } => {
+            clean_stop::validate_adopted(conn, &tx, &boot, seal_revision, &seal_digest, false)?;
+            tools::consume(conn, &tx, &run_id, &incarnation)?;
+        }
         RestartMutation::BootProgress(progress) => {
             handoff::save_boot_progress(conn, &tx, &progress)?
         }

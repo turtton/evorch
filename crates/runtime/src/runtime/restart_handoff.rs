@@ -787,16 +787,22 @@ impl AgentRuntime {
             return Ok(None);
         }
         let tx = self.read_adopted_recovery(false)?;
+        let mutation = match self.shared.cold_adoption.get() {
+            Some(cold) => RestartMutation::ConsumeColdTools {
+                run_id: evidence.run_id,
+                incarnation: evidence.incarnation,
+                boot: cold.boot.storage_evidence().clone(),
+                seal_revision: cold.seal.revision(),
+                seal_digest: cold.seal.digest().into(),
+            },
+            None => RestartMutation::ConsumeTools {
+                run_id: evidence.run_id,
+                incarnation: evidence.incarnation,
+            },
+        };
         store
             .handle
-            .mutate_restart(
-                id,
-                Some(tx.revision),
-                RestartMutation::ConsumeTools {
-                    run_id: evidence.run_id,
-                    incarnation: evidence.incarnation,
-                },
-            )
+            .mutate_restart(id, Some(tx.revision), mutation)
             .map_err(error)?;
         Ok(Some(PlannedToolSchemaBoundary { old, new }))
     }

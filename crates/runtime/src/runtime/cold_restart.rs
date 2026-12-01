@@ -232,7 +232,7 @@ impl AgentRuntime {
 
     /// A cold proof authorizes only its own transaction and pending component,
     /// never another manifest in this database or a separate startup scan.
-    pub(super) fn require_recovery_manifest(&self, manifest: &str) -> Result<(), RuntimeError> {
+    pub fn require_recovery_manifest(&self, manifest: &str) -> Result<(), RuntimeError> {
         if self.shared.cold_adoption.get().is_none() {
             return self.require_planned_manifest(manifest);
         }

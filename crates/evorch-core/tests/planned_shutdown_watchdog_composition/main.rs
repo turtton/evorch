@@ -1,6 +1,8 @@
 //! Single-thread raw-handoff composition. Only this test target owns fixture
 //! argv; the feature-free product has no clock/fault injection interface.
 #[cfg(target_os = "linux")]
+mod clean_stop;
+#[cfg(target_os = "linux")]
 mod composition;
 #[cfg(target_os = "linux")]
 mod parent;
@@ -18,6 +20,8 @@ const CELLS: &[&str] = &[
     "product_exec",
     "product_planned_idle",
     "product_after_expiry",
+    clean_stop::SIGNAL,
+    clean_stop::EXPIRE,
 ];
 
 #[cfg(target_os = "linux")]
@@ -41,6 +45,10 @@ fn run() -> Result<(), workbench_host::bootstrap::BootstrapError> {
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--watchdog-child") {
+        let case = std::env::var("EVORCH_WATCHDOG_CASE")?;
+        if matches!(case.as_str(), clean_stop::SIGNAL | clean_stop::EXPIRE) {
+            return clean_stop::child(&case);
+        }
         return composition::run(args);
     }
     let mut list = false;

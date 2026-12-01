@@ -8,17 +8,24 @@
 //!
 //! Same build: no cache boundary exists, so every request must extend the one
 //! before it, settings and instructions unchanged, across the restart too. A
-//! different build is a separate, already tested boundary
-//! (`planned_exec_cache`); a ToolResult in the sent history is covered there
-//! (this scenario has none: its turns are text).
+//! different build with changed tools may use a tools-only boundary once,
+//! including on a cold adoption without planned exec.
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
+#[path = "../shared-test-support/public_clean_stop.rs"]
+mod public_clean_stop;
+#[path = "../shared-test-support/public_cold_approval.rs"]
+mod public_cold_approval;
+#[path = "../shared-test-support/public_cold_cache.rs"]
+mod public_cold_cache;
 #[path = "../shared-test-support/public_restart_archive.rs"]
 mod public_restart_archive;
 #[path = "../shared-test-support/public_restart_lanes.rs"]
 mod public_restart_lanes;
 #[path = "../shared-test-support/public_restart_product.rs"]
 mod public_restart_product;
+#[path = "renderer_support/without_artifact_tool.rs"]
+mod without_artifact_tool;
 
 use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use product_exec::artifact::ProductArtifact;
@@ -73,6 +80,96 @@ fn a_same_build_public_restart_preserves_the_sent_prefix_and_settings() {
 }
 
 #[test]
+fn an_empty_core_exits_and_reopens_the_same_config_in_a_new_process() {
+    public_clean_stop::empty_cycle(&ProductArtifact::require());
+}
+
+#[test]
+fn sigterm_cold_resumes_the_lane_and_its_child_after_the_original_shell_finishes() {
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::Cold,
+    );
+}
+
+#[test]
+fn a_second_real_signal_excludes_the_graph_with_an_active_shell() {
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::ColdInterrupt,
+    );
+}
+
+#[test]
+fn the_natural_wait_deadline_excludes_the_graph_with_an_active_shell() {
+    // The shipped process uses its real 45-second grace; only its exit is
+    // awaited. The fixture never releases the shell or sends a second signal.
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::ColdDeadline,
+    );
+}
+
+#[test]
+fn user_stop_is_durable_and_the_run_does_not_resume_on_cold_boot() {
+    public_clean_stop::explicit_stop_survives_cold(&ProductArtifact::require());
+}
+
+#[test]
+fn cold_boot_requires_a_new_approval_and_rejects_the_previous_token() {
+    public_cold_approval::drive(&ProductArtifact::require());
+}
+
+#[test]
+fn cold_responses_keep_affinity_full_prefix_and_tool_result_through_the_next_turn() {
+    public_cold_cache::drive(&ProductArtifact::require(), false);
+}
+
+#[test]
+fn cold_adoption_after_build_update_has_one_tools_only_wire_boundary() {
+    public_cold_cache::drive(&ProductArtifact::require(), true);
+}
+
+#[test]
+#[ignore = "role: separate old-catalog ELF for the cold cache contract"]
+fn cold_catalog_predecessor() {
+    public_cold_cache::predecessor::run().unwrap();
+}
+
+#[test]
+#[ignore = "measurement only: serial empty-core cold cycles"]
+fn measure_empty_core_cold_cycles() {
+    public_clean_stop::measure_empty_cycles(&ProductArtifact::require_for_measurement());
+}
+
+#[test]
+#[ignore = "measurement only: serial lane and shell clean-stop cycles"]
+fn measure_clean_lane_cycles() {
+    public_restart_lanes::measure(
+        &ProductArtifact::require_for_measurement(),
+        public_restart_lanes::Exit::Cold,
+    );
+}
+
+#[test]
+#[ignore = "measurement only: serial lane and held shell interrupted-stop cycles"]
+fn measure_interrupted_lane_cycles() {
+    public_restart_lanes::measure(
+        &ProductArtifact::require_for_measurement(),
+        public_restart_lanes::Exit::ColdInterrupt,
+    );
+}
+
+#[test]
+#[ignore = "measurement only: serial lane and shell planned-exec cycles"]
+fn measure_planned_lane_cycles() {
+    public_restart_lanes::measure(
+        &ProductArtifact::require_for_measurement(),
+        public_restart_lanes::Exit::Planned,
+    );
+}
+
+#[test]
 fn a_restart_asked_during_a_turn_preserves_the_sent_prefix_and_settings() {
     check(public_restart_product::drive_with(
         &ProductArtifact::require(),
@@ -93,15 +190,15 @@ fn archived_waiting_survives_two_public_restarts_without_repeating_provider_inpu
 }
 
 #[test]
-fn archived_waiting_stop_retires_without_wake_and_shutdown_does_not_hang() {
+fn archived_waiting_explicit_stop_retires_without_wake_but_clean_stop_carries_it() {
     let artifact = ProductArtifact::require();
     use public_restart_archive::RetainedStop;
     public_restart_archive::stop_retained(&artifact, RetainedStop::Explicit);
-    public_restart_archive::stop_retained(&artifact, RetainedStop::Shutdown);
+    public_restart_archive::stop_retained(&artifact, RetainedStop::ColdCarry);
 }
 
 #[test]
-fn failed_retained_retirement_exits_and_cold_boot_does_not_wake() {
+fn failed_retained_retirement_is_rejected_and_cold_boot_does_not_wake() {
     let artifact = ProductArtifact::require();
     public_restart_archive::stop_retained(
         &artifact,
