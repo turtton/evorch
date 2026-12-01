@@ -188,12 +188,17 @@ mod tests {
     }
 
     #[test]
-    fn help_text_among_lists_only_the_offered_commands_in_the_legacy_format() {
-        let help = help_text_among(Some(&["goal", "new"]));
-        assert_eq!(
-            help,
-            "/goal <text> — Track an objective in this conversation\n/new — Start a new thread"
-        );
+    fn help_text_among_lists_only_the_offered_commands_one_per_line_in_declaration_order() {
+        // Given: two offered commands, one with an argument hint and one without
+        let help = help_text_among(Some(&["new", "goal"]));
+        // Then: one line each, in declaration order, naming the command and its hint
+        let lines: Vec<_> = help.lines().collect();
+        assert_eq!(lines.len(), 2, "{help:?}");
+        assert!(lines[0].starts_with("/goal <text> — "), "{help:?}");
+        assert!(lines[1].starts_with("/new — "), "{help:?}");
+        // And: no trailing newline, and every command without a filter
+        assert!(!help.ends_with('\n'));
+        assert_eq!(help_text_among(None).lines().count(), SLASH_COMMANDS.len());
     }
 
     #[test]
@@ -239,6 +244,7 @@ mod tests {
             ("/goal", "goal", ""),
             ("/help", "help", ""),
             ("/help extra", "help", "extra"),
+            ("/new", "new", ""),
             (" /compaction \n", "compaction", ""),
             ("/compaction extra", "compaction", "extra"),
         ] {
@@ -251,38 +257,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_new_without_args() {
-        // Given
-        let raw = "/new";
-        // When
-        let parsed = parse_input(raw);
-        // Then
-        assert!(matches!(parsed, ComposerInput::Command { spec, args }
-            if spec.name == "new" && args.is_empty()));
-    }
-
-    #[test]
-    fn parse_unknown_slash_is_unknown_not_chat() {
+    fn parse_unknown_slash_or_bare_slash_is_unknown_not_chat() {
         // Given
         for (raw, expected) in [
             ("/unknown args", "unknown"),
             ("/Goal x", "Goal"),
             ("//help", "/help"),
+            ("/", ""),
         ] {
             // When
             let parsed = parse_input(raw);
             // Then
             assert!(matches!(parsed, ComposerInput::UnknownCommand { name } if name == expected));
         }
-    }
-
-    #[test]
-    fn parse_slash_alone_is_unknown() {
-        // Given
-        let raw = "/";
-        // When
-        let parsed = parse_input(raw);
-        // Then
-        assert!(matches!(parsed, ComposerInput::UnknownCommand { name: "" }));
     }
 }

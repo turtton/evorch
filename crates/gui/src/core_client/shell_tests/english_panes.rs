@@ -2,21 +2,14 @@ use super::*;
 use std::collections::{BTreeMap, HashMap};
 
 use egui_kittest::kittest::NodeT;
-use workbench_client::renderer::Frame;
+#[cfg(target_os = "linux")]
+use renderer_ipc::{FramePool, ReceivedFrame, Viewport as RendererViewport, ids::TabId};
 use workbench_protocol::{
     commands::{Command, CommandReply, CommandResult},
     handshake::Capability,
     ids::RestartId,
     namespaces::{
-        artifacts::{
-            ArtifactMetadata, ArtifactRef, ArtifactsCommand, ArtifactsQuery, ArtifactsReply,
-            ArtifactsResult,
-        },
-        browser::{
-            BrowserCommand, BrowserQuery, BrowserReply, BrowserResult, RendererId,
-            RendererOperation, RendererOperationState, RendererOutput, RendererOwnerKind,
-            RendererSessionRef, RendererTab, RendererTabRef, data::FrameStart,
-        },
+        artifacts::{ArtifactMetadata, ArtifactRef, ArtifactsQuery, ArtifactsReply},
         lifecycle::{
             AdminId, LifecycleQuery, LifecycleReply, RestartPhase,
             restart::{
@@ -36,7 +29,11 @@ use workbench_protocol::{
     },
 };
 
-use crate::core_client::features::data::{DataAction, DataNotice, DataPayload, DataRequest};
+use crate::core_client::connection::html_artifact::HtmlAction;
+#[cfg(target_os = "linux")]
+use crate::core_client::local_preview::{
+    Action as LocalAction, ActionResult, LocalPreview, fake::Served,
+};
 
 fn has_cjk(text: &str) -> bool {
     text.chars().any(|c| {
@@ -96,6 +93,18 @@ impl Screen {
         self.harness
             .event(egui::Event::PointerMoved(egui::pos2(1.0, 899.0)));
         self.harness.run_steps(2);
+    }
+
+    /// The session is up for the Browser pane, with a renderer a test plays by hand when `local`.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub(super) fn browser_online(&mut self, local: bool) {
+        let mut shared = self.shared.lock().unwrap();
+        let browser = shared.features.browser_mut().expect("the browser feature");
+        crate::core_client::features::Feature::reset(browser);
+        #[cfg(target_os = "linux")]
+        if local {
+            browser.attach_test_preview(LocalPreview::detached());
+        }
     }
 
     fn open_feature(&mut self, feature: FeatureId, core: &mut dyn FnMut(&mut Shared, Action)) {
@@ -225,161 +234,91 @@ fn the_artifacts_tab_lists_and_opens_a_report_in_english() {
     screen.capture("artifacts");
 }
 
+/// The core's answers for the Browser pane (the page it reads) and the local renderer it
+/// drives, played by hand: the helper is whatever the test says it is.
 #[derive(Default)]
 pub(super) struct Renderer {
-    serial: u64,
-    states: HashMap<String, RendererOperationState>,
-    tabs: Vec<RendererTab>,
+    #[cfg(target_os = "linux")]
+    viewports: HashMap<TabId, RendererViewport>,
+    /// Page input the renderer was given (method, params), oldest first.
+    pub(super) inputs: Vec<(String, serde_json::Value)>,
 }
 
 impl Renderer {
-    fn id(&mut self) -> RendererId {
-        self.serial += 1;
-        RendererId::new(format!("{:032x}", self.serial)).unwrap()
-    }
-
-    fn output(&mut self, command: &Command) -> RendererOutput {
-        match command {
-            Command::Browser(BrowserCommand::CreateRendererSession {}) => RendererOutput::Session {
-                session: RendererSessionRef {
-                    core_epoch: 7,
-                    id: self.id(),
-                },
-                resume_token: self.id(),
-            },
-            Command::Artifacts(ArtifactsCommand::OpenPreview {
-                artifact,
-                session,
-                viewport,
-            }) => {
-                let tab = RendererTab {
-                    reference: RendererTabRef {
-                        core_epoch: 7,
-                        generation: 1,
-                        id: self.id(),
-                    },
-                    session: session.clone(),
-                    owner: RendererOwnerKind::ClientPreview,
-                    artifact: artifact.clone(),
-                    viewport: *viewport,
-                    fps: 30,
-                    streaming: false,
-                };
-                self.tabs.push(tab.clone());
-                RendererOutput::Tab(Box::new(tab))
-            }
-            Command::Browser(BrowserCommand::SubscribeRendererFrames { tab }) => {
-                RendererOutput::Subscription {
-                    subscription: self.id(),
-                    token: self.id(),
-                    tab: tab.clone(),
-                }
-            }
-            Command::Browser(BrowserCommand::ResizeRendererTab { tab, viewport }) => {
-                if let Some(t) = self.tabs.iter_mut().find(|t| &t.reference == tab) {
-                    t.viewport = *viewport;
-                }
-                RendererOutput::Done
-            }
-            Command::Browser(BrowserCommand::TakeRendererNotices { .. }) => {
-                RendererOutput::Notices {
-                    blocked: vec!["https://tracker.example/pixel.gif".into()],
-                    dialogs: vec!["alert: Saved the redirect target".into()],
-                }
-            }
-            Command::Browser(BrowserCommand::RendererCdp { .. }) => RendererOutput::Cdp {
-                result: json!({
-                    "cssLayoutViewport": {"pageX": 0, "pageY": 0, "clientWidth": 960, "clientHeight": 540},
-                    "cssContentSize": {"x": 0, "y": 0, "width": 960, "height": 812},
-                }),
-            },
-            _ => RendererOutput::Done,
-        }
-    }
-
     pub(super) fn serve(&mut self, shared: &mut Shared, action: Action) {
         if answer_artifacts(shared, &action) {
             return;
         }
-        match action {
-            Action::Feature(FeatureAction {
-                feature: FeatureId::Browser,
-                tag,
-                request,
-            })
-            | Action::PreviewOpen(
-                FeatureAction {
-                    feature: FeatureId::Browser,
-                    tag,
-                    request,
-                },
-                _,
-            ) => {
-                let reply = match request {
-                    FeatureRequest::Command(command) => {
-                        let output = self.output(&command);
-                        let operation_id = self.id();
-                        self.states.insert(
-                            operation_id.as_str().to_owned(),
-                            RendererOperationState::Completed { output },
-                        );
-                        let result = match command {
-                            Command::Artifacts(_) => {
-                                CommandResult::Artifacts(ArtifactsResult::Accepted { operation_id })
-                            }
-                            _ => CommandResult::Browser(BrowserResult::Accepted { operation_id }),
-                        };
-                        FeatureReply::Command(Ok(CommandReply::with_result(result)))
-                    }
-                    FeatureRequest::Query(Query::Browser(BrowserQuery::GetRendererOperation {
-                        operation_id,
-                    })) => FeatureReply::Query(Ok(QueryReply::Browser(BrowserReply::Operation(
-                        RendererOperation {
-                            state: self.states[operation_id.as_str()].clone(),
-                            operation_id,
-                        },
-                    )))),
-                    FeatureRequest::Query(Query::Browser(BrowserQuery::ListRendererTabs {
-                        ..
-                    })) => FeatureReply::Query(Ok(QueryReply::Browser(BrowserReply::Tabs {
-                        tabs: self.tabs.clone(),
-                        more: false,
-                    }))),
-                    _ => return,
-                };
-                shared.features.reply(FeatureId::Browser, tag, reply);
-            }
-            Action::Data(action) => self.stream(shared, action),
-            _ => {}
+        if let Action::Html(HtmlAction::Read(scope, artifact)) = action {
+            shared
+                .features
+                .html_read(scope, Ok((artifact, PAGE.as_bytes().to_vec())));
         }
     }
 
-    fn stream(&mut self, shared: &mut Shared, action: DataAction) {
-        let (feature, tag) = (action.feature, action.tag);
-        let DataRequest::Start(source) = &action.request else {
-            shared.features.data.remove(feature, tag);
-            shared
-                .features
-                .data_notice(feature, tag, DataNotice::Cancelled);
+    #[cfg(target_os = "linux")]
+    /// The renderer does what it was asked, in the order the owner asked.
+    pub(super) fn play(&mut self, shared: &mut Shared) {
+        let Some(local) = shared
+            .features
+            .browser_mut()
+            .and_then(|browser| browser.test_preview())
+        else {
             return;
         };
-        let key = shared
-            .features
-            .data
-            .claim(&action, source.clone())
-            .expect("the inbox has room");
-        shared
-            .features
-            .data_notice(feature, tag, DataNotice::Started);
-        let tab = self.tabs.last().expect("an open tab");
-        let frame = page_frame(tab);
-        assert!(shared.features.data.publish(key, DataPayload::Frame(frame)));
-        shared.features.data_notice(feature, tag, DataNotice::Ready);
+        let pool = FramePool::new(64 << 20);
+        while let Some(served) = local.serve_next() {
+            match served {
+                Served::Open { tab, viewport, .. } => {
+                    self.viewports.insert(tab, viewport);
+                }
+                Served::Resize { tab, viewport } => {
+                    self.viewports.insert(tab, viewport);
+                }
+                Served::Streaming { tab, enabled: true } => {
+                    let size = self.viewports[&tab];
+                    local.publish(tab, page_frame(&pool, tab, size));
+                }
+                Served::Action { tab, action } => {
+                    let result = match action {
+                        LocalAction::Notices => ActionResult::Notices(renderer_ipc::Notices {
+                            blocked: vec!["https://tracker.example/pixel.gif".into()],
+                            dialogs: vec!["alert: Saved the redirect target".into()],
+                        }),
+                        LocalAction::Inspect(kind) => ActionResult::Inspect(
+                            kind,
+                            json!({
+                                "cssLayoutViewport": {"pageX": 0, "pageY": 0, "clientWidth": 960, "clientHeight": 540},
+                                "cssContentSize": {"x": 0, "y": 0, "width": 960, "height": 812},
+                            }),
+                        ),
+                        LocalAction::Capture { .. } => ActionResult::Capture(Vec::new()),
+                    };
+                    local.answer(tab, Ok(result));
+                }
+                Served::Input { input, .. } => {
+                    let (method, params) = input.cdp();
+                    self.inputs.push((method.to_owned(), params));
+                }
+                Served::Streaming { .. } | Served::Close => {}
+            }
+        }
     }
 }
 
-fn page_frame(tab: &RendererTab) -> Frame {
-    let (w, h) = (tab.viewport.width, tab.viewport.height);
+impl Screen {
+    /// Frames until quiet, then the renderer's turn, then frames again.
+    pub(super) fn run_preview(&mut self, renderer: &mut Renderer) {
+        self.serve(&mut |shared, action| renderer.serve(shared, action));
+        #[cfg(target_os = "linux")]
+        renderer.play(&mut self.shared.lock().unwrap());
+        self.serve(&mut |shared, action| renderer.serve(shared, action));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn page_frame(pool: &Arc<FramePool>, tab: TabId, size: RendererViewport) -> Arc<ReceivedFrame> {
+    let (w, h) = (size.width, size.height);
     let mut bgra = vec![0xff_u8; (w * h * 4) as usize];
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, [r, g, b]: [u8; 3]| {
         for y in y0.min(h)..y1.min(h) {
@@ -399,37 +338,29 @@ fn page_frame(tab: &RendererTab) -> Frame {
     fill(32, 230, w / 2, 300, [0xdc, 0xfc, 0xe7]);
     fill(44, 250, w / 3, 262, [0x16, 0x65, 0x34]);
     fill(44, 274, w / 4, 284, [0x16, 0x65, 0x34]);
-    Frame {
-        start: FrameStart {
-            core_epoch: tab.reference.core_epoch,
-            generation: tab.reference.generation,
-            tab: tab.reference.id.clone(),
-            sequence: 1,
-            width: w,
-            height: h,
-            stride: w * 4,
-            total_bytes: u64::from(w * h * 4),
-        },
-        bgra,
-    }
+    let reserved = pool.reserve(bgra.len()).expect("the pool has room");
+    pool.finish(reserved, bgra, tab, 1, w, h)
 }
 
 // Given: the HTML report of thr-1 opened in Artifacts
-// When: its preview is opened, streams a frame, and the page notices and its layout are read
+// When: its preview is opened (the core is asked for the page, the local renderer shows it),
+//       streams a frame, and the page notices and its layout are read
 // Then: the Browser tab, its toolbar and the results read in English
+#[cfg(target_os = "linux")]
 #[test]
 fn the_browser_tab_previews_a_report_in_english() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     open_the_report(&mut screen);
+    screen.browser_online(true);
     let mut renderer = Renderer::default();
     screen.harness.get_by_label("Open preview").click();
-    screen.serve(&mut |shared, action| renderer.serve(shared, action));
+    screen.run_preview(&mut renderer);
     screen.harness.get_by_label("Notices").click();
-    screen.serve(&mut |shared, action| renderer.serve(shared, action));
+    screen.run_preview(&mut renderer);
     screen.harness.get_by_label("Inspect").click();
     screen.harness.run_steps(2);
     screen.harness.get_by_label("Layout").click();
-    screen.serve(&mut |shared, action| renderer.serve(shared, action));
+    screen.run_preview(&mut renderer);
     let id = reference(1).artifact_id;
     for label in [
         "Capture".to_owned(),
@@ -451,6 +382,37 @@ fn the_browser_tab_previews_a_report_in_english() {
     );
     assert_english(&screen);
     screen.capture("browser");
+}
+
+// Given: the HTML report of thr-1 opened in Artifacts, in a window with no renderer
+// When: its preview is opened
+// Then: the pane says why in English and shows the report's source, which nothing runs
+#[test]
+fn a_report_without_a_renderer_shows_its_reason_and_source_in_english() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    open_the_report(&mut screen);
+    screen.browser_online(false);
+    let mut renderer = Renderer::default();
+    screen.harness.get_by_label("Open preview").click();
+    screen.run_preview(&mut renderer);
+    for label in [
+        "Offline preview unavailable: this window has no renderer",
+        "Open again",
+    ] {
+        screen.harness.get_by_label_contains(label);
+    }
+    // The Artifacts tab shows the same source too: the Browser pane makes it two.
+    for label in [
+        "Showing the HTML source; it is not run here.",
+        "<h1>Login redirect</h1>",
+    ] {
+        assert_eq!(
+            screen.harness.get_all_by_label_contains(label).count(),
+            2,
+            "{label}"
+        );
+    }
+    assert_english(&screen);
 }
 
 fn lifecycle(reply: RestartReply) -> FeatureReply {

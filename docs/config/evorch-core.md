@@ -126,7 +126,7 @@ run/checkpoint と shell の drain、永続化 flush、lease・lock 解放）を
 > （`owners.db`）は撤去され、core は `owners.db` を作らず、読みも書きもしない。
 > 新しい chat thread の owner 行の予約も、他 GUI 所有による `PermissionDenied` もない。
 > 切り替え手順は [single-core-integration.md](../single-core-integration.md) の
-> 「PR 20 以降の更新（旧 core からの切り替え）」を参照。
+> 「[更新・停止・切り替え手順（restart / clean stop / protocol v5）](../single-core-integration.md#更新停止切り替え手順restart--clean-stop--protocol-v5)」を参照。
 
 P7a は ADR 0024 の追加 owner。registry は GUI と同じ
 `${XDG_STATE_HOME:-~/.local/state}/evorch/threads/owners.db` を使う。
@@ -160,6 +160,8 @@ backend を通らない decode エラーも入力値を反射しない。未知 
 不正な値はエラー文に含めず、JSON syntax エラーは固定文言と行・列だけを返す。
 runtime の入力・既送信 prompt は transport が書き換えない。
 SafeRestart capability はまだ提供しない。
+
+> **後続更新（#781 / #1184 / #1194）**: `safe_restart.v1`（planned restart、clean stop、`--interrupt-on-timeout`）は後続 PR で実装・有効化された。現行の運用手順は [single-core-integration.md](../single-core-integration.md#更新停止切り替え手順restart--clean-stop--protocol-v5) を参照。
 
 `CoreStatus` は Unix と Web の実接続数を `running.clients` に集計し、接続中の
 `connected_clients` と Running turn の `active_turn` を `retention_reasons` に
@@ -199,7 +201,9 @@ archive 済みの thread は上記の保護条件を満たせば 7 日を待た�
 短い inline 本文もまとめて置換される（`0` ではこの置換も無効）。
 provider 用の run_messages・run_contexts・checkpoint は変更せず、共有 blob も残るため、
 完全な情報消去ではない。参照を外した後の GC と online incremental vacuum は独立して
-進む。[予算・所要時間・停止中の full VACUUM](../storage-maintenance.md#tool-本文の保持期限とオンライン回収) を参照。
+進む。[予算・所要時間・停止中の保守](../storage-maintenance.md#tool-本文の保持期限とオンライン回収) を参照。
+停止中の保守には、`auto_vacuum` の切替（`evorch maintenance vacuum`）、空きページを返す `PRAGMA incremental_vacuum`、
+手動の full VACUUM の 3 つがあり、別の操作として扱う。
 
 [storage.thread_retention] の auto_archive_after_days と archived_delete_after_days はそれぞれ既定 7 日、独立した 0 で新規処理を停止する。削除の既定 30→7 日化により、次回の起動時排他フェーズで 7〜30 日前の既存 archive が削除対象になり得る。30 の明示設定は維持される。
 

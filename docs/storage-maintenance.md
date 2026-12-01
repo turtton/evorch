@@ -11,7 +11,7 @@
 
 - `evorch maintenance backfill-events` は、既存イベントの `subkind` / `run_id` 列だけを埋める軽量コマンド。GUI/runtime の稼働中にも使用できる。DB の物理サイズ縮小や delta の集約は行わない。
 - `evorch maintenance compact-events` は、既定で読み取り専用 preview。実際の変換には `--apply` が必要。preview と apply の両方で、対象 DB を使うすべての GUI/runtime/reader を停止する。
-- `evorch maintenance vacuum` は、旧 DB の `auto_vacuum` を INCREMENTAL に一度だけ切り替える軽量コマンド（[auto_vacuum の一回限りの移行](#auto_vacuum-の一回限りの移行)）。イベントの変換は行わない。**`auto_vacuum=NONE`（`evorch inspect storage --physical` の `auto_vacuum` が 0）の DB を縮小するときは、このコマンドを使う**（切替の full VACUUM で空きページがファイルから除かれる）。既に INCREMENTAL（2）の DB には何もしないので、[停止中の手動 full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) を使う。
+- `evorch maintenance vacuum` は、旧 DB の `auto_vacuum` を INCREMENTAL に一度だけ切り替える軽量コマンド（[auto_vacuum の一回限りの移行](#auto_vacuum-の一回限りの移行)）。イベントの変換は行わない。**`auto_vacuum=NONE`（`evorch inspect storage --physical` の `auto_vacuum` が 0）の DB を縮小するときは、このコマンドを使う**（切替の full VACUUM で空きページがファイルから除かれる）。既に INCREMENTAL（2）の DB には何もしないので、空きページを返すだけなら [`PRAGMA incremental_vacuum`](#停止中に空きページだけを返すpragma-incremental_vacuum)、全体を再構築するなら [停止中の手動 full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) を使う。
 - `evorch maintenance convert-bodies` は、schema 33〜43 の旧形式 DB を一度だけ現行形式（schema 46）へ変換する。既定は読み取り専用 preview で、`--apply` で変換する。変換が済むまで、旧形式の DB は他のコマンドでも GUI でも開けない（[convert-bodies による変換](#convert-bodies-による変換)）。
 - いずれも runtime やモデル呼び出しを開始せず、暗黙の schema migration は行わない（`convert-bodies` だけが、変換の一部として migration を明示的に適用する）。compact・backfill・`strip-task-progress-cursor` は、現行の形式（schema 44。会話は `run_messages`、provenance は `run_message_provenance`、events の大きな本文は token）の DB だけを受け付ける。それより古い形式の DB は `ConversionRequired` で拒否し、何も変更しない（`vacuum` はファイルの再構築だけで会話を解釈しないため対象外）。旧形式の DB は、すべての GUI/runtime を停止したうえで、[`evorch maintenance convert-bodies`](#convert-bodies-による変換) で変換する。
 
@@ -27,8 +27,10 @@ resume intent の ACK は、単一 writer が `synchronous=FULL` で **WAL に c
 barrier は先行する buffered usage も保存し、checkpoint が busy または未完了なら失敗を
 返す。
 
-**WAL (`$DB-wal`) を手で消してはいけない。** 異常終了後は、DB 本体と対応する WAL を
-揃えたまま SQLite で開く。checkpoint 前の commit は WAL にしかないことがある。
+**WAL (`$DB-wal`) を手で消してはいけない。** `#1174` 以降の正常終了 / clean stop では writer 終了時に
+`PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、外部 reader が残っている場合や
+異常終了後は未反映の commit が WAL に残ることがある。バックアップ時も DB 本体と対応する WAL
+（および索引の `-shm`）は一組で扱い、異常終了後は揃えたまま SQLite で開く。
 `-shm` は SQLite が再構築できる索引であり、commit の正本ではない。
 
 この保証は SQLite VFS・OS・ストレージが同期要求を正しく履行することが前提で、媒体故障、
@@ -101,6 +103,56 @@ GC の合成 WAL DB 計測は 64 候補 2.415 ms / WAL +90,672 bytes、256 候�
 +123,632 bytes（各 1 回、環境依存）。採用条件 50 ms / 64 MiB 以下を満たしたため 256 を採用。
 vacuum の予算・閾値は変更していない。
 
+### 停止中に空きページだけを返す（`PRAGMA incremental_vacuum`）
+
+稼働中の incremental vacuum（上記）の消化を待たず、`auto_vacuum=INCREMENTAL`（2）の DB で、
+core を止めている間に free-list のページをまとめて返す手順。次の 3 つは別の操作で、混同しない。
+
+| 操作 | 対象 | 手段 |
+| --- | --- | --- |
+| `auto_vacuum` の切替 | INCREMENTAL でない（0 または 1）の DB | `evorch maintenance vacuum --apply`（[一回限りの移行](#auto_vacuum-の一回限りの移行)） |
+| 空きページを返す | INCREMENTAL（2）の DB | この節の `PRAGMA incremental_vacuum` |
+| 全体の再構築 | INCREMENTAL（2）の DB | [手動 full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) |
+
+`evorch maintenance vacuum` はここでも代用にならない。INCREMENTAL の DB には「nothing to do」で終わり、
+ページは返らない。逆に `PRAGMA incremental_vacuum` は NONE の DB では**何もしない**（free-list は減らず、
+ファイルも縮まない）。先に `auto_vacuum` を確認する。
+
+1. core・GUI・reader と自動再起動を止める。`evorch core stop` は通常 WAL を空にするが保証はしない（外部 reader が残っていると checkpoint は警告だけで終わり、`Seal confirmed` も PID の退出を保証しない）。
+   **PID の退出と、WAL が空または存在しないことを確認してから**進む。
+   他プロセスが DB を開いていないことも確認する。
+2. 現状を確認する。`auto_vacuum` が 2 でなければここで止め、上の表で別の操作を選ぶ。
+   `freelist_count` が 0 なら返すページがない。
+
+   ~~~sh
+   sqlite3 -bail -readonly "$DB" 'PRAGMA auto_vacuum; PRAGMA freelist_count; PRAGMA page_size;'
+   ~~~
+
+3. 必要ならバックアップを取る（手順は [full VACUUM の手順 3](#既に-incremental-の-db-を停止中に-full-vacuum-する) と同じ。DB 本体を `.backup` で複製し、`-wal` / `-shm` を別々にコピーしない）。
+   ページを移動して返すため DB 本体と WAL に書き込みが入るが、DB 全体の複製は作らない。full VACUUM のような DB サイズの数倍の空きは要らないが、
+   移動したページ分の WAL が増えるので、DB と同じ volume に少なくともその分の空きを確保する。
+4. 返す。引数なしは free-list の全ページ、`(N)` は最大 N ページ。全ページを返す場合は次のとおり。
+
+   ~~~sh
+   sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA incremental_vacuum;'
+   sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA wal_checkpoint(TRUNCATE);'
+   # checkpoint の結果行（busy|log|checkpointed の 3 列）の先頭列が 0 でなければ、ここで止める（reader が残っている）。
+   # `.timeout 0` は結果を出力しない。busy でも終了コードは 0 になるので、結果行を見て判定する。
+   sqlite3 -bail "$DB" 'PRAGMA integrity_check; PRAGMA freelist_count;'
+   ~~~
+
+   `incremental_vacuum` 自体は有用な出力を返さない（`sqlite3` CLI では何も表示されない想定）。結果として確認するのは続く `freelist_count`（0 になる、または `(N)` なら N 前後減る）。
+   **返したページが DB ファイルの縮小として現れるのは、WAL が checkpoint された後**で、直後の WAL にはまだ移動後の内容が残る。
+   最後の接続を閉じた時点で既に縮むこともあるので、縮小の有無は checkpoint の結果行（先頭列 0）とファイルサイズで確認する。
+   合成 DB（NONE と INCREMENTAL の 2 つ、各 200 ページ分を削除）に rusqlite で同じ PRAGMA を実行して、NONE は free-list が変わらず、
+   INCREMENTAL は free-list が 0 になり、TRUNCATE checkpoint の後にファイルが縮み WAL が 0 byte になることを確認した。
+   この環境には `sqlite3` CLI がなく、CLI 自体の出力は未確認。実 DB のサイズ変化は保証しない。
+5. integrity が ok、`freelist_count` が期待どおり、WAL が空であることを確認してから core を再開する。
+   WAL / SHM / maintenance lock を手で消さない。
+
+反復して一部だけ返したいなら `PRAGMA incremental_vacuum(N)` を繰り返す（`N` は 1 以上。0 は「全ページ」の意味になる）。
+pointer-map の不要ページも一緒に返るため、`N` と減るページ数が一致しないことがある。
+
 ### 既に INCREMENTAL の DB を停止中に full VACUUM する
 
 「evorch maintenance vacuum」は既に INCREMENTAL なら何もしないので、**full VACUUM の代用ではない**。
@@ -120,10 +172,10 @@ test ! -e "$BACKUP" || exit 1
 sqlite3 -bail "$DB" ".backup '$BACKUP'"
 sqlite3 -bail -readonly "$BACKUP" 'PRAGMA integrity_check;'
 
-sqlite3 -bail "$DB" 'PRAGMA busy_timeout=0; PRAGMA wal_checkpoint(TRUNCATE);'
+sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA wal_checkpoint(TRUNCATE);'
 # checkpoint の結果の先頭列が 0 でなければ、ここで止める。
-sqlite3 -bail "$DB" 'PRAGMA busy_timeout=0; VACUUM;'
-sqlite3 -bail "$DB" 'PRAGMA busy_timeout=0; PRAGMA wal_checkpoint(TRUNCATE);'
+sqlite3 -bail "$DB" '.timeout 0' 'VACUUM;'
+sqlite3 -bail "$DB" '.timeout 0' 'PRAGMA wal_checkpoint(TRUNCATE);'
 # 再び checkpoint の先頭列 0 を確認してから検査する。
 sqlite3 -bail "$DB" 'PRAGMA integrity_check; PRAGMA auto_vacuum;'
 ~~~
@@ -141,6 +193,7 @@ sqlite3 -bail "$DB" 'PRAGMA integrity_check; PRAGMA auto_vacuum;'
 | 容量の調査（読み取り専用。稼働中も可） | `evorch inspect [--db <path>] storage [--physical] [--top <n>]` | [容量の確認](#容量の確認evorch-inspect-storage) |
 | 旧形式 DB の変換（停止中のみ） | `evorch maintenance convert-bodies [--apply] [--backup <new-path>] [--event-batch-rows <1..100000>]` | [convert-bodies](#convert-bodies-による変換) |
 | `auto_vacuum` の一回限りの切替。**`auto_vacuum=NONE` の DB の縮小もこれ**（停止中のみ） | `evorch maintenance vacuum [--apply] [--backup <new-path>]` | [auto_vacuum](#auto_vacuum-の一回限りの移行) |
+| `auto_vacuum=INCREMENTAL` の DB の空きページを返す（停止中のみ） | 専用コマンドなし（`sqlite3` で `PRAGMA incremental_vacuum`） | [停止中に空きページを返す](#停止中に空きページだけを返すpragma-incremental_vacuum) |
 | `auto_vacuum=INCREMENTAL` の DB の full VACUUM（停止中のみ） | 専用コマンドなし（`sqlite3` で手動） | [停止中に full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) |
 | events の縮小（停止中のみ） | `evorch maintenance compact-events …` | [オフライン縮小](#オフライン縮小preview--必須バックアップ--apply) |
 | archive を妨げる未回答質問と open lane の一回限りの整理（停止中のみ） | `evorch maintenance cleanup-archive-blockers [--config-dir <dir>] [--db <path>]`（preview）／`… --apply --plan <preview.json> --backup <path>` | [archive を妨げるものの整理](#archive-を妨げるものの整理cleanup-archive-blockers) |
@@ -283,7 +336,7 @@ JSON の `converted` / `reattributed`（run 帰属のなかった Orchestrator �
 
 1. 旧 core を停止する。
 2. 新しい build を一度起動して（migration が適用される）、正常終了する。
-3. 新しい build の `evorch maintenance vacuum` を実行する。
+3. 新しい build の `evorch maintenance vacuum` を実行する（preview で終わらないよう、[移行の手順](#移行の手順)の `--apply` まで行う）。
 4. 新しい build で通常どおり起動する。
 
 `vacuum` は、DB の `user_version` が実行するバイナリの最新 schema 以下でないと `unsupported maintenance schema` で拒否する。新しい schema の build で開いた DB には、それより古い build の `vacuum` は使えない。`evorch` は、実体と同じディレクトリにある `evorch-offline` を実行する（`PATH` は探さない）。そのため、使う `evorch` の実体と同じ build の `evorch-offline` が、同じディレクトリに必要になる。

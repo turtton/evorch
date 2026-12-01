@@ -86,27 +86,22 @@ pub fn flush() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn log_filter_defaults_to_info_when_env_missing() {
-        // Given: no environment override. When: resolving the filter. Then: info is enabled with egui_extras noise suppressed.
-        let filter = super::log_filter_from_env(None).to_string();
-        assert!(filter.contains("info"));
-        assert!(filter.contains("egui_extras::loaders=error"));
-    }
-
-    #[test]
-    fn log_filter_respects_env_override() {
-        // Given: debug override. When: resolving the filter. Then: debug is enabled with noise suppression.
-        let filter = super::log_filter_from_env(Some("debug")).to_string();
-        assert!(filter.contains("debug"));
-        assert!(filter.contains("egui_extras::loaders=error"));
-    }
-
-    #[test]
-    fn log_filter_falls_back_to_info_when_env_invalid() {
-        // Given: an invalid directive. When: resolving the filter. Then: fallback is info with noise suppression.
-        let filter = super::log_filter_from_env(Some("[=")).to_string();
-        assert!(filter.contains("info"));
-        assert!(filter.contains("egui_extras::loaders=error"));
+    fn log_filter_takes_a_valid_override_else_info_and_always_silences_loader_noise() {
+        // Given: no override, a valid one and an invalid directive
+        for (env, level) in [
+            (None, "info"),
+            (Some("debug"), "debug"),
+            (Some("[="), "info"),
+        ] {
+            // When: resolving the filter
+            let filter = super::log_filter_from_env(env).to_string();
+            // Then: it enables the level and keeps egui_extras noise suppressed
+            assert!(filter.contains(level), "{env:?}: {filter}");
+            assert!(
+                filter.contains("egui_extras::loaders=error"),
+                "{env:?}: {filter}"
+            );
+        }
     }
 
     #[derive(Clone, Default)]

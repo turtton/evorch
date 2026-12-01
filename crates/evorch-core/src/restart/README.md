@@ -5,6 +5,53 @@ owner-blocked retry loop have been removed. Historical measurement notes below
 record the earlier implementation; their owner-specific assertions are not
 current contracts or retained coverage.
 
+## Current state (read first)
+
+The PR3a/PR3b sections below are a chronological log. Where one says that
+cold startup still quarantines every capture, that no signal emits a clean
+seal, or that only tests obtain cold adoption, it describes that intermediate
+change and is superseded by this summary (#883, #899, #1060, #1143, #1163,
+#1174, #1184, #1194).
+
+- **Planned restart target.** A `[core.restart.targets.<id>]` is either a fixed
+  `path` or a command resolver (`argv`); never both. A sandbox agent must not
+  be able to write the target or the resolver output. Refusals and the wait
+  stage are reported through `RestartDiagnostic`; the operator ends a wait by
+  stopping the shell through its normal controls and requesting again.
+  `--interrupt-on-timeout` adds 30 s and only settles calls proved not
+  dispatched (see below); it never stops a running shell or MCP call.
+- **Clean stop (Linux).** `evorch core stop [--yes] [--user-config DIR]`, the
+  GUI's "Stop core" and a real SIGTERM/SIGINT enter the same `CleanStop` owner.
+  Natural wait is 45 s, the seal budget 75 s from acceptance; neither is an exit
+  SLA. A second request ends the natural wait only when it comes over the same
+  existing connection (or is a real signal), never from another process or a
+  new connection. A GUI that asked for the stop does not reconnect or spawn a
+  core until the user chooses Reconnect. An individual Stop only stops its own
+  run subtree and the core keeps running.
+- **Cold adoption.** A cold start resumes a transaction automatically only with
+  one unique, verified, complete clean seal and current authority. Anything else
+  (unsealed exit, duplicate or damaged seal, changed durable state, authority or
+  tool mismatch) is "needs attention". It comes in two kinds. A quarantined
+  graph shows an ID in `core quarantine list` / `core graphs list` and is
+  disposed of explicitly with those commands. A run without a recovery manifest
+  (`NoCommittedManifest`, e.g. a component left out of the seal because a shell
+  was still running at the end of the natural wait) has no graph ID, is not
+  listed, and cannot be handled by the management CLI: check the restart
+  diagnostic and the conversation state instead. A CLI invocation and its approval
+  authority do not continue across processes (5b is not implemented). Archived
+  roots defer delivery until unarchive.
+- **DB and WAL.** Since #1174 a clean stop tries to truncate the WAL when the
+  writer closes, but this is not guaranteed (an external reader leaves it
+  non-empty). Treat `evorch-events.db`, `-wal` and `-shm` as one unit when copying
+  or backing up. Before maintenance, confirm the PID has exited and the WAL is
+  empty or absent; `docs/storage-maintenance.md` is the reference
+  (auto_vacuum switch, `PRAGMA incremental_vacuum`, manual full VACUUM are three
+  different operations).
+- **First v3/v4 to v5 switch.** The old core has no clean stop: stop automatic
+  restarts, `kill -TERM <PID>`, `tail --pid=<PID> -f /dev/null`, explicitly start
+  the new build, confirm `status=ready`, then use the v5 CLI/GUI. See
+  `docs/single-core-integration.md`.
+
 Current planned exec preserves capture/digests, transaction CAS, storage drain,
 Stop/lifecycle latches, signal/control drain, archive/collector joins and the
 inherited core lifetime FD. `TransactionChecked` reads the committed transaction;
@@ -57,6 +104,7 @@ requires this evidence for members that have provider input.
 **No signal, shutdown or startup path emits or consumes
 a clean seal in this change.** Cold startup still quarantines captured
 work, including a complete clean seal, and does not invoke the provider.
+(Historical: superseded by PR3b ③b, see "Current state".)
 
 PR3a fixes the evidence format and checks that would require another format or
 schema change if added later. The remaining checks belong to the PR3b issuers
@@ -126,7 +174,7 @@ not bound process reaping or require abandoning a commit that already won.
 
 This intermediate change validates seals through a read-only API. Product
 startup continues to quarantine all cold captures, and the existing product
-signal path is unchanged. Live instance proof, CAS consumption, publication,
+signal path is unchanged (historical: superseded by PR3b ③b). Live instance proof, CAS consumption, publication,
 notifications and the product exit path are connected in PR3b (3/3).
 Cold validation needs the configured runtime's catalog, not the health-only
 executor. The tests hold model admission until the thread binding is in place,
@@ -180,7 +228,8 @@ The proof/lease types and readback are memory-only additions. Storage schema
 v89 adds the triggers without changing stored restart/snapshot payloads or the
 protocol. Planned exec's peer must support the running storage schema.
 Product blanket cold quarantine and
-signal handling remain unchanged, and only tests obtain cold adoption authority.
+signal handling remain unchanged, and only tests obtain cold adoption authority
+(historical: product cold adoption is connected in PR3b ③b).
 Product startup ordering, notifications, ordinary-chat tools alignment, signal/
 internal-stop/exit wiring, T-2/cache scenarios and timing measurements belong to
 PR3b ③b.
@@ -713,7 +762,8 @@ binding. Initial startup does not serve Ready before this work; the same fence
 also protects retries while an already-ready core serves commands. Neither the
 host mutex nor its fence mutex is held through await, runtime activation or DB
 work. This is routing synchronization, not a grant of execution authority.
-Cold still quarantines Captured graphs; this change does not widen cold recovery.
+Cold still quarantines Captured graphs; this change does not widen cold recovery
+(historical: a complete clean seal is adopted since PR3b ③b; see "Current state").
 
 Planned bootstrap claims every same-TX owner hold with the inherited physical
 proof, including parked-only threads and graphs rejected by current authority.
@@ -747,10 +797,13 @@ explicitly select Edit; no selection is guessed from captured input.
 
 ### Remaining follow-ups
 
-- **5a:** publish restart/capability/quarantine operations and client reconnect;
-  retain these internal entry, lifetime, activation and fail-closed invariants.
-- **5b:** CLI invocation/token continuity and its distinct reconnect deadlines;
-  ordinary conversation follow-up routing here is not CLI invocation resumption.
+- **5a:** done (#1184, #1194): restart/capability/quarantine operations, clean
+  stop for local clients and client reconnect. Keep these internal entry,
+  lifetime, activation and fail-closed invariants.
+- **5b:** still open: CLI invocation/token continuity and its distinct reconnect
+  deadlines; ordinary conversation follow-up routing here is not CLI invocation
+  resumption. Until then a CLI invocation and its approval authority do not
+  survive a restart or stop.
 - **D-3a2-B:** owned-child/group termination. A alone does not meet D-7 or
   complete D-3a2; completion requires both separately reviewed changes. B3-02–08 are merged
   (index in `crates/sandbox/src/owned/README.md`); the B3-09 order-of-magnitude performance check

@@ -25,8 +25,13 @@ fn lane_row(title: &str) -> String {
 
 /// The window with `NEW_LANES` under thr-1, whose lane list the person hid or not.
 fn lanes_screen(hidden: bool) -> Screen {
+    lanes_screen_sized(hidden, egui::vec2(1440.0, 900.0))
+}
+
+/// [`lanes_screen`] in a window of `size`; the sidebar is a quarter of its width.
+fn lanes_screen_sized(hidden: bool, size: egui::Vec2) -> Screen {
     screen_from(
-        egui::vec2(1440.0, 900.0),
+        size,
         super::super::local::LocalPanes::new(
             Arc::new(crate::diff::FixtureDiffSource::empty()),
             None,
@@ -173,6 +178,54 @@ fn a_threads_lanes_are_open_at_a_page_and_hide_and_show_start_over() {
     screen.settle_with_listed_lanes();
     assert_eq!(screen.lane_titles().len(), 5);
     screen.harness.get_by_label("See more (3)");
+}
+
+// Given: thr-1 with eight lanes and a fork, its lane list open or hidden, in a window whose
+//        sidebar is about 220px wide and in one whose sidebar is about 340px wide
+// When: the sidebar is drawn
+// Then: the lane controls are a row after the last lane and before the fork, and none of them
+//       reaches past the sidebar's right edge
+#[test]
+fn the_lane_controls_sit_before_the_fork_and_inside_a_narrow_sidebar() {
+    for width in [920.0, 1440.0] {
+        let sidebar_right = width * crate::dock::MIN_SIDEBAR_FRACTION;
+        for hidden in [false, true] {
+            let mut screen = lanes_screen_sized(hidden, egui::vec2(width, 900.0));
+            screen.settle_with_listed_lanes();
+            let fork = screen
+                .harness
+                .get_by_label("↳ Try a session-scoped redirect")
+                .rect();
+            let controls: &[&str] = if hidden {
+                &["Show lanes (8)"]
+            } else {
+                &["See more (3)", "Hide lanes"]
+            };
+            let last_lane = screen
+                .lane_titles()
+                .last()
+                .map(|title| screen.harness.get_by_label(&lane_row(title)).rect());
+            for label in controls {
+                let control = screen.harness.get_by_label(label).rect();
+                assert!(
+                    control.max.y <= fork.min.y,
+                    "{label} at {width}: after the fork"
+                );
+                assert!(
+                    last_lane.is_none_or(|lane| lane.max.y <= control.min.y),
+                    "{label} at {width}: above the last lane"
+                );
+                assert!(
+                    control.max.x <= sidebar_right,
+                    "{label} at {width}: past the sidebar"
+                );
+            }
+            screen.capture(&format!(
+                "lane-controls-{width}-{}",
+                if hidden { "hidden" } else { "open" }
+            ));
+        }
+    }
 }
 
 // Given: thr-1 with eight lanes whose list the person hid before

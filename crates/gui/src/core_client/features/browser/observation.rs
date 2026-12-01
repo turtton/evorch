@@ -48,8 +48,8 @@ use super::{
         Feature, FeatureContext, FeatureId, FeatureReply, Navigation, Visibility,
         data::{DataNotice, DataPayload, DataSource},
     },
+    clock::Clock,
     frame::Picture,
-    ops::Clock,
 };
 
 pub const TAG_BASE: u64 = 1 << 63;

@@ -1,46 +1,40 @@
-//! Desktop feature of the `browser` area (Stage 16b, PR B): the preview of an
-//! artifact in the renderer the core owns, its input and what it reports.
+//! Desktop feature of the `browser` area: the preview of an artifact in the renderer this
+//! window owns, its input and what it reports.
 //!
-//! The renderer lives in the core. This feature owns no helper process and no
-//! CEF: it asks the core for a session, opens a tab for an artifact
-//! (`OpenPreview`), subscribes to the tab's frames, shows them as a texture and
-//! sends mouse, key and IME input back as the DevTools input methods the renderer
-//! allows. Everything arrives through the shared connection: requests leave
-//! through the [`FeatureContext`], replies and events come to [`Feature::reply`] and
-//! [`Feature::event`], and the frames are taken from the shared latest-slot
-//! (`take_data`) while rendering.
+//! The page runs in a helper the window starts itself (`local_preview`), not in the core.
+//! The core is asked for one thing only: the stored HTML of the artifact, read whole and
+//! verified (`connection::html_artifact`). Everything after that, the page's frames, input,
+//! resize, Capture, Notices and Inspect, goes between this feature and the local helper, so
+//! the core's own renderer (the agents' tabs) is neither used nor held up by what a person
+//! looks at. The agents' observation (`observation`) is the core's and unchanged.
 //!
 //! ## Flow
 //!
-//! `open_preview(ArtifactRef)` (from the artifacts feature) only queues the
-//! reference. A later render creates the session (once), sends `OpenPreview`,
-//! and takes the tab from the operation's result: `Accepted` is not a result
-//! (see [`ops`]). The visible, selected tab then subscribes to its frames
-//! (`SubscribeRendererFrames`, then `start_data(DataSource::Frames)`) and turns
-//! streaming on; Capture results are taken with `DataSource::Capture`.
+//! `open_preview(ArtifactRef)` (from the artifacts feature or a conversation card) only
+//! queues the reference. A later pass makes it a [`Preview`] and, one at a time, asks the
+//! connection to read its page ([`FeatureContext::read_html`]). The verified bytes come back
+//! through [`Feature::html_read`], and the next pass hands them to the local renderer, which
+//! answers with a tab: `Opening`, then `Ready`, or why it cannot be shown.
 //!
 //! ## Rules
 //!
-//! * Receiving is the shared actor's (background); converting a BGRA frame and
-//!   uploading the texture happen here, on the GUI thread, once per render.
-//! * Mutations of one tab go out one at a time (subscription changes, resize,
-//!   user actions, then input), so a press is never overtaken by its release. Moves,
-//!   wheel steps and resizes are coalesced; the queue is bounded.
-//! * A stream stops when its tab is not selected, its area is not on screen, or the
-//!   whole area is not visible. [`BrowserFeature::stop_stream`] is the one place that
-//!   does it; `Feature::maintain` calls it (through the drive step) while the area is
-//!   collapsed, minimized or unavailable, where `render` is not called. Nothing is
-//!   ingested or drawn then, and `disconnected` drops pictures at once.
-//! * After a reconnect within the same core epoch the tab is found again
-//!   (`ListRendererTabs`) and, inside the 30 seconds grace, the session is
-//!   resumed. After a core restart, an expired grace or a helper crash the preview is
-//!   `Lost` and the user opens it again; nothing is reopened or replayed by itself.
-//! * A command whose outcome is unknown is not sent again; `Busy` is retried
-//!   only as the core advises, a few times.
+//! * Receiving and everything slow is the owner's and the actor's (background); converting
+//!   a BGRA frame and uploading the texture happen here, on the GUI thread, once per render.
+//! * A page belongs to the connection and the conversation it was opened in. A disconnect or
+//!   a change of the selection ends every preview and the read in flight; a late result of
+//!   either is not shown.
+//! * Input is the DevTools input methods the renderer allows. Moves, wheel steps and
+//!   resizes are coalesced; the queues are bounded; a command whose outcome is unknown is
+//!   not sent again. A paste is not forwarded (ADR 0034): the page never reads the host's
+//!   clipboard.
+//! * A tab that is not selected, whose area is not on screen, or whose window is minimized
+//!   or collapsed is told it is hidden, which stops its frames at once.
+//! * Without a renderer (no CEF, helper or bundle) the pane says why and shows the page's
+//!   source, bounded. It never hands the page to another program or to the core's renderer.
+mod clock;
 mod frame;
 pub(in crate::core_client) mod input;
 pub mod observation;
-mod ops;
 pub(in crate::core_client) mod preview;
 mod view;
 
@@ -50,170 +44,106 @@ pub(in crate::core_client) use view::page_has_focus;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     mem,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use super::{
-    Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, FeatureRequest,
-    Visibility,
-    data::{DataNotice, DataPayload, DataSource},
+    Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility, data::DataNotice,
 };
+use crate::core_client::{
+    connection::html_artifact::{HtmlReadError, HtmlReadScope},
+    local_preview::{self, Action as LocalAction, ActionResult, LocalPreview, Open, Scope, Status},
+};
+use clock::Clock;
 use frame::{DecodeJob, Decoders, bgra_to_image};
-use ops::{Clock, Failure, Finished, OpId, Ops};
 use preview::{
-    Action, Capture, InspectKind, Inspection, MAX_RESULT_BYTES, Notices, Phase, Preview, PreviewId,
-    Stream, bounded, bounded_lines,
+    Action, Capture, Inspection, MAX_RESULT_BYTES, MAX_SOURCE_BYTES, Notices, Phase, Preview,
+    PreviewId, Source, bounded, bounded_lines,
 };
+use renderer_ipc::{MAX_TABS, Viewport};
 use workbench_protocol::{
-    commands::Command,
-    errors::{ErrorCode, RetryAdvice},
     events::UiEvent,
     handshake::Capability,
-    namespaces::{
-        artifacts::{ArtifactRef, ArtifactsCommand},
-        browser::{
-            BrowserCommand, BrowserEvent, BrowserQuery, BrowserReply, MAX_RENDERER_TABS,
-            RendererId, RendererOutput, RendererOwnerKind, RendererSessionRef, RendererTab,
-            RendererViewport,
-            data::{BlobSource, MAX_CAPTURE_BLOB_BYTES, MediaType},
-        },
-    },
-    queries::{Query, QueryReply},
+    namespaces::{artifacts::ArtifactRef, browser::data::MAX_CAPTURE_BLOB_BYTES},
 };
 
-/// Previews open at once: the core's tab limit.
-const MAX_PREVIEWS: usize = MAX_RENDERER_TABS;
+/// Previews open at once: the local renderer's tab limit.
+const MAX_PREVIEWS: usize = MAX_TABS;
 /// Artifacts waiting for a later render; the newest are kept.
 const MAX_QUEUED: usize = 8;
 
 /// Why a preview that was asked for in another session or conversation is not opened.
 const LOST_STALE_OPEN: &str = "The connection or the conversation changed before this opened";
+const LOST_CONNECTION: &str = "The connection to the core ended. Open it again.";
 /// A preview opens at this size and is resized to its area afterwards.
-const OPEN_VIEWPORT: (u32, u32) = (960, 640);
+const OPEN_VIEWPORT: Viewport = Viewport {
+    width: 960,
+    height: 640,
+};
 const MIN_VIEWPORT: u32 = 64;
 /// At most one resize per tab in this interval.
 const RESIZE_INTERVAL: Duration = Duration::from_millis(100);
-/// A stream that stopped is not started again before this.
-const STREAM_COOLDOWN: Duration = Duration::from_millis(300);
-/// How long the core keeps a preview session after its connection ended.
-const GRACE: Duration = Duration::from_secs(30);
-/// The tab list is read at most this often because of tab events.
-const PROBE_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_STREAM_ATTEMPTS: u8 = 3;
-/// Data tags are the feature's own numbers, apart from request tags.
-const DATA_TAG_BASE: u64 = 1 << 32;
-const PROBE_TAG_BASE: u64 = 1 << 40;
-const ACK_TAG: u64 = 0;
+/// A page is rendered at the rate and with the timeouts the core's renderer gave it.
+const FRAME_RATE: u8 = 30;
+const OPEN_TIMEOUT_MS: u32 = 30_000;
+const CAPTURE_TIMEOUT_MS: u32 = 30_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Purpose {
-    CreateSession,
-    ResumeSession,
-    OpenPreview(PreviewId),
-    Subscribe(PreviewId),
-    Streaming(PreviewId, bool),
-    Unsubscribe(PreviewId),
-    Resize(PreviewId, RendererViewport),
-    Input(PreviewId),
-    Capture(PreviewId),
-    Notices(PreviewId),
-    Inspect(PreviewId, InspectKind),
-    CloseTab(PreviewId),
-}
-
-impl Purpose {
-    fn preview(&self) -> Option<PreviewId> {
-        match self {
-            Self::CreateSession | Self::ResumeSession => None,
-            Self::OpenPreview(id)
-            | Self::Subscribe(id)
-            | Self::Streaming(id, _)
-            | Self::Unsubscribe(id)
-            | Self::Resize(id, _)
-            | Self::Input(id)
-            | Self::Capture(id)
-            | Self::Notices(id)
-            | Self::Inspect(id, _)
-            | Self::CloseTab(id) => Some(*id),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DataKind {
-    Frames,
-    Capture,
-}
-
-struct Recovery {
-    session: RendererSessionRef,
-    token: RendererId,
-    /// When the connection of the session was lost.
-    since: Instant,
-    resumed: bool,
-    resuming: Option<OpId>,
-    /// The resume was asked for because a tab was missing (not only because an
-    /// open was in flight): a refusal then means the tab is gone.
-    for_missing: bool,
-    /// The tab list is to be read (again) before anything else is decided.
-    probe_due: bool,
-}
-
-enum SessionState {
-    None,
-    Creating(OpId),
-    Ready {
-        session: RendererSessionRef,
-        token: RendererId,
-    },
-    Recovering(Recovery),
-    Failed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Probe {
-    Idle,
-    Need,
-    Sent(u64),
-}
-
-/// What the screen asked for while drawing; applied in the drive step, which
-/// has the context to send with.
+/// What the screen asked for while drawing; applied in the drive step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UiRequest {
     Close(PreviewId),
     Reopen(PreviewId),
-    Retry(PreviewId),
     Do(PreviewId, Action),
+}
+
+/// The read of one page that the connection is making for this feature.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    preview: PreviewId,
+    scope: HtmlReadScope,
+}
+
+/// Called from the owner's threads when a frame or an answer is ready for the GUI thread.
+pub type Wake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+struct PreviewConfig {
+    dir: PathBuf,
+    wake: Wake,
+    /// A sealed bundle and renderer a test composition names. Never read from the environment.
+    #[cfg(target_os = "linux")]
+    bundle: Option<(PathBuf, PathBuf)>,
+}
+
+enum Local {
+    /// A window nobody gave a renderer to: every page falls back to its source.
+    Unconfigured,
+    /// Not started: the helper is bound and launched only when a page is opened.
+    Configured(PreviewConfig),
+    Running(LocalPreview),
 }
 
 pub struct BrowserFeature {
     observation: observation::ObservationFeature,
     clock: Clock,
     decoders: Decoders,
-    /// Data tags whose stream ended by itself: the shared slot is kept until
-    /// it is cancelled, which needs a context (the next pass).
-    pending_cancel: Vec<u64>,
     queue: VecDeque<ArtifactRef>,
-    ops: Ops<Purpose>,
-    session: SessionState,
     previews: Vec<Preview>,
     selected: Option<PreviewId>,
     next_preview: PreviewId,
-    data_tags: BTreeMap<u64, (PreviewId, DataKind)>,
-    next_data_tag: u64,
-    probe: Probe,
-    next_probe_tag: u64,
-    probe_wanted: bool,
-    last_probe: Option<Instant>,
-    /// When the connection was first seen lost; the grace counts from here.
-    lost_at: Option<Instant>,
-    /// Finished operations and the tab list, held for the next render (the
-    /// callbacks that deliver them have no context to send with).
-    done: Vec<Finished<Purpose>>,
-    tabs: Option<Result<Vec<RendererTab>, FeatureError>>,
+    local: Local,
+    /// A session of the core is installed (between `reset` and `disconnected`).
+    online: bool,
+    /// Advance on a disconnect and on a change of the selection, so that what was started
+    /// under an earlier one is never mistaken for the present (A→B→A is three scopes).
+    connection: u64,
+    selection: u64,
+    reading: Option<Reading>,
+    frames_shown: u64,
+    results_taken: u64,
+    next_read: u64,
     requests: Vec<UiRequest>,
     wake: Option<Instant>,
     notice: Option<String>,
@@ -229,8 +159,11 @@ fn merge_wake(wake: &mut Option<Instant>, at: Instant) {
     *wake = Some(wake.map_or(at, |w| w.min(at)));
 }
 
-fn backoff(attempts: u8) -> Duration {
-    STREAM_COOLDOWN * 2u32.pow(u32::from(attempts.min(6)))
+fn is_unavailable(error: &local_preview::Error) -> bool {
+    matches!(
+        error,
+        local_preview::Error::Start(_) | local_preview::Error::CleanupUnconfirmed(_)
+    )
 }
 
 impl BrowserFeature {
@@ -239,51 +172,127 @@ impl BrowserFeature {
             observation: observation::ObservationFeature::with_clock(clock.clone()),
             clock,
             decoders: Decoders::default(),
-            pending_cancel: Vec::new(),
             queue: VecDeque::new(),
-            ops: Ops::default(),
-            session: SessionState::None,
             previews: Vec::new(),
             selected: None,
             next_preview: 0,
-            data_tags: BTreeMap::new(),
-            next_data_tag: DATA_TAG_BASE,
-            probe: Probe::Idle,
-            next_probe_tag: PROBE_TAG_BASE,
-            probe_wanted: false,
-            last_probe: None,
-            lost_at: None,
-            done: Vec::new(),
-            tabs: None,
+            local: Local::Unconfigured,
+            online: false,
+            connection: 1,
+            selection: 1,
+            reading: None,
+            frames_shown: 0,
+            results_taken: 0,
+            next_read: 0,
             requests: Vec::new(),
             wake: None,
             notice: None,
         }
     }
 
-    /// What came back since the last pass: finished operations and the tab list.
-    fn settle(&mut self, ctx: &mut FeatureContext<'_>) {
-        let now = self.clock.now();
-        for f in mem::take(&mut self.done) {
-            self.on_finished(f, ctx, now);
+    /// Gives the window its offline renderer. Nothing starts until a page is opened.
+    pub fn configure_preview(&mut self, config_dir: PathBuf, wake: Wake) {
+        self.local = Local::Configured(PreviewConfig {
+            dir: config_dir,
+            wake,
+            #[cfg(target_os = "linux")]
+            bundle: None,
+        });
+    }
+
+    /// A test composition's renderer: the sealed guard `bundle` and the `renderer` it may
+    /// start. A product window uses [`Self::configure_preview`] and the bundle installed
+    /// beside it.
+    #[cfg(target_os = "linux")]
+    pub fn configure_preview_with_bundle(
+        &mut self,
+        config_dir: PathBuf,
+        wake: Wake,
+        bundle: PathBuf,
+        renderer: PathBuf,
+    ) {
+        self.local = Local::Configured(PreviewConfig {
+            dir: config_dir,
+            wake,
+            bundle: Some((bundle, renderer)),
+        });
+    }
+
+    /// The window is leaving: signal the owner to stop at once, and hand back what ends it.
+    pub fn shutdown_preview(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.previews.clear();
+        match mem::replace(&mut self.local, Local::Unconfigured) {
+            Local::Running(local) => Some(local.shutdown()),
+            _ => None,
         }
-        if let Some(tabs) = self.tabs.take() {
-            self.on_tabs(tabs, now);
+    }
+
+    /// How many frames of the local renderer were put on screen so far (an end-to-end test
+    /// watches it advance).
+    pub fn frames_shown(&self) -> u64 {
+        self.frames_shown
+    }
+
+    /// How many answers of the local renderer to Capture, Notices and Inspect arrived so far (an
+    /// end-to-end test waits for the next one after it asked).
+    pub fn results_taken(&self) -> u64 {
+        self.results_taken
+    }
+
+    /// How many previews have a picture on screen.
+    pub fn pictures_shown(&self) -> usize {
+        self.previews
+            .iter()
+            .filter(|p| p.picture.texture().is_some())
+            .count()
+    }
+
+    fn scope(&self) -> Option<Scope> {
+        self.online.then_some(Scope {
+            connection: self.connection,
+            selection: self.selection,
+        })
+    }
+
+    fn sync_scope(&self) {
+        if let Local::Running(local) = &self.local {
+            local.set_scope(self.scope());
+        }
+    }
+
+    /// The owner, started on first use. A failure to start is the reason the page falls back
+    /// to its source; the next page tries again.
+    fn local(&mut self) -> Result<&LocalPreview, String> {
+        if let Local::Configured(config) = &self.local {
+            let wake = {
+                let wake = config.wake.clone();
+                move || wake()
+            };
+            #[cfg(target_os = "linux")]
+            let made = match &config.bundle {
+                Some((bundle, renderer)) => {
+                    LocalPreview::from_bundle(config.dir.clone(), wake, bundle, renderer.clone())
+                }
+                None => LocalPreview::new(config.dir.clone(), wake),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let made = LocalPreview::new(config.dir.clone(), wake);
+            match made {
+                Ok(local) => {
+                    local.set_scope(self.scope());
+                    self.local = Local::Running(local);
+                }
+                Err(error) => return Err(format!("Offline preview unavailable: {error}")),
+            }
+        }
+        match &self.local {
+            Local::Running(local) => Ok(local),
+            _ => Err("Offline preview unavailable: this window has no renderer".to_owned()),
         }
     }
 
     fn index(&self, id: PreviewId) -> Option<usize> {
         self.previews.iter().position(|p| p.id == id)
-    }
-
-    fn data_tag(&mut self, preview: PreviewId, kind: DataKind) -> u64 {
-        self.next_data_tag += 1;
-        self.data_tags.insert(self.next_data_tag, (preview, kind));
-        self.next_data_tag
-    }
-
-    fn wake_at(&mut self, at: Instant) {
-        merge_wake(&mut self.wake, at);
     }
 
     fn select_default(&mut self) {
@@ -298,7 +307,7 @@ impl BrowserFeature {
             if let Some(existing) = self.previews.iter().find(|p| p.artifact == artifact) {
                 let id = existing.id;
                 self.selected = Some(id);
-                if matches!(existing.phase, Phase::Lost(_)) {
+                if matches!(existing.phase, Phase::Lost(_) | Phase::Unavailable(_)) {
                     self.requests.push(UiRequest::Reopen(id));
                 }
                 continue;
@@ -316,140 +325,48 @@ impl BrowserFeature {
         }
     }
 
-    fn wants_stream(&self, p: &Preview, now: Instant) -> bool {
-        p.is_open()
-            && p.visible
-            && self.selected == Some(p.id)
-            && p.cooldown.is_none_or(|until| until <= now)
-    }
-
-    /// The one place that ends a stream: the data connection is cancelled, the
-    /// frame picture dropped and the subscription and the tab's streaming are
-    /// undone (queued with the tab's other requests, so their order holds). A
-    /// Capture (receiving, decoding or shown) is separate and is not touched.
-    fn stop_stream(&mut self, idx: usize, ctx: &mut FeatureContext<'_>) {
-        let now = self.clock.now();
-        let p = &mut self.previews[idx];
-        let (subscription, tag) = match mem::replace(&mut p.stream, Stream::Off) {
-            Stream::Binding { subscription, tag } | Stream::Live { subscription, tag } => {
-                (Some(subscription), Some(tag))
-            }
-            other => {
-                p.stream = other;
-                (None, None)
-            }
-        };
-        if let Some(tag) = tag {
-            ctx.cancel_data(tag);
-            self.data_tags.remove(&tag);
-        }
-        let p = &mut self.previews[idx];
-        p.picture.clear();
-        p.frame_ready = false;
-        p.shown = None;
-        p.cooldown = Some(now + STREAM_COOLDOWN);
-        if let Some(subscription) = subscription {
-            p.queue(Action::Unsubscribe(subscription));
-        }
-        if p.streaming_asked || p.tab.as_ref().is_some_and(|t| t.streaming) {
-            p.queue(Action::StreamingOff);
-        }
-        self.wake_at(now + STREAM_COOLDOWN);
-    }
-
     fn remove_preview(&mut self, id: PreviewId, ctx: &mut FeatureContext<'_>) {
-        let tags: Vec<u64> = self
-            .data_tags
-            .iter()
-            .filter(|(_, (p, _))| *p == id)
-            .map(|(t, _)| *t)
-            .collect();
-        for tag in tags {
-            ctx.cancel_data(tag);
-            self.data_tags.remove(&tag);
+        if let Some(reading) = self.reading.filter(|r| r.preview == id) {
+            ctx.cancel_html(reading.scope);
+            self.reading = None;
         }
-        self.ops.abandon_where(|p| p.preview() == Some(id));
         self.previews.retain(|p| p.id != id);
         self.select_default();
     }
 
-    // ---- drive: everything that sends --------------------------------
+    // ---- drive ----------------------------------------------------------
 
     fn drive(&mut self, ctx: &mut FeatureContext<'_>) {
         let now = self.clock.now();
         self.wake = None;
-        for tag in mem::take(&mut self.pending_cancel) {
-            ctx.cancel_data(tag);
-        }
         for request in mem::take(&mut self.requests) {
             self.apply_request(request, ctx);
         }
-        self.drive_session(now);
+        self.poll();
         for idx in 0..self.previews.len() {
-            self.drive_preview(idx, ctx, now);
+            if self.previews[idx].phase == Phase::Starting {
+                self.open_local(idx);
+            }
         }
-        self.send_probe(ctx, now);
-        self.flush(ctx, now);
-    }
-
-    fn flush(&mut self, ctx: &mut FeatureContext<'_>, now: Instant) {
-        for _ in 0..8 {
-            let mut sent = 0;
-            let recovering = matches!(&self.session, SessionState::Recovering(rec) if !rec.resumed);
-            let (finished, wake) = self.ops.drive(
-                now,
-                &|purpose| recovering && purpose.preview().is_some(),
-                &mut |tag, request| {
-                    sent += 1;
-                    match request {
-                        FeatureRequest::Command(command) => ctx.command(tag, command),
-                        FeatureRequest::Query(query) => ctx.query(tag, query),
-                    }
-                },
-            );
-            if let Some(at) = wake {
-                self.wake_at(at);
-            }
-            let ended = finished.len();
-            for f in finished {
-                self.on_finished(f, ctx, now);
-            }
-            if sent == 0 && ended == 0 {
-                break;
-            }
+        self.start_read(ctx);
+        for idx in 0..self.previews.len() {
+            self.drive_preview(idx, now);
         }
     }
 
     fn apply_request(&mut self, request: UiRequest, ctx: &mut FeatureContext<'_>) {
         match request {
-            UiRequest::Close(id) => {
-                let Some(idx) = self.index(id) else { return };
-                if self.previews[idx].is_open() {
-                    self.previews[idx].queue(Action::Close);
-                } else {
-                    self.remove_preview(id, ctx);
-                }
-            }
+            UiRequest::Close(id) => self.remove_preview(id, ctx),
             UiRequest::Reopen(id) => {
                 let Some(idx) = self.index(id) else { return };
                 let p = &mut self.previews[idx];
-                if matches!(p.phase, Phase::Lost(_)) {
-                    p.forget_connection();
-                    p.tab = None;
-                    p.resize_failed = None;
+                if matches!(p.phase, Phase::Lost(_) | Phase::Unavailable(_)) {
+                    p.drop_page();
+                    p.head = None;
+                    p.source = None;
                     p.status = None;
                     p.phase = Phase::Waiting;
                     self.selected = Some(id);
-                }
-            }
-            UiRequest::Retry(id) => {
-                let Some(idx) = self.index(id) else { return };
-                let p = &mut self.previews[idx];
-                p.resize_failed = None;
-                if matches!(p.stream, Stream::Blocked(_)) {
-                    p.stream = Stream::Off;
-                    p.attempts = 0;
-                    p.cooldown = None;
                 }
             }
             UiRequest::Do(id, action) => {
@@ -462,216 +379,129 @@ impl BrowserFeature {
         }
     }
 
-    fn drive_session(&mut self, now: Instant) {
-        let waiting = self.previews.iter().any(|p| p.phase == Phase::Waiting);
-        match &self.session {
-            SessionState::None | SessionState::Failed if waiting => {
-                let op = self.ops.submit(
-                    Purpose::CreateSession,
-                    Command::Browser(BrowserCommand::CreateRendererSession {}),
-                    now,
-                );
-                self.session = SessionState::Creating(op);
-            }
-            SessionState::Ready { session, .. } => {
-                let session = session.clone();
-                for idx in 0..self.previews.len() {
-                    if self.previews[idx].phase == Phase::Waiting {
-                        self.submit_open(idx, &session, now);
+    /// The next page waiting for its turn is read, when no other read is in flight (the
+    /// connection reads one at a time).
+    fn start_read(&mut self, ctx: &mut FeatureContext<'_>) {
+        if self.reading.is_some() || !self.online || !ctx.connected() {
+            return;
+        }
+        let Some(idx) = self.previews.iter().position(|p| p.phase == Phase::Waiting) else {
+            return;
+        };
+        let selection = ctx.selection();
+        let p = &mut self.previews[idx];
+        if selection.project.as_ref() != Some(&p.artifact.project)
+            || selection.thread.as_ref() != Some(&p.artifact.thread)
+        {
+            p.phase = Phase::Lost(LOST_STALE_OPEN.to_owned());
+            return;
+        }
+        self.next_read += 1;
+        let scope = HtmlReadScope {
+            connection: self.connection,
+            selection: self.selection,
+            tab: self.next_read,
+        };
+        p.phase = Phase::Reading(scope.tab);
+        p.status = None;
+        self.reading = Some(Reading {
+            preview: p.id,
+            scope,
+        });
+        ctx.read_html(scope, p.artifact.clone());
+    }
+
+    /// What the local renderer reports: a tab that opened, or ended.
+    fn poll(&mut self) {
+        for p in &mut self.previews {
+            let Some(status) = p.tab.as_ref().map(|tab| tab.status()) else {
+                continue;
+            };
+            match status {
+                Status::Opening => {}
+                Status::Ready(viewport) => {
+                    p.viewport = Some(viewport);
+                    if p.resize_sent == Some(viewport) {
+                        p.resize_sent = None;
+                    }
+                    if p.phase == Phase::Opening {
+                        p.phase = Phase::Open;
+                        p.head = None;
                     }
                 }
-            }
-            _ => {}
-        }
-        if let SessionState::Recovering(rec) = &mut self.session
-            && rec.resuming.is_none()
-            && rec.probe_due
-            && self.probe == Probe::Idle
-        {
-            rec.probe_due = false;
-            self.probe = Probe::Need;
-        }
-        if self.probe_wanted
-            && self.probe == Probe::Idle
-            && matches!(self.session, SessionState::Ready { .. })
-            && self.previews.iter().any(|p| p.tab.is_some())
-        {
-            let due = self
-                .last_probe
-                .is_none_or(|at| now.duration_since(at) >= PROBE_INTERVAL);
-            if due {
-                self.probe = Probe::Need;
-            } else if let Some(at) = self.last_probe {
-                self.wake_at(at + PROBE_INTERVAL);
-            }
-        }
-    }
-
-    /// Ends what a preview that `keep` does not keep was asked for before the session or the
-    /// conversation changed, so that nothing is opened in a later one:
-    /// - Waiting for a session, or an `OpenPreview` whose next send is not yet handed to the
-    ///   connection (not sent, or refused as busy and waiting to be sent again): the preview is
-    ///   lost and the command is dropped.
-    /// - An `OpenPreview` already handed over: the connection may still refuse it if queued.
-    ///   It is not repeated by itself any more, so a busy answer that comes later loses the
-    ///   preview; an accepted or unknown outcome is unchanged.
-    ///
-    /// Only an explicit reopen opens a lost preview again.
-    fn lose_stale_opens(&mut self, why: &str, keep: impl Fn(&Preview) -> bool) {
-        for p in &mut self.previews {
-            if keep(p) {
-                continue;
-            }
-            match p.phase {
-                Phase::Waiting => p.phase = Phase::Lost(why.to_owned()),
-                Phase::Opening(op) if self.ops.awaits_send(op) => {
-                    self.ops.abandon(op);
-                    p.phase = Phase::Lost(why.to_owned());
+                Status::Ended(error) => {
+                    Self::fail(p, error.to_string(), is_unavailable(&error));
                 }
-                Phase::Opening(op) => self.ops.forbid_retry(op),
-                _ => {}
             }
         }
     }
 
-    fn submit_open(&mut self, idx: usize, session: &RendererSessionRef, now: Instant) {
-        let p = &mut self.previews[idx];
-        let viewport = p.want_viewport.unwrap_or(RendererViewport {
-            width: OPEN_VIEWPORT.0,
-            height: OPEN_VIEWPORT.1,
-        });
-        let command = Command::Artifacts(ArtifactsCommand::OpenPreview {
-            artifact: p.artifact.clone(),
-            session: session.clone(),
-            viewport,
-        });
-        let op = self.ops.submit(Purpose::OpenPreview(p.id), command, now);
-        p.phase = Phase::Opening(op);
-        p.status = None;
+    /// The page cannot be shown: `reason` is said, and with `unavailable` (the renderer is
+    /// what is missing) so is its source.
+    fn fail(p: &mut Preview, reason: String, unavailable: bool) {
+        p.drop_page();
+        if unavailable {
+            p.source = p.head.take().map(|(head, cut)| Source::head(&head, cut));
+            p.phase = Phase::Unavailable(reason);
+        } else {
+            p.head = None;
+            p.phase = Phase::Lost(reason);
+        }
     }
 
-    fn send_probe(&mut self, ctx: &mut FeatureContext<'_>, now: Instant) {
-        if self.probe != Probe::Need {
+    /// The verified page goes to the local renderer, which opens a tab for it.
+    fn open_local(&mut self, idx: usize) {
+        let Some(page) = self.previews[idx].page.take() else {
+            self.previews[idx].phase = Phase::Lost("The page is no longer held".to_owned());
             return;
-        }
-        if !matches!(
-            self.session,
-            SessionState::Ready { .. } | SessionState::Recovering(_)
-        ) {
-            self.probe = Probe::Idle;
-            return;
-        }
-        self.next_probe_tag += 1;
-        let tag = self.next_probe_tag;
-        self.probe = Probe::Sent(tag);
-        self.probe_wanted = false;
-        self.last_probe = Some(now);
-        ctx.query(
-            tag,
-            Query::Browser(BrowserQuery::ListRendererTabs {
-                offset: 0,
-                limit: MAX_RENDERER_TABS as u32,
-            }),
-        );
-    }
-
-    /// The next request for a tab, when none is in flight: undoing a
-    /// subscription, starting one, resizing, what the user asked for, input.
-    fn drive_preview(&mut self, idx: usize, ctx: &mut FeatureContext<'_>, now: Instant) {
-        if !matches!(self.session, SessionState::Ready { .. }) || !self.previews[idx].is_open() {
-            return;
-        }
-        let want = self.wants_stream(&self.previews[idx], now);
-        if !want
-            && matches!(
-                self.previews[idx].stream,
-                Stream::Binding { .. } | Stream::Live { .. }
-            )
-        {
-            self.stop_stream(idx, ctx);
-        }
-        let p = &mut self.previews[idx];
-        if p.lane.is_some() {
-            return;
-        }
-        let Some(tab) = p.tab.clone() else { return };
-        let id = p.id;
-        let reference = tab.reference.clone();
-        let submit = |ops: &mut Ops<Purpose>, purpose: Purpose, command: BrowserCommand| {
-            ops.submit(purpose, Command::Browser(command), now)
         };
-
-        // 1. Undo what a stopped stream left behind.
-        if let Some(at) = p
-            .actions
-            .iter()
-            .position(|a| matches!(a, Action::Unsubscribe(_) | Action::StreamingOff))
-        {
-            let op = match p.actions.remove(at).unwrap() {
-                Action::Unsubscribe(subscription) => submit(
-                    &mut self.ops,
-                    Purpose::Unsubscribe(id),
-                    BrowserCommand::UnsubscribeRendererFrames { subscription },
-                ),
-                _ => {
-                    p.streaming_asked = false;
-                    submit(
-                        &mut self.ops,
-                        Purpose::Streaming(id, false),
-                        BrowserCommand::SetRendererStreaming {
-                            tab: reference,
-                            enabled: false,
-                        },
-                    )
-                }
-            };
-            p.lane = Some(op);
-            return;
-        }
-        // 2. Start the stream of a tab that is shown.
-        if want {
-            match p.stream {
-                Stream::Off => {
-                    let op = submit(
-                        &mut self.ops,
-                        Purpose::Subscribe(id),
-                        BrowserCommand::SubscribeRendererFrames { tab: reference },
-                    );
-                    p.stream = Stream::Subscribing(op);
-                    p.lane = Some(op);
-                    return;
-                }
-                Stream::Binding { .. } | Stream::Live { .. }
-                    if !tab.streaming && !p.streaming_asked =>
-                {
-                    p.streaming_asked = true;
-                    let op = submit(
-                        &mut self.ops,
-                        Purpose::Streaming(id, true),
-                        BrowserCommand::SetRendererStreaming {
-                            tab: reference,
-                            enabled: true,
-                        },
-                    );
-                    p.lane = Some(op);
-                    return;
-                }
-                _ => {}
+        let viewport = self.previews[idx].want_viewport.unwrap_or(OPEN_VIEWPORT);
+        let scope = self.scope();
+        let result = match (scope, self.local()) {
+            (Some(scope), Ok(local)) => local
+                .open(
+                    scope,
+                    Open {
+                        html: page,
+                        viewport,
+                        frame_rate: FRAME_RATE,
+                        timeout_ms: OPEN_TIMEOUT_MS,
+                    },
+                )
+                .map_err(|error| (error.to_string(), is_unavailable(&error))),
+            (None, _) => Err((LOST_CONNECTION.to_owned(), false)),
+            (_, Err(reason)) => Err((reason, true)),
+        };
+        let p = &mut self.previews[idx];
+        match result {
+            Ok(tab) => {
+                p.tab = Some(tab);
+                p.phase = Phase::Opening;
             }
-        } else if let Some(until) = p.cooldown
-            && until > now
-            && p.visible
-        {
-            merge_wake(&mut self.wake, until);
+            Err((reason, unavailable)) => Self::fail(p, reason, unavailable),
         }
-        // 3. Resize to the area, at most once in an interval.
-        // A failure holds only for the size that failed: a different wish lifts it.
-        if p.resize_failed.is_some() && p.resize_failed != p.want_viewport {
-            p.resize_failed = None;
+    }
+
+    /// The next requests for one tab: whether it is shown, its size, what the person asked
+    /// for, input.
+    fn drive_preview(&mut self, idx: usize, now: Instant) {
+        let selected = self.selected == Some(self.previews[idx].id);
+        let p = &mut self.previews[idx];
+        let Some(tab) = &p.tab else { return };
+        let want = p.visible && selected;
+        if want != p.told_visible {
+            tab.set_visible(want);
+            p.told_visible = want;
+            if !want {
+                p.picture.clear();
+                p.shown = None;
+            }
+        }
+        if !p.is_open() {
+            return;
         }
         if let Some(want) = p.want_viewport
-            && want != tab.viewport
-            && p.resize_failed != Some(want)
+            && Some(want) != p.resize_sent.or(p.viewport)
         {
             match p.last_resize {
                 Some(last) if now.duration_since(last) < RESIZE_INTERVAL => {
@@ -679,648 +509,109 @@ impl BrowserFeature {
                 }
                 _ => {
                     p.last_resize = Some(now);
-                    let op = submit(
-                        &mut self.ops,
-                        Purpose::Resize(id, want),
-                        BrowserCommand::ResizeRendererTab {
-                            tab: reference,
-                            viewport: want,
-                        },
-                    );
-                    p.lane = Some(op);
-                    return;
+                    p.resize_sent = Some(want);
+                    tab.resize(want);
                 }
             }
         }
-        // 4. What the user asked for. One Capture at a time: a second one would
-        // overwrite the data tag of the first and leave its blob slot taken.
-        if matches!(p.capture, Capture::Receiving(_) | Capture::Decoding(_)) {
+        if matches!(p.capture, Capture::Receiving | Capture::Decoding(_)) {
             p.actions.retain(|a| *a != Action::Capture);
         }
-        if let Some(action) = p.actions.pop_front() {
-            let (purpose, command) = match action {
-                Action::Capture => {
-                    p.capture_picture.clear();
-                    p.capture = Capture::Receiving(None);
-                    (
-                        Purpose::Capture(id),
-                        BrowserCommand::CaptureRendererTab { tab: reference },
-                    )
-                }
-                Action::Notices => (
-                    Purpose::Notices(id),
-                    BrowserCommand::TakeRendererNotices { tab: reference },
-                ),
-                Action::Inspect(kind) => (
-                    Purpose::Inspect(id, kind),
-                    BrowserCommand::RendererCdp {
-                        tab: reference,
-                        method: kind.method().to_owned(),
-                        params: kind.params(),
-                    },
-                ),
-                Action::Close => (
-                    Purpose::CloseTab(id),
-                    BrowserCommand::CloseRendererTab { tab: reference },
-                ),
-                Action::Unsubscribe(_) | Action::StreamingOff => unreachable!("handled above"),
-            };
-            let op = submit(&mut self.ops, purpose, command);
-            p.lane = Some(op);
-            return;
-        }
-        // 5. Input, in the order it was made.
-        if let Some(input) = p.input.pop() {
-            let (method, params) = input.cdp();
-            let op = submit(
-                &mut self.ops,
-                Purpose::Input(id),
-                BrowserCommand::RendererCdp {
-                    tab: reference,
-                    method: method.to_owned(),
-                    params,
+        if p.in_flight.is_none()
+            && let Some(&action) = p.actions.front()
+        {
+            let asked = match action {
+                Action::Capture => LocalAction::Capture {
+                    timeout_ms: CAPTURE_TIMEOUT_MS,
                 },
-            );
-            p.lane = Some(op);
+                Action::Notices => LocalAction::Notices,
+                Action::Inspect(kind) => LocalAction::Inspect(kind),
+            };
+            if tab.request(asked) {
+                p.actions.pop_front();
+                p.in_flight = Some(action);
+                if action == Action::Capture {
+                    p.capture_picture.clear();
+                    p.capture = Capture::Receiving;
+                }
+            }
+        }
+        while let Some(input) = p.input.pop() {
+            tab.input(input);
         }
     }
 
-    // ---- results ------------------------------------------------------
+    // ---- frames and results -----------------------------------------------
 
-    fn is_gone(failure: &Failure) -> bool {
-        use workbench_protocol::namespaces::browser::RendererFailure::*;
-        match failure {
-            Failure::Renderer(Closed | StaleGeneration | Restart | Unavailable) => true,
-            Failure::Refused(e) => matches!(
-                e.code,
-                Some(ErrorCode::PermissionDenied | ErrorCode::NotFound | ErrorCode::StaleEpoch)
-            ),
-            _ => false,
-        }
-    }
-
-    fn lose(&mut self, idx: usize, why: String, ctx: &mut FeatureContext<'_>) {
-        for tag in self.tags_of(self.previews[idx].id) {
-            ctx.cancel_data(tag);
-            self.data_tags.remove(&tag);
-        }
-        let id = self.previews[idx].id;
-        self.ops.abandon_where(|p| p.preview() == Some(id));
-        let p = &mut self.previews[idx];
-        p.forget_connection();
-        p.lane = None;
-        p.actions.clear();
-        p.phase = Phase::Lost(why);
-    }
-
-    fn tags_of(&self, id: PreviewId) -> Vec<u64> {
-        self.data_tags
-            .iter()
-            .filter(|(_, (p, _))| *p == id)
-            .map(|(t, _)| *t)
-            .collect()
-    }
-
-    fn on_finished(&mut self, f: Finished<Purpose>, ctx: &mut FeatureContext<'_>, now: Instant) {
-        let Finished {
-            id: op,
-            purpose,
-            operation,
-            result,
-        } = f;
-        // Only a matching terminal reply can finish with an output or a
-        // renderer failure. A timeout, rejection or stale reply must not ACK.
-        if let Some(operation_id) = &operation
-            && matches!(&result, Ok(_) | Err(Failure::Renderer(_)))
-        {
-            ctx.command(
-                ACK_TAG,
-                Command::Browser(BrowserCommand::AcknowledgeRendererOperation {
-                    operation_id: operation_id.clone(),
-                }),
-            );
-        }
-        if let Some(pid) = purpose.preview()
-            && let Some(idx) = self.index(pid)
-            && self.previews[idx].lane == Some(op)
-        {
-            self.previews[idx].lane = None;
-        }
-        match purpose {
-            Purpose::CreateSession => self.on_session(result),
-            Purpose::ResumeSession => self.on_resumed(result),
-            Purpose::OpenPreview(pid) => self.on_opened(pid, result, ctx),
-            Purpose::Subscribe(pid) => self.on_subscribed(pid, result, ctx, now),
-            Purpose::Capture(pid) => self.on_captured(pid, operation, result, ctx),
-            purpose => {
-                let Some(pid) = purpose.preview() else { return };
-                let Some(idx) = self.index(pid) else { return };
-                match (&purpose, result) {
-                    (Purpose::Streaming(_, enabled), Ok(_)) => {
-                        if let Some(tab) = self.previews[idx].tab.as_mut() {
-                            tab.streaming = *enabled;
-                        }
+    fn ingest(&mut self, egui_ctx: &egui::Context) {
+        for p in &mut self.previews {
+            let Some(tab) = &p.tab else { continue };
+            if let Some(frame) = tab.take_frame() {
+                match bgra_to_image(&frame) {
+                    Ok(image) => {
+                        p.shown = Some([frame.width, frame.height]);
+                        self.frames_shown += 1;
+                        p.picture
+                            .show(egui_ctx, "browser-preview", image, Some(frame.seq));
+                        p.status = None;
                     }
-                    (Purpose::Resize(_, viewport), Ok(_)) => {
-                        if let Some(tab) = self.previews[idx].tab.as_mut() {
-                            tab.viewport = *viewport;
-                        }
+                    Err(error) => p.status = Some(error.describe()),
+                }
+            }
+            if let Some(result) = tab.take_result() {
+                self.results_taken += 1;
+                let asked = p.in_flight.take();
+                match result {
+                    Ok(ActionResult::Capture(png)) => {
+                        p.capture = if png.len() as u64 > MAX_CAPTURE_BLOB_BYTES {
+                            Capture::Failed(format!(
+                                "The capture is too large ({} bytes)",
+                                png.len()
+                            ))
+                        } else {
+                            match DecodeJob::start(png, egui_ctx.clone(), &self.decoders) {
+                                Some(job) => Capture::Decoding(job),
+                                None => Capture::Failed(
+                                    "Too many images are being decoded. Wait a moment and try again."
+                                        .to_owned(),
+                                ),
+                            }
+                        };
                     }
-                    (Purpose::Notices(_), Ok(RendererOutput::Notices { blocked, dialogs })) => {
-                        let (blocked, a) = bounded_lines(&blocked);
-                        let (dialogs, b) = bounded_lines(&dialogs);
-                        self.previews[idx].notices = Some(Notices {
+                    Ok(ActionResult::Notices(notices)) => {
+                        let (blocked, a) = bounded_lines(&notices.blocked);
+                        let (dialogs, b) = bounded_lines(&notices.dialogs);
+                        p.notices = Some(Notices {
                             blocked,
                             dialogs,
                             truncated: a || b,
                         });
                     }
-                    (Purpose::Inspect(_, kind), Ok(RendererOutput::Cdp { result })) => {
-                        let pretty = serde_json::to_string_pretty(&result).unwrap_or_default();
+                    Ok(ActionResult::Inspect(kind, value)) => {
+                        let pretty = serde_json::to_string_pretty(&value).unwrap_or_default();
                         let (text, truncated) = bounded(&pretty, MAX_RESULT_BYTES);
-                        self.previews[idx].inspection = Some(Inspection {
+                        p.inspection = Some(Inspection {
                             label: kind.label(),
                             text,
                             truncated,
                         });
                     }
-                    (Purpose::CloseTab(_), Ok(_)) => self.remove_preview(pid, ctx),
-                    (Purpose::CloseTab(_), Err(failure)) if Self::is_gone(&failure) => {
-                        self.remove_preview(pid, ctx)
-                    }
-                    (Purpose::Unsubscribe(_), _) | (Purpose::Input(_), Ok(_)) => {}
-                    (_, Ok(_)) => {
-                        self.previews[idx].status =
-                            Some("Unexpected reply from the core".to_owned());
-                    }
-                    (purpose, Err(failure)) => {
-                        if Self::is_gone(&failure) {
-                            self.lose(
-                                idx,
-                                format!("The preview was closed ({})", failure.describe()),
-                                ctx,
-                            );
-                        } else {
-                            if let Purpose::Resize(_, viewport) = purpose {
-                                // Not sent again for this size, whatever the reason: a
-                                // new size is the next try.
-                                self.previews[idx].resize_failed = Some(*viewport);
-                            }
-                            let what = match purpose {
-                                Purpose::Input(_) => "Input",
-                                Purpose::Resize(..) => "Resize",
-                                Purpose::Streaming(..) => "Streaming",
-                                Purpose::Notices(_) => "Reading notices",
-                                Purpose::Inspect(..) => "Inspection",
+                    Err(error) => match asked {
+                        Some(Action::Capture) => {
+                            p.capture_picture.clear();
+                            p.capture = Capture::Failed(format!("Capture failed: {error}"));
+                        }
+                        other => {
+                            let what = match other {
+                                Some(Action::Notices) => "Reading notices",
+                                Some(Action::Inspect(_)) => "Inspection",
                                 _ => "Operation",
                             };
-                            self.previews[idx].status =
-                                Some(format!("{what} failed: {}", failure.describe()));
+                            p.status = Some(format!("{what} failed: {error}"));
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    fn on_session(&mut self, result: Result<RendererOutput, Failure>) {
-        match result {
-            Ok(RendererOutput::Session {
-                session,
-                resume_token,
-            }) => {
-                self.session = SessionState::Ready {
-                    session,
-                    token: resume_token,
-                }
-            }
-            other => {
-                let why = match other {
-                    Err(failure) => failure.describe(),
-                    Ok(_) => "Unexpected reply from the core".to_owned(),
-                };
-                self.session = SessionState::Failed;
-                for p in &mut self.previews {
-                    if p.phase == Phase::Waiting {
-                        p.phase = Phase::Lost(format!("Could not create a session: {why}"));
-                    }
-                }
-            }
-        }
-    }
-
-    fn on_resumed(&mut self, result: Result<RendererOutput, Failure>) {
-        let SessionState::Recovering(rec) = &mut self.session else {
-            return;
-        };
-        match result {
-            Ok(RendererOutput::Session {
-                session,
-                resume_token,
-            }) => {
-                rec.session = session;
-                rec.token = resume_token;
-                rec.resumed = true;
-                rec.resuming = None;
-                self.probe = Probe::Need;
-            }
-            other => {
-                let why = match other {
-                    Err(failure) => failure.describe(),
-                    Ok(_) => "Unexpected reply from the core".to_owned(),
-                };
-                if rec.for_missing {
-                    self.abandon_recovery(&why);
-                } else {
-                    // Nothing was missing: the session was not detached, and what
-                    // is in flight is asked about as usual.
-                    rec.resuming = None;
-                    rec.resumed = true;
-                    self.probe = Probe::Need;
-                }
-            }
-        }
-    }
-
-    /// The session is gone: what was waiting for it is lost, to be opened again.
-    fn abandon_recovery(&mut self, why: &str) {
-        self.session = SessionState::None;
-        self.lost_at = None;
-        self.probe = Probe::Idle;
-        for p in &mut self.previews {
-            if p.phase == Phase::Suspended {
-                p.phase = Phase::Lost(format!(
-                    "Could not resume the session ({why}). Open it again."
-                ));
-            }
-        }
-        self.forget_lost_operations();
-    }
-
-    /// What was asked for a preview that is lost is not waited for any more.
-    fn forget_lost_operations(&mut self) {
-        let lost: Vec<PreviewId> = self
-            .previews
-            .iter()
-            .filter(|p| matches!(p.phase, Phase::Lost(_)))
-            .map(|p| p.id)
-            .collect();
-        self.ops
-            .abandon_where(|purpose| purpose.preview().is_some_and(|id| lost.contains(&id)));
-        for p in &mut self.previews {
-            if matches!(p.phase, Phase::Lost(_)) {
-                p.lane = None;
-            }
-        }
-    }
-
-    fn on_opened(
-        &mut self,
-        pid: PreviewId,
-        result: Result<RendererOutput, Failure>,
-        ctx: &mut FeatureContext<'_>,
-    ) {
-        let Some(idx) = self.index(pid) else { return };
-        let ready = matches!(self.session, SessionState::Ready { .. });
-        match result {
-            Ok(RendererOutput::Tab(tab)) if tab.artifact == self.previews[idx].artifact => {
-                let p = &mut self.previews[idx];
-                p.tab = Some(*tab);
-                p.phase = if ready { Phase::Open } else { Phase::Suspended };
-                if let SessionState::Recovering(rec) = &mut self.session {
-                    rec.probe_due = true;
-                }
-            }
-            Ok(_) => self.lose(idx, "Unexpected reply from the core".to_owned(), ctx),
-            Err(Failure::Unknown) => {
-                self.previews[idx].phase = Phase::OpenUnknown;
-                self.previews[idx].status = Some(
-                    "Not known whether it opened (not sent again). Checking the tab list."
-                        .to_owned(),
-                );
-                self.probe = if ready { Probe::Need } else { self.probe };
-                if let SessionState::Recovering(rec) = &mut self.session {
-                    rec.probe_due = true;
-                }
-            }
-            Err(failure) => self.lose(
-                idx,
-                format!("Could not open the preview: {}", failure.describe()),
-                ctx,
-            ),
-        }
-    }
-
-    fn on_subscribed(
-        &mut self,
-        pid: PreviewId,
-        result: Result<RendererOutput, Failure>,
-        ctx: &mut FeatureContext<'_>,
-        now: Instant,
-    ) {
-        let Some(idx) = self.index(pid) else { return };
-        match result {
-            Ok(RendererOutput::Subscription {
-                subscription,
-                token,
-                tab,
-            }) if self.previews[idx]
-                .tab
-                .as_ref()
-                .is_some_and(|t| t.reference == tab) =>
-            {
-                let want = self.wants_stream(&self.previews[idx], now);
-                let p = &mut self.previews[idx];
-                if !want {
-                    p.stream = Stream::Off;
-                    p.queue(Action::Unsubscribe(subscription));
-                    return;
-                }
-                let tag = self.data_tag(pid, DataKind::Frames);
-                self.previews[idx].stream = Stream::Binding {
-                    subscription: subscription.clone(),
-                    tag,
-                };
-                ctx.start_data(
-                    tag,
-                    DataSource::Frames {
-                        tab,
-                        subscription,
-                        token,
                     },
-                );
-            }
-            Ok(_) => {
-                self.previews[idx].stream =
-                    Stream::Blocked("Unexpected reply from the core".to_owned())
-            }
-            Err(failure) => {
-                if Self::is_gone(&failure) {
-                    self.lose(
-                        idx,
-                        format!("The preview was closed ({})", failure.describe()),
-                        ctx,
-                    );
-                } else {
-                    // The command was already repeated as far as its advice
-                    // allows (see `ops`); what is left waits for the user.
-                    let p = &mut self.previews[idx];
-                    p.stream = Stream::Blocked(failure.describe());
-                    if matches!(&failure, Failure::Refused(e) if e.retry == Some(RetryAdvice::AfterResync))
-                    {
-                        self.probe_wanted = true;
-                    }
                 }
             }
-        }
-    }
-
-    /// A stream could not start or ended with an error. Only the advice that
-    /// allows it is followed, and only a few times; the rest waits for the
-    /// user, after the state is read again.
-    fn stream_failed(
-        &mut self,
-        idx: usize,
-        message: String,
-        error: Option<&FeatureError>,
-        now: Instant,
-    ) {
-        let p = &mut self.previews[idx];
-        p.attempts = p.attempts.saturating_add(1);
-        let advice = error.and_then(|e| e.retry);
-        let again = error.is_none_or(|e| e.code == Some(ErrorCode::Busy))
-            && advice == Some(RetryAdvice::SameRequest)
-            && p.attempts < MAX_STREAM_ATTEMPTS;
-        if again {
-            p.stream = Stream::Off;
-            p.cooldown = Some(now + backoff(p.attempts));
-        } else {
-            p.stream = Stream::Blocked(message);
-            if advice == Some(RetryAdvice::AfterResync) {
-                self.probe_wanted = true;
-            }
-        }
-    }
-
-    fn on_captured(
-        &mut self,
-        pid: PreviewId,
-        operation: Option<RendererId>,
-        result: Result<RendererOutput, Failure>,
-        ctx: &mut FeatureContext<'_>,
-    ) {
-        let Some(idx) = self.index(pid) else { return };
-        // After a reset the capture is no longer waited for.
-        if !matches!(self.previews[idx].capture, Capture::Receiving(None)) {
-            return;
-        }
-        match (result, operation) {
-            (
-                Ok(RendererOutput::Capture {
-                    capture_id,
-                    byte_len,
-                }),
-                Some(operation_id),
-            ) => {
-                if byte_len > MAX_CAPTURE_BLOB_BYTES {
-                    self.previews[idx].capture =
-                        Capture::Failed(format!("The capture is too large ({byte_len} bytes)"));
-                    return;
-                }
-                let tag = self.data_tag(pid, DataKind::Capture);
-                self.previews[idx].capture = Capture::Receiving(Some(tag));
-                ctx.start_data(
-                    tag,
-                    DataSource::Capture {
-                        operation_id,
-                        capture_id,
-                    },
-                );
-            }
-            (Err(failure), _) => {
-                if Self::is_gone(&failure) {
-                    self.lose(
-                        idx,
-                        format!("The preview was closed ({})", failure.describe()),
-                        ctx,
-                    );
-                } else {
-                    self.previews[idx].capture_picture.clear();
-                    self.previews[idx].capture =
-                        Capture::Failed(format!("Capture failed: {}", failure.describe()));
-                }
-            }
-            _ => {
-                self.previews[idx].capture =
-                    Capture::Failed("Unexpected reply from the core".to_owned())
-            }
-        }
-    }
-
-    /// The tab list: what is found again after a reconnect, what a lost reply
-    /// opened, and what has gone.
-    fn on_tabs(&mut self, result: Result<Vec<RendererTab>, FeatureError>, now: Instant) {
-        let recovering = matches!(self.session, SessionState::Recovering(_));
-        let tabs = match result {
-            Ok(tabs) => tabs,
-            Err(_) if recovering => Vec::new(),
-            Err(_) => return,
-        };
-        let claimed: Vec<_> = self
-            .previews
-            .iter()
-            .filter_map(|p| p.tab.as_ref().map(|t| t.reference.clone()))
-            .collect();
-        let mut missing = false;
-        for p in &mut self.previews {
-            match p.phase {
-                Phase::OpenUnknown => {
-                    match tabs
-                        .iter()
-                        .find(|t| t.artifact == p.artifact && !claimed.contains(&t.reference))
-                    {
-                        Some(tab) => {
-                            p.tab = Some(tab.clone());
-                            p.phase = Phase::Open;
-                            p.status = None;
-                        }
-                        None => {
-                            p.phase = Phase::Lost(
-                                "Could not confirm that it opened. Open it again.".to_owned(),
-                            )
-                        }
-                    }
-                }
-                Phase::Open | Phase::Suspended if p.tab.is_some() => {
-                    let reference = &p.tab.as_ref().unwrap().reference;
-                    match tabs.iter().find(|t| &t.reference == reference) {
-                        Some(tab) => {
-                            p.tab = Some(tab.clone());
-                            p.phase = Phase::Open;
-                        }
-                        None if p.phase == Phase::Suspended => missing = true,
-                        None => {
-                            p.forget_connection();
-                            p.phase = Phase::Lost(
-                                "The tab was closed (for example, the helper restarted). Open it again."
-                                    .to_owned(),
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let SessionState::Recovering(rec) = &mut self.session else {
-            return;
-        };
-        let opening = self
-            .previews
-            .iter()
-            .any(|p| matches!(p.phase, Phase::Opening(_)));
-        if (missing || opening) && !rec.resumed && now.duration_since(rec.since) < GRACE {
-            rec.for_missing = missing;
-            let command = Command::Browser(BrowserCommand::ResumeRendererSession {
-                session: rec.session.clone(),
-                token: rec.token.clone(),
-            });
-            rec.resuming = Some(self.ops.submit(Purpose::ResumeSession, command, now));
-            return;
-        }
-        // An open that is still in flight needs the session to stay.
-        if opening && rec.resumed {
-            return;
-        }
-        let rec = match mem::replace(&mut self.session, SessionState::None) {
-            SessionState::Recovering(rec) => rec,
-            other => {
-                self.session = other;
-                return;
-            }
-        };
-        let kept = self.previews.iter().any(|p| p.is_open());
-        for p in &mut self.previews {
-            if p.phase == Phase::Suspended {
-                p.phase = Phase::Lost(
-                    "The session's grace period ran out or the core restarted. Open it again."
-                        .to_owned(),
-                );
-            }
-        }
-        self.forget_lost_operations();
-        self.lost_at = None;
-        if kept || rec.resumed {
-            self.session = SessionState::Ready {
-                session: rec.session,
-                token: rec.token,
-            };
-        }
-    }
-
-    // ---- frames -------------------------------------------------------
-
-    fn ingest(&mut self, ctx: &mut FeatureContext<'_>, egui_ctx: &egui::Context) {
-        let now = self.clock.now();
-        for idx in 0..self.previews.len() {
-            let want = self.wants_stream(&self.previews[idx], now);
-            let tag = match &self.previews[idx].stream {
-                Stream::Binding { tag, .. } | Stream::Live { tag, .. } => Some(*tag),
-                _ => None,
-            };
-            if let Some(tag) = tag {
-                self.previews[idx].frame_ready = false;
-                if let Some(payload) = ctx.take_data(tag) {
-                    let p = &mut self.previews[idx];
-                    if let (DataPayload::Frame(frame), true, Some(tab)) = (payload, want, &p.tab)
-                        && frame.start.tab == tab.reference.id
-                        && frame.start.core_epoch == tab.reference.core_epoch
-                        && frame.start.generation == tab.reference.generation
-                    {
-                        match bgra_to_image(&frame) {
-                            Ok(image) => {
-                                p.shown = Some([frame.start.width, frame.start.height]);
-                                p.picture.show(
-                                    egui_ctx,
-                                    "browser-preview",
-                                    image,
-                                    Some(frame.start.sequence),
-                                );
-                                p.attempts = 0;
-                                p.status = None;
-                            }
-                            Err(error) => p.status = Some(error.describe()),
-                        }
-                    }
-                }
-            }
-            let capture_tag = match &self.previews[idx].capture {
-                Capture::Receiving(Some(tag)) => Some(*tag),
-                _ => None,
-            };
-            if let Some(tag) = capture_tag
-                && let Some(payload) = ctx.take_data(tag)
-            {
-                // The blob slot is only freed by an explicit cancel.
-                ctx.cancel_data(tag);
-                self.data_tags.remove(&tag);
-                let p = &mut self.previews[idx];
-                p.capture = match payload {
-                    DataPayload::Blob(blob)
-                        if blob.start.source == BlobSource::Capture
-                            && blob.start.media_type == MediaType::Png =>
-                    {
-                        match DecodeJob::start(blob.bytes, egui_ctx.clone(), &self.decoders) {
-                            Some(job) => Capture::Decoding(job),
-                            None => Capture::Failed(
-                                "Too many images are being decoded. Wait a moment and try again."
-                                    .to_owned(),
-                            ),
-                        }
-                    }
-                    _ => Capture::Failed("The capture is not in a supported format".to_owned()),
-                };
-            }
-            let p = &mut self.previews[idx];
             if let Capture::Decoding(job) = &p.capture
                 && let Some(result) = job.poll()
             {
@@ -1336,93 +627,6 @@ impl BrowserFeature {
                     }
                 }
             }
-        }
-    }
-
-    /// What the notices of the data connection mean for a preview's state. The
-    /// callback only changes state; the next render acts on it.
-    fn on_data(&mut self, tag: u64, notice: DataNotice) {
-        let Some(&(pid, kind)) = self.data_tags.get(&tag) else {
-            return;
-        };
-        let now = self.clock.now();
-        let Some(idx) = self.index(pid) else {
-            self.data_tags.remove(&tag);
-            return;
-        };
-        match (kind, notice) {
-            (DataKind::Frames, DataNotice::Started) => {
-                let p = &mut self.previews[idx];
-                if let Stream::Binding {
-                    subscription,
-                    tag: t,
-                } = &p.stream
-                    && *t == tag
-                {
-                    p.stream = Stream::Live {
-                        subscription: subscription.clone(),
-                        tag,
-                    };
-                }
-            }
-            (DataKind::Frames, DataNotice::Ready) => self.previews[idx].frame_ready = true,
-            (DataKind::Frames, DataNotice::Completed) => {
-                self.data_tags.remove(&tag);
-                if self.pending_cancel.len() < 16 {
-                    self.pending_cancel.push(tag);
-                }
-                let p = &mut self.previews[idx];
-                p.picture.clear();
-                p.shown = None;
-                if let Stream::Binding { subscription, .. } | Stream::Live { subscription, .. } =
-                    mem::replace(&mut p.stream, Stream::Off)
-                {
-                    p.queue(Action::Unsubscribe(subscription));
-                }
-                p.attempts = p.attempts.saturating_add(1);
-                if p.attempts >= MAX_STREAM_ATTEMPTS {
-                    p.stream = Stream::Blocked("The stream ended repeatedly".to_owned());
-                } else {
-                    p.cooldown = Some(now + backoff(p.attempts));
-                }
-                self.probe_wanted = true;
-            }
-            (DataKind::Frames, DataNotice::Failed(error)) => {
-                self.data_tags.remove(&tag);
-                let p = &mut self.previews[idx];
-                p.picture.clear();
-                p.shown = None;
-                if let Stream::Binding { subscription, .. } | Stream::Live { subscription, .. } =
-                    mem::replace(&mut p.stream, Stream::Off)
-                {
-                    p.queue(Action::Unsubscribe(subscription));
-                }
-                let message = error.message.clone();
-                self.stream_failed(idx, message, Some(&error), now);
-            }
-            (DataKind::Frames, DataNotice::Cancelled) => {
-                self.data_tags.remove(&tag);
-                let p = &mut self.previews[idx];
-                p.picture.clear();
-                p.shown = None;
-                p.frame_ready = false;
-                p.stream = Stream::Off;
-                self.lost_at.get_or_insert(now);
-            }
-            (DataKind::Capture, DataNotice::Failed(error)) => {
-                self.data_tags.remove(&tag);
-                self.previews[idx].capture =
-                    Capture::Failed(format!("Could not receive the capture: {}", error.message));
-            }
-            (DataKind::Capture, DataNotice::Cancelled) => {
-                self.data_tags.remove(&tag);
-                let p = &mut self.previews[idx];
-                if matches!(p.capture, Capture::Receiving(Some(t)) if t == tag) {
-                    p.capture = Capture::Idle;
-                    p.capture_picture.clear();
-                }
-            }
-            (DataKind::Capture, _) => {}
         }
     }
 }
@@ -1444,98 +648,33 @@ impl Feature for BrowserFeature {
 
     fn reset(&mut self) {
         self.observation.reset();
-        let now = self.clock.now();
+        self.online = true;
         // An open that was asked for and not yet taken belongs to the session it was asked in
-        // (a card's Open, an artifact's preview): a new snapshot does not carry it over.
+        // (a card's Open, an artifact's preview): a new snapshot does not carry it over. A
+        // read in flight and a page already running are on this connection and stay.
         self.queue.clear();
-        self.lose_stale_opens(LOST_STALE_OPEN, |_| false);
-        self.pending_cancel.clear();
-        self.ops.on_reset(now);
-        self.data_tags.clear();
-        self.probe = Probe::Idle;
-        self.probe_wanted = false;
-        // A finished opening is settled by the next pass: dropping it would leave its preview
-        // opening for ever. What else finished belonged to the connection that is gone.
-        self.done
-            .retain(|f| matches!(f.purpose, Purpose::OpenPreview(_)));
-        self.tabs = None;
-        let uses_session = self
-            .previews
-            .iter()
-            .any(|p| p.tab.is_some() || matches!(p.phase, Phase::Opening(_) | Phase::OpenUnknown));
         for p in &mut self.previews {
-            p.forget_connection();
-            p.lane = p.lane.filter(|op| self.ops.contains(*op));
-            if p.tab.is_some() && matches!(p.phase, Phase::Open | Phase::Suspended) {
-                p.phase = Phase::Suspended;
+            if p.phase == Phase::Waiting {
+                p.phase = Phase::Lost(LOST_STALE_OPEN.to_owned());
             }
         }
-        match mem::replace(&mut self.session, SessionState::None) {
-            SessionState::Ready { session, token } if uses_session => {
-                let since = *self.lost_at.get_or_insert(now);
-                self.session = SessionState::Recovering(Recovery {
-                    session,
-                    token,
-                    since,
-                    resumed: false,
-                    resuming: None,
-                    for_missing: false,
-                    probe_due: true,
-                });
-            }
-            SessionState::Recovering(mut rec) => {
-                rec.resuming = rec.resuming.filter(|op| self.ops.contains(*op));
-                rec.probe_due = true;
-                self.session = SessionState::Recovering(rec);
-            }
-            SessionState::Creating(op) if self.ops.contains(op) => {
-                self.session = SessionState::Creating(op);
-            }
-            _ => self.lost_at = None,
-        }
+        self.sync_scope();
     }
 
     fn event(&mut self, event: &UiEvent) {
         self.observation.event(event);
-        match event {
-            UiEvent::Browser(BrowserEvent::OperationChanged { .. }) => self.ops.on_event(),
-            UiEvent::Browser(
-                BrowserEvent::TabChanged { .. } | BrowserEvent::RendererChanged { .. },
-            ) => self.probe_wanted = true,
-            _ => {}
-        }
     }
 
     fn reply(&mut self, tag: u64, reply: FeatureReply) {
         if observation::owns_tag(tag) {
             self.observation.reply(tag, reply);
-            return;
-        }
-        if self.probe == Probe::Sent(tag) {
-            self.probe = Probe::Idle;
-            self.tabs = Some(match reply {
-                FeatureReply::Query(Ok(QueryReply::Browser(BrowserReply::Tabs {
-                    tabs, ..
-                }))) => Ok(tabs),
-                FeatureReply::Query(Ok(_)) | FeatureReply::Command(Ok(_)) => {
-                    Err(FeatureError::new("Unexpected reply from the core"))
-                }
-                FeatureReply::Query(Err(e)) | FeatureReply::Command(Err(e)) => Err(e),
-            });
-            return;
-        }
-        let now = self.clock.now();
-        if let Some(finished) = self.ops.on_reply(tag, reply, now) {
-            self.done.push(finished);
         }
     }
 
     fn data(&mut self, tag: u64, notice: DataNotice) {
         if observation::owns_tag(tag) {
             self.observation.data(tag, notice);
-            return;
         }
-        self.on_data(tag, notice);
     }
 
     fn open_preview(&mut self, artifact: ArtifactRef) {
@@ -1548,35 +687,55 @@ impl Feature for BrowserFeature {
         self.queue.push_back(artifact);
     }
 
-    /// A clean exit lets go of this client's own preview tabs, which also ends their
-    /// frame subscriptions. A tab of a run (never in `previews`) and every tab of
-    /// another client stay as they are.
-    fn release(&mut self) -> Vec<Command> {
-        self.previews
-            .iter()
-            .filter_map(|p| p.tab.as_ref())
-            .filter(|tab| tab.owner == RendererOwnerKind::ClientPreview)
-            .map(|tab| {
-                Command::Browser(BrowserCommand::CloseRendererTab {
-                    tab: tab.reference.clone(),
-                })
-            })
-            .collect()
+    fn html_scope(&self) -> Option<HtmlReadScope> {
+        self.reading.map(|r| r.scope)
+    }
+
+    fn html_read(
+        &mut self,
+        scope: HtmlReadScope,
+        result: Result<(ArtifactRef, Vec<u8>), HtmlReadError>,
+    ) {
+        let Some(reading) = self.reading.take_if(|r| r.scope == scope) else {
+            return;
+        };
+        let Some(idx) = self.index(reading.preview) else {
+            return;
+        };
+        let p = &mut self.previews[idx];
+        if p.phase != Phase::Reading(scope.tab) {
+            return;
+        }
+        match result {
+            Ok((artifact, page)) if artifact == p.artifact => {
+                p.head = Some((
+                    page[..page.len().min(MAX_SOURCE_BYTES)].to_vec(),
+                    page.len() > MAX_SOURCE_BYTES,
+                ));
+                p.page = Some(page);
+                p.phase = Phase::Starting;
+            }
+            Ok(_) => p.phase = Phase::Lost("Unexpected reply from the core".to_owned()),
+            Err(error) => p.phase = Phase::Lost(format!("Could not read the page: {error}")),
+        }
     }
 
     fn disconnected(&mut self) {
         self.observation.disconnected();
         self.queue.clear();
-        self.lose_stale_opens(LOST_STALE_OPEN, |_| false);
-        // The data connections are gone with the control session: no texture,
-        // decoded image or stream state may outlive it. What was asked of the
-        // core is settled by `reset` when a session is back.
-        self.pending_cancel.clear();
-        self.data_tags.clear();
+        self.online = false;
+        self.connection += 1;
+        self.reading = None;
+        // Every page started under the connection that is gone ends, and with it its tab.
         for p in &mut self.previews {
-            p.forget_connection();
+            if !matches!(p.phase, Phase::Lost(_) | Phase::Unavailable(_)) {
+                p.drop_page();
+                p.head = None;
+                p.phase = Phase::Lost(LOST_CONNECTION.to_owned());
+            }
             p.visible = false;
         }
+        self.sync_scope();
     }
 
     fn observe_run(
@@ -1587,14 +746,21 @@ impl Feature for BrowserFeature {
     }
 
     fn selection_changed(&mut self, ctx: &mut FeatureContext<'_>) {
-        // What waits to be taken or sent was asked for in the conversation that was selected then.
+        // What waits to be taken was asked for in the conversation that was selected then.
         let now = ctx.selection();
-        let selected = |artifact: &ArtifactRef| {
+        self.queue.retain(|artifact| {
             now.project.as_ref() == Some(&artifact.project)
                 && now.thread.as_ref() == Some(&artifact.thread)
-        };
-        self.queue.retain(&selected);
-        self.lose_stale_opens(LOST_STALE_OPEN, |p| selected(&p.artifact));
+        });
+        // A page belongs to its conversation: another one, or the same one again later, starts
+        // a new scope, and the pages of the old one end with their tabs.
+        self.selection += 1;
+        if let Some(reading) = self.reading.take() {
+            ctx.cancel_html(reading.scope);
+        }
+        self.previews.clear();
+        self.selected = None;
+        self.sync_scope();
         self.observation.selection_changed(ctx);
     }
 
@@ -1604,17 +770,11 @@ impl Feature for BrowserFeature {
             // `render` follows and does the work with the texture context.
             return;
         }
-        // Collapsed, minimized or unavailable: nothing is on screen, so no
-        // frame is wanted. The drive step ends the stream through `stop_stream`
-        // and sends what that queued; there is no texture context here, so
-        // nothing is ingested or drawn until the area is shown again.
+        // Collapsed, minimized or unavailable: nothing is on screen, so no frame is wanted.
+        // The drive step tells each tab it is hidden, which stops its frames.
         for p in &mut self.previews {
             p.visible = false;
         }
-        if !ctx.connected() {
-            return;
-        }
-        self.settle(ctx);
         self.drive(ctx);
     }
 
@@ -1622,8 +782,8 @@ impl Feature for BrowserFeature {
         self.observation.render(ui, ctx);
         let egui_ctx = ui.ctx().clone();
         self.accept_queue();
-        self.settle(ctx);
-        self.ingest(ctx, &egui_ctx);
+        self.poll();
+        self.ingest(&egui_ctx);
         self.draw(ui);
         self.drive(ctx);
         if let Some(at) = self.wake {
@@ -1631,6 +791,26 @@ impl Feature for BrowserFeature {
         }
         if let Some(wait) = self.observation.relist_in(self.clock.now()) {
             egui_ctx.request_repaint_after(wait);
+        }
+    }
+
+    fn as_browser_mut(&mut self) -> Option<&mut BrowserFeature> {
+        Some(self)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl BrowserFeature {
+    /// A mailbox-only owner for a test to play the helper of.
+    pub(in crate::core_client) fn attach_test_preview(&mut self, local: LocalPreview) {
+        local.set_scope(self.scope());
+        self.local = Local::Running(local);
+    }
+
+    pub(in crate::core_client) fn test_preview(&self) -> Option<&LocalPreview> {
+        match &self.local {
+            Local::Running(local) => Some(local),
+            _ => None,
         }
     }
 }

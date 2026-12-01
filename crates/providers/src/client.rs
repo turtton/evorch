@@ -31,6 +31,15 @@ pub trait ProviderClient: Send + Sync {
         Ok(None)
     }
 
+    /// The same discovery as [`Self::list_models`], with what the catalog says about each
+    /// model. `None` for a provider whose catalog carries nothing beyond ids.
+    async fn list_model_catalog(
+        &self,
+        _auth: &ProviderAuth,
+    ) -> Result<Option<Vec<crate::CodexModelInfo>>, ProviderError> {
+        Ok(None)
+    }
+
     /// Session-backed hosted web search, when the provider offers it.
     fn hosted_web_search(&self) -> Option<&dyn crate::HostedWebSearch> {
         None

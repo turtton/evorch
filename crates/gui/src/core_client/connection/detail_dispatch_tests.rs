@@ -84,7 +84,10 @@ impl Session {
         reply: ReplyResult,
         change_in_flight: bool,
     ) {
-        let action = self.rx.try_recv().expect("a request is already queued");
+        let Action::Feature(action) = self.rx.try_recv().expect("a request is already queued")
+        else {
+            panic!("a feature request is queued");
+        };
         let mut uncertain = Vec::new();
         tokio::join!(
             send_feature(

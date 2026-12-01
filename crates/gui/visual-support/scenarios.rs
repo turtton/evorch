@@ -469,6 +469,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 },
                 state: CredentialState::Missing,
                 login: None,
+                fingerprint: None,
             },
             CredentialSlot {
                 profile: "codex".into(),
@@ -476,6 +477,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 storage: keyring("codex"),
                 state: signed_in,
                 login: Some(LoginMethod::Codex),
+                fingerprint: None,
             },
             CredentialSlot {
                 profile: "claude".into(),
@@ -483,6 +485,7 @@ fn credential_status() -> workbench_protocol::namespaces::auth::AuthStatus {
                 storage: keyring("claude"),
                 state: signed_in,
                 login: Some(LoginMethod::Claude),
+                fingerprint: None,
             },
         ],
     }
@@ -550,9 +553,10 @@ fn action_name(action: &Action) -> String {
         Action::Body(_) => "body".into(),
         Action::ApprovalInput(_) => "approval input".into(),
         Action::Upload { .. } => "upload".into(),
-        Action::Feature(action) | Action::PreviewOpen(action, _) => {
+        Action::Feature(action) => {
             format!("{:?} request", action.feature)
         }
+        Action::Html(_) => "html read".into(),
         Action::Data(_) => "data".into(),
         Action::Receipts(_) => "receipts".into(),
         Action::ShellOutput { request, .. } => format!("shell output of {}", request.job_uid),

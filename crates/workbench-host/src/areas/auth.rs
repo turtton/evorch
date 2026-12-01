@@ -39,9 +39,9 @@ use workbench_protocol::{
     events::UiEvent,
     ids::OperationId,
     namespaces::auth::{
-        AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthStatus, CredentialSlot,
-        CredentialState, LoginInputOutcome, LoginInputRejection, LoginMethod, LoginPhase,
-        LoginView, MAX_OPERATIONS, MAX_SLOTS,
+        AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthStatus,
+        CredentialFingerprint, CredentialSlot, CredentialState, LoginInputOutcome,
+        LoginInputRejection, LoginMethod, LoginPhase, LoginView, MAX_OPERATIONS, MAX_SLOTS,
     },
     operation::{CancelReason, OperationState, OperationView},
     wire::Revision,
@@ -95,6 +95,7 @@ struct Inner {
     source: ProjectionSource,
     starter: Arc<dyn LoginStarter>,
     login_timeout: Duration,
+    fingerprint_key: Arc<FingerprintKey>,
     state: Mutex<State>,
 }
 
@@ -213,13 +214,18 @@ fn expiry(kind: config::ProviderTypeConfig, secret: &str) -> Option<u64> {
     }
 }
 
-/// Read the state of every slot. Blocks on the credential store.
-fn read_slots(profiles: &[Profile], credentials: &dyn CredentialStore) -> Vec<CredentialSlot> {
+/// Read the state of every slot. Blocks on the credential store. `key` is the core's
+/// fingerprint key (see [`fingerprint`]).
+fn read_slots(
+    profiles: &[Profile],
+    credentials: &dyn CredentialStore,
+    key: &FingerprintKey,
+) -> Vec<CredentialSlot> {
     profiles
         .iter()
         .take(MAX_SLOTS)
         .map(|profile| {
-            let state = match &profile.credential {
+            let (state, fingerprint) = match &profile.credential {
                 config::CredentialRefConfig::Keyring { account, .. } => {
                     match credentials.get(account) {
                         Ok(Some(secret)) => {
@@ -228,22 +234,35 @@ fn read_slots(profiles: &[Profile], credentials: &dyn CredentialStore) -> Vec<Cr
                             if profile.kind == config::ProviderTypeConfig::OpenAiCodex
                                 && expires_at_unix.is_none()
                             {
-                                CredentialState::Missing
+                                (CredentialState::Missing, None)
                             } else {
-                                CredentialState::Present { expires_at_unix }
+                                (
+                                    CredentialState::Present { expires_at_unix },
+                                    Some(fingerprint(
+                                        key,
+                                        StoredAt::Keyring(account),
+                                        secret.expose().as_bytes(),
+                                    )),
+                                )
                             }
                         }
-                        Ok(None) => CredentialState::Missing,
-                        Err(_) => CredentialState::Unavailable,
+                        Ok(None) => (CredentialState::Missing, None),
+                        Err(_) => (CredentialState::Unavailable, None),
                     }
                 }
                 config::CredentialRefConfig::Env { var } => {
-                    if std::env::var_os(var).is_some_and(|value| !value.is_empty()) {
-                        CredentialState::Present {
-                            expires_at_unix: None,
-                        }
-                    } else {
-                        CredentialState::Missing
+                    match std::env::var_os(var).filter(|value| !value.is_empty()) {
+                        Some(value) => (
+                            CredentialState::Present {
+                                expires_at_unix: None,
+                            },
+                            Some(fingerprint(
+                                key,
+                                StoredAt::Env(var),
+                                value.as_encoded_bytes(),
+                            )),
+                        ),
+                        None => (CredentialState::Missing, None),
                     }
                 }
             };
@@ -253,9 +272,60 @@ fn read_slots(profiles: &[Profile], credentials: &dyn CredentialStore) -> Vec<Cr
                 storage: credential_ref(&profile.credential),
                 state,
                 login: login_method(profile.kind),
+                fingerprint,
             }
         })
         .collect()
+}
+
+/// The key of the credential fingerprints, drawn when the service is built: a fingerprint
+/// only says whether the stored bytes changed within one run of the core, and cannot be
+/// checked against a guessed secret by anyone without the key.
+struct FingerprintKey([u8; 32]);
+
+impl FingerprintKey {
+    fn random() -> Self {
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        Self(key)
+    }
+}
+
+/// Where a credential is read from, as far as the store tells two apart: a keychain entry by
+/// its account (the service is not part of the lookup), an environment variable by its name.
+enum StoredAt<'a> {
+    Keyring(&'a str),
+    Env(&'a str),
+}
+
+/// Which credential `secret`, read from `at`, is: the first 64 bits of SHA-256 over the key,
+/// the place and the bytes. The same bytes at the same place give the same value (two
+/// profiles sharing one keychain account agree); any change to them (a sign-in, a renewed
+/// token, another key) gives another, except by chance. The same bytes at another place give
+/// another value too, so a client that can store a key cannot learn from the status whether it
+/// equals the one stored elsewhere.
+fn fingerprint(key: &FingerprintKey, at: StoredAt<'_>, secret: &[u8]) -> CredentialFingerprint {
+    use sha2::{Digest, Sha256};
+    let (kind, place): (&[u8], &str) = match at {
+        StoredAt::Keyring(account) => (b"keyring", account),
+        StoredAt::Env(var) => (b"env", var),
+    };
+    // Each variable-length part is preceded by its length, so no two inputs run together.
+    let digest = Sha256::new()
+        .chain_update(b"evorch credential fingerprint\0")
+        .chain_update(key.0)
+        .chain_update(kind)
+        .chain_update((place.len() as u64).to_be_bytes())
+        .chain_update(place.as_bytes())
+        .chain_update((secret.len() as u64).to_be_bytes())
+        .chain_update(secret)
+        .finalize();
+    CredentialFingerprint(u64::from_be_bytes(
+        digest[..8]
+            .try_into()
+            .expect("a SHA-256 digest is 32 bytes"),
+    ))
 }
 
 fn failure_code(failure: LoginFailure) -> ErrorCode {
@@ -297,6 +367,7 @@ impl AuthArea {
                 storage: credential_ref(&profile.credential),
                 state: CredentialState::Unknown,
                 login: login_method(profile.kind),
+                fingerprint: None,
             })
             .collect();
         Self {
@@ -308,6 +379,7 @@ impl AuthArea {
                 source: parts.source,
                 starter: parts.starter,
                 login_timeout: parts.login_timeout,
+                fingerprint_key: Arc::new(FingerprintKey::random()),
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     status: AuthStatus {
@@ -754,14 +826,15 @@ impl Inner {
     /// Read the profiles and the credential store again into the status, and
     /// announce a change.
     async fn reread(&self) -> Result<(), Failure> {
-        let (dir, startup, credentials) = (
+        let (dir, startup, credentials, key) = (
             self.config_dir.clone(),
             self.startup.clone(),
             self.credentials.clone(),
+            self.fingerprint_key.clone(),
         );
         let (profiles, slots) = Self::blocking(move || {
             let profiles = read_profiles(&dir, &startup);
-            let slots = read_slots(&profiles, credentials.as_ref());
+            let slots = read_slots(&profiles, credentials.as_ref(), &key);
             (profiles, slots)
         })
         .await?;

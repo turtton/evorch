@@ -603,6 +603,14 @@ impl SettingsFeature {
         if let Some(AccountAction::SaveAndSignIn) = self.auth.account_card(ui, ctx, &account) {
             action = Some(ProviderAction::SaveAndSignIn);
         }
+        if let Some((view, list)) = profile
+            .filter(|view| {
+                view.kind == workbench_protocol::namespaces::settings::ProviderKind::OpenaiCodex
+            })
+            .zip(state.list)
+        {
+            self.account_capabilities_card(ui, ctx, &list.revision, view);
+        }
         let name_locked = profile.is_some_and(|view| self.auth.login_of(&view.name));
         let busy = !decide(self, Operation::Edit).allowed();
         let can_fetch = decide(self, Operation::Fetch).allowed();
@@ -684,6 +692,11 @@ impl SettingsFeature {
                 savable: false,
             };
             self.auth.account_card(ui, ctx, &account);
+            if view.kind == workbench_protocol::namespaces::settings::ProviderKind::OpenaiCodex
+                && let Some(list) = state.list
+            {
+                self.account_capabilities_card(ui, ctx, &list.revision, view);
+            }
         }
         ui.add_space(SP_2);
         ui.label(section("CONNECTION"));

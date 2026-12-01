@@ -17,7 +17,7 @@ type Transfer = Pin<Box<dyn Future<Output = ReadResult> + Send>>;
 
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(test, derive(PartialEq))]
-pub(in crate::core_client) enum HtmlReadError {
+pub enum HtmlReadError {
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error("HTML artifact read cancelled")]
@@ -41,7 +41,7 @@ pub(in crate::core_client) enum HtmlReadError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::core_client) struct HtmlReadScope {
+pub struct HtmlReadScope {
     /// A local connection generation, advanced even for same-core reconnects.
     /// Neither the core instance epoch nor the receipt session ID suffices.
     pub connection: u64,
@@ -50,13 +50,25 @@ pub(in crate::core_client) struct HtmlReadScope {
     pub tab: u64,
 }
 
-pub(in crate::core_client) struct HtmlReadCompletion {
+/// What the Browser pane asks of the connection actor's single reader.
+#[derive(Debug, Clone)]
+pub enum HtmlAction {
+    Read(HtmlReadScope, ArtifactRef),
+    Cancel(HtmlReadScope),
+}
+
+pub struct HtmlReadCompletion {
     scope: HtmlReadScope,
     connection: watch::Receiver<ConnectionState>,
     result: ReadResult,
 }
 
 impl HtmlReadCompletion {
+    /// The read this completion belongs to.
+    pub fn scope(&self) -> HtmlReadScope {
+        self.scope
+    }
+
     /// Check at delivery against the live scope, not a copy taken before an
     /// await. A switch or close may race completed I/O. Deliver in the same
     /// state transition as the check, without another await.
@@ -77,7 +89,7 @@ impl HtmlReadCompletion {
 /// The connection actor owns one slot. Replacement drops the old transfer,
 /// including its partial buffer, before polling the new one.
 #[derive(Default)]
-pub(in crate::core_client) struct HtmlArtifactReader {
+pub struct HtmlArtifactReader {
     pending: Option<Pending>,
 }
 

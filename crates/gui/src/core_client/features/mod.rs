@@ -99,6 +99,7 @@ mod layout;
 use std::{collections::BTreeSet, time::Instant};
 
 use super::cache::Cache;
+use super::connection::html_artifact::{HtmlAction, HtmlReadError, HtmlReadScope};
 use data::{DataAction, DataInbox, DataNotice, DataPayload, DataRequest, DataSource};
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
 use workbench_protocol::{
@@ -291,6 +292,8 @@ pub struct FeatureFrame {
     pub navigation: Vec<Navigation>,
     pub data: Vec<DataAction>,
     pub previews: Vec<ArtifactRef>,
+    /// The verified HTML read the Browser pane asked for or gave up.
+    pub html: Vec<HtmlAction>,
     pub observations: Vec<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
     /// What a lane thread's menu asked of the lanes feature.
     pub lanes: Vec<lanes::LaneIntent>,
@@ -376,6 +379,20 @@ impl FeatureContext<'_> {
     pub fn open_preview(&mut self, artifact: ArtifactRef) {
         if self.feature == FeatureId::Artifacts {
             self.frame.previews.push(artifact);
+        }
+    }
+
+    /// Browser only: read the complete, verified HTML of `artifact` for the local renderer.
+    pub fn read_html(&mut self, scope: HtmlReadScope, artifact: ArtifactRef) {
+        if self.feature == FeatureId::Browser {
+            self.frame.html.push(HtmlAction::Read(scope, artifact));
+        }
+    }
+
+    /// Browser only: stop the read of `scope`, if it is still the one in flight.
+    pub fn cancel_html(&mut self, scope: HtmlReadScope) {
+        if self.feature == FeatureId::Browser {
+            self.frame.html.push(HtmlAction::Cancel(scope));
         }
     }
 
@@ -478,6 +495,20 @@ pub trait Feature: Send {
     /// or synchronous OpenPreview here; the shared actor must not be blocked.
     fn open_preview(&mut self, _artifact: ArtifactRef) {}
 
+    /// Browser only: the read this feature is waiting for on the connection, if any. The actor
+    /// delivers a completion only while this is still its scope.
+    fn html_scope(&self) -> Option<HtmlReadScope> {
+        None
+    }
+
+    /// Browser only: the outcome of the read of `scope` (a complete, verified body or why not).
+    fn html_read(
+        &mut self,
+        _scope: HtmlReadScope,
+        _result: Result<(ArtifactRef, Vec<u8>), HtmlReadError>,
+    ) {
+    }
+
     /// Browser-only, typed View-to-run observation intent; callback does no I/O.
     fn observe_run(
         &mut self,
@@ -576,6 +607,11 @@ pub trait Feature: Send {
     }
 
     fn as_pull_requests_mut(&mut self) -> Option<&mut pull_requests::PullRequestsFeature> {
+        None
+    }
+
+    /// The browser feature itself, which the window gives its local preview renderer.
+    fn as_browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
         None
     }
 
@@ -861,6 +897,33 @@ impl Features {
         self.features
             .iter_mut()
             .find_map(|f| f.as_diagnostics_mut())
+    }
+
+    pub fn browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
+        self.features.iter_mut().find_map(|f| f.as_browser_mut())
+    }
+
+    /// The read the Browser pane waits for (see [`Feature::html_scope`]).
+    pub fn html_scope(&self) -> Option<HtmlReadScope> {
+        self.features
+            .iter()
+            .find(|f| f.id() == FeatureId::Browser)
+            .and_then(|f| f.html_scope())
+    }
+
+    /// Deliver the outcome of a read to the Browser pane.
+    pub fn html_read(
+        &mut self,
+        scope: HtmlReadScope,
+        result: Result<(ArtifactRef, Vec<u8>), HtmlReadError>,
+    ) {
+        if let Some(f) = self
+            .features
+            .iter_mut()
+            .find(|f| f.id() == FeatureId::Browser)
+        {
+            f.html_read(scope, result);
+        }
     }
 
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
@@ -1431,6 +1494,7 @@ impl FeatureFrame {
         self.navigation.extend(other.navigation);
         self.data.extend(other.data);
         self.previews.extend(other.previews);
+        self.html.extend(other.html);
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);
         self.settings.extend(other.settings);
