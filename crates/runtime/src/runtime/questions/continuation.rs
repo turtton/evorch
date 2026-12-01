@@ -218,6 +218,7 @@ impl AgentRuntime {
             category: descriptor.category.clone(),
             load_skills: descriptor.load_skills.clone(),
             model_preference: descriptor.model_preference.clone(),
+            review_basis: descriptor.review_basis.clone(),
             project_root: descriptor.project_root.clone(),
             interactive: descriptor.interactive,
             lane_scope: descriptor.lane_scope,
@@ -314,9 +315,12 @@ impl AgentRuntime {
             &execution,
         );
         self.shared.run_ids.observe(child);
-        self.shared
-            .model
-            .restore_route_pins(&child.to_string(), &descriptor.route_pins);
+        let pin_model = if config.review_basis.is_some() {
+            self.shared.model_for(&config)
+        } else {
+            std::sync::Arc::clone(&self.shared.model)
+        };
+        pin_model.restore_route_pins(&child.to_string(), &descriptor.route_pins);
         let trigger = AgentMessage {
             message_id: format!("question-answer:{}", question.id),
             sender_run_id: caller.to_string(),

@@ -12,6 +12,8 @@ mod delegation_question_cache;
 #[path = "encrypted_reasoning_cache/mod.rs"]
 mod encrypted_reasoning_cache;
 mod file_touch_cache;
+#[path = "cache_preservation_e2e/final_review.rs"]
+mod final_review;
 #[path = "hosted_search_cache/mod.rs"]
 mod hosted_search_cache;
 mod image_generation_cache;
@@ -1199,15 +1201,11 @@ async fn root_orchestrator_worker_delegates_keep_the_delegate_schema_and_wire_pr
 
 #[tokio::test]
 async fn delegating_final_review_keeps_the_parent_wire_prefix() {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        final_review_parent_prefix(),
-    )
-    .await
-    .unwrap();
-}
-
-async fn final_review_parent_prefix() {
+    let read = Arc::new(GatedRead {
+        started: Notify::new(),
+        release: Notify::new(),
+        child_started: Notify::new(),
+    });
     let mut h = harness_with_wire(
         Wire::ChatCompletions,
         vec![
@@ -1223,10 +1221,10 @@ async fn final_review_parent_prefix() {
                 json!({"target":{"role":"reviewer"},"review_of":"run-2","prompt":"Review the implementation"}),
             ),
             text_response("Reviewed"),
-            text_response("Recorded verdict"),
+            read_response(1),
         ],
         1_000_000,
-        Arc::new(BulkRead),
+        read.clone(),
         vec![],
         None,
         0.9,
@@ -1259,24 +1257,10 @@ async fn final_review_parent_prefix() {
         },
     );
     assert_eq!(root, RunId::new(1));
-    let mut events = Vec::new();
-    loop {
-        let event = h.receiver.recv().await.unwrap();
-        let changed = &event.kind;
-        if let EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
-            run_id,
-            to: AgentRunPhase::Error,
-            ..
-        }) = changed
-        {
-            panic!("{run_id}: {event:?}");
-        }
-        let completed = matches!(changed, EventKind::Lifecycle(LifecycleEvent::TurnCompleted {run_id, ..}) if run_id == &root.to_string());
-        events.push(event);
-        if completed {
-            break;
-        }
-    }
+    // The parent stays inside this tool while the correction and re-review
+    // run. Its automatic completion notices cannot consume their scripts.
+    read.child_started.notified().await;
+    let events = h.receiver.drain_pending_snapshot();
     let requests = chat_requests(&h);
     assert_eq!(requests.len(), 5);
     assert_eq!(requests[3]["reasoning_effort"], "medium");
@@ -1284,6 +1268,7 @@ async fn final_review_parent_prefix() {
         entry.parent_run_id == Some(root) && entry.role_name == Role::Reviewer.name()
     });
     let reviewer = child.next().unwrap().run_id;
+    assert_eq!(h.runtime.wait(reviewer).await.unwrap(), AgentRunPhase::Done);
     let usage = completed_requests(&events, root);
     assert_eq!(usage.len(), 3);
     for (prev, next, i) in [(0, 2, 0), (2, 4, 1)] {
@@ -1325,6 +1310,8 @@ async fn final_review_parent_prefix() {
     assert_append_only(CacheProtocol::OpenAi, &requests[3], rereview).unwrap();
     assert!(completed_requests(&followup, reviewer)[0].1 > 0);
     assert_eq!(h.mock.remaining_scripts(), 0);
+    h.runtime.cancel(root).unwrap();
+    assert_eq!(h.runtime.wait(root).await.unwrap(), AgentRunPhase::Error);
 }
 
 #[tokio::test]
