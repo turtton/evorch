@@ -730,6 +730,14 @@ auto_fix_enabled = {auto}
     // afterwards, and nothing is sent to the model for it.
     let linked = read(&core);
     assert!(linked.link.is_some());
+    assert!(
+        linked
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.body.as_deref())
+            .is_some_and(|body| body.contains(BODY_MARKER)),
+        "the window was given the description, so its absence from the wire is not for want of one"
+    );
     let unlink = PullRequestsCommand::UnlinkPullRequest(UnlinkPullRequest {
         operation_id: op("unlink"),
         thread: thread(),
@@ -770,13 +778,6 @@ auto_fix_enabled = {auto}
         "the third carries the same single notice"
     );
     assert_eq!(logs.requests().len(), 1, "one log request for one notice");
-    assert!(
-        read(&core)
-            .snapshot
-            .and_then(|snapshot| snapshot.body)
-            .is_some_and(|body| body.contains(BODY_MARKER)),
-        "the window was given the description, so its absence below is not for want of one"
-    );
     assert!(
         requests
             .iter()
