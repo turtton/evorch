@@ -6,7 +6,8 @@
 //! * A *slot* is the credential of one provider profile of the configuration.
 //!   `get_credential_status` answers from the status the core holds (`refresh_credentials`
 //!   reads the keychain again); a status never contains a secret, only whether
-//!   one is present and when a login expires.
+//!   one is present, when a login expires, and a [`CredentialFingerprint`] that
+//!   tells a replaced credential from the one before without revealing either.
 //! * Every state-changing command is an operation with a client-chosen
 //!   [`OperationId`](crate::ids::OperationId), answered at once in state
 //!   `pending` (see [`crate::operation`]). Keychain access runs on a worker.
@@ -134,6 +135,15 @@ pub enum CredentialState {
     Unavailable,
 }
 
+/// Tells one stored credential from another without revealing it: a keyed digest of the
+/// stored bytes, cut to 64 bits, under a key the core draws each time it starts. It stays the
+/// same while the same bytes are stored (whoever reads them again) and differs once they are
+/// replaced (a sign-in, a renewal, a new key), even when the state and expiry read the same.
+/// Compare for equality only, and only within one run of the core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CredentialFingerprint(#[serde(with = "crate::wire")] pub u64);
+
 /// The credential of one provider profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +155,9 @@ pub struct CredentialSlot {
     /// The way to create it by logging in; none for a key a person types.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<LoginMethod>,
+    /// Which credential is stored, when one is `Present`; none otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<CredentialFingerprint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

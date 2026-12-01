@@ -4,14 +4,21 @@
 //! the Fetch models panel), so a request for it is the core's catalog cache joining the flight
 //! the panel may have started.
 //!
-//! One read per saved connection and sign-in: drawing the card never asks again, a failure is
-//! asked again only by Retry or after the connection or the sign-in changed, and the answer to
-//! an earlier connection or sign-in (made here or by another client) is dropped on arrival.
+//! A read is kept per profile, apart from the modal: closing the settings or reconnecting
+//! drops none. Each read remembers the saved connection and the credential fingerprint it was
+//! asked with. It is shown, and nothing is asked, while both are still the current ones;
+//! otherwise it is replaced by a new read. While the credential is not settled (the status is
+//! being read again) nothing is asked and nothing old is shown. A reply is written into the
+//! read of its operation, whatever is current; whether it is shown is decided only by that
+//! comparison. So the reads asked are the changes of (connection, credential) while the card
+//! is shown, counting the first, plus each Retry.
 //! Nothing here changes what a run sends.
+use super::auth_controller::CredentialNow;
 use super::provider_policy::FetchTarget;
 use super::*;
 use crate::theme::text::{medium, muted};
 use crate::theme::widgets::{accessible, soft_frame, spinner};
+use workbench_protocol::namespaces::auth::CredentialFingerprint;
 use workbench_protocol::namespaces::settings::{
     AccountCapabilities, CapabilityState, FetchProviderModels, ProviderModelCandidates,
 };
@@ -24,19 +31,20 @@ pub(super) enum ProbePhase {
 
 pub(super) struct AccountProbe {
     target: FetchTarget,
-    profile: String,
-    /// Changes when the credential of the provider changed: a sign-in, key or deletion that
-    /// ended here, or a new credential status from the core (another client's sign-in).
-    sign_in: u64,
+    /// The credential the read was asked with.
+    credential: Option<CredentialFingerprint>,
     operation: OperationId,
     phase: ProbePhase,
 }
 
 impl AccountProbe {
-    fn follows(&self, view: &ProviderView, sign_in: u64) -> bool {
-        self.target.matches(view) && self.sign_in == sign_in
+    fn follows(&self, view: &ProviderView, credential: Option<CredentialFingerprint>) -> bool {
+        self.target.matches(view) && self.credential == credential
     }
 }
+
+/// The reads of the accounts, by profile name.
+pub(super) type AccountProbes = BTreeMap<String, AccountProbe>;
 
 fn state_label(state: CapabilityState) -> &'static str {
     match state {
@@ -47,24 +55,36 @@ fn state_label(state: CapabilityState) -> &'static str {
 }
 
 impl SettingsFeature {
-    /// Asks for the account's model list unless it was asked for this connection and sign-in
-    /// already (running, answered or failed alike). Called by whatever shows the account of a
-    /// saved Codex provider, drawn or not.
+    /// Asks for the account's model list unless a read was asked for the current connection and
+    /// credential already (running, answered or failed alike), or the credential is not settled.
+    /// Called by whatever shows the account of a saved Codex provider, drawn or not.
     pub(super) fn request_account_capabilities(
         &mut self,
         ctx: &mut FeatureContext<'_>,
         revision: &SettingsRevision,
         view: &ProviderView,
     ) {
-        let sign_in = self.auth.sign_in_epoch(&view.name);
+        let CredentialNow::Settled(credential) = self.auth.credential_of(&view.name) else {
+            return;
+        };
         if self
-            .account
-            .as_ref()
-            .is_some_and(|probe| probe.follows(view, sign_in))
+            .accounts
+            .get(&view.name)
+            .is_some_and(|probe| probe.follows(view, credential))
         {
             return;
         }
-        self.start_account_probe(ctx, revision, view, sign_in);
+        self.start_account_probe(ctx, revision, view, credential);
+    }
+
+    /// The read to show for `view`: the one asked for the current connection and credential.
+    fn current_account(&self, view: &ProviderView) -> Option<&AccountProbe> {
+        let CredentialNow::Settled(credential) = self.auth.credential_of(&view.name) else {
+            return None;
+        };
+        self.accounts
+            .get(&view.name)
+            .filter(|probe| probe.follows(view, credential))
     }
 
     fn start_account_probe(
@@ -72,16 +92,18 @@ impl SettingsFeature {
         ctx: &mut FeatureContext<'_>,
         revision: &SettingsRevision,
         view: &ProviderView,
-        sign_in: u64,
+        credential: Option<CredentialFingerprint>,
     ) {
         let operation_id = new_operation();
-        self.account = Some(AccountProbe {
-            target: FetchTarget::of(view),
-            profile: view.name.clone(),
-            sign_in,
-            operation: operation_id.clone(),
-            phase: ProbePhase::Running,
-        });
+        self.accounts.insert(
+            view.name.clone(),
+            AccountProbe {
+                target: FetchTarget::of(view),
+                credential,
+                operation: operation_id.clone(),
+                phase: ProbePhase::Running,
+            },
+        );
         self.send(
             ctx,
             SettingsCommand::FetchProviderModels(FetchProviderModels {
@@ -92,55 +114,44 @@ impl SettingsFeature {
         );
     }
 
-    /// The account's probe when `id` is its read and the credential has not changed since.
-    /// A read that outlived a sign-in (here or in another client) is consumed by
-    /// `account_stale` instead, and the next request starts a new one.
+    /// The read whose operation is `id`, if it was not replaced since.
     fn account_of(&mut self, id: &OperationId) -> Option<&mut AccountProbe> {
-        let epoch = self
-            .account
-            .as_ref()
-            .map(|probe| self.auth.sign_in_epoch(&probe.profile));
-        self.account
-            .as_mut()
-            .filter(|probe| &probe.operation == id && Some(probe.sign_in) == epoch)
+        self.accounts
+            .values_mut()
+            .find(|probe| &probe.operation == id)
     }
 
-    fn account_stale(&self, id: &OperationId) -> bool {
-        self.account.as_ref().is_some_and(|probe| {
-            &probe.operation == id && probe.sign_in != self.auth.sign_in_epoch(&probe.profile)
-        })
-    }
-
-    /// The operation `id` ended. Returns whether it was the account's read.
+    /// The operation `id` ended. Returns whether it was a read of an account.
     pub(super) fn account_ended(
         &mut self,
         id: &OperationId,
         state: &OperationState,
         message: Option<&str>,
     ) -> bool {
-        if self.account_of(id).is_none() {
-            return self.account_stale(id);
-        }
         let phase = match state {
-            OperationState::Pending => return true,
-            OperationState::Ready => {
-                self.read_models.push(id.clone());
-                return true;
-            }
+            OperationState::Pending => None,
+            OperationState::Ready => None,
             OperationState::Failed {
                 code: ErrorCode::StaleRevision,
-            } => ProbePhase::Failed("The settings changed while reading. Retry.".into()),
-            OperationState::Failed { .. } => ProbePhase::Failed(
+            } => Some(ProbePhase::Failed(
+                "The settings changed while reading. Retry.".into(),
+            )),
+            OperationState::Failed { .. } => Some(ProbePhase::Failed(
                 message
                     .unwrap_or("The core could not read the account's models.")
                     .to_owned(),
-            ),
-            OperationState::Cancelled { .. } => {
-                ProbePhase::Failed("The read did not run (the core is restarting).".into())
-            }
+            )),
+            OperationState::Cancelled { .. } => Some(ProbePhase::Failed(
+                "The read did not run (the core is restarting).".into(),
+            )),
         };
-        if let Some(probe) = self.account_of(id) {
+        let Some(probe) = self.account_of(id) else {
+            return false;
+        };
+        if let Some(phase) = phase {
             probe.phase = phase;
+        } else if matches!(state, OperationState::Ready) {
+            self.read_models.push(id.clone());
         }
         true
     }
@@ -152,7 +163,7 @@ impl SettingsFeature {
         found: &Result<ProviderModelCandidates, String>,
     ) -> bool {
         let Some(probe) = self.account_of(id) else {
-            return self.account_stale(id);
+            return false;
         };
         probe.phase = match found {
             Ok(found) => ProbePhase::Ready(found.account),
@@ -164,30 +175,19 @@ impl SettingsFeature {
     /// The operation `id` has no result to read (lost, or never reached the core).
     pub(super) fn account_lost(&mut self, id: &OperationId, reason: &str) -> bool {
         let Some(probe) = self.account_of(id) else {
-            return self.account_stale(id);
+            return false;
         };
         probe.phase = ProbePhase::Failed(reason.to_owned());
         true
     }
 
-    /// The settings closed. A failed read outlives them: the same connection and sign-in
-    /// ask again only by Retry, not by opening the settings again.
-    pub(super) fn account_closed(&mut self) {
-        if self
-            .account
-            .as_ref()
-            .is_some_and(|probe| !matches!(probe.phase, ProbePhase::Failed(_)))
-        {
-            self.account = None;
-        }
-    }
-
     /// A reconnect: what was running will not be answered.
     pub(super) fn account_reset(&mut self) {
-        if let Some(probe) = &mut self.account
-            && matches!(probe.phase, ProbePhase::Running)
-        {
-            probe.phase = ProbePhase::Failed("The connection to the core was reset. Retry.".into());
+        for probe in self.accounts.values_mut() {
+            if matches!(probe.phase, ProbePhase::Running) {
+                probe.phase =
+                    ProbePhase::Failed("The connection to the core was reset. Retry.".into());
+            }
         }
     }
 
@@ -201,20 +201,26 @@ impl SettingsFeature {
     ) {
         self.request_account_capabilities(ctx, revision, view);
         let mut retry = false;
-        let Some(probe) = &self.account else { return };
+        let probe = self.current_account(view);
         soft_frame(palette().SURFACE_RAISED)
             .stroke(egui::Stroke::new(1.0, palette().BORDER))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(medium("Daybreak access"));
-                match &probe.phase {
-                    ProbePhase::Running => {
+                match probe.map(|probe| &probe.phase) {
+                    None => {
+                        ui.horizontal(|ui| {
+                            spinner(ui);
+                            ui.label(muted("Checking the sign-in\u{2026}"));
+                        });
+                    }
+                    Some(ProbePhase::Running) => {
                         ui.horizontal(|ui| {
                             spinner(ui);
                             ui.label(muted("Reading the account's models\u{2026}"));
                         });
                     }
-                    ProbePhase::Failed(reason) => {
+                    Some(ProbePhase::Failed(reason)) => {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(format!(
@@ -228,7 +234,7 @@ impl SettingsFeature {
                         accessible(&button, "Retry reading Daybreak access");
                         retry = button.clicked();
                     }
-                    ProbePhase::Ready(account) => {
+                    Some(ProbePhase::Ready(account)) => {
                         let (blue, red) = account.map_or(
                             (CapabilityState::Unknown, CapabilityState::Unknown),
                             |account| (account.daybreak_blue, account.daybreak_red),
@@ -244,9 +250,8 @@ impl SettingsFeature {
                     }
                 }
             });
-        if retry {
-            let sign_in = self.auth.sign_in_epoch(&view.name);
-            self.start_account_probe(ctx, revision, view, sign_in);
+        if retry && let CredentialNow::Settled(credential) = self.auth.credential_of(&view.name) {
+            self.start_account_probe(ctx, revision, view, credential);
         }
     }
 }

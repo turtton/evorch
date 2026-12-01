@@ -34,9 +34,10 @@ use workbench_protocol::{
     ids::OperationId,
     namespaces::auth::{
         AuthCommand, AuthEvent, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply,
-        AuthResult, AuthStatus, CancelLogin, CredentialSlot, CredentialState, DeleteCredential,
-        LoginInputOutcome, LoginInputRejection, LoginMethod, LoginPhase, LoginView,
-        RefreshCredentials, SaveApiKey, SecretValue, StartLogin, SubmitLoginInput,
+        AuthResult, AuthStatus, CancelLogin, CredentialFingerprint, CredentialSlot,
+        CredentialState, DeleteCredential, LoginInputOutcome, LoginInputRejection, LoginMethod,
+        LoginPhase, LoginView, RefreshCredentials, SaveApiKey, SecretValue, StartLogin,
+        SubmitLoginInput,
     },
     namespaces::settings::CredentialRef,
     operation::{CancelReason, OperationState, OperationView},
@@ -75,6 +76,15 @@ struct Session {
 /// The first tag of the auth controller; the settings' own tags stay below it.
 pub(super) const TAG_BASE: u64 = 1 << 32;
 
+/// What [`AuthFeature::credential_of`] can say of a profile's credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CredentialNow {
+    /// Not known yet, or a newer status is on its way.
+    Unsettled,
+    /// The core's fingerprint of the stored credential; none when nothing is stored.
+    Settled(Option<CredentialFingerprint>),
+}
+
 pub struct AuthFeature {
     next_tag: u64,
     pending: BTreeMap<u64, Pending>,
@@ -105,8 +115,6 @@ pub struct AuthFeature {
     awaiting_status: bool,
     /// Counts the refreshes that began: a status asked in an older one is no proof.
     generation: u64,
-    /// Per provider, how many sign-ins, saved keys and deletions of its credential ended.
-    sign_ins: BTreeMap<String, u64>,
     now: fn() -> u64,
 }
 
@@ -132,7 +140,6 @@ impl Default for AuthFeature {
             trusting: None,
             awaiting_status: false,
             generation: 0,
-            sign_ins: BTreeMap::new(),
             now: unix_now,
         }
     }
@@ -244,24 +251,12 @@ impl AuthFeature {
         let state = view.operation.state;
         let kind = view.kind;
         let detail = view.message.clone();
-        let profile = view.profile.clone();
         self.operations.insert(id.clone(), view);
         self.lost.remove(&id);
         if !state.is_final() {
             return;
         }
         self.status_stale = true;
-        if matches!(state, OperationState::Ready)
-            && matches!(
-                kind,
-                AuthOperationKind::Login
-                    | AuthOperationKind::SaveApiKey
-                    | AuthOperationKind::DeleteCredential
-            )
-            && let Some(profile) = profile
-        {
-            *self.sign_ins.entry(profile).or_default() += 1;
-        }
         if kind == AuthOperationKind::RefreshStatus
             && self.trusting.as_ref() == Some(&id)
             && matches!(state, OperationState::Ready)
@@ -397,39 +392,26 @@ impl AuthFeature {
         (summary.tone.color(), summary.text, summary.tone == Tone::Ok)
     }
 
-    /// A status that differs from the one held for a profile means its credential changed,
-    /// maybe by another client: reads made with the earlier one are not the new one's. The
-    /// status carries no account, so a new expiry (a sign-in elsewhere, or a renewal) counts as
-    /// a change too. A slot the core had not read yet (`Unknown`) proves no change: the core
-    /// reads the store itself for each request.
-    fn note_credential_changes(&mut self, status: &AuthStatus) {
-        let Some(before) = &self.status else { return };
-        let held = |slots: &[CredentialSlot], profile: &str| {
-            slots
-                .iter()
-                .find(|slot| slot.profile == profile)
-                .map(|slot| (slot.storage.clone(), slot.state))
-        };
-        let changed: BTreeSet<String> = status
-            .slots
-            .iter()
-            .chain(&before.slots)
-            .map(|slot| slot.profile.clone())
-            .filter(|profile| {
-                let was = held(&before.slots, profile);
-                !matches!(was, Some((_, CredentialState::Unknown)))
-                    && held(&status.slots, profile) != was
-            })
-            .collect();
-        for profile in changed {
-            *self.sign_ins.entry(profile).or_default() += 1;
+    /// Which credential the core holds for `profile` now, or `Unsettled` while that is not
+    /// known: the status has not been read since the core read the saved providers again (the
+    /// screen distrusts it on opening, on a save and on a reconnect), a newer status was
+    /// announced or is being read, or the core has not read the slot yet. It is the same value
+    /// whichever client changed the credential and however many notices told of it, so a
+    /// caller compares it with the one it asked with and counts nothing.
+    pub(super) fn credential_of(&self, profile: &str) -> CredentialNow {
+        if !self.trusted || self.status_stale || self.status_in_flight {
+            return CredentialNow::Unsettled;
         }
-    }
-
-    /// Changes when the credential behind `profile` was replaced or removed, here or (as a new
-    /// status tells) elsewhere, so a read made with the earlier one is not taken for the new one's.
-    pub(super) fn sign_in_epoch(&self, profile: &str) -> u64 {
-        self.sign_ins.get(profile).copied().unwrap_or(0)
+        let slot = self
+            .status
+            .as_ref()
+            .and_then(|status| status.slots.iter().find(|slot| slot.profile == profile));
+        match slot {
+            Some(slot) if slot.state == CredentialState::Unknown => CredentialNow::Unsettled,
+            Some(slot) => CredentialNow::Settled(slot.fingerprint),
+            // Past the slots a status lists: no credential the core tells apart.
+            None => CredentialNow::Settled(None),
+        }
     }
 
     /// Forget a question about deleting a credential.
@@ -1003,7 +985,6 @@ impl AuthFeature {
                 let current = after_refresh && generation == self.generation;
                 match result {
                     Ok(QueryReply::Auth(AuthReply::Status(status))) => {
-                        self.note_credential_changes(&status);
                         self.status = Some(status);
                         if current {
                             self.trusted = true;

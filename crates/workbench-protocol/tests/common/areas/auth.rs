@@ -46,6 +46,7 @@ pub fn status() -> AuthStatus {
                     expires_at_unix: Some(4_102_444_800),
                 },
                 login: Some(LoginMethod::Claude),
+                fingerprint: Some(CredentialFingerprint(u64::MAX)),
             },
             CredentialSlot {
                 profile: "work".into(),
@@ -55,6 +56,7 @@ pub fn status() -> AuthStatus {
                 },
                 state: CredentialState::Missing,
                 login: None,
+                fingerprint: None,
             },
             CredentialSlot {
                 profile: "cursor".into(),
@@ -65,6 +67,7 @@ pub fn status() -> AuthStatus {
                 },
                 state: CredentialState::Unavailable,
                 login: Some(LoginMethod::Cursor),
+                fingerprint: None,
             },
         ],
     }

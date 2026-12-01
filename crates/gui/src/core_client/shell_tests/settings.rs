@@ -442,6 +442,7 @@ fn auth_status(action: &FeatureAction) -> Option<FeatureReply> {
         storage,
         state,
         login,
+        fingerprint: None,
     };
     Some(FeatureReply::Query(Ok(QueryReply::Auth(
         AuthReply::Status(AuthStatus {

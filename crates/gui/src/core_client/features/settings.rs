@@ -156,8 +156,9 @@ pub struct SettingsFeature {
     /// The model fetch of the provider being edited, and the fetches whose result is to be read.
     fetch: Option<Fetch>,
     read_models: Vec<OperationId>,
-    /// The read of what the account of the selected Codex provider is offered.
-    account: Option<account_capabilities::AccountProbe>,
+    /// The reads of what the accounts of saved Codex providers are offered, by profile. They
+    /// outlive the modal and a reconnect; whether one is shown is decided when it is drawn.
+    accounts: account_capabilities::AccountProbes,
     /// What the controller of the `auth` area holds: the credential of every provider.
     auth: AuthFeature,
     modal: Option<Modal>,
@@ -196,7 +197,7 @@ impl Default for SettingsFeature {
             selected: None,
             login_after_save: None,
             fetch: None,
-            account: None,
+            accounts: BTreeMap::new(),
             read_models: Vec::new(),
             auth: AuthFeature::default(),
             modal: None,
@@ -351,7 +352,6 @@ impl SettingsFeature {
         self.selected = None;
         self.login_after_save = None;
         self.fetch = None;
-        self.account_closed();
         self.auth.cancel_confirm();
         self.confirm_delete = None;
         self.confirm_close = false;

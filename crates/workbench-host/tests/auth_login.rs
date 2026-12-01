@@ -1130,3 +1130,114 @@ async fn an_unreadable_file_is_a_failure_not_the_configuration_the_core_started_
     );
     assert_eq!(f.store.value("key-acct").as_deref(), Some("secret"));
 }
+
+impl Fixture {
+    /// Has the core read the store again (`refresh_credentials` as `id`) and returns the status
+    /// after it, with how many `credential_status_changed` the read announced.
+    async fn reread(&mut self, id: &str) -> (AuthStatus, usize) {
+        self.run(AuthCommand::RefreshCredentials(RefreshCredentials {
+            operation_id: op(id),
+        }))
+        .unwrap();
+        // A read announces its change before its own end.
+        let mut changes = 0;
+        loop {
+            let envelope = self.events.recv().await.expect("the subscription is open");
+            match envelope.event {
+                UiEvent::Auth(AuthEvent::CredentialStatusChanged { .. }) => changes += 1,
+                UiEvent::Auth(AuthEvent::AuthOperationCompleted { operation })
+                    if operation.operation.operation_id == op(id) =>
+                {
+                    assert_eq!(operation.operation.state, OperationState::Ready);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let AuthReply::Status(status) = self.query(AuthQuery::GetCredentialStatus {}) else {
+            panic!("expected credential status");
+        };
+        (status, changes)
+    }
+}
+
+fn slot_of<'a>(status: &'a AuthStatus, profile: &str) -> &'a CredentialSlot {
+    status.slots.iter().find(|s| s.profile == profile).unwrap()
+}
+
+// Given: a stored key, read by the core
+// When: it is read again unchanged, then replaced by another key that reads the same (present,
+//       no expiry), then deleted
+// Then: an unchanged read changes nothing and announces nothing; the replacement gets another
+//       fingerprint, a new revision and one announcement; a deleted key has none; two profiles
+//       on one keychain account agree; no stored value appears in the status
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same() {
+    let mut f = Fixture::new();
+    f.rewrite(|config| {
+        config.to_owned()
+            + "[providers.key2]\n\
+               type = 'openai-compatible'\n\
+               base_url = 'https://llm.example.invalid/v1'\n\
+               credential = { type = 'keyring', service = 'evorch', account = 'key-acct' }\n\
+               models = ['m']\n\
+               default_model = 'm'\n"
+    });
+    let AuthReply::Status(unread) = f.query(AuthQuery::GetCredentialStatus {}) else {
+        panic!("expected credential status");
+    };
+    assert_eq!(slot_of(&unread, "key").state, CredentialState::Unknown);
+    assert_eq!(slot_of(&unread, "key").fingerprint, None);
+
+    let first = "first-stored-value";
+    let second = "second-stored-value";
+    f.store
+        .set("key-acct", &Secret::from(first.to_owned()))
+        .unwrap();
+    let (before, _) = f.reread("r-1").await;
+    let present = CredentialState::Present {
+        expires_at_unix: None,
+    };
+    assert_eq!(slot_of(&before, "key").state, present);
+    let fingerprint = slot_of(&before, "key").fingerprint;
+    assert!(fingerprint.is_some());
+    assert_eq!(slot_of(&before, "key2").fingerprint, fingerprint);
+    assert_eq!(slot_of(&before, "sub").fingerprint, None, "nothing stored");
+
+    let (again, changes) = f.reread("r-2").await;
+    assert_eq!(
+        again, before,
+        "the same bytes read again are the same status"
+    );
+    assert_eq!(changes, 0);
+
+    f.store
+        .set("key-acct", &Secret::from(second.to_owned()))
+        .unwrap();
+    let (replaced, changes) = f.reread("r-3").await;
+    assert_eq!(slot_of(&replaced, "key").state, present);
+    assert_ne!(slot_of(&replaced, "key").fingerprint, fingerprint);
+    assert!(slot_of(&replaced, "key").fingerprint.is_some());
+    assert_eq!(
+        slot_of(&replaced, "key2").fingerprint,
+        slot_of(&replaced, "key").fingerprint
+    );
+    assert_ne!(replaced.revision, before.revision);
+    assert_eq!(changes, 1);
+
+    f.store.delete("key-acct").unwrap();
+    let (deleted, changes) = f.reread("r-4").await;
+    assert_eq!(slot_of(&deleted, "key").state, CredentialState::Missing);
+    assert_eq!(slot_of(&deleted, "key").fingerprint, None);
+    assert_eq!(changes, 1);
+
+    for status in [&before, &replaced] {
+        let text = serde_json::to_string(status).unwrap();
+        for value in [first, second] {
+            for part in value.as_bytes().windows(6) {
+                let part = std::str::from_utf8(part).unwrap();
+                assert!(!text.contains(part), "{part:?} of a stored value in {text}");
+            }
+        }
+    }
+}
