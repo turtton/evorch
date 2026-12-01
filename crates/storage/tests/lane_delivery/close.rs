@@ -462,7 +462,7 @@ fn close_projection_fences_a_clear_and_reclose_and_is_not_consumed_by_a_regular_
 }
 
 #[test]
-fn opening_a_v84_close_never_turns_it_into_an_archive_even_on_retry() {
+fn opening_a_v84_close_backfills_the_archive_reason_without_reclosing() {
     let f = Fixture::new();
     started(&f);
     ready_without_artifact(&f);
@@ -494,11 +494,22 @@ fn opening_a_v84_close_never_turns_it_into_an_archive_even_on_retry() {
     };
     let observed = f.db().close_projection("lane-1").unwrap().unwrap();
     assert_eq!(observed.current_close_id, Some(first.close_id.clone()));
-    assert_eq!(observed.archive_at_ns, None);
+    assert!(
+        observed
+            .archive_at_ns
+            .is_some_and(|at_ns| at_ns > first.at_ns)
+    );
+    assert_eq!(
+        f.db()
+            .pending_close_projection_after(None)
+            .unwrap()
+            .as_deref(),
+        Some("lane-1")
+    );
     let replay = f.h().close_lane(request).unwrap();
     assert_eq!(replay.close_id, first.close_id);
     assert_eq!(replay.outcome, LaneCloseOutcome::AlreadyClosed);
-    assert_eq!(f.db().pending_close_projection_after(None).unwrap(), None);
+    assert_eq!(f.db().close_projection("lane-1").unwrap(), Some(observed));
     assert_eq!(closed_notices(&f), 1);
 }
 
