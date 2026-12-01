@@ -5,6 +5,9 @@ mod data;
 #[cfg(test)]
 mod detail_dispatch_tests;
 mod history;
+// The local preview action will wire up the reader in a later change.
+#[cfg_attr(not(test), allow(dead_code))]
+mod html_artifact;
 mod queue;
 mod shell_output;
 use super::auto_reconnect::{self, AutoReconnect, LiveCoreBackoff};
@@ -2152,9 +2155,16 @@ mod tests {
     pub(super) async fn connect_epoch(
         epoch: u64,
     ) -> (WorkbenchClient, workbench_client::fake::FakeServer) {
+        connect_with_limits(epoch, Default::default()).await
+    }
+
+    pub(super) async fn connect_with_limits(
+        epoch: u64,
+        limits: workbench_protocol::handshake::WireLimits,
+    ) -> (WorkbenchClient, workbench_client::fake::FakeServer) {
         use workbench_protocol::handshake::{
             ActivityCounts, BuildInfo, Capability, CoreState, CoreStatus, ProtocolVersion,
-            ServerHello, WireLimits,
+            ServerHello,
         };
         let hello = ServerHello {
             protocol_version: ProtocolVersion::CURRENT,
@@ -2166,7 +2176,7 @@ mod tests {
             },
             core: workbench_protocol::ids::CoreIdentity::new("core-1").unwrap(),
             instance_epoch: workbench_protocol::wire::InstanceEpoch(epoch),
-            limits: WireLimits::default(),
+            limits,
             status: CoreStatus {
                 state: CoreState::Ready,
                 retention_reasons: vec![],
