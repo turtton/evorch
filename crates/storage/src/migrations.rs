@@ -106,6 +106,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/v87.sql"),
     include_str!("migrations/v88.sql"),
     include_str!("migrations/v89.sql"),
+    include_str!("migrations/v90.sql"),
 ];
 
 /// Migration v40 without its last step: the new tables, the header columns and the
@@ -283,7 +284,8 @@ fn migration_error(version: u32, error: rusqlite::Error) -> StorageError {
     }
 }
 
-/// Reverts migrations v89 through v46 (see `undo/undo_v46.sql`);
+/// Reverts migrations v90 through v46 (see `undo/undo_v46.sql`).
+/// v90 only sets values in the columns dropped by `undo_v85.sql`;
 /// apply it before [`UNDO_V45`].
 #[cfg(test)]
 pub(crate) const UNDO_V46: &str = concat!(
@@ -469,3 +471,7 @@ mod v88_tests;
 #[cfg(test)]
 #[path = "migrations/v89_tests.rs"]
 mod v89_tests;
+
+#[cfg(test)]
+#[path = "migrations/v90_tests.rs"]
+mod v90_tests;

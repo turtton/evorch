@@ -429,7 +429,7 @@ fn tick_work_ignores_the_size_of_the_reference_table() {
     );
 }
 
-/// Historical aggregate budget through v88. v89 is measured on its own.
+/// Historical aggregate budget through v88. Later migrations are measured on their own.
 fn migration_cost(rows: i64) -> (u64, u64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("io.db");
@@ -557,7 +557,7 @@ fn content_blob_collection_is_bounded() {
     oversized_blob_is_registered_not_deleted();
     tick_work_ignores_the_size_of_the_reference_table();
     recent_schema_has_fixed_cost_for_unrelated_thread_history();
-    restart_header_schema_has_fixed_cost_for_unrelated_thread_history();
+    later_migrations_have_fixed_cost_for_unrelated_thread_history();
     migration_does_not_scale_with_existing_rows();
 }
 
@@ -632,12 +632,12 @@ fn apply_production_ddl(path: &Path, versions: std::ops::RangeInclusive<u32>) {
     }
 }
 
-/// Isolate each restart migration from the existing schema budgets.
-fn restart_header_schema_has_fixed_cost_for_unrelated_thread_history() {
+/// Isolate later migrations from the historical aggregate budget.
+fn later_migrations_have_fixed_cost_for_unrelated_thread_history() {
     fn cost(version: u32, rows: i64) -> (u64, u64) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("restart-header.db");
-        Database::migrate_fixture_to(&config(&path), 88).unwrap();
+        let path = dir.path().join("later-migration.db");
+        Database::migrate_fixture_to(&config(&path), (version - 1).max(88)).unwrap();
         let observer = Connection::open(&path).unwrap();
         if version == 86 {
             observer
@@ -671,12 +671,14 @@ fn restart_header_schema_has_fixed_cost_for_unrelated_thread_history() {
         observer.execute_batch("COMMIT").unwrap();
         (frames, steps)
     }
-    for version in [86, 89] {
+    // On an empty lane ledger v90 writes 5 frames at both sizes for the trigger
+    // replacement and user_version. Allow one extra frame for page layout.
+    for (version, budget) in [(86, V86_RESTART_FRAMES), (89, V86_RESTART_FRAMES), (90, 6)] {
         let small = cost(version, 10);
         let large = cost(version, 100_000);
         println!("v{version} only: 10 rows {small:?}, 100,000 rows {large:?} (frames, VM steps)");
-        assert!((1..=V86_RESTART_FRAMES).contains(&small.0));
-        assert!((1..=V86_RESTART_FRAMES).contains(&large.0));
+        assert!((1..=budget).contains(&small.0));
+        assert!((1..=budget).contains(&large.0));
         assert!(small.1 > 0);
         assert_eq!(small.1, large.1);
     }
