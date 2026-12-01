@@ -179,8 +179,8 @@ fn read_range(
     let file = std::fs::File::open(path).map_err(|error| io_error(path, error))?;
     let mut reader = BufReader::new(file);
     let redactor = SecretRedactor::from_env();
-    let context_bytes = redactor.max_credential_len().saturating_add(4);
-    let mut left = crate::output_context::Context::new(context_bytes);
+    let max_credential_len = redactor.max_credential_len();
+    let mut left = crate::output_context::Context::new(max_credential_len.saturating_add(4));
     // read_until / lines は巨大な 1 行を丸ごと確保するため使わない。
     for _ in 1..offset {
         if !skip_line(&mut reader, &mut left).map_err(|error| io_error(path, error))? {
@@ -189,13 +189,8 @@ fn read_range(
     }
     skip_line_bytes(&mut reader, byte_offset, &mut left).map_err(|error| io_error(path, error))?;
 
-    // 表示上限の後ろも、検出に必要な最大資格情報長と隣接 UTF-8 文字ぶんだけ読む。
-    // 追加分は表示範囲や continuation cursor に含めない。
-    let mut bytes = Vec::with_capacity(MAX_READ_BYTES + 4);
-    reader
-        .take(MAX_READ_BYTES.saturating_add(context_bytes) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| io_error(path, error))?;
+    let bytes =
+        read_window_bytes(reader, max_credential_len).map_err(|error| io_error(path, error))?;
     let line_end = bytes
         .iter()
         .enumerate()
@@ -267,6 +262,32 @@ fn read_range(
     }));
     notes.apply(&mut result);
     Ok(result)
+}
+
+fn read_window_bytes(
+    reader: BufReader<impl IoRead>,
+    max_credential_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    let base_limit = MAX_READ_BYTES + 4;
+    let mut bytes = vec![0; base_limit.saturating_add(max_credential_len)];
+    // Keep unread bytes fetched by the line skips, then bypass the buffer so
+    // a refill cannot fetch past the remaining allowance.
+    let buffered = reader.buffer();
+    let mut end = buffered.len().min(bytes.len());
+    bytes[..end].copy_from_slice(&buffered[..end]);
+    let mut source = reader.into_inner();
+    // Request lookahead in reads the base window still needs. Retry a short
+    // read only until the base window is filled or EOF is reached.
+    while end < base_limit {
+        match source.read(&mut bytes[end..]) {
+            Ok(0) => break,
+            Ok(count) => end += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(end);
+    Ok(bytes)
 }
 
 /// 改行までを定数メモリで捨てる。EOF なら false。

@@ -16,6 +16,118 @@ fn range_body(shown: &ToolResult) -> &str {
         .0
 }
 
+struct CountedRead<'a> {
+    remaining: &'a [u8],
+    max_chunk: usize,
+    calls: usize,
+    fetched: usize,
+}
+
+impl IoRead for CountedRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        let max_len = buf.len().min(self.max_chunk);
+        let n = self.remaining.read(&mut buf[..max_len])?;
+        self.fetched += n;
+        Ok(n)
+    }
+}
+
+fn window_io(
+    input: &[u8],
+    offset: usize,
+    max_chunk: usize,
+    read_window: impl FnOnce(BufReader<&mut CountedRead<'_>>) -> Vec<u8>,
+) -> (Vec<u8>, usize, usize) {
+    let mut source = CountedRead {
+        remaining: input,
+        max_chunk,
+        calls: 0,
+        fetched: 0,
+    };
+    let mut buffered = BufReader::new(&mut source);
+    if offset != 0 {
+        skip_line_bytes(
+            &mut buffered,
+            offset as u64,
+            &mut crate::output_context::Context::new(4),
+        )
+        .unwrap_or_else(|_| panic!("skip failed"));
+    }
+    let bytes = read_window(buffered);
+    (bytes, source.calls, source.fetched)
+}
+
+fn base_window_bytes(reader: BufReader<&mut CountedRead<'_>>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(MAX_READ_BYTES + 4);
+    reader
+        .take((MAX_READ_BYTES + 4) as u64)
+        .read_to_end(&mut bytes)
+        .unwrap_or_else(|_| panic!("base window read failed"));
+    bytes
+}
+
+#[test]
+fn expanded_lookahead_does_not_add_underlying_reads() {
+    let input = vec![b'x'; 64 * 1024];
+    for offset in [0, 1, 8191] {
+        let (base, base_calls, _) = window_io(&input, offset, usize::MAX, base_window_bytes);
+        let (window, calls, _) = window_io(&input, offset, usize::MAX, |reader| {
+            read_window_bytes(reader, 32).unwrap_or_else(|_| panic!("window read failed"))
+        });
+        assert!(calls <= base_calls, "lookahead added an underlying read");
+        assert!(
+            window.starts_with(&base) && window.len() == MAX_READ_BYTES + 4 + 32,
+            "read did not preserve the base window with the requested lookahead"
+        );
+    }
+}
+
+#[test]
+fn expanded_lookahead_caps_bytes_fetched_from_the_underlying_reader() {
+    let input = vec![b'x'; 64 * 1024];
+    let max_credential_len = 8193;
+    let cap = MAX_READ_BYTES + 4 + max_credential_len;
+    for offset in [0, 1, 8191] {
+        let (base, base_calls, _) = window_io(&input, offset, usize::MAX, base_window_bytes);
+        let (window, calls, fetched) = window_io(&input, offset, usize::MAX, |reader| {
+            read_window_bytes(reader, max_credential_len)
+                .unwrap_or_else(|_| panic!("window read failed"))
+        });
+        assert!(
+            fetched <= offset + cap,
+            "underlying reader exceeded the cap"
+        );
+        assert!(calls <= base_calls, "lookahead added an underlying read");
+        assert!(
+            window.starts_with(&base) && window.len() == cap,
+            "expanded window did not cover the base and requested lookahead"
+        );
+    }
+}
+
+#[test]
+fn expanded_lookahead_keeps_the_base_window_on_short_reads_and_eof() {
+    let base_limit = MAX_READ_BYTES + 4;
+    let full_input = vec![b'x'; 64 * 1024];
+    for (len, max_chunk) in [
+        (0, 1024),
+        (base_limit - 1, 1024),
+        (base_limit, 1024),
+        (full_input.len(), 1024),
+        (full_input.len(), base_limit),
+    ] {
+        let input = &full_input[..len];
+        let (base, base_calls, _) = window_io(input, 0, max_chunk, base_window_bytes);
+        let (window, calls, fetched) = window_io(input, 0, max_chunk, |reader| {
+            read_window_bytes(reader, 8193).unwrap_or_else(|_| panic!("window read failed"))
+        });
+        assert!(window.starts_with(&base), "short read lost base bytes");
+        assert!(calls <= base_calls, "short read added an underlying read");
+        assert!(fetched <= base_limit + 8193, "short read exceeded the cap");
+    }
+}
+
 #[test]
 fn read_projects_across_the_byte_limit_without_changing_the_cursor() {
     let first = "orchard survey";
