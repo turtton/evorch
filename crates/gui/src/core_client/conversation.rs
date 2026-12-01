@@ -48,6 +48,7 @@ use crate::theme::widgets::{
 
 mod btw;
 mod composer;
+mod eval_approval;
 mod mentions;
 mod new_chat;
 mod queue;
@@ -100,6 +101,10 @@ pub struct ConversationPane {
     navigation: Option<Navigation>,
     /// The message bodies asked of the projection numbered `projection`.
     requested_bodies: BTreeSet<String>,
+    /// The approvals of the projection numbered `projection` whose whole input was asked
+    /// for without the Show full input button; each is asked once, and a failed read
+    /// leaves the button.
+    approval_reads: BTreeSet<String>,
     projection: u64,
     /// The selected thread's side question is still being answered, as of the last frame.
     btw_asking: bool,
@@ -131,6 +136,7 @@ impl Default for ConversationPane {
             notices: BTreeMap::new(),
             navigation: None,
             requested_bodies: BTreeSet::new(),
+            approval_reads: BTreeSet::new(),
             projection: 0,
             btw_asking: false,
             find: super::find::Find::default(),
@@ -197,12 +203,13 @@ impl ConversationPane {
         });
     }
 
-    /// A new projection (a reconnect or resync) holds none of the bodies read before,
-    /// so its messages ask for them again.
+    /// A new projection (a reconnect or resync) holds none of the bodies or approval inputs
+    /// read before, so its messages and approvals ask for them again.
     pub(super) fn follow_projection(&mut self, projection: u64) {
         if self.projection != projection {
             self.projection = projection;
             self.requested_bodies.clear();
+            self.approval_reads.clear();
         }
     }
 }
@@ -819,7 +826,13 @@ fn thread_transcript(
                 ui.add(egui::Label::new(muted(lead_routed_notice(routed))).wrap());
             }
             for approval in approvals {
-                approval_card(ui, io.cache, approval, effects);
+                approval_card(
+                    ui,
+                    io.cache,
+                    (&mut pane.approval_reads, io.connected),
+                    approval,
+                    effects,
+                );
             }
             for notice in notices {
                 event_line(ui, icons::INFO, notice, palette().TEXT_MUTED, None);
@@ -998,13 +1011,30 @@ fn question_card(
     });
 }
 
-fn approval_card(ui: &mut Ui, cache: &Cache, approval: &ApprovalView, effects: &mut Vec<Effect>) {
+fn approval_card(
+    ui: &mut Ui,
+    cache: &Cache,
+    (reads, connected): (&mut BTreeSet<String>, bool),
+    approval: &ApprovalView,
+    effects: &mut Vec<Effect>,
+) {
+    let input = cache.approval_inputs.get(approval.id.as_str());
+    if input.is_none()
+        && connected
+        && eval_approval::reads_input_unasked(&approval.tool_name)
+        && reads.insert(approval.id.to_string())
+    {
+        effects.push(Effect::send(Action::ApprovalInput(approval.clone())));
+    }
     ui.push_id(("approval", approval.id.as_str()), |ui| {
         request_card(ui, "Tool approval needed", |ui| {
             ui.add(egui::Label::new(RichText::new(&approval.tool_name).strong()).wrap());
-            let input = cache.approval_inputs.get(approval.id.as_str());
             match input {
-                Some(input) => full_input(ui, input),
+                Some(input) => {
+                    if !eval_approval::show(ui, &approval.tool_name, input) {
+                        full_input(ui, input);
+                    }
+                }
                 None => {
                     full_input(ui, &approval.summary);
                     if approval.summary_truncated {

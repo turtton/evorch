@@ -291,6 +291,7 @@ impl Tool for ApplyConfig {
             ctx,
             super::ProtectedOperation::ApplyConfig,
             summary(&change, &diff),
+            None,
         )
         .await
         {
