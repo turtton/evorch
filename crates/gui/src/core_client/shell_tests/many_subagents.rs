@@ -289,7 +289,9 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
     let mut inspect = |screen: &Screen, queries: Vec<(u64, Query)>| {
         for (tag, query) in queries {
             match query {
-                Query::Diagnostics(DiagnosticsQuery::GetThreadUsage(get)) => {
+                Query::Diagnostics(DiagnosticsQuery::GetThreadUsage(get))
+                    if get.thread.as_str() == "thr-1" =>
+                {
                     assert!(
                         pending.is_empty(),
                         "thread usage should go before new card reads"

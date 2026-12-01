@@ -392,6 +392,82 @@ fn a_thread_the_core_has_not_seen_is_not_asked() {
     assert!(maintain_with(&mut feature, &cache, None, shown(), t0).is_empty());
 }
 
+// Given: a selected thread that opened two lanes, and another lead's lane
+// When: the screen passes and the core answers each read
+// Then: only the lanes of the selected thread are asked, one at a time and each once, and
+//       their cost is summed apart from the thread's; selecting another thread drops it
+#[test]
+fn the_lanes_a_thread_opened_are_read_one_at_a_time_and_summed() {
+    let mut feature = DiagnosticsFeature::default();
+    let mut cache = cache_of(&["t1", "lane-a", "lane-b", "other-lane", "t2"], &[]);
+    for (lane, lead) in [("lane-a", "t1"), ("lane-b", "t1"), ("other-lane", "t2")] {
+        cache.threads.get_mut(lane).unwrap().lead_thread = Some(thread(lead));
+    }
+    let t0 = Instant::now();
+    let first = maintain_with(&mut feature, &cache, Some("t1"), shown(), t0);
+    let asked: Vec<_> = first
+        .iter()
+        .map(|action| thread_query(action).unwrap().thread.as_str().to_owned())
+        .collect();
+    assert_eq!(asked, ["t1", "lane-a"]);
+    assert!(maintain_with(&mut feature, &cache, Some("t1"), shown(), t0 + SECOND).is_empty());
+    assert_eq!(feature.lane_cost(&thread("t1")).lanes, 2);
+    assert_eq!(feature.lane_cost(&thread("t1")).read, 0);
+
+    let get_a = thread_query(&first[1]).unwrap().clone();
+    feature.reply(
+        first[1].tag,
+        thread_reply(&get_a, OperationState::Ready, 400_000, 0),
+    );
+    let second = maintain_with(&mut feature, &cache, Some("t1"), shown(), t0 + 2 * SECOND);
+    assert_eq!(second.len(), 1);
+    let get_b = thread_query(&second[0]).unwrap().clone();
+    assert_eq!(get_b.thread, thread("lane-b"));
+    feature.reply(
+        second[0].tag,
+        thread_reply(&get_b, OperationState::Ready, 100_000, 0),
+    );
+    assert!(maintain_with(&mut feature, &cache, Some("t1"), shown(), t0 + 3 * SECOND).is_empty());
+
+    let cost = feature.lane_cost(&thread("t1"));
+    assert_eq!((cost.lanes, cost.read), (2, 2));
+    assert_eq!(cost.value.totals.recorded_cost_micro_usd, 500_000);
+    assert_eq!(feature.lane_cost(&thread("t2")).lanes, 0);
+    maintain_with(&mut feature, &cache, Some("t2"), shown(), t0 + 4 * SECOND);
+    assert_eq!(feature.lane_cost(&thread("t1")).lanes, 0);
+}
+
+// Given: a lane whose cost was read / When: a usage notice names a run the cache does not
+//        know
+// Then: the lane is read again once, after the gap between reads
+#[test]
+fn a_notice_asks_a_lane_again_once_after_the_gap() {
+    let mut feature = DiagnosticsFeature::default();
+    let mut cache = cache_of(&["t1", "lane-a"], &[]);
+    cache.threads.get_mut("lane-a").unwrap().lead_thread = Some(thread("t1"));
+    let t0 = Instant::now();
+    let first = maintain_with(&mut feature, &cache, Some("t1"), shown(), t0);
+    let get = thread_query(&first[1]).unwrap().clone();
+    feature.reply(
+        first[1].tag,
+        thread_reply(&get, OperationState::Ready, 400_000, 0),
+    );
+    feature.event(&changed(&["unknown-run"]));
+    let soon = maintain_with(&mut feature, &cache, Some("t1"), shown(), t0 + SECOND);
+    assert!(
+        soon.iter()
+            .all(|action| thread_query(action).unwrap().thread != thread("lane-a"))
+    );
+    let later = maintain_with(&mut feature, &cache, Some("t1"), shown(), t0 + REASK_GAP);
+    assert_eq!(
+        later
+            .iter()
+            .filter(|action| thread_query(action).unwrap().thread == thread("lane-a"))
+            .count(),
+        1
+    );
+}
+
 // ---- Live ----------------------------------------------------------------------
 
 fn live_fixture() -> LiveUsage {

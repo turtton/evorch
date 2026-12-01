@@ -1254,12 +1254,16 @@ impl CoreClientScreen {
             project: self.project.clone(),
             thread: self.selected.clone(),
         };
-        let thread_usage = shared
+        let usage_of = shared
             .connected
             .then(|| shared.features.diagnostics())
             .flatten()
-            .zip(selection.thread.as_ref())
-            .and_then(|(diagnostics, thread)| diagnostics.thread_usage(thread).cloned());
+            .zip(selection.thread.as_ref());
+        let thread_usage =
+            usage_of.and_then(|(diagnostics, thread)| diagnostics.thread_usage(thread).cloned());
+        let lane_cost = usage_of
+            .map(|(diagnostics, thread)| diagnostics.lane_cost(thread))
+            .unwrap_or_default();
         let project_name = selection
             .project
             .as_ref()
@@ -1331,6 +1335,7 @@ impl CoreClientScreen {
                     loading_attachments: &s.loading_attachments,
                     link_base: link_base.as_deref(),
                     thread_usage: thread_usage.as_ref(),
+                    lane_cost: &lane_cost,
                     branching: &s.branching,
                 },
                 selection: &selection,

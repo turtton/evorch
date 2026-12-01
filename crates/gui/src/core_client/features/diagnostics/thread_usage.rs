@@ -63,6 +63,11 @@ impl ThreadUsageState {
         &mut self.read
     }
 
+    /// Whether a read of the thread is in flight.
+    pub(super) fn waiting(&self) -> bool {
+        *self.read.phase() == Phase::Waiting
+    }
+
     /// The usage of `thread`, when it is the thread this state read.
     pub(super) fn usage(&self, thread: &ThreadId) -> Option<&ThreadUsage> {
         self.data.as_ref().filter(|data| &data.thread == thread)

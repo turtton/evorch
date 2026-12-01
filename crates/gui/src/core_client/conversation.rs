@@ -19,7 +19,7 @@ use super::connection::Action;
 use super::features::diagnostics::metrics::{
     CACHE_HINT, RATE_HINT, TTFT_HINT, cache_text, context_metric, rate_text, ttft_text,
 };
-use super::features::diagnostics::{cost_hint, cost_text};
+use super::features::diagnostics::{LaneCost, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
 use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView, lane_body};
@@ -232,6 +232,8 @@ pub struct ConversationIo<'a> {
     pub link_base: Option<&'a Path>,
     /// What the ledger holds for the selected thread, once the core answered.
     pub thread_usage: Option<&'a ThreadUsage>,
+    /// What the lanes the selected thread opened cost, as far as they were read.
+    pub lane_cost: &'a LaneCost,
     /// The branches being created from the selected project's conversations.
     pub branching: &'a Branching,
 }
@@ -680,14 +682,9 @@ fn header(
                 .thread_usage
                 .filter(|usage| &usage.thread == thread)
                 .map(|usage| &usage.total);
-            ui.label(muted(format!(
-                "Total cost (incl. subagents) {}",
-                cost_text(thread_total)
-            )))
-            .on_hover_text(cost_hint(
-                "Main agent and all of its subagents in this thread",
-                thread_total,
-            ));
+            let (total_text, total_hint) = total_cost(thread_total, io.lane_cost);
+            ui.label(muted(format!("Total cost {total_text}")))
+                .on_hover_text(total_hint);
         });
     ui.separator();
 }
