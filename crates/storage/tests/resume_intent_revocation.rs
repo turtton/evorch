@@ -199,3 +199,62 @@ fn registered_writes_revoke_atomically_and_fail_closed_without_losing_evidence()
         "actual Stop reason and sticky revocation survive reopening"
     );
 }
+
+// Legacy writer entry points may receive a same-incarnation candidate copied
+// before revocation. Reject it without clearing the durable sticky marker.
+fn legacy_stale_candidate_is_rejected(stop: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        db_path: dir.path().join("legacy.db"),
+        ..Default::default()
+    };
+    let storage = Storage::open(config.clone()).expect("legacy writer opens");
+    let handle = storage.handle();
+    let db = Database::open(&config).expect("legacy database opens");
+    let mut marked = record();
+    let mut value: Value = serde_json::from_str(&marked.payload).unwrap();
+    value["replay_secret_detected"] = json!(true);
+    marked.payload = value.to_string();
+    handle
+        .save_resume_intent(marked, None)
+        .expect("marked row saves");
+    let before = db
+        .resume_intent("live")
+        .unwrap()
+        .expect("marked row exists");
+    let revision = db.resume_intent_revision("live").unwrap();
+    let mut stale = record();
+    let mut value: Value = serde_json::from_str(&stale.payload).unwrap();
+    value["active"] = json!(false);
+    if stop {
+        value["stop_reason"] = json!("operator_stopped");
+    }
+    stale.payload = value.to_string();
+    let result = if stop {
+        handle.stop_unregistered_resume_intent(stale)
+    } else {
+        handle.retire_resume_intent(stale)
+    };
+    let after = db
+        .resume_intent("live")
+        .unwrap()
+        .expect("marked row remains");
+    assert!(
+        result.is_err(),
+        "legacy writer accepted a stale unmarked candidate"
+    );
+    assert!(
+        after.payload == before.payload && db.resume_intent_revision("live").unwrap() == revision,
+        "legacy writer changed a revoked row"
+    );
+}
+
+#[test]
+fn legacy_retire_cannot_clear_revocation() {
+    legacy_stale_candidate_is_rejected(false);
+}
+
+#[test]
+fn legacy_unregistered_stop_cannot_clear_revocation() {
+    legacy_stale_candidate_is_rejected(true);
+}

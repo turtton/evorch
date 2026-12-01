@@ -18,6 +18,12 @@ pub struct ComposedCore {
 }
 impl ComposedCore {
     pub async fn new() -> Self {
+        Self::with_model(Arc::new(
+            crate::restart::tests::restart_model::Model::default(),
+        ))
+        .await
+    }
+    pub async fn with_model(model: Arc<dyn runtime::AgentModel>) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let root = dir.path().canonicalize().unwrap();
         let host = BootstrappedHost::open_for_core_with_test_seams(
@@ -27,7 +33,7 @@ impl ComposedCore {
                 ownership_root: dir.sockets().join("owners"),
             },
             TestSeams {
-                model: Arc::new(crate::restart::tests::restart_model::Model::default()),
+                model,
                 sandbox: Arc::new(crate::restart::tests::restart_model::Direct),
             },
             &crate::recovery_service::CoreGraphRecovery,

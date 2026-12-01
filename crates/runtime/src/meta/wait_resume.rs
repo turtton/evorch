@@ -38,7 +38,9 @@ pub(crate) async fn resume_wait(
                 children.push(Ok::<_, DispatchResult>(call.child));
             }
             let results = super::delegation::wait_delegates(state, runtime, children).await;
-            state.delegate_wait_calls.clear();
+            if !results.iter().any(DispatchResult::ends_run_loop) {
+                state.delegate_wait_calls.clear();
+            }
             if results.len() != calls.len() {
                 return vec![(
                     wait.tool_call_id.clone(),

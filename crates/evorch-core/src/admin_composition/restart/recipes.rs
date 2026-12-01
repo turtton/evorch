@@ -63,6 +63,9 @@ impl HostRecipeSource {
                 }
                 let mut recipes = Recipes::new();
                 for members in roots.into_values() {
+                    if members.iter().all(|m| m.replay_secret_detected) {
+                        continue;
+                    }
                     let Some(root) = members.iter().find(|m| m.parent.is_none()) else {
                         return Err(unavailable());
                     };
@@ -72,7 +75,9 @@ impl HostRecipeSource {
                     if !root.conversation
                         || bindings.goals.contains_key(thread)
                         || bindings.projects.contains_key(thread)
-                        || members.iter().any(|m| m.team || m.goal || m.internal)
+                        || members
+                            .iter()
+                            .any(|m| !m.replay_secret_detected && (m.team || m.goal || m.internal))
                     {
                         continue;
                     }
@@ -95,7 +100,9 @@ impl HostRecipeSource {
                             .any(|(key, run)| run == &root.run && key != thread);
                         let archive_valid = root.waiting
                             && root.active
-                            && !members.iter().any(|m| m.parent.is_some() && m.active)
+                            && !members.iter().any(|m| {
+                                m.parent.is_some() && m.active && !m.replay_secret_detected
+                            })
                             && ledger.thread.as_ref().is_some_and(|row| {
                                 !row.superseded
                                     && row.root.as_deref() == Some(&root.run.to_string())
@@ -195,7 +202,17 @@ impl HostRecipeSource {
                 let mut bindings = bindings;
                 let db = open_database(&storage)?;
                 let archives = observe_archives(&db, archive.as_ref())?;
-                for member in checked.iter().filter(|m| m.parent.is_none()) {
+                // A revoked root needs no recipe, but its real root ledger is
+                // still required if a healthy descendant will resume.
+                let roots = checked
+                    .iter()
+                    .filter(|m| !m.replay_secret_detected)
+                    .map(|m| m.root)
+                    .collect::<std::collections::BTreeSet<_>>();
+                for member in checked
+                    .iter()
+                    .filter(|m| m.parent.is_none() && roots.contains(&m.run))
+                {
                     let thread = member
                         .thread
                         .as_deref()
@@ -203,7 +220,9 @@ impl HostRecipeSource {
                     let lane = db
                         .lane_by_thread(thread)
                         .map_err(|_| unavailable_for(member.run))?;
-                    check_lane(member, lane.as_ref())?;
+                    if !member.replay_secret_detected {
+                        check_lane(member, lane.as_ref())?;
+                    }
                     bindings.ledgers.insert(
                         thread.to_owned(),
                         read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?,
@@ -230,14 +249,18 @@ impl HostRecipeSource {
         // A captured parent must not accidentally grant its children fresh
         // authority. Check children first so an archived root cannot mask the
         // actual blocker with the generic missing-binding failure.
-        if let Some(child) =
-            PreparationCause::archived_child(members.iter().map(Into::into), |thread| {
+        if let Some(child) = PreparationCause::archived_child(
+            members
+                .iter()
+                .filter(|m| !m.replay_secret_detected)
+                .map(Into::into),
+            |thread| {
                 bindings
                     .ledgers
                     .get(thread)
                     .is_some_and(|l| l.archive.is_archived())
-            })
-        {
+            },
+        ) {
             let failure = archived_child_without_authority(&child);
             *cause = Some(child);
             return Err(failure);
@@ -247,7 +270,7 @@ impl HostRecipeSource {
             .filter(|m| m.parent.is_none() && m.active && m.waiting && m.conversation && !m.lane)
             .map(|m| m.run)
             .collect::<std::collections::BTreeSet<_>>();
-        for member in &members {
+        for member in members.iter().filter(|m| !m.replay_secret_detected) {
             if member.team {
                 return Err(unsupported(member.run, "team"));
             }
@@ -358,7 +381,7 @@ impl RecipeSource for HostRecipeSource {
             let host = self.host.clone();
             self.reader.read(move || {
                 for member in runtime.restart_recipe_inventory().map_err(inventory_error)? {
-                    if member.parent.is_none() && member.active && member.waiting && !member.lane
+                    if !member.replay_secret_detected && member.parent.is_none() && member.active && member.waiting && !member.lane
                         && let Some(thread) = member.thread.as_deref()
                     {
                         repair_initial_retained_binding(&host, thread).map_err(|error| match error {
@@ -504,7 +527,12 @@ fn read_recipes(
     let db = open_database(storage)?;
     let archives = observe_archives(&db, archive)?;
     let mut recipes = Recipes::new();
-    for member in members {
+    let terminal_roots = members
+        .iter()
+        .filter(|m| m.parent.is_none() && m.replay_secret_detected)
+        .map(|m| m.run)
+        .collect::<std::collections::BTreeSet<_>>();
+    for member in members.iter().filter(|m| !m.replay_secret_detected) {
         let thread = member
             .thread
             .as_deref()
@@ -515,11 +543,13 @@ fn read_recipes(
         let expected = bindings.ledgers.get(thread).ok_or_else(binding_changed)?;
         let actual = read_ledger(&db, thread, lane.as_ref(), &archives, Some(member.root))?;
         if let Err(failure) = check_ledger(thread, Some(member.root), expected, &actual) {
-            if let Some(child) =
-                PreparationCause::archived_child(members.iter().map(Into::into), |t| {
-                    t == thread && actual.archive.is_archived()
-                })
-            {
+            if let Some(child) = PreparationCause::archived_child(
+                members
+                    .iter()
+                    .filter(|m| !m.replay_secret_detected)
+                    .map(Into::into),
+                |t| t == thread && actual.archive.is_archived(),
+            ) {
                 return Ok(Err((archived_child_without_authority(&child), child)));
             }
             let diagnostic = PreparationCause::new(
@@ -603,17 +633,26 @@ fn read_recipes(
         } else {
             ResumePolicy::CoreOwned
         };
-        recipes.insert(
-            member.run,
-            RecoveryRecipe {
-                settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-                policy,
-                goal_id: None,
-                team: None,
-                lane: descriptor.lane_scope,
-                descriptor: Some(descriptor),
-            },
-        );
+        let recipe = RecoveryRecipe {
+            settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy,
+            goal_id: None,
+            team: None,
+            lane: descriptor.lane_scope,
+            descriptor: Some(descriptor),
+        };
+        if terminal_roots.contains(&member.root) {
+            // Recovery binds a whole graph to the root policy. Copy the
+            // healthy member's checked policy for the graph endpoint only;
+            // the revoked root has no resume descriptor or replay authority.
+            recipes
+                .entry(member.root)
+                .or_insert_with(|| RecoveryRecipe {
+                    descriptor: None,
+                    ..recipe.clone()
+                });
+        }
+        recipes.insert(member.run, recipe);
     }
     if !bindings.observed.is_current() {
         return Err(binding_changed());

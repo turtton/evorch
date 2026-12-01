@@ -198,11 +198,11 @@ pub(super) async fn delegate(
         serde_json::json!({"run_id": child.to_string()}),
     )
     .await;
-    if result.result.is_error
-        && !state.clean_retired
-        && state.interrupted() != Some(InterruptKind::Stop)
-    {
+    if should_cleanup_wait(state, &result) {
         cleanup_delegates(runtime, std::iter::once(child)).await;
+    }
+    if result.ends_run_loop() {
+        return result;
     }
     let mut result = project_direct_wait_result(result, child);
     if !state.clean_retired {
@@ -337,7 +337,7 @@ pub(crate) async fn wait_delegates(
         .map(|child| child.as_ref().ok().copied())
         .collect();
     let mut results = collect_delegate_results(state, runtime, children).await;
-    if !state.clean_retired {
+    if !state.clean_retired && !results.iter().any(DispatchResult::ends_run_loop) {
         for (child, result) in spawned.into_iter().zip(&mut results) {
             if let Some(child) = child {
                 result.observations.foreground = state.take_foreground_completion(child);
@@ -368,16 +368,22 @@ async fn collect_delegate_results(
         serde_json::json!({"run_ids":run_ids, "mode":"all"}),
     )
     .await;
+    if should_cleanup_wait(state, &waited) {
+        cleanup_delegates(
+            runtime,
+            children
+                .iter()
+                .filter_map(|child| child.as_ref().ok().copied()),
+        )
+        .await;
+    }
+    if waited.ends_run_loop() {
+        return children
+            .into_iter()
+            .map(|_| super::exit_run_loop())
+            .collect();
+    }
     if waited.result.is_error {
-        if !state.clean_retired && state.interrupted() != Some(InterruptKind::Stop) {
-            cleanup_delegates(
-                runtime,
-                children
-                    .iter()
-                    .filter_map(|child| child.as_ref().ok().copied()),
-            )
-            .await;
-        }
         let message = waited.result.content;
         return children
             .into_iter()
@@ -516,6 +522,16 @@ fn delegate_result_value(
         }
     }
     value
+}
+
+fn should_cleanup_wait(state: &LoopState, result: &DispatchResult) -> bool {
+    let interrupted = state.interrupted();
+    !state.clean_retired
+        && interrupted != Some(InterruptKind::Stop)
+        // A replay revocation alone never cancels children. An explicit Cancel
+        // must still drain them, even if it interrupted a parked safe point.
+        && (result.result.is_error
+            || (result.ends_run_loop() && interrupted == Some(InterruptKind::Cancel)))
 }
 
 pub(crate) async fn cleanup_delegates(

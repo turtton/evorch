@@ -29,6 +29,9 @@ pub struct RestartRecipeMember {
     pub role: String,
     pub conversation: bool,
     pub active: bool,
+    /// Terminal-only rendezvous member: no resume recipe or execution authority.
+    /// Kept in the full inventory so healthy descendants retain their root graph.
+    pub replay_secret_detected: bool,
     pub waiting: bool,
     pub lane: bool,
     pub team: bool,
@@ -420,6 +423,7 @@ impl AgentRuntime {
                     role: intent.role.clone(),
                     conversation: config.conversation,
                     active: intent.active,
+                    replay_secret_detected: intent.replay_secret_detected,
                     waiting: *entry.phase_rx.borrow() == AgentRunPhase::Waiting
                         && archive_waiting_intent(intent),
                     lane: config.lane_scope.is_some(),

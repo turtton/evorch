@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "../../../shared-test-support/replay_recipe_tests.rs"]
+mod replay_recipe_tests;
 use crate::admin_composition::{Inputs, capability::Publication};
 use crate::restart::tests::checked_target;
 use workbench_protocol::{

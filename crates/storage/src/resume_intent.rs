@@ -471,6 +471,9 @@ fn write_current_or_replaced(
     record: &ResumeIntentRecord,
 ) -> Result<ResumeIntentWriteOutcome, StorageError> {
     let tx = conn.unchecked_transaction()?;
+    // The live writer already carries the marker forward. Legacy callers can
+    // submit a stale same-incarnation value and must not clear the marker.
+    validate_predecessor(&tx, record, Some(&record.incarnation), false)?;
     let outcome = write_current_or_replaced_in_transaction(&tx, record)?;
     tx.commit()?;
     Ok(outcome)

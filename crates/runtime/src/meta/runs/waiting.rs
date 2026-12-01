@@ -17,7 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::super::{DispatchResult, Observations, error, parse, parse_run_id, serialize};
+use super::super::{
+    DispatchResult, Observations, error, exit_run_loop, parse, parse_run_id, serialize,
+};
 mod events;
 use crate::agent_loop::LoopState;
 use crate::mailbox::CompletionNotice;
@@ -328,9 +330,12 @@ async fn wait_with(
         user_input_response(runtime, caller, &request)
     } else {
         let mut quiesce = runtime.shared.quiesce.subscribe();
-        state.quiesce_tools_waiting().await;
-        if state.clean_retired {
-            return error("wait suspended for core shutdown");
+        if !state.quiesce_tools_waiting().await {
+            return if state.clean_retired {
+                error("wait suspended for core shutdown")
+            } else {
+                exit_run_loop()
+            };
         }
         let observation = observe(runtime, caller, &request, state.channels.cancel_rx.clone());
         tokio::pin!(observation);
@@ -347,9 +352,12 @@ async fn wait_with(
                 // receiving a tombstone must not interrupt the wait.
                 result = &mut observation => break result,
                 _ = quiesce.changed() => {
-                    state.quiesce_tools_waiting().await;
-                    if state.clean_retired {
-                        return error("wait suspended for core shutdown");
+                    if !state.quiesce_tools_waiting().await {
+                        return if state.clean_retired {
+                            error("wait suspended for core shutdown")
+                        } else {
+                            exit_run_loop()
+                        };
                     }
                 },
                 Some(message) = state.channels.inbox_rx.recv() => {

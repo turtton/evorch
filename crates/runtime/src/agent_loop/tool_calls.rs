@@ -1124,7 +1124,9 @@ impl LoopState {
                         })
                         .collect();
                     let dispatched = meta::wait_delegates(self, &runtime, children).await;
-                    if self.clean_retired {
+                    if self.clean_retired
+                        || dispatched.iter().any(meta::DispatchResult::ends_run_loop)
+                    {
                         return false;
                     }
                     self.finish_delegate_wave(ids.into_iter().zip(dispatched), skipped);
@@ -1464,7 +1466,7 @@ impl LoopState {
                         let progress_input = reports_progress.then(|| input.clone());
                         self.meta_call_id = Some(id.clone());
                         let dispatch = meta::dispatch(self, &name, input).await;
-                        if self.clean_retired {
+                        if self.clean_retired || dispatch.ends_run_loop() {
                             return false;
                         }
                         self.meta_call_id = None;
@@ -1484,6 +1486,7 @@ impl LoopState {
                             .present_result(self, id, dispatch.result);
                         self.publish_message_count();
                         match dispatch.terminal {
+                            meta::Terminal::ExitRunLoop => return false,
                             meta::Terminal::Continue => continue,
                             meta::Terminal::Finish(result) => {
                                 return self.finish_tool_batch(&result, remaining).await;
