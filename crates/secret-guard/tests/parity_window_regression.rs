@@ -3,7 +3,7 @@ use secret_guard::{
 };
 
 #[test]
-fn parity_independent_windows_preserve_their_safe_display() {
+fn unknown_runs_omit_even_parity_independent_displays() {
     let value = ["orchard-", "thermometer"].concat();
     let redactor = SecretRedactor::with_known_values([value.clone()]);
     let left = "\\".repeat(redactor.max_credential_len() + 12);
@@ -18,21 +18,35 @@ fn parity_independent_windows_preserve_their_safe_display() {
             for safe in [
                 project_window(&redactor, &left, display, right),
                 project_window_with_origin(&redactor, "\\", display, right, false),
-                project_window_with_origin(&redactor, "", display, right, false),
+            ] {
+                assert!(safe.omitted, "unknown run retained a harmless display");
+            }
+            for safe in [
+                project_window_with_origin(&redactor, "\\", display, right, true),
+                project_window_with_origin(&redactor, "known boundary ", display, right, false),
             ] {
                 assert!(
                     !safe.omitted
                         && safe.text == expected.text
                         && safe.replacements == expected.replacements,
-                    "parity-independent display was omitted or changed"
+                    "known run or unrelated boundary changed a safe display"
                 );
             }
+            let empty_left = project_window_with_origin(&redactor, "", display, right, false);
+            assert!(
+                if display.starts_with('\\') {
+                    empty_left.omitted
+                } else {
+                    !empty_left.omitted && empty_left.text == expected.text
+                },
+                "empty left context did not respect the unknown-run exception"
+            );
         }
     }
 }
 
 #[test]
-fn parity_dependent_windows_omit_only_when_the_safe_displays_differ() {
+fn unknown_runs_omit_parity_dependent_and_harmless_displays() {
     let redactor = SecretRedactor::with_known_values([]);
     let value = ["g", "hp", "_", &"a".repeat(36)].concat();
     let display = ["n", &value, "\nordinary continuation"].concat();
@@ -59,8 +73,8 @@ fn parity_dependent_windows_omit_only_when_the_safe_displays_differ() {
         ),
     ] {
         assert!(
-            !normal.omitted && ambiguous.omitted && !ambiguous.text.contains(&value),
-            "omission did not distinguish parity-dependent safe displays"
+            normal.omitted && ambiguous.omitted && !ambiguous.text.contains(&value),
+            "unknown run did not omit both display variants"
         );
     }
 }

@@ -1,9 +1,9 @@
 use super::*;
 
 #[tokio::test]
-async fn ambiguous_parity_preserves_nonsecret_verification_bytes() {
+async fn known_origin_preserves_nonsecret_verification_bytes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut bytes = vec![b'\\'; 64 * 1024];
+    let mut bytes = vec![b'.'; 64 * 1024];
     let mut display = b"ordinary diagnostic\n".to_vec();
     display.resize(TAIL_BYTES, b'.');
     bytes.extend(&display);

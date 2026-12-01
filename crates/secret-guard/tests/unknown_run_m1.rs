@@ -37,7 +37,7 @@ fn m1_retained_displays_match_complete_context() {
 }
 
 #[test]
-fn m1_irrelevant_spellings_preserve_complete_context() {
+fn m1_irrelevant_spellings_still_omit_unknown_runs() {
     let tail = ["orchard", "thermometer"].concat();
     for (known, visible) in [
         (format!("\"{tail}"), 1),
@@ -47,6 +47,8 @@ fn m1_irrelevant_spellings_preserve_complete_context() {
         let redactor = SecretRedactor::with_known_values([known]);
         let display = "ordinary continuation";
         let got = project_window_with_origin(&redactor, &bs(visible), display, "", false);
+        assert!(got.omitted, "unknown run retained a harmless display");
+        let known = project_window_with_origin(&redactor, &bs(visible), display, "", true);
         for hidden in 0..=18 {
             let truth = project_window(
                 &redactor,
@@ -55,8 +57,8 @@ fn m1_irrelevant_spellings_preserve_complete_context() {
                 "",
             );
             assert!(
-                !got.omitted && !truth.omitted && got.text == truth.text,
-                "irrelevant spelling changed a harmless M1 display"
+                !known.omitted && !truth.omitted && known.text == truth.text,
+                "known origin changed a harmless M1 display"
             );
         }
     }
@@ -129,6 +131,7 @@ fn m1_retained_fixed_point_combinations_match_complete_context() {
     let marker = marker_for(&tail);
     let suffix = " ordinary continuation";
     let mut retained = 0;
+    let mut omitted = 0;
     for first in [1, 2, 4] {
         for second in [1, 2, 4] {
             let redactor = SecretRedactor::with_known_values([
@@ -144,12 +147,27 @@ fn m1_retained_fixed_point_combinations_match_complete_context() {
                 ] {
                     let left = bs(visible_left);
                     let got = project_window_with_origin(&redactor, &left, &display, "", false);
-                    if got.omitted {
-                        continue;
-                    }
                     let in_run = visible_left > 0 || display.starts_with('\\');
                     if in_run {
+                        assert!(got.omitted, "unknown run escaped conservative omission");
+                        omitted += 1;
+                    }
+                    let known = project_window_with_origin(&redactor, &left, &display, "", true);
+                    let truth = project_window(
+                        &redactor,
+                        &["x".to_owned(), left.clone()].concat(),
+                        &display,
+                        "",
+                    );
+                    if !known.omitted {
+                        assert!(
+                            !truth.omitted && known.text == truth.text,
+                            "known origin differs from complete-context projection"
+                        );
                         retained += 1;
+                    }
+                    if got.omitted {
+                        continue;
                     }
                     // With no visible backslash there is no evidence of a
                     // cut inside a run; only the no-hidden-run control applies.
@@ -166,5 +184,8 @@ fn m1_retained_fixed_point_combinations_match_complete_context() {
             }
         }
     }
-    assert!(retained > 0, "M1 combinations retained no ambiguous window");
+    assert!(
+        retained > 0 && omitted > 0,
+        "M1 combinations missed known or unknown origin controls"
+    );
 }

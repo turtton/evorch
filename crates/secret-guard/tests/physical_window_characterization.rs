@@ -115,8 +115,8 @@ fn physical_cut_preserves_or_rejects_backslash_parity_without_extra_io() {
     assert!(unknown.omitted, "ambiguous sensitive display was retained");
     let ordinary = secret_guard::project_window_with_origin(&redactor, "\\", "ordinary", "", false);
     assert!(
-        !ordinary.omitted && ordinary.text == "ordinary" && ordinary.replacements == 0,
-        "ambiguous harmless display was changed"
+        ordinary.omitted,
+        "unknown run did not omit the harmless display"
     );
     let old_run = [
         "\\".repeat(redactor.max_credential_len() + 20),

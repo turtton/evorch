@@ -8,7 +8,6 @@ const OMITTED: &str = "[Tool output omitted]";
 
 /// The result of bounded, repeated redaction on a new text payload.
 #[must_use]
-#[derive(Clone)]
 pub struct FixedPointText {
     pub text: String,
     pub replacements: usize,
@@ -51,9 +50,8 @@ mod projection_tests;
 /// Protect an already selected display window using contiguous, already read
 /// text on either side. Each side supplies up to the maximum credential
 /// length plus one adjacent character for boundary detection. If the left cut
-/// splits a backslash run, preserve its known parity. For an unknown run
-/// start, compare both possible parities and check that the run is long
-/// enough for every known spelling and is unchanged by either fixed point.
+/// splits a backslash run, preserve its known parity. If the start of that
+/// run is unknown, omit the window even when its display may be harmless.
 ///
 /// The result keeps only the interval shared by the fixed points of the
 /// window, the window with right context, and the window with both contexts.
@@ -71,8 +69,8 @@ pub fn project_window(
 }
 
 /// As [`project_window`], but a physical left cut may have lost the start of
-/// an initial backslash run. The ambiguity check models only extra leading
-/// backslashes, not arbitrary unread text.
+/// an initial backslash run. Such a window is always omitted rather than
+/// inferring whether the missing origin would change its safe display.
 pub fn project_window_with_origin(
     redactor: &SecretRedactor,
     left: &str,
@@ -81,102 +79,43 @@ pub fn project_window_with_origin(
     starts_at_origin: bool,
 ) -> FixedPointText {
     let original_left = left;
-    let (left, right, unknown_cut) =
-        match bounded_context(left, right, redactor.max_credential_len()) {
-            Some((left, right)) => (left, right, false),
-            None => {
-                let (start, end) = context_edges(left, right, redactor.max_credential_len());
-                (&left[start..], &right[..end], true)
-            }
-        };
-    let unknown_initial_run = unknown_cut
-        || (!starts_at_origin
-            && original_left[..original_left.len() - left.len()]
-                .bytes()
-                .all(|byte| byte == b'\\')
-            && (left.starts_with('\\') || (left.is_empty() && display.starts_with('\\'))));
-    if unknown_initial_run {
-        let visible_run = left
-            .bytes()
-            .chain(display.bytes())
-            .chain(right.bytes())
-            .take_while(|&byte| byte == b'\\')
-            .count();
-        if redactor.max_known_backslash_prefix() > visible_run {
-            return FixedPointText {
-                text: omission_text(redactor),
-                replacements: 0,
-                omitted: true,
-            };
-        }
-    }
-    // The two interpretations share F(D) and F(D+R). Only ambiguous windows
-    // memoize their at most four distinct inputs; ordinary windows still make
-    // at most three scans and allocate no memo entries.
-    let mut memo: Vec<(String, FixedPointText)> = Vec::new();
-    let mut fixed_point = |input: &str, full: bool| {
-        let mut safe = if let Some((_, safe)) = memo.iter().find(|(seen, _)| seen == input) {
-            safe.clone()
-        } else {
-            let safe = redact_text_to_fixed_point(redactor, input);
-            if unknown_initial_run {
-                memo.push((input.to_owned(), safe.clone()));
-            }
-            safe
-        };
-        // A replacement inside the run leaves a non-backslash marker, so
-        // later passes cannot recover its original length. Check only the
-        // complete hypothesis; F(D) and F(D+R) remain ordinary fixed points.
-        if unknown_initial_run
-            && full
-            && !safe.omitted
-            && leading_backslashes(input) != leading_backslashes(&safe.text)
-        {
-            safe.text = omission_text(redactor);
-            safe.omitted = true;
-        }
-        safe
-    };
-    let mut safe = project_bounded_window(left, display, right, &mut fixed_point);
-    if !unknown_initial_run {
-        return safe;
-    }
-    // Zero and one extra backslash represent both parities without shortening
-    // the visible run in either hypothesis or changing D.
-    let mut other_left = String::with_capacity(left.len() + 1);
-    other_left.push('\\');
-    other_left.push_str(left);
-    let other = project_bounded_window(&other_left, display, right, &mut fixed_point);
-    if safe.omitted || other.omitted || safe.text != other.text {
+    let Some((left, right)) = bounded_context(left, right, redactor.max_credential_len()) else {
         return FixedPointText {
             text: omission_text(redactor),
-            replacements: safe.replacements.max(other.replacements),
+            replacements: 0,
+            omitted: true,
+        };
+    };
+    let unknown_initial_run = !starts_at_origin
+        && original_left[..original_left.len() - left.len()]
+            .bytes()
+            .all(|byte| byte == b'\\')
+        && (left.starts_with('\\') || (left.is_empty() && display.starts_with('\\')));
+    if unknown_initial_run {
+        return FixedPointText {
+            text: omission_text(redactor),
+            replacements: 0,
             omitted: true,
         };
     }
-    safe.replacements = safe.replacements.max(other.replacements);
-    safe
-}
-
-fn leading_backslashes(input: &str) -> usize {
-    input.bytes().take_while(|&byte| byte == b'\\').count()
+    project_bounded_window(left, display, right, redactor)
 }
 
 fn project_bounded_window(
     left: &str,
     display: &str,
     right: &str,
-    fixed_point: &mut impl FnMut(&str, bool) -> FixedPointText,
+    redactor: &SecretRedactor,
 ) -> FixedPointText {
     if left.is_empty() && right.is_empty() {
-        return fixed_point(display, true);
+        return redact_text_to_fixed_point(redactor, display);
     }
 
     let mut input = String::with_capacity(left.len() + display.len() + right.len());
     input.push_str(left);
     input.push_str(display);
     input.push_str(right);
-    let full = fixed_point(&input, true);
+    let full = redact_text_to_fixed_point(redactor, &input);
     if full.omitted {
         return full;
     }
@@ -187,7 +126,7 @@ fn project_bounded_window(
         };
     }
 
-    let mut window = fixed_point(display, false);
+    let mut window = redact_text_to_fixed_point(redactor, display);
     if window.omitted {
         return window;
     }
@@ -197,7 +136,7 @@ fn project_bounded_window(
     } else if left.is_empty() {
         &full
     } else {
-        right_only = fixed_point(&input[left.len()..], false);
+        right_only = redact_text_to_fixed_point(redactor, &input[left.len()..]);
         if right_only.omitted {
             return right_only;
         }
