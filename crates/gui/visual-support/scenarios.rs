@@ -100,6 +100,17 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         id: "conversation-composing",
         required: &["Composing…", COMPOSING_TEXT],
     },
+    ScenarioSpec {
+        id: "eval-start-approval",
+        required: &[
+            "Tool approval needed",
+            "Estimated cost",
+            "$1.9200",
+            "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
+            "Raw input",
+            "Approve",
+        ],
+    },
 ];
 
 /// What the fixture's core says a running shell job has printed; one drawn text.
@@ -1025,7 +1036,7 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     } else {
         "thr-1"
     };
-    let mut built = Built::new(id == "attention", thread);
+    let mut built = Built::new(matches!(id, "attention" | "eval-start-approval"), thread);
     if id == "branch-versions" {
         built.show_branch_versions();
     }
@@ -1037,6 +1048,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     }
     if id == "conversation-composing" {
         set_composing_fixture(&mut built.shared.lock().unwrap());
+    }
+    if id == "eval-start-approval" {
+        set_eval_start_fixture(&mut built.shared.lock().unwrap());
     }
     built.settle()?;
     if id == "settings-models" {
@@ -1057,4 +1071,58 @@ fn set_composing_fixture(shared: &mut Shared) {
         RunId::new("run-1").expect("a fixture id"),
         Some(COMPOSING_TEXT.into()),
     );
+}
+
+/// What the Evaluator writes above the overlays of a one-sample evaluation.
+const EVAL_START_SUMMARY: &str = "Start an evaluation of a candidate configuration (ADR 0036).
+
+Target sample thr-1: ログイン後のリダイレクトが next を無視する
+  2 × baseline and candidate = 4 replays; original $0.4800 → estimated $1.9200
+  pinned: sample 3f9a2c41d0be, inputs 9c01e7aa52f3
+
+Estimated total: $1.9200
+
+Roles the candidate changes:
+  worker: codex/gpt-5.2 → codex/gpt-5.3-codex
+Roles the changes can reach: worker
+
+Candidate overlay:
+[agents.worker]
+profile = \"codex\"
+model = \"gpt-5.3-codex\"";
+
+/// thr-1 waits on an `eval_start` approval whose whole input has been read, instead of the
+/// attention scenario's shell approval and question.
+fn set_eval_start_fixture(shared: &mut Shared) {
+    let cache = &mut shared.cache;
+    cache.questions.clear();
+    let approval = cache
+        .approvals
+        .get_mut("ap-1")
+        .expect("the fixture's approval");
+    approval.tool_name = "eval_start".into();
+    let input = json!({
+        "kind": "eval_start",
+        "summary": EVAL_START_SUMMARY,
+        "overview": {
+            "estimated_total": "$1.9200",
+            "replays": 4,
+            "samples": [{
+                "thread_id": "thr-1", "purpose": "target",
+                "problem": "ログイン後のリダイレクトが next を無視する",
+                "repeat": 2, "replays": 4, "original_cost": "$0.4800", "estimated_cost": "$1.9200",
+            }],
+            "changed_roles": [{
+                "role": "worker", "baseline": ["codex/gpt-5.2"], "candidate": ["codex/gpt-5.3-codex"],
+            }],
+            "changed_tool_descriptions": [],
+            "affected_roles": ["worker"],
+            "models": ["codex/gpt-5.2", "codex/gpt-5.3-codex"],
+            "common_overlay": false,
+        },
+    });
+    approval.input_bytes = workbench_protocol::wire::ByteOffset(input.to_string().len() as u64);
+    cache
+        .approval_inputs
+        .insert("ap-1".into(), input.to_string());
 }

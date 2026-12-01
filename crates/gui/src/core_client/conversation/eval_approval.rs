@@ -1,0 +1,283 @@
+//! The Evaluator's approval requests laid out for reading. Their input is
+//! `{"kind", "summary"}`, and `eval_start` adds an `overview` of what the
+//! evaluation costs, which samples replay and what the candidate changes. The
+//! overview is drawn at a glance, the summary as its text, and the raw input
+//! stays one fold away. Anything else is drawn raw, as before.
+
+use egui::{RichText, Ui};
+use serde::Deserialize;
+
+use crate::panes::transcript_widgets::full_input;
+use crate::theme::text::muted;
+use crate::theme::tokens::*;
+
+/// The tools whose approval input is read without being asked: the card is only
+/// readable once the whole input is there.
+pub(super) fn reads_input_unasked(tool_name: &str) -> bool {
+    matches!(tool_name, "eval_start" | "eval_apply_config")
+}
+
+#[derive(Debug, Deserialize)]
+struct Input {
+    kind: String,
+    summary: String,
+    #[serde(default)]
+    overview: Option<serde_json::Value>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct Overview {
+    estimated_total: String,
+    replays: u64,
+    samples: Vec<Sample>,
+    changed_roles: Vec<ChangedRole>,
+    changed_tool_descriptions: Vec<ToolDescription>,
+    affected_roles: Vec<String>,
+    models: Vec<String>,
+    common_overlay: bool,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct Sample {
+    thread_id: String,
+    purpose: String,
+    problem: String,
+    repeat: u64,
+    replays: u64,
+    original_cost: String,
+    estimated_cost: String,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct ChangedRole {
+    role: String,
+    baseline: Vec<String>,
+    candidate: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct ToolDescription {
+    tool: String,
+    model: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct Parsed {
+    summary: String,
+    /// `None` when the request has none or it is not the shape this client knows.
+    overview: Option<Overview>,
+}
+
+fn parse(input: &str) -> Option<Parsed> {
+    let input: Input = serde_json::from_str(input).ok()?;
+    if !reads_input_unasked(&input.kind) {
+        return None;
+    }
+    let overview = (input.kind == "eval_start")
+        .then_some(input.overview)
+        .flatten()
+        .and_then(|value| serde_json::from_value(value).ok());
+    Some(Parsed {
+        summary: input.summary,
+        overview,
+    })
+}
+
+/// Draws `input` as an Evaluator request; false when it is not one, so the
+/// caller draws it raw.
+pub(super) fn show(ui: &mut Ui, input: &str) -> bool {
+    let Some(parsed) = parse(input) else {
+        return false;
+    };
+    if let Some(overview) = &parsed.overview {
+        overview_panel(ui, overview);
+    }
+    full_input(ui, &parsed.summary);
+    egui::CollapsingHeader::new("Raw input")
+        .id_salt("raw-input")
+        .show(ui, |ui| full_input(ui, input));
+    true
+}
+
+fn models(list: &[String]) -> String {
+    if list.is_empty() {
+        "-".into()
+    } else {
+        list.join(", ")
+    }
+}
+
+fn wrapped(ui: &mut Ui, text: RichText) {
+    ui.add(egui::Label::new(text).wrap());
+}
+
+fn overview_panel(ui: &mut Ui, overview: &Overview) {
+    egui::Frame::new()
+        .fill(palette().CANVAS)
+        .corner_radius(R_SM)
+        .inner_margin(SP_2)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(muted("Estimated cost"));
+                ui.label(
+                    RichText::new(&overview.estimated_total)
+                        .strong()
+                        .size(FONT_H3),
+                );
+                ui.label(muted(format!(
+                    "{} replays, baseline and candidate",
+                    overview.replays
+                )));
+            });
+            ui.add_space(SP_2);
+            ui.label(RichText::new("Samples").strong());
+            for sample in &overview.samples {
+                let purpose = match sample.purpose.as_str() {
+                    "target" => "Target",
+                    "regression" => "Regression",
+                    other => other,
+                };
+                wrapped(
+                    ui,
+                    RichText::new(format!(
+                        "{purpose} · {} — {}",
+                        sample.thread_id, sample.problem
+                    )),
+                );
+                wrapped(
+                    ui,
+                    muted(format!(
+                        "{} × baseline and candidate = {} replays · original {} → estimated {}",
+                        sample.repeat, sample.replays, sample.original_cost, sample.estimated_cost
+                    )),
+                );
+            }
+            ui.add_space(SP_2);
+            ui.label(RichText::new("What the candidate changes").strong());
+            for role in &overview.changed_roles {
+                wrapped(
+                    ui,
+                    RichText::new(format!(
+                        "{}: {} → {}",
+                        role.role,
+                        models(&role.baseline),
+                        models(&role.candidate)
+                    )),
+                );
+            }
+            for change in &overview.changed_tool_descriptions {
+                wrapped(
+                    ui,
+                    RichText::new(format!(
+                        "{} tool description for {}",
+                        change.tool, change.model
+                    )),
+                );
+            }
+            if overview.changed_roles.is_empty() && overview.changed_tool_descriptions.is_empty() {
+                wrapped(ui, muted("No role moves to another model, route or preset"));
+            }
+            wrapped(
+                ui,
+                muted(format!(
+                    "Roles the changes can reach: {}",
+                    models(&overview.affected_roles)
+                )),
+            );
+            wrapped(
+                ui,
+                muted(format!(
+                    "Models the agents run on: {}",
+                    models(&overview.models)
+                )),
+            );
+            if overview.common_overlay {
+                wrapped(
+                    ui,
+                    muted("A common overlay applies to both baseline and candidate"),
+                );
+            }
+        });
+    ui.add_space(SP_2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn start_input(overview: serde_json::Value) -> String {
+        json!({"kind": "eval_start", "summary": "Start an evaluation.\nEstimated total: $8.0000", "overview": overview})
+            .to_string()
+    }
+
+    fn overview() -> serde_json::Value {
+        json!({
+            "estimated_total": "$8.0000",
+            "replays": 4,
+            "samples": [{
+                "thread_id": "thread-1", "purpose": "target", "problem": "skipped the failing test",
+                "repeat": 2, "replays": 4, "original_cost": "$2.0000", "estimated_cost": "$8.0000",
+            }],
+            "changed_roles": [{"role": "worker", "baseline": ["main/a"], "candidate": ["main/b"]}],
+            "changed_tool_descriptions": [],
+            "affected_roles": ["worker"],
+            "models": ["main/a", "main/b"],
+            "common_overlay": false,
+        })
+    }
+
+    // Given: an eval_start input with the overview the Evaluator sends
+    // When: parsed / Then: the overview and the summary text are both read
+    #[test]
+    fn an_evaluation_start_reads_its_overview_and_summary() {
+        let parsed = parse(&start_input(overview())).unwrap();
+        assert_eq!(
+            parsed.summary,
+            "Start an evaluation.\nEstimated total: $8.0000"
+        );
+        let overview = parsed.overview.unwrap();
+        assert_eq!(overview.estimated_total, "$8.0000");
+        assert_eq!(overview.samples[0].thread_id, "thread-1");
+        assert_eq!(overview.changed_roles[0].candidate, ["main/b"]);
+    }
+
+    // Given: an eval_start input whose overview is missing or of another shape
+    // When: parsed / Then: the summary is still read, with no overview
+    #[test]
+    fn an_unknown_overview_leaves_the_summary() {
+        for overview in [json!(null), json!({"estimated_total": 8})] {
+            let parsed = parse(&start_input(overview)).unwrap();
+            assert_eq!(parsed.overview, None);
+        }
+        let without = json!({"kind": "eval_start", "summary": "Start an evaluation."}).to_string();
+        assert_eq!(parse(&without).unwrap().overview, None);
+    }
+
+    // Given: an eval_apply_config input carrying an overview-shaped field
+    // When: parsed / Then: only its summary is read
+    #[test]
+    fn an_applied_configuration_shows_only_its_summary() {
+        let input =
+            json!({"kind": "eval_apply_config", "summary": "Apply.\n+x", "overview": overview()})
+                .to_string();
+        let parsed = parse(&input).unwrap();
+        assert_eq!(parsed.summary, "Apply.\n+x");
+        assert_eq!(parsed.overview, None);
+    }
+
+    // Given: inputs that are not an Evaluator request
+    // When: parsed / Then: none is taken, so the card draws them raw
+    #[test]
+    fn other_inputs_stay_raw() {
+        for input in [
+            r#"{"command":"cargo test"}"#.to_owned(),
+            json!({"kind": "shell", "summary": "x"}).to_string(),
+            json!({"kind": "eval_start", "summary": 3}).to_string(),
+            "{\"kind\":\"eval_start\",\"summ".to_owned(),
+        ] {
+            assert_eq!(parse(&input), None, "{input}");
+        }
+    }
+}

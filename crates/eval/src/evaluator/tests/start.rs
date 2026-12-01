@@ -320,6 +320,23 @@ async fn a_declined_evaluation_starts_nothing() {
     ] {
         assert!(summary.contains(expected), "{expected:?} in {summary}");
     }
+    // The same facts as fields, for a client to lay out at a glance.
+    let overview = &shown["overview"];
+    assert_eq!(overview["estimated_total"], "$8.0000");
+    assert_eq!(overview["replays"], 4);
+    let sample = &overview["samples"][0];
+    assert_eq!(sample["thread_id"], "thread-1");
+    assert_eq!(sample["purpose"], "target");
+    assert_eq!(sample["problem"], "skipped the failing test");
+    assert_eq!(
+        (&sample["repeat"], &sample["replays"]),
+        (&json!(2), &json!(4))
+    );
+    assert_eq!(sample["original_cost"], "$2.0000");
+    assert_eq!(sample["estimated_cost"], "$8.0000");
+    assert_eq!(overview["changed_roles"][0]["role"], "worker");
+    assert_eq!(overview["models"], json!(["main/gpt-test"]));
+    assert_eq!(overview["common_overlay"], false);
     assert!(result.is_error && result.content.contains("nothing was started"));
     assert!(!fixture.user.path().join("eval").exists());
     assert_eq!(fixture.pending_notices(), 0);

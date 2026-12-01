@@ -191,18 +191,24 @@ enum ApprovalFailure {
 
 /// Show `summary` to the user as an approval request and wait for the answer.
 /// Only the user resolves it, so the model cannot start or write anything alone.
+/// `overview`, when given, carries the same facts as fields a client can lay
+/// out at a glance; the summary stays the complete text.
 async fn ask(
     shared: &Shared,
     ctx: &ToolExecutionContext,
     operation: ProtectedOperation,
     summary: String,
+    overview: Option<Value>,
 ) -> Result<(), ApprovalFailure> {
     let (tool, kind) = match operation {
         ProtectedOperation::Start => ("eval_start", ApprovalWaitKind::EvalStart),
         ProtectedOperation::ApplyConfig => ("eval_apply_config", ApprovalWaitKind::EvalApplyConfig),
     };
     let call_id = ctx.call_id.as_deref().unwrap_or(tool);
-    let input = json!({"kind": tool, "summary": summary});
+    let mut input = json!({"kind": tool, "summary": summary});
+    if let Some(overview) = overview {
+        input["overview"] = overview;
+    }
     match ApprovalGate::new(Arc::clone(&shared.context.bus), APPROVAL_TIMEOUT)
         .request_for(sandbox::approval::ApprovalRequest {
             kind,

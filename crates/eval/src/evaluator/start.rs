@@ -211,6 +211,43 @@ pub(super) fn bounds_text(bounds: &Bounds) -> String {
     text
 }
 
+/// The facts of [`summary`] a client lays out at a glance: what it costs, which
+/// samples replay, and what the candidate changes. Amounts are the summary's
+/// own text, so an incomplete cost reads the same in both.
+fn overview(
+    plan: &[Planned],
+    swapped: &[SwappedRole],
+    changes: &Changes,
+    agents: &[roles::ModelRef],
+    common: bool,
+) -> Value {
+    json!({
+        "estimated_total": usd(&total(plan)),
+        "replays": plan.iter().map(Planned::replays).sum::<u32>(),
+        "samples": plan.iter().map(|planned| json!({
+            "thread_id": planned.thread_id,
+            "purpose": planned.purpose,
+            "problem": metrics::clip(&planned.problem, 200),
+            "repeat": planned.repeat,
+            "replays": planned.replays(),
+            "original_cost": usd(&planned.cost),
+            "estimated_cost": usd(&planned.estimate()),
+        })).collect::<Vec<_>>(),
+        "changed_roles": swapped.iter().map(|role| json!({
+            "role": role.role,
+            "baseline": super::models(&role.baseline),
+            "candidate": super::models(&role.candidate),
+        })).collect::<Vec<_>>(),
+        "changed_tool_descriptions": changes.tool_descriptions.iter().map(|change| json!({
+            "tool": change.tool,
+            "model": format!("{}/{}", change.profile, change.route_model_id),
+        })).collect::<Vec<_>>(),
+        "affected_roles": changes.affected_roles,
+        "models": super::models(agents),
+        "common_overlay": common,
+    })
+}
+
 fn summary(
     plan: &[Planned],
     swapped: &[SwappedRole],
@@ -528,6 +565,7 @@ impl Tool for StartEvaluation {
             Err(message) => return Ok(ToolResult::error(message)),
         };
         let agents = models_under_evaluation(&sides);
+        let overview = overview(&plan, &swapped, &changes, &agents, args.common.is_some());
         // The simulator, the judge and the budget come from the user's own
         // configuration, as the runner and the report resolve them, never from
         // the common overlay or a project.
@@ -563,7 +601,15 @@ impl Tool for StartEvaluation {
             &digests,
             &args.candidate,
         );
-        match super::ask(&self.0, ctx, super::ProtectedOperation::Start, request).await {
+        match super::ask(
+            &self.0,
+            ctx,
+            super::ProtectedOperation::Start,
+            request,
+            Some(overview),
+        )
+        .await
+        {
             Ok(()) => {}
             Err(super::ApprovalFailure::Declined(declined)) => {
                 return Ok(ToolResult::error(format!(
