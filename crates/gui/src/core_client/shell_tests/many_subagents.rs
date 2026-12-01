@@ -438,8 +438,8 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
         }
     }
     screen.harness.get_by_label("kid 0");
-    screen.harness.get_by_label("TTFT 840ms");
-    screen.harness.get_by_label("33.3 tok/s").hover();
+    screen.harness.get_by_label("TTFT 1.2s");
+    screen.harness.get_by_label("50.0 tok/s").hover();
     let (_, after_hover) = screen.flush_recording(1);
     assert!(
         !after_hover.iter().any(|(_, query)| matches!(

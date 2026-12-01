@@ -31,23 +31,28 @@ fn metrics(ui: &mut egui::Ui, usage: Option<&RunUsage>, context: Option<RunConte
     let total = usage.map(|usage| &usage.total);
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
     let average = usage.map_or_else(Default::default, |usage| usage.average);
-    let averages = format!(
-        "Run averages (retained observations): {} · TTFT {}",
-        rate_text(average.tokens_per_second_x10),
-        ttft_text(average.ttft_ms)
-    );
     let (ctx, ctx_hint) = context_metric(context);
     ui.horizontal_wrapped(|ui| {
         let show = |ui: &mut egui::Ui, label: &str, hint: &str| {
-            metric_detailed(ui, label, &format!("{hint}\n{averages}"), false);
+            metric_detailed(ui, label, hint, false);
         };
         show(ui, &cost_text(total), &cost_hint("Run cost", total));
         show(ui, &cache_text(total), CACHE_HINT);
-        show(ui, &rate_text(latest.tokens_per_second_x10), RATE_HINT);
         show(
             ui,
-            &format!("TTFT {}", ttft_text(latest.ttft_ms)),
-            TTFT_HINT,
+            &rate_text(average.tokens_per_second_x10),
+            &format!(
+                "{RATE_HINT}\nShown: average of the run's retained requests. Latest request: {}",
+                rate_text(latest.tokens_per_second_x10)
+            ),
+        );
+        show(
+            ui,
+            &format!("TTFT {}", ttft_text(average.ttft_ms)),
+            &format!(
+                "{TTFT_HINT}\nShown: average of the run's retained requests. Latest request: {}",
+                ttft_text(latest.ttft_ms)
+            ),
         );
         show(ui, &ctx, &ctx_hint);
     });
@@ -158,8 +163,11 @@ mod tests {
         namespaces::diagnostics::{RequestTiming, UsageTotals, UsageValue},
     };
 
+    // Given: a run whose latest request and retained-request average differ
+    // When: its metric row is drawn and the throughput and TTFT are hovered
+    // Then: the row shows the averages and the hovers name the latest request
     #[test]
-    fn a_wrapped_metric_row_shows_latest_values_and_hovers_the_same_reply_for_averages() {
+    fn a_wrapped_metric_row_shows_averages_and_hovers_the_latest_request() {
         let usage = RunUsage {
             run: RunId::new("child").unwrap(),
             total: UsageValue {
@@ -191,11 +199,44 @@ mod tests {
             });
         harness.run();
         harness.get_by_label("cache 30.0%");
-        harness.get_by_label("TTFT 840ms");
+        harness.get_by_label("TTFT 1.2s");
         harness.get_by_label("ctx 25%");
-        assert!(harness.query_by_label("50.0 tok/s").is_none());
-        harness.get_by_label("33.3 tok/s").hover();
+        assert!(harness.query_by_label("33.3 tok/s").is_none());
+        assert!(harness.query_by_label("TTFT 840ms").is_none());
+        harness.get_by_label("50.0 tok/s").hover();
         harness.run();
-        harness.get_by_label_contains("50.0 tok/s · TTFT 1.2s");
+        harness.get_by_label_contains("Latest request: 33.3 tok/s");
+    }
+
+    #[test]
+    fn the_ttft_hover_names_the_latest_request_and_a_missing_one_is_a_dash() {
+        let usage = |latest_ttft_ms| RunUsage {
+            run: RunId::new("child").unwrap(),
+            total: UsageValue::default(),
+            latest: RequestTiming {
+                tokens_per_second_x10: None,
+                ttft_ms: latest_ttft_ms,
+            },
+            average: RequestTiming {
+                tokens_per_second_x10: Some(500),
+                ttft_ms: Some(1_200),
+            },
+        };
+        for (latest, hover) in [
+            (Some(840), "Latest request: 840ms"),
+            (None, "Latest request: —"),
+        ] {
+            let usage = usage(latest);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(230.0, 220.0))
+                .build_ui(|ui| {
+                    ui.style_mut().interaction.tooltip_delay = 0.0;
+                    metrics(ui, Some(&usage), None);
+                });
+            harness.run();
+            harness.get_by_label("TTFT 1.2s").hover();
+            harness.run();
+            harness.get_by_label_contains(hover);
+        }
     }
 }
