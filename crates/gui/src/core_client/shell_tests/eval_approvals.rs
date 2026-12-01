@@ -244,7 +244,6 @@ fn an_evaluation_start_shows_its_cost_samples_and_changes_with_approve() {
     settled(&mut screen);
     read(&mut screen, start_input());
     for label in [
-        "for 4 replays, baseline and candidate",
         "Samples",
         "What the candidate changes · 1",
         "Models the agents run on: codex/gpt-5.2, codex/gpt-5.3-codex",
@@ -253,7 +252,7 @@ fn an_evaluation_start_shows_its_cost_samples_and_changes_with_approve() {
     }
     screen
         .harness
-        .get_by_label_contains("the simulated user and the judge are billed separately");
+        .get_by_label_contains("For 4 replays, baseline and candidate. Replays only: the simulated user and the judge are billed separately");
     assert_in_sight(
         &screen,
         &[
@@ -276,40 +275,185 @@ fn an_evaluation_start_shows_its_cost_samples_and_changes_with_approve() {
     screen.harness.get_by_label(&raw);
 }
 
-// Given: thr-1 in a 1024×768 window, waiting on an eval_start approval with two regression
-//        samples, three role changes and a tool description change
+/// The windows the overview is checked in.
+const SIZES: [(f32, f32); 2] = [(1024.0, 768.0), (1440.0, 900.0)];
+
+/// The most the input can put between the estimated amount and the Approve button:
+/// the fixed note under the amount (two lines at 1024 pt) and the frame's margins.
+const AMOUNT_TO_APPROVE: f32 = 64.0;
+
+fn waiting_on(input: String, (width, height): (f32, f32)) -> Screen {
+    let mut screen = screen_asking("eval_start", egui::vec2(width, height), true);
+    settled(&mut screen);
+    read(&mut screen, input);
+    screen
+}
+
+// Given: thr-1 in a 1024×768 and a 1440×900 window, waiting on an eval_start approval with
+//        two regression samples, three role changes and a tool description change
 // When: its whole input has been read
-// Then: the cost, the target sample, every change in full and Approve are in sight together;
-//       the regression samples' details are folded and unfold with their costs
+// Then: the cost, the target sample, every change and Approve are in sight together; the
+//       regression samples' details are folded and unfold with their costs
 #[test]
 fn an_evaluation_with_regression_samples_keeps_its_overview_beside_approve() {
-    let mut screen = screen_asking("eval_start", egui::vec2(1024.0, 768.0), true);
-    settled(&mut screen);
-    read(&mut screen, start_input_with_regressions());
-    assert_in_sight(
-        &screen,
-        &[
-            "Estimated cost",
-            "$2.8400",
-            "Samples · 2 regression",
-            "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
-            "What the candidate changes · 4",
-            "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
-            "roles.reviewer: claude/claude-sonnet-5-5 → codex/gpt-5.3-codex",
-            "roles.planner: codex/gpt-5.2 → claude/claude-sonnet-5-5",
-            "apply_patch tool description for codex/gpt-5.3-codex",
-            "Approve",
-        ],
-    );
-    let regression = "Regression · thr-4 — ランディングページの文言を更新する";
-    assert!(screen.harness.query_by_label(regression).is_none());
-    assert!(!approve_disabled(&screen));
-    screen.capture("eval-start-approval-regressions");
-    unfold(&mut screen, "Sample details");
-    screen.harness.get_by_label(regression);
-    screen.harness.get_by_label(
-        "1 × baseline and candidate = 2 replays · original $0.1500 → estimated $0.3000",
-    );
+    for size in SIZES {
+        let mut screen = waiting_on(start_input_with_regressions(), size);
+        assert_in_sight(
+            &screen,
+            &[
+                "Estimated cost",
+                "$2.8400",
+                "Samples · 2 regression",
+                "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
+                "What the candidate changes · 4",
+                "worker: codex/gpt-5.2 → codex/gpt-5.3-codex",
+                "roles.reviewer: claude/claude-sonnet-5-5 → codex/gpt-5.3-codex",
+                "roles.planner: codex/gpt-5.2 → claude/claude-sonnet-5-5",
+                "apply_patch tool description for codex/gpt-5.3-codex",
+                "Approve",
+            ],
+        );
+        let regression = "Regression · thr-4 — ランディングページの文言を更新する";
+        assert!(screen.harness.query_by_label(regression).is_none());
+        assert!(!approve_disabled(&screen));
+        if size.0 < 1440.0 {
+            screen.capture("eval-start-approval-regressions");
+        }
+        unfold(&mut screen, "Sample details");
+        screen.harness.get_by_label(regression);
+        screen.harness.get_by_label(
+            "1 × baseline and candidate = 2 replays · original $0.1500 → estimated $0.3000",
+        );
+    }
+}
+
+// Given: thr-1 in a 1024×768 and a 1440×900 window, waiting on an eval_start approval whose
+//        candidate changes three roles that each fall back to a second model
+// When: its whole input has been read
+// Then: the cost, the target sample, each role's line with both first models and Approve are
+//       in sight together
+#[test]
+fn roles_with_fallbacks_keep_both_first_models_beside_approve() {
+    let mut overview: serde_json::Value = serde_json::from_str(OVERVIEW).unwrap();
+    overview["changed_roles"] = json!([
+        {"role": "worker", "baseline": ["codex/gpt-5.2", "claude/claude-sonnet-5-5"],
+         "candidate": ["codex/gpt-5.3-codex", "claude/claude-opus-5"]},
+        {"role": "roles.reviewer", "baseline": ["claude/claude-sonnet-5-5", "codex/gpt-5.2"],
+         "candidate": ["codex/gpt-5.3-codex", "claude/claude-sonnet-5-5"]},
+        {"role": "roles.planner", "baseline": ["codex/gpt-5.2", "claude/claude-sonnet-5-5"],
+         "candidate": ["claude/claude-opus-5", "codex/gpt-5.3-codex"]},
+    ]);
+    for size in SIZES {
+        let mut screen = waiting_on(start_input_with(SUMMARY, overview.clone()), size);
+        assert_in_sight(
+            &screen,
+            &[
+                "Estimated cost",
+                "$2.8400",
+                "Target · thr-1 — ログイン後のリダイレクトが next を無視する",
+                "worker: codex/gpt-5.2 (+1) → codex/gpt-5.3-codex (+1)",
+                "roles.reviewer: claude/claude-sonnet-5-5 (+1) → codex/gpt-5.3-codex (+1)",
+                "roles.planner: codex/gpt-5.2 (+1) → claude/claude-opus-5 (+1)",
+                "Approve",
+            ],
+        );
+        if size.0 < 1440.0 {
+            screen.capture("eval-start-approval-fallbacks");
+        }
+    }
+}
+
+// Given: thr-1 in a 1024×768 and a 1440×900 window, waiting on an eval_start approval past
+//        every limit: six roles with three long model IDs a side, five regression samples,
+//        a 200-character problem, ten roles reached and eight models
+// When: its whole input has been read
+// Then: the amount and Approve are in sight, no more than the fixed note apart, and every
+//       line of the overview the input fills is one line high
+#[test]
+fn an_overview_past_every_limit_keeps_one_line_rows_and_the_cost_beside_approve() {
+    let long = |side: &str, n: usize| -> Vec<String> {
+        (1..=3)
+            .map(|k| {
+                format!("{side}-provider-profile/very-long-model-identifier-{n}-{k}-preview-2026")
+            })
+            .collect()
+    };
+    let problem = "あ".repeat(200);
+    let mut samples = vec![json!({
+        "thread_id": "thr-1", "purpose": "target", "problem": problem,
+        "repeat": 2, "replays": 4, "original_cost": "$0.4800", "estimated_cost": "$1.9200",
+    })];
+    samples.extend((1..=5).map(|n| {
+        json!({
+            "thread_id": format!("thr-r{n}"), "purpose": "regression", "problem": "regression",
+            "repeat": 1, "replays": 2, "original_cost": "$0.1000", "estimated_cost": "$0.2000",
+        })
+    }));
+    let overview = json!({
+        "estimated_total": "$3.9200",
+        "replays": 14,
+        "samples": samples,
+        "changed_roles": (1..=6)
+            .map(|n| json!({"role": format!("roles.role-{n}"), "baseline": long("base", n), "candidate": long("cand", n)}))
+            .collect::<Vec<_>>(),
+        "changed_tool_descriptions": [],
+        "affected_roles": (1..=10).map(|n| format!("roles.role-{n}")).collect::<Vec<_>>(),
+        "models": (1..=8).map(|n| format!("provider-{n}/very-long-model-identifier-{n}")).collect::<Vec<_>>(),
+        "common_overlay": true,
+    });
+    let input = start_input_with(SUMMARY, overview);
+    let parsed: serde_json::Value = serde_json::from_str(&input).unwrap();
+    let roles = parsed["overview"]["changed_roles"].as_array().unwrap();
+    let mut rows: Vec<String> = roles[..4]
+        .iter()
+        .map(|role| {
+            let first = |side: &str| role[side][0].as_str().unwrap().to_owned();
+            format!(
+                "{}: {} (+2) → {} (+2)",
+                role["role"].as_str().unwrap(),
+                first("baseline"),
+                first("candidate")
+            )
+        })
+        .collect();
+    rows.push(format!("Target · thr-1 — {}", "あ".repeat(200)));
+    rows.push(format!(
+        "Roles the changes can reach: {}",
+        (1..=10)
+            .map(|n| format!("roles.role-{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    rows.push(format!(
+        "Models the agents run on: {}",
+        (1..=8)
+            .map(|n| format!("provider-{n}/very-long-model-identifier-{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    for size in SIZES {
+        let screen = waiting_on(input.clone(), size);
+        assert_in_sight(&screen, &["$3.9200", "Approve", "+2 more"]);
+        let amount = screen.harness.get_by_label("$3.9200").rect();
+        let approve = screen.harness.get_by_label("Approve").rect();
+        let gap = approve.min.y - amount.max.y;
+        assert!(
+            (0.0..=AMOUNT_TO_APPROVE).contains(&gap),
+            "{size:?}: the amount ends {gap} pt above Approve"
+        );
+        let line = screen
+            .harness
+            .get_by_label("Samples · 5 regression")
+            .rect()
+            .height();
+        for row in &rows {
+            let height = screen.harness.get_by_label(row).rect().height();
+            assert!(
+                height <= line + 1.0,
+                "{size:?}: {row:?} is {height} pt high, more than one {line} pt line"
+            );
+        }
+    }
 }
 
 // Given: an eval_start approval whose candidate changes six roles

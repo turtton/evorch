@@ -68,12 +68,12 @@ struct Parsed {
     overview: Option<Overview>,
 }
 
-/// How many changes are listed in full; the rest fold under "+N more".
+/// How many changes are listed; the rest fold under "+N more".
 const CHANGES_SHOWN: usize = 4;
 
 /// What the estimate leaves out, as the request's own cost section says.
 const BILLED_SEPARATELY: &str = "Replays only: the simulated user and the judge are billed \
-separately, outside this figure (see Cost and limits in the full summary)";
+separately (see Cost and limits in the full summary)";
 
 /// The Evaluator request of `input`, when the approval is of the Evaluator tool it
 /// names. Another tool's arguments can carry the same fields, so the shape alone
@@ -97,25 +97,35 @@ fn parse(tool_name: &str, input: &str) -> Option<Parsed> {
 }
 
 /// Draws `input` as the Evaluator request of an approval of `tool_name`; false when
-/// it is not one, so the caller draws it raw. With an overview, the request's text
-/// folds so the overview and the Approve button stay in sight together.
+/// it is not one, so the caller draws it raw.
+///
+/// With an overview, the folded request text and raw input come first and the
+/// overview ends with the cost, so the cost sits right above the Approve button
+/// whatever the input holds and whichever fold is open.
 pub(super) fn show(ui: &mut Ui, tool_name: &str, input: &str) -> bool {
     let Some(parsed) = parse(tool_name, input) else {
         return false;
     };
     match &parsed.overview {
         Some(overview) => {
-            overview_panel(ui, overview);
             egui::CollapsingHeader::new("Full summary")
                 .id_salt("full-summary")
                 .show(ui, |ui| full_input(ui, &parsed.summary));
+            raw_input(ui, input);
+            overview_panel(ui, overview);
         }
-        None => full_input(ui, &parsed.summary),
+        None => {
+            full_input(ui, &parsed.summary);
+            raw_input(ui, input);
+        }
     }
+    true
+}
+
+fn raw_input(ui: &mut Ui, input: &str) {
     egui::CollapsingHeader::new("Raw input")
         .id_salt("raw-input")
         .show(ui, |ui| full_input(ui, input));
-    true
 }
 
 fn models(list: &[String]) -> String {
@@ -126,8 +136,40 @@ fn models(list: &[String]) -> String {
     }
 }
 
+/// One side of a role's change in short: its first model and how many follow.
+fn side(list: &[String]) -> String {
+    match list {
+        [] => "-".into(),
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first} (+{})", rest.len()),
+    }
+}
+
+/// A role's change in one line. Both sides keep their first model; when the
+/// first models are the same, the difference is in the rest, so all are named.
+fn role_line(role: &ChangedRole) -> String {
+    let (baseline, candidate) = if role.baseline.first() == role.candidate.first() {
+        (models(&role.baseline), models(&role.candidate))
+    } else {
+        (side(&role.baseline), side(&role.candidate))
+    };
+    format!("{}: {baseline} → {candidate}", role.role)
+}
+
 fn wrapped(ui: &mut Ui, text: RichText) {
     ui.add(egui::Label::new(text).wrap());
+}
+
+/// `text` in one line, cut with "…" when it does not fit; `full` on hover.
+/// A cut label senses hover and would take the hovered widget's color, so `text`
+/// brings its own.
+fn one_line(ui: &mut Ui, text: RichText, full: &str) {
+    ui.add(egui::Label::new(text).truncate())
+        .on_hover_text(full);
+}
+
+fn plain(text: &str) -> RichText {
+    RichText::new(text).color(palette().TEXT)
 }
 
 fn purpose(sample: &Sample) -> &str {
@@ -138,21 +180,22 @@ fn purpose(sample: &Sample) -> &str {
     }
 }
 
-/// Each change in one short line: a role's models before and after, or a tool whose
-/// description changes for a model.
-fn change_lines(overview: &Overview) -> Vec<String> {
+/// Each change in short and in full: a role's models before and after, or a tool
+/// whose description changes for a model.
+fn change_lines(overview: &Overview) -> Vec<(String, String)> {
     let roles = overview.changed_roles.iter().map(|role| {
-        format!(
+        let full = format!(
             "{}: {} → {}",
             role.role,
             models(&role.baseline),
             models(&role.candidate)
-        )
+        );
+        (role_line(role), full)
     });
-    let tools = overview
-        .changed_tool_descriptions
-        .iter()
-        .map(|change| format!("{} tool description for {}", change.tool, change.model));
+    let tools = overview.changed_tool_descriptions.iter().map(|change| {
+        let line = format!("{} tool description for {}", change.tool, change.model);
+        (line.clone(), line)
+    });
     roles.chain(tools).collect()
 }
 
@@ -163,25 +206,31 @@ fn overview_panel(ui: &mut Ui, overview: &Overview) {
         .inner_margin(SP_2)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(muted("Estimated cost"));
-                ui.label(
-                    RichText::new(&overview.estimated_total)
-                        .strong()
-                        .size(FONT_H3),
-                );
-                ui.label(muted(format!(
-                    "for {} replays, baseline and candidate",
-                    overview.replays
-                )));
-            });
-            wrapped(ui, muted(BILLED_SEPARATELY));
-            ui.add_space(SP_1);
             samples(ui, overview);
             ui.add_space(SP_1);
             changes(ui, overview);
+            ui.add_space(SP_2);
+            cost(ui, overview);
         });
-    ui.add_space(SP_2);
+}
+
+/// The estimate and what it leaves out, in a height no input changes.
+fn cost(ui: &mut Ui, overview: &Overview) {
+    ui.horizontal(|ui| {
+        ui.label(muted("Estimated cost"));
+        one_line(
+            ui,
+            plain(&overview.estimated_total).strong().size(FONT_H3),
+            &overview.estimated_total,
+        );
+    });
+    wrapped(
+        ui,
+        muted(format!(
+            "For {} replays, baseline and candidate. {BILLED_SEPARATELY}",
+            overview.replays
+        )),
+    );
 }
 
 /// The target sample in one line; every sample with its replays and costs folds below.
@@ -204,8 +253,7 @@ fn samples(ui: &mut Ui, overview: &Overview) {
         .find(|sample| sample.purpose == "target")
     {
         let line = format!("Target · {} — {}", target.thread_id, target.problem);
-        ui.add(egui::Label::new(line.as_str()).truncate())
-            .on_hover_text(line.as_str());
+        one_line(ui, plain(&line), &line);
     }
     egui::CollapsingHeader::new("Sample details")
         .id_salt("sample-details")
@@ -231,8 +279,8 @@ fn samples(ui: &mut Ui, overview: &Overview) {
         });
 }
 
-/// The first [`CHANGES_SHOWN`] changes in full, the rest under "+N more", then what
-/// they reach and the models the agents run on.
+/// The first [`CHANGES_SHOWN`] changes, one line each, the rest under "+N more",
+/// then what they reach and the models the agents run on, one line each.
 fn changes(ui: &mut Ui, overview: &Overview) {
     let lines = change_lines(overview);
     ui.label(
@@ -245,32 +293,25 @@ fn changes(ui: &mut Ui, overview: &Overview) {
     if lines.is_empty() {
         wrapped(ui, muted("No role moves to another model, route or preset"));
     }
-    for line in lines.iter().take(CHANGES_SHOWN) {
-        wrapped(ui, RichText::new(line));
+    for (line, full) in lines.iter().take(CHANGES_SHOWN) {
+        one_line(ui, plain(line), full);
     }
     if lines.len() > CHANGES_SHOWN {
         egui::CollapsingHeader::new(format!("+{} more", lines.len() - CHANGES_SHOWN))
             .id_salt("more-changes")
             .show(ui, |ui| {
-                for line in &lines[CHANGES_SHOWN..] {
-                    wrapped(ui, RichText::new(line));
+                for (_, full) in &lines[CHANGES_SHOWN..] {
+                    wrapped(ui, RichText::new(full));
                 }
             });
     }
-    wrapped(
-        ui,
-        muted(format!(
-            "Roles the changes can reach: {}",
-            models(&overview.affected_roles)
-        )),
+    let reach = format!(
+        "Roles the changes can reach: {}",
+        models(&overview.affected_roles)
     );
-    wrapped(
-        ui,
-        muted(format!(
-            "Models the agents run on: {}",
-            models(&overview.models)
-        )),
-    );
+    one_line(ui, muted(reach.as_str()), &reach);
+    let agents = format!("Models the agents run on: {}", models(&overview.models));
+    one_line(ui, muted(agents.as_str()), &agents);
     if overview.common_overlay {
         wrapped(
             ui,
@@ -366,6 +407,36 @@ mod tests {
         let start = start_input(overview());
         for tool in ["mcp__notes__write", "shell", "eval_apply_config"] {
             assert_eq!(parse(tool, &start), None, "{tool}");
+        }
+    }
+
+    fn role(baseline: &[&str], candidate: &[&str]) -> ChangedRole {
+        ChangedRole {
+            role: "worker".into(),
+            baseline: baseline.iter().map(|m| (*m).to_owned()).collect(),
+            candidate: candidate.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    // Given: role changes with one model a side, with fallbacks, and with fallbacks only
+    // When: shortened to one line
+    // Then: each side keeps its first model with the count of the rest, and when the first
+    //       models are the same, every model is named so the difference shows
+    #[test]
+    fn a_role_change_keeps_both_sides_in_one_line() {
+        for (change, line) in [
+            (role(&["a/x"], &["b/y"]), "worker: a/x → b/y"),
+            (
+                role(&["a/x", "c/z"], &["b/y", "c/z", "d/w"]),
+                "worker: a/x (+1) → b/y (+2)",
+            ),
+            (
+                role(&["a/x", "c/z"], &["a/x", "d/w"]),
+                "worker: a/x, c/z → a/x, d/w",
+            ),
+            (role(&[], &["b/y"]), "worker: - → b/y"),
+        ] {
+            assert_eq!(role_line(&change), line);
         }
     }
 }
