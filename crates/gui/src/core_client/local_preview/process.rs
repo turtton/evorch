@@ -12,7 +12,11 @@ use process_guard::{GuardChild, GuardRuntime, LaunchCleanupUnconfirmed, LaunchSp
 use renderer_ipc::{ClientConfig, RendererClient, stdio_channels};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use super::{Error, profile::Profile};
+use super::{
+    Error,
+    interrupt::{Interrupt, Registration},
+    profile::Profile,
+};
 
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 const EOF_WAIT: Duration = Duration::from_secs(3);
@@ -26,13 +30,48 @@ pub(super) enum Launcher {
         runtime: GuardRuntime,
         executable: PathBuf,
     },
+    #[cfg(test)]
+    Peer(Box<Peer>),
 }
 
+#[cfg(test)]
+type Peer = dyn Fn(
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) -> std::thread::JoinHandle<()>
+    + Send;
+
 impl Launcher {
-    pub fn start(&self, config_dir: &Path, config: ClientConfig) -> Result<Generation, Error> {
+    pub fn start(
+        &self,
+        config_dir: &Path,
+        config: ClientConfig,
+        interrupt: &Arc<Interrupt>,
+    ) -> Result<Generation, Error> {
+        #[cfg(test)]
+        if let Self::Peer(serve) = self {
+            use std::os::unix::net::UnixStream;
+            // Tests intentionally withhold replies. Only the stop event, not
+            // the normal Hello/reply timeout, should unblock the worker.
+            let config = ClientConfig {
+                hello_timeout: Duration::MAX,
+                reply_grace: Duration::MAX / 2,
+                ..config
+            };
+            let (control, peer_control) = UnixStream::pair().map_err(Error::start)?;
+            let (frames, peer_frames) = UnixStream::pair().map_err(Error::start)?;
+            let registration = interrupt.register(&control)?;
+            return Generation {
+                child: Child::Peer(serve(peer_control, peer_frames)),
+                client: None,
+                registration,
+            }
+            .connect(control, frames, config);
+        }
         let (runtime, executable) = self.resolve()?;
         let mut profile = Profile::create(config_dir).map_err(Error::start)?;
         let channels = stdio_channels().map_err(Error::start)?;
+        let registration = interrupt.register(&channels.control)?;
         profile.safe_to_remove = false;
         let child = match runtime.spawn(
             &launch_spec(&executable, &profile.path),
@@ -50,23 +89,12 @@ impl Launcher {
                 return Err(Error::start(error));
             }
         };
-        let mut generation = Generation {
-            child,
-            profile,
+        Generation {
+            child: Child::Guarded { child, profile },
             client: None,
-        };
-        match RendererClient::connect(channels.control, channels.frames, config) {
-            Ok((client, _)) => generation.client = Some(client),
-            Err(error) => {
-                generation.stop()?;
-                return Err(Error::start(error));
-            }
+            registration,
         }
-        if let Err(error) = generation.profile.confirm() {
-            generation.stop()?;
-            return Err(Error::start(error));
-        }
-        Ok(generation)
+        .connect(channels.control, channels.frames, config)
     }
 
     fn resolve(&self) -> Result<(GuardRuntime, PathBuf), Error> {
@@ -99,6 +127,8 @@ impl Launcher {
                 runtime,
                 executable,
             } => Ok((runtime.clone(), executable.clone())),
+            #[cfg(test)]
+            Self::Peer(_) => unreachable!("test peer supplies its own channels"),
         }
     }
 }
@@ -128,19 +158,57 @@ fn launch_spec(executable: &Path, profile: &Path) -> LaunchSpec {
 }
 
 pub(super) struct Generation {
-    child: GuardChild,
-    profile: Profile,
+    child: Child,
     client: Option<RendererClient>,
+    registration: Registration,
+}
+
+enum Child {
+    Guarded {
+        child: GuardChild,
+        profile: Profile,
+    },
+    #[cfg(test)]
+    Peer(std::thread::JoinHandle<()>),
 }
 
 impl Generation {
+    fn connect(
+        mut self,
+        control: std::os::unix::net::UnixStream,
+        frames: std::os::unix::net::UnixStream,
+        config: ClientConfig,
+    ) -> Result<Self, Error> {
+        match RendererClient::connect(control, frames, config) {
+            Ok((client, _)) => self.client = Some(client),
+            Err(error) => {
+                self.stop()?;
+                return Err(Error::start(error));
+            }
+        }
+        match &self.child {
+            Child::Guarded { profile, .. } => {
+                if let Err(error) = profile.confirm() {
+                    self.stop()?;
+                    return Err(Error::start(error));
+                }
+            }
+            #[cfg(test)]
+            Child::Peer(_) => {}
+        }
+        Ok(self)
+    }
+
     pub fn client(&self) -> &RendererClient {
         self.client.as_ref().expect("connected generation")
     }
 
     #[cfg(test)]
     pub fn target(&self) -> i32 {
-        self.child.target_id() as i32
+        match &self.child {
+            Child::Guarded { child, .. } => child.target_id() as i32,
+            Child::Peer(_) => panic!("in-process peer has no target PID"),
+        }
     }
 
     pub fn stop(mut self) -> Result<Stopped, Error> {
@@ -149,31 +217,54 @@ impl Generation {
             client.close(); // also join if the connection had already failed
             reason
         });
-        let result = match reap_before(&mut self.child, Instant::now() + EOF_WAIT) {
-            Ok(Some(status)) => Ok(Stopped {
-                status,
-                forced: false,
-            }),
-            Ok(None) => self
-                .child
-                .force_kill()
-                .and_then(|()| self.child.wait())
-                .map(|status| Stopped {
-                    status,
-                    forced: true,
-                }),
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(stopped) => {
-                self.profile.safe_to_remove = true;
-                tracing::debug!(?ipc, status = %stopped.status, forced = stopped.forced, "GUI preview helper stopped");
-                Ok(stopped)
+        // On a failed client setup the relay's duplicate may be the last
+        // control FD. Drop it before waiting for the peer to observe EOF.
+        drop(self.registration);
+        match self.child {
+            Child::Guarded {
+                mut child,
+                mut profile,
+            } => stop_guarded(&mut child, &mut profile, ipc),
+            #[cfg(test)]
+            Child::Peer(peer) => {
+                peer.join().expect("test peer must exit");
+                Ok(Stopped {
+                    status: ExitStatus::default(),
+                    forced: false,
+                })
             }
-            // GuardChild still requests retirement on Drop. Without final
-            // status we neither delete the profile nor launch a replacement.
-            Err(error) => Err(Error::CleanupUnconfirmed(error.to_string().into())),
         }
+    }
+}
+
+fn stop_guarded(
+    child: &mut GuardChild,
+    profile: &mut Profile,
+    ipc: Option<renderer_ipc::CloseReason>,
+) -> Result<Stopped, Error> {
+    let result = match reap_before(child, Instant::now() + EOF_WAIT) {
+        Ok(Some(status)) => Ok(Stopped {
+            status,
+            forced: false,
+        }),
+        Ok(None) => child
+            .force_kill()
+            .and_then(|()| child.wait())
+            .map(|status| Stopped {
+                status,
+                forced: true,
+            }),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(stopped) => {
+            profile.safe_to_remove = true;
+            tracing::debug!(?ipc, status = %stopped.status, forced = stopped.forced, "GUI preview helper stopped");
+            Ok(stopped)
+        }
+        // GuardChild still requests retirement on Drop. Without final
+        // status we neither delete the profile nor launch a replacement.
+        Err(error) => Err(Error::CleanupUnconfirmed(error.to_string().into())),
     }
 }
 

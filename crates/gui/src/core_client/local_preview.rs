@@ -3,6 +3,7 @@
 //! D must invalidate the scope on disconnect or selection change, and discard
 //! its own textures then (or when a tab becomes unavailable).
 
+mod interrupt;
 mod process;
 mod profile;
 #[cfg(test)]
@@ -30,6 +31,7 @@ use super::features::browser::{
     input::{Input, InputQueue},
     preview::InspectKind,
 };
+use interrupt::Interrupt;
 use process::{Generation, Launcher};
 
 const IDLE: Duration = Duration::from_secs(30);
@@ -200,7 +202,7 @@ impl LocalPreview {
             config_dir,
             wake,
             Launcher::Installed,
-            Some(OwnerPermit::acquire()?),
+            Some(PreviewOwnerLease::acquire()?),
         )
     }
 
@@ -208,7 +210,7 @@ impl LocalPreview {
         config_dir: PathBuf,
         wake: impl Fn() + Send + 'static,
         launcher: Launcher,
-        permit: Option<OwnerPermit>,
+        lease: Option<PreviewOwnerLease>,
     ) -> std::io::Result<Self> {
         let shared = Arc::new(Shared::default());
         let worker = thread::Builder::new()
@@ -216,13 +218,33 @@ impl LocalPreview {
             .spawn({
                 let shared = Arc::clone(&shared);
                 move || {
-                    Worker::run(&shared, &wake, &config_dir, &launcher);
-                    if shared.state.lock().unwrap().cleanup_error.is_some()
-                        && let Some(permit) = permit
+                    thread::scope(|scope| {
+                        struct StopRelay<'a>(&'a Interrupt);
+                        impl Drop for StopRelay<'_> {
+                            fn drop(&mut self) {
+                                self.0.signal();
+                            }
+                        }
+                        let _stop_relay = StopRelay(&shared.interrupt);
+                        match thread::Builder::new()
+                            .name("gui-preview-stop".into())
+                            .spawn_scoped(scope, || shared.interrupt.relay())
+                        {
+                            Ok(_) => Worker::run(&shared, &wake, &config_dir, &launcher),
+                            Err(error) => {
+                                fail_all(&shared, Error::start(error), true);
+                                wake();
+                            }
+                        }
+                    });
+                    if matches!(
+                        shared.state.lock().unwrap().cleanup_error,
+                        Some(Error::CleanupUnconfirmed(_))
+                    ) && let Some(lease) = lease
                     {
                         // No second owner may replace a generation we could
                         // not prove reaped, even after this handle is dropped.
-                        std::mem::forget(permit);
+                        std::mem::forget(lease);
                     }
                 }
             })?;
@@ -272,6 +294,7 @@ impl LocalPreview {
                 cancelled: false,
                 visible: false,
                 streaming: false,
+                disable_failed: false,
                 resize: None,
                 inputs: InputQueue::default(),
             },
@@ -297,15 +320,16 @@ impl LocalPreview {
         for slot in state.tabs.values_mut() {
             slot.cancel();
         }
+        self.shared.interrupt.signal();
         self.shared.changed.notify_one();
     }
 }
 
 static OWNER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-struct OwnerPermit;
+struct PreviewOwnerLease;
 
-impl OwnerPermit {
+impl PreviewOwnerLease {
     fn acquire() -> std::io::Result<Self> {
         OWNER_ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -319,7 +343,7 @@ impl OwnerPermit {
     }
 }
 
-impl Drop for OwnerPermit {
+impl Drop for PreviewOwnerLease {
     fn drop(&mut self) {
         OWNER_ACTIVE.store(false, Ordering::Release);
     }
@@ -335,6 +359,7 @@ impl Drop for LocalPreview {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    interrupt: Arc<Interrupt>,
 }
 
 #[derive(Default)]
@@ -353,6 +378,7 @@ struct Slot {
     cancelled: bool,
     visible: bool,
     streaming: bool,
+    disable_failed: bool,
     resize: Option<Viewport>,
     inputs: InputQueue,
 }
@@ -386,11 +412,9 @@ impl State {
     fn next(&mut self) -> Option<(TabId, Work)> {
         // CloseSession can wait for CEF to close the browser. Stop streaming
         // first, even if the close or a scope change is what hid the tab.
-        if let Some((&id, _)) = self
-            .tabs
-            .iter()
-            .find(|(_, slot)| slot.streaming && (!slot.visible || slot.cancelled))
-        {
+        if let Some((&id, _)) = self.tabs.iter().find(|(_, slot)| {
+            slot.streaming && (!slot.visible || slot.cancelled) && !slot.disable_failed
+        }) {
             return Some((id, Work::Streaming(false)));
         }
         if let Some((&id, slot)) = self.tabs.iter_mut().find(|(_, slot)| slot.cancelled) {
@@ -539,7 +563,7 @@ impl Worker {
                 .pool
                 .get_or_insert_with(|| Arc::clone(&config.frame_pool))
                 .clone();
-            match launcher.start(config_dir, config) {
+            match launcher.start(config_dir, config, &shared.interrupt) {
                 Ok(generation) => self.generation = Some(generation),
                 Err(error @ Error::CleanupUnconfirmed(_)) => {
                     fail_all(shared, error, true);
@@ -557,6 +581,7 @@ impl Worker {
             .expect("submitted work has a generation")
             .client();
         let session = SessionId(tab.0);
+        let disabling = matches!(work, Work::Streaming(false));
         let update = match work {
             Work::Open(open) => {
                 // Avoid sending the body if scope changed during bind or Hello.
@@ -611,7 +636,17 @@ impl Worker {
         };
         match update {
             Ok(update) => commit_update(shared, tab, update),
-            Err(error) => self.release(shared, tab, error.into()),
+            Err(error) => {
+                if let Some(slot) = shared.state.lock().unwrap().tabs.get_mut(&tab) {
+                    if !slot.cancelled {
+                        slot.end(error.into());
+                    }
+                    slot.cancelled = true;
+                    // Retire this session without retrying a failed disable
+                    // or overtaking another tab's pending disable.
+                    slot.disable_failed = disabling;
+                }
+            }
         }
         true
     }

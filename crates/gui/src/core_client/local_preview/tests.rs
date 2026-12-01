@@ -1,6 +1,8 @@
 use super::profile::Profile;
 use super::*;
 
+mod ipc;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -472,7 +474,11 @@ fn cef_owner_process() {
     let fds = list("/proc/self/fd");
     for serial in 1..=2 {
         let generation = launcher
-            .start(&dir, ClientConfig::new(RendererGeneration(serial)))
+            .start(
+                &dir,
+                ClientConfig::new(RendererGeneration(serial)),
+                &Arc::default(),
+            )
             .unwrap();
         if serial == 1 {
             verify_offline(&generation);
@@ -515,7 +521,11 @@ fn cef_owner_process() {
         assert_eq!(profiles(&dir), 0);
     }
     let generation = launcher
-        .start(&dir, ClientConfig::new(RendererGeneration(3)))
+        .start(
+            &dir,
+            ClientConfig::new(RendererGeneration(3)),
+            &Arc::default(),
+        )
         .unwrap();
     open_real(
         &generation,
@@ -619,7 +629,11 @@ fn cef_gui_owner_death_reaps_its_group_only() {
 fn cef_unresponsive_shutdown_forces_the_guard_group() {
     let dir = tempfile::tempdir().unwrap();
     let generation = cef()
-        .start(dir.path(), ClientConfig::new(RendererGeneration(1)))
+        .start(
+            dir.path(),
+            ClientConfig::new(RendererGeneration(1)),
+            &Arc::default(),
+        )
         .unwrap();
     open_real(&generation, b"<body>stopped helper</body>");
     let target = pidfd(generation.target());
