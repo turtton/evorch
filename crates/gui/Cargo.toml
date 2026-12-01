@@ -47,9 +47,11 @@ workbench-protocol = { path = "../workbench-protocol" }
 workbench-client = { path = "../workbench-client" }
 core-instance = { path = "../core-instance" }
 core-launcher = { path = "../core-launcher" }
+renderer-ipc = { path = "../renderer-ipc" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+process-guard = { path = "../process-guard" }
 
 [dev-dependencies]
 test-socket-dir = { path = "../test-socket-dir" }

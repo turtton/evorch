@@ -206,6 +206,16 @@ fn distribution_bundle(
     bins: &[&str],
     roles: &[&str],
 ) -> std::path::PathBuf {
+    distribution_bundle_with_features(dir, packages, bins, roles, &[])
+}
+
+fn distribution_bundle_with_features(
+    dir: &Path,
+    packages: &[&str],
+    bins: &[&str],
+    roles: &[&str],
+    features: &[&str],
+) -> std::path::PathBuf {
     let path = copy_bundle(dir);
     replace_json(&path, |j| {
         j["purpose"] = "distribution".into();
@@ -220,12 +230,95 @@ fn distribution_bundle(
         for package in packages {
             args.extend(["-p", package]);
         }
+        for feature in features {
+            args.extend(["--features", feature]);
+        }
         for bin in bins {
             args.extend(["--bin", bin]);
         }
         j["helper"]["build_args"] = serde_json::json!(args);
     });
     path
+}
+
+const GUI_PACKAGES: [&str; 4] = ["browser-cef", "evorch-renderer", "gui", "process-guard"];
+const GUI_BINS: [&str; 4] = [
+    "evorch-cef-helper",
+    "evorch-gui",
+    "evorch-process-guard",
+    "evorch-renderer",
+];
+
+/// The GUI/CEF product has one distribution recipe: role `gui`, exactly these packages and bins and
+/// `--features browser-cef/cef`. Any other role set, feature selection or package/bin set is refused,
+/// and no other recipe (core, core+offline, development, test-helper) may carry a feature.
+#[test]
+fn gui_distribution_recipe_accepts_only_the_exact_gui_product() {
+    let accepted = |packages: &[&str], bins: &[&str], roles: &[&str], features: &[&str]| {
+        let temp = tempfile::tempdir().unwrap();
+        let path = distribution_bundle_with_features(temp.path(), packages, bins, roles, features);
+        GuardImage::open(&path, None).is_ok()
+    };
+    let cef = ["browser-cef/cef"];
+    assert!(accepted(&GUI_PACKAGES, &GUI_BINS, &["gui"], &cef));
+    // Role, feature and set mismatches.
+    assert!(!accepted(&GUI_PACKAGES, &GUI_BINS, &["core"], &cef));
+    assert!(!accepted(&GUI_PACKAGES, &GUI_BINS, &["offline"], &cef));
+    assert!(!accepted(&GUI_PACKAGES, &GUI_BINS, &["gui", "core"], &cef));
+    assert!(!accepted(&GUI_PACKAGES, &GUI_BINS, &[], &cef));
+    assert!(!accepted(&GUI_PACKAGES, &GUI_BINS, &["gui"], &[]));
+    assert!(!accepted(
+        &GUI_PACKAGES,
+        &GUI_BINS,
+        &["gui"],
+        &["browser-cef"]
+    ));
+    assert!(!accepted(&GUI_PACKAGES, &GUI_BINS, &["gui"], &["cef"]));
+    assert!(!accepted(
+        &GUI_PACKAGES,
+        &GUI_BINS,
+        &["gui"],
+        &["browser-cef/cef", "browser-cef/cef"]
+    ));
+    assert!(!accepted(
+        &GUI_PACKAGES,
+        &GUI_BINS,
+        &["gui"],
+        &["browser-cef/cef,gui/extra"]
+    ));
+    let mut more = GUI_PACKAGES.to_vec();
+    more.push("evorch-core");
+    assert!(!accepted(&more, &GUI_BINS, &["gui"], &cef));
+    let mut more = GUI_BINS.to_vec();
+    more.push("evorch-core");
+    assert!(!accepted(&GUI_PACKAGES, &more, &["gui"], &cef));
+    assert!(!accepted(
+        &["browser-cef", "gui", "process-guard"],
+        &["evorch-gui", "evorch-process-guard"],
+        &["gui"],
+        &cef
+    ));
+    // The existing recipes never take a feature, and the GUI recipe is not a core one.
+    assert!(!accepted(
+        &["evorch-core", "process-guard"],
+        &["evorch-core", "evorch-process-guard"],
+        &["core"],
+        &cef
+    ));
+    assert!(!accepted(
+        &PRODUCT_PACKAGES,
+        &PRODUCT_BINS,
+        &["core", "offline"],
+        &cef
+    ));
+    // The development and test-helper recipes are the guard alone, with no feature either.
+    let temp = tempfile::tempdir().unwrap();
+    let path = copy_bundle(temp.path());
+    replace_json(&path, |j| {
+        let args = j["helper"]["build_args"].as_array_mut().unwrap();
+        args.extend(["--features".into(), "browser-cef/cef".into()]);
+    });
+    assert!(GuardImage::open(&path, None).is_err());
 }
 
 /// A distribution bundle records the cargo invocation of the shipped product and names exactly
@@ -346,4 +439,48 @@ fn two_actual_elf_layouts_ignore_environment_override() {
             "mismatched running caller must fail"
         );
     }
+}
+
+/// The GUI's real ELF (`libexec/evorch-gui-cef/evorch-gui`) binds to its own bundle as role `gui`
+/// only, ignores the environment override, and is refused under any other role or hash.
+#[test]
+fn gui_actual_elf_layout_binds_only_the_gui_role() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("libexec/evorch-gui-cef/evorch-gui");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o555)).unwrap();
+    let path = copy_bundle(exe.parent().unwrap());
+    let (size, sha) = digest(&mut fs::File::open(&exe).unwrap()).unwrap();
+    replace_json(&path, |j| {
+        j["purpose"] = "distribution".into();
+        j["helper"]["profile"] = "release".into();
+        j["callers"] =
+            serde_json::json!([{"role":"gui","file":"evorch-gui","size_bytes":size,"sha256":sha}]);
+        let mut args = vec!["build", "--locked", "--release"];
+        for package in GUI_PACKAGES {
+            args.extend(["-p", package]);
+        }
+        args.extend(["--features", "browser-cef/cef"]);
+        for bin in GUI_BINS {
+            args.extend(["--bin", bin]);
+        }
+        j["helper"]["build_args"] = serde_json::json!(args);
+    });
+    let run = |role: &str| {
+        Command::new(&exe)
+            .args(["--exact", "installed_fixture"])
+            .env("GUARD_INSTALLED_FIXTURE", role)
+            .env(process_guard::BUNDLE_ENV, "/no/env/override.json")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run("gui"));
+    for other in ["core", "offline"] {
+        assert!(!run(other), "gui ELF bound as {other}");
+    }
+    replace_json(&path, |j| j["callers"][0]["sha256"] = "0".repeat(64).into());
+    assert!(!run("gui"), "mismatched running caller must fail");
 }

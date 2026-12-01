@@ -454,8 +454,10 @@
           meta.platforms = [ "x86_64-linux" ];
         };
         # CEF systems are x86_64 Linux, so the helper is always part of this build.
-        guiPackageArgs = "-p gui -p browser-cef -p evorch-renderer --features browser-cef/cef";
-        guiBinArgs = "--bin evorch-gui --bin evorch-cef-helper --bin evorch-renderer";
+        # The GUI binds itself to the guard bundle sealed beside it (role gui), and the guard is
+        # built by the same invocation (a package depending on process-guard does not build its bin).
+        guiPackageArgs = "-p gui -p browser-cef -p evorch-renderer -p process-guard --features browser-cef/cef";
+        guiBinArgs = "--bin evorch-gui --bin evorch-cef-helper --bin evorch-renderer --bin evorch-process-guard";
         cefArgs = commonArgs // {
           pname = "evorch-gui-cef";
           cargoExtraArgs = "--locked ${guiPackageArgs}";
@@ -493,7 +495,7 @@
           postInstall = ''
             app=$out/libexec/evorch-gui-cef
             mkdir -p $app
-            mv $out/bin/evorch-gui $out/bin/evorch-cef-helper $out/bin/evorch-renderer $app/
+            mv $out/bin/evorch-gui $out/bin/evorch-cef-helper $out/bin/evorch-renderer $out/bin/evorch-process-guard $app/
             rm -rf $out/bin
             for entry in ${cefDist}/*; do
               case "''${entry##*/}" in
@@ -518,6 +520,14 @@
               --set-default EVORCH_RENDERER_EXEC "$app/evorch-renderer" \
               --suffix PATH : "${evorch}/bin"
           '';
+          # The real GUI ELF is the caller of the guard installed beside it; the renderer and the
+          # CEF helper are not callers. Sealed after strip and autoPatchelf (guardSealHook), so the
+          # bundle pins the ELFs as shipped. The CEF symlinks and the wrappers are not part of it.
+          preFixup = guardSealHook (guardSealCommand {
+            dir = "$out/libexec/evorch-gui-cef";
+            args = "${guiPackageArgs} ${guiBinArgs}";
+            callers = [ ''gui:"$out/libexec/evorch-gui-cef/evorch-gui"'' ];
+          });
           doInstallCheck = true;
           nativeInstallCheckInputs = [ pkgs.jq ];
           installCheckPhase = ''
@@ -550,6 +560,13 @@
               env -u LD_LIBRARY_PATH ${pkgs.stdenv.cc.bintools.dynamicLinker} --list \
                 "$out/libexec/evorch-gui-cef/$binary" > /dev/null
             done
+            # Exactly the real GUI is a caller of the guard bundle sealed beside it, and the guard is
+            # that bundle's regular helper (not a symlink).
+            jq -e '[.callers[] | [.role, .file]] == [["gui", "evorch-gui"]]' \
+              "$out/libexec/evorch-gui-cef/guard-bundle.json"
+            test -f "$out/libexec/evorch-gui-cef/evorch-process-guard"
+            test ! -L "$out/libexec/evorch-gui-cef/evorch-process-guard"
+            ${guardInstallCheck "$out/libexec/evorch-gui-cef/guard-bundle.json"}
             runHook postInstallCheck
           '';
           meta.mainProgram = "evorch-gui-cef";

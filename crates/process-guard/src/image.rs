@@ -29,10 +29,18 @@ fn valid_recipe(b: &Bundle) -> bool {
     }
     let (mut locked, mut release) = (false, false);
     let (mut packages, mut bins) = (BTreeSet::new(), BTreeSet::new());
+    // Only the GUI distribution recipe below carries a feature selection.
+    let mut features = None;
     while let Some(flag) = args.next() {
         match flag {
             "--locked" if !locked => locked = true,
             "--release" if !release => release = true,
+            "--features" if features.is_none() => {
+                let Some(value) = args.next() else {
+                    return false;
+                };
+                features = Some(value);
+            }
             "-p" | "--bin" => {
                 let Some(value) = args.next() else {
                     return false;
@@ -55,7 +63,9 @@ fn valid_recipe(b: &Bundle) -> bool {
     }
     let set = |v: &[&'static str]| v.iter().copied().collect::<BTreeSet<_>>();
     if b.purpose != "distribution" {
-        return packages == set(&["process-guard"]) && bins == set(&["evorch-process-guard"]);
+        return features.is_none()
+            && packages == set(&["process-guard"])
+            && bins == set(&["evorch-process-guard"]);
     }
     if !release {
         return false;
@@ -66,6 +76,23 @@ fn valid_recipe(b: &Bundle) -> bool {
         .map(|c| c.role.as_str())
         .collect::<BTreeSet<_>>();
     if roles.len() != b.callers.len() {
+        return false;
+    }
+    // The GUI/CEF product (`evorch-gui-cef`): the one recipe that selects a feature. The GUI binds
+    // itself to the guard bundle installed beside it (libexec/evorch-gui-cef); the renderer and
+    // the CEF helper are built by the same invocation but are not callers.
+    if features == Some("browser-cef/cef") {
+        return packages == set(&["browser-cef", "evorch-renderer", "gui", "process-guard"])
+            && bins
+                == set(&[
+                    "evorch-cef-helper",
+                    "evorch-gui",
+                    "evorch-process-guard",
+                    "evorch-renderer",
+                ])
+            && roles == set(&["gui"]);
+    }
+    if features.is_some() {
         return false;
     }
     (packages == set(&["evorch-core", "process-guard"])

@@ -98,7 +98,7 @@ run_case() {
   fi
 }
 
-WS='"workspace": ["workbench-protocol","workbench-client","workbench-host","workbench-web","evorch-core","runtime","storage","config","gui","evorch","evorch-offline","evorch-js-worker","core-instance","core-launcher","test-support","test-socket-dir","workbench-authority"]'
+WS='"workspace": ["workbench-protocol","workbench-client","workbench-host","workbench-web","evorch-core","runtime","storage","config","gui","evorch","evorch-offline","evorch-js-worker","core-instance","core-launcher","test-support","test-socket-dir","workbench-authority","renderer-ipc","process-guard"]'
 EXT='"external": ["serde","serde_json","thiserror","tokio","tokio-util","regex","egui","wgpu","axum","http","futures-core","http-body-util","hyper","hyper-util","rustix","uuid"]'
 GOOD='{"from":"workbench-protocol","to":"serde"},{"from":"workbench-protocol","to":"serde_json"},{"from":"workbench-protocol","to":"thiserror"},
       {"from":"workbench-client","to":"workbench-protocol"},{"from":"workbench-client","to":"tokio"},{"from":"workbench-client","to":"thiserror"},
@@ -587,6 +587,53 @@ CASE_ALLOWLIST='# no entries'
 run_case zero_lock_an_empty_allowlist_passes_a_cli_that_reaches_only_the_client_side ok "0 allowlisted gui/evorch dependencies" <<SPEC
 {$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"workbench-client"},{"from":"evorch","to":"workbench-protocol"},{"from":"evorch","to":"core-instance"},{"from":"evorch","to":"core-launcher"},{"from":"evorch","to":"test-socket-dir","kind":"dev"},
   {"from":"evorch-offline","to":"runtime"},{"from":"evorch-offline","to":"storage"},{"from":"evorch-offline","to":"core-instance"},{"from":"evorch-js-worker","to":"runtime"}]}
+SPEC
+
+# gui alone may use renderer-ipc, and process-guard only as a normal dependency declared for
+# Linux (the owner of the GUI's local preview helper). Neither is a free target of evorch, and
+# neither reaches another workspace crate. The allowlist stays empty.
+LINUX='cfg(target_os = \"linux\")'
+run_case zero_lock_gui_may_use_renderer_ipc_and_process_guard_on_linux ok "0 allowlisted gui/evorch dependencies" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"renderer-ipc"},{"from":"gui","to":"process-guard","target":"$LINUX"},{"from":"renderer-ipc","to":"serde"},{"from":"process-guard","to":"serde"},{"from":"process-guard","to":"serde_json"}]}
+SPEC
+
+run_case zero_lock_gui_process_guard_on_every_platform_fails fail "gui declares workspace dependency process-guard [normal; declared]" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"process-guard"}]}
+SPEC
+
+run_case zero_lock_gui_process_guard_for_another_target_fails fail "gui declares workspace dependency process-guard [normal; declared, target \"cfg(unix)\"]" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"process-guard","target":"cfg(unix)"}]}
+SPEC
+
+run_case zero_lock_gui_process_guard_for_a_wider_linux_cfg_fails fail "gui declares workspace dependency process-guard" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"process-guard","target":"cfg(any(target_os = \"linux\", unix))"}]}
+SPEC
+
+for kind in dev build; do
+  run_case "zero_lock_gui_${kind}_dependency_on_process_guard_fails" fail "gui declares workspace dependency process-guard [$kind; declared, target" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"process-guard","kind":"$kind","target":"$LINUX"}]}
+SPEC
+done
+
+for crate in renderer-ipc process-guard; do
+  run_case "zero_lock_evorch_dependency_on_${crate}_fails" fail "evorch declares workspace dependency $crate [normal; declared" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"$crate","target":"$LINUX"}]}
+SPEC
+  run_case "zero_lock_${crate}_reaching_a_core_crate_fails" fail "$crate must not depend on workspace crate runtime: $crate -> runtime" <<SPEC
+{$WS, $EXT, "deps": [$NO_GUI_HOST, {"from":"gui","to":"renderer-ipc"},{"from":"gui","to":"process-guard","target":"$LINUX"},{"from":"$crate","to":"runtime"}]}
+SPEC
+done
+
+run_case zero_lock_a_relay_to_renderer_ipc_is_refused_for_gui fail "gui reaches workspace crate renderer-ipc through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$NO_GUI_HOST, {"from":"gui","to":"relay"},{"from":"relay","to":"renderer-ipc"}]}
+SPEC
+
+run_case zero_lock_a_relay_to_process_guard_is_refused fail "gui reaches workspace crate process-guard through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$NO_GUI_HOST, {"from":"gui","to":"relay"},{"from":"relay","to":"process-guard"}]}
+SPEC
+
+run_case zero_lock_a_relay_from_evorch_to_renderer_ipc_is_refused fail "evorch reaches workspace crate renderer-ipc through a crate outside the workspace" <<SPEC
+{$WS, $EXT_RELAY, "deps": [$NO_GUI_HOST, {"from":"evorch","to":"relay"},{"from":"relay","to":"renderer-ipc"}]}
 SPEC
 
 # Case 1 of the negative controls: only the dependency comes back.
