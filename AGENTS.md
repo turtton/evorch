@@ -210,19 +210,34 @@ when focused local cache validation is needed.
 - Do not weaken or remove this contract to make a new feature pass. Intentional
   invalidation requires a documented boundary and tests for reuse after it.
 
-## Current role boundary (ADR 0035, ADR 0040)
+## Current role boundary (ADR 0035, ADR 0040, ADR 0046)
 
-- Advisor (formerly Oracle) is an optional, read-only consultant before a decision,
-  not a mandatory stage. Return options, trade-offs, a recommendation, uncertainty,
-  and information that would change the decision.
-- The Orchestrator consults Advisor when it needs a step back: a must finding
-  persists after re-review or Worker and Reviewer disagree; a child's technical
-  question is not settled by the requirements and the Orchestrator lacks grounds
-  to decide it alone; or collected evidence does not narrow the cause hypotheses
-  (Advisor proposes the checks that discriminate them; it runs nothing).
-  Permission and user-intent questions go to the user, not Advisor.
+- Development follows Plan → Work → Final review
+  (`intents/evorch/decisions/0046-development-roles-and-review-rounds.md` §1).
+  PR2 (file-submitting Planner) is on hold (#1179), so Planner returns plans in
+  its response body (ADR 0046 Appendix A).
 - Implementation belongs to Worker; detailed execution plans belong to Planner.
   Comparing implementation results or plans against requirements and issuing an
-  acceptance verdict belongs exclusively to Reviewer.
+  acceptance verdict belongs exclusively to Reviewer; `plan-review` runs
+  initially on plans with design choices and yields a three-way verdict
+  (`Approve`, `Conditional approval`, `Send back`; ADR 0046 §4).
+- Final review allows at most 3 rounds: designate the primary Worker via
+  `review_of` to select the Reviewer from configured opposing `review_models`,
+  consult Advisor after a 2nd failure before the next fix, and stop unaccepted
+  if round 3 fails (ADR 0046 §5).
+- Worker categories include `wide`, `focused`, and `quick`; Advisor categories
+  are `requirements` and `optimization`. Model assignments are set in config and
+  provisional pending eval review (ADR 0046 §3).
+- Advisor (formerly Oracle) is an optional, read-only consultant before a
+  decision, not a mandatory stage (ADR 0035, ADR 0046 §4). Return options,
+  trade-offs, a recommendation, uncertainty, and information that would change
+  the decision.
+- The Orchestrator consults Advisor when it needs a step back: a must finding
+  persists after re-review, Worker and Reviewer disagree, or final review hits
+  a 2nd failure (ADR 0046 §5); a child's technical question is not settled by
+  the requirements and the Orchestrator lacks grounds to decide it alone; or
+  collected evidence does not narrow the cause hypotheses (Advisor proposes the
+  checks that discriminate them; it runs nothing). Permission and user-intent
+  questions go to the user, not Advisor (ADR 0040, ADR 0046 §4).
 - The final independent Reviewer must use a separate context from the consulted
-  Advisor. Advice is not an acceptance verdict.
+  Advisor. Advice is not an acceptance verdict (ADR 0035, ADR 0046 §4).
