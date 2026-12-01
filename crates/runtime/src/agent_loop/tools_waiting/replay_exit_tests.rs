@@ -86,7 +86,7 @@ async fn check(waiting: Waiting, revoke: bool) {
     if matches!(waiting, Waiting::Restored) {
         state.recovery_waits = state.pending_waits().unwrap();
     }
-    let exited = {
+    let expected_outcome = {
         let wait = async {
             match waiting {
                 Waiting::Delegates => {
@@ -94,8 +94,7 @@ async fn check(waiting: Waiting, revoke: bool) {
                         crate::meta::wait_delegates(&mut state, &runtime, vec![Ok(child)]).await;
                     results.len() == 1
                         && results.iter().all(|result| {
-                            !matches!(result.terminal, crate::meta::Terminal::Continue)
-                                && !result.result.is_error
+                            result.ends_run_loop() == revoke && result.result.is_error != revoke
                         })
                 }
                 Waiting::Tool => {
@@ -131,17 +130,26 @@ async fn check(waiting: Waiting, revoke: bool) {
         .quiesce
         .acknowledged(child, &child_incarnation)
         && runtime.validate_run_mutation(child).is_ok();
-    let parent_error = state.phase() == AgentRunPhase::Error && !state.clean_retired;
+    let parent_phase = state.phase();
+    let retired = state.clean_retired;
     if child_untouched {
         runtime.cancel(child).unwrap();
     }
     let _ = runtime.wait(child).await;
     let _ = runtime.cancel(parent);
+    let expected_phase = if revoke {
+        AgentRunPhase::Error
+    } else {
+        AgentRunPhase::Running
+    };
     assert!(
-        parent_error,
-        "parent did not retain normal Error finalization"
+        parent_phase == expected_phase && !retired,
+        "revocation ends the parent; an explicit interrupt leaves the wait result to the caller"
     );
-    assert!(exited, "parent did not unwind its parked wait");
+    assert!(
+        expected_outcome,
+        "revocation and cancellation must produce distinct wait outcomes"
+    );
     assert!(
         child_untouched == revoke,
         "foreground child lifetime did not follow the type of parent exit"

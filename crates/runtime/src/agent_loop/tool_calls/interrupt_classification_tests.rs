@@ -21,7 +21,12 @@ impl LoopState {
     }
 }
 
-struct Model(Mutex<Option<Vec<ContentBlock>>>);
+#[derive(Default)]
+struct Model {
+    batch: Mutex<Option<Vec<ContentBlock>>>,
+    hold_worker: bool,
+    input: Mutex<Option<crate::quiesce::ProviderInput>>,
+}
 
 #[async_trait::async_trait]
 impl AgentModel for Model {
@@ -29,15 +34,49 @@ impl AgentModel for Model {
         "test".into()
     }
 
+    fn checkpoint_provider_input(&self, run: &str) -> Option<crate::quiesce::ProviderInput> {
+        self.input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|input| input.affinity_key == run)
+            .cloned()
+    }
+
     async fn complete(
         &self,
-        _: &AgentInvocationContext,
+        invocation: &AgentInvocationContext,
         role: Role,
-        _: &[Message],
-        _: &[ToolSpec],
+        messages: &[Message],
+        tools: &[ToolSpec],
     ) -> Result<ChatResponse, RuntimeError> {
+        if role == Role::Worker && self.hold_worker {
+            return std::future::pending().await;
+        }
+        if role == Role::Orchestrator && self.hold_worker {
+            *self.input.lock().unwrap() = Some(crate::quiesce::ProviderInput {
+                profile: "test".into(),
+                protocol: model::ApiProtocol::OpenAiCompletions,
+                edit_tool: config::EditToolConfig::Edit,
+                affinity_key: invocation.run_id.clone(),
+                replay: None,
+                request: providers::ChatRequest {
+                    model: "test".into(),
+                    messages: messages.to_vec(),
+                    tools: tools.to_vec(),
+                    tool_choice: None,
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                    output_schema: None,
+                    observation: None,
+                    responses_replay: None,
+                },
+            });
+        }
         let batch = if role == Role::Orchestrator {
-            self.0.lock().unwrap().take()
+            self.batch.lock().unwrap().take()
         } else {
             None
         };
@@ -80,6 +119,120 @@ impl tools::Tool for Read {
     }
 }
 
+#[tokio::test]
+async fn stop_at_parked_wait_preserves_the_completed_read_in_terminal_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("stop-at-wait.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(256));
+    let mut events = bus.subscribe();
+    let mut executor = ToolExecutor::new(bus.clone());
+    executor.register(Arc::new(Read)).unwrap();
+    let model = Arc::new(Model {
+        hold_worker: true,
+        ..Model::default()
+    });
+    let runtime = AgentRuntime::new(bus, Arc::new(executor), model.clone())
+        .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+    let parent = runtime.delegate_background(
+        Role::Orchestrator,
+        "tool batch".into(),
+        RunConfig::default(),
+    );
+    // Both runs are registered before this current-thread test yields to them.
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "wait target", RunConfig::default())
+        .unwrap();
+    *model.batch.lock().unwrap() = Some(vec![
+        ContentBlock::ToolUse {
+            id: "completed-read".into(),
+            name: "read".into(),
+            input: json!({}),
+        },
+        ContentBlock::ToolUse {
+            id: "pending-wait".into(),
+            name: "wait".into(),
+            input: json!({"run_id":child.to_string()}),
+        },
+    ]);
+
+    let parent_id = parent.to_string();
+    let incarnation = runtime
+        .execution_snapshot(parent)
+        .unwrap()
+        .publication()
+        .incarnation();
+    let mut quiesce = runtime.shared.quiesce.subscribe();
+    let parked = async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(
+                event.kind,
+                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                    run_id, to: AgentRunPhase::Waiting, ..
+                }) if run_id == parent_id
+            ) {
+                break;
+            }
+        }
+        // Wait is already active, so the preceding read has been presented.
+        runtime.request_quiesce();
+        while !runtime.shared.quiesce.acknowledged(parent, &incarnation) {
+            assert!(
+                !matches!(
+                    runtime.quiesce_state(),
+                    crate::quiesce::QuiesceState::Failed { .. }
+                ),
+                "the healthy parent could not park"
+            );
+            quiesce.changed().await.unwrap();
+        }
+    };
+    tokio::select! {
+        () = parked => {}
+        _ = runtime.wait(parent) => panic!("parent ended before the wait parked"),
+    }
+
+    runtime.stop(parent, StopScope::SelfOnly).unwrap();
+    assert!(
+        runtime.wait(parent).await.unwrap() == AgentRunPhase::Stopped,
+        "the explicit Stop must complete"
+    );
+    runtime.cancel(child).unwrap();
+    runtime.wait(child).await.unwrap();
+
+    let record = runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_record(parent)
+        .unwrap()
+        .unwrap();
+    let snapshot = crate::restore::RestoredState::from_record(&record).unwrap();
+    let has_result = |id: &str, failed: bool| {
+        snapshot
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| {
+                matches!(block, ContentBlock::ToolResult { tool_call_id, is_error, .. }
+                if tool_call_id == id && *is_error == failed)
+            })
+    };
+    assert!(
+        record.terminal_phase == "Stopped" && has_result("completed-read", false),
+        "the stopped snapshot lost the completed read"
+    );
+    assert!(
+        has_result("pending-wait", true),
+        "the stopped snapshot must close the batch with a wait error"
+    );
+}
+
 async fn stop_at_fence(point: HookPoint) {
     let (name, input) = match point {
         HookPoint::BeforeNextDelegateValidation | HookPoint::BeforeDelegateWaveExitValidation => (
@@ -105,7 +258,10 @@ async fn stop_at_fence(point: HookPoint) {
     let runtime = AgentRuntime::new(
         bus,
         Arc::new(executor),
-        Arc::new(Model(Mutex::new(Some(batch)))),
+        Arc::new(Model {
+            batch: Mutex::new(Some(batch)),
+            ..Model::default()
+        }),
     );
     let parent = runtime.delegate_background(
         Role::Orchestrator,

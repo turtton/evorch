@@ -7,7 +7,8 @@ mod replay_exit_tests;
 mod tests;
 use super::LoopState;
 use crate::quiesce::{
-    DurableWait, DurableWaitMode, ObservedGeneration, WaitContinuation, WaitKind, WaitPayload,
+    DurableWait, DurableWaitMode, ObservedGeneration, SafePointOutcome, WaitContinuation, WaitKind,
+    WaitPayload,
 };
 use providers::ContentBlock;
 use std::collections::HashSet;
@@ -151,19 +152,18 @@ impl LoopState {
 
     /// Called only while an observation future is alive. A failed proof parks
     /// fail-closed; it never returns a successful safety acknowledgement.
-    /// `false` unwinds the run loop without completing the pending wait.
-    pub(crate) async fn quiesce_tools_waiting(&mut self) -> bool {
+    pub(crate) async fn quiesce_tools_waiting(&mut self) -> SafePointOutcome {
         let Some(runtime) = self.runtime() else {
-            return true;
+            return SafePointOutcome::Continue;
         };
         // Retirement is not an ACK. An unprovable batch still has to leave its
         // observer without recording a result or waiting for an external event.
         if self.interrupted().is_none() && runtime.clean_retiring() {
             self.clean_retired = true;
-            return false;
+            return SafePointOutcome::Exit;
         }
         if runtime.shared.quiesce.running() {
-            return true;
+            return SafePointOutcome::Continue;
         }
         match self.pending_waits() {
             Ok(waits) => self.recovery_waits = waits,
@@ -175,10 +175,10 @@ impl LoopState {
                     &self.task.publication.incarnation(),
                     crate::quiesce::RestartBlockerKind::UnfinishedToolBatch,
                 );
-                return true;
+                return SafePointOutcome::Continue;
             }
         }
-        self.quiesce_safe_point(crate::checkpoint::CheckpointBoundary::ToolsWaiting)
+        self.park_at_safe_point(crate::checkpoint::CheckpointBoundary::ToolsWaiting)
             .await
     }
 

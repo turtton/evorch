@@ -35,6 +35,7 @@ pub use stop_boundary::{StopBoundary, StopDelivery};
 mod clean_stop;
 pub(crate) mod runtime;
 mod safe_point;
+pub(crate) use safe_point::SafePointOutcome;
 mod shell;
 pub use clean_stop::{CleanStopAttempt, CleanStopCapture};
 pub use restart::{RestartAttempt, RestartAttemptState, ResumeReceipt};

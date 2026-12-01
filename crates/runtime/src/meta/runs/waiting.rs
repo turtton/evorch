@@ -330,41 +330,38 @@ async fn wait_with(
         user_input_response(runtime, caller, &request)
     } else {
         let mut quiesce = runtime.shared.quiesce.subscribe();
-        if !state.quiesce_tools_waiting().await {
-            return if state.clean_retired {
-                error("wait suspended for core shutdown")
-            } else {
-                exit_run_loop()
-            };
-        }
         let observation = observe(runtime, caller, &request, state.channels.cancel_rx.clone());
         tokio::pin!(observation);
-        loop {
-            tokio::select! {
-                biased;
-                () = AgentRuntime::wait_clean_stop_retirement(std::sync::Arc::downgrade(&runtime.shared)),
-                    if !state.channels.cancel_rx.borrow().is_interrupted() =>
-                {
-                    state.clean_retired = true;
+        'wait: loop {
+            use crate::quiesce::SafePointOutcome;
+            match state.quiesce_tools_waiting().await {
+                SafePointOutcome::Continue => {}
+                // Close the tool batch before the outer loop applies Stop or Cancel.
+                SafePointOutcome::Interrupted(_) => break Err("wait cancelled".into()),
+                SafePointOutcome::Exit if state.clean_retired => {
                     return error("wait suspended for core shutdown");
-                },
-                // Keep observation alive when discarding a withdrawn input;
-                // receiving a tombstone must not interrupt the wait.
-                result = &mut observation => break result,
-                _ = quiesce.changed() => {
-                    if !state.quiesce_tools_waiting().await {
-                        return if state.clean_retired {
-                            error("wait suspended for core shutdown")
-                        } else {
-                            exit_run_loop()
-                        };
-                    }
-                },
-                Some(message) = state.channels.inbox_rx.recv() => {
-                    // Inject after ToolResults, never between ToolUse and ToolResult.
-                    state.queue_user_message(message);
-                    if state.has_wait_interrupting_user_input() {
-                        break user_input_response(runtime, caller, &request);
+                }
+                SafePointOutcome::ReplayRevoked | SafePointOutcome::Exit => return exit_run_loop(),
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    () = AgentRuntime::wait_clean_stop_retirement(std::sync::Arc::downgrade(&runtime.shared)),
+                        if !state.channels.cancel_rx.borrow().is_interrupted() =>
+                    {
+                        state.clean_retired = true;
+                        return error("wait suspended for core shutdown");
+                    },
+                    // Keep observation alive when discarding a withdrawn input;
+                    // receiving a tombstone must not interrupt the wait.
+                    result = &mut observation => break 'wait result,
+                    _ = quiesce.changed() => break,
+                    Some(message) = state.channels.inbox_rx.recv() => {
+                        // Inject after ToolResults, never between ToolUse and ToolResult.
+                        state.queue_user_message(message);
+                        if state.has_wait_interrupting_user_input() {
+                            break 'wait user_input_response(runtime, caller, &request);
+                        }
                     }
                 }
             }
