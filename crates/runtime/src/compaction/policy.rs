@@ -174,6 +174,9 @@ pub(crate) struct CompactionLoopState {
     pub last_estimated_tokens: u64,
     /// Heuristic of visible history immediately after the last model response.
     pub last_usage_estimated_tokens: Option<u64>,
+    /// An automatic compaction already reported that it found nothing to cut. Cleared
+    /// when a compaction commits, so a stuck run is reported once, not at every boundary.
+    pub nothing_to_compact_reported: bool,
     pub consecutive_failures: u32,
     pub retry_after_turn: u64,
 }
@@ -298,6 +301,7 @@ mod tests {
             in_flight: false,
             last_estimated_tokens: 0,
             last_usage_estimated_tokens: None,
+            nothing_to_compact_reported: false,
             consecutive_failures: 0,
             retry_after_turn: 0,
         }

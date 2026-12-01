@@ -1,4 +1,5 @@
 pub(crate) mod cut;
+pub(crate) mod diagnostics;
 pub(crate) mod estimator;
 pub(crate) mod policy;
 pub(crate) mod progress;
@@ -126,6 +127,16 @@ pub(crate) async fn compact_now(
         Err(error) => {
             if state.interrupted().is_some() || matches!(error, CompactionError::PrepareFailed(_)) {
                 state.compaction = previous_compaction;
+            }
+            if error == CompactionError::NothingToCompact {
+                // Automatic compaction is retried at every boundary while the context
+                // stays above the threshold; report it once until a compaction commits.
+                if reason != CompactionReason::Automatic {
+                    diagnostics::emit_nothing_to_compact(state, reason);
+                } else if !state.compaction.nothing_to_compact_reported {
+                    state.compaction.nothing_to_compact_reported = true;
+                    diagnostics::emit_nothing_to_compact(state, reason);
+                }
             }
             return Err(error);
         }
@@ -455,6 +466,7 @@ pub(crate) async fn compact_candidate(
     // procedure only at the next complete request boundary, after all results.
     // Provider usage describes the pre-compaction input and cannot be reused.
     state.compaction.last_usage_estimated_tokens = None;
+    state.compaction.nothing_to_compact_reported = false;
     state.compaction.consecutive_failures = 0;
     state.compaction.retry_after_turn = 0;
     state.compaction.checkpoint_seq = state.compaction.checkpoint_seq.saturating_add(1);
@@ -880,6 +892,7 @@ async fn resummarize_history(
     *context = prepared;
     // Provider usage describes the replaced history and cannot be reused.
     state.compaction.last_usage_estimated_tokens = None;
+    state.compaction.nothing_to_compact_reported = false;
     state.compaction.checkpoint_seq = state.compaction.checkpoint_seq.saturating_add(1);
     state.compaction.last_estimated_tokens = estimated_after;
     events.push(Event::new(CompactionEvent::Compacted {

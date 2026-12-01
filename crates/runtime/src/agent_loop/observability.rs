@@ -2,7 +2,9 @@ use super::LoopState;
 use event_bus::{ContextComposition, Event, LifecycleEvent, RunActivity};
 use providers::{ContentBlock, Message};
 
-use crate::compaction::estimator::{estimate_request, estimate_tool_tokens};
+use crate::compaction::estimator::{
+    EstimateBasis, estimate_request_with_basis, estimate_tool_tokens,
+};
 
 fn tokens(value: &impl serde::Serialize) -> u64 {
     serde_json::to_vec(value).map_or(u64::MAX, |bytes| (bytes.len() as u64).div_ceil(4))
@@ -20,7 +22,13 @@ impl LoopState {
     }
 
     pub(crate) fn estimated_context_tokens(&self, messages: &[Message]) -> u64 {
-        estimate_request(
+        self.estimated_context(messages).0
+    }
+
+    /// The next request's context size and whether it rests on a fresh provider
+    /// measurement or on the serialized byte estimate.
+    pub(crate) fn estimated_context(&self, messages: &[Message]) -> (u64, EstimateBasis) {
+        estimate_request_with_basis(
             messages,
             &self.tool_specs,
             self.last_usage.as_ref(),

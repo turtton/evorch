@@ -21,10 +21,26 @@ pub(crate) fn select_cut(
         kept_tokens =
             kept_tokens.saturating_add(estimate_tokens(std::slice::from_ref(&messages[cut])));
     }
-    if cut == prefix {
+    let provisional = cut;
+    if provisional == prefix && kept_tokens <= keep_recent_tokens {
+        // The whole unprotected history fits within the retention target.
         return None;
     }
 
+    let end = if provisional > prefix {
+        settle_cut(messages, provisional, prefix)
+    } else {
+        None
+    }
+    .filter(|settled| *settled > prefix)
+    .or_else(|| fallback_cut(messages, provisional, prefix))?;
+    Some(CutPlan { start: prefix, end })
+}
+
+/// Move the provisional cut back to the nearest safe boundary at or before it,
+/// so that at least the retention target stays outside the compacted range.
+fn settle_cut(messages: &[Message], provisional: usize, prefix: usize) -> Option<usize> {
+    let mut cut = provisional;
     loop {
         let previous = cut;
         cut = preserve_tool_groups(messages, cut, prefix);
@@ -35,13 +51,22 @@ pub(crate) fn select_cut(
                 .find(|index| is_kept_boundary(&messages[*index]))?;
         }
         if cut == previous {
-            break;
+            return Some(cut);
         }
     }
+}
 
-    (cut > prefix).then_some(CutPlan {
-        start: prefix,
-        end: cut,
+/// The retention target is a goal, not a promise: when no safe boundary lies at
+/// or before the provisional cut but the unprotected history exceeds it, keep
+/// less than the target instead of giving up. The earliest safe user-text
+/// boundary after the provisional cut is used so that everything following it
+/// (a follow-up instruction and any notices appended after it) is retained.
+/// A candidate that the tool-group or open-tail protection would move is not safe.
+fn fallback_cut(messages: &[Message], provisional: usize, prefix: usize) -> Option<usize> {
+    (provisional.max(prefix.saturating_add(1))..messages.len()).find(|&index| {
+        is_kept_boundary(&messages[index])
+            && preserve_tool_groups(messages, index, prefix) == index
+            && preserve_open_tail(messages, index, prefix) == index
     })
 }
 
@@ -336,5 +361,139 @@ mod tests {
         let plan = select_cut(&messages, keep, 1).expect("old user message is compactable");
 
         assert_eq!((plan.start, plan.end), (2, 3));
+    }
+
+    fn single_goal_turn_with_tool_loop(pairs: usize) -> Vec<Message> {
+        let mut messages = vec![text(Role::System, "system"), text(Role::User, "goal")];
+        for index in 0..pairs {
+            let id = format!("call-{index}");
+            messages.push(tool_use(&id));
+            messages.push(tool_results(&[&id]));
+        }
+        messages.push(text(Role::Assistant, &"final answer ".repeat(400)));
+        messages
+    }
+
+    // Given: a goal, one long tool loop, a final answer larger than the retention target
+    // and a follow-up instruction (the #1203 shape)
+    // When: no safe boundary exists at or before the target / Then: the follow-up
+    // instruction is the cut, so the whole turn is summarized and the instruction kept
+    #[test]
+    fn follow_up_after_oversized_final_answer_is_the_fallback_cut() {
+        let mut messages = single_goal_turn_with_tool_loop(40);
+        messages.push(text(Role::User, "follow-up instruction"));
+        let last = messages.len() - 1;
+        let keep = message_tokens(&messages[last]).saturating_add(1);
+
+        let plan = select_cut(&messages, keep, 1).expect("the follow-up is a safe boundary");
+
+        assert_eq!((plan.start, plan.end), (2, last));
+    }
+
+    // Given: harness notices appended after the follow-up instruction
+    // When: the fallback picks a boundary / Then: the earliest candidate after the
+    // target is used, so the instruction is kept together with the notices
+    #[test]
+    fn fallback_keeps_the_follow_up_when_notices_follow_it() {
+        let mut messages = single_goal_turn_with_tool_loop(5);
+        messages.push(text(Role::User, "follow-up instruction"));
+        let follow_up = messages.len() - 1;
+        messages.push(text(Role::User, "[notice] background task finished"));
+        messages.push(text(Role::User, "[notice] file changed"));
+        let keep = messages[follow_up..]
+            .iter()
+            .map(message_tokens)
+            .sum::<u64>()
+            .saturating_add(1);
+
+        let plan = select_cut(&messages, keep, 1).expect("the follow-up is a safe boundary");
+
+        assert_eq!((plan.start, plan.end), (2, follow_up));
+    }
+
+    // Given: [system, goal, oversized answer, follow-up] where the provisional cut
+    // lands on the protected floor / When: selecting the cut
+    // Then: the follow-up still allows compacting the answer
+    #[test]
+    fn oversized_answer_directly_after_the_goal_is_compactable() {
+        let messages = [
+            text(Role::System, "system"),
+            text(Role::User, "goal"),
+            text(Role::Assistant, &"answer ".repeat(400)),
+            text(Role::User, "follow-up instruction"),
+        ];
+        let keep = message_tokens(&messages[3]).saturating_add(1);
+
+        let plan = select_cut(&messages, keep, 1).expect("the follow-up is a safe boundary");
+
+        assert_eq!((plan.start, plan.end), (2, 3));
+    }
+
+    // Given: a single turn without any later instruction / When: the answer exceeds the
+    // target / Then: nothing is compactable, the turn is never cut in the middle
+    #[test]
+    fn single_turn_without_follow_up_stays_protected() {
+        let messages = single_goal_turn_with_tool_loop(3);
+
+        assert_eq!(select_cut(&messages, 1, 1), None);
+    }
+
+    // Given: a user text between a tool call and its result, with nothing after it
+    // When: the fallback looks for a boundary / Then: that text is not a safe cut
+    #[test]
+    fn fallback_never_cuts_inside_a_tool_group() {
+        let messages = [
+            text(Role::System, "system"),
+            text(Role::User, "goal"),
+            tool_use("call-1"),
+            text(Role::User, "interleaved note"),
+            tool_results(&["call-1"]),
+            text(Role::Assistant, &"answer ".repeat(400)),
+        ];
+
+        assert_eq!(select_cut(&messages, 1, 1), None);
+    }
+
+    // Given: a follow-up whose own tool call is still open / When: the fallback selects it
+    // Then: the open call stays after the cut
+    #[test]
+    fn fallback_candidate_before_an_open_tool_call_is_kept_whole() {
+        let messages = [
+            text(Role::System, "system"),
+            text(Role::User, "goal"),
+            text(Role::Assistant, &"answer ".repeat(400)),
+            text(Role::User, "follow-up instruction"),
+            tool_use("call-open"),
+        ];
+        let keep = message_tokens(&messages[3])
+            .saturating_add(message_tokens(&messages[4]))
+            .saturating_add(1);
+
+        let plan = select_cut(&messages, keep, 1).expect("the follow-up is a safe boundary");
+
+        assert_eq!((plan.start, plan.end), (2, 3));
+    }
+
+    // Given: a safe boundary that leaves the retention target outside the range
+    // When: a later follow-up exists as well / Then: the ordinary cut is unchanged
+    #[test]
+    fn existing_safe_boundary_wins_over_the_fallback() {
+        let messages = [
+            text(Role::System, "system"),
+            text(Role::User, "goal"),
+            text(Role::Assistant, "ack"),
+            text(Role::User, "old question"),
+            text(Role::Assistant, &"old answer ".repeat(400)),
+            text(Role::User, "recent question"),
+            text(Role::Assistant, "recent answer"),
+            text(Role::User, "follow-up instruction"),
+        ];
+        let keep = message_tokens(&messages[5])
+            .saturating_add(message_tokens(&messages[6]))
+            .saturating_add(message_tokens(&messages[7]));
+
+        let plan = select_cut(&messages, keep, 1).expect("old turn is compactable");
+
+        assert_eq!((plan.start, plan.end), (2, 5));
     }
 }

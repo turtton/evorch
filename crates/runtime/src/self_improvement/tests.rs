@@ -106,6 +106,8 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("CacheRegression", TransientOrExternal),
         ("ToolArgumentsMalformed", TransientOrExternal),
         ("CompactionFailed", TransientOrExternal),
+        ("CompactionNothingToCompact", Ignored),
+        ("ContextPreflightExhausted", Ignored),
         ("LaneUncollectedCreationSuppressed", HarnessImprovement),
         ("LaneRestoreRetrySuppressed", TransientOrExternal),
         ("ContextCheckpointSaved", Ignored),
