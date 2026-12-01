@@ -198,11 +198,12 @@ named tag), **observed** (seen in a real backend answer for that `client_version
 
 Versions. evorch sends `client_version=0.166.0` and follows tag `rust-v0.166.0`. An
 earlier study observed a catalog for `client_version=0.171.0` (source then read at
-`openai/codex@494c43b0c53d946a7e9ea7226116413fa5b74af5`). That is a different version:
-**no backend answer for 0.166.0 has been observed** for any item below. Both full trees
-`rust-v0.166.0` and `rust-v0.171.0` were read for this record. The bundled catalog
-`crates/providers/fixtures/codex/models_catalog_0166.json` is the `models.json` shipped in
-the CLI, not a backend response.
+`openai/codex@494c43b0c53d946a7e9ea7226116413fa5b74af5`). That is a different version.
+For 0.166.0 one catalog and one refused request were observed on 2026-12-01 (see
+"Observed for 0.166.0" below); no other item below has a 0.166.0 backend answer. Both
+full trees `rust-v0.166.0` and `rust-v0.171.0` were read for this record. The bundled
+catalog `crates/providers/fixtures/codex/models_catalog_0166.json` is the `models.json`
+shipped in the CLI, not a backend response.
 
 | Item | 0.166.0 | 0.171.0 | evorch |
 | --- | --- | --- | --- |
@@ -215,7 +216,19 @@ the CLI, not a backend response.
 | Program choice when Daybreak is off | source: `tui/src/daybreak.rs` `program_for_turn` sends `standard` when the model advertises it, nothing when the list is missing or empty | source: file identical | difference kept on purpose: nothing is sent for off |
 | Account availability | source: `tui/src/daybreak.rs` `availability` (any advertisement is available; empty catalog is unknown; every model with a nonempty list and no advertisement is "not available") | source: identical | the same rule, per program (Blue and Red apart), over the whole catalog before hiding or cutting |
 | Missing or empty metadata | source: Codex sends neither tier nor program | source: same | planned difference, not built yet (no program is sent today and `priority` keeps its current rule): a request that names a program or tier whose support is only unknown will be sent as asked |
-| Catalog values for the account | unverified for 0.166.0 | observed for 0.171.0 only, in the earlier study (not repeated) | the ACCOUNT card reads whatever the backend returns and shows "Unknown" when it says nothing |
+| Catalog values for the account | observed on 2026-12-01 (below) | observed for 0.171.0 only, in the earlier study (not repeated) | the ACCOUNT card reads whatever the backend returns and shows "Unknown" when it says nothing |
+
+#### Observed for 0.166.0
+
+Observed on 2026-12-01 against the subscription backend with `client_version=0.166.0`, one
+ChatGPT-auth profile (`codex-personal`), one catalog `GET` and one Responses `POST`. The raw
+record holds no secret and is not committed.
+
+| What | Observed |
+| --- | --- |
+| `/models` `available_access_programs` | Every model (13 of 13) has both `cyber` and `daybreak_availability`. `daybreak_availability` is `available` or `unavailable_for_model`. `cyber` lists `standard`, `daybreak_blue` or both. No model advertises `daybreak_red`. evorch ignores `daybreak_availability` and reads Blue and Red from `cyber` only. |
+| `gpt-6-luna` with `access_programs: {"cyber": "daybreak_red"}` | HTTP 200, and the SSE stream has one `error` event: `{type: invalid_request_error, code: invalid_access_program, param: access_programs.cyber}`. This is not the 403 `access_program_not_enabled` below. evorch's stream conversion turns it into an internal HTTP 400 and drops `param`. |
+| A real HTTP 403 `access_program_not_enabled` | Not observed. |
 
 ### The 403 `access_program_not_enabled` denial
 
@@ -223,7 +236,7 @@ the CLI, not a backend response.
 | --- | --- |
 | Does 0.166.0 recognise the code? | **No.** Nothing under `codex-rs` handles `access_program_not_enabled`; an HTTP 403 ends as `CodexErr::UnexpectedStatus` (`codex-api/src/api_bridge.rs`). The one mention is the app-server test `app-server/tests/suite/v2/cyber_access_program.rs` (API-key session): status 403, body `{"error":{"type":"invalid_request_error","code":"access_program_not_enabled","message":…}}`. |
 | Does 0.171.0 recognise it? | **Yes**, in two shapes. HTTP: status 403 and a code read from the body at `/detail/code` or `/error/code` (the first found), else from the decoded `x-error-json` response header (`codex-api/src/api_bridge.rs`). Stream: an `error` or `response.failed` event whose code is `access_program_not_enabled` (`codex-api/src/error.rs`, test in `codex-api/src/sse/responses_error_tests.rs`). The 403 test `core/tests/suite/websocket_fallback.rs` uses the body `{"detail":{"code":"access_program_not_enabled"}}` and expects no further retry. |
-| Observed at the subscription backend? | **Unverified in every version.** No real denial was captured; the shapes above come from client source and its tests. |
+| Observed at the subscription backend? | **Unverified in every version.** No real denial with this code was captured; the shapes above come from client source and its tests. The 0.166.0 request observed on 2026-12-01 was refused in a different shape (HTTP 200, stream `invalid_access_program`; see "Observed for 0.166.0"). |
 | What reaches evorch | `ProviderError::Http { status, body }`: the status and the body text only. Response headers are dropped (`http.rs` `map_response_error`), so the `x-error-json` code is not available. A stream failure is flattened (`wire/responses/sse/failure.rs`) to `Http { status: 400, body: "<code>: <message>" }` for every code outside its table, so an in-stream `access_program_not_enabled` has **status 400**, not 403. |
 | What evorch's code extraction reads | `error.code`, a top-level `code`, or the `code: message` prefix (`error.rs` `body_error_code_is`). It does **not** read `detail.code`. |
 
