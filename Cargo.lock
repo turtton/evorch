@@ -8560,6 +8560,7 @@ dependencies = [
  "toml",
  "tools",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "wiremock",
  "workbench-authority",

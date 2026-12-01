@@ -657,7 +657,11 @@ process, and other crates log what they were given, such as an external checker'
 stderr, which can hold credentials): the core's `evorch_core::connection_log`,
 `evorch_core::lifecycle`, and `evorch_core::logging`; the GUI's
 `gui::core_client::connection` and `gui::core_client::disconnect_log`; and
-`workbench_client`. `RUST_LOG` still controls the GUI's stderr, not the files.
+`workbench_client`. For why a client lost its stream the core also saves
+`workbench_host::projection` (`INFO`), and the `WARN` lines of
+`workbench_host::subscriptions`, `event_bus::bus` and
+`evorch_core::backend::endpoint`; no other module of those crates is saved.
+`RUST_LOG` still controls the GUI's stderr, not the files.
 
 - `gui-<pid>.log`: `lost the connection to the core` (a `WARN` with the client's
   `TransportError`, the length of the session, and how often the connection was
@@ -673,6 +677,22 @@ stderr, which can hold credentials): the core's `evorch_core::connection_log`,
   with `elapsed_ms` and `core_stopping`, `connection ended without a result` when
   the handler panicked or was cancelled (same `conn=N`), `connection limit
   reached` when a 64th connection is dropped, and handler panics.
+- `core-<pid>.log`, why a stream ended (`ResyncRequired`): each change of the
+  projection epoch is one `workbench_host::projection` line with `event="epoch_changed"`,
+  the time, `previous_epoch` and `epoch` (the epoch the GUI sees in its cursors),
+  `subscribers`, `snapshots` and `replay_events` dropped, and a `reason`:
+  `BusLagged` or `ApprovalLagged` (`dropped` = events not read), `RefreshFailed` or
+  `BodiesFailed` (`error_code`), `BodiesRewritten`, `Removed` (counts
+  `threads_gone`, `threads_moved`, `runs_gone`, `questions_gone`, `approvals_gone`,
+  `receipts_gone`) or `Explicit`. Every field is always present, with `0` or `none`
+  when it does not apply, and the line holds no subject id, text or error
+  message. A question whose target changed ends only the scopes that stop
+  seeing it (`ResyncRequired: CursorTooOld`): that is `event="scope_revoked"` with
+  `reason="QuestionScopeLost"` and no epoch change, so count epoch changes by
+  `event="epoch_changed"` alone. A slow subscriber
+  (`workbench_host::subscriptions`) and a lagging bus receiver (`event_bus::bus`) log their own `WARN` lines, and a failed
+  republish of the endpoint record logs the `io::ErrorKind`. These lines say what
+  the current core did; they explain no earlier epoch change.
 
 Reconnect pacing: the GUI keeps reconnecting without user input, including after
 connection/start failures, compatibility mismatches and exhausted start budgets.
