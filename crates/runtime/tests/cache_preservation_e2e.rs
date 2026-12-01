@@ -22,6 +22,8 @@ mod lane_cache;
 mod malformed_arguments_cache;
 #[path = "cache_preservation_e2e/meta_result_redaction.rs"]
 mod meta_result_redaction;
+#[path = "cache_preservation_e2e/model_attributes.rs"]
+mod model_attributes_cache;
 mod model_tool_descriptions_cache;
 #[path = "output_attachments_cache/mod.rs"]
 mod output_attachments_cache;
@@ -195,6 +197,8 @@ struct Harness {
     receiver: EventReceiver,
     mock: StreamingMockOpenAi,
     wire: Wire,
+    /// The routed model a Codex harness runs on, to read the run's pins back.
+    fixed_model: Option<Arc<dyn runtime::AgentModel>>,
 }
 
 /// Provider wire exercised through the real routing factory and HTTP client.
@@ -507,16 +511,19 @@ summarizer = "structural"
     let credential_store: Arc<FileCredentialStore> =
         Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
     let env = Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")]));
-    let model_source = match wire {
-        Wire::Codex => ModelSource::Fixed(codex_model_with_cache(
+    let fixed_model = match wire {
+        Wire::Codex => Some(codex_model_with_cache(
             &config,
             &credential_store,
             &bus,
             &mock.codex_base_url(),
             catalog_cache.clone(),
         )),
-        Wire::ChatCompletions | Wire::Responses => ModelSource::Configured,
+        Wire::ChatCompletions | Wire::Responses => None,
     };
+    let model_source = fixed_model
+        .clone()
+        .map_or(ModelSource::Configured, ModelSource::Fixed);
     let runtime = runtime::compose_runtime_with_catalog_cache(
         RuntimeComposition {
             model_catalog_dir: Some(test_support::model_catalog_dir()),
@@ -542,6 +549,7 @@ summarizer = "structural"
         receiver,
         mock,
         wire,
+        fixed_model,
     }
 }
 

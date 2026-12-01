@@ -96,11 +96,22 @@ pub enum WriteMode {
     GatedAfterFirst(Arc<Mutex<std::sync::mpsc::Receiver<()>>>),
 }
 
-/// Responses requests to let through, then to reject with `401 Unauthorized`.
-#[derive(Clone, Copy, Default)]
+/// An HTTP failure the fixture answers a Responses request with instead of a script.
+#[derive(Clone, Debug)]
+pub struct HttpFailure {
+    /// Status code with its reason phrase, e.g. `"503 Service Unavailable"`.
+    pub status: &'static str,
+    /// Extra response headers as `(name, value)`.
+    pub headers: Vec<(String, String)>,
+    pub body: Value,
+}
+
+/// Responses requests to let through, then to reject (`401 Unauthorized` unless `failure` is set).
+#[derive(Clone, Default)]
 struct UnauthorizedPlan {
     skip: usize,
     reject: usize,
+    failure: Option<HttpFailure>,
 }
 
 /// A local OpenAI-compatible fixture serving SSE or JSON from the same scripts.
@@ -286,23 +297,29 @@ impl StreamingMockOpenAi {
                             ),
                         };
                     }
-                    if responses_api && {
+                    let rejection = if responses_api {
                         let mut plan = rejecting.lock().unwrap_or_else(|e| e.into_inner());
                         if plan.skip > 0 {
                             plan.skip -= 1;
-                            false
+                            None
                         } else if plan.reject > 0 {
                             plan.reject -= 1;
-                            true
+                            Some(plan.failure.clone())
                         } else {
-                            false
+                            None
                         }
-                    } {
-                        return write_json(
-                            &mut stream,
-                            "401 Unauthorized",
-                            &json!({"error": {"message": "scripted rejection", "type": "mock_openai"}}),
-                        );
+                    } else {
+                        None
+                    };
+                    if let Some(failure) = rejection {
+                        return match failure {
+                            Some(failure) => write_failure(&mut stream, &failure),
+                            None => write_json(
+                                &mut stream,
+                                "401 Unauthorized",
+                                &json!({"error": {"message": "scripted rejection", "type": "mock_openai"}}),
+                            ),
+                        };
                     }
                     let response = queued.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                     let response = response.map(|response| {
@@ -430,8 +447,22 @@ impl StreamingMockOpenAi {
     /// with `401 Unauthorized`. A rejected request is recorded but consumes no
     /// response script and never reaches the prompt cache.
     pub fn reject_responses_unauthorized(&self, skip: usize, reject: usize) {
-        *self.unauthorized.lock().unwrap_or_else(|e| e.into_inner()) =
-            UnauthorizedPlan { skip, reject };
+        *self.unauthorized.lock().unwrap_or_else(|e| e.into_inner()) = UnauthorizedPlan {
+            skip,
+            reject,
+            failure: None,
+        };
+    }
+
+    /// Lets `skip` more Responses requests through, then answers the next `reject` with
+    /// `failure`. A rejected request is recorded but consumes no response script and never
+    /// reaches the prompt cache.
+    pub fn fail_responses(&self, skip: usize, reject: usize, failure: HttpFailure) {
+        *self.unauthorized.lock().unwrap_or_else(|e| e.into_inner()) = UnauthorizedPlan {
+            skip,
+            reject,
+            failure: Some(failure),
+        };
     }
 
     /// Answers every following `POST …/oauth/token` (a Codex token refresh against an
@@ -555,6 +586,19 @@ fn write_sse(stream: &mut TcpStream, frames: &[String], mode: WriteMode) -> io::
         }
     }
     Ok(())
+}
+
+fn write_failure(stream: &mut TcpStream, failure: &HttpFailure) -> io::Result<()> {
+    let body = failure.body.to_string();
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        failure.status,
+        body.len()
+    );
+    for (name, value) in &failure.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    write!(stream, "{head}\r\n{body}")
 }
 
 fn write_json(stream: &mut TcpStream, status: &str, body: &Value) -> io::Result<()> {
