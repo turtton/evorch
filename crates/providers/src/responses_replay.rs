@@ -204,6 +204,9 @@ mod tests {
         b.service_tier = None;
         variants.push(b);
         let mut b = a.clone();
+        b.access_program = Some(DaybreakProgram::Blue);
+        variants.push(b);
+        let mut b = a.clone();
         b.endpoint_fingerprint.push('2');
         variants.push(b);
         let mut b = a.clone();
@@ -231,5 +234,54 @@ mod tests {
                 .get("responses_replay")
                 .is_none()
         );
+    }
+
+    // A scope saved by a build without Daybreak has no `access_program`. It reads as Off and
+    // compares equal to the scope the current build resolves for the same standard request, so
+    // an update alone does not change the scope; asking for Blue does.
+    #[test]
+    fn a_scope_saved_before_daybreak_reads_as_off_and_only_a_program_changes_it() {
+        let request: ChatRequest =
+            serde_json::from_value(json!({"model":"m","messages":[]})).unwrap();
+        let account = ResponsesAccount::Codex {
+            identity: "account-A".into(),
+        };
+        let current = ResolvedResponsesScope::resolve(
+            &request,
+            ResponsesDialect::Codex,
+            Some("work"),
+            "https://example.test/responses",
+            account,
+        );
+        let mut saved = serde_json::to_value(&current).unwrap();
+        assert!(
+            saved
+                .as_object_mut()
+                .unwrap()
+                .remove("access_program")
+                .is_none(),
+            "an Off scope writes no program, as the older build did"
+        );
+        let restored: ResolvedResponsesScope = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored, current);
+        assert_eq!(restored.access_program, None);
+
+        let mut blue = request.clone();
+        blue.access_program = Some(DaybreakProgram::Blue);
+        blue.responses_replay = Some(ResponsesReplayContext {
+            route_model: "m".into(),
+            speed: ResponsesSpeed::Standard,
+            expected_scope: Some(restored.clone()),
+        });
+        assert!(matches!(
+            validate_request_scope(
+                &blue,
+                &ResolvedResponsesScope {
+                    access_program: Some(DaybreakProgram::Blue),
+                    ..restored
+                }
+            ),
+            Err(ProviderError::ResponsesScopeChanged { .. })
+        ));
     }
 }

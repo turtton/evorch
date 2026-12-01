@@ -476,4 +476,40 @@ mod tests {
         frozen.start -= 1; // Middle of an encoded character.
         assert!(frozen.validate(&messages).is_err());
     }
+
+    // A restore snapshot written before the attributes existed holds every member as the
+    // two-element `[profile, model]`. A build update must not turn those members into
+    // something else: it reads them as standard/off, and the same System text is applied.
+    #[test]
+    fn a_snapshot_with_two_element_member_keys_reads_as_standard_off_and_applies_the_same_text() {
+        let source = selection(route("claude-opus-4-6"));
+        let mut table = table("GPT text".into());
+        table.members = vec![(
+            route("gpt-6.2-sol").member_key(),
+            Selection {
+                family: "gpt".into(),
+                preset: None,
+            },
+        )];
+        let (frozen, initial) =
+            FrozenModelSystem::assemble(table, &source, "role", "fixed").unwrap();
+        let mut legacy = serde_json::to_value(&frozen).unwrap();
+        legacy["applied"] = serde_json::json!(["profile", "claude-opus-4-6"]);
+        legacy["table"]["members"][0][0] = serde_json::json!(["profile", "gpt-6.2-sol"]);
+        let restored: FrozenModelSystem = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored, frozen);
+        let mut messages = vec![message(initial)];
+        restored.validate(&messages).unwrap();
+        let mut restored = restored;
+        restored
+            .apply(&mut messages, route("gpt-6.2-sol").member_key())
+            .unwrap();
+        assert!(system_text(&messages).unwrap().contains("GPT text"));
+        let encoded = serde_json::to_value(&restored).unwrap();
+        assert_eq!(
+            encoded["applied"],
+            serde_json::json!({"profile": "profile", "model": "gpt-6.2-sol"}),
+            "a rewritten snapshot uses the current form"
+        );
+    }
 }

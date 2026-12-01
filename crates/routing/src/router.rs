@@ -1038,4 +1038,39 @@ mod tests {
             Err(RoutingError::NoAvailableCandidate("summary".into()))
         );
     }
+
+    // Given: a member key saved by a build that had no attributes (`[profile, model]`) and the
+    // current object form / When: read / Then: the old form is standard/off, an attributed key
+    // keeps them, and keys that differ only by an attribute are different members
+    #[test]
+    fn member_keys_read_the_two_element_form_and_keep_attributes_apart() {
+        use super::{MemberKey, member_key};
+        let standard = member_key("codex", "gpt", Default::default());
+        let blue = member_key(
+            "codex",
+            "gpt",
+            config::ModelAttributes::new(
+                config::ModelSpeed::Standard,
+                config::DaybreakAccess::Blue,
+            ),
+        );
+        let fast = member_key(
+            "codex",
+            "gpt",
+            config::ModelAttributes::new(config::ModelSpeed::Fast, config::DaybreakAccess::Off),
+        );
+
+        let legacy: MemberKey = serde_json::from_str(r#"["codex","gpt"]"#).unwrap();
+        assert_eq!(legacy, standard);
+        for key in [&standard, &blue, &fast] {
+            let again: MemberKey =
+                serde_json::from_str(&serde_json::to_string(key).unwrap()).unwrap();
+            assert_eq!(&again, key);
+        }
+        assert_ne!(blue, standard);
+        assert_ne!(fast, standard);
+        assert_ne!(fast, blue);
+        assert!(serde_json::from_str::<MemberKey>(r#"["codex"]"#).is_err());
+        assert!(serde_json::from_str::<MemberKey>(r#"["codex","gpt","fast"]"#).is_err());
+    }
 }
