@@ -1152,13 +1152,11 @@ mod body_tests {
     fn a_stored_body_always_passes_the_wire_rules_and_keeps_its_paragraphs() {
         assert_eq!(MAX_BODY_BYTES, stored::PULL_REQUEST_BODY_MAX_BYTES);
         let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
-        let hostile = format!(
-            "# Title\r\n\r\nnul\u{0} bel\u{7} del\u{7f} c1\u{85} esc\u{1b} bidi\u{202e} zw\u{200b}\r\n\r\n\
-             - a\r\n\t- b\r\n"
-        );
+        let hostile = "# Title\r\n\r\nnul\u{0} bel\u{7} del\u{7f} c1\u{85} esc\u{1b} bidi\u{202e} zw\u{200b}\r\n\r\n\
+             - a\r\n\t- b\r\n";
         let windows_secret = format!("key {token}\r\n\r\nafter");
         for raw in [
-            hostile.as_str(),
+            hostile,
             windows_secret.as_str(),
             "plain\r\n\r\ntext\r\n",
             &"長".repeat(10_000),
