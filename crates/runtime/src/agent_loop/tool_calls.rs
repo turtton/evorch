@@ -735,6 +735,15 @@ impl BatchCall {
                 .get("background")
                 .is_none_or(|value| value == &Value::Bool(false))
     }
+
+    fn pending_agent_delivery(&self) -> Option<&str> {
+        (matches!(self.ready, ReadyCall::Local)
+            && matches!(
+                self.name.as_str(),
+                "send" | "send_message" | "answer_subagent_question"
+            ))
+        .then_some(self.name.as_str())
+    }
 }
 
 impl LoopState {
@@ -1461,9 +1470,27 @@ impl LoopState {
                     } else if let Err(error) = self.policy.authorize(&name) {
                         ToolResult::error(error.to_string())
                     } else if is_meta_op(&name) {
-                        let progress_input = reports_progress.then(|| input.clone());
+                        // A meta wait holds the loop; the peer may need this
+                        // segment's pending delivery before it can wake the wait.
+                        // Reject the wait rather than moving the delivery earlier.
+                        let pending_delivery = if name == "wait" {
+                            calls.iter().find_map(BatchCall::pending_agent_delivery)
+                        } else {
+                            None
+                        };
+                        let progress_input =
+                            (reports_progress && pending_delivery.is_none()).then(|| input.clone());
                         self.meta_call_id = Some(id.clone());
-                        let dispatch = meta::dispatch(self, &name, input).await;
+                        let dispatch = if let Some(delivery) = pending_delivery {
+                            // Refused waits never ran. Do not let them trip the
+                            // stalled-wait guard before the delivery can run.
+                            self.identical_calls.end_stalled();
+                            meta::error(format!(
+                                "Cannot wait before {delivery} in the same tool batch. Call {delivery} before wait, or call wait in a later turn."
+                            ))
+                        } else {
+                            meta::dispatch(self, &name, input).await
+                        };
                         if self.clean_retired {
                             return false;
                         }
