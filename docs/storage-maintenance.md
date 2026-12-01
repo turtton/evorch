@@ -11,7 +11,7 @@
 
 - `evorch maintenance backfill-events` は、既存イベントの `subkind` / `run_id` 列だけを埋める軽量コマンド。GUI/runtime の稼働中にも使用できる。DB の物理サイズ縮小や delta の集約は行わない。
 - `evorch maintenance compact-events` は、既定で読み取り専用 preview。実際の変換には `--apply` が必要。preview と apply の両方で、対象 DB を使うすべての GUI/runtime/reader を停止する。
-- `evorch maintenance vacuum` は、旧 DB の `auto_vacuum` を INCREMENTAL に一度だけ切り替える軽量コマンド（[auto_vacuum の一回限りの移行](#auto_vacuum-の一回限りの移行)）。イベントの変換は行わない。
+- `evorch maintenance vacuum` は、旧 DB の `auto_vacuum` を INCREMENTAL に一度だけ切り替える軽量コマンド（[auto_vacuum の一回限りの移行](#auto_vacuum-の一回限りの移行)）。イベントの変換は行わない。**`auto_vacuum=NONE`（`evorch inspect storage --physical` の `auto_vacuum` が 0）の DB を縮小するときは、このコマンドを使う**（切替の full VACUUM で空きページがファイルから除かれる）。既に INCREMENTAL（2）の DB には何もしないので、[停止中の手動 full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) を使う。
 - `evorch maintenance convert-bodies` は、schema 33〜43 の旧形式 DB を一度だけ現行形式（schema 46）へ変換する。既定は読み取り専用 preview で、`--apply` で変換する。変換が済むまで、旧形式の DB は他のコマンドでも GUI でも開けない（[convert-bodies による変換](#convert-bodies-による変換)）。
 - いずれも runtime やモデル呼び出しを開始せず、暗黙の schema migration は行わない（`convert-bodies` だけが、変換の一部として migration を明示的に適用する）。compact・backfill・`strip-task-progress-cursor` は、現行の形式（schema 44。会話は `run_messages`、provenance は `run_message_provenance`、events の大きな本文は token）の DB だけを受け付ける。それより古い形式の DB は `ConversionRequired` で拒否し、何も変更しない（`vacuum` はファイルの再構築だけで会話を解釈しないため対象外）。旧形式の DB は、すべての GUI/runtime を停止したうえで、[`evorch maintenance convert-bodies`](#convert-bodies-による変換) で変換する。
 
@@ -104,7 +104,8 @@ vacuum の予算・閾値は変更していない。
 ### 既に INCREMENTAL の DB を停止中に full VACUUM する
 
 「evorch maintenance vacuum」は既に INCREMENTAL なら何もしないので、**full VACUUM の代用ではない**。
-必要な場合だけ以下を手動で行う。
+必要な場合だけ以下を手動で行う。build を更新するときは、新しい build を一度起動して正常終了した後に行う
+（理由は [migration との順序](#migration-との順序)と同じ）。
 
 1. 全 core・GUI・reader と自動再起動を停止する。他プロセスが DB を開かないことを確認する。
 2. DB、バックアップ先、SQLite temp 領域（SQLITE_TMPDIR / TMPDIR）の空き容量を確認する。
@@ -139,7 +140,8 @@ sqlite3 -bail "$DB" 'PRAGMA integrity_check; PRAGMA auto_vacuum;'
 | --- | --- | --- |
 | 容量の調査（読み取り専用。稼働中も可） | `evorch inspect [--db <path>] storage [--physical] [--top <n>]` | [容量の確認](#容量の確認evorch-inspect-storage) |
 | 旧形式 DB の変換（停止中のみ） | `evorch maintenance convert-bodies [--apply] [--backup <new-path>] [--event-batch-rows <1..100000>]` | [convert-bodies](#convert-bodies-による変換) |
-| `auto_vacuum` の一回限りの切替（停止中のみ） | `evorch maintenance vacuum [--apply] [--backup <new-path>]` | [auto_vacuum](#auto_vacuum-の一回限りの移行) |
+| `auto_vacuum` の一回限りの切替。**`auto_vacuum=NONE` の DB の縮小もこれ**（停止中のみ） | `evorch maintenance vacuum [--apply] [--backup <new-path>]` | [auto_vacuum](#auto_vacuum-の一回限りの移行) |
+| `auto_vacuum=INCREMENTAL` の DB の full VACUUM（停止中のみ） | 専用コマンドなし（`sqlite3` で手動） | [停止中に full VACUUM](#既に-incremental-の-db-を停止中に-full-vacuum-する) |
 | events の縮小（停止中のみ） | `evorch maintenance compact-events …` | [オフライン縮小](#オフライン縮小preview--必須バックアップ--apply) |
 | archive を妨げる未回答質問と open lane の一回限りの整理（停止中のみ） | `evorch maintenance cleanup-archive-blockers [--config-dir <dir>] [--db <path>]`（preview）／`… --apply --plan <preview.json> --backup <path>` | [archive を妨げるものの整理](#archive-を妨げるものの整理cleanup-archive-blockers) |
 | アーカイブ済みスレッドの期限削除 | 設定 `[storage.thread_retention] archived_delete_after_days`（既定 7、0 で新規の確定を無効化） | [runtime](#スレッドの期限削除runtime起動フェーズ束縛回収)、[GUI](#スレッドの期限削除gui起動表示採番) |
@@ -273,9 +275,22 @@ JSON の `converted` / `reattributed`（run 帰属のなかった Orchestrator �
 
 新規 DB は `auto_vacuum=INCREMENTAL`（2）で作られ、稼働中の writer が削除後の空きページを少しずつファイルシステムへ返す。それ以前に作られた DB は `auto_vacuum=NONE`（0）のままで、行を削除してもページは DB 内で再利用されるだけでファイルは縮まない。SQLite はモードの変更を full VACUUM でしか反映できないため、起動時には自動で行わない。通常起動は、NONE の DB を開くと警告ログを 1 プロセスにつき 1 回出し、この手順を案内する。
 
-`compact-events --apply` は VACUUM の直前に INCREMENTAL を設定するため、実行すれば移行も完了する（JSON の `auto_vacuum_before` / `auto_vacuum_after`）。すでに compact 済みの DB など、イベント変換が不要な場合は `vacuum` を使う。
+`compact-events --apply` は VACUUM の直前に INCREMENTAL を設定するため、実行すれば移行も完了する（JSON の `auto_vacuum_before` / `auto_vacuum_after`）。すでに compact 済みの DB など、イベント変換が不要な場合は `vacuum` を使う。NONE の DB を縮小する手段も、この 2 つのどちらかになる。
 
-1. すべての evorch GUI/runtime と reader を停止する。前提は compact-events と同じ（既存の `.maintenance-lock`、schema が現行以下）。さらに、非空の `-wal` が残っている DB は preview でも apply でも拒否する（異常終了後など）。WAL の内容次第で判定が変わりうる一方、SQLite の復旧はバックアップ前に DB 本体を書き換えるため。evorch を一度起動して正常終了し、WAL を checkpoint してから再実行する。
+### migration との順序
+
+保守コマンドは migration を適用しない。新しい build の migration（例: v88 の `conversation_fts` 削除）と、起動時の inactive resume intent の解放（provider messages と compaction のコピー）は、その build の**起動時**に行われる。これらが空けたページは、NONE の DB では再利用されるだけでファイルは縮まない。先に `vacuum` を実行して INCREMENTAL にした場合は、後から空いたページは稼働中の incremental vacuum（既定 60 秒ごとに最大 256 ページ）で少しずつ返る。build の更新と同時に縮小するなら、次の順にする。
+
+1. 旧 core を停止する。
+2. 新しい build を一度起動して（migration が適用される）、正常終了する。
+3. 新しい build の `evorch maintenance vacuum` を実行する。
+4. 新しい build で通常どおり起動する。
+
+`vacuum` は、DB の `user_version` が実行するバイナリの最新 schema 以下でないと `unsupported maintenance schema` で拒否する。新しい schema の build で開いた DB には、それより古い build の `vacuum` は使えない。`evorch` は、実体と同じディレクトリにある `evorch-offline` を実行する（`PATH` は探さない）。そのため、使う `evorch` の実体と同じ build の `evorch-offline` が、同じディレクトリに必要になる。
+
+### 移行の手順
+
+1. すべての evorch GUI/runtime と reader を停止する。前提は compact-events と同じ（preview には既存の `.maintenance-lock` が必要。schema は上記のとおり、実行するバイナリの最新以下）。さらに、非空の `-wal` が残っている DB は preview でも apply でも拒否する（異常終了後など）。WAL の内容次第で判定が変わりうる一方、SQLite の復旧はバックアップ前に DB 本体を書き換えるため。evorch を一度起動して正常終了し、WAL を checkpoint してから再実行する。
 2. preview（既定、読み取り専用）で現在のモードと必要な空き容量を確認する。
 
    ```sh
@@ -283,7 +298,7 @@ JSON の `converted` / `reattributed`（run 帰属のなかった Orchestrator �
    ```
 
    `auto_vacuum_before` が 0（または 1）なら移行できる。2 なら `already_incremental: true` で、何も行わない。モードの判定は読み取り専用接続だけで行い、preview と、mode=2 に対する `--apply` は DB 本体・`-wal`・`-shm` を作成・変更・削除しない（writable 接続とバックアップは、移行が必要な場合だけ）。
-3. DB とバックアップ先に `required_free_space_bytes`（compact-events と同じ、元 DB・論理ページ・sidecar の最大値の 4 倍）の空きを用意する。SQLite の VACUUM は一時ファイルを SQLite の temp ディレクトリ（`TMPDIR` など）にも作るため、DB と別 volume の temp が小さい場合は `TMPDIR` を空きのある場所に向ける。
+3. DB とバックアップ先に `required_free_space_bytes`（compact-events と同じ、元 DB・論理ページ・sidecar の最大値の 4 倍）の空きを用意する。apply は、DB の volume とバックアップ先の volume をそれぞれこの値で検査し、バックアップの作成後に DB の volume を半分の値（2 倍）で再検査する。SQLite の VACUUM は一時ファイルを SQLite の temp ディレクトリ（`SQLITE_TMPDIR`、`TMPDIR`、`/var/tmp` の順）にも作る。この領域はコマンドが検査しない。DB と別 volume の temp が小さい場合は、`SQLITE_TMPDIR` を空きのある場所に向ける。
 4. apply する。
 
    ```sh
