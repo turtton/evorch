@@ -588,6 +588,123 @@ fn adopt_good_seal(
 }
 
 #[test]
+fn cold_tool_boundary_requires_its_adopted_seal_and_consumes_once_without_planned_ready() {
+    let db = Database::open_in_memory().unwrap();
+    let id = "cold-boundary";
+    let run = "run";
+    let incarnation = "old";
+    seed(&db, run);
+    let tx = apply(
+        &db,
+        &create_clean(&db, id, 1),
+        RestartMutation::BeginCleanCapture {
+            expected: vec![expected(run)],
+            inventory: Inventory {
+                members: vec![run.into()],
+                ..inventory()
+            },
+        },
+    );
+    let old_catalog = vec![json!({"name":"read","schema":1}), json!({"name":"shell"})];
+    let mut new_catalog = old_catalog.clone();
+    new_catalog[0]["schema"] = json!(2);
+    let snapshot = |catalog: Vec<serde_json::Value>| tools::ToolSnapshot {
+        effective: catalog.clone(),
+        builtins: catalog,
+        stable_context: "unchanged".into(),
+    };
+    let old = snapshot(old_catalog);
+    let tx = apply(
+        &db,
+        &tx,
+        RestartMutation::CaptureTools {
+            run_id: run.into(),
+            incarnation: incarnation.into(),
+            snapshot: old.clone(),
+        },
+    );
+    let tx = apply(&db, &tx, RestartMutation::SaveComponent(component(run)));
+    let tx = apply(&db, &tx, RestartMutation::Commit);
+    let sealed = seal_with(&db, &tx, authority(), true).unwrap();
+    let digest = header(&db, id).authority.unwrap().seal_digest.unwrap();
+    let successor = boot(&db, "config", 2);
+    let consume = |boot, seal_digest, incarnation: &str| RestartMutation::ConsumeColdTools {
+        run_id: run.into(),
+        incarnation: incarnation.into(),
+        boot,
+        seal_revision: sealed.revision,
+        seal_digest,
+    };
+    assert!(
+        write(
+            &db,
+            id,
+            Some(sealed.revision),
+            consume(successor.clone(), digest.clone(), incarnation),
+            false
+        )
+        .is_err()
+    );
+    let tx = apply(
+        &db,
+        &sealed,
+        RestartMutation::AdoptCleanStop {
+            seal_digest: digest.clone(),
+            boot: successor.clone(),
+        },
+    );
+    let evidence = tools::RestartToolsEvidence::compare(
+        run.into(),
+        incarnation.into(),
+        tx.metadata.old_build.clone(),
+        tx.adopted_build.clone().unwrap(),
+        old,
+        snapshot(new_catalog),
+    )
+    .unwrap();
+    let tx = apply(&db, &tx, RestartMutation::Tools(Box::new(evidence)));
+    for wrong in [
+        RestartMutation::ConsumeTools {
+            run_id: run.into(),
+            incarnation: incarnation.into(),
+        },
+        consume(boot(&db, "config", 3), digest.clone(), incarnation),
+        consume(successor.clone(), "other seal".into(), incarnation),
+        consume(successor.clone(), digest.clone(), "other incarnation"),
+    ] {
+        assert!(write(&db, id, Some(tx.revision), wrong, false).is_err());
+    }
+    assert!(
+        !db.restart_tools_evidence(id, run, incarnation)
+            .unwrap()
+            .unwrap()
+            .1
+    );
+    let tx = apply(
+        &db,
+        &tx,
+        consume(successor.clone(), digest.clone(), incarnation),
+    );
+    assert_eq!(tx.ready_at_ms, None);
+    assert!(
+        db.restart_tools_evidence(id, run, incarnation)
+            .unwrap()
+            .unwrap()
+            .1
+    );
+    assert!(
+        write(
+            &db,
+            id,
+            Some(tx.revision),
+            consume(successor, digest, incarnation),
+            false
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn clean_seal_requires_and_binds_old_provider_tools() {
     for damage in ["missing", "before_seal", "after_seal"] {
         let db = Database::open_in_memory().unwrap();

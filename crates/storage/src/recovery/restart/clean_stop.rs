@@ -648,41 +648,8 @@ impl crate::Database {
         completed: bool,
     ) -> Result<RestartTransaction, StorageError> {
         let read = self.conn.unchecked_transaction()?;
-        boot.validate_leases(&read)?;
-        let b = boot.identity();
-        let db = validate_db(&read, b.storage_version)?;
         let tx = load(&read, seal.id())?.ok_or_else(|| invalid("adopted clean stop missing"))?;
-        require_clean(&tx)?;
-        let header = format::restart_header(&read, seal.id())?
-            .and_then(|header| header.authority)
-            .ok_or_else(|| invalid("adopted clean stop authority missing"))?;
-        if db != b.db_identity
-            || tx.metadata.config_identity != b.config_identity
-            || tx.metadata.handoff_version != b.handoff_version
-            || tx.metadata.snapshot_version != b.snapshot_version
-            || tx.metadata.storage_version != b.storage_version
-            || tx.metadata.old_epoch == b.epoch
-            || tx.adopted_epoch != Some(b.epoch)
-            || tx.adopted_build.as_deref() != Some(b.build.as_str())
-            || header.db_identity != b.db_identity
-            || header.seal_revision != Some(seal.revision())
-            || header.seal_digest.as_deref() != Some(seal.digest())
-            || header.adopted_epoch != Some(b.epoch)
-            || header.adopted_build.as_deref() != Some(b.build.as_str())
-            || tx.revision <= seal.revision()
-            || !(tx.phase == RestartPhase::Adopted
-                || completed && tx.phase == RestartPhase::Completed)
-        {
-            return Err(invalid("adopted clean stop proof mismatch"));
-        }
-        let capture = tx
-            .manifest_digest
-            .as_deref()
-            .ok_or_else(|| invalid("adopted clean stop capture missing"))?;
-        let inventory = complete_capture(&read, &tx, capture)?;
-        if seal_digest(&tx, &db, &inventory, seal.revision())? != seal.digest() {
-            return Err(invalid("adopted clean stop immutable seal changed"));
-        }
+        validate_adopted(&read, &tx, boot, seal.revision(), seal.digest(), completed)?;
         read.commit()?;
         Ok(tx)
     }
@@ -701,6 +668,52 @@ impl crate::Database {
         }
         super::super::load_for_restart(&self.conn, manifest)
     }
+}
+
+/// Recheck the boot and seal inside the mutation so a stale read cannot
+/// authorize a tool boundary after the adopted transaction has changed.
+pub(super) fn validate_adopted(
+    conn: &Connection,
+    tx: &RestartTransaction,
+    boot: &ColdBoot,
+    revision: u64,
+    digest: &str,
+    completed: bool,
+) -> Result<(), StorageError> {
+    boot.validate_leases(conn)?;
+    let b = boot.identity();
+    let db = validate_db(conn, b.storage_version)?;
+    require_clean(tx)?;
+    let header = format::restart_header(conn, &tx.metadata.restart_id)?
+        .and_then(|header| header.authority)
+        .ok_or_else(|| invalid("adopted clean stop authority missing"))?;
+    if db != b.db_identity
+        || tx.metadata.config_identity != b.config_identity
+        || tx.metadata.handoff_version != b.handoff_version
+        || tx.metadata.snapshot_version != b.snapshot_version
+        || tx.metadata.storage_version != b.storage_version
+        || tx.metadata.old_epoch == b.epoch
+        || tx.adopted_epoch != Some(b.epoch)
+        || tx.adopted_build.as_deref() != Some(b.build.as_str())
+        || header.db_identity != b.db_identity
+        || header.seal_revision != Some(revision)
+        || header.seal_digest.as_deref() != Some(digest)
+        || header.adopted_epoch != Some(b.epoch)
+        || header.adopted_build.as_deref() != Some(b.build.as_str())
+        || tx.revision <= revision
+        || !(tx.phase == RestartPhase::Adopted || completed && tx.phase == RestartPhase::Completed)
+    {
+        return Err(invalid("adopted clean stop proof mismatch"));
+    }
+    let capture = tx
+        .manifest_digest
+        .as_deref()
+        .ok_or_else(|| invalid("adopted clean stop capture missing"))?;
+    let inventory = complete_capture(conn, tx, capture)?;
+    if seal_digest(tx, &db, &inventory, revision)? != digest {
+        return Err(invalid("adopted clean stop immutable seal changed"));
+    }
+    Ok(())
 }
 
 enum Examined {
