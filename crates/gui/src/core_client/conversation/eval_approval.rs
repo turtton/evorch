@@ -68,9 +68,23 @@ struct Parsed {
     overview: Option<Overview>,
 }
 
-fn parse(input: &str) -> Option<Parsed> {
+/// The request's text scrolls within this height, so the overview above it and the
+/// Approve button below it stay in sight together.
+const SUMMARY_MAX_HEIGHT: f32 = 100.0;
+
+/// What the estimate leaves out, as the request's own cost section says.
+const BILLED_SEPARATELY: &str = "Replays only: the simulated user and the judge are billed \
+separately, outside this figure (see Cost and limits below)";
+
+/// The Evaluator request of `input`, when the approval is of the Evaluator tool it
+/// names. Another tool's arguments can carry the same fields, so the shape alone
+/// never decides: that input stays raw.
+fn parse(tool_name: &str, input: &str) -> Option<Parsed> {
+    if !reads_input_unasked(tool_name) {
+        return None;
+    }
     let input: Input = serde_json::from_str(input).ok()?;
-    if !reads_input_unasked(&input.kind) {
+    if input.kind != tool_name {
         return None;
     }
     let overview = (input.kind == "eval_start")
@@ -83,16 +97,22 @@ fn parse(input: &str) -> Option<Parsed> {
     })
 }
 
-/// Draws `input` as an Evaluator request; false when it is not one, so the
-/// caller draws it raw.
-pub(super) fn show(ui: &mut Ui, input: &str) -> bool {
-    let Some(parsed) = parse(input) else {
+/// Draws `input` as the Evaluator request of an approval of `tool_name`; false when
+/// it is not one, so the caller draws it raw.
+pub(super) fn show(ui: &mut Ui, tool_name: &str, input: &str) -> bool {
+    let Some(parsed) = parse(tool_name, input) else {
         return false;
     };
     if let Some(overview) = &parsed.overview {
         overview_panel(ui, overview);
     }
-    full_input(ui, &parsed.summary);
+    // The minimum keeps the height when the transcript's own viewport ends just below.
+    egui::ScrollArea::vertical()
+        .id_salt("request-text")
+        .max_height(SUMMARY_MAX_HEIGHT)
+        .min_scrolled_height(SUMMARY_MAX_HEIGHT)
+        .auto_shrink([false, true])
+        .show(ui, |ui| full_input(ui, &parsed.summary));
     egui::CollapsingHeader::new("Raw input")
         .id_salt("raw-input")
         .show(ui, |ui| full_input(ui, input));
@@ -126,10 +146,11 @@ fn overview_panel(ui: &mut Ui, overview: &Overview) {
                         .size(FONT_H3),
                 );
                 ui.label(muted(format!(
-                    "{} replays, baseline and candidate",
+                    "for {} replays, baseline and candidate",
                     overview.replays
                 )));
             });
+            wrapped(ui, muted(BILLED_SEPARATELY));
             ui.add_space(SP_2);
             ui.label(RichText::new("Samples").strong());
             for sample in &overview.samples {
@@ -232,7 +253,7 @@ mod tests {
     // When: parsed / Then: the overview and the summary text are both read
     #[test]
     fn an_evaluation_start_reads_its_overview_and_summary() {
-        let parsed = parse(&start_input(overview())).unwrap();
+        let parsed = parse("eval_start", &start_input(overview())).unwrap();
         assert_eq!(
             parsed.summary,
             "Start an evaluation.\nEstimated total: $8.0000"
@@ -248,11 +269,11 @@ mod tests {
     #[test]
     fn an_unknown_overview_leaves_the_summary() {
         for overview in [json!(null), json!({"estimated_total": 8})] {
-            let parsed = parse(&start_input(overview)).unwrap();
+            let parsed = parse("eval_start", &start_input(overview)).unwrap();
             assert_eq!(parsed.overview, None);
         }
         let without = json!({"kind": "eval_start", "summary": "Start an evaluation."}).to_string();
-        assert_eq!(parse(&without).unwrap().overview, None);
+        assert_eq!(parse("eval_start", &without).unwrap().overview, None);
     }
 
     // Given: an eval_apply_config input carrying an overview-shaped field
@@ -262,7 +283,7 @@ mod tests {
         let input =
             json!({"kind": "eval_apply_config", "summary": "Apply.\n+x", "overview": overview()})
                 .to_string();
-        let parsed = parse(&input).unwrap();
+        let parsed = parse("eval_apply_config", &input).unwrap();
         assert_eq!(parsed.summary, "Apply.\n+x");
         assert_eq!(parsed.overview, None);
     }
@@ -277,7 +298,18 @@ mod tests {
             json!({"kind": "eval_start", "summary": 3}).to_string(),
             "{\"kind\":\"eval_start\",\"summ".to_owned(),
         ] {
-            assert_eq!(parse(&input), None, "{input}");
+            assert_eq!(parse("eval_start", &input), None, "{input}");
+        }
+    }
+
+    // Given: an Evaluator-shaped input under an approval of another tool, such as an MCP
+    //        tool whose arguments the agent chose, or of the other Evaluator tool
+    // When: parsed / Then: none is taken, so the tool's real arguments are drawn raw
+    #[test]
+    fn the_shape_alone_does_not_make_an_evaluator_request() {
+        let start = start_input(overview());
+        for tool in ["mcp__notes__write", "shell", "eval_apply_config"] {
+            assert_eq!(parse(tool, &start), None, "{tool}");
         }
     }
 }

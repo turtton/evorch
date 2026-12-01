@@ -1073,23 +1073,9 @@ fn set_composing_fixture(shared: &mut Shared) {
     );
 }
 
-/// What the Evaluator writes above the overlays of a one-sample evaluation.
-const EVAL_START_SUMMARY: &str = "Start an evaluation of a candidate configuration (ADR 0036).
-
-Target sample thr-1: ログイン後のリダイレクトが next を無視する
-  2 × baseline and candidate = 4 replays; original $0.4800 → estimated $1.9200
-  pinned: sample 3f9a2c41d0be, inputs 9c01e7aa52f3
-
-Estimated total: $1.9200
-
-Roles the candidate changes:
-  worker: codex/gpt-5.2 → codex/gpt-5.3-codex
-Roles the changes can reach: worker
-
-Candidate overlay:
-[agents.worker]
-profile = \"codex\"
-model = \"gpt-5.3-codex\"";
+/// What the Evaluator writes for a one-sample evaluation, at its full length: the card
+/// must keep its overview and its Approve button in sight with all of it.
+const EVAL_START_SUMMARY: &str = include_str!("eval-start-summary.txt");
 
 /// thr-1 waits on an `eval_start` approval whose whole input has been read, instead of the
 /// attention scenario's shell approval and question.

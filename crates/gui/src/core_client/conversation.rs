@@ -101,8 +101,9 @@ pub struct ConversationPane {
     navigation: Option<Navigation>,
     /// The message bodies asked of the projection numbered `projection`.
     requested_bodies: BTreeSet<String>,
-    /// The approvals whose whole input was asked for without the Show full input
-    /// button; each is asked once, and a failed read leaves the button.
+    /// The approvals of the projection numbered `projection` whose whole input was asked
+    /// for without the Show full input button; each is asked once, and a failed read
+    /// leaves the button.
     approval_reads: BTreeSet<String>,
     projection: u64,
     /// The selected thread's side question is still being answered, as of the last frame.
@@ -202,12 +203,13 @@ impl ConversationPane {
         });
     }
 
-    /// A new projection (a reconnect or resync) holds none of the bodies read before,
-    /// so its messages ask for them again.
+    /// A new projection (a reconnect or resync) holds none of the bodies or approval inputs
+    /// read before, so its messages and approvals ask for them again.
     pub(super) fn follow_projection(&mut self, projection: u64) {
         if self.projection != projection {
             self.projection = projection;
             self.requested_bodies.clear();
+            self.approval_reads.clear();
         }
     }
 }
@@ -1029,7 +1031,7 @@ fn approval_card(
             ui.add(egui::Label::new(RichText::new(&approval.tool_name).strong()).wrap());
             match input {
                 Some(input) => {
-                    if !eval_approval::show(ui, input) {
+                    if !eval_approval::show(ui, &approval.tool_name, input) {
                         full_input(ui, input);
                     }
                 }

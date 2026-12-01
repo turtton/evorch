@@ -1,0 +1,27 @@
+Start an evaluation of a candidate configuration (ADR 0036).
+
+Target sample thr-1: ログイン後のリダイレクトが next を無視する
+  2 × baseline and candidate = 4 replays; original $0.4800 → estimated $1.9200
+  pinned: sample 3f9a2c41d0be, inputs 9c01e7aa52f3
+
+Estimated total: $1.9200
+This is an estimate: each thread's original cost, repriced at current prices, times its replays (repeat × baseline and candidate); the simulated user's and the judge's requests are not included, and a replay can cost more or less than the original.
+
+Cost and limits:
+Runs: 4 replays (1 threads × baseline and candidate × repeat), each replaying the whole thread with a simulated user, then 2 judged pairs.
+Models the agents run on: codex/gpt-5.2, codex/gpt-5.3-codex
+Budget per replay, over its whole delegation tree: 5000000 tokens, 500 tool calls, 20 user turns, 3600 s.
+That token budget priced at the dearest of those models ($14.00/M tokens): up to $70.00 per replay, $280.00 for all 4 replays. It is a conversion of the budget, not a spending limit: the budget is checked after requests complete, so a request in flight or parallel sub-runs can pass it, and the rate is the highest price per token, not what a typical request pays.
+Billed separately, in neither figure above: the simulated user (codex/gpt-5.2; one request per user turn, up to 20 per replay) and the judge (codex/gpt-5.2; about 3 requests per pair, so about 6 in all, more when one is retried).
+Stops: a replay ends as incomplete when it reaches any budget limit above; once a stop is requested no further replay starts; the evaluations also end if the GUI exits.
+
+Roles the candidate changes:
+  worker: codex/gpt-5.2 → codex/gpt-5.3-codex
+Roles the changes can reach: worker
+
+Candidate overlay:
+[agents.worker]
+profile = "codex"
+model = "gpt-5.3-codex"
+
+Each thread runs as a background `evorch eval run`, which stops if the GUI exits.
