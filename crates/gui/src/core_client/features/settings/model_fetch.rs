@@ -296,6 +296,7 @@ fn found_panel(
         ));
         return close;
     };
+    picked.retain(|id| !form.models.iter().any(|model| model.id == *id));
     let count = picked.len();
     // Not while the provider is being saved or waits for the snapshot that holds the write:
     // the form is opened again from that snapshot, and what was added meanwhile is lost.
