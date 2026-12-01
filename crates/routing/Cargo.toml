@@ -13,6 +13,7 @@ event-bus = { path = "../event-bus" }
 model = { path = "../model" }
 providers = { path = "../providers" }
 sandbox = { path = "../sandbox" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

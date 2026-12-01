@@ -930,6 +930,8 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
                     provider_profile: "local".into(),
                     model: Some("m".into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             }),
         )

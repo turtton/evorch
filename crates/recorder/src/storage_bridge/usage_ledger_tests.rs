@@ -51,6 +51,7 @@ fn completed(request_id: &str, model: &str) -> Event {
         run_id: Some("run-2".into()),
         reasoning_tokens: Some(40_000),
         purpose: Some(RequestPurpose::Compaction),
+        access_program: None,
     })
 }
 
@@ -156,6 +157,7 @@ fn unreported_usage_is_not_booked_as_a_known_zero_cost() {
             run_id: None,
             reasoning_tokens: None,
             purpose: None,
+            access_program: None,
         })
     };
 
@@ -246,6 +248,7 @@ fn fast_and_large_requests_are_recorded_at_their_configured_rates() {
             run_id: None,
             reasoning_tokens: None,
             purpose: None,
+            access_program: None,
         })
     };
 

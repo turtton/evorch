@@ -530,6 +530,8 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         profile: "restart-fixture".into(),
         model: Some("switched-fixture".into()),
         reasoning_effort: Some("high".into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     if switch_choice {
         f.boot
@@ -948,6 +950,8 @@ async fn saved_lane_team_and_changed_snapshot_reject_even_when_live_metadata_is_
                     profile: "different".into(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 })
             }
             _ => descriptor.name = Some("changed snapshot".into()),

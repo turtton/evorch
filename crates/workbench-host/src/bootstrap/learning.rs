@@ -50,6 +50,8 @@ pub fn configure(
             Some(runtime::ModelPreference {
                 profile: route.profile.clone(),
                 model: route.model.clone(),
+                speed: route.speed,
+                daybreak: route.daybreak,
                 reasoning_effort: head.reasoning_effort,
             })
         });

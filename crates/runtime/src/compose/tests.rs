@@ -153,6 +153,8 @@ fn routed_model_with_effort(
                     profile: "local".to_string(),
                     model: route_model.map(ToString::to_string),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
         },
@@ -379,6 +381,7 @@ async fn preflight_chain_preserves_live_affinity_without_inference() {
         [routing::ResolvedRoute {
             profile: "local".into(),
             model_id: "route-model".into(),
+            attributes: Default::default(),
         }]
     );
     assert_eq!(*model.affinity.lock().unwrap(), before);

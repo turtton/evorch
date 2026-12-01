@@ -66,6 +66,7 @@ impl AgentModel for WaitModel {
                 output_schema: None,
                 observation: None,
                 responses_replay: None,
+                access_program: None,
             },
         };
         self.inputs

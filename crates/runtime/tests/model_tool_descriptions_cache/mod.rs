@@ -177,6 +177,8 @@ async fn explicit_model_choice_at_entry_selects_its_profile_but_later_choice_doe
                 profile: "chosen".into(),
                 model: Some(MODEL.into()),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
             interactive: true,
             keep_alive: true,
@@ -195,6 +197,8 @@ async fn explicit_model_choice_at_entry_selects_its_profile_but_later_choice_doe
                 profile: "local".into(),
                 model: Some(MODEL.into()),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
         )
         .unwrap();
@@ -415,6 +419,8 @@ async fn child_selects_its_own_entry_identity_without_inheriting_the_parent_map(
                     profile: "child".into(),
                     model: Some(MODEL.into()),
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }),
                 ..Default::default()
             },
@@ -518,6 +524,8 @@ async fn benchmark_recording_and_replay_refuse_overrides_before_leaf_provider_ca
         profile: "local".into(),
         model: Some(MODEL.into()),
         reasoning_effort: None,
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     let root = h._directory.path().canonicalize().unwrap();
     let checkpoint = runtime::benchmark::BenchmarkCheckpoint {
@@ -708,6 +716,8 @@ async fn initial_family_is_intentionally_frozen_when_binding_changes_before_rest
         profile: "local".into(),
         model: Some(GPT.into()),
         reasoning_effort: None,
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     let run = h
         .runtime

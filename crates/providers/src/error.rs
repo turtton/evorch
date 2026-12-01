@@ -80,6 +80,24 @@ impl ProviderError {
         }
     }
 
+    /// Codex backend が、要求した Daybreak の利用を `access_program_not_enabled` で拒否したエラーか。
+    ///
+    /// HTTP 403 と、ストリーム内の拒否が平坦化された HTTP 400 (`wire/responses/sse/failure.rs`) の
+    /// どちらでも、code が完全に一致するときだけ真になる。code は JSON 本文の `error.code`、
+    /// トップレベルの `code`、`code: message` 形式の先頭から読む。`detail.code` とヘッダー
+    /// `x-error-json` は Codex の HTTP 境界がこの形式へ正規化してから渡す。本文中の
+    /// 語の部分一致は使わない。
+    pub fn is_access_program_not_enabled(&self) -> bool {
+        match self {
+            Self::Http {
+                status: 400 | 403,
+                body,
+            } => body_error_code_is(body, ACCESS_PROGRAM_NOT_ENABLED),
+            Self::RetriesExhausted { last, .. } => last.is_access_program_not_enabled(),
+            _ => false,
+        }
+    }
+
     /// 入力がモデルの文脈窓を超えたことを示すエラーか。
     ///
     /// Responses API の `context_length_exceeded` を、JSON 本文と SSE 失敗イベントが
@@ -108,6 +126,41 @@ impl ProviderError {
             | Self::Transport { .. }
             | Self::RetriesExhausted { .. } => None,
         }
+    }
+}
+
+/// Codex backend が未承認の Daybreak を拒否する code。
+pub const ACCESS_PROGRAM_NOT_ENABLED: &str = "access_program_not_enabled";
+
+/// Codex の HTTP 403 の本文を、拒否の code が完全一致するときだけ `code: message` 形式へ
+/// 正規化する。code の読み方は Codex 0.171.0 (`codex-api/src/api_bridge.rs`) に合わせ、本文の
+/// `/detail/code`、`/error/code` の順で最初に見つかった文字列、無ければヘッダー `x-error-json`
+/// (標準 base64 の JSON の `error.code`) を使う。ヘッダーが壊れているときは無視する。
+/// 一致しないときは本文をそのまま返す (一般の 403 は従来どおり認証エラーのまま)。ヘッダー由来の
+/// 自由文は本文へ入れず、固定の説明だけを付ける。
+pub(crate) fn normalize_access_program_denial(body: String, x_error_json: Option<&str>) -> String {
+    use base64::Engine as _;
+    let from_body = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            ["/detail/code", "/error/code"]
+                .into_iter()
+                .find_map(|path| value.pointer(path)?.as_str().map(str::to_owned))
+        });
+    let code = from_body.or_else(|| {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(x_error_json?)
+            .ok()?;
+        serde_json::from_slice::<serde_json::Value>(&decoded)
+            .ok()?
+            .pointer("/error/code")?
+            .as_str()
+            .map(str::to_owned)
+    });
+    if code.as_deref() == Some(ACCESS_PROGRAM_NOT_ENABLED) {
+        format!("{ACCESS_PROGRAM_NOT_ENABLED}: the requested access program is not enabled")
+    } else {
+        body
     }
 }
 

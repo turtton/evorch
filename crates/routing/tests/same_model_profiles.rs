@@ -35,6 +35,8 @@ fn candidate(profile: &str, model: Option<&str>) -> config::RouteCandidateConfig
         profile: profile.to_string(),
         model: model.map(str::to_string),
         auto: false,
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 
@@ -111,6 +113,7 @@ fn resolve_treats_same_model_different_profiles_as_separate_candidates() {
             position: 1,
             profile: "b".into(),
             model: "model-shared".into(),
+            attributes: Default::default(),
         },
     );
     let resolved = router

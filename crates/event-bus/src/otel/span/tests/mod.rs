@@ -117,6 +117,7 @@ fn request_completed(request_id: &str, seconds: u64) -> Event {
             run_id: None,
             purpose: None,
             reasoning_tokens: None,
+            access_program: None,
         },
         seconds,
     )

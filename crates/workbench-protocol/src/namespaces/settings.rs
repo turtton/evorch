@@ -764,6 +764,18 @@ pub struct ModelProfileChoice {
 pub struct RoleModelChoice {
     pub model: String,
     pub reasoning_effort: Option<String>,
+    /// The speed the role's member sends; absent means standard.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::ModelSpeed::is_default"
+    )]
+    pub speed: crate::model_attributes::ModelSpeed,
+    /// The Daybreak the role's member sends; absent means off.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::DaybreakAccess::is_default"
+    )]
+    pub daybreak: crate::model_attributes::DaybreakAccess,
 }
 
 impl SettingsReply {

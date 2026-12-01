@@ -66,6 +66,7 @@ fn scope_probe(model: &str) -> ChatRequest {
         max_tokens: None,
         reasoning_effort: None,
         service_tier: None,
+        access_program: None,
         output_schema: None,
         observation: None,
     }
@@ -110,12 +111,15 @@ struct CatalogOutcome {
 
 impl CatalogOutcome {
     fn capabilities(&self, model: &str) -> Option<CodexModelCapabilities> {
+        self.info(model).map(|info| info.capabilities.clone())
+    }
+
+    fn info(&self, model: &str) -> Option<&CodexModelInfo> {
         self.models
             .as_ref()
             .ok()?
             .iter()
             .find(|info| info.slug == model)
-            .map(|info| info.capabilities.clone())
     }
 }
 
@@ -286,13 +290,8 @@ impl CodexClient {
             streaming,
             request.observation.clone(),
         )
-        .with_service_tier(crate::wire::responses::codex_wire_service_tier(
-            request.service_tier,
-            self.catalog
-                .get()
-                .and_then(|outcome| outcome.capabilities(&request.model))
-                .as_ref(),
-        ))
+        .with_service_tier(request.service_tier)
+        .with_access_program(request.access_program)
     }
 
     async fn execute(
@@ -481,7 +480,22 @@ impl CodexClient {
             )
             .await?;
         if !response.status().is_success() {
-            let error = map_response_error(response).await;
+            let x_error_json = (response.status().as_u16() == 403)
+                .then(|| {
+                    response
+                        .headers()
+                        .get("x-error-json")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                })
+                .flatten();
+            let mut error = map_response_error(response).await;
+            if let ProviderError::Http { status: 403, body } = &mut error {
+                *body = crate::error::normalize_access_program_denial(
+                    std::mem::take(body),
+                    x_error_json.as_deref(),
+                );
+            }
             observer.emit_failed(&error);
             return Err(error);
         }
@@ -641,6 +655,20 @@ impl ProviderClient for CodexClient {
                 .is_some_and(|capabilities| capabilities.use_responses_lite),
             Err(_) => true,
         }
+    }
+
+    async fn attribute_refusal(
+        &self,
+        _: &ProviderAuth,
+        request: &ChatRequest,
+    ) -> Result<Option<String>, ProviderError> {
+        if request.service_tier.is_none() && request.access_program.is_none() {
+            return Ok(None);
+        }
+        let catalog = self.ensure_catalog().await?;
+        Ok(catalog
+            .info(&request.model)
+            .and_then(|info| info.attribute_refusal(request.service_tier, request.access_program)))
     }
 
     async fn resolve_responses_scope(

@@ -110,6 +110,7 @@ async fn pins_export_and_seed_a_fresh_model_for_the_same_run() {
             position: 1,
             profile: "profile-1".into(),
             model: "model-1".into(),
+            attributes: Default::default(),
         }]
     );
     // When: a restarted model is seeded with the snapshot's pins.
@@ -167,6 +168,8 @@ fn advisor_model(errors: Vec<Option<ProviderError>>) -> (RoutedModel, Vec<Reques
                     profile: format!("profile-{index}"),
                     model: None,
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 })
                 .collect(),
         )]),

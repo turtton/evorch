@@ -118,6 +118,7 @@ fn representative_request() -> ChatRequest {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     }
 }
 
@@ -270,6 +271,7 @@ fn openai_response_converts_to_anthropic_request_shape() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
     let anthropic = anthropic_wire::to_wire_request(&request, false);
 

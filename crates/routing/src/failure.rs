@@ -75,6 +75,19 @@ fn is_kimi_usage_limit(body: &str) -> bool {
         .any(|marker| body.contains(marker))
 }
 
+/// 非 Off の Daybreak を送った Codex 候補が、HTTP 403 (または同じ code のストリーム内拒否) で
+/// `access_program_not_enabled` を返されたか。一般の 401/403 (profile 全体を止める `Auth`) とは
+/// 分け、この候補のメンバー識別だけを止めるための判定。code は完全一致で、本文の部分一致は使わない。
+pub fn is_access_program_denial(
+    error: &providers::ProviderError,
+    target: &crate::ResolvedRoute,
+    provider_type: model::ProviderType,
+) -> bool {
+    provider_type == model::ProviderType::OpenAiCodex
+        && target.attributes.daybreak != config::DaybreakAccess::Off
+        && error.is_access_program_not_enabled()
+}
+
 /// 時間をおけば回復しうる一時的な失敗 (429・408・5xx・timeout・transport) か (ADR 0030)。
 ///
 /// 一周するフォールバックで、失敗した位置を最後にもう一度試すかの判断に使います。

@@ -359,6 +359,8 @@ default_model = "m"
                 profile: "local".into(),
                 model: None,
                 auto: false,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }],
         );
         routing

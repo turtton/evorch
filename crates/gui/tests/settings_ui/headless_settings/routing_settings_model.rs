@@ -40,6 +40,7 @@ fn wire(profile: &str, model: Option<&str>) -> RouteCandidate {
         profile: profile.into(),
         model: model.map(Into::into),
         auto: false,
+        ..Default::default()
     }
 }
 

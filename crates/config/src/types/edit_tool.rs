@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::provider::{ProviderTypeConfig, parse_model_speed};
+use super::provider::ProviderTypeConfig;
 
 /// モデルへ提示するファイル編集ツール (設定ファイル上の表現)。
 ///
@@ -98,19 +98,16 @@ impl EditToolSelection {
 
 /// model entry > プロファイル > 既定判定の順に編集ツールを決める。
 ///
-/// model entry は ID の完全一致を先に引き、なければ `+fast` を除いた base ID で
-/// 引き直す。既定判定にも base ID を渡す。
+/// model entry は ID の完全一致で引く。
 pub(crate) fn resolve_edit_tool(
     provider_type: ProviderTypeConfig,
     profile: Option<EditToolConfig>,
     model_id: &str,
     model_override: impl Fn(&str) -> Option<EditToolConfig>,
 ) -> EditToolConfig {
-    let (base, _) = parse_model_speed(model_id);
     model_override(model_id)
-        .or_else(|| model_override(base))
         .or(profile)
-        .unwrap_or_else(|| EditToolConfig::default_for(provider_type, base))
+        .unwrap_or_else(|| EditToolConfig::default_for(provider_type, model_id))
 }
 
 #[cfg(test)]

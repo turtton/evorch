@@ -94,6 +94,8 @@ fn invocation(model: &str) -> AgentInvocationContext {
             profile: "local".into(),
             model: Some(model.into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     }

@@ -26,6 +26,8 @@ fn learning_with_origin(
                 profile: "test".into(),
                 model: None,
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             },
         })
 }

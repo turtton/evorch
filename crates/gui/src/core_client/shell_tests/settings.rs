@@ -957,10 +957,14 @@ fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
                 worker: workbench_protocol::namespaces::settings::RoleModelChoice {
                     model: model.into(),
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 },
                 orchestrator: workbench_protocol::namespaces::settings::RoleModelChoice {
                     model: model.into(),
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 },
             },
         );

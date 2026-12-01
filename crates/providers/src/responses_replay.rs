@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{ChatRequest, ContentBlock, ProviderError, Role, ServiceTier};
+use crate::{ChatRequest, ContentBlock, DaybreakProgram, ProviderError, Role, ServiceTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +16,7 @@ pub enum ResponsesDialect {
 pub enum ResponsesSpeed {
     Standard,
     Fast,
+    Ultrafast,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,9 @@ pub struct ResolvedResponsesScope {
     pub wire_model: String,
     pub speed: ResponsesSpeed,
     pub service_tier: Option<ServiceTier>,
+    /// A scope saved before Daybreak existed has none, which reads as Off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_program: Option<DaybreakProgram>,
     pub endpoint_fingerprint: String,
     pub account: ResponsesAccount,
 }
@@ -95,6 +99,7 @@ impl ResolvedResponsesScope {
             wire_model: request.model.clone(),
             speed: context.map_or(ResponsesSpeed::Standard, |c| c.speed),
             service_tier: request.service_tier,
+            access_program: request.access_program,
             endpoint_fingerprint: format!(
                 "{:x}",
                 Sha256::digest(endpoint.unwrap_or_default().as_bytes())

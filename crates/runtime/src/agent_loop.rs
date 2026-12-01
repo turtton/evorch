@@ -606,7 +606,7 @@ pub(crate) async fn run_agent(
         );
     }
     state.input_selection_transition = input_selection_transition;
-    if let Some((profile, model)) = state
+    if let Some(member) = state
         .context
         .model_system
         .as_ref()
@@ -620,7 +620,7 @@ pub(crate) async fn run_agent(
                 ..Default::default()
             },
             state.task.role,
-            &format!("{profile}/{model}"),
+            &format!("{}/{}", member.profile, member.model),
         );
     }
     if state

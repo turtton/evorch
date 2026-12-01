@@ -3056,6 +3056,8 @@ mod tests {
             profile: "work".into(),
             model: None,
             reasoning_effort: Some("custom".into()),
+            daybreak: Default::default(),
+            speed: Default::default(),
         });
         for outcome in ["applied", "conflict", "unknown"] {
             let mut feature = WorkspaceFeature::default();
@@ -3141,6 +3143,8 @@ mod tests {
         let role = RoleModelChoice {
             model: "m".into(),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         };
         let project = ProjectId::new("p").unwrap();
         let catalog = ProjectModelChoices {
@@ -3217,6 +3221,8 @@ mod tests {
         let role = RoleModelChoice {
             model: "old".into(),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         };
         feature.on_reply(
             old_catalog,

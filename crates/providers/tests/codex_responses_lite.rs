@@ -435,20 +435,20 @@ async fn priority_exchange(catalog: ResponseTemplate, model: &str) -> (Option<Va
 // Given: priority requested for a model whose catalog entry was fetched
 // When: the entry's service_tiers are missing, empty, other, fast-only, malformed or advertise
 // priority (next to a healthy Lite model in the same catalog)
-// Then: priority reaches the wire only for an advertised one, and the observation records
-// the tier that was actually sent
+// Then: the client sends the tier as asked whatever the entry says (a catalog that rules it
+// out is refused one level up, before any HTTP), and the observation records the sent tier
 #[tokio::test]
-async fn priority_is_sent_only_when_the_fetched_entry_advertises_it() {
+async fn priority_is_sent_as_asked_whatever_the_fetched_entry_says() {
     for (entry, advertised) in [
-        (json!({}), false),
-        (json!({"service_tiers": []}), false),
-        (json!({"service_tiers": [{"id": "flex"}]}), false),
-        (json!({"additional_speed_tiers": ["fast"]}), false),
+        (json!({}), true),
+        (json!({"service_tiers": []}), true),
+        (json!({"service_tiers": [{"id": "flex"}]}), true),
+        (json!({"additional_speed_tiers": ["fast"]}), true),
         (
             json!({"service_tiers": [], "additional_speed_tiers": ["fast"]}),
-            false,
+            true,
         ),
-        (json!({"service_tiers": [{}]}), false),
+        (json!({"service_tiers": [{}]}), true),
         (json!({"service_tiers": [{"id": "priority"}]}), true),
     ] {
         let mut entry = entry;

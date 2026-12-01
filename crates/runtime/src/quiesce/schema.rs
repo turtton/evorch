@@ -64,7 +64,21 @@ impl ProviderInput {
             .map_or(self.request.model.as_str(), |metadata| {
                 metadata.route_model.as_str()
             });
-        routing::member_key(&self.profile, model)
+        let speed = match self.replay.as_ref().map(|metadata| metadata.speed) {
+            None | Some(providers::ResponsesSpeed::Standard) => config::ModelSpeed::Standard,
+            Some(providers::ResponsesSpeed::Fast) => config::ModelSpeed::Fast,
+            Some(providers::ResponsesSpeed::Ultrafast) => config::ModelSpeed::Ultrafast,
+        };
+        let daybreak = match self.request.access_program {
+            None => config::DaybreakAccess::Off,
+            Some(providers::DaybreakProgram::Blue) => config::DaybreakAccess::Blue,
+            Some(providers::DaybreakProgram::Red) => config::DaybreakAccess::Red,
+        };
+        routing::member_key(
+            &self.profile,
+            model,
+            config::ModelAttributes::new(speed, daybreak),
+        )
     }
 }
 

@@ -376,6 +376,8 @@ fn model_choice_is_shared_revisioned_and_preserves_arbitrary_effort() {
         profile: "known".into(),
         model: None,
         reasoning_effort: Some("custom-effort".into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     });
     let saved = applied(f.send(update(chosen.clone(), first.revision)));
     assert!(saved.changed);
@@ -408,6 +410,8 @@ fn model_choice_is_shared_revisioned_and_preserves_arbitrary_effort() {
         profile: "removed".into(),
         model: Some("non-chat".into()),
         reasoning_effort: None,
+        daybreak: Default::default(),
+        speed: Default::default(),
     });
     assert!(matches!(
         rejected(f.send(update(invalid, saved.revision))),
@@ -426,6 +430,8 @@ fn unknown_saved_choice_is_visible_and_can_be_cleared_without_fallback() {
         profile: "deleted-profile".into(),
         model: Some("deleted-model".into()),
         reasoning_effort: None,
+        daybreak: Default::default(),
+        speed: Default::default(),
     });
     let f = fixture(vec![record]);
     let first = f.detail("t1");
@@ -456,6 +462,8 @@ fn send_receipts_use_the_original_choice_and_duplicates_never_roll_back_saved_se
         profile: "known".into(),
         model: None,
         reasoning_effort: Some("saved-but-not-applied".into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     });
     let f = fixture(vec![thread("t1"), legacy]);
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -491,6 +499,8 @@ fn send_receipts_use_the_original_choice_and_duplicates_never_roll_back_saved_se
         profile: "known".into(),
         model: None,
         reasoning_effort: Some("first".into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     let mut send = common::send("t1", "explicit", "original");
     send.project = wire_project();
@@ -631,6 +641,8 @@ fn a_saved_only_change_reaches_the_next_wire_send_not_an_internal_wake() {
         profile: "known".into(),
         model: None,
         reasoning_effort: Some(effort.into()),
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     let wire = |id: &str, preference: Option<ModelPreference>| {
         let mut send = common::send("t1", id, id);

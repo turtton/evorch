@@ -259,6 +259,8 @@ fn model(
                     profile: "gateway".into(),
                     model: Some(model.into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
         },

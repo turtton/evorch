@@ -1489,6 +1489,8 @@ impl RequestPurpose {
 pub enum ServiceTier {
     /// 優先処理を要求する。
     Priority,
+    /// Codex の ultrafast tier を要求する。
+    Ultrafast,
 }
 
 impl ServiceTier {
@@ -1496,12 +1498,15 @@ impl ServiceTier {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Priority => "priority",
+            Self::Ultrafast => "ultrafast",
         }
     }
 
     /// [`Self::as_str`] のラベルを読み戻す。未知のラベルは `None`。
     pub fn parse(label: &str) -> Option<Self> {
-        (label == Self::Priority.as_str()).then_some(Self::Priority)
+        [Self::Priority, Self::Ultrafast]
+            .into_iter()
+            .find(|tier| tier.as_str() == label)
     }
 }
 
@@ -1697,6 +1702,9 @@ pub enum ProviderEvent {
         /// wire 上で要求したサービス階層。標準処理と旧形式ペイロードでは `None`。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service_tier: Option<ServiceTier>,
+        /// wire 上で要求した Daybreak (`access_programs.cyber` の値)。送っていないと旧形式ペイロードでは `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_program: Option<String>,
         /// provider が終端で usage を報告したか。`false` のとき上の token counts は
         /// 未報告を表す代替のゼロで、実測ゼロではない。課金・文脈量の確定に使ってはならない。
         /// 旧形式ペイロードでは報告済みとして読む。
@@ -1767,6 +1775,10 @@ pub enum ProviderEvent {
         profile: String,
         /// 止めた実モデル ID。プロファイル全体を止めた場合は `None`。
         model: Option<String>,
+        /// 止めた範囲を速度・Daybreak まで絞った場合の属性 (`fast`、`blue`、`fast+blue` など)。
+        /// profile・モデル単位で止めた場合と旧形式ペイロードでは `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attributes: Option<String>,
         /// クールダウンの原因となった失敗分類。
         failure: ProviderFailureKind,
         /// クールダウンの長さ (ミリ秒)。runtime の再構成まで続く場合は `None`。
@@ -1789,10 +1801,16 @@ pub enum ProviderEvent {
         /// 欠落時は `None` として読む。
         #[serde(default)]
         from_model: Option<String>,
+        /// 失敗した attempt の速度・Daybreak (標準・Off と旧形式ペイロードでは `None`)。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_attributes: Option<String>,
         /// 選択されたフォールバック先プロバイダプロファイル名。
         to_provider: String,
         /// フォールバック先の実モデル ID。
         to_model: String,
+        /// フォールバック先の速度・Daybreak (標準・Off と旧形式ペイロードでは `None`)。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_attributes: Option<String>,
         /// 元の論理モデル名。
         logical_model: String,
         /// 障害が発生したセッションの ID。
@@ -3075,6 +3093,7 @@ mod tests {
                     run_id: None,
                     purpose: None,
                     reasoning_tokens: None,
+                    access_program: None,
                 },
             ),
             (
@@ -3104,6 +3123,8 @@ mod tests {
                     session_id: "session-1".into(),
                     failure: ProviderFailureKind::Timeout,
                     request_id: Some("req-1700000000000-5".into()),
+                    from_attributes: None,
+                    to_attributes: None,
                 },
             ),
             (
@@ -3130,6 +3151,7 @@ mod tests {
                     failure: ProviderFailureKind::Quota,
                     cooldown_ms: Some(1_800_000),
                     run_id: Some("run-1".into()),
+                    attributes: None,
                 },
             ),
         ];
@@ -3171,6 +3193,7 @@ mod tests {
             run_id: None,
             purpose: None,
             reasoning_tokens: None,
+            access_program: None,
         };
         let gap = Event::new(completed(false));
         let json = serde_json::to_value(&gap).expect("serialize");
@@ -3313,6 +3336,8 @@ mod tests {
                 session_id: "session-1".into(),
                 failure: ProviderFailureKind::Timeout,
                 request_id: Some("req-1700000000000-5".into()),
+                from_attributes: None,
+                to_attributes: None,
             })
         );
     }
@@ -3334,6 +3359,8 @@ mod tests {
                     session_id: "session-1".into(),
                     failure: ProviderFailureKind::Timeout,
                     request_id: Some("req-1700000000000-5".into()),
+                    from_attributes: None,
+                    to_attributes: None,
                 }),
             ),
             (
@@ -3347,6 +3374,8 @@ mod tests {
                     session_id: "session-1".into(),
                     failure: ProviderFailureKind::Timeout,
                     request_id: None,
+                    from_attributes: None,
+                    to_attributes: None,
                 }),
             ),
         ];
@@ -3576,6 +3605,7 @@ mod tests {
                 run_id: None,
                 purpose: None,
                 reasoning_tokens: None,
+                access_program: None,
             })
         );
     }

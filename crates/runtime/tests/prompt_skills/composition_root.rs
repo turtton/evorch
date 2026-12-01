@@ -78,6 +78,8 @@ fn configured() -> Config {
                             profile: PROFILE.to_string(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         }],
                     )
                 })

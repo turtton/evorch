@@ -1021,9 +1021,7 @@ fn list_evaluations(shared: &Shared, root: &Path) -> Result<Value, String> {
 }
 
 fn models(refs: &[roles::ModelRef]) -> Vec<String> {
-    refs.iter()
-        .map(|model| format!("{}/{}", model.profile, model.model))
-        .collect()
+    refs.iter().map(roles::ModelRef::label).collect()
 }
 
 fn summarize(dir: &Path, report: &Report) -> Value {

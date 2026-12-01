@@ -227,6 +227,7 @@ async fn core_catalog_prices_usage_and_diagnostics_are_flushed_once() {
             service_tier: None,
             run_id: None,
             purpose: None,
+            access_program: None,
         },
     ));
     boot.shutdown().await.unwrap();

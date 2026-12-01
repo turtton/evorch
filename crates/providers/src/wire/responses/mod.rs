@@ -54,6 +54,8 @@ pub struct ResponsesRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<ServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    access_programs: Option<AccessPrograms>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
     input: Vec<InputItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,23 +396,12 @@ impl ResponsesDialect {
         }
     }
 
-    /// 送信する `service_tier`。Codex は catalog entry を取得済みで `priority` を広告して
-    /// いないモデルには送りません (tier の欠落・空配列・`fast` のみも未広告)。entry を
-    /// 取得していない (catalog なし・失敗・未掲載) 場合は指定どおり送ります。
-    fn service_tier(
-        self,
-        tier: Option<ServiceTier>,
-        model: &CodexModelCapabilities,
-    ) -> Option<ServiceTier> {
-        match (self, tier) {
-            (Self::Codex, Some(tier)) if !model.accepts_service_tier() => {
-                tracing::warn!(
-                    ?tier,
-                    "このモデルは priority tier を広告していないため service_tier を省略します"
-                );
-                None
-            }
-            _ => tier,
+    /// 最上位の `access_programs.cyber`。Codex だけが送り、公式 OpenAI の方言には載せません。
+    /// 未指定 (Off) ではキーごと省略し、`standard` を明示しません。
+    fn access_programs(self, program: Option<crate::DaybreakProgram>) -> Option<AccessPrograms> {
+        match (self, program) {
+            (Self::Codex, Some(cyber)) => Some(AccessPrograms { cyber }),
+            _ => None,
         }
     }
 
@@ -454,13 +445,19 @@ impl ResponsesDialect {
     }
 }
 
-/// Codex dialect で wire に送る `service_tier`。観測が送信した tier を記録するために、
-/// 変換と同じ判定を (警告なしで) 公開します。`model` は取得済みの catalog entry です。
-pub(crate) fn codex_wire_service_tier(
-    tier: Option<ServiceTier>,
-    model: Option<&CodexModelCapabilities>,
-) -> Option<ServiceTier> {
-    tier.filter(|_| model.is_none_or(CodexModelCapabilities::accepts_service_tier))
+/// `access_programs` の本文。Codex の `ResponsesApiRequest.access_programs` と同じ形で、
+/// `cyber` だけを持ちます。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AccessPrograms {
+    #[serde(serialize_with = "serialize_program")]
+    cyber: crate::DaybreakProgram,
+}
+
+fn serialize_program<S: serde::Serializer>(
+    program: &crate::DaybreakProgram,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(program.wire_value())
 }
 
 impl ResponsesRequest {
@@ -468,6 +465,12 @@ impl ResponsesRequest {
     #[must_use]
     pub fn service_tier(&self) -> Option<ServiceTier> {
         self.service_tier
+    }
+
+    /// wire に載せる `access_programs.cyber` の値。
+    #[must_use]
+    pub fn access_program(&self) -> Option<crate::DaybreakProgram> {
+        self.access_programs.map(|programs| programs.cyber)
     }
 
     /// wire に載せる reasoning effort。reasoning を送らない場合は `None`。
@@ -523,6 +526,7 @@ pub fn check_scope(
     if scope.dialect != dialect
         || scope.wire_model != request.model
         || scope.service_tier != request.service_tier
+        || scope.access_program != request.access_program
     {
         return Err(crate::ProviderError::ResponsesScopeChanged {
             actual: Box::new(scope.clone()),
@@ -603,7 +607,8 @@ fn convert_request(
     ResponsesRequest {
         model: request.model.clone(),
         stream: true,
-        service_tier: dialect.service_tier(request.service_tier, model),
+        service_tier: request.service_tier,
+        access_programs: dialect.access_programs(request.access_program),
         instructions: top_level_instructions,
         input,
         tools: dialect.tools(tools, lite),

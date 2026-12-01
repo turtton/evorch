@@ -197,7 +197,7 @@ default_model = "gpt-4.1"
 }
 
 #[test]
-fn fast_variants_find_their_base_entry() {
+fn a_fast_suffix_is_no_longer_stripped_to_find_the_base_entry() {
     // Given: base ID のエントリだけが edit_tool を持つ Codex プロファイル
     let profile = profile(
         r#"
@@ -211,10 +211,11 @@ default_model = "gpt-5.1-codex"
 "#,
     );
 
-    // Then: +fast を除いた ID で再検索し、完全一致があればそれを優先する
+    // Then: 速度は候補の属性で、ID に接尾辞は付かない。`+fast` は完全一致するエントリだけを引き、
+    // 無ければ ID そのものの既定判定になる
     assert_eq!(
         profile.edit_tool_for("gpt-5.1-codex+fast"),
-        EditToolConfig::Edit
+        EditToolConfig::ApplyPatch
     );
     assert_eq!(
         profile.edit_tool_for("gpt-6-astra+fast"),

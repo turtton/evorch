@@ -123,6 +123,8 @@ async fn compaction_respects_explicit_preference_and_propagates_failure_without_
             profile: "preferred".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     };

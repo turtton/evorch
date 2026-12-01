@@ -54,6 +54,7 @@ impl runtime::AgentModel for Model {
                     output_schema: None,
                     observation: None,
                     responses_replay: None,
+                    access_program: None,
                 },
             },
         );

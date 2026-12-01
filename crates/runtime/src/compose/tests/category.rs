@@ -66,6 +66,8 @@ async fn delegated_worker_uses_category_model_when_quick_is_bound() {
                     profile: "local".into(),
                     model: Some("gpt-5.5".into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             ),
             (
@@ -74,6 +76,8 @@ async fn delegated_worker_uses_category_model_when_quick_is_bound() {
                     profile: "local".into(),
                     model: Some("claude-sonnet-4-5".into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             ),
         ]),

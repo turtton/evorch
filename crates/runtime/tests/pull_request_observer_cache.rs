@@ -321,6 +321,8 @@ async fn an_observed_run_keeps_the_provider_wire_prefix_and_the_input_derived_ca
                     profile: "local".into(),
                     model: Some(MODEL.into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
             ..Default::default()

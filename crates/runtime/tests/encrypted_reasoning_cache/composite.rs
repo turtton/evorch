@@ -493,6 +493,8 @@ async fn protected_d3_summary_survives_stacked_compactions_and_a_non_replaying_s
                 profile: "work".into(),
                 model: Some(MODEL_B.into()),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
         )
         .unwrap();

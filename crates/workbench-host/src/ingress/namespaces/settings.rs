@@ -43,9 +43,21 @@ impl CommandHost {
                 };
                 let root = self.project_root(project)?;
                 let model = self.service.runtime().project_model_snapshot(&root);
-                let role = |role| RoleModelChoice {
-                    model: model.selected_model(role, Some("conversation")),
-                    reasoning_effort: model.selected_reasoning_effort(role, Some("conversation")),
+                let role = |role| {
+                    let attributes = model.selected_attributes_for_invocation(
+                        &runtime::AgentInvocationContext {
+                            category: Some("conversation".into()),
+                            ..Default::default()
+                        },
+                        role,
+                    );
+                    RoleModelChoice {
+                        model: model.selected_model(role, Some("conversation")),
+                        reasoning_effort: model
+                            .selected_reasoning_effort(role, Some("conversation")),
+                        speed: crate::model_attributes::speed_to_wire(attributes.speed),
+                        daybreak: crate::model_attributes::daybreak_to_wire(attributes.daybreak),
+                    }
                 };
                 let worker = role(runtime::Role::Worker);
                 let orchestrator = role(runtime::Role::Orchestrator);

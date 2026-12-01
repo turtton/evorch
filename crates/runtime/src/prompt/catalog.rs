@@ -593,6 +593,7 @@ mod tests {
             target: routing::ResolvedRoute {
                 profile: "profile".into(),
                 model_id: model.into(),
+                attributes: Default::default(),
             },
             reasoning_effort: None,
         };

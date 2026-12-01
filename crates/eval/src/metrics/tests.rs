@@ -149,6 +149,8 @@ fn metrics_count_the_agent_and_keep_the_simulated_user_apart() {
             session_id: "s".into(),
             failure: ProviderFailureKind::RateLimited,
             request_id: None,
+            from_attributes: None,
+            to_attributes: None,
         }),
     ];
     events.extend(tool_call(

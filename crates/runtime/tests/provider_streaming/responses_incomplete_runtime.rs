@@ -86,6 +86,7 @@ impl AgentModel for HttpModel {
                         run_id: invocation.run_id.clone(),
                         purpose: Default::default(),
                     }),
+                    access_program: None,
                 },
                 bus,
             )

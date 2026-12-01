@@ -81,7 +81,10 @@ pub use types::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,
     validate_run_js_scope,
 };
-pub use types::{ChainPurpose, chain_kind_problems, route_mixing_problems, scope_kind_problems};
+pub use types::{
+    ChainPurpose, DaybreakAccess, ModelAttributes, ModelSpeed, chain_kind_problems,
+    route_attribute_problems, route_mixing_problems, scope_kind_problems,
+};
 pub use types::{
     CoreConfig, RestartConfig, RestartTargetConfig, reject_restart_target_changes,
     validate_restart_target_id,

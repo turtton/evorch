@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::{
     Chain, ChainMember, ProviderHealth, ProviderProfile, RoutePin, RoutingError, SessionAffinity,
 };
+use config::ModelAttributes;
 use model::{Capability, CapabilitySupport, LogicalModelId, ModelCatalog};
 
 /// 解決済みのルート。
@@ -15,20 +16,66 @@ use model::{Capability, CapabilitySupport, LogicalModelId, ModelCatalog};
 pub struct ResolvedRoute {
     /// 使用するプロバイダプロファイル名。
     pub profile: String,
-    /// プロバイダ上の実モデル ID。
+    /// プロバイダが受け取る実モデル ID (slug)。速度や Daybreak を表す文字列は含まない。
     pub model_id: String,
+    /// 候補が持つ速度と Daybreak。
+    pub attributes: ModelAttributes,
 }
 
-/// Identity shared by runtime pins and model instruction selection.
-pub type MemberKey = (String, String);
+/// Identity shared by runtime pins and model instruction selection:
+/// (profile, resolved model ID, speed, daybreak). Effort, preset, candidate index
+/// and `auto` are not part of it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+pub struct MemberKey {
+    pub profile: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "ModelAttributes::is_default")]
+    pub attributes: ModelAttributes,
+}
 
-pub fn member_key(profile: &str, model: &str) -> MemberKey {
-    (profile.to_owned(), model.to_owned())
+/// A key saved before the attributes existed is the two-element `[profile, model]` and reads
+/// as standard / off; the current form is an object. Both are read.
+impl<'de> serde::Deserialize<'de> for MemberKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Legacy(String, String),
+            Current {
+                profile: String,
+                model: String,
+                #[serde(default)]
+                attributes: ModelAttributes,
+            },
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Legacy(profile, model) => {
+                member_key(&profile, &model, ModelAttributes::default())
+            }
+            Stored::Current {
+                profile,
+                model,
+                attributes,
+            } => MemberKey {
+                profile,
+                model,
+                attributes,
+            },
+        })
+    }
+}
+
+pub fn member_key(profile: &str, model: &str, attributes: ModelAttributes) -> MemberKey {
+    MemberKey {
+        profile: profile.to_owned(),
+        model: model.to_owned(),
+        attributes,
+    }
 }
 
 impl ResolvedRoute {
     pub fn member_key(&self) -> MemberKey {
-        member_key(&self.profile, &self.model_id)
+        member_key(&self.profile, &self.model_id, self.attributes)
     }
 }
 
@@ -87,21 +134,24 @@ impl Router {
 
     /// メンバーが既知のプロファイルにあり、利用可能で、クールダウン中でないかを返す。
     pub fn is_member_available(&self, target: &ResolvedRoute) -> bool {
+        let now = std::time::Instant::now();
+        let key = target.member_key();
         self.profiles.contains_key(&target.profile)
             && self.is_eligible(&target.model_id)
             && !self.additional_health.iter().any(|health| {
-                health.is_cooling_down(&target.profile, &target.model_id, std::time::Instant::now())
+                health.is_cooling_down(&target.profile, &target.model_id, now)
+                    || health.is_member_stopped(&key)
             })
             && !self.health.as_ref().is_some_and(|health| {
-                health.is_cooling_down(&target.profile, &target.model_id, std::time::Instant::now())
+                health.is_cooling_down(&target.profile, &target.model_id, now)
+                    || health.is_member_stopped(&key)
             })
     }
 
     fn is_eligible(&self, model_id: &str) -> bool {
-        let (base_model_id, _) = config::types::provider::parse_model_speed(model_id);
         self.catalog.is_available(model_id)
             && self.required_capabilities.iter().all(|capability| {
-                match self.catalog.capability_support(base_model_id, *capability) {
+                match self.catalog.capability_support(model_id, *capability) {
                     CapabilitySupport::Unsupported => false,
                     CapabilitySupport::Supported | CapabilitySupport::Unknown => true,
                 }
@@ -191,6 +241,7 @@ impl Router {
                             .model
                             .clone()
                             .unwrap_or_else(|| profile.default_model.clone()),
+                        attributes: candidate.attributes(),
                     },
                     reasoning_effort: entry.reasoning_effort.clone(),
                 });
@@ -221,12 +272,12 @@ impl Router {
         let members = chain.members();
         let order: Vec<usize> = match affinity.pinned(session_id, chain.key()) {
             Some(pin) if !members.is_empty() => {
-                let key = member_key(&pin.profile, &pin.model);
+                let key = pin.member_key();
                 let located = members
                     .get(pin.position)
                     .filter(|member| member.target.member_key() == key)
                     .map(|_| pin.position)
-                    .or_else(|| chain.position_of(&pin.profile, &pin.model));
+                    .or_else(|| chain.position_of(&key));
                 match located {
                     Some(position) if self.is_member_available(&members[position].target) => {
                         return Ok(position);
@@ -280,6 +331,7 @@ pub fn pin(affinity: &mut SessionAffinity, session_id: &str, chain: &Chain, posi
             position,
             profile: target.profile.clone(),
             model: target.model_id.clone(),
+            attributes: target.attributes,
         },
     );
 }
@@ -318,6 +370,8 @@ mod tests {
             profile: profile.to_string(),
             model: model.map(str::to_string),
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }
     }
 
@@ -342,6 +396,7 @@ mod tests {
         ResolvedRoute {
             profile: profile.to_string(),
             model_id: model_id.to_string(),
+            attributes: Default::default(),
         }
     }
 
@@ -410,6 +465,7 @@ mod tests {
                 position: 1,
                 profile: "primary".into(),
                 model: "model-a".into(),
+                attributes: Default::default(),
             },
         );
 
@@ -422,6 +478,7 @@ mod tests {
             ResolvedRoute {
                 profile: "primary".to_string(),
                 model_id: "model-a".to_string(),
+                attributes: Default::default(),
             }
         );
         assert_eq!(
@@ -460,6 +517,7 @@ mod tests {
                 position: 0,
                 profile: "primary".into(),
                 model: "model-pinned".into(),
+                attributes: Default::default(),
             },
         );
 
@@ -472,6 +530,7 @@ mod tests {
             ResolvedRoute {
                 profile: "secondary".to_string(),
                 model_id: "model-b".to_string(),
+                attributes: Default::default(),
             }
         );
     }
@@ -502,6 +561,7 @@ mod tests {
                 position: 0,
                 profile: "primary".into(),
                 model: "model-override".into(),
+                attributes: Default::default(),
             },
         );
 
@@ -541,6 +601,7 @@ mod tests {
                 position: 0,
                 profile: "primary".into(),
                 model: "model-override".into(),
+                attributes: Default::default(),
             },
         );
 
@@ -590,6 +651,7 @@ mod tests {
             ResolvedRoute {
                 profile: "first".to_string(),
                 model_id: "model-first".to_string(),
+                attributes: Default::default(),
             }
         );
     }
@@ -627,6 +689,7 @@ mod tests {
             ResolvedRoute {
                 profile: "unconfirmed-first".to_string(),
                 model_id: "model-unconfirmed".to_string(),
+                attributes: Default::default(),
             }
         );
     }
@@ -697,6 +760,7 @@ mod tests {
             ResolvedRoute {
                 profile: "fast-first".to_string(),
                 model_id: "model-x+fast".to_string(),
+                attributes: Default::default(),
             }
         );
     }
@@ -728,6 +792,7 @@ mod tests {
             ResolvedRoute {
                 profile: "first".to_string(),
                 model_id: "model-first".to_string(),
+                attributes: Default::default(),
             }
         );
     }
@@ -838,6 +903,7 @@ mod tests {
             ResolvedRoute {
                 profile: "primary".to_string(),
                 model_id: "model-override".to_string(),
+                attributes: Default::default(),
             }
         );
     }
@@ -922,6 +988,7 @@ mod tests {
                 position: 0,
                 profile: "primary".into(),
                 model: "model-a".into(),
+                attributes: Default::default(),
             },
         );
         health.record_failure(

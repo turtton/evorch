@@ -286,6 +286,7 @@ fn new_session_resolves_from_head_and_pins_position() {
             position: 0,
             profile: "kimi".into(),
             model: "kimi-model".into(),
+            attributes: Default::default(),
         })
     );
 }
@@ -350,6 +351,7 @@ fn pin_to_removed_member_resumes_from_its_former_position() {
             position: 2,
             profile: "removed".into(),
             model: "gone".into(),
+            attributes: Default::default(),
         },
     );
 
@@ -369,6 +371,7 @@ fn shifted_pin_is_relocated_by_member_identity() {
             position: 0,
             profile: "bedrock".into(),
             model: "bedrock-model".into(),
+            attributes: Default::default(),
         },
     );
 

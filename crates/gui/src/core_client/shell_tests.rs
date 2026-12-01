@@ -501,7 +501,7 @@ impl Screen {
                     }) => {
                         use workbench_protocol::namespaces::settings::{SettingsReply, ProjectModelChoices, RoleModelChoice};
                         let (model, profiles) = MODEL_FIXTURE.with_borrow(Clone::clone);
-                        let role = RoleModelChoice { model, reasoning_effort: None };
+                        let role = RoleModelChoice { model, reasoning_effort: None, daybreak: Default::default(), speed: Default::default(),  };
                         let reply = FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ModelChoices(ProjectModelChoices {
                             project, profiles, worker: role.clone(), orchestrator: role,
                         }))));

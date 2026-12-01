@@ -234,6 +234,7 @@ async fn ac4_image_generation_preserves_chat_cache_baseline() {
             reasoning_effort: None,
             service_tier: None,
             output_schema: None,
+            access_program: None,
         };
         let auth = ProviderAuth::new("secret-key");
         client.send(&auth, &chat).await.unwrap();

@@ -46,6 +46,8 @@ fn router(models: &[&str]) -> Router {
                         profile: (*id).into(),
                         model: None,
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     })
                     .collect(),
             )]),
@@ -98,6 +100,7 @@ fn pin_is_preserved_when_tool_support_is_unknown() {
             position: 0,
             profile: "unknown".into(),
             model: "unknown".into(),
+            attributes: Default::default(),
         },
     );
     // When: resolving a tool-calling flow with that pin.

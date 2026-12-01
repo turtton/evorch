@@ -46,6 +46,8 @@ pub(super) fn fixture_with(
             profile: name.clone(),
             model: None,
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         model.providers.insert(
@@ -170,6 +172,7 @@ async fn cooldown_is_isolated_between_runs() {
             if let EventKind::Provider(ProviderEvent::CooldownStarted {
                 profile,
                 model,
+                attributes: _,
                 failure,
                 cooldown_ms,
                 run_id,
@@ -264,16 +267,22 @@ async fn quota_and_auth_block_the_profile_but_rate_limit_only_blocks_the_model()
                             profile: "profile-0".into(),
                             model: Some("model-0".into()),
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         },
                         RouteCandidateConfig {
                             profile: "profile-0".into(),
                             model: Some("alternate".into()),
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         },
                         RouteCandidateConfig {
                             profile: "profile-1".into(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         },
                     ],
                 )]),
@@ -466,6 +475,8 @@ async fn explicit_preference_never_falls_back_on_timeout() {
             profile: "profile-0".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         purpose: Default::default(),
     };
@@ -497,6 +508,8 @@ async fn explicit_preference_never_falls_back_on_http_400() {
             profile: "profile-0".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         purpose: Default::default(),
     };
@@ -530,6 +543,8 @@ async fn fallback_exhausts_without_attempting_other_logical_routes() {
                         profile: "profile-0".into(),
                         model: None,
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }],
                 ),
                 (
@@ -539,11 +554,15 @@ async fn fallback_exhausts_without_attempting_other_logical_routes() {
                             profile: "profile-1".into(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         },
                         RouteCandidateConfig {
                             profile: "profile-2".into(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         },
                     ],
                 ),
@@ -584,6 +603,8 @@ async fn failing_route_pool_falls_back_to_the_next_chain_entry() {
         profile: profile.into(),
         model: None,
         auto: false,
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     model.agents.worker.base.models = ["route-a", "route-b"]
         .map(|route| config::ChainEntryConfig {

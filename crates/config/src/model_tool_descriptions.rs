@@ -35,10 +35,7 @@ impl Config {
                 if model.trim().is_empty()
                     || model.chars().any(char::is_control)
                     || (!provider.models.is_empty()
-                        && !provider.models.iter().any(|entry| {
-                            entry.id == *model
-                                || entry.id == crate::types::provider::parse_model_speed(model).0
-                        })
+                        && !provider.models.iter().any(|entry| entry.id == *model)
                         && provider.default_model != *model)
                 {
                     return Err(invalid("unknown or invalid route model ID"));

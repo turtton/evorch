@@ -286,6 +286,8 @@ fn schedule_ceiling(
     let set = match speed {
         config::types::provider::ModelSpeed::Fast => schedule.fast.as_ref()?,
         config::types::provider::ModelSpeed::Standard => &schedule.standard,
+        // No price is known for ultrafast, and the standard one is no ceiling for it.
+        config::types::provider::ModelSpeed::Ultrafast => return None,
     };
     let thresholds = std::iter::once(0_u64).chain(
         set.tiers
@@ -331,18 +333,17 @@ impl PriceTable {
 
     /// What one million tokens of `model` can cost at most, in USD: the dearest
     /// price of any token kind (uncached input, output, cache read, cache write)
-    /// under any input-size tier that can apply, at the speed its id names.
+    /// under any input-size tier that can apply, at the speed the candidate sets.
     /// `None` when any of those prices is unknown, so an unknown price is never
     /// read as a cheap one.
     pub fn ceiling_per_million(&self, model: &crate::roles::ModelRef) -> Option<f64> {
         let provider = model
             .provider_type
             .map_or_else(|| model.profile.clone(), |kind| kind.as_str().to_owned());
-        let (base, speed) = config::types::provider::parse_model_speed(&model.model);
         let (schedule, _) =
             self.pricing
-                .comparable_pricing(&provider, Some(&model.profile), base)?;
-        schedule_ceiling(&schedule, speed)
+                .comparable_pricing(&provider, Some(&model.profile), &model.model)?;
+        schedule_ceiling(&schedule, model.attributes.speed)
     }
 
     /// Price every request with tokens at its own speed and input-size tier.

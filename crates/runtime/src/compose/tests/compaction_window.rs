@@ -28,6 +28,8 @@ fn routed_model_with_catalog_window(
                     profile: "local".into(),
                     model: route_model.map(ToString::to_string),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
         },
@@ -235,6 +237,7 @@ fn cursor_route() -> routing::ResolvedRoute {
     routing::ResolvedRoute {
         profile: "local".into(),
         model_id: CURSOR_MODEL.into(),
+        attributes: Default::default(),
     }
 }
 

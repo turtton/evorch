@@ -207,12 +207,13 @@ async fn check_config(
                         .map(|profile| profile.provider_type),
                     profile: route.profile,
                     model: route.model_id,
+                    attributes: route.attributes,
                 }
             }));
         }
-        check
-            .models
-            .sort_by(|a, b| (&a.profile, &a.model).cmp(&(&b.profile, &b.model)));
+        check.models.sort_by(|a, b| {
+            (&a.profile, &a.model, a.attributes).cmp(&(&b.profile, &b.model, b.attributes))
+        });
         check.models.dedup();
         if check.models.is_empty() {
             return Err("no model routes are configured for the preflight roles".into());
@@ -223,6 +224,7 @@ async fn check_config(
             .map(|model| routing::ResolvedRoute {
                 profile: model.profile.clone(),
                 model_id: model.model.clone(),
+                attributes: model.attributes,
             })
             .collect();
         model

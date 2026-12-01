@@ -51,12 +51,12 @@ impl FrozenToolDescriptions {
             .unwrap_or_default();
         let (profile, route_model_id, service_tier) = identity
             .map(|id| {
-                let (_, speed) = config::types::provider::parse_model_speed(&id.model_id);
-                (
-                    Some(id.profile),
-                    Some(id.model_id),
-                    (speed == config::types::provider::ModelSpeed::Fast).then(|| "priority".into()),
-                )
+                let tier = match id.attributes.speed {
+                    config::ModelSpeed::Standard => None,
+                    config::ModelSpeed::Fast => Some("priority".into()),
+                    config::ModelSpeed::Ultrafast => Some("ultrafast".into()),
+                };
+                (Some(id.profile), Some(id.model_id), tier)
             })
             .unwrap_or_default();
         let mut snapshot = Self {
@@ -271,6 +271,7 @@ mod tests {
                     .and_then(|p| p.model.as_deref())
                     .unwrap_or(self.model)
                     .into(),
+                attributes: Default::default(),
             }))
         }
         async fn complete(

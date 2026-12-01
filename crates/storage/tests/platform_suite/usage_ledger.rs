@@ -50,6 +50,7 @@ fn completed(request_id: &str, run_id: Option<&str>) -> ProviderEvent {
         run_id: run_id.map(Into::into),
         reasoning_tokens: Some(7),
         purpose: Some(RequestPurpose::Compaction),
+        access_program: None,
     }
 }
 

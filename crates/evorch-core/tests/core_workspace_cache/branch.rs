@@ -632,6 +632,8 @@ async fn rejected_first_fork_role_leaves_attachment_discardable() {
                 profile: "fixture".into(),
                 model: Some("mock-quick".into()),
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
             ..draft.clone()
         }),

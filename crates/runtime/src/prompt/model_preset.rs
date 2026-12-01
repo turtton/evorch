@@ -60,7 +60,7 @@ impl Table {
         if chain && let Ok(index) = self.members.binary_search_by(|(member, _)| member.cmp(key)) {
             return &self.members[index].1;
         }
-        &self.families[classify(&key.1).config_key()]
+        &self.families[classify(&key.model).config_key()]
     }
 
     pub(crate) fn initial(&self, selected: &InitialPromptSelection) -> Selection {
@@ -117,7 +117,7 @@ impl Table {
             })
             || self.members.windows(2).any(|pair| pair[0].0 >= pair[1].0)
             || self.members.iter().any(|(key, s)| {
-                let family = classify(&key.1).config_key();
+                let family = classify(&key.model).config_key();
                 s.family != family
                     || !valid(s)
                     || (s
@@ -366,6 +366,7 @@ mod tests {
         ResolvedRoute {
             profile: "profile".into(),
             model_id: model_id.into(),
+            attributes: Default::default(),
         }
     }
 

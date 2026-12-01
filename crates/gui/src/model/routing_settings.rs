@@ -14,6 +14,10 @@ pub struct RouteCandidate {
     /// The model override; without it the profile's default model is used.
     pub model: Option<String>,
     pub auto: bool,
+    /// Carried through a save unchanged; this view has no control for it.
+    pub speed: workbench_protocol::model_attributes::ModelSpeed,
+    /// Carried through a save unchanged; this view has no control for it.
+    pub daybreak: workbench_protocol::model_attributes::DaybreakAccess,
 }
 
 impl RouteCandidate {
@@ -22,6 +26,8 @@ impl RouteCandidate {
             provider_profile: self.profile.clone(),
             model: self.model.clone(),
             auto: self.auto,
+            speed: self.speed,
+            daybreak: self.daybreak,
         }
     }
 }
@@ -164,6 +170,8 @@ impl RoutingSettingsModel {
                             profile: candidate.provider_profile.clone(),
                             model: candidate.model.clone(),
                             auto: candidate.auto,
+                            speed: candidate.speed,
+                            daybreak: candidate.daybreak,
                         })
                         .collect(),
                 )
@@ -382,6 +390,7 @@ impl RoutingSettingsModel {
                 profile: self.profile_names.first().cloned().unwrap_or_default(),
                 model: None,
                 auto: false,
+                ..Default::default()
             }],
         );
         self.expanded.insert(name.into());
@@ -492,6 +501,7 @@ impl RoutingSettingsModel {
             profile: self.profile_names.first().cloned().unwrap_or_default(),
             model: None,
             auto: false,
+            ..Default::default()
         }
     }
 
@@ -516,6 +526,7 @@ impl RoutingSettingsModel {
                 profile: profile.clone(),
                 model: Some(model.clone()),
                 auto: false,
+                ..Default::default()
             })
         })
     }

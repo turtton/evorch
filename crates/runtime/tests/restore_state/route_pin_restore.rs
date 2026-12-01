@@ -80,6 +80,7 @@ async fn chat_restore_seeds_the_snapshot_pins_after_restart() {
         position: 1,
         profile: "neuralwatt".into(),
         model: "kimi-k3".into(),
+        attributes: Default::default(),
     };
     let before = runtime(pin_model(vec![pin.clone()]), &config, &storage);
     let prior = before.delegate_background(

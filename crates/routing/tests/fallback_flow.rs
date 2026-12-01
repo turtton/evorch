@@ -30,6 +30,8 @@ fn candidate(profile: &str) -> config::RouteCandidateConfig {
         profile: profile.to_string(),
         model: None,
         auto: false,
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 

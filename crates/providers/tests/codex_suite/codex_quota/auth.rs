@@ -123,6 +123,7 @@ async fn valid_access_with_expired_id_allows_chat_and_quota_without_refresh() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
     chat.send(&ProviderAuth::new(""), &request).await.unwrap();
     let mut client =

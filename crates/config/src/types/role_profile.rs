@@ -173,7 +173,28 @@ pub fn scope_kind_problems(
     providers: &BTreeMap<String, ProviderProfileConfig>,
 ) -> Vec<crate::ConfigError> {
     let mut problems = route_mixing_problems(prefix, routing, providers);
+    problems.extend(route_attribute_problems(prefix, routing, providers));
     problems.extend(chain_kind_problems(prefix, agents, routing, providers));
+    problems
+}
+
+/// 候補の速度・Daybreak が、その profile の送信方式や種別に載らない問題を返す。
+pub fn route_attribute_problems(
+    prefix: &str,
+    routing: &RoutingConfig,
+    providers: &BTreeMap<String, ProviderProfileConfig>,
+) -> Vec<crate::ConfigError> {
+    let mut problems = Vec::new();
+    for (route, candidates) in &routing.routes {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let Some(message) = candidate.attribute_problem(providers) {
+                problems.push(crate::ConfigError::InvalidField {
+                    path: format!("{prefix}routing.routes.{route}[{index}]"),
+                    message,
+                });
+            }
+        }
+    }
     problems
 }
 

@@ -66,6 +66,8 @@ fn candidate(profile: &str, model: &str, auto: bool) -> RouteCandidateConfig {
         profile: profile.into(),
         model: Some(model.into()),
         auto,
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 

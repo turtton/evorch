@@ -14,6 +14,12 @@ use crate::error::RuntimeError;
 pub struct ModelPreference {
     pub profile: String,
     pub model: Option<String>,
+    /// Speed of this selection. Standard (the default) sends no `service_tier`.
+    #[serde(default, skip_serializing_if = "config::ModelSpeed::is_default")]
+    pub speed: config::ModelSpeed,
+    /// Daybreak of this selection. Off (the default) sends nothing.
+    #[serde(default, skip_serializing_if = "config::DaybreakAccess::is_default")]
+    pub daybreak: config::DaybreakAccess,
     /// Reasoning effort sent with this selection; `None` uses the provider default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -54,6 +60,10 @@ pub struct RoutePinRecord {
     pub position: usize,
     pub profile: String,
     pub model: String,
+    /// Speed and Daybreak of the pinned member. A record saved before they existed
+    /// has none, which reads as standard / off.
+    #[serde(default, skip_serializing_if = "config::ModelAttributes::is_default")]
+    pub attributes: config::ModelAttributes,
 }
 
 /// 1 回のモデル呼び出し (agent-loop の complete) の相関文脈。
@@ -452,6 +462,16 @@ pub trait AgentModel: Send + Sync {
         role: Role,
     ) -> String {
         self.selected_model_for_run(&invocation.run_id, role, invocation.category.as_deref())
+    }
+
+    /// Speed and Daybreak of the member [`Self::selected_model_for_invocation`] names. The
+    /// identity string carries neither, so a request that follows it must ask here.
+    fn selected_attributes_for_invocation(
+        &self,
+        _invocation: &AgentInvocationContext,
+        _role: Role,
+    ) -> config::ModelAttributes {
+        config::ModelAttributes::default()
     }
 
     fn selected_model_for_run(&self, _run_id: &str, role: Role, category: Option<&str>) -> String {

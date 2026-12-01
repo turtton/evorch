@@ -245,6 +245,8 @@ fn notices_errors_and_reasoning_are_rows_of_a_closed_set() {
             session_id: "run".into(),
             failure: ProviderFailureKind::RateLimited,
             request_id: None,
+            from_attributes: None,
+            to_attributes: None,
         },
     );
     append(
@@ -255,6 +257,7 @@ fn notices_errors_and_reasoning_are_rows_of_a_closed_set() {
             failure: ProviderFailureKind::Quota,
             cooldown_ms: Some(1500),
             run_id: Some("run".into()),
+            attributes: Default::default(),
         },
     );
     // None of these is a row.

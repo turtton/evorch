@@ -20,7 +20,7 @@ pub use compose::{
 pub use credential::CredentialRef;
 pub use env::{EnvLookup, MapEnv, ProcessEnv};
 pub use error::RoutingError;
-pub use failure::{FailureKind, is_transient, retry_after};
+pub use failure::{FailureKind, is_access_program_denial, is_transient, retry_after};
 pub use health::{Cooldown, ProviderHealth};
 pub use profile::ProviderProfile;
 pub use router::{MemberKey, member_key};

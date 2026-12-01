@@ -87,6 +87,7 @@ impl AgentModel for GateModel {
                 output_schema: None,
                 observation: None,
                 responses_replay: None,
+                access_program: None,
             },
         });
         self.entered.notify_one();

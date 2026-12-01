@@ -374,12 +374,16 @@ fn provider_kind_edits_reject_incompatible_chains_and_mixed_routes_without_writi
                         profile: name.into(),
                         model: Some("target".into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }];
                     if usage == "mixed" {
                         candidates.push(config::RouteCandidateConfig {
                             profile: name.into(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         });
                     }
                     scope.routing.routes.insert("pool".into(), candidates);
@@ -512,6 +516,8 @@ fn image_generator_save_rejects_unsupported_auto_candidates_without_writing() {
                 profile: "local".into(),
                 model: Some("gpt-image-1".into()),
                 auto: true,
+                daybreak: Default::default(),
+                speed: Default::default(),
             });
         let result = config::save_role_profile_bindings(&path, scope, Some(&routing), None);
         assert!(result.is_err(), "unsupported image provider must not save");

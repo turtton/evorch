@@ -12,6 +12,8 @@ fn enable(runtime: AgentRuntime, model: &Model) -> AgentRuntime {
             profile: "quick".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         },
     })
 }

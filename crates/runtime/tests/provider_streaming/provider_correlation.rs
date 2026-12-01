@@ -90,6 +90,7 @@ impl AgentModel for ProviderCorrelatedModel {
                 run_id: invocation.run_id.clone(),
                 purpose: Default::default(),
             }),
+            access_program: None,
         };
         self.client
             .send(&self.auth, &request)

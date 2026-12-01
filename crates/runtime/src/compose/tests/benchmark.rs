@@ -288,6 +288,8 @@ async fn benchmark_never_silently_strips_tools() {
             profile: "local".into(),
             model: Some("custom".into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     };

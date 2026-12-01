@@ -1431,6 +1431,8 @@ fn model_preference(preference: &ModelPreference) -> runtime::ModelPreference {
     runtime::ModelPreference {
         profile: preference.profile.clone(),
         model: preference.model.clone(),
+        speed: crate::model_attributes::speed_from_wire(preference.speed),
+        daybreak: crate::model_attributes::daybreak_from_wire(preference.daybreak),
         reasoning_effort: preference.reasoning_effort.clone(),
     }
 }

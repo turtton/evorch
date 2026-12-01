@@ -63,9 +63,7 @@ impl RoutedModel {
                 .client
                 .image_generation()
                 .ok_or("image generation capability is unavailable")?;
-            request.model = config::types::provider::parse_model_speed(&route.model_id)
-                .0
-                .into();
+            request.model = route.model_id.clone();
             match capability.generate(&provider.auth, &request).await {
                 Ok(response) => {
                     return Ok(crate::image_generation::GeneratedImage {

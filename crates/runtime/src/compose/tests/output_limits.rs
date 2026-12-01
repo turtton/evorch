@@ -218,6 +218,8 @@ async fn preferences_keep_identical_model_ids_in_different_profiles_separate() {
                         profile: profile.into(),
                         model: Some("catalog-model".into()),
                         reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }),
                     ..Default::default()
                 },

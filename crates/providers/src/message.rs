@@ -491,6 +491,10 @@ pub struct ChatRequest {
     /// サービス階層。未指定なら標準処理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<ServiceTier>,
+    /// Codex の Daybreak (`access_programs.cyber`)。未指定なら何も送らない。Codex の Responses
+    /// 以外の方言はこの値を送らない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_program: Option<crate::DaybreakProgram>,
     /// 最終回答の構造制約。未指定なら通常のテキスト生成。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<JsonSchema>,
@@ -658,6 +662,7 @@ mod tests {
             service_tier: None,
             output_schema: None,
             observation: None,
+            access_program: None,
         };
 
         let json = serde_json::to_value(&request).unwrap();

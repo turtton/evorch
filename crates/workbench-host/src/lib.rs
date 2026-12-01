@@ -27,6 +27,7 @@ pub mod invocations;
 pub mod lane;
 pub mod lane_delivery;
 pub mod lane_management;
+mod model_attributes;
 pub mod projection;
 pub mod projects;
 pub mod provenance;

@@ -20,7 +20,7 @@ use crate::roles;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDescriptionChange {
     pub profile: String,
-    /// The route model ID the description is selected by, `+fast` included.
+    /// The route model ID the description is selected by.
     pub route_model_id: String,
     pub tool: String,
     /// SHA-256 of the description each side sends: its override, or else the

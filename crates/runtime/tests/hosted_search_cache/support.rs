@@ -51,6 +51,8 @@ pub(super) async fn model(
                     profile: "codex".into(),
                     model: Some(MODEL.into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
         },

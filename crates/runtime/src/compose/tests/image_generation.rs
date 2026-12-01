@@ -180,6 +180,7 @@ async fn ac5_ac7_image_chain_fallback_includes_404_and_shares_auth_quota_cooldow
         let route = routing::ResolvedRoute {
             profile: "profile-0".into(),
             model_id: "model-0".into(),
+            attributes: Default::default(),
         };
         let shared = matches!(
             &error,
@@ -239,6 +240,7 @@ async fn ac5_rejected_stops_without_fallback_or_cooldown() {
     let route = routing::ResolvedRoute {
         profile: "profile-0".into(),
         model_id: "model-0".into(),
+        attributes: Default::default(),
     };
     let health = model.existing_run_health("").unwrap();
     assert!(
@@ -279,6 +281,7 @@ async fn ac5_image_quota_retry_after_reaches_shared_health() {
     let other = routing::ResolvedRoute {
         profile: "profile-0".into(),
         model_id: "model-1".into(),
+        attributes: Default::default(),
     };
     assert!(
         !model

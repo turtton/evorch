@@ -42,6 +42,7 @@ async fn send(base_url: &str, bus: &EventBus) -> Result<ChatResponse, ProviderEr
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
     tokio::time::timeout(
         Duration::from_secs(10),

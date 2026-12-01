@@ -724,6 +724,7 @@ async fn provider_exit_before_startup_scan_still_grants_exact_five_minute_grace(
             purpose: None,
             service_tier: None,
             usage_reported: true,
+            access_program: None,
         }));
     f.runtime.monitor_lanes().unwrap();
     assert!(episodes(&f).is_empty());

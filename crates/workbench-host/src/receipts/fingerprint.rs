@@ -55,6 +55,8 @@ pub fn chat_fingerprint(chat: &ChatInput) -> String {
             hasher.update([1]);
             field(&mut hasher, preference.profile.as_bytes());
             optional(&mut hasher, preference.model.as_deref().map(str::as_bytes));
+            field(&mut hasher, preference.speed.as_str().as_bytes());
+            field(&mut hasher, preference.daybreak.as_str().as_bytes());
             optional(
                 &mut hasher,
                 preference.reasoning_effort.as_deref().map(str::as_bytes),
@@ -144,6 +146,8 @@ mod tests {
                         profile: "fast".into(),
                         model: None,
                         reasoning_effort: None,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     });
             }),
             ("fork", |c| {

@@ -126,6 +126,7 @@ fn canonical_request_converts_to_anthropic_wire_shape() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
 
     let wire = serde_json::to_value(to_wire_request(&request, true)).unwrap();
@@ -181,6 +182,7 @@ fn user_only_blocks_follow_anthropic_role_constraints() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
 
     let wire = serde_json::to_value(to_wire_request(&request, false)).unwrap();
@@ -222,6 +224,7 @@ fn top_level_schema_combinators_are_omitted_for_anthropic() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
 
     let wire = serde_json::to_value(to_wire_request(&request, false)).unwrap();
@@ -383,6 +386,7 @@ fn tool_result_images_are_native_image_blocks() {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     };
 
     let wire = serde_json::to_value(to_wire_request(&request, false)).unwrap();

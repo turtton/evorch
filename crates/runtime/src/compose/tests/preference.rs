@@ -37,6 +37,8 @@ async fn catalog_timeout_and_rate_limit_cannot_become_model_absence() {
                 profile: "local".into(),
                 model: None,
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             }),
             ..Default::default()
         };
@@ -91,6 +93,8 @@ async fn complete_uses_model_preference_over_routing_rules() {
             profile: "profile-b".into(),
             model: Some("override-b".into()),
             reasoning_effort: Some("high".into()),
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
     )
     .await;
@@ -113,6 +117,8 @@ async fn complete_rejects_unknown_preferred_profile() {
             profile: "missing".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
     )
     .await;
@@ -142,6 +148,8 @@ async fn complete_rejects_unlisted_preferred_model() {
             profile: "profile-b".into(),
             model: Some("missing-model".into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
     )
     .await;
@@ -169,6 +177,8 @@ async fn preferred_failure_preserves_detail_without_fallback() {
             profile: "profile-b".into(),
             model: None,
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
     )
     .await;

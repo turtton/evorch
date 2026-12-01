@@ -42,6 +42,7 @@ fn completed(id: &str, input_tokens: u64, cache_read_tokens: u64) -> Event {
         run_id: Some(RUN.to_string()),
         purpose: Some(RequestPurpose::Agent),
         reasoning_tokens: None,
+        access_program: None,
     }))
 }
 

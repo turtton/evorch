@@ -223,6 +223,7 @@ fn every_mapper_emitted_key_is_whitelisted() {
                 run_id: Some("run-1".to_owned()),
                 purpose: None,
                 reasoning_tokens: None,
+                access_program: None,
             },
             6,
         ),

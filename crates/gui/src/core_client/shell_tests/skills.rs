@@ -102,6 +102,8 @@ impl Screen {
                         let role = RoleModelChoice {
                             model: "fixture/default".into(),
                             reasoning_effort: None,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         };
                         let catalog = ProjectModelChoices {
                             project,

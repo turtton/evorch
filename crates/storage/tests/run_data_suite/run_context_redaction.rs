@@ -231,6 +231,7 @@ mod responses_reasoning {
             account: ResponsesAccount::Codex {
                 identity: "account-b3".into(),
             },
+            access_program: None,
         }
     }
 

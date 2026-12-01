@@ -59,6 +59,8 @@ async fn ac12_ac16_generated_preview_preserves_wire_prefix_and_input_derived_cac
                         profile: "images".into(),
                         model: Some("gpt-image-2".into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }],
                 );
                 config.agents.roles.image_generator.models =

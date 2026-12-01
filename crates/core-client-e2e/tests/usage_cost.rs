@@ -118,6 +118,7 @@ fn completed(request_id: &str, run: &str, input_tokens: u64) -> event_bus::Event
         run_id: Some(run.into()),
         reasoning_tokens: None,
         purpose: None,
+        access_program: None,
     })
 }
 

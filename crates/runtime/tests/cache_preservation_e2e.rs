@@ -4534,6 +4534,8 @@ async fn learning_wire_case(retry: bool) {
                 profile: "local".into(),
                 model: None,
                 reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
             },
         })
         .with_learning_origin(runtime::learning_jobs::current_origin(

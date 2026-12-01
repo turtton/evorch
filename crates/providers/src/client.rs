@@ -23,6 +23,17 @@ pub trait ProviderClient: Send + Sync {
     ) -> Result<Option<crate::ResolvedResponsesScope>, ProviderError> {
         Ok(None)
     }
+    /// Why the speed and Daybreak `request` names cannot be sent to this provider, judged from
+    /// the wire's own catalog snapshot before any inference HTTP. `None` means they can be
+    /// sent, including when the catalog says nothing about them. A provider with no catalog
+    /// of these attributes never refuses.
+    async fn attribute_refusal(
+        &self,
+        _auth: &ProviderAuth,
+        _request: &ChatRequest,
+    ) -> Result<Option<String>, ProviderError> {
+        Ok(None)
+    }
     /// Native authenticated discovery. `None` uses the legacy catalog adapter.
     async fn list_models(
         &self,
@@ -540,6 +551,7 @@ mod tests {
             service_tier: None,
             output_schema: None,
             observation: None,
+            access_program: None,
         }
     }
 

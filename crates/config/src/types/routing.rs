@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::model_attributes::{DaybreakAccess, ModelAttributes, ModelSpeed};
 use super::provider::{ModelKind, ProviderProfileConfig};
 
 /// ルーティング設定。
@@ -88,9 +89,44 @@ pub struct RouteCandidateConfig {
     /// 同じモデルの自動グルーピングで追加された候補か。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    /// 処理速度。省略時は `standard`。同じ profile・モデルでも速度が違えば別の候補になる。
+    #[serde(skip_serializing_if = "ModelSpeed::is_default")]
+    pub speed: ModelSpeed,
+    /// Codex の Daybreak。省略時は `off`。同じ profile・モデルでも違えば別の候補になる。
+    #[serde(skip_serializing_if = "DaybreakAccess::is_default")]
+    pub daybreak: DaybreakAccess,
 }
 
 impl RouteCandidateConfig {
+    /// 候補の 2 つの属性。
+    pub const fn attributes(&self) -> ModelAttributes {
+        ModelAttributes::new(self.speed, self.daybreak)
+    }
+
+    /// 属性が候補の送信先で扱えない理由 (静的に決まる誤り)。扱える場合と、profile が未定義で
+    /// 決められない場合は `None`。カタログから分かる非対応はここでは判定しない。
+    pub fn attribute_problem(
+        &self,
+        providers: &BTreeMap<String, ProviderProfileConfig>,
+    ) -> Option<String> {
+        let attributes = self.attributes();
+        if attributes.is_default() {
+            return None;
+        }
+        let profile = providers.get(&self.profile)?;
+        let model = self.model_id(providers).unwrap_or_default();
+        let target = format!("candidate `{}/{model}`", self.profile);
+        if profile.model_kind(model) == ModelKind::ImageGeneration {
+            return Some(format!(
+                "{target} is an image_generation model, which takes no speed or daybreak"
+            ));
+        }
+        profile
+            .api_protocol
+            .attribute_problem(attributes)
+            .map(|reason| format!("{target}: {reason}"))
+    }
+
     /// 候補が送るモデル ID。`model` の上書き、なければ profile の `default_model`。
     /// profile が未定義で `model` もなければ `None`。
     pub fn model_id<'a>(
@@ -233,6 +269,8 @@ default_model = "gpt-5"
             profile: profile.into(),
             model: model.map(Into::into),
             auto: false,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }
     }
 

@@ -33,6 +33,8 @@ async fn another_runs_auth_failure_preserves_primary_pin_and_cached_prefix() {
                     profile: "fallback".into(),
                     model: None,
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             );
             config.agents.worker.base.models = vec![

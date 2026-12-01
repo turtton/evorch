@@ -784,6 +784,7 @@ pub(crate) mod responses_replay_tests {
             account: providers::ResponsesAccount::Codex {
                 identity: "account-a".into(),
             },
+            access_program: None,
         }
     }
     pub(crate) fn opaque(id: &str, scope: providers::ResolvedResponsesScope) -> Message {

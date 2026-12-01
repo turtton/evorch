@@ -55,6 +55,8 @@ async fn benchmark_preserves_http_payload_and_rejects_cross_protocol_before_requ
                     profile: "local".into(),
                     model: Some("model-a".into()),
                     auto: false,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }],
             )]),
         },
@@ -149,6 +151,8 @@ async fn benchmark_preserves_http_payload_and_rejects_cross_protocol_before_requ
         profile: "alternate".into(),
         model: Some("model-a".into()),
         reasoning_effort: None,
+        daybreak: Default::default(),
+        speed: Default::default(),
     };
     assert!(model.freeze_for_benchmark(incompatible).is_err());
     assert_eq!(

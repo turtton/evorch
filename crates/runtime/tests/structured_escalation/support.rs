@@ -127,6 +127,8 @@ fn harness_with_model(
                         profile: "local".into(),
                         model: Some(MODEL.into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }],
                 ),
                 (
@@ -135,6 +137,8 @@ fn harness_with_model(
                         profile: "local".into(),
                         model: Some(MODEL.into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }],
                 ),
                 (
@@ -143,6 +147,8 @@ fn harness_with_model(
                         profile: "local".into(),
                         model: Some(review_model.into()),
                         auto: false,
+                        daybreak: Default::default(),
+                        speed: Default::default(),
                     }],
                 ),
             ]),
@@ -231,6 +237,8 @@ pub(super) fn harness_fallback(base_url: &str, timeout: Duration) -> Harness {
                             profile: (*name).into(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         })
                         .collect(),
                 ),
@@ -242,6 +250,8 @@ pub(super) fn harness_fallback(base_url: &str, timeout: Duration) -> Harness {
                             profile: (*name).into(),
                             model: None,
                             auto: false,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         })
                         .collect(),
                 ),

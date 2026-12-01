@@ -856,6 +856,8 @@ impl Built {
                         let role = RoleModelChoice {
                             model: "fixture/default".into(),
                             reasoning_effort: None,
+                            daybreak: Default::default(),
+                            speed: Default::default(),
                         };
                         QueryReply::Settings(SettingsReply::ModelChoices(ProjectModelChoices {
                             project,

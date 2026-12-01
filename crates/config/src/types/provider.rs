@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::edit_tool::{EditToolConfig, EditToolSelection, resolve_edit_tool};
+pub use super::model_attributes::ModelSpeed;
 
 /// プロバイダの種別 (設定ファイル上の表現)。
 ///
@@ -117,6 +118,53 @@ pub enum ApiProtocolConfig {
     OpenAiCodexResponses,
     /// Cursor Connect agent protocol.
     CursorAgent,
+}
+
+impl ApiProtocolConfig {
+    /// この方式のアダプタが `service_tier` を送れるか。fast の送信可否を決める唯一の判定で、
+    /// 設定の検査・GUI の選択肢・送信前の検証が共有する。
+    pub const fn sends_service_tier(self) -> bool {
+        matches!(
+            self,
+            Self::OpenAiResponses | Self::OpenAiCompletions | Self::OpenAiCodexResponses
+        )
+    }
+
+    /// Codex 専用の属性 (ultrafast と Daybreak) を送れるか。
+    pub const fn sends_codex_attributes(self) -> bool {
+        matches!(self, Self::OpenAiCodexResponses)
+    }
+
+    /// 属性が この方式に載らない理由。載る場合は `None`。
+    pub fn attribute_problem(self, attributes: super::ModelAttributes) -> Option<String> {
+        use super::model_attributes::{DaybreakAccess, ModelSpeed};
+        let label = match self {
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::OpenAiResponses => "openai-responses",
+            Self::OpenAiCompletions => "openai-completions",
+            Self::OpenAiCodexResponses => "openai-codex-responses",
+            Self::CursorAgent => "cursor-agent",
+        };
+        match attributes.speed {
+            ModelSpeed::Standard => {}
+            ModelSpeed::Fast if self.sends_service_tier() => {}
+            ModelSpeed::Fast => {
+                return Some(format!("speed = \"fast\" cannot be sent over {label}"));
+            }
+            ModelSpeed::Ultrafast if self.sends_codex_attributes() => {}
+            ModelSpeed::Ultrafast => {
+                return Some(format!(
+                    "speed = \"ultrafast\" is a Codex tier and cannot be sent over {label}"
+                ));
+            }
+        }
+        (attributes.daybreak != DaybreakAccess::Off && !self.sends_codex_attributes()).then(|| {
+            format!(
+                "daybreak = \"{}\" is a Codex program and cannot be sent over {label}",
+                attributes.daybreak.as_str()
+            )
+        })
+    }
 }
 
 /// 認証情報の参照方法。
@@ -380,7 +428,9 @@ impl PriceSchedule {
         let standard = self.standard.rates_for(input_tokens);
         match (speed, &self.fast) {
             (ModelSpeed::Fast, Some(fast)) => fast.rates_for(input_tokens).or(standard),
-            (ModelSpeed::Fast, None) | (ModelSpeed::Standard, _) => standard,
+            (ModelSpeed::Fast, None) | (ModelSpeed::Standard | ModelSpeed::Ultrafast, _) => {
+                standard
+            }
         }
     }
 }
@@ -649,13 +699,11 @@ impl ProviderProfileConfig {
 
     /// このプロファイルで `model_id` を使うときの実効の種別 (ADR 0038)。
     ///
-    /// 同じ ID (なければ fast 版の元の ID) の登録があればその実効の種別、なければ ID からの推定。
+    /// 同じ ID の登録があればその実効の種別、なければ ID からの推定。
     pub fn model_kind(&self, model_id: &str) -> ModelKind {
-        let (base, _) = parse_model_speed(model_id);
         self.models
             .iter()
             .find(|entry| entry.id == model_id)
-            .or_else(|| self.models.iter().find(|entry| entry.id == base))
             .map_or_else(
                 || ModelKind::infer(model_id),
                 ModelEntryConfig::effective_kind,
@@ -664,8 +712,7 @@ impl ProviderProfileConfig {
 
     /// `model_id` (プロファイル名を除いたモデル ID) に提示する編集ツールを返す。
     ///
-    /// model entry > プロファイル > 既定判定の順に解決する。`+fast` 付きの ID は、
-    /// 完全一致する entry がなければ base ID の entry を使う。
+    /// model entry > プロファイル > 既定判定の順に解決する。
     pub fn edit_tool_for(&self, model_id: &str) -> EditToolConfig {
         resolve_edit_tool(self.provider_type, self.edit_tool, model_id, |id| {
             self.models
@@ -752,31 +799,6 @@ pub const NEURALWATT_DEFAULT_MODEL: &str = "nw-small";
 
 /// Neuralwatt の credential 省略時に使う環境変数名。
 pub const NEURALWATT_API_KEY_ENV: &str = "NEURALWATT_API_KEY";
-
-/// Codexの対応モデルにだけ生成するfast variantの識別用suffix。
-pub const FAST_MODEL_SUFFIX: &str = "+fast";
-
-/// モデル処理速度。Fastのクォータ消費は標準の約2〜2.5倍。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelSpeed {
-    /// 標準処理。
-    Standard,
-    /// 優先処理。
-    Fast,
-}
-
-/// 末尾のfast markerを一つだけ分離する。空のbaseになる場合は通常IDとして扱う。
-pub fn parse_model_speed(model_id: &str) -> (&str, ModelSpeed) {
-    match model_id.strip_suffix(FAST_MODEL_SUFFIX) {
-        Some(base) if !base.is_empty() => (base, ModelSpeed::Fast),
-        Some(_) | None => (model_id, ModelSpeed::Standard),
-    }
-}
-
-/// Codexカタログでfast対応が広告されたbaseからvariant IDを生成する。
-pub fn fast_variant_id(base: &str) -> String {
-    format!("{base}{FAST_MODEL_SUFFIX}")
-}
 
 impl Default for ProviderProfileConfig {
     fn default() -> Self {
@@ -1765,10 +1787,6 @@ default_model = "gpt-5"
         assert_eq!(profile.model_kind("gpt-image-1"), ModelKind::Chat);
         assert_eq!(
             profile.model_kind("house-painter"),
-            ModelKind::ImageGeneration
-        );
-        assert_eq!(
-            profile.model_kind("house-painter+fast"),
             ModelKind::ImageGeneration
         );
         assert_eq!(profile.model_kind("dall-e-3"), ModelKind::ImageGeneration);

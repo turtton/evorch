@@ -212,6 +212,8 @@ pub fn differing_messages(
                     profile: "fast".into(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 })
             }),
         ),

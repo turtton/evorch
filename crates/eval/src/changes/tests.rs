@@ -8,6 +8,8 @@ fn route(model: &str) -> Vec<RouteCandidateConfig> {
         profile: "p".into(),
         model: Some(model.into()),
         auto: false,
+        daybreak: Default::default(),
+        speed: Default::default(),
     }]
 }
 

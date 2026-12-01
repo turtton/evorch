@@ -398,6 +398,7 @@ fn terminal_summary_text_omits_responses_native_items() {
                     service_tier: None,
                     endpoint_fingerprint: "cd".repeat(32),
                     account: providers::ResponsesAccount::Unavailable,
+                    access_program: None,
                 },
             },
             providers::ContentBlock::Text {

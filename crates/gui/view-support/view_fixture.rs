@@ -44,6 +44,8 @@ pub fn candidate(profile: &str, model: Option<&str>, kind: ModelKind) -> RouteCa
         model: model.map(Into::into),
         auto: false,
         kind: Some(kind),
+        daybreak: Default::default(),
+        speed: Default::default(),
     }
 }
 

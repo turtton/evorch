@@ -205,20 +205,13 @@ impl RoutedModel {
         catalog: Option<&catalog::ModelCatalog>,
     ) -> Option<u64> {
         let profile = self.provider_configs.get(&route.profile)?;
-        let (base_model, _) = config::types::provider::parse_model_speed(&route.model_id);
         let entry = profile
             .models
             .iter()
             .filter(|entry| entry.enabled)
             .find(|entry| entry.id == route.model_id)
-            .or_else(|| {
-                profile
-                    .models
-                    .iter()
-                    .find(|entry| entry.enabled && entry.id == base_model)
-            })
             .cloned()
-            .unwrap_or_else(|| config::ModelEntryConfig::enabled(base_model));
+            .unwrap_or_else(|| config::ModelEntryConfig::enabled(&route.model_id));
         crate::model_resolve::resolve_model_output_limit(
             &entry,
             &self.model_presets,
@@ -234,11 +227,7 @@ impl RoutedModel {
             .filter(|provider| {
                 provider.profile.api_protocol == model::ApiProtocol::AnthropicMessages
             })
-            .map(|_| {
-                anthropic::default_limit(
-                    config::types::provider::parse_model_speed(&route.model_id).0,
-                )
-            })
+            .map(|_| anthropic::default_limit(&route.model_id))
     }
 
     fn uses_output_limit_catalog(&self, route: &routing::ResolvedRoute) -> bool {
@@ -304,7 +293,7 @@ impl RoutedModel {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(run_id)
             && saved.profile == route.profile
-            && saved.model == config::types::provider::parse_model_speed(&route.model_id).0
+            && saved.model == route.model_id
         {
             return saved.limit;
         }

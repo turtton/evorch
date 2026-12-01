@@ -58,6 +58,8 @@ async fn fast_explicit_preference_strips_marker() {
                     profile: "local".into(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 }),
                 purpose: Default::default(),
             },

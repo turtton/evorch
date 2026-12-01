@@ -51,6 +51,7 @@ fn request() -> ChatRequest {
         service_tier: None,
         output_schema: None,
         observation: None,
+        access_program: None,
     }
 }
 

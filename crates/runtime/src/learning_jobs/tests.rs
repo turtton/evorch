@@ -156,6 +156,8 @@ impl Fixture {
                     profile: "quick".into(),
                     model: None,
                     reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
                 },
             })
             .with_learning_origin(origin)

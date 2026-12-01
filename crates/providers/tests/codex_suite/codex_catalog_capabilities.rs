@@ -262,11 +262,20 @@ async fn reading_the_catalog_again_does_not_change_what_a_running_client_sends()
     let running = client(&server, seeded_store());
     let mut asked = request();
     asked.service_tier = Some(ServiceTier::Priority);
+    let standard = request();
     running
-        .send(&ProviderAuth::new(""), &asked)
+        .send(&ProviderAuth::new(""), &standard)
         .await
         .expect("first request");
     let first = sent_bodies(&server).await;
+    assert!(
+        running
+            .attribute_refusal(&ProviderAuth::new(""), &asked)
+            .await
+            .unwrap()
+            .is_some(),
+        "a list that was read completely without priority rules fast out"
+    );
 
     // The settings side reads the catalog through its own client after the backend started
     // to advertise priority and a program.
@@ -301,9 +310,18 @@ async fn reading_the_catalog_again_does_not_change_what_a_running_client_sends()
         "the running client keeps the snapshot it sent with"
     );
 
+    assert!(
+        running
+            .attribute_refusal(&ProviderAuth::new(""), &asked)
+            .await
+            .unwrap()
+            .is_some(),
+        "the refusal is judged from the fixed snapshot, not the re-read"
+    );
+
     // The running client sends the same shape as before.
     running
-        .send(&ProviderAuth::new(""), &asked)
+        .send(&ProviderAuth::new(""), &standard)
         .await
         .expect("second request");
     let second = sent_bodies(&server).await;

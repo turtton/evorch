@@ -57,7 +57,7 @@ pub(super) fn freeze(
         // service_tier.
         _ => {}
     }
-    let (model_id, _) = config::types::provider::parse_model_speed(&route.model_id);
+    let model_id = route.model_id.as_str();
     if settings.preference.reasoning_effort.is_some()
         && model
             .router

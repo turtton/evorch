@@ -10,6 +10,8 @@ fn context(run_id: &str, model_id: &str) -> AgentInvocationContext {
             profile: "local".into(),
             model: Some(model_id.into()),
             reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
         }),
         ..Default::default()
     }
