@@ -30,7 +30,7 @@ const MAX_WHEEL_DELTA: f64 = 10_000.0;
 const LINE_HEIGHT: f32 = 40.0;
 const DOUBLE_CLICK_SECONDS: f64 = 0.5;
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
-/// Longest text one paste or commit sends (the wire bounds a whole request).
+/// Longest text one commit sends (the wire bounds a whole request).
 pub(super) const MAX_TEXT_CHARS: usize = 8192;
 
 pub(super) const METHOD_MOUSE: &str = "Input.dispatchMouseEvent";
@@ -736,11 +736,9 @@ impl Translator {
                         });
                     }
                 }
-                Event::Paste(text) if surface.focused && !self.composing && !text.is_empty() => {
-                    out.push(Input::Insert {
-                        text: limited(text),
-                    });
-                }
+                // The host clipboard is never read into the page (ADR 0034): a
+                // paste is not forwarded. IME commits still insert text below.
+                Event::Paste(_) => {}
                 Event::Text(text) if surface.focused && !self.composing && !text.is_empty() => {
                     out.push(Input::Char {
                         text: limited(text),

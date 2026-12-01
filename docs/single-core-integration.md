@@ -479,7 +479,13 @@ layout while the section opened). A test scrolls the column away first and check
 header is in view after the request. A page whose core has no browser capability refuses a preview with a status
 message instead of waiting.
 
-**Exit and kill contract.** The GUI releases only what it owns: its own subscriptions
+**Exit and kill contract (superseded for the desktop preview).** The desktop preview no longer
+opens tabs in the core's renderer: the window runs its pages in a helper it owns
+(`crates/gui/src/core_client/local_preview*`), so there is no `ClientPreview` tab of a window to
+release, and the `preview_cef` exit and kill scenarios were replaced by the independence tests in
+`docs/browser.md`. The text below describes the earlier behaviour that the core still supports.
+
+The GUI releases only what it owns: its own subscriptions
 and the preview tabs it opened itself (`ClientPreview` tabs). `Feature::release()`
 (default: nothing) returns the commands; the browser feature returns `CloseRendererTab`
 for its own tabs only. `connection.rs::release_own()` runs on `Action::Shutdown` or a

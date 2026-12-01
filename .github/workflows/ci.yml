@@ -1251,8 +1251,10 @@ jobs:
           cargo build -p evorch-renderer
           export EVORCH_RENDERER_EXE="$PWD/target/ci-shared/debug/evorch-renderer"
           scripts/guard-cargo.sh run -p evorch-core --features renderer-test-helper --test renderer_owner_cef --run-ignored only --success-output immediate --no-tests fail
-      # Stage 16b PR V: the core-client page against a production core and the real
-      # helper (conversation -> artifact -> preview -> inspection; exit and kill).
+      # The core-client page against a production core and the real helper: conversation ->
+      # artifact -> preview -> inspection, the preview running in the helper the window starts
+      # itself (sealed guard bundle of guard-cargo.sh + EVORCH_RENDERER_EXE) while the core's
+      # renderer stays unused or full, and an agent's inspection with and without a window.
       - name: Core-client page through real CEF
         env:
           CARGO_TARGET_DIR: target/ci-shared

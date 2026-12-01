@@ -1,0 +1,131 @@
+//! A mailbox-only owner for tests of what drives it: no worker and no helper. A test plays the
+//! helper by taking the work the worker would execute and answering it, so the order in which
+//! the owner asks for things is observable without a process or a clock.
+use super::*;
+
+pub(in crate::core_client) enum Served {
+    Open {
+        tab: TabId,
+        html: Vec<u8>,
+        viewport: Viewport,
+    },
+    Streaming {
+        tab: TabId,
+        enabled: bool,
+    },
+    Resize {
+        tab: TabId,
+        viewport: Viewport,
+    },
+    Action {
+        tab: TabId,
+        action: Action,
+    },
+    Input {
+        input: Input,
+    },
+    Close,
+}
+
+impl LocalPreview {
+    pub(in crate::core_client) fn detached() -> Self {
+        Self {
+            shared: Arc::new(Shared::default()),
+            worker: None,
+        }
+    }
+
+    /// The next thing the worker would do, done as a helper that accepts everything. An action
+    /// stays in flight until [`Self::answer`].
+    pub(in crate::core_client) fn serve_next(&self) -> Option<Served> {
+        let next = self.shared.state.lock().unwrap().next();
+        let (tab, work) = next?;
+        Some(match work {
+            Work::Open(open) => {
+                commit_update(&self.shared, tab, Update::Opened(open.viewport));
+                Served::Open {
+                    tab,
+                    html: open.html,
+                    viewport: open.viewport,
+                }
+            }
+            Work::Close { .. } => {
+                finish_tab(&self.shared, tab, Error::Cancelled);
+                Served::Close
+            }
+            Work::Streaming(enabled) => {
+                commit_update(&self.shared, tab, Update::Streaming(enabled));
+                Served::Streaming { tab, enabled }
+            }
+            Work::Resize(viewport) => {
+                commit_update(&self.shared, tab, Update::Resized(viewport));
+                Served::Resize { tab, viewport }
+            }
+            Work::Action(action) => Served::Action { tab, action },
+            Work::Input(input) => Served::Input { input },
+        })
+    }
+
+    pub(in crate::core_client) fn answer(&self, tab: TabId, result: Result<ActionResult, Error>) {
+        commit_update(&self.shared, tab, Update::Action(result));
+    }
+
+    /// A frame of the helper, kept only while the tab is shown and streaming.
+    pub(in crate::core_client) fn publish(&self, tab: TabId, frame: Arc<ReceivedFrame>) {
+        let state = self.shared.state.lock().unwrap();
+        if let Some(slot) = state.tabs.get(&tab)
+            && slot.visible
+            && slot.streaming
+            && !slot.cancelled
+        {
+            slot.output.lock().unwrap().frame = Some(frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Given: a shown tab whose "start streaming" was sent but whose answer never came
+    // When: the owner gives up on that request and the tab is then dropped
+    // Then: the helper is told to stop streaming once before the tab is closed, because the
+    //       start may have taken effect
+    #[test]
+    fn an_unanswered_streaming_start_is_stopped_once_before_the_close() {
+        let scope = Scope {
+            connection: 1,
+            selection: 1,
+        };
+        let local = LocalPreview::detached();
+        local.set_scope(Some(scope));
+        let tab = local
+            .open(
+                scope,
+                Open {
+                    html: b"<p>x</p>".to_vec(),
+                    viewport: Viewport {
+                        width: 64,
+                        height: 64,
+                    },
+                    frame_rate: 30,
+                    timeout_ms: 1000,
+                },
+            )
+            .unwrap();
+        let id = match local.serve_next() {
+            Some(Served::Open { tab, .. }) => tab,
+            _ => panic!("the page is opened first"),
+        };
+        tab.set_visible(true);
+        let (asked, work) = local.shared.state.lock().unwrap().next().unwrap();
+        assert!(matches!(work, Work::Streaming(true)) && asked == id);
+        fail_update(&local.shared, id, Error::Cancelled, true, false);
+        drop(tab);
+        assert!(matches!(
+            local.serve_next(),
+            Some(Served::Streaming { enabled: false, .. })
+        ));
+        assert!(matches!(local.serve_next(), Some(Served::Close)));
+    }
+}
