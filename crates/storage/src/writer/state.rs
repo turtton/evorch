@@ -12,6 +12,9 @@ use crate::repo::{catalog, event, metrics};
 use crate::resume_intent::IntentCommitError;
 use crate::{HardLimits, StorageConfig, StorageError};
 
+#[cfg(feature = "test-support")]
+use crate::test_support::{CleanStopWriterObserver, CleanStopWriterStep};
+
 #[path = "tool_body_retention.rs"]
 mod tool_body_retention;
 
@@ -151,6 +154,8 @@ pub(super) fn run_writer_with_index(
         event_retention_cursor: Default::default(),
     };
     let mut seal_barrier = None;
+    #[cfg(feature = "test-support")]
+    let mut clean_stop_observer: Option<CleanStopWriterObserver> = None;
     let seal_reply = loop {
         let deadline = state.next_flush_at.min(state.next_checkpoint_at);
         let deadline = state
@@ -165,7 +170,32 @@ pub(super) fn run_writer_with_index(
         let preceding_seal_barrier = seal_barrier.take();
         let idle = matches!(received, Err(RecvTimeoutError::Timeout));
         let ordinary = matches!(&received, Ok(command) if !matches!(command, Command::Index(_)));
+        #[cfg(feature = "test-support")]
+        if let (Some(observe), Ok(command)) = (&clean_stop_observer, &received) {
+            use crate::admin_audit::AuditWrite;
+            use crate::recovery::{Write, restart::RestartMutation};
+            observe(match command {
+                Command::AdminAudit(AuditWrite::Accept(entry), _) => {
+                    CleanStopWriterStep::AuditAccept(entry.key.operation_id.clone())
+                }
+                Command::AdminAudit(..) => CleanStopWriterStep::OtherAudit,
+                Command::Barrier(..) => CleanStopWriterStep::Barrier,
+                Command::Recovery(
+                    Write::Restart {
+                        mutation: RestartMutation::SealCleanStop { .. },
+                        ..
+                    },
+                    _,
+                ) => CleanStopWriterStep::Seal,
+                _ => CleanStopWriterStep::Other,
+            });
+        }
         match received {
+            #[cfg(feature = "test-support")]
+            Ok(Command::ObserveCleanStop(observer, reply)) => {
+                clean_stop_observer = Some(observer);
+                let _ = reply.send(Ok(()));
+            }
             Ok(Command::History(command)) => {
                 let started = Instant::now();
                 crate::history::background::write(&state.conn, command);
@@ -797,6 +827,19 @@ pub(super) fn run_writer_with_index(
                 notify_index_capacity(&mut state);
             }
             Ok(Command::AdminAudit(write, reply)) => {
+                #[cfg(feature = "test-support")]
+                let reply = if let (Some(observe), crate::admin_audit::AuditWrite::Accept(entry)) =
+                    (&clean_stop_observer, &write)
+                {
+                    let observe = observe.clone();
+                    let id = entry.key.operation_id.clone();
+                    Box::new(move |result| {
+                        observe(CleanStopWriterStep::BeforeAcceptAck(id));
+                        reply(result);
+                    }) as crate::admin_audit::AuditReplyCallback
+                } else {
+                    reply
+                };
                 super::admin_audit::run(&state.conn, write, reply);
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {

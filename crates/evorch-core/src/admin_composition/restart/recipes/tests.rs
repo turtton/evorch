@@ -11,6 +11,7 @@ use workbench_host::{
     bootstrap::{BootstrapOptions, TestSeams},
     commands::{ChatInput, ComposerRole, HostCommand, HostEvent},
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     envelope::{Provenance, Surface},
     ids::ClientId,
@@ -412,16 +413,18 @@ impl Fixture {
         else {
             panic!("expected targets")
         };
-        let intent = LifecycleCommand::Restart(RestartCommand::Request(RequestRestart {
-            binding: RestartBinding {
-                target_id: AdminId::new("local").unwrap(),
-                expected_core_epoch: epoch,
-                target_revision: targets.revision,
-                operation_id: AdminId::new("inspection").unwrap(),
-                interrupt_on_timeout: false,
+        let intent = LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(
+            RequestRestart {
+                binding: RestartBinding {
+                    target_id: AdminId::new("local").unwrap(),
+                    expected_core_epoch: epoch,
+                    target_revision: targets.revision,
+                    operation_id: AdminId::new("inspection").unwrap(),
+                    interrupt_on_timeout: false,
+                },
+                confirmed: true,
             },
-            confirmed: true,
-        }));
+        )));
         let failure = leaf.inspect(&intent, &verified).await.err().unwrap();
         assert_eq!(failure.code, error.code);
         assert_eq!(failure.message, error.message);

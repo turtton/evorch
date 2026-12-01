@@ -397,19 +397,21 @@ async fn a_core_that_said_goodbye_is_not_started_again() {
         let first = world.core(7);
         let gui = Gui::start(world.launcher());
         gui.until(|s| Gui::epoch(s) == Some(7)).await;
+        // Match the real shutdown order: stop admitting clients while the
+        // established connection can still deliver its goodbye.
+        std::fs::remove_file(&world.socket).unwrap();
         first.push(workbench_protocol::events::UiEvent::Projection(
             workbench_protocol::namespaces::ProjectionEvent::SubscriptionClosed {
                 reason: workbench_protocol::events::CloseReason::CoreShuttingDown,
             },
         ));
-        // The actor resyncs on the notice: its second subscribe proves it was read.
-        first.wait_for(|s| s.subscribes.len() >= 2).await;
-        first.stop_by_ref();
         gui.until(|s| s.status.contains("announced its shutdown"))
             .await;
-        assert_eq!(starts(&world), 0, "an orderly stop is not restarted");
+        first.stop_after_flush();
         gui.actions.send(Action::Shutdown).await.unwrap();
         gui.actor.await.unwrap();
+        assert_eq!(first.state().subscribes.len(), 1, "no resync on goodbye");
+        assert_eq!(starts(&world), 0, "an orderly stop is not restarted");
     }
 }
 

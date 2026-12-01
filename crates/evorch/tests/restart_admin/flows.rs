@@ -1,6 +1,7 @@
 use super::{fake_core::*, harness::*};
 use evorch::cli::core_admin::AdminCommand;
 use workbench_client::restart::intent::BlockerSelector;
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     envelope::RequestBody,
@@ -276,7 +277,10 @@ async fn ctrl_c_ends_only_the_wait_and_exits_130() {
         1,
         "no cancel, interrupt or second request: {commands:?}"
     );
-    assert!(matches!(commands[0], RestartCommand::Request(_)));
+    assert!(matches!(
+        commands[0],
+        RestartCommand::Request(RestartRequest::Planned(_,))
+    ));
     assert_eq!(a.state().phase, RestartPhase::Running);
 }
 
@@ -493,7 +497,8 @@ async fn only_the_explicit_cli_flag_sets_the_request_policy_on_the_wire() {
         let run = Run::new();
         assert_eq!(run.drive(&env, command, &NONE, never()).await, 0);
         let commands = a.restart_commands();
-        let [RestartCommand::Request(request)] = commands.as_slice() else {
+        let [RestartCommand::Request(RestartRequest::Planned(request))] = commands.as_slice()
+        else {
             panic!("{commands:?}");
         };
         assert_eq!(request.binding.interrupt_on_timeout, interrupt);
@@ -577,7 +582,10 @@ async fn ctrl_c_ends_the_wait_even_while_the_subscription_is_unanswered() {
     assert!(run.err.text().contains("Nothing was cancelled or stopped"));
     let commands = a.restart_commands();
     assert!(
-        matches!(commands.as_slice(), [RestartCommand::Request(_)]),
+        matches!(
+            commands.as_slice(),
+            [RestartCommand::Request(RestartRequest::Planned(_,))]
+        ),
         "{commands:?}"
     );
 }

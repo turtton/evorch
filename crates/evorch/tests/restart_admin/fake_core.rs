@@ -14,6 +14,7 @@ use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     ErrorCode, RetryAdvice, WorkbenchError,
     commands::{Command, CommandDisposition, CommandReply, CommandResult},
@@ -288,6 +289,20 @@ impl FakeCore {
         }
     }
 
+    pub fn push_stop(
+        &self,
+        connection: usize,
+        notice: workbench_protocol::namespaces::lifecycle::restart::StopNotice,
+    ) {
+        let connections = self.shared.connections.lock().unwrap();
+        let (_, tx, _) = connections
+            .iter()
+            .find(|(conn, ..)| *conn == connection)
+            .unwrap();
+        tx.send(encode_frame(&ServerFrame::Stop(notice), u32::MAX).unwrap())
+            .unwrap();
+    }
+
     /// Drop sockets without stopping the core's listener.
     pub fn disconnect_clients(&self) {
         for (_, _, task) in self.shared.connections.lock().unwrap().drain(..) {
@@ -524,7 +539,10 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
                 OnRequest::DropConnection => Reaction::Close,
                 OnRequest::Reject(error) => Reaction::Reply(ReplyResult::Error(error)),
                 OnRequest::Accept => {
-                    if let LifecycleCommand::Restart(RestartCommand::Request(_)) = command {
+                    if let LifecycleCommand::Restart(RestartCommand::Request(
+                        RestartRequest::Planned(_),
+                    )) = command
+                    {
                         state.restart_id = Some(RestartId::new("restart-1").unwrap());
                     }
                     let receipt = AdminReceipt {

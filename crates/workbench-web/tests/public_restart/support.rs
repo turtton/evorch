@@ -23,6 +23,7 @@ use workbench_protocol::namespaces::lifecycle::quarantine::{
     QuarantineClaim, QuarantineCompletion, QuarantineEligibility, QuarantineItem, QuarantineReason,
     QuarantineReply,
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::namespaces::lifecycle::restart::{
     AdminAuditDiagnostics, RestartCommand, RestartManagementStatus, RestartQuery, RestartReply,
     RestartTarget, RestartTargets,
@@ -242,7 +243,7 @@ impl WorkbenchBackend for Facade {
                 }))
             }
             RequestBody::Command(Command::Lifecycle(LifecycleCommand::Restart(
-                RestartCommand::Request(request),
+                RestartCommand::Request(RestartRequest::Planned(request)),
             ))) => {
                 let binding = request.binding;
                 if binding.expected_core_epoch != epoch

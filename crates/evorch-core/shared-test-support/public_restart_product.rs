@@ -28,6 +28,7 @@ use workbench_client::{
         session::RestartAdmin,
     },
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     commands::*,
     events::*,
@@ -718,10 +719,10 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
             stale_epoch.expected_core_epoch =
                 workbench_protocol::wire::InstanceEpoch(stale_epoch.expected_core_epoch.get() + 1);
             let unconfirmed = Command::Lifecycle(LifecycleCommand::Restart(
-                RestartCommand::Request(RequestRestart {
+                RestartCommand::Request(RestartRequest::Planned(RequestRestart {
                     binding: base(3),
                     confirmed: false,
-                }),
+                })),
             ));
             let proof = confirm(false, true, false).unwrap();
             let mut answers = vec![];

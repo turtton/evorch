@@ -92,6 +92,8 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::PullRequest(..)
         | Command::AdminAudit(..)
         | Command::Shutdown => None,
+        #[cfg(feature = "test-support")]
+        Command::ObserveCleanStop(..) => None,
     }
 }
 

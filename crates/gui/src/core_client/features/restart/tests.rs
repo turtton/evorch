@@ -4,6 +4,7 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     namespaces::lifecycle::{
         LifecycleReply, RestartPhase,
@@ -193,8 +194,9 @@ fn confirmed_restart_sends_the_selected_registered_id_only() {
         let FeatureRequest::Command(command) = &action.request else {
             panic!("expected the confirmed request");
         };
-        let Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(request))) =
-            command
+        let Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(
+            RestartRequest::Planned(request),
+        ))) = command
         else {
             panic!("{command:?}");
         };
@@ -237,7 +239,7 @@ fn a_protocol_mismatch_refusal_is_shown_as_the_notice_and_not_sent_again() {
             matches!(
                 action.request,
                 FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
-                    RestartCommand::Request(_)
+                    RestartCommand::Request(RestartRequest::Planned(_,))
                 )))
             )
         })
@@ -264,7 +266,7 @@ fn a_protocol_mismatch_refusal_is_shown_as_the_notice_and_not_sent_again() {
         window.state().frame.actions.iter().all(|action| !matches!(
             action.request,
             FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
-                RestartCommand::Request(_)
+                RestartCommand::Request(RestartRequest::Planned(_,))
             )))
         )),
         "a refused restart is not sent again by itself"

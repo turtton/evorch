@@ -50,14 +50,17 @@ export const adminCommands = {
   /** The binding is exactly what the user was shown and confirmed. */
   requestRestart: (target, coreEpoch, operationId) =>
     nested("command", "restart", "request", {
-      binding: {
-        target_id: target.id,
-        expected_core_epoch: coreEpoch,
-        target_revision: target.revision,
-        operation_id: operationId,
-        interrupt_on_timeout: false,
+      purpose: "planned",
+      intent: {
+        binding: {
+          target_id: target.id,
+          expected_core_epoch: coreEpoch,
+          target_revision: target.revision,
+          operation_id: operationId,
+          interrupt_on_timeout: false,
+        },
+        confirmed: true,
       },
-      confirmed: true,
     }),
   cancelRestart: (status, coreEpoch, operationId) =>
     nested("command", "restart", "cancel", {

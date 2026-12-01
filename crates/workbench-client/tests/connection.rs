@@ -18,6 +18,62 @@ use workbench_protocol::namespaces::{
 use workbench_protocol::queries::*;
 use workbench_protocol::wire::*;
 
+#[tokio::test]
+async fn a_stop_terminal_needs_the_matching_owner_decision_on_this_connection() {
+    use workbench_protocol::namespaces::lifecycle::{
+        AdminId,
+        restart::{RequestCleanStop, StopFact, StopNotice, StopTerminal},
+    };
+    let (client, mut core) = connected().await;
+    let (other, mut other_core) = connected().await;
+    let request = RequestCleanStop {
+        expected_core_epoch: InstanceEpoch(20),
+        operation_id: AdminId::new("one-stop").unwrap(),
+        confirmed: true,
+        observation: None,
+    };
+    let watch = client.observe_clean_stop(&request).unwrap();
+    let wrong_wire = other.observe_clean_stop(&request).unwrap();
+    let send = |core: &workbench_client::fake::FakeServer, core_epoch, operation_id, fact| {
+        core.send(&ServerFrame::Stop(StopNotice {
+            core_epoch,
+            operation_id,
+            fact,
+        }));
+    };
+    let epoch = request.expected_core_epoch;
+    let id = request.operation_id;
+    let outcome = StopTerminal::Sealed {
+        seal_id: AdminId::new("actual-seal").unwrap(),
+        seal_revision: Revision(10),
+    };
+    let terminal = StopFact::Terminal {
+        outcome: outcome.clone(),
+    };
+    send(&core, epoch, id.clone(), terminal.clone());
+    send(
+        &core,
+        epoch,
+        id.clone(),
+        StopFact::OwnerAccepted { observation: None },
+    );
+    send(&core, InstanceEpoch(21), id.clone(), terminal.clone());
+    send(
+        &core,
+        epoch,
+        AdminId::new("different-operation").unwrap(),
+        terminal.clone(),
+    );
+    send(&other_core, epoch, id.clone(), terminal.clone());
+    send(&core, epoch, id, terminal);
+    core.close();
+    other_core.close();
+    assert_eq!(client.closed().await, TransportError::Disconnected);
+    assert_eq!(other.closed().await, TransportError::Disconnected);
+    assert_eq!(watch.borrow().terminal, Some(outcome));
+    assert!(wrong_wire.borrow().terminal.is_none());
+}
+
 // --- handshake -----------------------------------------------------------
 
 #[tokio::test]

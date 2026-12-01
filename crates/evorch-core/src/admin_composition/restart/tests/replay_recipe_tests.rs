@@ -287,7 +287,10 @@ async fn public_restart_with_revoked_root(with_goal: bool) {
         confirmed: true,
     };
     let reply = conn
-        .call(&command("request", RestartCommand::Request(request)))
+        .call(&command(
+            "request",
+            RestartCommand::Request(RestartRequest::Planned(request)),
+        ))
         .await;
     assert!(
         matches!(reply.result, ReplyResult::Success(_)),
@@ -407,7 +410,7 @@ async fn public_restart_with_revoked_root(with_goal: bool) {
     let refused = conn
         .call(&command(
             "healthy-goal-request",
-            RestartCommand::Request(request),
+            RestartCommand::Request(RestartRequest::Planned(request)),
         ))
         .await;
     assert!(

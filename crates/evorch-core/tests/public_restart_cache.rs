@@ -103,6 +103,14 @@ fn a_second_real_signal_excludes_the_graph_with_an_active_shell() {
 }
 
 #[test]
+fn only_the_observing_connection_can_end_natural_wait_and_seal() {
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::PublicInterrupt,
+    );
+}
+
+#[test]
 fn the_natural_wait_deadline_excludes_the_graph_with_an_active_shell() {
     // The shipped process uses its real 45-second grace; only its exit is
     // awaited. The fixture never releases the shell or sends a second signal.
@@ -125,6 +133,11 @@ fn cold_boot_requires_a_new_approval_and_rejects_the_previous_token() {
 #[test]
 fn cold_responses_keep_affinity_full_prefix_and_tool_result_through_the_next_turn() {
     public_cold_cache::drive(&ProductArtifact::require(), false);
+}
+
+#[test]
+fn a_planned_successor_publicly_stops_and_cold_activates_only_its_captured_graph() {
+    public_cold_cache::drive_from_planned_successor(&ProductArtifact::require());
 }
 
 #[test]

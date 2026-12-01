@@ -23,6 +23,7 @@ use workbench_host::{
     CommandHost, admin::*, areas::tasks::AreaTasks, bootstrap::services::BackgroundServices,
     commands::CommandService,
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     commands::{Command, CommandResult},
     envelope::{
@@ -98,7 +99,7 @@ impl AdminFacade for Facade {
     ) -> AdminIo<'a, AdminInspection> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let inspection = match intent {
-            LifecycleCommand::Restart(RestartCommand::Request(r)) => {
+            LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(r))) => {
                 AdminInspection::Restart(r.binding.clone())
             }
             other => panic!("the contract only inspects restart requests: {other:?}"),
@@ -539,6 +540,7 @@ impl Conn {
         match serde_json::from_slice(&bytes).unwrap() {
             ServerFrame::Reply(reply) => reply,
             ServerFrame::Event(event) => panic!("unexpected event: {event:?}"),
+            ServerFrame::Stop(fact) => panic!("unexpected stop fact: {fact:?}"),
         }
     }
 }
@@ -559,7 +561,7 @@ pub fn restart_request(
     envelope(
         request_id,
         RequestBody::Command(Command::Lifecycle(LifecycleCommand::Restart(
-            RestartCommand::Request(RequestRestart {
+            RestartCommand::Request(RestartRequest::Planned(RequestRestart {
                 binding: RestartBinding {
                     target_id: id("current"),
                     expected_core_epoch: epoch,
@@ -568,7 +570,7 @@ pub fn restart_request(
                     interrupt_on_timeout: false,
                 },
                 confirmed: true,
-            }),
+            })),
         ))),
     )
 }

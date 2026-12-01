@@ -189,7 +189,7 @@ impl Flow<'_> {
 
     /// Reconnect once and read the operation by its own id.
     async fn settle_by_id(&mut self, op: &AdminId) -> u8 {
-        let client = match self.connect().await {
+        let client = match self.connect(false).await {
             Ok(client) => client,
             Err(code) => return code,
         };

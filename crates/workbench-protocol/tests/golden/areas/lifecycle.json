@@ -47,14 +47,17 @@
     "payload": {
       "payload": {
         "payload": {
-          "binding": {
-            "expected_core_epoch": "2",
-            "interrupt_on_timeout": false,
-            "operation_id": "op1",
-            "target_id": "current",
-            "target_revision": "1"
+          "intent": {
+            "binding": {
+              "expected_core_epoch": "2",
+              "interrupt_on_timeout": false,
+              "operation_id": "op1",
+              "target_id": "current",
+              "target_revision": "1"
+            },
+            "confirmed": true
           },
-          "confirmed": true
+          "purpose": "planned"
         },
         "type": "request"
       },

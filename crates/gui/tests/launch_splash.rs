@@ -95,10 +95,9 @@ struct Gui {
 impl Gui {
     /// As `run` builds the window's state: the splash is up before the actor runs.
     fn start(launcher: Launcher) -> Self {
-        let shared = Arc::new(Mutex::new(Shared {
-            launch: LaunchProgress::starting(),
-            ..Shared::default()
-        }));
+        let mut state = Shared::default();
+        state.launch = LaunchProgress::starting();
+        let shared = Arc::new(Mutex::new(state));
         let (actions, rx) = mpsc::channel(32);
         let actor = tokio::spawn(serve(
             launcher,

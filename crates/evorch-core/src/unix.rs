@@ -11,6 +11,7 @@ use tokio::{
 };
 use workbench_protocol::{envelope::*, errors::ErrorCode, framing::encode_frame, handshake::*};
 use workbench_web::WorkbenchBackend;
+mod stop;
 
 async fn payload(read: &mut (impl AsyncRead + Unpin), max: u32) -> io::Result<Vec<u8>> {
     let len = read.read_u32().await?;
@@ -55,6 +56,7 @@ async fn say_goodbye(
     output: &mpsc::Sender<ServerFrame>,
     writer: WriterShutdown,
     ids: Vec<workbench_protocol::ids::SubscriptionId>,
+    stop: Vec<workbench_protocol::namespaces::lifecycle::restart::StopNotice>,
     pumps: &mut JoinSet<io::Result<bool>>,
     log: &ConnectionLog,
 ) {
@@ -77,6 +79,11 @@ async fn say_goodbye(
     let mut joined = false;
     let mut writer_flushed = false;
     let _ = tokio::time::timeout_at(deadline, async {
+        for fact in stop {
+            if output.send(ServerFrame::Stop(fact)).await.is_err() {
+                return;
+            }
+        }
         let notices = log.blocking_result(Job::Goodbye, (&mut notice).await);
         joined = true;
         for notice in notices {
@@ -196,15 +203,6 @@ async fn serve_connection(
         flushed,
         task: writer_task,
     };
-    let (incoming, mut requests) = mpsc::channel(64);
-    tasks.spawn(log.task("reader", async move {
-        loop {
-            let frame = payload(&mut read, max).await?;
-            if incoming.send(frame).await.is_err() {
-                return Ok(true);
-            }
-        }
-    }));
     log.established(client.client_instance_id.as_str());
     let _client_connection = backend.client_connection(client.client_instance_id.clone());
     let surface = match client.local_surface {
@@ -215,13 +213,35 @@ async fn serve_connection(
         Provenance::human(surface, client.client_instance_id),
         verified_peer.authority(),
     );
+    let (incoming, mut requests) = mpsc::channel(64);
+    tasks.spawn(log.task("reader", async move {
+        let _lease = verified_peer;
+        loop {
+            let frame = payload(&mut read, max).await?;
+            if incoming.send(frame).await.is_err() {
+                return Ok(true);
+            }
+        }
+    }));
+    let stop_mailbox = Arc::new(stop::Mailbox::default());
     let admin_slots = Arc::new(tokio::sync::Semaphore::new(32));
     let mut session = None;
     let mut subscriptions = BTreeMap::new();
     let mut subscribed = BTreeMap::<String, workbench_protocol::ids::SubscriptionId>::new();
-    loop {
+    'connection: loop {
         let bytes = tokio::select! {
             _ = shutdown.changed() => break,
+            _ = stop_mailbox.changed.notified() => {
+                for (index, fact) in stop_mailbox.pending() {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break 'connection,
+                        result = output.send(ServerFrame::Stop(fact)) => result.map_err(invalid)?,
+                    }
+                    stop_mailbox.sent(index);
+                }
+                continue;
+            }
             ended = tasks.join_next() => match ended { Some(Ok(Ok(false))) => continue, Some(Err(e)) if e.is_cancelled() => continue, other => { log.task_ended(&other); break } },
             ended = pumps.join_next(), if !pumps.is_empty() => match ended { Some(Ok(Ok(false))) => continue, Some(Err(e)) if e.is_cancelled() => continue, other => { log.task_ended(&other); break } },
             r = requests.recv() => match r { Some(r) => r, None => break },
@@ -357,21 +377,58 @@ async fn serve_connection(
                             .map_err(invalid)?;
                         continue;
                     };
-                    // Pending audit ACKs must not serialize a later cancel on this socket.
-                    let backend = backend.clone();
-                    let context = context.clone();
-                    let tx = output.clone();
-                    tasks.spawn(async move {
-                        let _slot = slot;
-                        let session = workbench_web::WebSession {
-                            session_id: request.session_id.clone(),
-                            client_id: context.provenance().client_id.clone().unwrap(),
-                        };
-                        let reply = backend.handle_request(&session, request, context).await;
-                        tx.send(ServerFrame::Reply(reply)).await.map_err(invalid)?;
-                        Ok(false)
-                    });
-                    continue;
+                    if let Some(intent) = stop::intent(&request.body) {
+                        let operation = intent.operation_id.clone();
+                        match stop_mailbox.register(intent.clone()) {
+                            Ok(stop::Registration::New(delivery)) => {
+                                let backend = backend.clone();
+                                let context = context.clone();
+                                let tx = output.clone();
+                                let mailbox = stop_mailbox.clone();
+                                tasks.spawn(async move {
+                                    let _slot = slot;
+                                    let result = match stop::submit(
+                                        &backend,
+                                        context,
+                                        request.body,
+                                        delivery,
+                                    )
+                                    .await
+                                    {
+                                        Ok(reply) => reply,
+                                        Err(error) => ReplyResult::Error(error),
+                                    };
+                                    mailbox.receipt(&operation, &result);
+                                    tx.send(ServerFrame::Reply(ReplyEnvelope {
+                                        request_id,
+                                        result,
+                                    }))
+                                    .await
+                                    .map_err(invalid)?;
+                                    Ok(false)
+                                });
+                                continue;
+                            }
+                            Ok(stop::Registration::Replay(result)) => result,
+                            Err(error) => ReplyResult::Error(error),
+                        }
+                    } else {
+                        // Pending audit ACKs must not serialize a later cancel on this socket.
+                        let backend = backend.clone();
+                        let context = context.clone();
+                        let tx = output.clone();
+                        tasks.spawn(async move {
+                            let _slot = slot;
+                            let session = workbench_web::WebSession {
+                                session_id: request.session_id.clone(),
+                                client_id: context.provenance().client_id.clone().unwrap(),
+                            };
+                            let reply = backend.handle_request(&session, request, context).await;
+                            tx.send(ServerFrame::Reply(reply)).await.map_err(invalid)?;
+                            Ok(false)
+                        });
+                        continue;
+                    }
                 }
                 _ => {
                     log.blocking_result(
@@ -391,7 +448,16 @@ async fn serve_connection(
             .filter(|(key, _)| subscriptions.contains_key(*key))
             .map(|(_, id)| id.clone())
             .collect();
-        say_goodbye(&backend, &output, writer, ids, &mut pumps, log).await;
+        say_goodbye(
+            &backend,
+            &output,
+            writer,
+            ids,
+            stop_mailbox.goodbye(),
+            &mut pumps,
+            log,
+        )
+        .await;
     }
     tasks.abort_all();
     pumps.abort_all();

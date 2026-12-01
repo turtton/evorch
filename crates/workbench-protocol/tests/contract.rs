@@ -72,20 +72,18 @@ fn negotiation_picks_the_highest_common_version_and_requested_capabilities() {
 fn version_mismatch_is_rejected_with_a_direction() {
     let core = core();
     let hello = client_hello();
-    let newer_core = negotiate(
-        &hello,
-        &offer(&core, &[ProtocolVersion(5)], &Capability::ALL),
-    )
-    .unwrap_err();
+    let future_version = ProtocolVersion(ProtocolVersion::CURRENT.0 + 1);
+    let newer_core =
+        negotiate(&hello, &offer(&core, &[future_version], &Capability::ALL)).unwrap_err();
     assert_eq!(newer_core.reason, RejectReason::UnsupportedVersion);
     assert_eq!(
         newer_core.recommended_action,
         RecommendedAction::UpgradeClient
     );
-    assert_eq!(newer_core.supported_versions, [ProtocolVersion(5)]);
+    assert_eq!(newer_core.supported_versions, [future_version]);
 
     let mut newer_client = client_hello();
-    newer_client.supported_versions = vec![ProtocolVersion(6)];
+    newer_client.supported_versions = vec![future_version];
     let rejected = negotiate(
         &newer_client,
         &offer(&core, &[ProtocolVersion::CURRENT], &Capability::ALL),

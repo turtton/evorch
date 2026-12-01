@@ -7,6 +7,8 @@ pub(crate) mod finalization;
 mod force;
 mod learning;
 mod preparing;
+#[cfg(target_os = "linux")]
+mod public_stop;
 mod shutdown;
 use workbench_host::bootstrap::{BootstrapOptions, TestSeams};
 #[cfg(target_os = "linux")]

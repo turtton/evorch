@@ -125,6 +125,45 @@ impl AdminAudit {
         let permit = self.gate.enter_admin_audit().map_err(|_| busy())?;
         self.write_admitted(write, permit).await
     }
+    pub(crate) async fn clean_stop(
+        &self,
+        owner: &dyn super::CleanStopIngress,
+        request: &workbench_protocol::namespaces::lifecycle::restart::RequestCleanStop,
+        connection: &super::VerifiedConnection,
+        write: AuditWrite,
+    ) -> Result<AuditReply, AdminFailure> {
+        let (tx, rx) = oneshot::channel();
+        let mut command = Some((write, tx));
+        owner.submit_audit(request, connection, &mut |natural| {
+            let permit = if natural {
+                self.gate.enter_clean_stop_audit()
+            } else {
+                self.gate.enter_admin_audit()
+            }
+            .map_err(|_| busy())?;
+            let (write, tx) = command.take().ok_or_else(unknown)?;
+            self.port
+                .submit(
+                    write,
+                    Box::new(move |reply| {
+                        let _permit = permit;
+                        let _ = tx.send(reply);
+                    }),
+                )
+                .map_err(|_| busy())
+        })?;
+        // Do not use the generic audit retry, pending-accept reaper, or finalize
+        // here. A late ACK authorizes no effect and cold reconcile owns the row.
+        tokio::time::timeout(ADMIN_IO_ACK_BUDGET, rx)
+            .await
+            .map_err(|_| unknown())?
+            .map_err(|_| unknown())?
+            .map_err(|error| match error.admin_audit() {
+                Some(AuditError::Conflict(_)) => conflict(),
+                Some(AuditError::Busy | AuditError::Capacity(_)) => busy(),
+                _ => unknown(),
+            })
+    }
     async fn write_admitted(
         &self,
         write: AuditWrite,

@@ -233,7 +233,9 @@ async fn serve(
     }
     let inputs = evorch_core::admin_composition::Inputs::new(&host, &backend);
     #[cfg(target_os = "linux")]
-    let inputs = inputs.with_finalization(lifecycle.finalization(), &exit);
+    let inputs = inputs
+        .with_finalization(lifecycle.finalization(), &exit)
+        .with_stop(lifecycle.stop_handle());
     evorch_core::admin_composition::install(&inputs);
     #[cfg(target_os = "linux")]
     backend.finish_cold_startup();

@@ -15,6 +15,7 @@ use workbench_host::{
     areas::tasks::AreaTasks,
     bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams, services::BackgroundServices},
 };
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     envelope::{Provenance, Surface},
     errors::{ErrorCode, RetryAdvice, WorkbenchError},
@@ -594,5 +595,5 @@ impl Fixture {
     }
 }
 pub fn command(request: RequestRestart) -> AdminIntent {
-    LifecycleCommand::Restart(RestartCommand::Request(request))
+    LifecycleCommand::Restart(RestartCommand::Request(RestartRequest::Planned(request)))
 }

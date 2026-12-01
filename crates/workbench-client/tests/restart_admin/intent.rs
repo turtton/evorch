@@ -1,4 +1,5 @@
 use workbench_client::restart::{confirmation::confirm, intent::*};
+use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     commands::Command,
     handshake::Capability,
@@ -118,8 +119,9 @@ fn the_restart_command_carries_exactly_the_binding_and_a_confirmation() {
     let binding =
         plan_restart(&targets(false), &TargetSelector::Current, id("op-1"), false).unwrap();
     let proof = confirm(false, true, false).unwrap();
-    let Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(request))) =
-        request_restart(binding.clone(), proof)
+    let Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(
+        RestartRequest::Planned(request),
+    ))) = request_restart(binding.clone(), proof)
     else {
         panic!("a restart request");
     };

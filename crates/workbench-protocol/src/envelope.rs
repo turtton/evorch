@@ -292,6 +292,7 @@ pub struct ReplyEnvelope {
 pub enum ServerFrame {
     Reply(ReplyEnvelope),
     Event(Box<EventEnvelope>),
+    Stop(crate::namespaces::lifecycle::restart::StopNotice),
 }
 
 impl ReplyPayload {
@@ -316,6 +317,7 @@ impl ServerFrame {
                 ReplyResult::Error(error) => error.validate(),
             },
             Self::Event(event) => event.validate(),
+            Self::Stop(_) => Ok(()),
         }
     }
 }

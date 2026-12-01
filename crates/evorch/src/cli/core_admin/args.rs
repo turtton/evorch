@@ -7,6 +7,9 @@ use workbench_protocol::namespaces::lifecycle::AdminId;
 pub enum AdminCommand {
     Targets,
     Status,
+    Stop {
+        yes: bool,
+    },
     Request {
         target: TargetSelector,
         yes: bool,
@@ -55,7 +58,10 @@ pub enum ParseError {
          --interrupt-on-timeout (default: off): at the safe-point deadline, allow up to 30 more seconds. \
          Only calls proven undispatched are settled, once with their original call ID. Dispatched tools are not stopped. \
          On expiry the old core cancels and reopens before capture, or fails closed after capture starts. \
-         --yes only skips confirmation."
+         --yes only skips confirmation.\n\
+         evorch core stop [--yes] [--user-config DIR]: connect only and request a clean stop. \
+         A new connection cannot end the natural wait. When restart management is unavailable, \
+         send SIGTERM or SIGINT to the core yourself."
     )]
     Usage,
     #[error("{0}")]
@@ -75,6 +81,33 @@ pub fn parse(argv: &[String]) -> Result<Parsed, ParseError> {
     }
     match words.next() {
         Some("restart") => {}
+        Some("stop") => {
+            let mut yes = false;
+            let mut user_config = None;
+            while let Some(flag) = words.next() {
+                match flag {
+                    "--yes" => yes = true,
+                    "--user-config" => {
+                        user_config = Some(
+                            words
+                                .next()
+                                .ok_or_else(|| {
+                                    ParseError::Invalid("--user-config needs a value".into())
+                                })?
+                                .into(),
+                        )
+                    }
+                    "--help" => return Err(ParseError::Usage),
+                    other => {
+                        return Err(ParseError::Invalid(format!("unknown argument `{other}`")));
+                    }
+                }
+            }
+            return Ok(Parsed {
+                command: AdminCommand::Stop { yes },
+                user_config,
+            });
+        }
         Some(group @ ("quarantine" | "graphs")) => return parse_recovery(group, words),
         _ => return Err(ParseError::Usage),
     }
