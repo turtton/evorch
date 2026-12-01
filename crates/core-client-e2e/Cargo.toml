@@ -60,4 +60,5 @@ egui = { workspace = true }
 egui-wgpu = "0.36"
 base64 = { workspace = true }
 libc = "0.2"
+tracing-subscriber = { workspace = true }
 image = { workspace = true }

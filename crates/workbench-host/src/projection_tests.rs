@@ -1447,7 +1447,10 @@ async fn snapshot_age_and_epoch_expiry_require_resync_without_wall_clock_waits()
         snapshot_id: next.started.snapshot_id.unwrap(),
         page: PageRequest::default(),
     };
-    p.state.lock().unwrap().invalidate(p.limits);
+    p.state
+        .lock()
+        .unwrap()
+        .invalidate(&InvalidateReason::Explicit, p.limits);
     assert_eq!(
         p.read_snapshot(&q).unwrap_err().code,
         ErrorCode::ResyncRequired
@@ -2953,4 +2956,228 @@ async fn a_scoped_terminal_leaves_a_sequence_gap_that_costs_other_scopes_a_snaps
     assert!(resumed.started.snapshot_id.is_none());
     assert_eq!(resumed.recv().await.unwrap().event, event(1));
     assert_eq!(resumed.recv().await.unwrap().event, event(2));
+}
+
+#[path = "../shared-test-support/log_capture.rs"]
+mod log_capture;
+
+async fn resync_terminal(sub: &mut Subscription) -> EventEnvelope {
+    loop {
+        let envelope = sub
+            .recv()
+            .await
+            .expect("subscription ended without a terminal");
+        if matches!(
+            envelope.event,
+            UiEvent::Projection(ProjectionEvent::ResyncRequired { .. })
+        ) {
+            return envelope;
+        }
+    }
+}
+fn zero_removal(line: &log_capture::Line) {
+    for field in [
+        "threads_moved",
+        "threads_gone",
+        "runs_gone",
+        "questions_gone",
+        "approvals_gone",
+        "receipts_gone",
+    ] {
+        assert_eq!(line.number(field), 0, "{field}: {line:?}");
+    }
+}
+/// Failures of the model and body reads need a database whose tables go away.
+fn drop_table(dir: &tempfile::TempDir, table: &str) {
+    rusqlite::Connection::open(dir.path().join("host.db"))
+        .unwrap()
+        .execute(&format!("DROP TABLE {table}"), [])
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_explicit_invalidate_logs_the_epochs_a_subscriber_sees() {
+    log_capture::install();
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, Default::default());
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let before = p.instance_epoch().get();
+    p.invalidate();
+    let terminal = resync_terminal(&mut sub).await;
+
+    let line = log_capture::the_epoch_change(before);
+    assert_eq!(line.text("reason"), "Explicit");
+    assert_eq!(line.number("previous_epoch"), before);
+    assert_eq!(line.number("epoch"), terminal.cursor.core_epoch.get());
+    assert_eq!(line.number("epoch"), p.instance_epoch().get());
+    assert_eq!(line.number("subscribers"), 1);
+    assert_eq!(line.text("error_code"), "none");
+    assert_eq!(line.number("dropped"), 0);
+    zero_removal(&line);
+}
+
+#[tokio::test]
+async fn bus_lag_logs_how_many_events_were_dropped() {
+    log_capture::install();
+    let (p, bus) = make(&tokio::runtime::Handle::current(), 1, Default::default());
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let before = p.instance_epoch().get();
+    for n in 0..4 {
+        bus.emit(wakeup(n));
+    }
+    let terminal = resync_terminal(&mut sub).await;
+
+    let line = log_capture::the_epoch_change(before);
+    assert_eq!(line.text("reason"), "BusLagged");
+    assert!(line.number("dropped") >= 1, "{line:?}");
+    assert_eq!(line.number("epoch"), terminal.cursor.core_epoch.get());
+    assert_eq!(line.text("error_code"), "none");
+    zero_removal(&line);
+}
+
+#[tokio::test]
+async fn approval_lag_logs_how_many_changes_were_dropped() {
+    log_capture::install();
+    // The bus is large enough that only the approval channel (256) overflows.
+    let (p, bus) = make(&tokio::runtime::Handle::current(), 4096, Default::default());
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let before = p.instance_epoch().get();
+    let registry = ApprovalRegistry::for_bus(&bus);
+    // Nothing reads the channel until this test awaits.
+    let approvals: Vec<_> = (0..300)
+        .map(|n| {
+            registry
+                .register(
+                    sandbox::approval::ApprovalRequest {
+                        kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                        run_id: "run",
+                        thread_id: None,
+                        tool_name: "shell",
+                        call_id: &format!("call-{n}"),
+                        input: None,
+                    },
+                    std::time::Duration::from_secs(3600),
+                )
+                .unwrap()
+        })
+        .collect();
+    let terminal = resync_terminal(&mut sub).await;
+    drop(approvals);
+
+    let line = log_capture::the_epoch_change(before);
+    assert_eq!(line.text("reason"), "ApprovalLagged");
+    assert!(line.number("dropped") >= 1, "{line:?}");
+    assert_eq!(line.number("epoch"), terminal.cursor.core_epoch.get());
+    zero_removal(&line);
+}
+
+#[tokio::test]
+async fn a_failed_model_read_logs_the_error_code_and_nothing_of_the_error() {
+    log_capture::install();
+    let (dir, _store, bus, runtime) = stored();
+    let p = Projection::new(
+        runtime,
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    p.configure(vec![(
+        ProjectId::new("project-1").unwrap(),
+        dir.path().to_path_buf(),
+    )]);
+    p.refresh().unwrap();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let before = p.instance_epoch().get();
+    drop_table(&dir, "threads");
+    bus.emit(wakeup(0));
+    let terminal = resync_terminal(&mut sub).await;
+
+    let line = log_capture::the_epoch_change(before);
+    assert_eq!(line.text("reason"), "RefreshFailed");
+    assert_eq!(line.text("error_code"), "StorageUnavailable");
+    assert_eq!(line.number("epoch"), terminal.cursor.core_epoch.get());
+    assert!(
+        !line.rendered().contains("host.db") && !line.rendered().contains("no such table"),
+        "{line:?}"
+    );
+    zero_removal(&line);
+}
+
+#[tokio::test]
+async fn a_failed_body_read_logs_the_error_code() {
+    log_capture::install();
+    let (dir, _store, bus, runtime) = stored();
+    let p = Projection::new(
+        runtime,
+        &tokio::runtime::Handle::current(),
+        Default::default(),
+    );
+    p.configure(vec![(
+        ProjectId::new("project-1").unwrap(),
+        dir.path().to_path_buf(),
+    )]);
+    p.refresh().unwrap();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let before = p.instance_epoch().get();
+    drop_table(&dir, "events");
+    bus.emit(wakeup(0));
+    let terminal = resync_terminal(&mut sub).await;
+
+    let line = log_capture::the_epoch_change(before);
+    assert_eq!(line.text("reason"), "BodiesFailed");
+    assert_eq!(line.text("error_code"), "StorageUnavailable");
+    assert_eq!(line.number("epoch"), terminal.cursor.core_epoch.get());
+    zero_removal(&line);
+}
+
+#[tokio::test]
+async fn a_scoped_revocation_is_logged_apart_from_an_epoch_change() {
+    log_capture::install();
+    let limits = SubscriptionLimits::default();
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, limits);
+    let _scoped = p.subscribe_with_snapshot(&management(None)).unwrap();
+    let _other = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let epoch = p.instance_epoch().get();
+    p.state
+        .lock()
+        .unwrap()
+        .revoke_scopes(&[SubscriptionScope::Management], limits);
+
+    let lines = log_capture::scope_revocations(epoch);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].text("reason"), "QuestionScopeLost");
+    assert_eq!(lines[0].number("subscribers"), 1);
+    assert_eq!(lines[0].number("snapshots"), 1);
+    assert_eq!(lines[0].level, tracing::Level::INFO);
+    assert!(log_capture::epoch_changes(epoch).is_empty());
+    assert_eq!(p.instance_epoch().get(), epoch);
+}
+
+#[tokio::test]
+async fn a_scoped_revocation_that_only_expires_a_cut_is_logged_without_moving_the_cursor() {
+    log_capture::install();
+    let limits = SubscriptionLimits::default();
+    let (p, _) = make(&tokio::runtime::Handle::current(), 64, limits);
+    // The subscription is gone; its frozen cut is not.
+    let scoped = p.subscribe_with_snapshot(&management(None)).unwrap();
+    let cut = scoped.started.snapshot_id.clone().unwrap();
+    drop(scoped);
+    p.state.lock().unwrap().subscribers.clear();
+    let epoch = p.instance_epoch().get();
+    let sequence = p.state.lock().unwrap().sequence;
+    p.state
+        .lock()
+        .unwrap()
+        .revoke_scopes(&[SubscriptionScope::Management], limits);
+
+    let lines = log_capture::scope_revocations(epoch);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].number("subscribers"), 0);
+    assert_eq!(lines[0].number("snapshots"), 1);
+    assert_eq!(lines[0].number("sequence"), sequence);
+    assert_eq!(p.state.lock().unwrap().sequence, sequence);
+    assert_eq!(
+        p.snapshot_page(&cut, &PageRequest::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::ResyncRequired
+    );
 }

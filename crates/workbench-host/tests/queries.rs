@@ -1,5 +1,7 @@
 mod common;
 mod history_paging;
+#[path = "../shared-test-support/log_capture.rs"]
+mod log_capture;
 
 use event_bus::{Event, MessageEvent, UserQuestion};
 use runtime::AgentRuntime;
@@ -844,6 +846,7 @@ fn legacy_questions_discard_stale_routing_payload_and_preserve_unknown_answer_or
 
 #[test]
 fn snapshot_pages_remain_frozen_and_tombstones_revoke_old_pages_and_replay() {
+    log_capture::install();
     let f = Fixture::new();
     for i in 2..=30 {
         f.thread(&format!("thread-{i}"), &format!("run-{i}"), "next");
@@ -904,6 +907,26 @@ fn snapshot_pages_remain_frozen_and_tombstones_revoke_old_pages_and_replay() {
         })
     ));
     assert!(f.rt.block_on(sub.recv()).is_none());
+    // The one line of the epoch change names what was removed, in counts, and
+    // the epoch the subscribers' terminal carries.
+    let line = log_capture::the_epoch_change(epoch);
+    assert_eq!(line.text("reason"), "Removed");
+    assert_eq!(line.number("epoch"), terminal.cursor.core_epoch.get());
+    assert_eq!(
+        (line.number("threads_gone"), line.number("runs_gone")),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            line.number("threads_moved"),
+            line.number("questions_gone"),
+            line.number("approvals_gone"),
+            line.number("receipts_gone"),
+            line.number("dropped"),
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(line.text("error_code"), "none");
     let mut resumed = projection
         .subscribe_with_snapshot(&Subscribe {
             scope: SubscriptionScope::All,
@@ -1366,6 +1389,7 @@ fn delivered_followups_merge_by_acceptance_order_and_deduplicate_initial_prompt(
 }
 #[test]
 fn late_delivery_resynchronizes_instead_of_silently_reindexing_history() {
+    log_capture::install();
     let f = Fixture::new();
     input(
         &f,
@@ -1406,6 +1430,9 @@ fn late_delivery_resynchronizes_instead_of_silently_reindexing_history() {
     });
     assert!(resync.cursor.core_epoch > epoch);
     assert!(f.rt.block_on(sub.recv()).is_none());
+    let line = log_capture::the_epoch_change(epoch.get());
+    assert_eq!(line.text("reason"), "BodiesRewritten");
+    assert_eq!(line.number("epoch"), resync.cursor.core_epoch.get());
     let history = messages(&f);
     assert_eq!(history[0].role, MessageRole::User);
     assert_eq!(history[1].index, Sequence(1));
@@ -3647,6 +3674,7 @@ struct Followed {
 
 #[test]
 fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_once() {
+    log_capture::install();
     let route = [
         Some("lead-p2"),
         None,
@@ -3681,6 +3709,16 @@ fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_onc
     );
     assert_eq!(epoch_changes, 0);
     assert_eq!(p.instance_epoch(), epoch);
+    // Each loss is logged as a scope revocation that leaves the epoch alone, and
+    // none as an epoch change.
+    let revoked = log_capture::scope_revocations(epoch.get());
+    assert_eq!(revoked.len(), 2, "{revoked:?}");
+    assert!(
+        revoked
+            .iter()
+            .all(|line| line.text("reason") == "QuestionScopeLost")
+    );
+    assert!(log_capture::epoch_changes(epoch.get()).is_empty());
     assert_eq!(
         (all.resubscribes, all.snapshots, all.questions),
         (0, 0, route.len()),
@@ -3694,6 +3732,7 @@ fn successive_reroutes_never_change_the_epoch_and_reach_every_all_subscriber_onc
 
 #[test]
 fn a_true_removal_still_ends_every_subscription_even_with_a_reroute_in_the_same_refresh() {
+    log_capture::install();
     for with_reroute in [false, true] {
         let r = Reroute::new(Some("lead-p1"));
         let p = r.f.host.projection().clone();
@@ -3723,6 +3762,19 @@ fn a_true_removal_still_ends_every_subscription_even_with_a_reroute_in_the_same_
                 "{scope:?} reroute={with_reroute}"
             );
         }
+        // The reroute is no removal: only the tombstoned bystander is counted.
+        let line = log_capture::the_epoch_change(epoch.get());
+        assert_eq!(line.text("reason"), "Removed", "reroute={with_reroute}");
+        assert_eq!(
+            (
+                line.number("threads_gone"),
+                line.number("runs_gone"),
+                line.number("questions_gone"),
+                line.number("threads_moved"),
+            ),
+            (1, 1, 0, 0),
+            "reroute={with_reroute}"
+        );
         let resumed = r.drain(r.subscribe(&SubscriptionScope::All, Some(before)));
         assert_eq!(
             resumed.terminal.map(|(reason, _)| reason),

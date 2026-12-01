@@ -413,6 +413,9 @@ pub async fn serve(
         // The core's own notice that ended the subscription, for the log and
         // for the loss it is when it is not a goodbye.
         let mut ended_by: Option<String> = None;
+        // The epoch in the cursor of that notice, to match `previous_epoch` of the core log
+        // line that says why the epoch changed.
+        let mut ended_epoch: Option<u64> = None;
         'session: while resync {
             data.stop(&shared, &ctx).await;
             resync = false;
@@ -437,6 +440,7 @@ pub async fn serve(
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
                     ended_by = None;
+                    ended_epoch = None;
                     stream
                 }
                 Err(failure @ (OpenFailed::Subscribe(_) | OpenFailed::Snapshot(_))) => {
@@ -481,6 +485,7 @@ pub async fn serve(
                     for event in events {
                         if event.event.ends_subscription() {
                             ended_by = Some(format!("{:?}", event.event));
+                            ended_epoch = Some(event.cursor.core_epoch.get());
                         }
                         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
                         update(&shared, &ctx, |s| {
@@ -512,13 +517,17 @@ pub async fn serve(
                     event = stream.next() => {
                         let Some(event) = event else { break };
                         orderly |= auto_reconnect::is_orderly_shutdown(&event.event);
-                        let ending = event.event.ends_subscription().then(|| format!("{:?}", event.event));
+                        let ending = event
+                            .event
+                            .ends_subscription()
+                            .then(|| (format!("{:?}", event.event), event.cursor.core_epoch.get()));
                         let mut valid = false;
                         update(&shared, &ctx, |s| valid = s.deliver_event(event));
                         if !valid {
-                            if let Some(ending) = ending {
-                                tracing::info!(stage = "session", ended_by = %ending, "the core ended the subscription; reading the session again");
+                            if let Some((ending, epoch)) = ending {
+                                tracing::info!(stage = "session", ended_by = %ending, ended_epoch = epoch, "the core ended the subscription; reading the session again");
                                 ended_by = Some(ending);
+                                ended_epoch = Some(epoch);
                             }
                             resync = !orderly;
                             break;
@@ -681,6 +690,7 @@ pub async fn serve(
                 resync,
                 abnormal,
                 ended_by: ended_by.as_deref(),
+                ended_epoch,
             },
         );
         data.stop(&shared, &ctx).await;

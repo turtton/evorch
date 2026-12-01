@@ -56,6 +56,11 @@ is evicted with its entry. Every other cut is read to the end and catches up wit
 the events after its high-water. A true removal in the same refresh takes
 precedence and invalidates everything.
 
+Every epoch change is logged once by `workbench_host::projection` (INFO, `event="epoch_changed"`) with a
+fixed reason (`BusLagged`, `ApprovalLagged`, `RefreshFailed`, `BodiesRewritten`,
+`BodiesFailed`, `Removed`, `Explicit`) and counts only; a scoped revocation is
+`event="scope_revoked"` and no epoch change. See docs/single-core-integration.md.
+
 Default bounds: replay 4096 events / 8 MiB, each subscriber 256 / 1 MiB, at most
 1024 registered subscribers. A reserved terminal slot replaces an overflowing
 queue with ResyncRequired(SlowSubscriber), then the stream ends. Shutdown and

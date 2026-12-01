@@ -48,7 +48,8 @@ impl Endpoint {
                         written.send_replace(epoch);
                     }
                     Ok(Err(error)) => {
-                        tracing::warn!(%error, epoch, "endpoint record republish failed");
+                        // The kind only: the error text of a file operation can name a path.
+                        tracing::warn!(kind = ?error.kind(), epoch, "endpoint record republish failed");
                     }
                     Ok(Ok(false)) | Err(_) => break,
                 }
