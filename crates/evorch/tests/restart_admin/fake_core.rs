@@ -455,7 +455,7 @@ fn react(shared: &Shared, conn: usize, request: &RequestEnvelope) -> Reaction {
             let phase = state.phase;
             state.served_status.push(phase);
             Reaction::Reply(lifecycle_reply(LifecycleReply::Restart(
-                RestartReply::Status(management_status(shared, &state)),
+                RestartReply::Status(Box::new(management_status(shared, &state))),
             )))
         }
         RequestBody::Query(Query::Lifecycle(LifecycleQuery::Restart(

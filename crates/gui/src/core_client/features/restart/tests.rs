@@ -72,7 +72,7 @@ fn targets() -> FeatureReply {
 }
 
 fn status() -> FeatureReply {
-    lifecycle(RestartReply::Status(RestartManagementStatus {
+    lifecycle(RestartReply::Status(Box::new(RestartManagementStatus {
         audit: AdminAuditDiagnostics::default(),
         core_epoch: InstanceEpoch(7),
         status: RestartStatus {
@@ -88,7 +88,7 @@ fn status() -> FeatureReply {
         diagnostic: None,
         resolving: None,
         refusal: None,
-    }))
+    })))
 }
 
 fn has_cjk(text: &str) -> bool {

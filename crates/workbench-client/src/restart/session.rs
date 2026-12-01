@@ -77,7 +77,7 @@ impl<'a> RestartAdmin<'a> {
         query: RestartQuery,
     ) -> Result<RestartManagementStatus, AdminError> {
         match self.restart_query(query).await? {
-            RestartReply::Status(status) => Ok(status),
+            RestartReply::Status(status) => Ok(*status),
             _ => Err(AdminError::Unexpected("status query")),
         }
     }

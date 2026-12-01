@@ -231,7 +231,7 @@ impl PublicRestartCoordinator {
             return Err(conflict());
         }
         let snapshot = self.core.snapshot_for(operation);
-        Ok(LifecycleReply::Restart(RestartReply::Status(
+        Ok(LifecycleReply::Restart(RestartReply::Status(Box::new(
             RestartManagementStatus {
                 audit: Default::default(),
                 core_epoch: self.epoch,
@@ -243,7 +243,7 @@ impl PublicRestartCoordinator {
                     .as_ref()
                     .and_then(crate::restart::AttemptDiagnostic::to_dto),
             },
-        )))
+        ))))
     }
 
     fn check_request(&self, binding: &RestartBinding) -> Result<(), AdminFailure> {

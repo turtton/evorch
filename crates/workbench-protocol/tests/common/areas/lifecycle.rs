@@ -67,7 +67,7 @@ pub fn extra_goldens() -> Vec<(String, Value)> {
             wire::{InstanceEpoch, Revision},
         };
         samples.query_replies[0] = workbench_protocol::queries::QueryReply::Lifecycle(
-            LifecycleReply::Restart(RestartReply::Status(RestartManagementStatus {
+            LifecycleReply::Restart(RestartReply::Status(Box::new(RestartManagementStatus {
                 core_epoch: InstanceEpoch(7),
                 audit: AdminAuditDiagnostics {
                     denial_persistence_failures: Revision(2),
@@ -90,7 +90,7 @@ pub fn extra_goldens() -> Vec<(String, Value)> {
                 diagnostic: None,
                 resolving: None,
                 refusal: None,
-            })),
+            }))),
         );
         out.push((
             "query_reply/lifecycle/restart/status".into(),

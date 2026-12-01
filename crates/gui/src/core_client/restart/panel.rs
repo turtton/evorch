@@ -177,7 +177,7 @@ impl RestartPanel {
             }
             LifecycleReply::Restart(RestartReply::Status(status)) => {
                 self.observer.observe_status(status, now);
-                self.status = Some(status.clone());
+                self.status = Some(status.as_ref().clone());
                 self.drop_stale_confirmation();
             }
             LifecycleReply::Restart(RestartReply::ShellBlockers(blockers)) => {

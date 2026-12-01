@@ -60,7 +60,7 @@ fn fail(code: ErrorCode) -> WorkbenchError {
 }
 
 pub fn status() -> AdminView {
-    LifecycleReply::Restart(RestartReply::Status(RestartManagementStatus {
+    LifecycleReply::Restart(RestartReply::Status(Box::new(RestartManagementStatus {
         audit: AdminAuditDiagnostics {
             denial_persistence_failures: Revision(999),
             denial_loss: None,
@@ -79,7 +79,7 @@ pub fn status() -> AdminView {
         diagnostic: None,
         resolving: None,
         refusal: None,
-    }))
+    })))
 }
 
 /// Counts every call that reaches the leaf, so a rejected request can prove it

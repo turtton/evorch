@@ -156,7 +156,7 @@ pub struct RestartManagementStatus {
 )]
 pub enum RestartReply {
     Targets(RestartTargets),
-    Status(RestartManagementStatus),
+    Status(Box<RestartManagementStatus>),
     ShellBlockers(ShellBlockers),
 }
 impl RestartReply {

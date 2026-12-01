@@ -58,7 +58,7 @@ fn inspection(intent: &AdminIntent) -> AdminInspection {
     }
 }
 fn status() -> AdminView {
-    LifecycleReply::Restart(RestartReply::Status(RestartManagementStatus {
+    LifecycleReply::Restart(RestartReply::Status(Box::new(RestartManagementStatus {
         audit: Default::default(),
         core_epoch: InstanceEpoch(999),
         status: RestartStatus {
@@ -74,7 +74,7 @@ fn status() -> AdminView {
         diagnostic: None,
         resolving: None,
         refusal: None,
-    }))
+    })))
 }
 fn owned(graph: GraphCas) -> owned_graphs::ConfirmedOwnedGraph {
     owned_graphs::ConfirmedOwnedGraph {

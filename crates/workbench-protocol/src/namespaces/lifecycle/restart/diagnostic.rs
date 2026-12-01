@@ -278,7 +278,7 @@ mod tests {
         diagnostic.causes = vec![cause; MAX_DIAGNOSTIC_CAUSES];
         diagnostic.total = u64::MAX;
         diagnostic.omitted = diagnostic.total - MAX_DIAGNOSTIC_CAUSES as u64;
-        let reply = RestartReply::Status(RestartManagementStatus {
+        let reply = RestartReply::Status(Box::new(RestartManagementStatus {
             audit: Default::default(),
             core_epoch: InstanceEpoch(u64::MAX),
             status: RestartStatus {
@@ -300,7 +300,7 @@ mod tests {
             diagnostic: Some(diagnostic),
             resolving: None,
             refusal: None,
-        });
+        }));
         reply.validate().unwrap();
         let wire = serde_json::to_vec(&reply).unwrap();
         assert!(wire.len() <= MAX_ADMIN_REPLY_BYTES, "{} bytes", wire.len());

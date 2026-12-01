@@ -40,7 +40,7 @@ fn targets(epoch: u64, revision: u64) -> QueryReply {
 }
 
 fn status(phase: RestartPhase, revision: u64) -> QueryReply {
-    QueryReply::Lifecycle(LifecycleReply::Restart(RestartReply::Status(
+    QueryReply::Lifecycle(LifecycleReply::Restart(RestartReply::Status(Box::new(
         RestartManagementStatus {
             audit: AdminAuditDiagnostics::default(),
             core_epoch: InstanceEpoch(7),
@@ -58,7 +58,7 @@ fn status(phase: RestartPhase, revision: u64) -> QueryReply {
             resolving: None,
             refusal: None,
         },
-    )))
+    ))))
 }
 
 fn blockers(revision: u64) -> QueryReply {

@@ -485,7 +485,7 @@ fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
             truncated: false,
         }),
         RestartQuery::Status | RestartQuery::StatusFor { .. } => {
-            RestartReply::Status(RestartManagementStatus {
+            RestartReply::Status(Box::new(RestartManagementStatus {
                 audit: AdminAuditDiagnostics::default(),
                 core_epoch: InstanceEpoch(7),
                 status: RestartStatus {
@@ -533,7 +533,7 @@ fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
                 }),
                 resolving: None,
                 refusal: None,
-            })
+            }))
         }
         RestartQuery::ShellBlockers if reopened => RestartReply::ShellBlockers(ShellBlockers {
             blockers: vec![],

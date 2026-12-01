@@ -184,7 +184,7 @@ impl WorkbenchBackend for Facade {
                 },
             ))),
             RequestBody::Query(Query::Lifecycle(LifecycleQuery::Restart(RestartQuery::Status))) => {
-                lifecycle_reply(LifecycleReply::Restart(RestartReply::Status(
+                lifecycle_reply(LifecycleReply::Restart(RestartReply::Status(Box::new(
                     RestartManagementStatus {
                         audit: AdminAuditDiagnostics::default(),
                         core_epoch: epoch,
@@ -202,7 +202,7 @@ impl WorkbenchBackend for Facade {
                         resolving: None,
                         refusal: None,
                     },
-                )))
+                ))))
             }
             RequestBody::Query(Query::Lifecycle(LifecycleQuery::OperationStatus {
                 operation_id,
