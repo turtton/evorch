@@ -18,3 +18,4 @@ mod parallel_tool_calls;
 mod skill_delegation;
 mod subagent_continuation;
 mod subagent_question_resume;
+mod wait_before_send;

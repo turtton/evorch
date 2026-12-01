@@ -135,6 +135,91 @@ async fn closed_lane_before_projection() -> (
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_backfills_and_projects_a_preexisting_close_then_reclaims_scratch() {
+    let (mut core, lane, _, _) = closed_lane_before_projection().await;
+    let config = core.boot.storage_config().clone();
+    let scratch = core.boot.scratch.thread_dir(&lane.thread_id);
+    std::fs::write(scratch.join("evidence"), "legacy scratch").unwrap();
+    core.boot.shutdown().await.unwrap();
+    let Core {
+        boot,
+        backend,
+        config_dir,
+        _dir: dir,
+        ..
+    } = core;
+    drop(backend);
+    drop(boot);
+
+    // Model the old writer: preserve its close evidence but omit the archive
+    // reason and its pending bit. No production writer is open during fixture setup.
+    {
+        let mut conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO lane_closes(close_id,lane_id,verification_id,kind,payload)
+             SELECT c.close_id,c.lane_id,c.verification_id,c.kind,c.payload
+             FROM lane_closes c JOIN lanes l ON c.close_id=l.current_close_id
+             WHERE l.lane_id=?1",
+            [&lane.lane_id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE lanes SET close_projection_pending=0 WHERE lane_id=?1",
+            [&lane.lane_id],
+        )
+        .unwrap();
+        tx.pragma_update(None, "user_version", 89).unwrap();
+        tx.commit().unwrap();
+    }
+    // Suppress the separate exclusive boot sweep so only the close owner can
+    // reclaim this scratch. The shared lease does not register scratch usage.
+    let shared =
+        storage::shared_with_wait(&config.db_path, dir.sockets(), std::time::Duration::ZERO)
+            .unwrap();
+    let mut boot = BootstrappedHost::open_with_test_seams(
+        BootstrapOptions {
+            config_dir: config_dir.clone(),
+            project_root: config_dir,
+            ownership_root: dir.sockets().to_path_buf(),
+        },
+        TestSeams {
+            model: Arc::new(Model::default()),
+            sandbox: Arc::new(Unisolated),
+        },
+    )
+    .await
+    .unwrap();
+    drop(shared);
+    assert_eq!(
+        std::fs::read_to_string(scratch.join("evidence")).unwrap(),
+        "legacy scratch"
+    );
+    let db = storage::Database::open_read_only(&config.db_path).unwrap();
+    let at_ns = db
+        .close_projection(&lane.lane_id)
+        .unwrap()
+        .unwrap()
+        .archive_at_ns
+        .expect("startup backfilled the close");
+    assert_eq!(
+        db.pending_close_projection_after(None).unwrap().as_deref(),
+        Some(lane.lane_id.as_str())
+    );
+    boot.enable_retention_producers_for_test().unwrap();
+    let report = boot.tick_retention_for_test(at_ns).unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.scratch_hints, 1, "{report:?}");
+    assert_eq!(db.pending_close_projection_after(None).unwrap(), None);
+    let row = db.thread(&lane.thread_id).unwrap().unwrap();
+    assert!(row.archived);
+    assert_eq!(row.archived_at_ns, Some(at_ns));
+    boot.scratch_archive.barrier().recv().unwrap();
+    assert!(!scratch.exists(), "released scratch should be detached");
+    boot.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_input_after_attachment_check_keeps_existing_attachment() {
     let (mut core, lane, now, attachment) = closed_lane_before_projection().await;
     let db = storage::Database::open(core.boot.storage_config()).unwrap();
