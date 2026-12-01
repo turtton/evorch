@@ -64,7 +64,9 @@ impl SettingsFeature {
         revision: &SettingsRevision,
         view: &ProviderView,
     ) {
-        let CredentialNow::Settled(credential) = self.auth.credential_of(&view.name) else {
+        let CredentialNow::Settled(credential) =
+            self.auth.credential_of(&view.name, &view.credential)
+        else {
             return;
         };
         if self
@@ -79,7 +81,9 @@ impl SettingsFeature {
 
     /// The read to show for `view`: the one asked for the current connection and credential.
     fn current_account(&self, view: &ProviderView) -> Option<&AccountProbe> {
-        let CredentialNow::Settled(credential) = self.auth.credential_of(&view.name) else {
+        let CredentialNow::Settled(credential) =
+            self.auth.credential_of(&view.name, &view.credential)
+        else {
             return None;
         };
         self.accounts
@@ -250,7 +254,10 @@ impl SettingsFeature {
                     }
                 }
             });
-        if retry && let CredentialNow::Settled(credential) = self.auth.credential_of(&view.name) {
+        if retry
+            && let CredentialNow::Settled(credential) =
+                self.auth.credential_of(&view.name, &view.credential)
+        {
             self.start_account_probe(ctx, revision, view, credential);
         }
     }

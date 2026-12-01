@@ -3105,6 +3105,58 @@ mod account {
         screen.get_by_label_contains("could not be read");
     }
 
+    // Given: a shown answer for a saved Codex provider
+    // When: another client saves the provider with another credential reference, and the
+    //       credential status follows it only once the core reads the providers again
+    // Then: nothing is asked with the credential of the old reference; the core is asked to
+    //       read the providers again, and the account is read once, with the new credential
+    #[test]
+    fn a_credential_reference_changed_elsewhere_is_read_once_after_the_status_follows() {
+        let mut screen = loaded_with(work());
+        let read = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        answered(
+            &mut screen,
+            &read.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        let moved = vec![ProviderView {
+            credential: CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "moved-account".into(),
+            },
+            ..codex("work", CODEX_URL)
+        }];
+        let followed = status(vec![CredentialSlot {
+            storage: moved[0].credential.clone(),
+            ..signed_in("work", 2, 100)
+        }]);
+        read_snapshot(&mut screen, 'b', moved.clone(), None);
+        let first = asked(&mut screen);
+        assert!(
+            fetches_in(&first).is_empty(),
+            "nothing with the old credential"
+        );
+        assert!(
+            first.iter().any(|action| matches!(
+                &action.request,
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(_)))
+            )),
+            "the core reads the providers again: {first:?}"
+        );
+        // Put back what was asked, to be answered as the core does.
+        screen.state_mut().frame.actions.extend(first);
+        let mut reads = fetches_in(&answer_core(&mut screen, &moved, &followed)).len();
+        reads += status_changes(&mut screen, &moved, &followed).len();
+        assert_eq!(reads, 1);
+        assert!(screen.query_by_label("Daybreak Blue: Available").is_none());
+    }
+
     // Given: a card shown through a sequence of changes
     // Then: the reads asked are the changes of (connection, credential) while it is shown,
     //       counting the first, plus each Retry; nothing else (a new expiry, a reconnect, a

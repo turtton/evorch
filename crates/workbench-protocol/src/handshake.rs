@@ -25,9 +25,11 @@ impl ProtocolVersion {
     /// (`ShellJobView::observed_seq`); version 4 adds the planned restart's
     /// interrupt policy (`RestartBinding::interrupt_on_timeout`), its typed
     /// diagnostic (`RestartManagementStatus::diagnostic`) and the typed refusal
-    /// reason (`ErrorDetails::RestartRefusal`). Earlier versions are not spoken at all, so
-    /// a mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(5);
+    /// reason (`ErrorDetails::RestartRefusal`); version 6 adds the credential fingerprint
+    /// (`CredentialSlot::fingerprint`), which a version 5 peer rejects as an unknown field.
+    /// Earlier versions are not spoken at all, so a mismatched core and client fail the
+    /// handshake instead of the first decode.
+    pub const CURRENT: Self = Self(6);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

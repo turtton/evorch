@@ -238,7 +238,11 @@ fn read_slots(
                             } else {
                                 (
                                     CredentialState::Present { expires_at_unix },
-                                    Some(fingerprint(key, secret.expose().as_bytes())),
+                                    Some(fingerprint(
+                                        key,
+                                        StoredAt::Keyring(account),
+                                        secret.expose().as_bytes(),
+                                    )),
                                 )
                             }
                         }
@@ -252,7 +256,11 @@ fn read_slots(
                             CredentialState::Present {
                                 expires_at_unix: None,
                             },
-                            Some(fingerprint(key, value.as_encoded_bytes())),
+                            Some(fingerprint(
+                                key,
+                                StoredAt::Env(var),
+                                value.as_encoded_bytes(),
+                            )),
                         ),
                         None => (CredentialState::Missing, None),
                     }
@@ -284,14 +292,33 @@ impl FingerprintKey {
     }
 }
 
-/// Which credential `secret` is: the first 64 bits of SHA-256 over the key and the bytes.
-/// The same bytes give the same value (two profiles sharing one keychain account agree); any
-/// change to them (a sign-in, a renewed token, another key) gives another, except by chance.
-fn fingerprint(key: &FingerprintKey, secret: &[u8]) -> CredentialFingerprint {
+/// Where a credential is read from, as far as the store tells two apart: a keychain entry by
+/// its account (the service is not part of the lookup), an environment variable by its name.
+enum StoredAt<'a> {
+    Keyring(&'a str),
+    Env(&'a str),
+}
+
+/// Which credential `secret`, read from `at`, is: the first 64 bits of SHA-256 over the key,
+/// the place and the bytes. The same bytes at the same place give the same value (two
+/// profiles sharing one keychain account agree); any change to them (a sign-in, a renewed
+/// token, another key) gives another, except by chance. The same bytes at another place give
+/// another value too, so a client that can store a key cannot learn from the status whether it
+/// equals the one stored elsewhere.
+fn fingerprint(key: &FingerprintKey, at: StoredAt<'_>, secret: &[u8]) -> CredentialFingerprint {
     use sha2::{Digest, Sha256};
+    let (kind, place): (&[u8], &str) = match at {
+        StoredAt::Keyring(account) => (b"keyring", account),
+        StoredAt::Env(var) => (b"env", var),
+    };
+    // Each variable-length part is preceded by its length, so no two inputs run together.
     let digest = Sha256::new()
         .chain_update(b"evorch credential fingerprint\0")
         .chain_update(key.0)
+        .chain_update(kind)
+        .chain_update((place.len() as u64).to_be_bytes())
+        .chain_update(place.as_bytes())
+        .chain_update((secret.len() as u64).to_be_bytes())
         .chain_update(secret)
         .finalize();
     CredentialFingerprint(u64::from_be_bytes(

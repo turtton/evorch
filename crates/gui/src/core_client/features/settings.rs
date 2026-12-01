@@ -621,6 +621,15 @@ impl SettingsFeature {
         if let Some(modal) = &mut self.modal {
             modal.follow(&snapshot);
         }
+        // A Codex provider's credential reference changed elsewhere while the credential status
+        // still names the old one: the core is asked to read the providers again, and until
+        // then the ACCOUNT of that provider is not settled (`credential_of` compares both).
+        if snapshot.providers.iter().any(|view| {
+            view.kind == workbench_protocol::namespaces::settings::ProviderKind::OpenaiCodex
+                && self.auth.storage_moved(&view.name, &view.credential)
+        }) {
+            self.auth.distrust();
+        }
         self.ensure_selection(Some(&snapshot), true);
         self.snapshot = Some(snapshot);
     }

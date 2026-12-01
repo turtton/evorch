@@ -1170,7 +1170,8 @@ fn slot_of<'a>(status: &'a AuthStatus, profile: &str) -> &'a CredentialSlot {
 //       no expiry), then deleted
 // Then: an unchanged read changes nothing and announces nothing; the replacement gets another
 //       fingerprint, a new revision and one announcement; a deleted key has none; two profiles
-//       on one keychain account agree; no stored value appears in the status
+//       on one keychain account agree, the same value under another account does not; no
+//       stored value appears in the status
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same() {
     let mut f = Fixture::new();
@@ -1180,6 +1181,12 @@ async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same(
                type = 'openai-compatible'\n\
                base_url = 'https://llm.example.invalid/v1'\n\
                credential = { type = 'keyring', service = 'evorch', account = 'key-acct' }\n\
+               models = ['m']\n\
+               default_model = 'm'\n\
+               [providers.key3]\n\
+               type = 'openai-compatible'\n\
+               base_url = 'https://llm.example.invalid/v1'\n\
+               credential = { type = 'keyring', service = 'evorch', account = 'alt-acct' }\n\
                models = ['m']\n\
                default_model = 'm'\n"
     });
@@ -1194,6 +1201,9 @@ async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same(
     f.store
         .set("key-acct", &Secret::from(first.to_owned()))
         .unwrap();
+    f.store
+        .set("alt-acct", &Secret::from(first.to_owned()))
+        .unwrap();
     let (before, _) = f.reread("r-1").await;
     let present = CredentialState::Present {
         expires_at_unix: None,
@@ -1202,6 +1212,12 @@ async fn a_replaced_credential_is_told_apart_even_when_its_state_reads_the_same(
     let fingerprint = slot_of(&before, "key").fingerprint;
     assert!(fingerprint.is_some());
     assert_eq!(slot_of(&before, "key2").fingerprint, fingerprint);
+    assert!(slot_of(&before, "key3").fingerprint.is_some());
+    assert_ne!(
+        slot_of(&before, "key3").fingerprint,
+        fingerprint,
+        "the same value stored under another account"
+    );
     assert_eq!(slot_of(&before, "sub").fingerprint, None, "nothing stored");
 
     let (again, changes) = f.reread("r-2").await;

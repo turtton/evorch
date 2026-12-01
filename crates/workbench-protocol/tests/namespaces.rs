@@ -417,16 +417,20 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // version 2 peer neither sends nor accepts, so a version 2 client must not get past the
 // handshake: it would otherwise fail at the first frame that carries a question. Version 4
 // made the restart interrupt policy a required field of the request, so a version 3 client
-// is refused the same way instead of failing at its first restart request.
+// is refused the same way instead of failing at its first restart request. Version 6 added
+// the credential fingerprint to every credential slot, which a version 5 client's slot
+// (`deny_unknown_fields`) does not accept, so a version 5 client is refused here instead of
+// losing its connection when it first reads the credential status.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(5));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(6));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
         ProtocolVersion(2),
         ProtocolVersion(3),
         ProtocolVersion(4),
+        ProtocolVersion(5),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
