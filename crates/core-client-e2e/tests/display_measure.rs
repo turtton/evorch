@@ -1038,8 +1038,7 @@ fn lifecycle_resize_hide_close_open_again() {
                 let result = operations(&mut rig, true).await;
                 emit(&json!({ "scenario": "lifecycle-round", "round": round, "result": result }));
                 rounds.push(result);
-                // The core keeps every operation's result for 60 s and holds 64 at once, so a
-                // round of operations is followed by a pause (see the budget test below).
+                // Keep the sample spacing used by the earlier measurements.
                 rig.run(Duration::from_secs(25)).await;
             }
             emit(&json!({ "scenario": "lifecycle", "rounds": rounds, "end": sample(&rig) }));
@@ -1048,11 +1047,9 @@ fn lifecycle_resize_hide_close_open_again() {
 
 // ---- the operation budget -----------------------------------------------------------------
 
-/// The core holds the result of every renderer operation for 60 s and at most 64 at once
-/// (`MAX_RENDERER_OPERATIONS`, `RESULT_TTL`): a client that sends more than that within a
-/// minute is refused as Busy until the oldest results expire. This sends resizes as fast as
-/// the page allows (one per 100 ms) until the page reports the refusal, counts them, waits
-/// the TTL out and uses the page's explicit retry.
+/// Legacy operation-budget measurement. Acknowledged results can now be
+/// reclaimed before their TTL; a stream of resizes can finish without a
+/// refusal. Measure recovery after the TTL only if a refusal actually occurs.
 #[test]
 #[ignore = "measurement; needs real CEF and a GPU adapter"]
 fn operation_budget_is_exhausted_by_resizes_and_recovers_after_the_ttl() {
@@ -1102,6 +1099,18 @@ fn operation_budget_is_exhausted_by_resizes_and_recovers_after_the_ttl() {
                         status.push(value);
                     }
                 }
+            }
+            if !refused {
+                emit(&json!({
+                    "scenario": "operation-budget",
+                    "resizes_sent_until_refused": resizes,
+                    "refused": false,
+                    "seconds_to_refusal": null,
+                    "status_lines_when_refused": [],
+                    "retry_button_shown": false,
+                    "recovered_after_ttl_with_retry": null,
+                }));
+                return;
             }
             rig.run(Duration::from_secs(62)).await;
             let retry_button = rig.wins[0].harness.query_by_label("Retry resize").is_some();

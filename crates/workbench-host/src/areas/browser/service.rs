@@ -112,7 +112,7 @@ struct Operation {
     artifact: Option<ArtifactRef>,
     expires: Instant,
     bytes: usize,
-    result_read: bool,
+    result_acknowledged: bool,
     cancel: tokio::sync::watch::Sender<bool>,
 }
 /// The bytes of a Capture and the share of the Capture budget they occupy. The
@@ -193,7 +193,7 @@ impl State {
         let (count, bytes) = self
             .operations
             .values()
-            .filter(|op| !op.result_read)
+            .filter(|op| !op.result_acknowledged)
             .fold((0, 0), |(count, bytes), op| (count + 1, bytes + op.bytes));
         Self::check_operation_usage(
             count,
@@ -218,9 +218,9 @@ impl State {
         Ok(())
     }
 
-    /// Reuse the oldest results already served to an authorized reader, but
-    /// keep them for repeat queries while there is room. Running operations
-    /// and unread outcomes stay until expiration.
+    /// Reuse the oldest acknowledged results, but keep them for repeat
+    /// queries while there is room. Running operations and unacknowledged
+    /// outcomes stay until expiration.
     fn make_operation_room(
         &mut self,
         max_count: usize,
@@ -230,22 +230,22 @@ impl State {
         if self.operations.len() <= max_count && bytes <= max_bytes {
             return Ok(());
         }
-        let (mut read, mut unread_bytes) = (Vec::new(), 0);
+        let (mut acknowledged, mut unacknowledged_bytes) = (Vec::new(), 0);
         for (id, op) in &self.operations {
-            if op.result_read {
-                read.push((op.expires, id.clone(), op.bytes));
+            if op.result_acknowledged {
+                acknowledged.push((op.expires, id.clone(), op.bytes));
             } else {
-                unread_bytes += op.bytes;
+                unacknowledged_bytes += op.bytes;
             }
         }
         Self::check_operation_usage(
-            self.operations.len() - read.len(),
-            unread_bytes,
+            self.operations.len() - acknowledged.len(),
+            unacknowledged_bytes,
             max_count,
             max_bytes,
         )?;
-        read.sort_unstable();
-        for (_, id, size) in read {
+        acknowledged.sort_unstable();
+        for (_, id, size) in acknowledged {
             if self.operations.len() > max_count || (bytes > max_bytes && size > 0) {
                 self.operations.remove(&id);
                 bytes -= size;
@@ -543,7 +543,7 @@ impl RendererService {
                 artifact,
                 expires: Instant::now() + RESULT_TTL,
                 bytes: 0,
-                result_read: false,
+                result_acknowledged: false,
                 cancel,
             },
         );
@@ -655,29 +655,7 @@ impl RendererService {
         self.prune();
         let (result, artifact) = {
             let state = self.state.lock().unwrap();
-            let operation = state
-                .operations
-                .get(operation_id.as_str())
-                .ok_or_else(denied)?;
-            let same_client =
-                Some(&operation.client) == p.client_id.as_ref() && operation.surface == p.surface;
-            let owner = if let Some(session) = &operation.session {
-                state
-                    .sessions
-                    .get(session)
-                    .is_some_and(|session| self.session(&state, &session.reference, p).is_ok())
-            } else {
-                same_client
-            };
-            if !owner
-                && !(same_client
-                    && matches!(
-                        operation.public.state,
-                        RendererOperationState::Cancelled { .. }
-                    ))
-            {
-                return Err(denied());
-            }
+            let operation = self.authorized_operation(&state, operation_id, p)?;
             // Take the artifact with the result: eviction may remove the entry
             // while ingress verifies the artifact outside this lock.
             (operation.public.clone(), operation.artifact.clone())
@@ -685,17 +663,60 @@ impl RendererService {
         if let Some(artifact) = &artifact {
             authorize_artifact(artifact)?;
         }
-        if !matches!(result.state, RendererOperationState::Running)
-            && let Some(operation) = self
-                .state
-                .lock()
-                .unwrap()
-                .operations
-                .get_mut(operation_id.as_str())
-        {
-            operation.result_read = true;
-        }
         Ok(result)
+    }
+
+    pub(crate) fn acknowledge_operation(
+        &self,
+        operation_id: &RendererId,
+        p: &Provenance,
+    ) -> Result<(), WorkbenchError> {
+        local(p)?;
+        let mut state = self.state.lock().unwrap();
+        let operation = self.authorized_operation(&state, operation_id, p)?;
+        if operation.expires <= Instant::now()
+            || matches!(operation.public.state, RendererOperationState::Running)
+        {
+            return Err(denied());
+        }
+        state
+            .operations
+            .get_mut(operation_id.as_str())
+            .unwrap()
+            .result_acknowledged = true;
+        Ok(())
+    }
+
+    fn authorized_operation<'a>(
+        &self,
+        state: &'a State,
+        operation_id: &RendererId,
+        p: &Provenance,
+    ) -> Result<&'a Operation, WorkbenchError> {
+        let operation = state
+            .operations
+            .get(operation_id.as_str())
+            .ok_or_else(denied)?;
+        let same_client =
+            Some(&operation.client) == p.client_id.as_ref() && operation.surface == p.surface;
+        let owner = if let Some(session) = &operation.session {
+            state
+                .sessions
+                .get(session)
+                .is_some_and(|session| self.session(state, &session.reference, p).is_ok())
+        } else {
+            same_client
+        };
+        if !owner
+            && !(same_client
+                && matches!(
+                    operation.public.state,
+                    RendererOperationState::Cancelled { .. }
+                ))
+        {
+            return Err(denied());
+        }
+        Ok(operation)
     }
     pub(crate) fn command_artifact(
         &self,

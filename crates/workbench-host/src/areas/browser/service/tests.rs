@@ -743,7 +743,7 @@ async fn the_installed_helper_status_gives_way_to_the_actors_own_stop() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn operation_slots_reuse_only_authorized_terminal_reads() {
+async fn operation_slots_reuse_only_authorized_terminal_acknowledgements() {
     let f = Fixture::new();
     let owner = provenance("owner", Surface::Desktop);
     let reserve = || {
@@ -773,10 +773,20 @@ async fn operation_slots_reuse_only_authorized_terminal_reads() {
         f.operation(id, &owner).unwrap().state,
         RendererOperationState::Running
     );
+    assert_eq!(
+        f.service
+            .acknowledge_operation(id, &owner)
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
     f.service.complete(id, Ok(RendererOutput::Done));
     let other = provenance("other", Surface::Desktop);
     assert_eq!(
-        f.operation(id, &other).unwrap_err().code,
+        f.service
+            .acknowledge_operation(id, &other)
+            .unwrap_err()
+            .code,
         ErrorCode::PermissionDenied
     );
     assert_eq!(
@@ -798,6 +808,12 @@ async fn operation_slots_reuse_only_authorized_terminal_reads() {
     };
     assert_eq!(f.operation(id, &owner).unwrap().state, completed);
     assert_eq!(
+        reserve().unwrap_err().code,
+        ErrorCode::Busy,
+        "a query alone must not free a slot"
+    );
+    f.service.acknowledge_operation(id, &owner).unwrap();
+    assert_eq!(
         f.operation(id, &owner).unwrap().state,
         completed,
         "repeat reads work while cached"
@@ -815,7 +831,7 @@ async fn operation_slots_reuse_only_authorized_terminal_reads() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn operation_bytes_reuse_read_results_without_discarding_unread_results() {
+async fn operation_bytes_reuse_acknowledged_results_without_discarding_other_results() {
     let f = Fixture::new();
     let p = provenance("owner", Surface::Desktop);
     let reserve = || {
@@ -859,6 +875,7 @@ async fn operation_bytes_reuse_read_results_without_discarding_unread_results() 
         output: cdp(payload),
     };
     assert_eq!(f.operation(&held[0], &p).unwrap().state, completed);
+    f.service.acknowledge_operation(&held[0], &p).unwrap();
     f.service.complete(&succeed, Ok(cdp(payload)));
     assert_eq!(f.operation(&succeed, &p).unwrap().state, completed);
     assert_eq!(

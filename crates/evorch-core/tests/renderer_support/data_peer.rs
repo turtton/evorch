@@ -2,7 +2,9 @@
 //! it drives renderer operations through control commands, waits on events of
 //! its subscription (never a duration), and opens data connections.
 use workbench_client::renderer::{DataChannel, DataClientError};
-use workbench_client::{ClientConfig, ClientError, Subscription, UnixTransport, WorkbenchClient};
+use workbench_client::{
+    ClientConfig, ClientError, Subscription, Transport, UnixTransport, WorkbenchClient,
+};
 use workbench_protocol::{
     commands::{Command, CommandResult},
     errors::ErrorCode,
@@ -23,8 +25,15 @@ pub struct Peer {
 }
 impl Peer {
     pub async fn connect(socket: &std::path::Path, name: &str) -> Self {
+        Self::with_transport(socket, name, UnixTransport::connect(socket).await.unwrap()).await
+    }
+    pub async fn with_transport(
+        socket: &std::path::Path,
+        name: &str,
+        transport: impl Transport,
+    ) -> Self {
         let client = WorkbenchClient::connect(
-            UnixTransport::connect(socket).await.unwrap(),
+            transport,
             ClientConfig::new(
                 ClientId::new(name).unwrap(),
                 BuildInfo {
@@ -82,7 +91,17 @@ impl Peer {
                 RendererOperationState::Running => {
                     self.events.next().await.expect("the stream stays open");
                 }
-                RendererOperationState::Completed { output } => return output,
+                RendererOperationState::Completed { output } => {
+                    self.client
+                        .command(Command::Browser(
+                            BrowserCommand::AcknowledgeRendererOperation {
+                                operation_id: id.clone(),
+                            },
+                        ))
+                        .await
+                        .unwrap();
+                    return output;
+                }
                 other => panic!("the operation did not complete: {other:?}"),
             }
         }

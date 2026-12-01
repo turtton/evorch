@@ -76,6 +76,7 @@ pub fn samples() -> AreaSamples {
         },
         BrowserCommand::SubscribeRendererFrames { tab: tab_ref() },
         BrowserCommand::UnsubscribeRendererFrames { subscription: id() },
+        BrowserCommand::AcknowledgeRendererOperation { operation_id: id() },
         BrowserCommand::BindRendererData {
             channel_id: id(),
             source: RendererDataSource::Frames {

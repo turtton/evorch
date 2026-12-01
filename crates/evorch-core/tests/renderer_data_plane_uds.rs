@@ -10,10 +10,14 @@ use std::sync::Arc;
 use evorch_core::{backend::HostBackend, unix};
 use runtime::artifacts::{CaptureRequest, store_with_refs};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use workbench_client::renderer::DataClientError;
+use workbench_client::{
+    FrameSource, Transport, TransportError, UnixSink, UnixSource, UnixTransport,
+    renderer::DataClientError,
+};
 use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost, TestSeams};
 use workbench_protocol::{
     commands::Command,
+    envelope::{ReplyEnvelope, ReplyPayload, ReplyResult, ServerFrame},
     errors::{ErrorCode, RetryAdvice},
     ids::{ProjectId, ThreadId},
     namespaces::{
@@ -21,6 +25,7 @@ use workbench_protocol::{
         browser::data::{self, BlobSource, MediaType},
         browser::*,
     },
+    queries::QueryReply,
 };
 use workspace_state::{
     ProjectId as StateProject, SidebarDocument, SidebarStore, ThreadId as StateThread, ThreadRecord,
@@ -130,6 +135,86 @@ async fn scroll_and_click(a: &mut Peer, tab: &RendererTab) {
             assert!(matches!(a.output(&op).await, RendererOutput::Cdp { .. }));
         }
     }
+}
+
+type DropReply = Arc<std::sync::Mutex<Option<(RendererId, tokio::sync::oneshot::Sender<()>)>>>;
+struct DropOperationReply(UnixTransport, DropReply);
+struct DropOperationSource(UnixSource, DropReply);
+
+impl Transport for DropOperationReply {
+    type Sink = UnixSink;
+    type Source = DropOperationSource;
+
+    fn split(self) -> (Self::Sink, Self::Source) {
+        let (sink, source) = self.0.split();
+        (sink, DropOperationSource(source, self.1))
+    }
+}
+
+impl FrameSource for DropOperationSource {
+    async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+        while let Some(frame) = self.0.recv_frame().await? {
+            let mut drop_reply = self.1.lock().unwrap();
+            if let Some((target, _)) = &*drop_reply
+                && let Ok(ServerFrame::Reply(ReplyEnvelope {
+                    result:
+                        ReplyResult::Success(ReplyPayload::Query(QueryReply::Browser(
+                            BrowserReply::Operation(operation),
+                        ))),
+                    ..
+                })) = serde_json::from_slice::<ServerFrame>(&frame)
+                && &operation.operation_id == target
+                && !matches!(operation.state, RendererOperationState::Running)
+            {
+                drop_reply.take().unwrap().1.send(()).unwrap();
+            } else {
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    }
+
+    fn set_max_frame_bytes(&mut self, max_frame_bytes: u32) {
+        self.0.set_max_frame_bytes(max_frame_bytes);
+    }
+}
+
+async fn lost_operation_reply_survives_other_clients(
+    a: &mut Peer,
+    tab: &RendererTab,
+    drop_reply: &DropReply,
+    b: &mut Peer,
+    page: &ArtifactRef,
+) {
+    let session = b.session().await;
+    let other_tab = b.open(page, &session).await;
+    let id = a
+        .browser(BrowserCommand::TakeRendererNotices {
+            tab: tab.reference.clone(),
+        })
+        .await
+        .unwrap();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    *drop_reply.lock().unwrap() = Some((id.clone(), sent));
+    tokio::select! {
+        result = a.output(&id) => panic!("the terminal reply should have been dropped: {result:?}"),
+        dropped = received => dropped.expect("the core produced the terminal reply"),
+    }
+
+    // A's query was cancelled without seeing the result, and B needs more
+    // than a full table of operation slots before A retries the query.
+    scroll_and_click(b, &other_tab).await;
+    assert!(matches!(
+        a.operation(&id).await,
+        RendererOperationState::Completed {
+            output: RendererOutput::Notices { .. }
+        }
+    ));
+    let close = b
+        .browser(BrowserCommand::CloseRendererSession { session })
+        .await
+        .unwrap();
+    b.output(&close).await;
 }
 
 async fn subscribe_to(a: &Peer, tab: &RendererTab) -> Result<RendererId, ErrorCode> {
@@ -322,8 +407,13 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
         }
     });
 
-    let mut a = Peer::connect(&socket, "client-a").await;
-    let b = Peer::connect(&socket, "client-b").await;
+    let drop_reply = DropReply::default();
+    let transport = DropOperationReply(
+        UnixTransport::connect(&socket).await.unwrap(),
+        drop_reply.clone(),
+    );
+    let mut a = Peer::with_transport(&socket, "client-a", transport).await;
+    let mut b = Peer::connect(&socket, "client-b").await;
     let session_a = a.session().await;
     let tab = a.open(&page, &session_a).await;
     cancelled_data::verify(
@@ -428,6 +518,7 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
     assert_ne!(second.bgra, first.bgra);
 
     scroll_and_click(&mut a, &tab).await;
+    lost_operation_reply_survives_other_clients(&mut a, &tab, &drop_reply, &mut b, &page).await;
 
     // Capture: the PNG travels on a data connection of the same client.
     let capture_op = a

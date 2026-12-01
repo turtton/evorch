@@ -36,6 +36,13 @@ impl CommandHost {
                 BrowserResult::AgentObservation(service.command(command, provenance)?),
             )));
         }
+        if let BrowserCommand::AcknowledgeRendererOperation { operation_id } = &command {
+            self.areas
+                .browser
+                .service()?
+                .acknowledge_operation(operation_id, provenance)?;
+            return Ok(CommandReply::accepted());
+        }
         self.renderer_sync_runs()?;
         let service = self.areas.browser.service()?;
         if let Some(artifact) = service.command_artifact(&command, provenance)? {
@@ -184,7 +191,8 @@ impl CommandHost {
             BrowserCommand::UnsubscribeAgentFrames { .. }
             | BrowserCommand::CloseRendererSession { .. }
             | BrowserCommand::CloseRendererTab { .. }
-            | BrowserCommand::UnsubscribeRendererFrames { .. } => CommandAccess::Stop,
+            | BrowserCommand::UnsubscribeRendererFrames { .. }
+            | BrowserCommand::AcknowledgeRendererOperation { .. } => CommandAccess::Stop,
             _ => CommandAccess::NewWork,
         }
     }

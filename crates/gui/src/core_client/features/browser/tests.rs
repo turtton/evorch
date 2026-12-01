@@ -97,6 +97,7 @@ struct Core {
     scripts: HashMap<&'static str, VecDeque<Script>>,
     commands: Vec<Command>,
     queries: Vec<Query>,
+    acknowledged: Vec<RendererId>,
     starts: Vec<(u64, DataSource)>,
     cancels: Vec<u64>,
     keys: HashMap<u64, DataKey>,
@@ -123,6 +124,7 @@ impl Core {
             scripts: HashMap::new(),
             commands: Vec::new(),
             queries: Vec::new(),
+            acknowledged: Vec::new(),
             starts: Vec::new(),
             cancels: Vec::new(),
             keys: HashMap::new(),
@@ -243,6 +245,16 @@ impl Core {
     }
 
     fn command(&mut self, command: &Command) -> FeatureReply {
+        if let Command::Browser(BrowserCommand::AcknowledgeRendererOperation { operation_id }) =
+            command
+        {
+            assert!(!matches!(
+                self.states[operation_id.as_str()],
+                RendererOperationState::Running
+            ));
+            self.acknowledged.push(operation_id.clone());
+            return FeatureReply::Command(Ok(CommandReply::accepted()));
+        }
         self.commands.push(command.clone());
         let script = self
             .scripts
@@ -1039,11 +1051,21 @@ fn accepted_is_not_completion() {
     assert_eq!(rig.core.count("subscribe"), 0);
     // The result arrives with the event that says the operation changed.
     let operation = rig.core.held.keys().next().unwrap().clone();
+    let id = RendererId::new(operation.as_str()).unwrap();
+    assert!(!rig.core.acknowledged.contains(&id));
     rig.release(&operation);
     rig.pump();
     assert_eq!(rig.preview(0).phase, Phase::Open);
     assert_eq!(rig.core.count("subscribe"), 1);
     assert_eq!(rig.core.count("open"), 1);
+    assert_eq!(
+        rig.core
+            .acknowledged
+            .iter()
+            .filter(|ack| *ack == &id)
+            .count(),
+        1
+    );
 }
 
 #[test]
