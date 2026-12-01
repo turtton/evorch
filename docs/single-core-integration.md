@@ -718,7 +718,7 @@ implementation:
 | **O-V3** | After O-V2 and the basic restart check: observation plus Stop/restart/cache |
 | **A** | After 19a: remove the old embedded GUI (`--legacy-embedded`) and GUI-only verification infrastructure |
 | **C0** | After A: separate responsibilities other than ownership without changing behavior |
-| **20 (C)** | After C0: remove old ownership such as owners.db, claim and shared_feed; this resolves the delayed persistence of Stop. Done in #866; see [PR 20 以降の更新（旧 core からの切り替え）](#pr-20-以降の更新旧-core-からの切り替え) for the cutover procedure |
+| **20 (C)** | After C0: remove old ownership such as owners.db, claim and shared_feed; this resolves the delayed persistence of Stop. Done in #866; see [更新・停止・切り替え手順（restart / clean stop / protocol v5）](#更新停止切り替え手順restart--clean-stop--protocol-v5) for the cutover procedure |
 | **19b-G (B)** | After 20: remove GUI internal-crate dependencies; although it has no technical dependency on C, its broad GUI/protocol changes follow C to avoid collisions with parallel lanes |
 | **19b-C (D)** | After 19b-G: zero the full internal-dependency allowlist, including CLI |
 | **Q1/Q2 GUI and read-only parity** | After 19a; management recovery remains available through the admin CLI |
@@ -728,59 +728,72 @@ implementation:
 | **Restart preflight observation change (PR A, #781 S3)** | Some requests can end as `Cancelled` if the observed state changes inside preflight; this is the safe-side behavior, with follow-up still needed |
 | **Read current Agent web-tool setting** | Add a way for clients to obtain the current value from the core |
 
-## PR 20 以降の更新（旧 core からの切り替え）
+## 更新・停止・切り替え手順（restart / clean stop / protocol v5）
 
-PR C（#866、ADR 0045 §20）は ADR 0024 のプロセス間 owner 機構（owners.db、heartbeat、
-claim、Take over、`readonly_threads`、`shared_feed` など）を撤去した。旧 core（この PR より前の
-binary）が動いている環境から新しい binary へ切り替える手順と、その根拠を示す。
+### 1. planned restart（target 設定・待ち診断・`--interrupt-on-timeout`）
 
-根拠: `crates/evorch-core/src/restart/README.md`（「PR 20: current restart/recovery authority」）、
-`crates/config/src/strict.rs` の `reject_removed_sections`、PR 20 の merge 前に行った旧 build → 新 build の
-cutover 検証（旧 binary で作ったデータを新 binary が開く手動検証。恒久的な CI ではない）。
+- **target の設定（`config.toml`）**:
+  - `[core.restart]` に `timeout_secs`（`1..=3600`、既定 `300`）を置き、`[core.restart.targets.<id>]`（最大 32 件、`[A-Za-z0-9_-]{1,64}`）に target を定義する。`current` は起動時の実行 ELF を指す予約 ID で、未指定時は `current` が選ばれる。Desktop / Web の設定保存では `core.restart.targets` を変更できない（コア稼働環境の設定ファイルを直接編集する）。
+  - 各 target は **固定 `path`** または **コマンド解決（`argv`・`result_suffix`・`resolve_timeout_secs`）** のどちらか一方のみを指定する（排他）。
+    - 固定 `path`: UTF-8 絶対パス（4096 B 以内）。
+    - コマンド解決: `argv`（1..=64 要素、計 16 KiB 以内、`argv[0]` は絶対実行パス）、`result_suffix`（出力ディレクトリ配下の通常の相対パス、例: `bin/evorch-core`）、`resolve_timeout_secs`（`1..=3600`、安全点待ち時間とは別枠）。
+  - **command resolver の前提**: `argv[0]` を shell 解釈・`PATH` 検索なしで直接実行し、`cwd=/`・`stdin=/dev/null`・`LANG=C`・コア環境の `HOME` / `TMPDIR` / `NIX_SSL_CERT_FILE` のみを引き継ぐ（`NIX_CONFIG` / `NIX_REMOTE` / 認証情報 / agent socket 等は渡さない）。stdout は 1 件の UTF-8 絶対ディレクトリ（4096 B 以内 + 任意 LF）、stderr 上限 256 KiB（非保持）を要求し、`result_suffix` と解決後 ELF がその出力ディレクトリ配下にあることを検証する（`nix build --no-link --print-out-paths "path:/absolute/trusted/source#evorch-core"` 等を使う場合は認証情報や未追跡ファイルを含まない専用ソース木を使う）。**sandbox agent が書き込める場所を restart target や出力先にしない（`/nix/store` 等の不変パスを使う）。**
+- **実行と待ち診断・対処**:
+  - CLI: `evorch core restart targets` / `status` / `request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] [--user-config DIR]` / `cancel` / `interrupt (--blocker N | --run ID) [--yes]`。
+  - GUI: 「Restart core」から登録済み target ID を選択して実行する（`--interrupt-on-timeout` は GUI では有効化しない）。
+  - 待ちが終わらないとき・取消時は、`RestartDiagnostic`（stage・reason・最大 16 件の blocker 一覧）と事前拒否理由（`InvocationsRunning`、`ApprovalsPending`、`ArchivedChildWithoutAuthority`、`ChildReapUnconfirmed` 等）が表示される。実行中の shell で止まっている場合は、通常の操作で対象 run の shell job を終了させてから再要求する（待機中なら完了次第そのまま進む）。`evorch core restart interrupt`（GUI「Interrupt this shell…」）で listed な shell を個別中断でき、capture 前なら `evorch core restart cancel`（GUI「Cancel restart」）で取り消せる。なお、再起動準備中（`RestartBusy`）に個別の Stop を行うと `StopUnconfirmed` となり、既に入っていた Stop は有効のまま残るため対象 run と `restart status` を確認する。
+- **`--interrupt-on-timeout`（planned force）の効く範囲**:
+  - 既定は off（`--yes` は確認省略のみでこのフラグを有効化しない）。自然待ち期限に **+30 秒**（`ForcedSafePoints`）を追加する。
+  - **未送信（not dispatched）と証明できた tool call（承認ゲート待ち等）を元の call ID で 1 回だけ中断決済するに留まり、実行中の shell / PTY / MCP / `run_js` を止めるフラグではない。**承認待ちも自然期限で取り消される。
+  - +30 秒を超過した場合、**capture 前なら取り消して受付を再開（cancel/reopen）** し、**capture 後なら exec を禁止して `FailedClosed`** に遷移する（旧コアは新規受付を開き直さないためログを確認する）。
+- **archive とプロセス境界**:
+  - archive 中のスレッドの待機中ルートは配送を延期し（unarchive 後に現在権限を再確認して配送）、archive 済みの未完了の子がある場合は拒否する（`ArchivedChildWithoutAuthority`）。
+  - CLI invocation（`evorch run`）実行中の planned restart は受付前で拒否され、CLI invocation と承認権限はプロセスをまたいで継続しない（承認は再起動後に再承認が必要）。
 
-### `evorch core restart request` は切り替えに使えない
+### 2. core stop（CLI・GUI）・`SIGTERM` / service-manager による停止
 
-- target を指定しないと、旧 core は旧 binary のまま再起動する（binary は切り替わらない）。
-- `--target next` は、旧 core が出す handoff（format 1）と新 binary が受け付ける handoff（format 2）が
-  一致しないため、handoff 1/2 の不一致として拒否される。
-- 新 binary が受け付ける planned handoff は owner を含まない format 2 だけで、古い handoff は adoption の前に
-  拒否される。README は「old-to-new update requires stopping the old core and cold starting」と定めている。
+- **個別の Stop / idle exit と clean stop の違い**:
+  - **個別の Stop**（`stop_chat` / `stop_run` / `evorch run` 終了）は対象 run/subtree のみを停止し、コアは稼働を続ける（Stop された run は次回起動で自動再開しない）。
+  - **idle exit** は接続 0 かつ作業なしが `idle_grace_secs` 継続した際の自動終了。
+  - **operator による clean stop**（Linux）は `CleanStop` 所有者が新規受付を閉じ、実行中作業を安全点で捕捉・barrier・seal してコアプロセス自体を終了する（次回 cold 起動で対象 run を自動再開できる）。
+- **停止操作**:
+  - **CLI**: `evorch core stop [--yes] [--user-config DIR]`（connect-only。v5 未対応コアでは `SIGTERM` / `SIGINT` での手動停止を案内する）。
+  - **GUI**: メニュー「Core」→「Stop core」（Core を停止）→「Confirm core stop」。**停止を要求した GUI（および `CoreShuttingDown` を受信した GUI）は、明示的に `Reconnect` するまで自動で接続・起動しない。**
+  - **`SIGTERM` / `SIGINT`・service-manager**: 同じ `CleanStop` 経路に入る。service-manager で停止・更新する場合は自動再起動を止めてから停止し、PID の完全終了を待つ。
+- **45s / 75s の内訳と早期終了**:
+  - 自然待ち上限 `NATURAL_WAIT` は **45 秒**、封緘予算 `SEAL_BUDGET` は受付から通算 **75 秒**（45 秒に加算ではない）。
+  - 自然待ちは、**同じ既存接続上の確認済み 2 件目の要求**（CLI 対話確認または GUI「End natural wait…」で、**別プロセスや新規接続からの要求は 2 件目に含めない**）、または **内部 stop 開始後の最初の実 `SIGTERM`/`SIGINT`**（signal 起点時は 2 回目の実 signal）で早期終了する。
+  - **45s / 75s は退出の SLA ではない**（子プロセス回収や未完了 I/O による OS プロセス退出時刻を保証しない）。
+- **次回起動と DB / WAL**:
+  - clean stop はコアプロセスを完全に終了するため、**次回はコアの起動が必要**になる。
+  - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、**空になることは保証しない**（外部 reader 残存時や異常終了時は WAL が残り、checkpoint の busy は警告だけで、CLI の `Seal confirmed` も PID の退出を保証しない）。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](storage-maintenance.md#resume-intent-の確定と-wal-復旧)）。
+- **停止中の保守（restart・stop とは別の操作）**: PID の退出と、WAL が空または存在しないことを確認してから進む。stop も planned restart も保守を自動では行わない。(1) `auto_vacuum` の切替、(2) 空きページを返す `PRAGMA incremental_vacuum`、(3) INCREMENTAL の DB への手動 full VACUUM は別の操作で、対象の DB と手順は [storage-maintenance.md](storage-maintenance.md#停止中に空きページだけを返すpragma-incremental_vacuum) の表を正本とする（`evorch maintenance vacuum` は INCREMENTAL の DB では「nothing to do」で終わり、バックアップも VACUUM も行わない）。
 
-### 手順
+### 3. cold 起動時の自動再開と「要確認」
 
-1. **GUI と CLI を閉じる。** 旧 GUI は core との接続が切れても自動で再接続し、停止中の旧 core を起こしてしまう。
-2. **実行中の run を完了させる。** SIGTERM による drain は run を停止し、新 core の起動後に自動では再開しない。
-3. **設定ファイルの `[ownership]` を節ごと削除する。** 場所は
-   `grep -rn '^\[ownership\]' ~/.config/evorch/` で探す。`[ownership]` が残っていると、新 binary は
-   `the [ownership] section was removed together with inter-process thread ownership (ADR 0045); delete the whole
-   [ownership] section from the config file` という `InvalidField`（path は `ownership`）で起動を拒否する。
-   黙って無視することも自動で書き換えることもしない。
-4. **旧 core を停止する。** `pgrep -af evorch-core` で旧 core の PID を確認し、`kill -TERM <pid>` を送って、
-   プロセスが消えるまで待つ（`pgrep` で何も出なくなることを確認する）。**SIGKILL は使わない。**
-5. **新しい GUI を起動する。** または `evorch-core --config-dir <dir>` で cold 起動する。
+- **自動再開の条件**: cold 起動時は、**一意で検証済みの完全な clean seal と現在の権限（thread・project・binding・catalog/tool 整合）が揃っているときだけ**自動で再開する（`resume_intent` 単独では再開しない）。
+- **「要確認」は 2 種類ある（処分の手段が違う）**:
+  1. **処分できる graph**: quarantine された graph / component。`evorch core quarantine list` や `evorch core graphs list` に **ID が出る**。この ID だけが管理 CLI の処分対象になる。
+  2. **ID のない run（`NoCommittedManifest`）**: 復旧記録（recovery manifest）がなく、再開意図だけが残った run。**graph ID がなく、管理 CLI の一覧にも出ない**ため、`quarantine` / `graphs` では処分できない。たとえば停止時に shell が実行中だったため seal から除外された component（「shell active at end of natural wait」）は復旧 manifest を作らないので、これに当たりうる。診断（`core-<pid>.log` と通知の「N run(s) without committed capture evidence」）と該当する会話の状態を確認し、必要なら会話から作業を指示し直す。
+- **「要確認」になる条件**: unsealed 終了、重複または破損した seal、seal 後の永続状態変化（全体が要確認）、現在の権限・設定・tool カタログ不一致（該当 component のみ要確認）、および CLI invocation は自動再開せず quarantine / `NeedsAttention` となる（承認権限も引き継がれず再承認が必要）。
+- **要確認になったときの明示操作**: `core-<pid>.log`（`evorch_core::restart_diagnostic`）を確認する。**一覧に ID が出たものだけ**、`evorch core quarantine list|show|discard ID [--yes]` または `evorch core graphs list|show|release|resume ID [--yes]` で明示的に処分する（未処分 graph が残る間は次の `restart request` が `Conflict` で拒否される）。ID のない run は、上の 2. のとおり診断と会話で確認する。
 
-### 起動で起きること
+### 4. protocol v3/v4 から v5 への初回切り替え手順
 
-- 初回の起動で storage の migration v81 が適用される（`restart_transactions.format_version` の追加、
-  `lane_delivery_destinations.owner_json` からの `ownership_generation` の削除、
-  `recovery_graph_thread_progress` の `recovery_graph_thread_progress_v1` への退避と再作成）。
-  **downgrade はできない**（pre-v1 の方針で、互換層も移行層もない）。旧 binary へ戻す可能性があるなら、
-  切り替える前に `evorch-events.db*`（`-wal` / `-shm` を含む）を退避しておく。
-- `owners.db` は新 binary が作らず、読みも書きもしない。残っていても害はないので、残してかまわない。
-- `.ownership-lock` と `.ownership-writer-lock` は**削除しない**。名前に ownership が残っているが、
-  保守 lease と root writer lease の lock ファイルで、新 binary も使い続ける（lock ファイルは unlink しない契約）。
-- 旧 build が保存した復元記録（restart format 1）は、起動時に relational な header だけを読んで判別する。
-  新 binary はそれらを自動では復元せず、旧 graph として `core graphs list` に出す。旧 graph は明示的な
-  `graphs release` で処分する（snapshot、Stop、外部リソース、scratch は残る）。
+v3/v4 の旧 core は `evorch core stop`（protocol v5）を持たないため、初回は手動停止と cold 起動で切り替える。v5 の CLI で v3/v4 のコアに `core stop` を実行しても、接続の handshake で拒否される（SIGTERM の案内が出るのは、接続が成立した後で clean-stop の capability がないコアだけ）。v3/v4 には次の手順を使う。
 
-### 起動後に確認すること
+**切り替え前の注意**:
+- **v3 は SIGTERM を受けても clean seal を作らない**（#1163 より前の build）。旧 core を止めても、実行中の作業は新 core に自動では引き継がれない。
+- 旧クライアント（`evorch run` など CLI invocation）を閉じると、その invocation が所有する run と subtree は**停止する**（終了時、または最後の接続が切れたとき。新 core には引き継がれない）。そのため手順 1 で旧クライアントを閉じる**前に**、続ける必要がある作業を完了させるか、結果や状況（メモ・成果物・commit など）を保存しておく。
 
-- `evorch core restart status`: 再起動の状態に異常がない。
-- `evorch core graphs list`: 旧 build から残った graph が出る。出た graph は
-  `evorch core graphs release <ID> --yes` で処分し、そのあと GUI で Continue する。
-- `evorch core quarantine list`: 隔離された graph がない、または内容を把握している。
-- 既存 thread への Send が通る（unapproved な project でも会話の送信・Continue は拒否されない）。
-- `owners.db` の mtime が切り替え前から変わっていない（新 core が触っていない）。
+1. **旧 core の自動再起動を止める**: 作業の完了・保存の後、旧 GUI・クライアントを閉じ、systemd 等の service-manager による自動再起動を無効化・停止する。
+2. **`kill -TERM <PID>` を送る**: `pgrep -af evorch-core` で PID を確認し、`kill -TERM <PID>` を送る（`SIGKILL` は使わない）。
+3. **`tail --pid` で退出を待つ**: `tail --pid=<PID> -f /dev/null` 等で旧 PID の退出を待つ。**旧 PID が退出しても seal 成功の証明にはならない**（旧版や unsealed 終了でも同じように退出する）。
+4. **新しい build を明示的に起動する**: v5 の `evorch-core --config-dir <dir> [--web] --foreground`（または更新後の service-manager）を明示的に起動する。
+5. **`status=ready` を確認する**: `evorch-core` の stdout（JSON 一行）に `"status":"ready"` が出力されたことを確認する。
+6. **v5 の CLI / GUI で接続する**: 手順 4 で起動したコアと同じ設定ディレクトリを、管理 CLI の `--user-config <dir>` に必ず指定する（省略すると既定の設定ディレクトリのコアに接続し、別のコアの結果を見てしまう）。`evorch core restart status --user-config <dir>` / `evorch core quarantine list --user-config <dir>` / `evorch core graphs list --user-config <dir>` や v5 GUI で接続し、要確認 graph（一覧に出る ID）の有無を確認する。ID のない run は、上記「要確認は 2 種類ある」のとおり診断と会話で確認する。
+
+> **PR 20 以前（`owners.db` 等を含む旧 core）からの切り替え補足**: 設定ファイルに `[ownership]` 節が残っていると新 binary は `InvalidField` で起動を拒否するため、切り替え前に節ごと削除する。初回起動で storage migration v81 が適用され downgrade 不可のため、戻す可能性がある場合は事前に `evorch-events.db*`（`-wal` / `-shm` 含む）を退避する。`owners.db` は新コアが触らないため残っていても害はなく、`.ownership-lock` と `.ownership-writer-lock` は新コアも使い続けるため削除しない。
 
 ## Review and acceptance policy for this migration
 
