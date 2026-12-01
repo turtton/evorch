@@ -432,7 +432,9 @@ impl ProviderForm {
                     .desired_width((ui.available_width() - 40.0).max(40.0))
                     .background_color(palette().INPUT),
             );
-            accessible(&edit, "Model ID to add");
+            edit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Model ID to add")
+            });
             let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             add = icon_button(ui, icons::PLUS, "Add model").clicked() || enter;
         });

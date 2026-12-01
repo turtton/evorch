@@ -1930,9 +1930,13 @@ fn manually_adding_a_picked_candidate_removes_it_from_the_selected_count() {
     screen.run_steps(2);
     screen.get_by_label("Add selected (1)");
 
-    screen.get_by_label("Model ID to add").focus();
+    screen
+        .get_by_role_and_label(Role::TextInput, "Model ID to add")
+        .focus();
     screen.run_steps(2);
-    screen.get_by_label("Model ID to add").type_text("alpha");
+    screen
+        .get_by_role_and_label(Role::TextInput, "Model ID to add")
+        .type_text("alpha");
     screen.run_steps(2);
     screen.get_by_label("Add model").click();
     screen.run_steps(4);
@@ -1943,7 +1947,8 @@ fn manually_adding_a_picked_candidate_removes_it_from_the_selected_count() {
         "the manually added id is no longer a candidate to add"
     );
     screen.get_by_label("Save").click();
-    let save = provider_save(&settings_asked(&mut screen)[0]);
+    let sent = settings_asked(&mut screen);
+    let save = provider_save(&sent[0]);
     let workbench_protocol::namespaces::settings::ProviderInput::OpenaiCompatible {
         models, ..
     } = &save.provider
@@ -1954,6 +1959,38 @@ fn manually_adding_a_picked_candidate_removes_it_from_the_selected_count() {
         models.iter().filter(|model| model.id == "alpha").count(),
         1,
         "the manually entered candidate is persisted only once"
+    );
+
+    answer(
+        &mut screen,
+        sent[0].tag,
+        command_reply(view(
+            &save.operation_id,
+            SettingsOperationKind::SaveProvider,
+            OperationState::Pending,
+        )),
+    );
+    screen.run_steps(4);
+    screen
+        .state_mut()
+        .feature
+        .event(&completed(saved_provider_view(&save)));
+    screen.run_steps(4);
+
+    let read = settings_asked(&mut screen);
+    let mut written = provider("local");
+    written.models.push(ModelView {
+        id: "alpha".into(),
+        ..written.models[0].clone()
+    });
+    answer_provider_read(&mut screen, &read[0], 'b', written);
+    screen.run_steps(4);
+    assert!(
+        screen
+            .get_by_label("Add selected (0)")
+            .accesskit_node()
+            .is_disabled(),
+        "the already-saved model stays out of the selected candidate count after the snapshot"
     );
 }
 
