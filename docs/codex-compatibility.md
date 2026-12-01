@@ -188,6 +188,54 @@ begins with the identical developer message (ID and text) followed by the compac
 history, with the same tools and settings, `include` and `prompt_cache_key` included.
 Only the history is replaced, at the one verified boundary.
 
+## Verification record: service tiers, access programs and the 403 denial
+
+This section records what was checked, against which version, and what was not. It
+precedes any wire change for the per-candidate speed and Daybreak attributes, and the
+403 handling built on it must follow it. Status words: **source** (read in the
+named tag), **observed** (seen in a real backend answer for that `client_version`),
+**unverified**.
+
+Versions. evorch sends `client_version=0.166.0` and follows tag `rust-v0.166.0`. An
+earlier study observed a catalog for `client_version=0.171.0` (source then read at
+`openai/codex@494c43b0c53d946a7e9ea7226116413fa5b74af5`). That is a different version:
+**no backend answer for 0.166.0 has been observed** for any item below. Both full trees
+`rust-v0.166.0` and `rust-v0.171.0` were read for this record. The bundled catalog
+`crates/providers/fixtures/codex/models_catalog_0166.json` is the `models.json` shipped in
+the CLI, not a backend response.
+
+| Item | 0.166.0 | 0.171.0 | evorch |
+| --- | --- | --- | --- |
+| Catalog entry `service_tiers: [{id, name, description}]` | source: `protocol/src/openai_models.rs` `ModelServiceTier`, `ModelInfo::supports_service_tier` | source: same shape (`ModelServiceTier` identical) | read per entry; a list that was read completely and lacks an id is "unsupported", a missing or unreadable list is "unknown" |
+| `priority` tier wire value | source: `protocol/src/config_types.rs` `ServiceTier::Fast.request_value()` is `"priority"` | source: same | sent as `service_tier: "priority"` (unchanged) |
+| `ultrafast` tier | source: only a string, gated by the `UltrafastMode` feature in `core/src/config/mod.rs`; no enum | source: also dropped to the default tier when the catalog does not list it (`core/src/session/model_catalog_settings.rs`) | read from the catalog like `priority`; not sent yet |
+| Request field | source: `codex-api/src/common.rs` `ResponsesApiRequest.access_programs`, serialized as `{"cyber": "<value>"}` (`AccessPrograms`); values `standard`, `daybreak_blue`, `daybreak_red` in `protocol/src/turn_input.rs` | source: same field; the request struct also gains `prompt_cache_options` and `request_country`, which evorch does not send | not sent yet |
+| ChatGPT-auth requests forward the program | source: `core/src/cyber_access_program.rs` `for_auth`, called from `core/src/client.rs` | source: same | client-side evidence only, not proof that the backend accepts it |
+| Catalog `available_access_programs.cyber` | source: `protocol/src/openai_models/access_programs.rs`; values this client does not know are dropped while reading, so a list of only unknown values reads as empty | source: same, plus a saved-choice helper | read per program; a list of only unknown values is a complete list without the program |
+| Program choice when Daybreak is off | source: `tui/src/daybreak.rs` `program_for_turn` sends `standard` when the model advertises it, nothing when the list is missing or empty | source: file identical | difference kept on purpose: nothing is sent for off |
+| Account availability | source: `tui/src/daybreak.rs` `availability` (any advertisement is available; empty catalog is unknown; every model with a nonempty list and no advertisement is "not available") | source: identical | the same rule, per program (Blue and Red apart), over the whole catalog before hiding or cutting |
+| Missing or empty metadata | source: Codex sends neither tier nor program | source: same | difference kept on purpose: a request that names a program or tier whose support is only unknown is sent as asked |
+| Catalog values for the account | unverified for 0.166.0 | observed for 0.171.0 only, in the earlier study (not repeated) | the ACCOUNT card reads whatever the backend returns and shows "Unknown" when it says nothing |
+
+### The 403 `access_program_not_enabled` denial
+
+| Question | Result |
+| --- | --- |
+| Does 0.166.0 recognise the code? | **No.** Nothing under `codex-rs` handles `access_program_not_enabled`; an HTTP 403 ends as `CodexErr::UnexpectedStatus` (`codex-api/src/api_bridge.rs`). The one mention is the app-server test `app-server/tests/suite/v2/cyber_access_program.rs` (API-key session): status 403, body `{"error":{"type":"invalid_request_error","code":"access_program_not_enabled","message":…}}`. |
+| Does 0.171.0 recognise it? | **Yes**, in two shapes. HTTP: status 403 and a code read from the body at `/detail/code` or `/error/code` (the first found), else from the decoded `x-error-json` response header (`codex-api/src/api_bridge.rs`). Stream: an `error` or `response.failed` event whose code is `access_program_not_enabled` (`codex-api/src/error.rs`, test in `codex-api/src/sse/responses_error_tests.rs`). The 403 test `core/tests/suite/websocket_fallback.rs` uses the body `{"detail":{"code":"access_program_not_enabled"}}` and expects no further retry. |
+| Observed at the subscription backend? | **Unverified in every version.** No real denial was captured; the shapes above come from client source and its tests. |
+| What reaches evorch | `ProviderError::Http { status, body }`: the status and the body text only. Response headers are dropped (`http.rs` `map_response_error`), so the `x-error-json` code is not available. A stream failure is flattened (`wire/responses/sse/failure.rs`) to `Http { status: 400, body: "<code>: <message>" }` for every code outside its table, so an in-stream `access_program_not_enabled` has **status 400**, not 403. |
+| What evorch's code extraction reads | `error.code`, a top-level `code`, or the `code: message` prefix (`error.rs` `body_error_code_is`). It does **not** read `detail.code`. |
+
+Consequences, to be settled before the 403 classification is built: a 403 with the
+`{"detail":{"code":…}}` body that 0.171.0's own test uses would not match the extraction
+and would be classified as a general authentication failure that stops the whole profile;
+an in-stream denial arrives as status 400 and does not meet a "403 and exact code" rule.
+Neither shape has been confirmed against the real backend, so a fixture written for
+either one is not evidence of production behavior. Open decisions: the shapes to accept
+(`error.code`, `detail.code`, stream code, header), the status to require for the stream
+case, and whether to capture a real denial.
+
 ## Intentional differences
 
 - Client identification (`originator`, `User-Agent`) is evorch's own.
