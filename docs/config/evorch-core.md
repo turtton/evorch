@@ -201,7 +201,9 @@ archive 済みの thread は上記の保護条件を満たせば 7 日を待た�
 短い inline 本文もまとめて置換される（`0` ではこの置換も無効）。
 provider 用の run_messages・run_contexts・checkpoint は変更せず、共有 blob も残るため、
 完全な情報消去ではない。参照を外した後の GC と online incremental vacuum は独立して
-進む。[予算・所要時間・停止中の full VACUUM](../storage-maintenance.md#tool-本文の保持期限とオンライン回収) を参照。
+進む。[予算・所要時間・停止中の保守](../storage-maintenance.md#tool-本文の保持期限とオンライン回収) を参照。
+停止中の保守には、`auto_vacuum` の切替（`evorch maintenance vacuum`）、空きページを返す `PRAGMA incremental_vacuum`、
+手動の full VACUUM の 3 つがあり、別の操作として扱う。
 
 [storage.thread_retention] の auto_archive_after_days と archived_delete_after_days はそれぞれ既定 7 日、独立した 0 で新規処理を停止する。削除の既定 30→7 日化により、次回の起動時排他フェーズで 7〜30 日前の既存 archive が削除対象になり得る。30 の明示設定は維持される。
 

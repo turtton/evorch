@@ -767,6 +767,7 @@ implementation:
 - **次回起動と DB / WAL**:
   - clean stop はコアプロセスを完全に終了するため、**次回はコアの起動が必要**になる。
   - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、外部 reader 残存時や異常終了時は WAL が残る。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](storage-maintenance.md#resume-intent-の確定と-wal-復旧)）。
+- **停止中の保守（restart・stop とは別の操作）**: clean stop の後は WAL が空なので、停止中の保守に進める。ただし stop も planned restart も、保守を自動では行わない。次の 3 つは別の操作で、手順は [storage-maintenance.md](storage-maintenance.md#停止中に空きページだけを返すpragma-incremental_vacuum) の表にまとまっている。(1) `auto_vacuum` の切替は `evorch maintenance vacuum --apply`（NONE の DB のみ。すでに INCREMENTAL なら「nothing to do」で、バックアップも VACUUM も行わない）。(2) 空きページを返すのは `PRAGMA incremental_vacuum`（INCREMENTAL の DB のみ。NONE では何もしない。返した後に `wal_checkpoint(TRUNCATE)` でファイルが縮む）。(3) INCREMENTAL の DB への full VACUUM は専用コマンドがなく、[手動手順](storage-maintenance.md#既に-incremental-の-db-を停止中に-full-vacuum-する)で行う。
 
 ### 3. cold 起動時の自動再開と「要確認」
 
