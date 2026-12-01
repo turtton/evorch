@@ -10,6 +10,7 @@ mod clean_stop;
 mod composing;
 mod disconnect_log;
 mod find;
+mod reread;
 pub mod restart;
 use crate::attachments::AttachmentFile;
 pub use attachments::ClientAttachmentDraft;

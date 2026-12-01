@@ -3661,6 +3661,9 @@ mod attention;
 mod footer;
 mod history_refresh;
 
+#[cfg(target_os = "linux")]
+mod resync_visible;
+
 mod settings;
 
 mod find;

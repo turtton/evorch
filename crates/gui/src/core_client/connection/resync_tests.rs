@@ -1,0 +1,501 @@
+//! How a read of the snapshot ends, told apart by what the person's window must do next:
+//! read it again on this connection, treat it as the core's goodbye, or call it a failure.
+//! The core is scripted on an in-memory pipe, and every wait is for a message it sends.
+use super::*;
+use workbench_client::fake::FakeServer;
+use workbench_protocol::{
+    envelope::{ReplyPayload, ReplyResult, RequestBody},
+    errors::{RetryAdvice, WorkbenchError},
+    events::{CloseReason, EventCursor, ResyncReason, SnapshotItem, SubscriptionStarted},
+    ids::{PageCursor, SnapshotId, SubscriptionId},
+    namespaces::{WorkspaceEvent, projection::ProjectionQuery},
+    queries::SnapshotPage,
+    views::{Page, ThreadState, ThreadSummary},
+    wire::{InstanceEpoch, Revision, Sequence, UnixMillis},
+};
+
+const CUT: u64 = 40;
+
+fn cursor(sequence: u64) -> EventCursor {
+    EventCursor {
+        core_epoch: InstanceEpoch(7),
+        sequence: Sequence(sequence),
+    }
+}
+
+fn thread(id: &str, title: &str) -> ThreadSummary {
+    ThreadSummary {
+        id: ThreadId::new(id).unwrap(),
+        project: ProjectId::new("p").unwrap(),
+        title: title.into(),
+        state: ThreadState::Idle,
+        lead_thread: None,
+        branch_origin: None,
+        lane: false,
+        plan_progress: None,
+        revision: Revision(1),
+        updated_at: UnixMillis(0),
+    }
+}
+
+fn changed(sequence: u64, title: &str) -> EventEnvelope {
+    EventEnvelope {
+        subscription_id: SubscriptionId::new("s").unwrap(),
+        cursor: cursor(sequence),
+        caused_by_request_id: None,
+        event: UiEvent::Workspace(WorkspaceEvent::ThreadChanged {
+            thread: thread(&format!("event-{sequence}"), title),
+        }),
+    }
+}
+
+fn committed(sequence: u64, text: &str) -> EventEnvelope {
+    let message = serde_json::from_value(serde_json::json!({
+        "thread": "t",
+        "run": "r",
+        "index": sequence.to_string(),
+        "role": "assistant",
+        "content": {"type": "inline", "payload": {"text": text}},
+    }))
+    .unwrap();
+    EventEnvelope {
+        subscription_id: SubscriptionId::new("s").unwrap(),
+        cursor: cursor(sequence),
+        caused_by_request_id: None,
+        event: UiEvent::Conversation(
+            workbench_protocol::namespaces::ConversationEvent::MessageCommitted { message },
+        ),
+    }
+}
+
+fn ending(sequence: u64, event: ProjectionEvent) -> EventEnvelope {
+    EventEnvelope {
+        subscription_id: SubscriptionId::new("s").unwrap(),
+        cursor: cursor(sequence),
+        caused_by_request_id: None,
+        event: UiEvent::Projection(event),
+    }
+}
+
+fn items(prefix: &str, count: usize) -> Vec<SnapshotItem> {
+    (0..count)
+        .map(|n| SnapshotItem::Thread(thread(&format!("{prefix}-{n}"), "snapshot")))
+        .collect()
+}
+
+fn page(prefix: &str, count: usize, next: Option<&str>) -> Page<SnapshotItem> {
+    Page {
+        items: items(prefix, count),
+        next_cursor: next.map(|next| PageCursor::new(next).unwrap()),
+        snapshot_revision: Revision(CUT),
+    }
+}
+
+fn page_reply(prefix: &str, count: usize, next: Option<&str>) -> ReplyResult {
+    ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+        ProjectionReply::Snapshot(SnapshotPage {
+            snapshot_id: SnapshotId::new("cut").unwrap(),
+            high_water: cursor(CUT),
+            page: page(prefix, count, next),
+        }),
+    )))
+}
+
+/// A subscription whose first page of `first` items continues at `next`.
+async fn subscription(
+    client: &WorkbenchClient,
+    core: &mut FakeServer,
+    first: usize,
+    next: Option<&str>,
+) -> Subscription {
+    let subscribing = client.subscribe(Subscribe {
+        scope: SubscriptionScope::All,
+        after: None,
+    });
+    let answering = async {
+        let request = core.recv_request().await.unwrap();
+        assert!(
+            matches!(request.body, RequestBody::Control(_)),
+            "the subscribe is not a page query"
+        );
+        core.reply(
+            &request.request_id,
+            ReplyResult::Success(ReplyPayload::SubscriptionStarted(SubscriptionStarted {
+                subscription_id: SubscriptionId::new("s").unwrap(),
+                snapshot_id: Some(SnapshotId::new("cut").unwrap()),
+                high_water: cursor(CUT),
+                initial_page: Some(page("first", first, next)),
+            })),
+        );
+    };
+    tokio::join!(subscribing, answering).0.unwrap()
+}
+
+/// The page query the client asks for next: its limit and cursor.
+async fn next_page_query(
+    core: &mut FakeServer,
+) -> (workbench_protocol::ids::RequestId, PageRequest) {
+    let request = core.recv_request().await.unwrap();
+    match request.body {
+        RequestBody::Query(Query::Projection(ProjectionQuery::ReadSnapshot(query))) => {
+            assert_eq!(query.snapshot_id.as_str(), "cut");
+            (request.request_id, query.page)
+        }
+        other => panic!("a page query was expected, not {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn only_the_pages_after_the_first_are_asked_for_at_the_largest_size() {
+    let (client, mut core) = tests::connect().await;
+    let mut subscription = subscription(&client, &mut core, 50, Some("c1")).await;
+    // A page the core cut short of the limit (a byte-heavy one) still continues.
+    let sizes = [(200, Some("c2")), (150, Some("c3")), (7, None)];
+    let progress = super::super::reread::Progress::default();
+    let reading = snapshot_delivering(&client, &mut subscription, &progress);
+    let answering = async {
+        for (index, (count, next)) in sizes.into_iter().enumerate() {
+            let (request_id, asked) = next_page_query(&mut core).await;
+            assert_eq!(asked.limit, 200, "page {index}");
+            assert_eq!(asked.cursor.unwrap().as_str(), format!("c{}", index + 1));
+            core.reply(&request_id, page_reply(&format!("p{index}"), count, next));
+        }
+    };
+    let (read, ()) = tokio::join!(reading, answering);
+    let Ok((cache, _, read)) = read else {
+        panic!("the snapshot is read in full");
+    };
+    assert_eq!(cache.threads.len(), 50 + 200 + 150 + 7);
+    assert_eq!(read.pages, 4);
+    assert_eq!(read.events, 0);
+}
+
+/// Runs a read of one continuation page while the core sends `events` first and then, if
+/// it is given, `reply`.
+async fn read_with(
+    events: Vec<EventEnvelope>,
+    reply: Option<ReplyResult>,
+) -> (
+    Result<(Cache, Vec<UiEvent>, Read), SnapshotFault>,
+    Subscription,
+) {
+    let (client, mut core) = tests::connect().await;
+    let mut subscription = subscription(&client, &mut core, 1, Some("c1")).await;
+    let progress = super::super::reread::Progress::default();
+    let reading = snapshot_delivering(&client, &mut subscription, &progress);
+    let answering = async {
+        let (request_id, _) = next_page_query(&mut core).await;
+        for event in events {
+            core.event(event);
+        }
+        if let Some(reply) = reply {
+            core.reply(&request_id, reply);
+        }
+        core
+    };
+    let (read, _core) = tokio::join!(reading, answering);
+    (read, subscription)
+}
+
+#[tokio::test]
+async fn a_buffer_filled_to_its_limit_is_still_a_snapshot_and_its_events_apply_once() {
+    let events = (CUT + 1..=CUT + 256)
+        .map(|sequence| changed(sequence, "after the cut"))
+        .collect();
+    let (read, mut subscription) = read_with(events, Some(page_reply("last", 1, None))).await;
+    let Ok((cache, delivered, read)) = read else {
+        panic!("256 events fit");
+    };
+    assert_eq!(read.pages, 2);
+    assert_eq!(read.events, 256);
+    assert_eq!(delivered.len(), 256, "each event reaches the features once");
+    assert_eq!(cache.cursor(), Some(cursor(CUT + 256)));
+    for sequence in CUT + 1..=CUT + 256 {
+        assert!(cache.threads.contains_key(&format!("event-{sequence}")));
+    }
+    assert!(
+        !matches!(
+            tokio::time::timeout(Duration::ZERO, subscription.next()).await,
+            Ok(Some(_))
+        ),
+        "nothing was left in the stream to apply twice"
+    );
+}
+
+#[tokio::test]
+async fn one_event_over_the_buffer_is_a_resync_by_count_and_a_late_page_changes_nothing() {
+    let events = (CUT + 1..=CUT + 257)
+        .map(|sequence| changed(sequence, "after the cut"))
+        .collect();
+    let (read, _subscription) = read_with(events, None).await;
+    let Err(SnapshotFault::Resync(cause, read)) = read else {
+        panic!("257 events do not fit");
+    };
+    assert_eq!(cause, Cause::BufferEvents);
+    assert_eq!(read.pages, 1);
+    assert_eq!(
+        read.events, 257,
+        "what arrived, the event that did not fit included"
+    );
+    assert!(read.bytes > 0 && read.bytes <= SNAPSHOT_BUFFER_BYTES);
+}
+
+#[tokio::test]
+async fn a_buffer_over_its_bytes_is_a_resync_by_bytes_long_before_its_count() {
+    let heavy = "x".repeat(16 * 1024);
+    let events = (CUT + 1..=CUT + 200)
+        .map(|sequence| committed(sequence, &heavy))
+        .collect();
+    let (read, _subscription) = read_with(events, None).await;
+    let Err(SnapshotFault::Resync(cause, read)) = read else {
+        panic!(
+            "2 MiB do not fit: {:?}",
+            read.map(|(_, d, r)| (d.len(), r))
+                .map_err(|e| e.to_string())
+        );
+    };
+    assert_eq!(cause, Cause::BufferBytes);
+    assert!(read.bytes > SNAPSHOT_BUFFER_BYTES);
+    assert!(
+        read.events < SNAPSHOT_BUFFER_EVENTS,
+        "the byte limit came first: {}",
+        read.events
+    );
+}
+
+#[tokio::test]
+async fn a_page_the_core_refuses_as_stale_is_a_resync_of_its_own() {
+    let refused = ReplyResult::Error(WorkbenchError::new(
+        ErrorCode::ResyncRequired,
+        "snapshot expired or its epoch changed",
+        RetryAdvice::AfterResync,
+    ));
+    let (read, _subscription) = read_with(vec![], Some(refused)).await;
+    let Err(SnapshotFault::Resync(cause, read)) = read else {
+        panic!("a stale page asks for a new cut");
+    };
+    assert_eq!(cause, Cause::ReadSnapshot);
+    assert_eq!(read.pages, 1);
+}
+
+#[tokio::test]
+async fn the_cores_word_that_arrived_with_a_refused_page_is_not_lost() {
+    let refused = || {
+        ReplyResult::Error(WorkbenchError::new(
+            ErrorCode::ResyncRequired,
+            "snapshot expired or its epoch changed",
+            RetryAdvice::AfterResync,
+        ))
+    };
+    let goodbye = ending(
+        CUT + 1,
+        ProjectionEvent::SubscriptionClosed {
+            reason: CloseReason::CoreShuttingDown,
+        },
+    );
+    let (read, _subscription) = read_with(vec![goodbye], Some(refused())).await;
+    let Err(SnapshotFault::Ended(events, _)) = read else {
+        panic!("the goodbye is the core's word");
+    };
+    assert!(
+        events
+            .last()
+            .is_some_and(|event| { auto_reconnect::is_orderly_shutdown(&event.event) })
+    );
+
+    let notice = ending(
+        CUT + 1,
+        ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::EpochChanged,
+        },
+    );
+    let (read, _subscription) = read_with(vec![notice], Some(refused())).await;
+    let Err(SnapshotFault::Ended(events, read)) = read else {
+        panic!("the notice that ended the subscription is read first");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(read.pages, 1);
+}
+
+#[tokio::test]
+async fn an_ended_subscription_keeps_what_the_read_took_so_far() {
+    let notice = ending(
+        CUT + 3,
+        ProjectionEvent::ResyncRequired {
+            reason: ResyncReason::SlowSubscriber,
+        },
+    );
+    let (read, _subscription) = read_with(vec![changed(CUT + 2, "before"), notice], None).await;
+    let Err(SnapshotFault::Ended(events, read)) = read else {
+        panic!("the core ended the subscription");
+    };
+    assert_eq!(read.pages, 1);
+    assert_eq!(events.len(), 2, "what arrived, the ending last");
+    assert!(events[1].event.ends_subscription());
+}
+
+#[tokio::test]
+async fn faults_that_are_not_stale_stay_failures_and_are_not_read_again_in_place() {
+    // A refusal that is no request to resync.
+    let internal = ReplyResult::Error(WorkbenchError::new(
+        ErrorCode::Internal,
+        "internal",
+        RetryAdvice::Never,
+    ));
+    let (read, _subscription) = read_with(vec![], Some(internal)).await;
+    assert!(matches!(read, Err(SnapshotFault::Failed(_))));
+
+    // A page of another cut.
+    let other_cut = ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+        ProjectionReply::Snapshot(SnapshotPage {
+            snapshot_id: SnapshotId::new("other").unwrap(),
+            high_water: cursor(CUT),
+            page: page("other", 1, None),
+        }),
+    )));
+    let (read, _subscription) = read_with(vec![], Some(other_cut)).await;
+    assert!(matches!(read, Err(SnapshotFault::Failed(_))));
+}
+
+#[tokio::test]
+async fn only_a_standing_connection_and_the_cores_own_resync_notice_are_read_again_in_place() {
+    let (client, mut core) = tests::connect().await;
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let notice =
+        |reason| OpenFailed::Ended(vec![ending(1, ProjectionEvent::ResyncRequired { reason })]);
+    let again = |failure: &OpenFailed| resyncable(failure, &client, &shared);
+
+    for reason in [
+        ResyncReason::EpochChanged,
+        ResyncReason::SlowSubscriber,
+        ResyncReason::CursorTooOld,
+    ] {
+        assert_eq!(again(&notice(reason)), Some(Cause::Core(reason)));
+    }
+    assert_eq!(
+        again(&OpenFailed::Resync(Cause::BufferBytes)),
+        Some(Cause::BufferBytes)
+    );
+    let goodbye = OpenFailed::Ended(vec![ending(
+        1,
+        ProjectionEvent::SubscriptionClosed {
+            reason: CloseReason::CoreShuttingDown,
+        },
+    )]);
+    let removed = OpenFailed::Ended(vec![ending(
+        1,
+        ProjectionEvent::SubscriptionClosed {
+            reason: CloseReason::ScopeRemoved,
+        },
+    )]);
+    for failure in [
+        goodbye,
+        removed,
+        OpenFailed::Ended(vec![]),
+        OpenFailed::Subscribe("refused".into()),
+        OpenFailed::Snapshot("cut changed".into()),
+    ] {
+        assert_eq!(again(&failure), None);
+    }
+
+    // Once the transport is gone nothing is read again on it, whatever the reason.
+    core.close();
+    client.closed().await;
+    assert_eq!(again(&notice(ResyncReason::EpochChanged)), None);
+    assert_eq!(again(&OpenFailed::Resync(Cause::BufferEvents)), None);
+}
+
+fn stop_chat(thread: &str) -> Action {
+    Action::Command {
+        command: workbench_protocol::commands::Command::Execution(
+            workbench_protocol::namespaces::ExecutionCommand::StopChat(
+                workbench_protocol::commands::ThreadTarget {
+                    thread: ThreadId::new(thread).unwrap(),
+                },
+            ),
+        ),
+        draft: Some((thread.into(), 1)),
+    }
+}
+
+fn new_cut() -> (
+    Cache,
+    Vec<workbench_protocol::handshake::Capability>,
+    Vec<UiEvent>,
+) {
+    let mut cache = Cache::default();
+    cache.at(cursor(CUT));
+    (cache, Vec::new(), Vec::new())
+}
+
+#[tokio::test]
+async fn what_was_queued_on_the_replaced_cut_is_refused_before_the_new_one_is_installed() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let ctx = egui::Context::default();
+    shared.lock().unwrap().sending.insert("old".into());
+    let projection = shared.lock().unwrap().projection;
+    // Made on the old cut, still in the queue when the new one is ready.
+    tx.send(stop_chat("old")).await.unwrap();
+    tx.send(Action::History(ThreadId::new("old").unwrap(), None, false))
+        .await
+        .unwrap();
+
+    let late = install(&shared, &ctx, &mut rx, true, Vec::new(), new_cut());
+    assert!(late.is_none());
+    {
+        let shared = shared.lock().unwrap();
+        assert_eq!(
+            shared.projection,
+            projection + 1,
+            "the new cut is installed"
+        );
+        assert!(
+            !shared.sending.contains("old"),
+            "the command was refused, so its input is free to be sent again by the person"
+        );
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "nothing of the old cut is left to send"
+    );
+
+    // What the person does on the new cut is queued and reaches the actor as usual.
+    tx.send(stop_chat("new")).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Action::Command { .. })));
+}
+
+#[tokio::test]
+async fn a_reconnect_or_a_shutdown_in_the_queue_at_install_is_not_dropped() {
+    let ctx = egui::Context::default();
+    for (queued, expected) in [
+        (vec![Action::Reconnect], "reconnect"),
+        (vec![Action::Shutdown], "shutdown"),
+        (vec![Action::Shutdown, Action::Reconnect], "shutdown"),
+        (vec![Action::Reconnect, Action::Shutdown], "shutdown"),
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        for action in queued {
+            tx.send(action).await.unwrap();
+        }
+        let late = install(&shared, &ctx, &mut rx, true, Vec::new(), new_cut());
+        let name = match late {
+            Some(Action::Reconnect) => "reconnect",
+            Some(Action::Shutdown) => "shutdown",
+            _ => "none",
+        };
+        assert_eq!(name, expected);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_taken_from_the_queue_when_no_cut_is_replaced() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let ctx = egui::Context::default();
+    tx.send(stop_chat("t")).await.unwrap();
+    let late = install(&shared, &ctx, &mut rx, false, Vec::new(), new_cut());
+    assert!(late.is_none());
+    assert!(matches!(rx.try_recv(), Ok(Action::Command { .. })));
+}

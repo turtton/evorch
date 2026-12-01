@@ -138,8 +138,37 @@ fn reconnect_and_resync_keep_the_old_transcript_until_the_first_page_arrives() {
     }
 }
 
-#[test]
-fn a_commit_delivered_with_the_snapshot_replaces_held_rows_without_delaying_the_first_read() {
+/// What the person sees in one frame of the selected thread: the row of the previous cut,
+/// the row the new page brings with it, and the commit that came with the snapshot.
+fn frame_view(screen: &mut Screen, asked: &mut usize) -> [bool; 3] {
+    screen.harness.run_steps(1);
+    while let Ok(action) = screen.actions.try_recv() {
+        if matches!(&action, Action::History(thread, None, false) if thread.as_str() == "thr-1") {
+            *asked += 1;
+        }
+    }
+    [
+        shows(screen, OLD_REPLY),
+        shows(screen, EARLIER_REPLY),
+        shows(screen, NEW_COMMIT),
+    ]
+}
+
+const EARLIER_REPLY: &str = "Earlier reply read with the first page";
+const NEW_COMMIT: &str = "New committed reply";
+
+/// What the person saw, frame by frame, from a new cut that carries a commit before the
+/// first page of the thread's history to the page itself.
+struct Episode {
+    asked: usize,
+    /// Frames that showed the new commit without the rows before it, or the reverse.
+    incomplete_frames: usize,
+    switches: usize,
+    views: Vec<[bool; 3]>,
+    before_page: usize,
+}
+
+fn commit_with_snapshot_episode() -> Episode {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
     page(
         &screen,
@@ -151,15 +180,89 @@ fn a_commit_delivered_with_the_snapshot_replaces_held_rows_without_delaying_the_
     screen.settle();
     assert!(shows(&screen, OLD_REPLY));
 
+    let shown_before = [
+        shows(&screen, OLD_REPLY),
+        shows(&screen, EARLIER_REPLY),
+        shows(&screen, NEW_COMMIT),
+    ];
     replace_with_snapshot(&screen, |cache| {
-        commit(cache, message(2, "assistant", "New committed reply"));
+        commit(cache, message(3, "assistant", NEW_COMMIT));
     });
-    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
-    assert!(shows(&screen, "New committed reply"));
-    assert!(!shows(&screen, OLD_REPLY));
-    assert_eq!(first_pages(&screen.settle(), "thr-1"), 0);
+    let mut asked = 0;
+    let mut views = Vec::new();
+    // Frames while the first page is on its way: the new commit is in the new cut, the
+    // rows before it are not, and the person must not see that.
+    for _ in 0..6 {
+        views.push(frame_view(&mut screen, &mut asked));
+    }
+    let before_page = views.len();
+    page(
+        &screen,
+        "thr-1",
+        vec![
+            message(1, "assistant", EARLIER_REPLY),
+            message(3, "assistant", NEW_COMMIT),
+        ],
+        false,
+        None,
+    );
+    for _ in 0..4 {
+        views.push(frame_view(&mut screen, &mut asked));
+    }
+    Episode {
+        asked,
+        incomplete_frames: views.iter().filter(|view| view[2] != view[1]).count(),
+        switches: std::iter::once(&shown_before)
+            .chain(&views)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .count(),
+        views,
+        before_page,
+    }
 }
 
+#[test]
+fn a_commit_delivered_with_the_snapshot_is_not_shown_alone_before_the_first_page() {
+    let episode = commit_with_snapshot_episode();
+    let views = &episode.views;
+    assert_eq!(episode.asked, 1, "the first page is read at once, and once");
+    assert!(
+        views[..episode.before_page]
+            .iter()
+            .all(|view| *view == [true, false, false]),
+        "the previous cut stays until the page arrives: {views:?}"
+    );
+    assert_eq!(
+        episode.incomplete_frames, 0,
+        "an incomplete transcript was shown: {views:?}"
+    );
+    assert!(
+        views[episode.before_page + 1..]
+            .iter()
+            .all(|view| *view == [false, true, true])
+    );
+    assert_eq!(
+        episode.switches, 1,
+        "one switch from the old cut to the new: {views:?}"
+    );
+}
+
+#[test]
+#[ignore = "measurement: prints counts over 20 episodes"]
+fn measure_incomplete_transcripts_over_20_episodes() {
+    let episodes: Vec<_> = (0..20).map(|_| commit_with_snapshot_episode()).collect();
+    println!(
+        "MEASURE display: episodes=20 episodes_with_incomplete_frame={} incomplete_frames={} visible_cut_changes_per_episode(min..max)={}..{} first_page_reads(min..max)={}..{}",
+        episodes.iter().filter(|e| e.incomplete_frames > 0).count(),
+        episodes.iter().map(|e| e.incomplete_frames).sum::<usize>(),
+        episodes.iter().map(|e| e.switches).min().unwrap(),
+        episodes.iter().map(|e| e.switches).max().unwrap(),
+        episodes.iter().map(|e| e.asked).min().unwrap(),
+        episodes.iter().map(|e| e.asked).max().unwrap(),
+    );
+}
 #[test]
 fn whitespace_only_commits_do_not_replace_held_rows_while_more_history_can_arrive() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
@@ -286,6 +389,85 @@ fn consecutive_resyncs_hold_the_cut_showing_a_code_block_when_the_earlier_cut_wa
     );
 }
 
+#[test]
+fn a_reply_being_composed_stays_in_the_held_view_and_is_not_carried_into_the_new_cut() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", OLD_REPLY)],
+        false,
+        None,
+    );
+    screen.shared.lock().unwrap().cache.composing.replace(
+        ThreadId::new("thr-1").unwrap(),
+        RunId::new("run-1").unwrap(),
+        Some("half a reply".into()),
+    );
+    screen.settle();
+    assert!(shows(&screen, "Composing…"));
+
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(shows(&screen, OLD_REPLY));
+    assert!(
+        shows(&screen, "Composing…"),
+        "the preview the person was reading stays with the rows it belongs to"
+    );
+
+    page(
+        &screen,
+        "thr-1",
+        vec![message(
+            1,
+            "assistant",
+            "Recovered conversation from the core",
+        )],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, "Recovered conversation from the core"));
+    assert!(
+        !shows(&screen, "Composing…"),
+        "nothing of the old cut is carried over"
+    );
+    assert!(!shows(&screen, OLD_REPLY));
+}
+
+#[test]
+fn a_reply_being_composed_alone_holds_the_transcript_during_refresh() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    page(&screen, "thr-1", vec![], false, None);
+    screen.shared.lock().unwrap().cache.composing.replace(
+        ThreadId::new("thr-1").unwrap(),
+        RunId::new("run-1").unwrap(),
+        Some("half a reply".into()),
+    );
+    screen.settle();
+    assert!(shows(&screen, "Composing…"));
+
+    new_session(&screen);
+    assert_eq!(first_pages(&screen.settle(), "thr-1"), 1);
+    assert!(
+        shows(&screen, "Composing…"),
+        "with no row yet, the preview is what is held until the first page is in"
+    );
+
+    page(
+        &screen,
+        "thr-1",
+        vec![message(1, "assistant", "Reply after the preview")],
+        false,
+        None,
+    );
+    screen.settle();
+    assert!(shows(&screen, "Reply after the preview"));
+    assert!(
+        !shows(&screen, "Composing…"),
+        "nothing of the old cut is carried over"
+    );
+}
 #[test]
 fn a_running_tool_card_alone_holds_the_transcript_during_refresh() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
