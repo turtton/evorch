@@ -298,7 +298,7 @@ fn gpt_generation_reads_the_major_version_only() {
         "o3",
         "codex-mini-latest",
         "gpt-",
-        "gpt5",
+        "gpt",
     ] {
         assert_eq!(gpt_generation(model), None, "{model}");
     }

@@ -261,7 +261,7 @@ pub(crate) fn compaction_policy_text(settings: &CompactionSettings, family: Mode
             "Preserve Claude prompt-cache prefix stability; do not break the stable prompt prefix unnecessarily."
         }
         ModelFamily::OpenAiReasoning
-        | ModelFamily::Gpt5
+        | ModelFamily::Gpt
         | ModelFamily::Gemini
         | ModelFamily::Kimi
         | ModelFamily::Unknown => {
@@ -551,7 +551,7 @@ mod tests {
         let families = [
             ModelFamily::Claude,
             ModelFamily::OpenAiReasoning,
-            ModelFamily::Gpt5,
+            ModelFamily::Gpt,
             ModelFamily::Gemini,
             ModelFamily::Kimi,
             ModelFamily::Unknown,
@@ -569,7 +569,7 @@ mod tests {
             assert!(text.lines().count() <= 12, "family={family:?}");
         }
         let claude = compaction_policy_text(&settings, ModelFamily::Claude);
-        let generic = compaction_policy_text(&settings, ModelFamily::Gpt5);
+        let generic = compaction_policy_text(&settings, ModelFamily::Gpt);
         assert!(claude.contains("Claude prompt-cache prefix stability"));
         assert!(generic.contains("provider cache reuse"));
         assert_ne!(claude, generic);

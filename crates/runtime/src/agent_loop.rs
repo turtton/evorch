@@ -66,7 +66,9 @@ use crate::escalation::{EscalationMemo, EscalationSettings};
 use crate::escalation_review::{LoadedBy, LoadedSkillRef};
 use crate::prompt::{SystemPromptCatalog, classify};
 use crate::rules::{RulesSession, RulesSource};
-use crate::runtime::{SandboxFactory, Shared, loop_shared};
+#[cfg(test)]
+use crate::runtime::loop_shared;
+use crate::runtime::{SandboxFactory, Shared};
 use crate::skill::SkillRegistry;
 use crate::{
     AgentContext, AgentInvocationContext, AgentModel, ExecutionPolicy, InterruptKind, RunConfig,
@@ -140,7 +142,9 @@ pub(crate) struct LoopShared {
     pub(crate) bus: Arc<EventBus>,
     pub(crate) executor: Arc<ToolExecutor>,
     pub(crate) model: Arc<dyn AgentModel>,
+    pub(crate) startup_model: Arc<dyn AgentModel>,
     pub(crate) system_prompts: Option<Arc<SystemPromptCatalog>>,
+    pub(crate) preset_error: Option<String>,
     pub(crate) system_prompt_preamble: Option<String>,
     pub(crate) skills: Option<Arc<SkillRegistry>>,
     pub(crate) rules: Option<Arc<RulesSource>>,
@@ -287,6 +291,20 @@ pub(crate) struct LoopState {
 }
 
 impl LoopState {
+    fn model_system_destination(&self) -> Option<routing::MemberKey> {
+        if self
+            .input_selection_transition
+            .as_ref()
+            .is_some_and(|transition| !transition.prepared)
+        {
+            return None;
+        }
+        self.context
+            .model_system
+            .as_ref()
+            .map(crate::FrozenModelSystem::destination)
+    }
+
     fn new(
         task: RunTask,
         shared: LoopShared,
@@ -390,7 +408,16 @@ pub(crate) async fn run_agent(
     let project = shared
         .upgrade()
         .and_then(|runtime| runtime.run_project(&task.config));
-    let mut loop_shared = loop_shared(&shared, project.as_deref())?;
+    let compose_system =
+        task.restored.is_none() && task.handoff.as_ref().is_none_or(|h| h.restored.is_none());
+    let review_entries = compose_system.then(|| {
+        task.config
+            .review_basis
+            .as_ref()
+            .map_or(&[][..], |basis| basis.models.as_slice())
+    });
+    let mut loop_shared =
+        crate::runtime::loop_shared_for(&shared, project.as_deref(), review_entries)?;
     if let Some(model) = &task.recovery_model {
         loop_shared.model = Arc::clone(model);
     }
@@ -535,6 +562,7 @@ pub(crate) async fn run_agent(
                     restored.snapshot_revision,
                 );
                 context.provenance = restored.provenance;
+                context.model_system = restored.model_system;
                 context.harness_notice_pending = restored.harness_notice_pending;
                 match restored.trigger {
                     Some(trigger) => {
@@ -578,6 +606,23 @@ pub(crate) async fn run_agent(
         );
     }
     state.input_selection_transition = input_selection_transition;
+    if let Some((profile, model)) = state
+        .context
+        .model_system
+        .as_ref()
+        .and_then(crate::FrozenModelSystem::prepared_member)
+    {
+        state.shared.model.model_switch_prepared(
+            &AgentInvocationContext {
+                run_id: state.task.run_id.to_string(),
+                category: state.task.config.category.clone(),
+                review_basis: state.task.config.review_basis.clone(),
+                ..Default::default()
+            },
+            state.task.role,
+            &format!("{profile}/{model}"),
+        );
+    }
     if state
         .input_selection_transition
         .as_ref()
@@ -1019,6 +1064,28 @@ pub(crate) async fn run_agent(
         state.record_review_skills_again(review_skill_refs, is_restored);
         if !is_restored && !benchmark_replay {
             let allowed = state.directory_list();
+            let selection = if state.shared.system_prompts.is_some() {
+                let model_preference = state.channels.model_preference_rx.borrow().clone();
+                match state.shared.startup_model.initial_prompt_selection(
+                    &AgentInvocationContext {
+                        run_id: state.task.run_id.to_string(),
+                        model_preference,
+                        category: state.task.config.category.clone(),
+                        review_basis: state.task.config.review_basis.clone(),
+                        ..Default::default()
+                    },
+                    state.task.role,
+                    !state.tool_specs.is_empty(),
+                ) {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        state.finish_error(error.to_string());
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             if let Err(error) = push_initial_system_message(
                 &state.shared,
                 &state.task,
@@ -1026,6 +1093,7 @@ pub(crate) async fn run_agent(
                 &allowed,
                 &mut state.context,
                 &mut state.project_rule_injections,
+                selection.as_ref(),
             ) {
                 // fail-closed: System プロンプトの解決に失敗した run はモデル呼び出し前に
                 // Error へ遷移する。reason はカタログ / skill の型付きエラー Display であり、
@@ -1033,6 +1101,7 @@ pub(crate) async fn run_agent(
                 state.finish_error(error.to_string());
                 return;
             }
+            state.boundary_pending |= state.context.model_system.is_some();
             state.told_directories = crate::allowed_directories::ToldDirectories::started(allowed);
             if benchmark_mode {
                 state.append_benchmark_instructions();
@@ -1041,6 +1110,7 @@ pub(crate) async fn run_agent(
             let tracked = state.initial_prompt_pending.clone();
             state.append_user_message(&prompt, tracked);
         }
+        state.shared.startup_model = Arc::clone(&state.shared.model);
         if state.task.handoff.is_some() && !is_restored {
             match state
                 .continuity
@@ -1128,12 +1198,13 @@ pub(crate) async fn run_agent(
 /// 先頭へ挿入すると既存 prefix と圧縮チェックポイントの位置が変わるため避ける。
 fn update_workspace_system_message(context: &mut AgentContext, root: &std::path::Path) {
     let workspace_note = base_context::workspace_note(root);
+    let skip_prompt = usize::from(context.model_system.is_some());
     if let Some(message) = context
         .messages
         .iter_mut()
         .find(|message| message.role == providers::Role::System)
     {
-        if let Some(ContentBlock::Text { text }) = message.content.iter_mut().find(|block| {
+        if let Some(ContentBlock::Text { text }) = message.content.iter_mut().skip(skip_prompt).find(|block| {
             matches!(block, ContentBlock::Text { text } if base_context::is_workspace_note(text))
         }) {
             *text = workspace_note;
@@ -1173,8 +1244,9 @@ fn push_initial_system_message(
     allowed_directories: &[crate::allowed_directories::ToldDirectory],
     context: &mut AgentContext,
     injections: &mut crate::rules::ProjectRuleInjections,
+    selected: Option<&crate::InitialPromptSelection>,
 ) -> Result<(), InitialSystemPromptError> {
-    let (sections, prepared_injections) = base_context::prepare_system_sections(
+    let (sections, prepared_injections, table) = base_context::prepare_system_sections(
         shared,
         &base_context::SystemInputs {
             role: task.role,
@@ -1185,9 +1257,16 @@ fn push_initial_system_message(
             active_root: rules_session.and_then(|session| session.active_root.as_deref()),
             allowed_directories,
         },
+        selected,
     )?;
-    let composed = base_context::join_system_sections(&sections);
-    if composed.is_empty() {
+    let composed = if let Some((table, selected)) = table.zip(selected) {
+        let (frozen, text) = base_context::assemble_model_system(&sections, table, selected)?;
+        context.model_system = Some(frozen);
+        text
+    } else {
+        base_context::join_system_sections(&sections)
+    };
+    if composed.is_empty() && context.model_system.is_none() {
         return Ok(());
     }
     context.push_system(&composed);
@@ -1312,6 +1391,7 @@ impl LoopState {
                 run_id: self.task.run_id.to_string(),
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,
+                model_system_destination: self.model_system_destination(),
             };
             let preparation_model = self
                 .shared
@@ -1340,9 +1420,28 @@ impl LoopState {
                         .as_ref()
                         .is_some_and(|t| !t.prepared) =>
                 {
-                    let selected = compaction::selected_model(self);
-                    if let Err(error) =
-                        compaction::prepare_model_switch(self, &selected, false).await
+                    let actual = match preparation_model.initial_prompt_selection(
+                        &preparation_invocation,
+                        self.task.role,
+                        !self.tool_specs.is_empty(),
+                    ) {
+                        Ok(actual) => actual,
+                        Err(error) => {
+                            self.finish_error(error.to_string());
+                            return;
+                        }
+                    };
+                    let selected = actual.as_ref().map_or_else(
+                        || compaction::selected_model(self),
+                        |actual| format!("{}/{}", actual.target.profile, actual.target.model_id),
+                    );
+                    if let Err(error) = compaction::prepare_model_switch(
+                        self,
+                        &selected,
+                        false,
+                        actual.map(|actual| actual.target.member_key()),
+                    )
+                    .await
                     {
                         self.finish_error(error.to_string());
                         return;
@@ -1361,10 +1460,11 @@ impl LoopState {
                 Err(crate::RuntimeError::ModelSwitch {
                     selected,
                     resummarize,
+                    member,
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     self.model_switches += 1;
                     if let Err(error) =
-                        compaction::prepare_model_switch(self, &selected, resummarize).await
+                        compaction::prepare_model_switch(self, &selected, resummarize, member).await
                     {
                         if let Some(kind) = self.interrupted() {
                             self.finish_interrupted(kind);
@@ -1451,6 +1551,7 @@ impl LoopState {
                 run_id: self.task.run_id.to_string(),
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,
+                model_system_destination: self.model_system_destination(),
                 btw: self
                     .runtime()
                     .map(|runtime| runtime.btw_publisher(self.task.run_id)),
@@ -1607,6 +1708,9 @@ impl LoopState {
                 if self.last_provider_input.as_ref() != Some(&input) {
                     self.input_selection_transition = None;
                 }
+                if let Some(system) = &mut self.context.model_system {
+                    system.observe_wire(&input.member_key());
+                }
                 self.last_provider_input = Some(input);
             }
             if let Ok(response) = &completion
@@ -1654,11 +1758,12 @@ impl LoopState {
                 Err(crate::RuntimeError::ModelSwitch {
                     selected,
                     resummarize,
+                    member,
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     // The router already moved the pin; prepare the history and send again.
                     self.model_switches += 1;
                     if let Err(error) =
-                        compaction::prepare_model_switch(self, &selected, resummarize).await
+                        compaction::prepare_model_switch(self, &selected, resummarize, member).await
                     {
                         if let Some(kind) = self.interrupted() {
                             self.finish_interrupted(kind);

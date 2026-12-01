@@ -2457,6 +2457,7 @@ impl AgentRuntime {
                     .unwrap_or_else(|| runtime.shared.model_for(&task.config));
                 if model.requires_admission() {
                     let invocation = crate::AgentInvocationContext {
+                        model_system_destination: None,
                         btw: None,
                         attempts: None,
                         turn: None,
@@ -4678,18 +4679,48 @@ pub(crate) fn loop_shared(
     shared: &Weak<Shared>,
     project: Option<&project::ProjectContext>,
 ) -> Option<LoopShared> {
+    loop_shared_for(shared, project, Some(&[]))
+}
+
+pub(crate) fn loop_shared_for(
+    shared: &Weak<Shared>,
+    project: Option<&project::ProjectContext>,
+    review_entries: Option<&[config::ChainEntryConfig]>,
+) -> Option<LoopShared> {
     shared.upgrade().map(|shared| {
-        let (system_prompts, skills) = match shared.skill_source.get() {
-            Some(source) => {
-                let snapshot = source.snapshot_for(
+        let model = project.map_or_else(
+            || Arc::clone(&shared.model),
+            |project| Arc::clone(&project.model),
+        );
+        let startup_model = model
+            .invocation_snapshot()
+            .unwrap_or_else(|| Arc::clone(&model));
+        let (system_prompts, skills, preset_error) = match shared.skill_source.get() {
+            Some(source) if review_entries.is_none() => (
+                None,
+                Some(source.registry_for(
                     project.map(|project| project.root.as_path()),
                     project.is_none_or(|project| project.repo_skills),
+                )),
+                None,
+            ),
+            Some(source) => {
+                let snapshot = source.snapshot_for_config(
+                    project.map(|project| project.root.as_path()),
+                    project.is_none_or(|project| project.repo_skills),
+                    startup_model.prompt_config(),
+                    review_entries.unwrap_or_default(),
                 );
-                (snapshot.catalog, Some(snapshot.registry))
+                (
+                    snapshot.catalog,
+                    Some(snapshot.registry),
+                    snapshot.preset_error,
+                )
             }
             None => (
                 shared.system_prompts.get().cloned(),
                 shared.skills.get().cloned(),
+                None,
             ),
         };
         let settings = shared
@@ -4706,11 +4737,10 @@ pub(crate) fn loop_shared(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             ),
-            model: project.map_or_else(
-                || Arc::clone(&shared.model),
-                |project| Arc::clone(&project.model),
-            ),
+            model,
+            startup_model,
             system_prompts,
+            preset_error,
             skills,
             rules: match project {
                 Some(project) => project.rules.clone(),

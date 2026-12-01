@@ -405,6 +405,7 @@ fn chain(routes: &[&str]) -> BindingValue {
         models: routes
             .iter()
             .map(|route| ChainEntry {
+                preset: None,
                 route: (*route).into(),
                 reasoning_effort: None,
             })
@@ -1212,6 +1213,12 @@ async fn settings_save_and_rename_worker_review_models_without_allowing_overlap(
     f.refresh("refresh-review-chains").await;
     let mut worker = role(&f.binding_view(None).unwrap(), "worker").clone();
     worker.binding.review_models = chain(&["spare"]).models;
+    worker.binding.review_models[0].preset = Some("role-reviewer-gpt".into());
+    worker.binding.models[0].preset = Some("role-worker".into());
+    worker
+        .binding
+        .family_presets
+        .insert("gpt".into(), "family-gpt".into());
     worker
         .categories
         .iter_mut()
@@ -1257,8 +1264,12 @@ async fn settings_save_and_rename_worker_review_models_without_allowing_overlap(
         .await;
     assert_eq!(state, OperationState::Ready, "{message}");
     let view = f.binding_view(None).unwrap();
+    let saved = &role(&view, "worker").binding;
+    assert_eq!(saved.review_models[0].route, "opposing");
     assert_eq!(
-        role(&view, "worker").binding.review_models,
-        chain(&["opposing"]).models
+        saved.review_models[0].preset.as_deref(),
+        Some("role-reviewer-gpt")
     );
+    assert_eq!(saved.models[0].preset.as_deref(), Some("role-worker"));
+    assert_eq!(saved.family_presets["gpt"], "family-gpt");
 }

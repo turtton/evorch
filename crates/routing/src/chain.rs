@@ -64,9 +64,10 @@ impl Chain {
 
     /// (プロファイル, 具体モデル) が一致する最初のメンバーの位置。
     pub fn position_of(&self, profile: &str, model: &str) -> Option<usize> {
+        let key = crate::member_key(profile, model);
         self.members
             .iter()
-            .position(|member| member.target.profile == profile && member.target.model_id == model)
+            .position(|member| member.target.member_key() == key)
     }
 
     /// `origin` の次から試す順序。`origin` 自身は含まない。
@@ -237,7 +238,7 @@ impl FallbackCycle {
 
 fn member_key(chain: &Chain, position: usize) -> (String, String) {
     let target = &chain.members[position].target;
-    (target.profile.clone(), target.model_id.clone())
+    target.member_key()
 }
 
 #[cfg(test)]

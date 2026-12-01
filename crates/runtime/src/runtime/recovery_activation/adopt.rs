@@ -91,6 +91,12 @@ impl AgentRuntime {
                         run_id: source.record.run_id.to_string(),
                         category: config.category.clone(),
                         review_basis: config.review_basis.clone(),
+                        model_system_destination: source
+                            .record
+                            .recipe
+                            .descriptor
+                            .as_ref()
+                            .and_then(crate::restore::RunRestoreDescriptor::prepared_prompt_member),
                         model_preference: source
                             .record
                             .recipe

@@ -56,6 +56,18 @@ pub struct ProviderInput {
     pub replay: Option<providers::responses_replay::ResponsesReplayContext>,
 }
 
+impl ProviderInput {
+    pub(crate) fn member_key(&self) -> routing::MemberKey {
+        let model = self
+            .replay
+            .as_ref()
+            .map_or(self.request.model.as_str(), |metadata| {
+                metadata.route_model.as_str()
+            });
+        routing::member_key(&self.profile, model)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResumeIntent {

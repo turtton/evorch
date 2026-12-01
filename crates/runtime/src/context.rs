@@ -183,6 +183,7 @@ pub struct AgentContext {
     /// raw 履歴を保持したままモデル可視窓を投影する圧縮履歴。
     checkpoints: Vec<CompactionCheckpoint>,
     pub responses_replay: ResponsesReplayState,
+    pub(crate) model_system: Option<crate::FrozenModelSystem>,
 }
 
 /// A text-only view plus the trusted replacement body that structural fallback
@@ -217,6 +218,7 @@ impl AgentContext {
     ) -> Self {
         Self {
             harness_notice_pending: false,
+            model_system: None,
             provenance: crate::restore::provenance::ConversationProvenance::unknown(),
             unproven_shutdown: false,
             snapshot_revision,

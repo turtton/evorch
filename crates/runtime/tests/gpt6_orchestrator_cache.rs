@@ -74,7 +74,7 @@ models = [{{ route = "{route}" }}]
     .unwrap()
 }
 
-/// 本番と同じ composition root で runtime を作る。ユーザー preset の `family-gpt5` は
+/// 本番と同じ composition root で runtime を作る。ユーザー preset の `family-gpt` は
 /// 目印の本文に上書きし、System が再合成されたかどうかを見分けられるようにする。
 fn build_runtime(
     directory: &std::path::Path,
@@ -85,7 +85,7 @@ fn build_runtime(
     let user_dir = directory.join("user-config");
     std::fs::create_dir_all(user_dir.join("presets")).unwrap();
     std::fs::write(
-        user_dir.join("presets/family-gpt5.md"),
+        user_dir.join("presets/family-gpt.md"),
         format!("{FAMILY_MARK}\n"),
     )
     .unwrap();

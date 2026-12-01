@@ -22,6 +22,69 @@ fn config_referencing(preset: &str) -> Config {
     toml::from_str(&doc).expect("参照する agents 設定をパースできる")
 }
 
+#[test]
+fn resolves_fallback_and_inactive_profile_preset_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        ("reserve-entry", "Reserve member"),
+        ("family-preset", "Family member"),
+        ("final-review", "Final Reviewer only"),
+    ] {
+        write_override(&tmp, name, body.as_bytes());
+    }
+    let config: Config = toml::from_str(
+        r#"
+        [agents.worker]
+        models = [{route = "primary"}, {route = "backup", preset = "reserve-entry"}]
+        family_presets = { gpt = "family-preset" }
+        [role_profiles.inactive.agents.worker.categories.focused]
+        review_models = [{route = "review", preset = "final-review"}]
+    "#,
+    )
+    .unwrap();
+    let sources = resolve_prompt_sources(&config, Some(tmp.path())).unwrap();
+    assert_eq!(sources.appendices["reserve-entry"], "Reserve member");
+    assert_eq!(sources.appendices["family-preset"], "Family member");
+    assert_eq!(sources.appendices["final-review"], "Final Reviewer only");
+    std::fs::remove_file(presets_dir(&tmp).join("final-review.md")).unwrap();
+    let failure = resolve_prompt_sources(&config, Some(tmp.path()))
+        .unwrap_err()
+        .to_string();
+    assert!(failure.contains(
+        "role_profiles.inactive.agents.worker.categories.focused.review_models[0].preset"
+    ));
+    assert!(!failure.contains("Final Reviewer only"));
+}
+
+#[test]
+fn strict_config_rejects_unknown_family_and_non_conversational_model_presets() {
+    for (doc, invalid) in [
+        (
+            "[agents.worker]\nfamily_presets = { gpt5 = \"typo\" }",
+            "family_presets.gpt5",
+        ),
+        (
+            "[agents.roles.compactor]\nfamily_presets = { gpt = \"not-an-agent\" }",
+            "roles.compactor.family_presets",
+        ),
+        (
+            "[agents.roles.image_generator]\nmodels = [{route = \"images\", preset = \"not-an-agent\"}]",
+            "image_generator.models[0].preset",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), doc).unwrap();
+        let error = Config::load_strict(&config::LoadOptions {
+            user_config_dir: Some(dir.path().to_owned()),
+            read_env: false,
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(invalid), "{invalid}: {error}");
+    }
+}
+
 // Given: 同梱プリセット名 / When: ユーザー上書きなしで解決する
 // Then: 同梱本文が返り、上書き無しのディレクトリ指定でも同じ結果になる
 #[test]
@@ -185,24 +248,24 @@ fn internal_lesson_prompt_overlays_resolve_by_runtime_category_name() {
     assert!(sources.category_overlays["lesson_review"].contains("submit_lesson_review"));
 }
 
-// Given: 同梱の role-reviewer-gpt5 と、それを上書きしたユーザーディレクトリ
+// Given: 同梱の role-reviewer-gpt と、それを上書きしたユーザーディレクトリ
 // When: resolve_prompt_sources する
-// Then: ("reviewer", "gpt5") に同梱本文、上書き時は上書き本文が入り、family-gpt5 は空のまま
+// Then: ("reviewer", "gpt") に同梱本文、上書き時は上書き本文が入り、family-gpt は空のまま
 #[test]
 fn role_family_sources_resolve_bundled_body_and_honor_user_override() {
     let tmp = tempfile::tempdir().expect("一時ディレクトリを作成できる");
-    let key = ("reviewer".to_owned(), "gpt5".to_owned());
+    let key = ("reviewer".to_owned(), "gpt".to_owned());
 
     let bundled = resolve_prompt_sources(&Config::default(), Some(tmp.path()))
         .expect("同梱プリセットのみで解決できる");
     assert_eq!(
         bundled.role_family_sections[&key],
-        PresetStore::resolve("role-reviewer-gpt5", None).expect("同梱プリセットを解決できる")
+        PresetStore::resolve("role-reviewer-gpt", None).expect("同梱プリセットを解決できる")
     );
     assert!(bundled.role_family_sections[&key].starts_with("## 指摘の重要度"));
-    assert!(bundled.family_sections["gpt5"].is_empty());
+    assert!(bundled.family_sections["gpt"].is_empty());
 
-    write_override(&tmp, "role-reviewer-gpt5", b"USER-ROLE-FAMILY\n");
+    write_override(&tmp, "role-reviewer-gpt", b"USER-ROLE-FAMILY\n");
     let overridden =
         resolve_prompt_sources(&Config::default(), Some(tmp.path())).expect("上書きを解決できる");
     assert_eq!(overridden.role_family_sections[&key], "USER-ROLE-FAMILY\n");

@@ -289,6 +289,7 @@ mod review_tests {
                     execution,
                     (run, None, Role::Worker, RunConfig::default(), run),
                     RestoredState {
+                        model_system: None,
                         archive_cache_diagnostic: None,
                         input_selection_transition: None,
                         recovery_waits: Vec::new(),

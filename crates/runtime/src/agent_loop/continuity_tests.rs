@@ -702,7 +702,7 @@ async fn b3_protected_summary_survives_manual_automatic_and_window_compaction() 
         .context
         .push_tool_result("hidden", tools::ToolResult::success("done"));
     state.context.push_user("new request");
-    crate::compaction::prepare_model_switch(&mut state, "codex/A", true)
+    crate::compaction::prepare_model_switch(&mut state, "codex/A", true, None)
         .await
         .unwrap();
     let protected = state.context.latest_checkpoint().unwrap().range;
@@ -1162,7 +1162,7 @@ async fn assert_readable_d3_recovery(model_switch: bool, structural: bool) {
         crate::compaction::policy::SummarizerKindSel::Model
     };
     if model_switch {
-        crate::compaction::prepare_model_switch(&mut state, "other/model", true)
+        crate::compaction::prepare_model_switch(&mut state, "other/model", true, None)
             .await
             .unwrap();
     } else {
@@ -1308,7 +1308,7 @@ async fn assert_protected_structural_recovery(model_switch: bool, extra_budget: 
     let original = state.context.messages.clone();
     state.shared.compaction.max_summary_bytes = protected.len() as u64 + extra_budget;
     if model_switch {
-        crate::compaction::prepare_model_switch(&mut state, "target/B", true)
+        crate::compaction::prepare_model_switch(&mut state, "target/B", true, None)
             .await
             .unwrap();
     } else {
@@ -1380,7 +1380,7 @@ async fn b3_protected_summary_limit_failure_rolls_back_scope_checkpoint_and_usag
             .unwrap();
         let mut events = state.shared.bus.subscribe();
         let error = if model_switch {
-            crate::compaction::prepare_model_switch(&mut state, "target/B", true).await
+            crate::compaction::prepare_model_switch(&mut state, "target/B", true, None).await
         } else {
             crate::compaction::compact_now(&mut state, CompactionReason::Manual)
                 .await

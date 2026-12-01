@@ -1,5 +1,6 @@
 //! プリセットストア (同梱プリセットとユーザー上書きの 2 層解決) を提供します。
 
+use std::io::Read;
 use std::path::Path;
 
 use crate::ConfigError;
@@ -46,8 +47,8 @@ const BUNDLED: &[(&str, &str)] = &[
         include_str!("../assets/presets/role-reviewer.md"),
     ),
     (
-        "role-reviewer-gpt5",
-        include_str!("../assets/presets/role-reviewer-gpt5.md"),
+        "role-reviewer-gpt",
+        include_str!("../assets/presets/role-reviewer-gpt.md"),
     ),
     (
         "family-claude",
@@ -58,8 +59,8 @@ const BUNDLED: &[(&str, &str)] = &[
         include_str!("../assets/presets/family-openai-reasoning.md"),
     ),
     (
-        "family-gpt5",
-        include_str!("../assets/presets/family-gpt5.md"),
+        "family-gpt",
+        include_str!("../assets/presets/family-gpt.md"),
     ),
     (
         "family-gemini",
@@ -90,15 +91,23 @@ impl PresetStore {
     /// UTF-8 で読めなければ [`ConfigError::PresetNotUtf8`]、
     /// どちらにも存在しなければ [`ConfigError::PresetNotFound`] を返す。
     pub fn resolve(name: &str, user_presets_dir: Option<&Path>) -> Result<String, ConfigError> {
+        Self::resolve_with_origin(name, user_presets_dir).map(|(body, _)| body)
+    }
+
+    /// Resolve body and provenance together, without a second filesystem lookup.
+    pub fn resolve_with_origin(
+        name: &str,
+        user_presets_dir: Option<&Path>,
+    ) -> Result<(String, PresetOrigin), ConfigError> {
         validate_name(name)?;
         if let Some(dir) = user_presets_dir {
             let path = dir.join(format!("{name}.md"));
             if path.is_file() {
-                return read_user_file(&path);
+                return read_user_file(&path).map(|body| (body, PresetOrigin::User(path)));
             }
         }
         bundled(name)
-            .map(str::to_string)
+            .map(|body| (body.to_owned(), PresetOrigin::Bundled))
             .ok_or_else(|| ConfigError::PresetNotFound {
                 name: name.to_string(),
             })
@@ -132,21 +141,24 @@ impl PresetStore {
 
 /// ユーザー上書きファイルを検査して読み込む。
 fn read_user_file(path: &Path) -> Result<String, ConfigError> {
-    let size = std::fs::metadata(path)?.len();
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
     if size > MAX_PRESET_BYTES {
         return Err(ConfigError::PresetTooLarge {
             path: path.to_path_buf(),
             size,
         });
     }
-    std::fs::read_to_string(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::InvalidData {
-            ConfigError::PresetNotUtf8 {
-                path: path.to_path_buf(),
-            }
-        } else {
-            ConfigError::Io(err)
-        }
+    let mut bytes = Vec::new();
+    file.take(MAX_PRESET_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PRESET_BYTES {
+        return Err(ConfigError::PresetTooLarge {
+            path: path.to_path_buf(),
+            size: bytes.len() as u64,
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| ConfigError::PresetNotUtf8 {
+        path: path.to_path_buf(),
     })
 }
 
@@ -200,10 +212,10 @@ mod tests {
             "role-explorer",
             "role-worker",
             "role-reviewer",
-            "role-reviewer-gpt5",
+            "role-reviewer-gpt",
             "family-claude",
             "family-openai-reasoning",
-            "family-gpt5",
+            "family-gpt",
             "family-gemini",
             "family-kimi",
             "family-generic",

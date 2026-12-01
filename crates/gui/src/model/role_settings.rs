@@ -9,6 +9,7 @@ use workbench_protocol::namespaces::settings::{
 pub struct ChainEntry {
     pub route: String,
     pub reasoning_effort: Option<String>,
+    pub preset: Option<String>,
 }
 
 impl ChainEntry {
@@ -16,6 +17,7 @@ impl ChainEntry {
         Self {
             route: route.into(),
             reasoning_effort: None,
+            preset: None,
         }
     }
 
@@ -23,6 +25,7 @@ impl ChainEntry {
         Self {
             route: route.into(),
             reasoning_effort: Some(reasoning_effort.into()),
+            preset: None,
         }
     }
 }
@@ -41,6 +44,7 @@ pub struct Binding {
     pub models: Vec<ChainEntry>,
     pub review_models: Vec<ChainEntry>,
     pub preset: Option<String>,
+    pub family_presets: BTreeMap<String, String>,
     pub generation: Generation,
 }
 
@@ -57,6 +61,7 @@ impl Binding {
                 .map(|entry| ChainEntry {
                     route: entry.route.clone(),
                     reasoning_effort: entry.reasoning_effort.clone(),
+                    preset: entry.preset.clone(),
                 })
                 .collect(),
             review_models: value
@@ -65,9 +70,11 @@ impl Binding {
                 .map(|entry| ChainEntry {
                     route: entry.route.clone(),
                     reasoning_effort: entry.reasoning_effort.clone(),
+                    preset: entry.preset.clone(),
                 })
                 .collect(),
             preset: value.preset.clone(),
+            family_presets: value.family_presets.clone(),
             generation: Generation {
                 temperature: value.generation.temperature_value().ok().flatten(),
                 max_tokens: value.generation.max_tokens,
@@ -83,6 +90,7 @@ impl Binding {
                 .map(|entry| WireChainEntry {
                     route: entry.route.clone(),
                     reasoning_effort: entry.reasoning_effort.clone(),
+                    preset: entry.preset.clone(),
                 })
                 .collect(),
             review_models: self
@@ -91,9 +99,11 @@ impl Binding {
                 .map(|entry| WireChainEntry {
                     route: entry.route.clone(),
                     reasoning_effort: entry.reasoning_effort.clone(),
+                    preset: entry.preset.clone(),
                 })
                 .collect(),
             preset: self.preset.clone(),
+            family_presets: self.family_presets.clone(),
             generation: GenerationOverrides {
                 temperature: self
                     .generation
@@ -631,6 +641,7 @@ pub const ROLES: [RoleInfo; 11] = [
 ];
 
 static NO_BINDING: Binding = Binding {
+    family_presets: BTreeMap::new(),
     review_models: Vec::new(),
     models: Vec::new(),
     preset: None,

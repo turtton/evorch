@@ -87,6 +87,7 @@ fn roundtrip_preserves_both_sections_and_unrelated_comments() {
         .into(),
     };
     let binding = RoleBindingConfig {
+        family_presets: Default::default(),
         models: vec![config::ChainEntryConfig::route("worker.v2/日本語")],
         preset: Some("role-preset".into()),
         generation: GenerationOverridesConfig {
@@ -111,6 +112,7 @@ fn roundtrip_preserves_both_sections_and_unrelated_comments() {
     agents.worker.categories.insert(
         "quick".into(),
         CategoryBindingConfig {
+            family_presets: Default::default(),
             models: binding.models.clone(),
             preset: Some("category-preset".into()),
             generation: binding.generation.clone(),
@@ -126,6 +128,7 @@ fn roundtrip_preserves_both_sections_and_unrelated_comments() {
         agents.reviewer.categories.insert(
             category.into(),
             CategoryBindingConfig {
+                family_presets: Default::default(),
                 models: binding.models.clone(),
                 preset: Some(format!("{category}-preset")),
                 generation: binding.generation.clone(),

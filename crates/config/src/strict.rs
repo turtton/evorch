@@ -88,7 +88,7 @@ const COOLDOWN_KEYS: &[&str] = &["quota_secs", "rate_limit_secs"];
 const FALLBACK_KEYS: &[&str] = &["max_retry_after_wait_secs"];
 const ROLE_PROFILE_KEYS: &[&str] = &["agents", "routing"];
 const ROUTE_CANDIDATE_KEYS: &[&str] = &["profile", "model", "auto"];
-const CHAIN_ENTRY_KEYS: &[&str] = &["route", "reasoning_effort"];
+const CHAIN_ENTRY_KEYS: &[&str] = &["route", "reasoning_effort", "preset"];
 const PANEL_KEYS: &[&str] = &["layout", "keybinds"];
 const DIAGNOSTICS_KEYS: &[&str] = &[
     "log_level",
@@ -206,12 +206,25 @@ const WORKER_BINDING_KEYS: &[&str] = &[
     "models",
     "review_models",
     "preset",
+    "family_presets",
     "generation",
     "categories",
 ];
-const WORKER_CATEGORY_KEYS: &[&str] = &["models", "review_models", "preset", "generation"];
-const ROLE_BINDING_KEYS: &[&str] = &["models", "preset", "generation", "categories"];
-const CATEGORY_BINDING_KEYS: &[&str] = &["models", "preset", "generation"];
+const WORKER_CATEGORY_KEYS: &[&str] = &[
+    "models",
+    "review_models",
+    "preset",
+    "family_presets",
+    "generation",
+];
+const ROLE_BINDING_KEYS: &[&str] = &[
+    "models",
+    "preset",
+    "family_presets",
+    "generation",
+    "categories",
+];
+const CATEGORY_BINDING_KEYS: &[&str] = &["models", "preset", "family_presets", "generation"];
 const GENERATION_KEYS: &[&str] = &["temperature", "max_tokens"];
 const CREDENTIAL_LIKE_KEYS: &[&str] = &[
     "api_key",
@@ -1083,6 +1096,23 @@ fn validate_role_bindings(
             },
         )?;
         validate_chain_entries(binding, &role_path, "models")?;
+        validate_family_presets(binding, &role_path)?;
+        if prefix != agents_path && matches!(role.as_str(), "compactor" | "image_generator") {
+            if binding.contains_key("family_presets") {
+                return Err(unsupported_model_preset(format!(
+                    "{role_path}.family_presets"
+                )));
+            }
+            if let Some(models) = binding.get("models").and_then(toml::Value::as_array) {
+                for (i, entry) in models.iter().enumerate() {
+                    if entry.get("preset").is_some() {
+                        return Err(unsupported_model_preset(format!(
+                            "{role_path}.models[{i}].preset"
+                        )));
+                    }
+                }
+            }
+        }
         if worker {
             validate_chain_entries(binding, &role_path, "review_models")?;
         }
@@ -1099,6 +1129,27 @@ fn validate_role_bindings(
             role == "advisor"
         };
         validate_role_categories(binding, &role_path, categorized.then_some(role.as_str()))?;
+    }
+    Ok(())
+}
+
+fn unsupported_model_preset(path: String) -> ConfigError {
+    ConfigError::InvalidField {
+        path,
+        message: "model instruction presets are only allowed on conversational roles".into(),
+    }
+}
+
+fn validate_family_presets(binding: &toml::value::Table, path: &str) -> Result<(), ConfigError> {
+    if let Some(families) = binding
+        .get("family_presets")
+        .and_then(toml::Value::as_table)
+    {
+        check_keys(
+            families,
+            &format!("{path}.family_presets"),
+            crate::prompt_sources::FAMILY_NAMES,
+        )?;
     }
     Ok(())
 }
@@ -1149,6 +1200,7 @@ fn validate_role_categories(
             },
         )?;
         validate_chain_entries(category_binding, &category_path, "models")?;
+        validate_family_presets(category_binding, &category_path)?;
         if review {
             validate_chain_entries(category_binding, &category_path, "review_models")?;
         }

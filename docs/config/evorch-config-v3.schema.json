@@ -555,6 +555,23 @@
           },
           "default": {}
         },
+        "family_presets": {
+          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "enum": [
+              "claude",
+              "openai-reasoning",
+              "gpt",
+              "gemini",
+              "kimi",
+              "generic"
+            ]
+          }
+        },
         "generation": {
           "description": "生成パラメータの上書き。",
           "$ref": "#/$defs/GenerationOverridesConfig",
@@ -581,6 +598,23 @@
       "description": "カテゴリ 1 件分のバインディング設定。",
       "type": "object",
       "properties": {
+        "family_presets": {
+          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "enum": [
+              "claude",
+              "openai-reasoning",
+              "gpt",
+              "gemini",
+              "kimi",
+              "generic"
+            ]
+          }
+        },
         "generation": {
           "description": "生成パラメータの上書き。",
           "$ref": "#/$defs/GenerationOverridesConfig",
@@ -607,6 +641,13 @@
       "description": "ロールのチェーンの要素 1 件 (ADR 0030)。\n\nroute (同じモデルへの経路プール) を名前で参照し、その route のメンバーへ送る\n推論強度を指定する。チェーンがチェーンを参照することはない。",
       "type": "object",
       "properties": {
+        "preset": {
+          "description": "この経路プールに属するメンバー向けの指示 preset。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reasoning_effort": {
           "description": "この要素で送る推論強度。省略時はプロバイダ既定。モデルごとに有効な値が異なるため自由形式の文字列とする。",
           "type": [
@@ -1652,6 +1693,23 @@
       "description": "ロール 1 件分のバインディング設定。",
       "type": "object",
       "properties": {
+        "family_presets": {
+          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "enum": [
+              "claude",
+              "openai-reasoning",
+              "gpt",
+              "gemini",
+              "kimi",
+              "generic"
+            ]
+          }
+        },
         "generation": {
           "description": "生成パラメータの上書き。",
           "$ref": "#/$defs/GenerationOverridesConfig",
@@ -2123,6 +2181,23 @@
           },
           "default": {}
         },
+        "family_presets": {
+          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "enum": [
+              "claude",
+              "openai-reasoning",
+              "gpt",
+              "gemini",
+              "kimi",
+              "generic"
+            ]
+          }
+        },
         "generation": {
           "description": "生成パラメータの上書き。",
           "$ref": "#/$defs/GenerationOverridesConfig",
@@ -2156,6 +2231,23 @@
       "description": "Worker category with a final-review chain separate from its execution binding.",
       "type": "object",
       "properties": {
+        "family_presets": {
+          "description": "現在の binding にのみ属する、モデル系統別の指示 preset。",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "enum": [
+              "claude",
+              "openai-reasoning",
+              "gpt",
+              "gemini",
+              "kimi",
+              "generic"
+            ]
+          }
+        },
         "generation": {
           "description": "生成パラメータの上書き。",
           "$ref": "#/$defs/GenerationOverridesConfig",

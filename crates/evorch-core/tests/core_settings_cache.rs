@@ -951,6 +951,7 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
                 role: "explorer".into(),
                 binding: BindingValue {
                     models: vec![ChainEntry {
+                        preset: None,
                         route: "faster".into(),
                         reasoning_effort: None,
                     }],

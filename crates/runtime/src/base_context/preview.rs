@@ -115,7 +115,6 @@ impl AgentRuntime {
                 })?;
         shared.resolve_compaction().await;
         let category = request.category.as_deref();
-        let selected_model = shared.model.selected_model(request.role, category);
         let lane_scope = match (self.shared.run_store.get(), request.thread_id.as_deref()) {
             (Some(store), Some(thread)) => store
                 .handle
@@ -137,8 +136,21 @@ impl AgentRuntime {
             .execution_policy(request.role)
             .for_run_config(&config, !request.child)
             .with_image_generation(shared.model.image_generation_enabled());
-        let (tools, excluded_tools) =
+        let mut selected_model = shared.startup_model.selected_model(request.role, category);
+        let (tools, excluded_tools, has_tools) =
             self.preview_tools(&shared, &policy, &request, &selected_model)?;
+        let selected = shared.startup_model.initial_prompt_selection(
+            &crate::AgentInvocationContext {
+                run_id: "runtime-selected-model".into(),
+                category: request.category.clone(),
+                ..Default::default()
+            },
+            request.role,
+            has_tools,
+        )?;
+        if let Some(actual) = &selected {
+            selected_model = format!("{}/{}", actual.target.profile, actual.target.model_id);
+        }
         let sandbox_root = self
             .shared
             .sandbox_root
@@ -182,6 +194,7 @@ impl AgentRuntime {
                 active_root: active_root.as_deref(),
                 allowed_directories: &allowed_directories,
             },
+            selected.as_ref(),
         )
         .map_err(|error| RuntimeError::Model {
             reason: error.to_string(),
@@ -227,10 +240,16 @@ impl AgentRuntime {
             &selected_model,
             shared.model.catalog_context_window(&selected_model),
         );
-        let binding = shared.model.binding_preview(request.role, category);
-        let reasoning_effort = shared
-            .model
-            .selected_reasoning_effort(request.role, category);
+        let binding = shared.startup_model.binding_preview(request.role, category);
+        let reasoning_effort = match &selected {
+            Some(selected) => selected
+                .member
+                .as_ref()
+                .and_then(|member| member.reasoning_effort.clone()),
+            None => shared
+                .startup_model
+                .selected_reasoning_effort(request.role, category),
+        };
         let available_skills = shared
             .skills
             .as_ref()
@@ -264,13 +283,13 @@ impl AgentRuntime {
         policy: &ExecutionPolicy,
         request: &BaseContextRequest,
         selected_model: &str,
-    ) -> Result<(Vec<ContextTool>, Vec<ContextExclusion>), RuntimeError> {
+    ) -> Result<(Vec<ContextTool>, Vec<ContextExclusion>, bool), RuntimeError> {
         let all = standard_tool_specs(&shared.executor);
         let web_tools_enabled = self.web_tools_enabled();
         let registry = tool_catalog::description_registry(&shared.executor);
         let snapshot = crate::tool_descriptions::FrozenToolDescriptions::select(
             &shared.tool_description_settings,
-            shared.model.as_ref(),
+            shared.startup_model.as_ref(),
             &crate::AgentInvocationContext {
                 run_id: "runtime-selected-model".into(),
                 category: request.category.clone(),
@@ -303,6 +322,7 @@ impl AgentRuntime {
                 request.category.as_deref(),
             )
             .unwrap_or(config::EditToolConfig::Edit);
+        let has_tools = !visible.is_empty();
         let narrowed = crate::edit_tools::narrow(&visible, choice);
         let model_excluded = visible
             .iter()
@@ -339,7 +359,7 @@ impl AgentRuntime {
                 input_schema: spec.input_schema,
             })
             .collect();
-        Ok((tools, excluded))
+        Ok((tools, excluded, has_tools))
     }
 }
 

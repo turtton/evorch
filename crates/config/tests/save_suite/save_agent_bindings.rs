@@ -24,6 +24,7 @@ fn save_role_binding_roundtrips_models_and_category_overrides() {
             base: RoleBindingConfig {
                 models: vec![config::ChainEntryConfig::route("worker-model")],
                 preset: Some("worker-preset".into()),
+                family_presets: [("gpt".into(), "worker-gpt".into())].into(),
                 generation: GenerationOverridesConfig {
                     temperature: Some(0.2),
                     ..GenerationOverridesConfig::default()
@@ -32,8 +33,12 @@ fn save_role_binding_roundtrips_models_and_category_overrides() {
             categories: [(
                 "quick".into(),
                 CategoryBindingConfig {
-                    models: vec![config::ChainEntryConfig::route("quick-model")],
+                    models: vec![config::ChainEntryConfig {
+                        preset: Some("quick-entry".into()),
+                        ..config::ChainEntryConfig::route("quick-model")
+                    }],
                     preset: Some("quick-preset".into()),
+                    family_presets: [("claude".into(), "quick-claude".into())].into(),
                     generation: GenerationOverridesConfig {
                         max_tokens: Some(4096),
                         ..GenerationOverridesConfig::default()
@@ -59,6 +64,7 @@ fn save_role_binding_roundtrips_models_and_category_overrides() {
         .expect("worker binding");
     assert_eq!(role.head_route(), "worker-model");
     assert_eq!(role.preset.as_deref(), Some("worker-preset"));
+    assert_eq!(role.family_presets["gpt"], "worker-gpt");
     assert_eq!(role.generation.temperature, Some(0.2));
 
     let quick = loaded
@@ -67,6 +73,11 @@ fn save_role_binding_roundtrips_models_and_category_overrides() {
         .expect("worker quick binding");
     assert_eq!(quick.head_route(), "quick-model");
     assert_eq!(quick.preset.as_deref(), Some("quick-preset"));
+    assert_eq!(quick.models[0].preset.as_deref(), Some("quick-entry"));
+    assert_eq!(
+        quick.family_presets,
+        [("claude".into(), "quick-claude".into())].into()
+    );
     assert_eq!(quick.generation.temperature, Some(0.2));
     assert_eq!(quick.generation.max_tokens, Some(4096));
 }

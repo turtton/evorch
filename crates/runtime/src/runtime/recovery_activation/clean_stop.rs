@@ -280,6 +280,11 @@ impl AgentRuntime {
                     run_id: member.run_id.clone(),
                     category: config.category.clone(),
                     review_basis: config.review_basis.clone(),
+                    model_system_destination: record
+                        .recipe
+                        .descriptor
+                        .as_ref()
+                        .and_then(crate::restore::RunRestoreDescriptor::prepared_prompt_member),
                     model_preference: config.model_preference.clone(),
                     ..Default::default()
                 },

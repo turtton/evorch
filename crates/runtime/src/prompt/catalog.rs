@@ -4,13 +4,16 @@
 //! 完全性を検証する。そのため provider 呼び出しより前に、欠落が型付きエラー
 //! として表面化する (fail-closed by construction)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agents::Role;
 
 use crate::prompt::assembly::{PromptPartKind, SystemPromptInput, assemble_system_prompt_parts};
 use crate::prompt::family::{ModelFamily, classify};
 use crate::prompt::key_triggers::TriggerSource;
+use crate::prompt::model_preset::{
+    FrozenBody, InitialPromptSelection, ModelPresetSource, PresetRef, Selection, Table,
+};
 
 /// カタログの構築・参照で起こるエラー。
 ///
@@ -38,13 +41,15 @@ pub enum SystemPromptCatalogError {
         /// 未登録だったカテゴリ名。
         category: String,
     },
+    #[error("{0}")]
+    ModelPreset(String),
 }
 
 /// 必須キー導出に使う [`ModelFamily`] の全 variant。
-const ALL_FAMILIES: [ModelFamily; 6] = [
+pub(super) const ALL_FAMILIES: [ModelFamily; 6] = [
     ModelFamily::Claude,
     ModelFamily::OpenAiReasoning,
-    ModelFamily::Gpt5,
+    ModelFamily::Gpt,
     ModelFamily::Gemini,
     ModelFamily::Kimi,
     ModelFamily::Unknown,
@@ -69,6 +74,8 @@ pub struct SystemPromptCatalog {
     category_overlays: BTreeMap<String, String>,
     appendices: BTreeMap<String, AppendixPart>,
     category_appendices: BTreeMap<(String, String), AppendixPart>,
+    model_presets: BTreeMap<String, String>,
+    user_overrides: BTreeSet<String>,
     triggers: Vec<TriggerSource>,
 }
 
@@ -123,19 +130,15 @@ impl SystemPromptCatalog {
         self.system_prompt_sections_for_chain(role, category, model_id, &[])
     }
 
-    /// [`Self::system_prompt_sections_for`] を、ロールのモデルチェーン全体を見て解決する。
-    ///
-    /// `chain` は run 開始時点のチェーン全メンバーの model id。role×family section は、
-    /// 選択モデルと同じ family にチェーン全員が属するときだけ付く。run 中のフォール
-    /// バックで別 family のメンバーに切り替わっても System は選び直されない (既存の
-    /// family section と同じ) ため、切替後にその family 向けの層が残らないよう、開始時に
-    /// 判定する。空の `chain` は `model_id` だけのチェーンとして扱う。
+    /// Like [`Self::system_prompt_sections_for`], with the default selected for
+    /// this member, not for the entire chain. Run composition freezes all members
+    /// using `freeze_model_presets` and changes only those two sections at fallback.
     pub fn system_prompt_sections_for_chain(
         &self,
         role: Role,
         category: Option<&str>,
         model_id: &str,
-        chain: &[String],
+        _chain: &[String],
     ) -> Result<Vec<CatalogSection>, SystemPromptCatalogError> {
         let family = classify(model_id);
         let role_baseline = self.role_baselines.get(role.name()).ok_or_else(|| {
@@ -159,14 +162,7 @@ impl SystemPromptCatalog {
                     })
             })
             .transpose()?;
-        let chain_in_family = chain.iter().all(|member| classify(member) == family);
-        let role_family = match category {
-            None if chain_in_family => self.role_family_sections.get(&(
-                role.name().to_lowercase(),
-                family.base_section_key().to_owned(),
-            )),
-            _ => None,
-        };
+        let role_family = self.default_preset(role, category, family);
         let scoped_appendix = category.and_then(|category| {
             self.category_appendices
                 .get(&(role.name().to_lowercase(), category.to_owned()))
@@ -200,6 +196,138 @@ impl SystemPromptCatalog {
                 text,
             })
             .collect())
+    }
+
+    fn default_preset(
+        &self,
+        role: Role,
+        category: Option<&str>,
+        family: ModelFamily,
+    ) -> Option<&AppendixPart> {
+        if category.is_some() {
+            return None;
+        }
+        self.role_family_sections.get(&(
+            role.name().to_lowercase(),
+            family.base_section_key().to_owned(),
+        ))
+    }
+
+    pub(crate) fn freeze_model_presets(
+        &self,
+        role: Role,
+        category: Option<&str>,
+        selected: &InitialPromptSelection,
+    ) -> Result<Table, SystemPromptCatalogError> {
+        let mut bodies = BTreeMap::new();
+        let mut families = BTreeMap::new();
+        let binding = &selected.binding;
+        let address = category.map_or_else(
+            || format!("agents.{}", role.name().to_lowercase()),
+            |category| {
+                format!(
+                    "agents.{}.categories.{category}",
+                    role.name().to_lowercase()
+                )
+            },
+        );
+        let error = |message: String| {
+            SystemPromptCatalogError::ModelPreset(format!("{address}: {message}"))
+        };
+        let common = category
+            .and_then(|category| {
+                self.category_appendices
+                    .get(&(role.name().to_lowercase(), category.to_owned()))
+            })
+            .or_else(|| self.appendices.get(role.name()))
+            .and_then(|appendix| appendix.preset.as_deref());
+        let check_common = |name: &str, location: &str| -> Result<(), SystemPromptCatalogError> {
+            if common == Some(name) {
+                return Err(error(format!(
+                    "preset `{name}` is specified both as the common preset and as {location}"
+                )));
+            }
+            Ok(())
+        };
+        let frozen = |name: &str, body: &str| FrozenBody {
+            text: body.trim_end().to_owned(),
+            user_override: self.user_overrides.contains(name),
+        };
+        let explicit_body = |name: &str, location: &str| {
+            self.model_presets
+                .get(name)
+                .map(|body| frozen(name, body))
+                .ok_or_else(|| error(format!("{location}: preset `{name}` was not resolved")))
+        };
+        for family in ALL_FAMILIES {
+            let key = family.config_key();
+            let section = family.base_section_key();
+            bodies.insert(
+                section.to_owned(),
+                frozen(section, &self.family_sections[section]),
+            );
+            let preset = if let Some(name) = binding.family_presets.get(key) {
+                let location = format!("family_presets.{key}");
+                check_common(name, &location)?;
+                if !bodies.contains_key(name) {
+                    bodies.insert(name.clone(), explicit_body(name, &location)?);
+                }
+                Some(PresetRef {
+                    name: name.clone(),
+                    source: ModelPresetSource::Family,
+                })
+            } else if let Some(default) = self.default_preset(role, category, family)
+                && let Some(name) = &default.preset
+            {
+                check_common(name, &format!("the built-in default for {key}"))?;
+                bodies
+                    .entry(name.clone())
+                    .or_insert_with(|| frozen(name, &default.text));
+                Some(PresetRef {
+                    name: name.clone(),
+                    source: ModelPresetSource::Default,
+                })
+            } else {
+                None
+            };
+            families.insert(
+                key.to_owned(),
+                Selection {
+                    family: key.to_owned(),
+                    preset,
+                },
+            );
+        }
+        let mut members = BTreeMap::new();
+        for member in &selected.members {
+            let target = member.target.member_key();
+            let mut selection = families[classify(&member.target.model_id).config_key()].clone();
+            if let Some(name) = &binding.models[member.entry].preset {
+                let location = format!("route `{}` entry [{}].preset", member.route, member.entry);
+                check_common(name, &location)?;
+                if !bodies.contains_key(name) {
+                    bodies.insert(name.clone(), explicit_body(name, &location)?);
+                }
+                selection.preset = Some(PresetRef {
+                    name: name.clone(),
+                    source: ModelPresetSource::Entry,
+                });
+            }
+            if let Some(previous) = members.insert(target, selection.clone())
+                && previous.preset.as_ref().map(|p| &p.name)
+                    != selection.preset.as_ref().map(|p| &p.name)
+            {
+                return Err(error(format!(
+                    "route `{}` selects a conflicting preset for target `{}/{}`",
+                    member.route, member.target.profile, member.target.model_id
+                )));
+            }
+        }
+        Ok(Table {
+            families,
+            bodies,
+            members: members.into_iter().collect(),
+        })
     }
 }
 
@@ -237,10 +365,21 @@ pub struct SystemPromptCatalogBuilder {
     category_overlays: BTreeMap<String, String>,
     appendices: BTreeMap<String, AppendixPart>,
     category_appendices: BTreeMap<(String, String), AppendixPart>,
+    model_presets: BTreeMap<String, String>,
+    user_overrides: BTreeSet<String>,
     triggers: Vec<TriggerSource>,
 }
 
 impl SystemPromptCatalogBuilder {
+    pub(super) fn model_preset_sources(
+        mut self,
+        presets: BTreeMap<String, String>,
+        overrides: BTreeSet<String>,
+    ) -> Self {
+        self.model_presets = presets;
+        self.user_overrides = overrides;
+        self
+    }
     /// ロールの baseline セクションを登録する (4 ロール全分が必須)。
     pub fn role_baseline(mut self, role: Role, text: impl Into<String>) -> Self {
         self.role_baselines
@@ -256,7 +395,7 @@ impl SystemPromptCatalogBuilder {
 
     /// ロール × ファミリの section を登録する (任意)。
     ///
-    /// `family_key` は [`ModelFamily::base_section_key`] の値 (例: `family-gpt5`)。
+    /// `family_key` は [`ModelFamily::base_section_key`] の値 (例: `family-gpt`)。
     /// `preset` は解決元 preset 名で、セクションの由来として返る。
     pub fn role_family_section(
         mut self,
@@ -385,6 +524,8 @@ impl SystemPromptCatalogBuilder {
             category_overlays: self.category_overlays,
             appendices: self.appendices,
             category_appendices: self.category_appendices,
+            model_presets: self.model_presets,
+            user_overrides: self.user_overrides,
             triggers: self.triggers,
         })
     }
@@ -412,7 +553,7 @@ mod tests {
                 "family-openai-reasoning",
                 format!("REASONING-SECTION {SENTINEL}"),
             )
-            .family_section("family-gpt5", format!("GPT5-SECTION {SENTINEL}"))
+            .family_section("family-gpt", format!("GPT5-SECTION {SENTINEL}"))
             .family_section("family-gemini", format!("GEMINI-SECTION {SENTINEL}"))
             .family_section("family-kimi", format!("KIMI-SECTION {SENTINEL}"))
             .family_section("family-generic", format!("GENERIC-SECTION {SENTINEL}"))
@@ -422,6 +563,84 @@ mod tests {
                 name: "Orchestrator".to_owned(),
                 description: "orchestrator-summary".to_owned(),
             }])
+    }
+
+    #[test]
+    fn model_presets_follow_entry_and_family_precedence_without_borrowing_scope() {
+        use crate::prompt::model_preset::ModelPresetSource;
+        let builder = complete_builder()
+            .role_family_section(Role::Reviewer, "family-gpt", "role-reviewer-gpt", "default")
+            .model_preset_sources(
+                [
+                    ("entry".into(), "entry body".into()),
+                    ("family".into(), "family body".into()),
+                ]
+                .into(),
+                ["entry".into()].into(),
+            );
+        let catalog = builder.build().unwrap();
+        let cfg = config::Config::load_standalone_text(
+            r#"
+            [agents.reviewer]
+            models = [{route = "main", preset = "entry"}, {route = "backup"}]
+            family_presets = { gpt = "family" }
+        "#,
+        )
+        .unwrap();
+        let make_member = |entry, name: &str, model: &str| routing::ChainMember {
+            entry,
+            route: name.into(),
+            target: routing::ResolvedRoute {
+                profile: "profile".into(),
+                model_id: model.into(),
+            },
+            reasoning_effort: None,
+        };
+        let main = make_member(0, "main", "gpt-6.2-sol");
+        let backup = make_member(1, "backup", "gpt-6.2-sol+fast");
+        let mut start = crate::InitialPromptSelection {
+            target: main.target.clone(),
+            member: Some(main.clone()),
+            members: vec![main.clone(), backup],
+            binding: cfg.agents.binding_for("reviewer", None).unwrap(),
+        };
+        let table = catalog
+            .freeze_model_presets(Role::Reviewer, None, &start)
+            .unwrap();
+        let entry = table.initial(&start).preset.unwrap();
+        assert_eq!(entry.name, "entry");
+        assert_eq!(entry.source, ModelPresetSource::Entry);
+        assert!(table.bodies[&entry.name].user_override);
+        assert_eq!(table.members[1].1.preset.as_ref().unwrap().name, "family");
+
+        start.member = None;
+        let explicit = table.initial(&start).preset.unwrap();
+        assert_eq!(explicit.source, ModelPresetSource::Family);
+        assert_eq!(explicit.name, "family");
+
+        start.binding = cfg
+            .agents
+            .binding_for("reviewer", Some("plan-review"))
+            .unwrap();
+        let category = catalog
+            .freeze_model_presets(Role::Reviewer, Some("plan-review"), &start)
+            .unwrap();
+        assert!(category.initial(&start).preset.is_none());
+        start.member = Some(main);
+        assert_eq!(category.initial(&start).preset.unwrap().name, "entry");
+
+        start.binding = cfg.agents.binding_for("reviewer", None).unwrap();
+        start.members[1]
+            .target
+            .model_id
+            .clone_from(&start.target.model_id);
+        let failure = catalog
+            .freeze_model_presets(Role::Reviewer, None, &start)
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("conflicting preset"));
+        assert!(failure.contains("profile/gpt-6.2-sol"));
+        assert!(!failure.contains("entry body"));
     }
 
     // Given: 必須部品が欠けたビルダー (Worker baseline 欠落)
@@ -446,7 +665,7 @@ mod tests {
             .role_baseline(Role::Reviewer, "REVIEWER")
             .family_section("family-claude", "CLAUDE")
             .family_section("family-openai-reasoning", "REASONING")
-            .family_section("family-gpt5", "GPT5")
+            .family_section("family-gpt", "GPT5")
             .family_section("family-kimi", "KIMI")
             .family_section("family-generic", "GENERIC")
             .build();
@@ -590,7 +809,7 @@ mod tests {
         }
     }
 
-    // Given: Reviewer × family-gpt5 の role×family 層を登録したカタログ
+    // Given: Reviewer × family-gpt の role×family 層を登録したカタログ
     // When: category なしの Reviewer を gpt-6.1-sol で system_prompt_sections_for する
     // Then: ModelFamily の直後に層が入り、登録した preset 名が由来として返る
     #[test]
@@ -598,8 +817,8 @@ mod tests {
         let catalog = complete_builder()
             .role_family_section(
                 Role::Reviewer,
-                "family-gpt5",
-                "role-reviewer-gpt5",
+                "family-gpt",
+                "role-reviewer-gpt",
                 "ROLE-FAMILY-MARK",
             )
             .build()
@@ -619,10 +838,10 @@ mod tests {
             ]
         );
         assert_eq!(sections[2].text, "ROLE-FAMILY-MARK");
-        assert_eq!(sections[2].preset.as_deref(), Some("role-reviewer-gpt5"));
+        assert_eq!(sections[2].preset.as_deref(), Some("role-reviewer-gpt"));
     }
 
-    // Given: Reviewer × family-gpt5 の role×family 層を登録したカタログ
+    // Given: Reviewer × family-gpt の role×family 層を登録したカタログ
     // When: 適用条件を外れる組み合わせ (category あり / 別ロール / 別 family) で解決する
     // Then: どれにも層は入らない (通常 Reviewer × GPT 系のみに付く)
     #[test]
@@ -630,8 +849,8 @@ mod tests {
         let catalog = complete_builder()
             .role_family_section(
                 Role::Reviewer,
-                "family-gpt5",
-                "role-reviewer-gpt5",
+                "family-gpt",
+                "role-reviewer-gpt",
                 "ROLE-FAMILY-MARK",
             )
             .build()
@@ -655,16 +874,16 @@ mod tests {
         }
     }
 
-    // Given: Reviewer × family-gpt5 の層を登録したカタログ
+    // Given: Reviewer × family-gpt の層を登録したカタログ
     // When: モデルチェーンの構成を変えて system_prompt_sections_for_chain で解決する
-    // Then: チェーン全員が選択モデルと同じ family のときだけ層が付く
+    // Then: 実際に選択したメンバーが GPT のときだけ層が付く
     #[test]
-    fn role_family_section_requires_the_whole_chain_to_share_the_family() {
+    fn role_family_section_follows_the_selected_model() {
         let catalog = complete_builder()
             .role_family_section(
                 Role::Reviewer,
-                "family-gpt5",
-                "role-reviewer-gpt5",
+                "family-gpt",
+                "role-reviewer-gpt",
                 "ROLE-FAMILY-MARK",
             )
             .build()
@@ -675,13 +894,13 @@ mod tests {
                 &["gpt-6.1-sol", "gpt-5", "openai/gpt-10"],
                 true,
             ),
-            ("gpt-6.1-sol", &["gpt-6.1-sol", "claude-opus-4-1"], false),
+            ("gpt-6.1-sol", &["gpt-6.1-sol", "claude-opus-4-1"], true),
             (
                 "claude-opus-4-1",
                 &["claude-opus-4-1", "gpt-6.1-sol"],
                 false,
             ),
-            ("gpt-6.1-sol", &["claude-opus-4-1", "gpt-6.1-sol"], false),
+            ("gpt-6.1-sol", &["claude-opus-4-1", "gpt-6.1-sol"], true),
             ("claude-opus-4-1", &["claude-opus-4-1"], false),
             ("gpt-6.1-sol", &[], true),
         ];

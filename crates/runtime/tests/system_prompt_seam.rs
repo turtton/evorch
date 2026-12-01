@@ -38,7 +38,7 @@ fn catalog_builder() -> SystemPromptCatalogBuilder {
     for family in [
         "claude",
         "openai-reasoning",
-        "gpt5",
+        "gpt",
         "gemini",
         "kimi",
         "generic",
@@ -293,7 +293,7 @@ async fn system_message_is_assembled_once_and_byte_stable_across_turns() {
     }
 }
 
-// Given: Reviewer × family-gpt5 の role×family 層を持つカタログと gpt-6.1-sol 選択の対話 run
+// Given: Reviewer × family-gpt の role×family 層を持つカタログと gpt-6.1-sol 選択の対話 run
 // When: send_message で再開し 2 ターン目まで実行する
 // Then: System メッセージに層が 1 回だけ ModelFamily の直後に入り、
 //       すべての complete 呼び出しで先頭の System メッセージがバイト一致する (Stable Prefix)
@@ -303,8 +303,8 @@ async fn reviewer_role_family_layer_is_byte_stable_across_turns() {
     let catalog = catalog_builder()
         .role_family_section(
             Role::Reviewer,
-            "family-gpt5",
-            "role-reviewer-gpt5",
+            "family-gpt",
+            "role-reviewer-gpt",
             ROLE_FAMILY_MARK,
         )
         .build()
@@ -331,7 +331,7 @@ async fn reviewer_role_family_layer_is_byte_stable_across_turns() {
     let system = text_of_role(&observed[0], MessageRole::System).expect("System がある");
     assert_eq!(system.matches(ROLE_FAMILY_MARK).count(), 1);
     assert!(
-        system.find("GPT5").expect("family 本文がある") < system.find(ROLE_FAMILY_MARK).unwrap(),
+        system.find("GPT").expect("family 本文がある") < system.find(ROLE_FAMILY_MARK).unwrap(),
         "role×family 層は family の直後に入る"
     );
     for call in &observed {
@@ -342,28 +342,28 @@ async fn reviewer_role_family_layer_is_byte_stable_across_turns() {
     }
 }
 
-// Given: Reviewer × family-gpt5 の層を持つカタログと、モデルチェーンの構成違い 5 種
+// Given: Reviewer × family-gpt の層を持つカタログと、モデルチェーンの構成違い 5 種
 // When: 各構成で Reviewer (カテゴリなし) を 1 ターン実行し、送信された System を見る
-// Then: チェーン全員が GPT-5 以降のときだけ層が入る (混在・単一 Claude には入らない)
+// Then: 選択されたモデルが GPT-5 以降のときだけ層が入る
 #[tokio::test]
-async fn reviewer_role_family_layer_requires_every_chain_member_to_be_gpt() {
+async fn reviewer_role_family_layer_follows_the_selected_model() {
     let cases: [(&str, &[&str], bool); 5] = [
         ("gpt-6.1-sol", &["gpt-6.1-sol", "gpt-5"], true),
-        ("gpt-6.1-sol", &["gpt-6.1-sol", "claude-opus-4-1"], false),
+        ("gpt-6.1-sol", &["gpt-6.1-sol", "claude-opus-4-1"], true),
         (
             "claude-opus-4-1",
             &["claude-opus-4-1", "gpt-6.1-sol"],
             false,
         ),
-        ("gpt-6.1-sol", &["claude-opus-4-1", "gpt-6.1-sol"], false),
+        ("gpt-6.1-sol", &["claude-opus-4-1", "gpt-6.1-sol"], true),
         ("claude-opus-4-1", &["claude-opus-4-1"], false),
     ];
     for (selected, chain, expected) in cases {
         let catalog = catalog_builder()
             .role_family_section(
                 Role::Reviewer,
-                "family-gpt5",
-                "role-reviewer-gpt5",
+                "family-gpt",
+                "role-reviewer-gpt",
                 ROLE_FAMILY_MARK,
             )
             .build()

@@ -178,3 +178,5 @@ pub fn compiled_standard_tool_catalog() -> Vec<providers::ToolSpec> {
         })
         .collect()
 }
+#[doc(hidden)]
+pub use prompt::model_preset::{FrozenModelSystem, InitialPromptSelection, ModelPresetSource};

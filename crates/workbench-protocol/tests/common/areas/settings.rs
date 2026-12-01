@@ -133,13 +133,16 @@ pub fn feature_settings() -> FeatureSettingsView {
 
 fn binding_value() -> BindingValue {
     BindingValue {
+        family_presets: Default::default(),
         review_models: Vec::new(),
         models: vec![
             ChainEntry {
+                preset: None,
                 route: "fast".into(),
                 reasoning_effort: Some("high".into()),
             },
             ChainEntry {
+                preset: None,
                 route: "slow".into(),
                 reasoning_effort: None,
             },

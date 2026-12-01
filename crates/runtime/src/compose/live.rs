@@ -49,6 +49,16 @@ impl SwitchableModel {
 
 #[async_trait]
 impl AgentModel for SwitchableModel {
+    fn initial_prompt_selection(
+        &self,
+        invocation: &AgentInvocationContext,
+        role: Role,
+        requires_tools: bool,
+    ) -> Result<Option<crate::InitialPromptSelection>, RuntimeError> {
+        self.current()
+            .initial_prompt_selection(invocation, role, requires_tools)
+    }
+
     fn recovery_snapshot(&self) -> Option<crate::RecoveryModelSnapshot> {
         let current = self.current();
         let snapshot =

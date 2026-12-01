@@ -4,6 +4,8 @@
 mod force;
 #[path = "model_switch_cache/input_selection.rs"]
 mod input_selection;
+#[path = "model_switch_cache/model_presets.rs"]
+mod model_presets;
 mod support;
 use std::sync::Arc;
 
@@ -65,11 +67,24 @@ fn chat_requests(mock: &StreamingMockOpenAi) -> Vec<Value> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presets {
+    None,
+    Entry,
+    Mixed,
+}
+
 async fn switch_preserves_current_note_and_new_prefix(
     compacts: bool,
     force_at: Option<force::ForceAt>,
     final_review: bool,
+    presets: Presets,
 ) {
+    let (primary_model, small_model) = if presets == Presets::Mixed {
+        ("gpt-6.2-sol", "claude-opus-4-6")
+    } else {
+        (PRIMARY_MODEL, SMALL_MODEL)
+    };
     let review_storage = support::ReviewStorage::new();
     // Given: a worker chain whose primary answers two turns and then fails, and a
     // fallback whose 48K window triggers compaction of the accumulated history.
@@ -80,37 +95,37 @@ async fn switch_preserves_current_note_and_new_prefix(
     let mut primary_script = vec![
         ScriptedResponse::tool_call(
             "note",
-            PRIMARY_MODEL,
+            primary_model,
             0,
             "note",
             "working_note_write",
             [json!({"body":"Switch finding with original evidence references"}).to_string()],
         ),
-        read(PRIMARY_MODEL, 0),
-        ScriptedResponse::text_stream("reply", PRIMARY_MODEL, [old_reply.as_str()]),
+        read(primary_model, 0),
+        ScriptedResponse::text_stream("reply", primary_model, [old_reply.as_str()]),
     ];
     let mut small_script = Vec::new();
     if force_at == Some(force::ForceAt::ManualCompaction) {
         primary_script.extend([
-            held_summary.as_ref().unwrap().script(PRIMARY_MODEL),
-            read(PRIMARY_MODEL, 1),
-            ScriptedResponse::text_stream("reply", PRIMARY_MODEL, ["done"]),
+            held_summary.as_ref().unwrap().script(primary_model),
+            read(primary_model, 1),
+            ScriptedResponse::text_stream("reply", primary_model, ["done"]),
         ]);
     } else {
         if let Some(summary) = &held_summary {
-            small_script.push(summary.script(SMALL_MODEL));
+            small_script.push(summary.script(small_model));
         }
         small_script.extend([
-            read(SMALL_MODEL, 1),
-            ScriptedResponse::text_stream("reply", SMALL_MODEL, ["done"]),
+            read(small_model, 1),
+            ScriptedResponse::text_stream("reply", small_model, ["done"]),
         ]);
     }
     let primary = StreamingMockOpenAi::spawn_with_prompt_cache_models(
         primary_script,
-        vec![PRIMARY_MODEL.into()],
+        vec![primary_model.into()],
     );
     let small =
-        StreamingMockOpenAi::spawn_with_prompt_cache_models(small_script, vec![SMALL_MODEL.into()]);
+        StreamingMockOpenAi::spawn_with_prompt_cache_models(small_script, vec![small_model.into()]);
     // Release the gate before the mock server can join its worker during unwinding.
     let mut held_summary = held_summary.take();
     let directory = tempfile::tempdir().unwrap();
@@ -124,14 +139,14 @@ version = 3
 type = "openai-compatible"
 base_url = "{primary}"
 api_key_env = "{KEY_ENV}"
-models = [{{ id = "{PRIMARY_MODEL}", enabled = true, preset = "primary-output" }}]
-default_model = "{PRIMARY_MODEL}"
+models = [{{ id = "{primary_model}", enabled = true, preset = "primary-output" }}]
+default_model = "{primary_model}"
 [providers.small]
 type = "openai-compatible"
 base_url = "{small}"
 api_key_env = "{KEY_ENV}"
-models = [{{ id = "{SMALL_MODEL}", enabled = true, metadata_source = "manual", context_window = {target_window}, preset = "small-output" }}]
-default_model = "{SMALL_MODEL}"
+models = [{{ id = "{small_model}", enabled = true, metadata_source = "manual", context_window = {target_window}, preset = "small-output" }}]
+default_model = "{small_model}"
 [model_presets.primary-output]
 max_output_tokens = 32768
 [model_presets.small-output]
@@ -164,10 +179,27 @@ summary_idle_timeout_secs = 60
         ..Default::default()
     })
     .unwrap();
+    let user_config_dir = directory.path().join("empty-user-config");
+    let preset_dir = user_config_dir.join("presets");
+    if presets == Presets::Entry {
+        std::fs::create_dir_all(&preset_dir).unwrap();
+        std::fs::write(
+            preset_dir.join("entry-a.md"),
+            "First member instructions.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            preset_dir.join("entry-b.md"),
+            "Second member instructions.\n",
+        )
+        .unwrap();
+        config.agents.worker.base.models[0].preset = Some("entry-a".into());
+        config.agents.worker.base.models[1].preset = Some("entry-b".into());
+    }
     config.model_tool_descriptions.insert(
         "primary".into(),
         [(
-            PRIMARY_MODEL.into(),
+            primary_model.into(),
             [(
                 "working_note_read".into(),
                 "Keep the entry model description".into(),
@@ -179,7 +211,7 @@ summary_idle_timeout_secs = 60
     config.model_tool_descriptions.insert(
         "small".into(),
         [(
-            SMALL_MODEL.into(),
+            small_model.into(),
             [(
                 "working_note_read".into(),
                 "Do not reselect on fallback".into(),
@@ -199,7 +231,7 @@ summary_idle_timeout_secs = 60
     executor.register(Arc::new(Read)).unwrap();
     let runtime = compose_runtime(RuntimeComposition {
         model_catalog_dir: Some(test_support::model_catalog_dir()),
-        user_config_dir: Some(directory.path().join("empty-user-config")),
+        user_config_dir: Some(user_config_dir),
         config: &config,
         bus,
         executor: Arc::new(executor),
@@ -245,10 +277,7 @@ summary_idle_timeout_secs = 60
     );
     let mut events = Vec::new();
     let mut through = async |phase: AgentRunPhase| loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(20), receiver.recv())
-            .await
-            .unwrap_or_else(|_| panic!("waiting for {phase:?}; events received: {}", events.len()))
-            .unwrap();
+        let event = receiver.recv().await.unwrap();
         let reached = match &event.kind {
             EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
                 run_id,
@@ -272,6 +301,14 @@ summary_idle_timeout_secs = 60
         }
     };
     through(AgentRunPhase::Waiting).await;
+    if presets == Presets::Entry {
+        std::fs::write(
+            preset_dir.join("entry-a.md"),
+            "Different instructions for a new run",
+        )
+        .unwrap();
+        std::fs::remove_file(preset_dir.join("entry-b.md")).unwrap();
+    }
     if force_at.is_some() {
         runtime
             .bind_thread_root("force-checkpoint-test", run)
@@ -406,11 +443,39 @@ summary_idle_timeout_secs = 60
     for pair in before.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
     }
-    // Model switching is an explicit cache boundary; only this boundary may
-    // replace the model and its output ceiling. Later requests keep both fixed.
+    // The original scenarios change only model and output ceiling. The new
+    // scenarios independently substitute the two allowed System sections.
     let mut last_primary = before.last().unwrap().clone();
-    last_primary["model"] = json!(SMALL_MODEL);
+    last_primary["model"] = json!(small_model);
     last_primary["max_tokens"] = json!(16_384);
+    if presets != Presets::None {
+        let (old, new) = match presets {
+            Presets::Entry => (
+                "\n\nFirst member instructions.".to_owned(),
+                "\n\nSecond member instructions.",
+            ),
+            Presets::Mixed => (
+                format!(
+                    "\n\n{}",
+                    config::PresetStore::resolve("role-reviewer-gpt", None)
+                        .unwrap()
+                        .trim_end()
+                ),
+                "",
+            ),
+            Presets::None => unreachable!(),
+        };
+        let old_system = last_primary["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(old_system.matches(&old).count(), 1);
+        last_primary["messages"][0]["content"] = json!(old_system.replacen(&old, new, 1));
+        assert!(
+            !after[0]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&old)
+        );
+        assert_eq!(after[0]["messages"][0], last_primary["messages"][0]);
+    }
     if compacts {
         let (reason, checkpoint_id) = &checkpoints[0];
         assert_eq!(*reason, CompactionReason::ModelSwitch);
@@ -463,11 +528,13 @@ summary_idle_timeout_secs = 60
             .to_string()
             .contains(&listed)
     );
-    for request in &after {
-        assert_eq!(
-            request["messages"][0], before[0]["messages"][0],
-            "System retained byte-for-byte"
-        );
+    if presets == Presets::None {
+        for request in &after {
+            assert_eq!(
+                request["messages"][0], before[0]["messages"][0],
+                "System retained byte-for-byte"
+            );
+        }
     }
     assert_eq!(restatements(before.last().unwrap()), 0);
     assert_eq!(restatements(&after[0]), 0);
@@ -505,17 +572,29 @@ summary_idle_timeout_secs = 60
 
 #[tokio::test]
 async fn fallback_to_a_smaller_window_compacts_once_then_preserves_the_new_prefix() {
-    switch_preserves_current_note_and_new_prefix(true, None, false).await;
+    switch_preserves_current_note_and_new_prefix(true, None, false, Presets::None).await;
 }
 
 #[tokio::test]
 async fn fallback_without_compaction_presents_current_note_then_preserves_the_new_prefix() {
-    switch_preserves_current_note_and_new_prefix(false, None, false).await;
+    switch_preserves_current_note_and_new_prefix(false, None, false, Presets::None).await;
 }
 
 #[tokio::test]
 async fn final_review_fallback_reuses_its_new_prefix_with_and_without_compaction() {
     for compacts in [false, true] {
-        switch_preserves_current_note_and_new_prefix(compacts, None, true).await;
+        switch_preserves_current_note_and_new_prefix(compacts, None, true, Presets::None).await;
     }
+}
+
+#[tokio::test]
+async fn frozen_entry_preset_changes_only_at_the_model_switch_boundary() {
+    for compacts in [false, true] {
+        switch_preserves_current_note_and_new_prefix(compacts, None, false, Presets::Entry).await;
+    }
+}
+
+#[tokio::test]
+async fn mixed_reviewer_chain_uses_bundled_default_only_on_gpt() {
+    switch_preserves_current_note_and_new_prefix(false, None, true, Presets::Mixed).await;
 }

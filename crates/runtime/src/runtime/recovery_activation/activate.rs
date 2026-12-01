@@ -359,6 +359,12 @@ impl AgentRuntime {
                     run_id: id.to_string(),
                     category: candidate.entry.config.category.clone(),
                     review_basis: candidate.entry.config.review_basis.clone(),
+                    model_system_destination: source
+                        .record
+                        .recipe
+                        .descriptor
+                        .as_ref()
+                        .and_then(RunRestoreDescriptor::prepared_prompt_member),
                     model_preference: source
                         .record
                         .recipe

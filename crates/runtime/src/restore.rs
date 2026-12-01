@@ -32,6 +32,7 @@ pub struct InputSelectionTransition {
 }
 
 pub(crate) struct RestoredState {
+    pub(crate) model_system: Option<crate::FrozenModelSystem>,
     pub(crate) archive_cache_diagnostic: Option<crate::quiesce::ArchiveCacheDiagnostic>,
     pub(crate) input_selection_transition: Option<InputSelectionTransition>,
     pub(crate) recovery_waits: Vec<crate::quiesce::DurableWait>,
@@ -101,6 +102,11 @@ impl RestoredState {
         }
         let descriptor: RunRestoreDescriptor =
             serde_json::from_str(&record.config_json).map_err(|error| fail(error.to_string()))?;
+        if let Some(snapshot) = &descriptor.model_system {
+            snapshot
+                .validate(&messages)
+                .map_err(|error| fail(error.into()))?;
+        }
         if let Some(snapshot) = &descriptor.tool_descriptions {
             snapshot
                 .validate()
@@ -133,6 +139,7 @@ impl RestoredState {
                         .any(|block| matches!(block, providers::ContentBlock::ToolUse { .. }))
             });
         Ok(Self {
+            model_system: descriptor.model_system,
             archive_cache_diagnostic: None,
             input_selection_transition: descriptor.input_selection_transition,
             recovery_waits: descriptor.recovery_waits,
@@ -196,6 +203,12 @@ pub struct InterruptedToolCall {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRestoreDescriptor {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::prompt::model_preset::deserialize_present"
+    )]
+    pub model_system: Option<crate::FrozenModelSystem>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -306,6 +319,12 @@ pub struct RunRestoreDescriptor {
 }
 
 impl RunRestoreDescriptor {
+    pub(crate) fn prepared_prompt_member(&self) -> Option<routing::MemberKey> {
+        self.model_system
+            .as_ref()
+            .and_then(crate::FrozenModelSystem::prepared_member)
+    }
+
     pub(crate) fn has_uncertain_effects(&self) -> bool {
         self.interrupted_tool_calls
             .iter()
@@ -573,6 +592,11 @@ fn write_snapshot_with_context(
         .responses_replay
         .validate(&context.messages, context.checkpoints())
         .map_err(SnapshotError::Replay)?;
+    if let Some(system) = &context.model_system {
+        system
+            .validate(&context.messages)
+            .map_err(|error| SnapshotError::Replay(error.into()))?;
+    }
     if end > context.messages.len() {
         return Err(SnapshotError::Replay("saved end outside history".into()));
     }
@@ -690,6 +714,7 @@ fn write_snapshot_with_context(
         &context.provenance.shutdown_dispatch_joins,
     );
     let descriptor = RunRestoreDescriptor {
+        model_system: context.model_system.clone(),
         recovery_waits: if terminal_phase == "Checkpoint" && end == context.messages.len() {
             state.recovery_waits.clone()
         } else {

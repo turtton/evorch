@@ -14,6 +14,7 @@ async fn fast_model_routes_base_id_and_preserves_tools() {
     model
         .complete(
             &AgentInvocationContext {
+                model_system_destination: None,
                 review_basis: None,
                 btw: None,
                 attempts: None,
@@ -46,6 +47,7 @@ async fn fast_explicit_preference_strips_marker() {
     model
         .complete(
             &AgentInvocationContext {
+                model_system_destination: None,
                 review_basis: None,
                 btw: None,
                 attempts: None,

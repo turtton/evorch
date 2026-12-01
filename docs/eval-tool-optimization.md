@@ -156,7 +156,7 @@ read = "fast の経路にだけ使う説明文"
 
 ## 5. プロンプトのモデル別の差分
 
-評価で差し替えられるのは、**role binding の appendix preset だけ**である。
+評価では、role/category の共通 appendix と、選択モデルにだけ届く preset を差し替えられる。
 
 - appendix preset は、`<user-config-dir>/presets/<名前>.md` に置き、binding の `preset = "<名前>"` で参照する（`[agents.worker] preset = "..."`、category にも書ける。`role_profile` を使うなら `role_profiles.<名前>.agents...`）。
 - baseline 用と candidate 用に、**別の名前の preset** を用意する。既存の preset を書き換えない（baseline にも変更が混ざる）。評価の開始時に preset の内容の hash を固定し、承認の後に変わっていたら実行しない。
@@ -179,9 +179,17 @@ read = "fast の経路にだけ使う説明文"
   preset = "worker-appendix-v2"
   ```
 
-- `family-*`（`family-claude`、`family-gpt5` など）と、`role-<role>-<family>` は、family 単位で、共有の presets ディレクトリから解決される。overlay では差し替えられない。モデルごとの system 全文の差し替えは対象外である。
-- system のプロンプトは run の開始時に決まり、新しい cache 境界は作らない。
-- binding の `preset` は、model ではなく role と category に付く。モデルごとに別の appendix を使うには、そのモデルを割り当てた構成（common や role_profile）の中で、その role の preset を指定する。
+- モデル専用の指示は `models = [{ route = "eval-target", preset = "worker-gpt" }]` または `family_presets = { gpt = "worker-gpt" }` で設定する。優先順は選択 entry → 当該 binding の系統指定 → 同梱既定 → なし。指示は一つだけ選び、共通 `preset` は別に維持する。entry は route 内の全候補に適用し、category が `models` を継承すると entry の指定も届く。`family_presets` は category に継承されない。
+- 系統キーは `claude`、`openai-reasoning`、`gpt`（GPT-5 以降、`gpt-6.2-sol` を含む）、`gemini`、`kimi`、`generic`。route 名ではなく実 model ID で判定する。`family-*` の基礎文とモデル用 preset は別枠で、System 全文の置換はできない。`providers.*.models[].preset` は出力設定のまま。
+- `worker.review_models` と Worker category の `review_models` の entry preset は最終 Reviewer に届く。共通 appendix と系統指定は Reviewer base から取り、Worker 自身の指示には影響しない。
+- 開始時に予備候補・全系統の本文を固定し、評価の digest に予備用を含む参照本文を含める。preset だけの変更はモデル設定差と区別する。fallback の最初のリクエストでだけ、固定済みの family 基礎文とモデル用 preset を選び直す。ツール説明とその順序、開始時の系統に由来するツール追記、compaction 方針文は変わらない。手動の次回モデル変更（E1）も System を変えない。
+
+### Reviewer の移行
+
+- GPT だけの Reviewer で `preset = "reviewer-must-v2"` を使う場合は、設定を変えなくても同梱既定＋共通 preset が従来どおり届く。`presets/role-reviewer-gpt5.md` で同梱既定を上書きしていた場合は、`role-reviewer-gpt.md` に改名が必要。`family-gpt5.md` の上書きも `family-gpt.md` に改名する。
+- 混成 Reviewer（例: `gpt-sol` → `claude-opus`）では、以前は同梱層がどちらにも付かなかった。新方式では GPT にだけ付き、Opus への fallback で消える。どちらにも共通指示は届く。
+- 独自指示を GPT にだけ届けるなら、共通 `preset` から `family_presets = { gpt = "reviewer-must-v2" }` に移す。この設定は同梱既定を置換する。両方を GPT にだけ届けたい場合は、必要な内容を一つの独自 preset にまとめる。route 限定の entry preset は、その列を継承する category にも届く。
+- drop-in や profile も含めて新 build で strict 検証し、新規 run の Inspector と初回・fallback を確認してから切り替える。旧 build に新設定を reload しない。旧保存 run に固定表がなければ、選び直さず保存済み System で継続する。
 
 ## 6. 費用を見積もり、budget を絞る
 
