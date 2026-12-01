@@ -1500,6 +1500,7 @@ impl LoopState {
                         self.ledger_meta_completed(&name, &id, &dispatch);
                         let error_class = self.record_tool_outcome(&name, &dispatch.result, None);
                         if let Some(input) = progress_input
+                            && self.interrupted().is_none()
                             && self.observe_progress(&name, &input, &dispatch.result)
                             && stalled.is_none()
                         {
@@ -1678,6 +1679,13 @@ impl LoopState {
                     return false;
                 }
                 if self.stop_for_run_js_unconfirmed() {
+                    return false;
+                }
+                // A parked wait records an error to close the batch on Stop or
+                // Cancel. That error must not replace the accepted interrupt
+                // with a stall or budget failure after the results are saved.
+                if let Some(kind) = self.interrupted() {
+                    self.finish_interrupted(kind);
                     return false;
                 }
                 if let Some((id, name, input, error)) = stalled {

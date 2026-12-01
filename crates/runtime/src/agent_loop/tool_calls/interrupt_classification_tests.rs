@@ -121,6 +121,31 @@ impl tools::Tool for Read {
 
 #[tokio::test]
 async fn stop_at_parked_wait_preserves_the_completed_read_in_terminal_snapshot() {
+    assert_stopped_snapshot_after_parked_wait(
+        crate::budget_tracker::BudgetSettings::default(),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stop_at_parked_wait_takes_precedence_over_stall_limit() {
+    // This limit would reject even the first non-progress-reporting read;
+    // exercise the distinct, post-result threshold of wait alone.
+    assert_stopped_snapshot_after_parked_wait(
+        crate::budget_tracker::BudgetSettings {
+            max_identical_tool_call_repeats: 1,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+}
+
+async fn assert_stopped_snapshot_after_parked_wait(
+    budget: crate::budget_tracker::BudgetSettings,
+    includes_read: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     let config = storage::StorageConfig {
         db_path: dir.path().join("stop-at-wait.db"),
@@ -140,24 +165,29 @@ async fn stop_at_parked_wait_preserves_the_completed_read_in_terminal_snapshot()
     let parent = runtime.delegate_background(
         Role::Orchestrator,
         "tool batch".into(),
-        RunConfig::default(),
+        RunConfig {
+            budget,
+            ..Default::default()
+        },
     );
     // Both runs are registered before this current-thread test yields to them.
     let child = runtime
         .delegate_background_as_child(parent, Role::Worker, "wait target", RunConfig::default())
         .unwrap();
-    *model.batch.lock().unwrap() = Some(vec![
-        ContentBlock::ToolUse {
+    let mut batch = Vec::new();
+    if includes_read {
+        batch.push(ContentBlock::ToolUse {
             id: "completed-read".into(),
             name: "read".into(),
             input: json!({}),
-        },
-        ContentBlock::ToolUse {
-            id: "pending-wait".into(),
-            name: "wait".into(),
-            input: json!({"run_id":child.to_string()}),
-        },
-    ]);
+        });
+    }
+    batch.push(ContentBlock::ToolUse {
+        id: "pending-wait".into(),
+        name: "wait".into(),
+        input: json!({"run_id":child.to_string()}),
+    });
+    *model.batch.lock().unwrap() = Some(batch);
 
     let parent_id = parent.to_string();
     let incarnation = runtime
@@ -178,7 +208,7 @@ async fn stop_at_parked_wait_preserves_the_completed_read_in_terminal_snapshot()
                 break;
             }
         }
-        // Wait is already active, so the preceding read has been presented.
+        // Request quiesce only after the wait (and any preceding read) has started.
         runtime.request_quiesce();
         while !runtime.shared.quiesce.acknowledged(parent, &incarnation) {
             assert!(
@@ -224,9 +254,15 @@ async fn stop_at_parked_wait_preserves_the_completed_read_in_terminal_snapshot()
             })
     };
     assert!(
-        record.terminal_phase == "Stopped" && has_result("completed-read", false),
-        "the stopped snapshot lost the completed read"
+        record.terminal_phase == "Stopped",
+        "the snapshot must be Stopped"
     );
+    if includes_read {
+        assert!(
+            has_result("completed-read", false),
+            "the stopped snapshot lost the completed read"
+        );
+    }
     assert!(
         has_result("pending-wait", true),
         "the stopped snapshot must close the batch with a wait error"
