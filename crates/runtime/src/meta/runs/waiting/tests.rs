@@ -166,6 +166,55 @@ fn wait_schema_and_argument_validation_agree() {
     }
 }
 
+// Given: the provider-facing wait schema, whose run_id / run_ids are not exclusive
+// When: none, either or both targets are given
+// Then: the schema accepts each, states the union contract, and runtime normalization still
+// merges to a deduplicated set and rejects more than 8 unique targets
+#[test]
+fn wait_schema_expresses_the_run_id_run_ids_union() {
+    let schema = crate::meta::tool_spec("wait").input_schema;
+    for combinator in ["oneOf", "anyOf", "allOf", "not"] {
+        assert!(schema.get(combinator).is_none(), "top-level {combinator}");
+    }
+    assert!(schema["required"].as_array().is_none_or(Vec::is_empty));
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for input in [
+        json!({}),
+        json!({"run_id":"run-1"}),
+        json!({"run_ids":["run-1","run-2"]}),
+        json!({"run_id":"run-1","run_ids":["run-2","run-3"]}),
+    ] {
+        assert!(validator.is_valid(&input), "schema rejected {input}");
+    }
+    for property in ["run_id", "run_ids"] {
+        let description = schema["properties"][property]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            description.contains("union") && description.contains("at most 8"),
+            "{property}: {description}"
+        );
+    }
+    assert!(
+        crate::meta::tool_spec("wait")
+            .description
+            .contains("union (deduplicated, at most 8)")
+    );
+
+    let mut both = json!({"run_id":"run-1","run_ids":["run-1","run-2"]});
+    drop_ignored_arguments("wait", &mut both).unwrap();
+    assert_eq!(both, json!({"run_ids":["run-1","run-2"]}));
+    assert!(validator.is_valid(&both));
+
+    let eight = (2..=9).map(|n| format!("run-{n}")).collect::<Vec<_>>();
+    let mut too_many = json!({"run_id":"run-1","run_ids":eight});
+    assert!(drop_ignored_arguments("wait", &mut too_many).is_err());
+    assert!(durable_contract(&json!({"run_id":"run-1","run_ids":eight})).is_err());
+    let mut at_limit = json!({"run_id":"run-1","run_ids":&eight[..7]});
+    drop_ignored_arguments("wait", &mut at_limit).unwrap();
+    assert_eq!(at_limit["run_ids"].as_array().unwrap().len(), 8);
+}
+
 #[test]
 fn durable_contract_rejects_schema_invalid_normalized_wait_input() {
     let input = json!({"run_id":"run-2","run_ids":["run-3"],"mode":null});
