@@ -337,6 +337,7 @@ pub(super) async fn request_successor(socket: &Path) -> WorkbenchClient {
         &admin.targets().await.unwrap(),
         &target,
         AdminId::new("pending-child-restart").unwrap(),
+        false,
     )
     .unwrap();
     admin

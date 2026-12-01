@@ -218,6 +218,7 @@ fn a_refused_command_says_it_is_stale_and_reads_the_thread_again() {
             outcome_unknown: false,
             code: Some(ErrorCode::StaleRevision),
             retry: None,
+            restart_refusal: None,
         })),
     );
     screen
@@ -289,6 +290,7 @@ fn a_lost_reply_is_checked_by_operation_id_and_never_shown_as_done() {
             outcome_unknown: true,
             code: None,
             retry: None,
+            restart_refusal: None,
         })),
     );
     screen.get_by_label(UNKNOWN);
@@ -308,6 +310,7 @@ fn a_lost_reply_is_checked_by_operation_id_and_never_shown_as_done() {
             outcome_unknown: false,
             code: Some(ErrorCode::NotFound),
             retry: None,
+            restart_refusal: None,
         })),
     );
     screen.get_by_label(UNKNOWN);

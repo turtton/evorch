@@ -198,6 +198,9 @@ impl WorkbenchBackend for Facade {
                             active_producers: 0,
                             cancel_reason: None,
                         },
+                        diagnostic: None,
+                        resolving: None,
+                        refusal: None,
                     },
                 )))
             }

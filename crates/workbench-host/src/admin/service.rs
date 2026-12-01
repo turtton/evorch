@@ -744,12 +744,15 @@ impl AdminService {
             .authority()
             .connection()
             .ok_or_else(conflict)?;
-        if matches!(request.query, AdminQuery::Restart(RestartQuery::Status)) {
-            let _ = tx.send(
-                facade
-                    .status(&connection)
-                    .map(|view| self.stamp_management_epoch(view)),
-            );
+        let fast = match &request.query {
+            AdminQuery::Restart(RestartQuery::Status) => Some(facade.status(&connection)),
+            AdminQuery::Restart(RestartQuery::StatusFor { operation_id }) => {
+                Some(facade.status_for(&connection, operation_id))
+            }
+            _ => None,
+        };
+        if let Some(view) = fast {
+            let _ = tx.send(view.map(|view| self.stamp_management_epoch(view)));
             return Ok(rx);
         }
         let slot = self

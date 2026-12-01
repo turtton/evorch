@@ -116,6 +116,7 @@ async fn binding(conn: &mut Conn, operation: &str) -> RestartBinding {
         expected_core_epoch: targets.core_epoch,
         target_revision: targets.revision,
         operation_id: id(operation),
+        interrupt_on_timeout: false,
     }
 }
 
@@ -177,6 +178,7 @@ async fn installed_restart_is_published_and_unauthenticated_changes_never_reach_
         expected_core_epoch: core.host.admin.epoch(),
         target_revision: Revision(1),
         operation_id: id("published"),
+        interrupt_on_timeout: false,
     };
     let request = command(
         "published",

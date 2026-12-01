@@ -5,10 +5,12 @@ use crate::{
     wire::{InstanceEpoch, Revision},
 };
 use serde::{Deserialize, Serialize};
+mod diagnostic;
 mod legacy;
 /// Starts the refusal text of a restart target whose workbench protocol differs
 /// from the running core's; clients show that text as it is.
 pub const PROTOCOL_MISMATCH_PREFIX: &str = "Workbench protocol mismatch:";
+pub use diagnostic::*;
 pub use legacy::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +19,10 @@ pub struct RestartBinding {
     pub expected_core_epoch: InstanceEpoch,
     pub target_revision: Revision,
     pub operation_id: AdminId,
+    /// After the original natural wait, wait at most 30 seconds more and try to
+    /// interrupt what still holds the restart up. Part of the conditions the
+    /// request is admitted under: another request joins only with the same value.
+    pub interrupt_on_timeout: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,13 +101,17 @@ impl RestartCommand {
 pub enum RestartQuery {
     Targets,
     Status,
+    /// The same core status, with evidence restricted to this operation.
+    StatusFor {
+        operation_id: AdminId,
+    },
     ShellBlockers,
 }
 impl RestartQuery {
     pub fn action(&self) -> AdminAction {
         match self {
             Self::Targets => AdminAction::Targets,
-            Self::Status | Self::ShellBlockers => AdminAction::Status,
+            Self::Status | Self::StatusFor { .. } | Self::ShellBlockers => AdminAction::Status,
         }
     }
 }
@@ -127,6 +137,15 @@ pub struct RestartManagementStatus {
     pub audit: AdminAuditDiagnostics,
     pub core_epoch: InstanceEpoch,
     pub status: RestartStatus,
+    /// What holds the current attempt up, or why the last one ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<RestartDiagnostic>,
+    /// An admitted command target being resolved, before a restart attempt exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolving: Option<RestartResolution>,
+    /// An operation that failed before a restart ID could be allocated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<RestartPreAttemptRefusal>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -144,7 +163,12 @@ impl RestartReply {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::Targets(t) => items(&t.targets)?,
-            Self::Status(s) => s.status.validate()?,
+            Self::Status(s) => {
+                s.status.validate()?;
+                if let Some(diagnostic) = &s.diagnostic {
+                    diagnostic.validate()?;
+                }
+            }
             Self::ShellBlockers(s) => {
                 items(&s.blockers)?;
                 if s.total.get().checked_sub(s.blockers.len() as u64) != Some(s.omitted.get()) {

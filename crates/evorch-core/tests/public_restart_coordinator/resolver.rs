@@ -7,14 +7,17 @@ use tokio::{
 };
 use workbench_host::admin::AdminFacade;
 use workbench_protocol::{
-    errors::{ErrorCode, RetryAdvice},
-    namespaces::lifecycle::{AdminOutcome, LifecycleReply, restart::RestartReply},
+    errors::{ErrorCode, ErrorDetails, RetryAdvice},
+    namespaces::lifecycle::{
+        AdminOutcome, LifecycleQuery, LifecycleReply,
+        restart::{RestartPreAttemptRefusal, RestartQuery, RestartRefusalReason, RestartReply},
+    },
     wire::Revision,
 };
 #[path = "../../src/restart/tests/finalization/guard_lost.rs"]
 mod guard_lost;
 
-struct Build {
+pub(super) struct Build {
     started: BufReader<Receiver>,
     release: Sender,
     marker: PathBuf,
@@ -62,7 +65,7 @@ impl Build {
             marker,
         }
     }
-    fn valid(f: &Fixture) -> Self {
+    pub(super) fn valid(f: &Fixture) -> Self {
         Self::install(f, &format!("printf '%s\\n' '{}'", f.root().display()))
     }
     fn count(&self) -> usize {
@@ -72,14 +75,14 @@ impl Build {
             Err(e) => panic!("{e}"),
         }
     }
-    async fn started(&mut self) -> Vec<rustix::process::Pid> {
+    pub(super) async fn started(&mut self) -> Vec<rustix::process::Pid> {
         let mut line = String::new();
         self.started.read_line(&mut line).await.unwrap();
         line.split_whitespace()
             .map(|pid| rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap())
             .collect()
     }
-    async fn finish(&mut self) {
+    pub(super) async fn finish(&mut self) {
         self.release.write_all(b"ok\n").await.unwrap();
     }
 }
@@ -108,7 +111,7 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     response.await.unwrap().unwrap();
     build.started().await;
     assert!(f.core.busy(), "idle exit must retain the resolver");
-    assert_eq!(f.core.snapshot().resolving_target, Some(id("selected")));
+
     assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
     let LifecycleReply::Restart(RestartReply::Status(status)) =
         f.leaf.status(&f.connection.verified).unwrap()
@@ -117,8 +120,15 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     };
     assert!(
         status.status.restart_id.is_none(),
-        "no pre-admission wire state"
+        "resolving is not a restart phase and has no restart ID"
     );
+    let wire = serde_json::to_string(&status).unwrap();
+    let resolving = status.resolving.unwrap();
+    assert_eq!(resolving.target_id, id("selected"));
+    assert_eq!(resolving.operation_id, id("resolve-audited"));
+    for private in [f.root().to_str().unwrap(), "target.sh", "literal ;"] {
+        assert!(!wire.contains(private), "{wire}");
+    }
     assert!(f.host.runtime.learning_gate().is_open());
     assert!(f.host.restart_producers()[1].is_open());
     let _permit = f
@@ -135,6 +145,22 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     join.binding.operation_id = id("resolve-join");
     result(&f, join).await.unwrap();
     result(&f, request.clone()).await.unwrap();
+    let mut different_policy = request.clone();
+    different_policy.binding.interrupt_on_timeout = true;
+    assert_eq!(
+        result(&f, different_policy.clone()).await.unwrap_err().code,
+        ErrorCode::Conflict,
+        "an operation ID cannot be reused with another policy"
+    );
+    different_policy.binding.operation_id = id("rival-policy");
+    let conflict = result(&f, different_policy).await.unwrap_err();
+    assert_eq!(
+        conflict.details,
+        Some(ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::ConditionsConflict
+        })
+    );
+    assert_eq!(build.count(), 1);
     let mut other = request;
     other.binding.operation_id = id("rival-target");
     other.binding.target_id = id("other");
@@ -144,7 +170,7 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     f.finalizer.reached.notified().await;
     assert_eq!(build.count(), 1);
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 1);
-    assert!(f.core.snapshot().resolving_target.is_none());
+    assert!(f.core.snapshot().resolving.is_none());
     {
         let checked = f.finalizer.checked.lock().unwrap();
         let target = checked.as_ref().unwrap();
@@ -244,6 +270,41 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
             .unwrap()
             .contains("secret-build-log")
     );
+    for (op, expected) in [
+        (
+            "invalid-output",
+            Some(RestartPreAttemptRefusal {
+                operation_id: id("invalid-output"),
+                reason: RestartRefusalReason::ResolutionOutputInvalid,
+            }),
+        ),
+        ("an-unrelated-operation", None),
+    ] {
+        let query = LifecycleQuery::Restart(RestartQuery::StatusFor {
+            operation_id: id(op),
+        });
+        let query = f
+            .service
+            .authorize_query(f.connection.context.clone(), query)
+            .unwrap();
+        let response = f.service.query(query).unwrap().await.unwrap().unwrap();
+        let wire = serde_json::to_string(&response).unwrap();
+        for private in [
+            "secret-build-log",
+            "literal ;",
+            "/one",
+            "/two",
+            f.root().to_str().unwrap(),
+        ] {
+            assert!(!wire.contains(private), "{wire}");
+        }
+        let LifecycleReply::Restart(RestartReply::Status(status)) = response else {
+            panic!("expected status for {op}");
+        };
+        assert!(status.status.restart_id.is_none());
+        assert!(status.resolving.is_none() && status.diagnostic.is_none());
+        assert_eq!(status.refusal, expected);
+    }
     f.assert_running_untouched();
     assert_eq!(invalid.count(), 1);
     drop(invalid);
@@ -461,7 +522,7 @@ async fn resolver_sigterm_reaps_the_group_before_lifecycle_returns() {
         }
     );
     result.unwrap();
-    assert!(f.core.snapshot().resolving_target.is_none());
+    assert!(f.core.snapshot().resolving.is_none());
     let after = ledger.child_stats();
     assert_eq!(after.registered - before.registered, 1);
     assert_eq!(after.reaped - before.reaped, 1);

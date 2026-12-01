@@ -4,11 +4,21 @@ use runtime::RunId;
 
 use super::{CommandService, HostEvent, NoticeOutcome, RejectKind};
 
-fn stop_rejection(error: &runtime::RuntimeError) -> RejectKind {
+/// A Stop that failed while a restart is being prepared may be half applied, so
+/// the text says neither that nothing changed nor that the run stopped, and does
+/// not suggest sending it again by itself.
+const STOP_UNCONFIRMED: &str = "Stop could not be confirmed while a restart is being prepared. A stop that was already applied remains in effect. Check the target run and the restart status before stopping again.";
+
+fn stop_rejection(error: &runtime::RuntimeError) -> (RejectKind, String) {
     if cfg!(target_os = "linux") && matches!(error, runtime::RuntimeError::RestartBusy) {
-        RejectKind::Busy
+        (RejectKind::StopUnconfirmed, STOP_UNCONFIRMED.to_owned())
     } else {
-        RejectKind::Failed
+        (
+            RejectKind::Failed,
+            format!(
+                "Stop could not be confirmed; any applied stop remains in effect. Retry after resolving: {error}"
+            ),
+        )
     }
 }
 
@@ -34,13 +44,14 @@ impl CommandService {
         };
         match self.stop_for_host(target, runtime::StopScope::SelfOnly) {
             Ok(()) => Vec::new(),
-            Err(error) => vec![HostEvent::ChatRejected {
-                kind: stop_rejection(&error),
-                thread_id,
-                reason: format!(
-                    "Stop could not be confirmed; any applied stop remains in effect. Retry after resolving: {error}"
-                ),
-            }],
+            Err(error) => {
+                let (kind, reason) = stop_rejection(&error);
+                vec![HostEvent::ChatRejected {
+                    kind,
+                    thread_id,
+                    reason,
+                }]
+            }
         }
     }
 
@@ -97,12 +108,11 @@ impl CommandService {
             }
         };
         if let Err(error) = self.stop_for_host(run_id, scope) {
+            let (kind, reason) = stop_rejection(&error);
             return vec![HostEvent::ChatRejected {
-                kind: stop_rejection(&error),
+                kind,
                 thread_id,
-                reason: format!(
-                    "Stop could not be confirmed; any applied stop remains in effect. Retry after resolving: {error}"
-                ),
+                reason,
             }];
         }
         match scope {

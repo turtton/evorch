@@ -506,6 +506,7 @@ impl Fixture {
                 expected_core_epoch: EPOCH,
                 target_revision: targets.revision,
                 operation_id: id(op),
+                interrupt_on_timeout: false,
             },
             confirmed: true,
         }

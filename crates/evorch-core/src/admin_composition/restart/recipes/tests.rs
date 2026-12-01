@@ -418,6 +418,7 @@ impl Fixture {
                 expected_core_epoch: epoch,
                 target_revision: targets.revision,
                 operation_id: AdminId::new("inspection").unwrap(),
+                interrupt_on_timeout: false,
             },
             confirmed: true,
         }));

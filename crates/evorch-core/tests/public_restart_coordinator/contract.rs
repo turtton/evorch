@@ -373,7 +373,8 @@ async fn held_restart_mapping_ack_blocks_sealing_but_not_cancellation() {
 async fn canonical_requests_reuse_one_attempt_and_finalization() {
     let f = Fixture::new().await;
     let hold = f.host.restart_producers()[1].try_enter().unwrap();
-    let request = f.request("leader").await;
+    let mut request = f.request("leader").await;
+    request.binding.interrupt_on_timeout = true;
     result(&f, request.clone()).await.unwrap();
     let before = f.core.snapshot();
     let mut duplicate = request.clone();
@@ -382,6 +383,20 @@ async fn canonical_requests_reuse_one_attempt_and_finalization() {
     let after = f.core.snapshot();
     assert_eq!(before.id, after.id);
     assert_eq!(before.revision, after.revision);
+    let mut different_policy = request.clone();
+    different_policy.binding.interrupt_on_timeout = false;
+    assert_eq!(
+        result(&f, different_policy.clone()).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    different_policy.binding.operation_id = id("different-policy");
+    let conflict = result(&f, different_policy).await.unwrap_err();
+    assert_eq!(
+        conflict.details,
+        Some(workbench_protocol::errors::ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::ConditionsConflict
+        })
+    );
     let mut other = request;
     other.binding.target_id = id("other");
     other.binding.operation_id = id("different-target");

@@ -22,8 +22,10 @@ use workbench_client::{
         resume::{check_started, plan_resume, subscribe_request},
         session::{AdminError, RestartAdmin},
         view::{
-            ReconnectView, describe_blockers, describe_failure, describe_receipt,
-            describe_reconnect, describe_status, describe_targets, phase_name,
+            ReconnectView, describe_blockers, describe_diagnostic, describe_failure,
+            describe_pre_attempt_refusal, describe_receipt, describe_reconnect,
+            describe_resolution, describe_status, describe_targets, diagnostic_of, holds_a_shell,
+            phase_name,
         },
     },
 };
@@ -149,7 +151,11 @@ impl Flow<'_> {
                 target,
                 yes,
                 no_wait,
-            } => self.request(client, target, yes, no_wait).await,
+                interrupt_on_timeout,
+            } => {
+                self.request(client, target, yes, no_wait, interrupt_on_timeout)
+                    .await
+            }
             AdminCommand::Cancel => self.cancel(&client).await,
             AdminCommand::Interrupt { blocker, yes } => {
                 self.interrupt_shell(&client, blocker, yes).await
@@ -193,6 +199,7 @@ impl Flow<'_> {
         target: workbench_client::restart::intent::TargetSelector,
         yes: bool,
         no_wait: bool,
+        interrupt_on_timeout: bool,
     ) -> u8 {
         let admin = RestartAdmin::new(&client);
         if !admin.offers_restart() {
@@ -204,7 +211,7 @@ impl Flow<'_> {
             Err(error) => return self.fail(&error),
         };
         let op = operation_id();
-        let binding = match plan_restart(&targets, &target, op.clone()) {
+        let binding = match plan_restart(&targets, &target, op.clone(), interrupt_on_timeout) {
             Ok(binding) => binding,
             Err(error) => return self.refuse(&error),
         };
@@ -221,6 +228,11 @@ impl Flow<'_> {
             binding.target_revision.get(),
             binding.expected_core_epoch.get()
         ));
+        if binding.interrupt_on_timeout {
+            self.say(
+                "--interrupt-on-timeout: when the wait for safe points ends, it waits at most 30 seconds more and tries to interrupt what is left. A shell, PTY, MCP call or run_js that was already dispatched is not killed; before the state is captured the restart is then cancelled, after that it fails closed",
+            );
+        }
         let proof = match self.confirmed(yes, "Restart the core now? [y/N] ") {
             Ok(proof) => proof,
             Err(code) => return code,
@@ -343,6 +355,26 @@ impl Flow<'_> {
         }
     }
 
+    /// How to interrupt a shell explicitly, offered only while the core lists a
+    /// shell it would accept an interrupt for right now.
+    async fn interrupt_hint(
+        &self,
+        client: &WorkbenchClient,
+        diagnostic: &workbench_protocol::namespaces::lifecycle::restart::RestartDiagnostic,
+    ) -> Option<String> {
+        if diagnostic.reason.is_some() || !holds_a_shell(diagnostic) {
+            return None;
+        }
+        let blockers = RestartAdmin::new(client).shell_blockers().await.ok()?;
+        let first = blockers.blockers.iter().find(|blocker| {
+            blocker.binding.restart_id.as_str() == diagnostic.restart_id.as_str()
+        })?;
+        Some(format!(
+            "interrupt it explicitly with `evorch core restart interrupt --run {}` (asks you to confirm that shell)",
+            first.run
+        ))
+    }
+
     fn interrupted(&mut self, op: &AdminId) -> u8 {
         self.warn(format!(
             "stopped waiting (Ctrl-C). Nothing was cancelled or stopped: operation {} goes on in the core. Read it with `evorch core restart status`",
@@ -447,7 +479,7 @@ impl Flow<'_> {
         let admin = RestartAdmin::new(client);
         let result = async {
             let receipt = admin.operation(op).await?;
-            let status = admin.status().await?;
+            let status = admin.status_for(op).await?;
             Ok::<_, AdminError>((receipt, status))
         }
         .await;
@@ -470,10 +502,14 @@ impl Flow<'_> {
         epoch: InstanceEpoch,
         cursor: &mut Option<EventCursor>,
     ) -> Waited {
+        // Blockers can change without a new projected core lifecycle event.
+        let poll = tokio::time::sleep(std::time::Duration::from_millis(500));
+        tokio::pin!(poll);
         loop {
             let event = tokio::select! {
                 biased;
                 () = &mut self.env.interrupt => return Waited::Interrupted,
+                () = &mut poll => return Waited::Reread,
                 event = subscription.next() => event,
             };
             let Some(event) = event else {
@@ -508,6 +544,9 @@ impl Flow<'_> {
         let mut cursor: Option<EventCursor> = None;
         let mut pending = subscription;
         let mut last_phase = None;
+        let mut last_diagnostic = None;
+        let mut last_resolution = None;
+        let mut last_refusal = None;
         let started_epoch = client.server_hello().instance_epoch;
         loop {
             let mut subscription = match pending.take() {
@@ -561,10 +600,52 @@ impl Flow<'_> {
                                 phase_name(status.status.phase)
                             ));
                         }
+                        let resolution = status.resolving.as_ref().filter(|r| r.operation_id == op);
+                        if resolution != last_resolution.as_ref() {
+                            if let Some(resolution) = resolution {
+                                self.warn(describe_resolution(resolution));
+                            }
+                            last_resolution = resolution.cloned();
+                        }
                         if let Some(found) = found {
                             receipt = found;
                         }
+                        let refusal = status.refusal.as_ref().filter(|r| r.operation_id == op);
+                        if refusal != last_refusal.as_ref() {
+                            if let Some(refusal) = refusal {
+                                self.warn(describe_pre_attempt_refusal(refusal));
+                            }
+                            last_refusal = refusal.cloned();
+                        }
+                        // Only this operation's own diagnostic is shown as the
+                        // reason of this wait; another operation's is not.
+                        let diagnostic = diagnostic_of(&status, &op).cloned();
+                        if diagnostic != last_diagnostic {
+                            if let Some(diagnostic) = &diagnostic {
+                                let hint = self.interrupt_hint(&client, diagnostic).await;
+                                for line in describe_diagnostic(diagnostic, hint.as_deref()) {
+                                    self.warn(line);
+                                }
+                            } else if epoch == started_epoch {
+                                self.warn(
+                                    "The diagnostic for this operation is no longer available.",
+                                );
+                            }
+                            last_diagnostic = diagnostic;
+                        }
                         if receipt.state == AdminOperationState::Completed {
+                            if epoch == started_epoch
+                                && matches!(
+                                    receipt.outcome,
+                                    AdminOutcome::Failed
+                                        | AdminOutcome::Cancelled
+                                        | AdminOutcome::Conflict
+                                )
+                                && last_diagnostic.is_none()
+                                && last_refusal.is_none()
+                            {
+                                self.warn("No restart diagnostic is available for this operation.");
+                            }
                             if epoch != started_epoch {
                                 self.say(format!(
                                     "core restarted: epoch {} to {}",

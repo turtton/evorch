@@ -28,7 +28,7 @@ use workbench_protocol::commands::{
     ModelPreference, ReferenceKind as WireReferenceKind, SendChat, SubmitGoal, WithdrawFollowUp,
 };
 use workbench_protocol::envelope::Provenance;
-use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
+use workbench_protocol::errors::{ErrorCode, ErrorDetails, RetryAdvice, WorkbenchError};
 use workbench_protocol::ids::{ProjectId, RequestId, SessionId, SubmissionId};
 use workbench_protocol::namespaces::QuestionsCommand;
 use workbench_protocol::queries::{CommandReceipt, Query, QueryReply};
@@ -1437,6 +1437,12 @@ pub fn reject_error(kind: RejectKind, reason: &str) -> WorkbenchError {
         RejectKind::Conflict => (ErrorCode::Conflict, RetryAdvice::AfterResync),
         RejectKind::AlreadyResolved => (ErrorCode::AlreadyResolved, RetryAdvice::Never),
         RejectKind::Busy => (ErrorCode::Busy, RetryAdvice::SameRequest),
+        RejectKind::StopUnconfirmed => {
+            return WorkbenchError::new(ErrorCode::Busy, reason, RetryAdvice::UserActionRequired)
+                .with_details(ErrorDetails::RestartRefusal {
+                    reason: workbench_protocol::namespaces::lifecycle::restart::RestartRefusalReason::StopUnconfirmed,
+                });
+        }
         RejectKind::Unsupported => (ErrorCode::UnsupportedCapability, RetryAdvice::Never),
         RejectKind::Invalid => (ErrorCode::InvalidRequest, RetryAdvice::Never),
         RejectKind::Unavailable => (ErrorCode::StorageUnavailable, RetryAdvice::SameRequest),

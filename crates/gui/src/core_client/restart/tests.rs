@@ -54,6 +54,9 @@ fn status(phase: RestartPhase, revision: u64) -> QueryReply {
                 active_producers: 0,
                 cancel_reason: None,
             },
+            diagnostic: None,
+            resolving: None,
+            refusal: None,
         },
     )))
 }

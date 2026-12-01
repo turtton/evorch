@@ -10,6 +10,8 @@
 //! before it, settings and instructions unchanged, across the restart too. A
 //! different build with changed tools may use a tools-only boundary once,
 //! including on a cold adoption without planned exec.
+#[path = "public_restart_cache/forced.rs"]
+mod forced;
 #[path = "../shared-test-support/product_exec.rs"]
 mod product_exec;
 #[path = "../shared-test-support/public_clean_stop.rs"]

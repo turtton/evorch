@@ -76,6 +76,9 @@ pub fn status() -> AdminView {
             active_producers: 0,
             cancel_reason: None,
         },
+        diagnostic: None,
+        resolving: None,
+        refusal: None,
     }))
 }
 
@@ -562,6 +565,7 @@ pub fn restart_request(
                     expected_core_epoch: epoch,
                     target_revision: Revision(2),
                     operation_id: id(operation_id),
+                    interrupt_on_timeout: false,
                 },
                 confirmed: true,
             }),

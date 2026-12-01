@@ -47,6 +47,7 @@ async fn a_command_whose_reply_is_lost_is_unknown_and_is_never_sent_again() {
         &targets(),
         &TargetSelector::Current,
         AdminId::new("op-1").unwrap(),
+        false,
     )
     .unwrap();
     let command = request_restart(binding, confirm(false, true, false).unwrap());
@@ -81,6 +82,7 @@ async fn the_receipt_comes_from_the_accepted_result() {
         &targets(),
         &TargetSelector::Current,
         AdminId::new("op-2").unwrap(),
+        false,
     )
     .unwrap();
     let command = request_restart(binding, confirm(false, true, false).unwrap());

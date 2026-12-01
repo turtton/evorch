@@ -64,7 +64,10 @@ impl PublicRestartCoordinator {
             if expected.is_some_and(|p| {
                 !crate::restart::preparing::same_members(&p.recipes, &observed.recipes)
             }) {
-                return Err(refused("recipe members or ownership changed"));
+                return Err(refused(
+                    RestartRefusalReason::AuthorityChanged,
+                    "recipe members or ownership changed",
+                ));
             }
             binding.get_or_insert_with(|| observed.bindings.clone());
             ledgers.get_or_insert_with(|| observed.ledgers.clone());
@@ -102,7 +105,10 @@ impl PublicRestartCoordinator {
             }
         }
         self.check_ledger_refusal(ledgers.as_ref()).await?;
-        Err(refused("normal progress exhausted the observation budget"))
+        Err(refused(
+            RestartRefusalReason::ObservationChanged,
+            "normal progress exhausted the observation budget",
+        ))
     }
 
     async fn check_ledger_refusal(
@@ -134,7 +140,12 @@ impl PublicRestartCoordinator {
                 .prepared
                 .iter()
                 .position(|p| p.binding == *binding)
-                .ok_or_else(|| refused("inspection proof missing or expired"))?;
+                .ok_or_else(|| {
+                    refused(
+                        RestartRefusalReason::ProofExpired,
+                        "inspection proof missing or expired",
+                    )
+                })?;
             state.prepared.remove(position).unwrap()
         };
         self.refresh_proof(&mut prepared.proof, &mut prepared.ledger_fence)
@@ -180,7 +191,10 @@ impl PublicRestartCoordinator {
                 Err(e) if ordinary_recipe_progress(&e) => {
                     if n + 1 == ADMISSION_OBSERVATIONS {
                         self.check_ledger_refusal(Some(&proof.ledgers)).await?;
-                        return Err(refused("ledger observation did not settle"));
+                        return Err(refused(
+                            RestartRefusalReason::ObservationChanged,
+                            "ledger observation did not settle",
+                        ));
                     }
                     *proof = self.observe_preflight(Some(proof)).await?;
                 }
@@ -202,19 +216,34 @@ impl PublicRestartCoordinator {
     }
 }
 
-pub(super) fn refused(reason: &str) -> AdminFailure {
-    error(ErrorCode::Conflict, &format!("restart refused: {reason}"))
+/// A refusal. `reason` is what clients branch on; `text` is for people and logs
+/// and never carries more than the classification and opaque identifiers.
+pub(super) fn refused(reason: RestartRefusalReason, text: &str) -> AdminFailure {
+    classified(
+        error(ErrorCode::Conflict, &format!("restart refused: {text}")),
+        reason,
+    )
+}
+
+pub(crate) fn classified(failure: AdminFailure, reason: RestartRefusalReason) -> AdminFailure {
+    failure.with_details(ErrorDetails::RestartRefusal { reason })
 }
 
 pub(super) fn binding_changed() -> AdminFailure {
-    refused("current chat, goal, project or lane authority changed")
+    refused(
+        RestartRefusalReason::AuthorityChanged,
+        "current chat, goal, project or lane authority changed",
+    )
 }
 
 pub(crate) fn ledger_changed() -> AdminFailure {
-    workbench_protocol::errors::WorkbenchError::new(
-        ErrorCode::Conflict,
-        "restart ledger observation changed; inspect again",
-        RetryAdvice::AfterResync,
+    classified(
+        workbench_protocol::errors::WorkbenchError::new(
+            ErrorCode::Conflict,
+            "restart ledger observation changed; inspect again",
+            RetryAdvice::AfterResync,
+        ),
+        RestartRefusalReason::ObservationChanged,
     )
 }
 
@@ -262,9 +291,10 @@ fn ledger_change_error(thread: &str, run: Option<RunId>) -> AdminFailure {
         .take(64)
         .collect();
     let subject = run.map_or_else(|| thread.clone(), |run| format!("{thread}/{run}"));
-    refused(&format!(
-        "lane generation or thread/archive ledger changed: {subject}"
-    ))
+    refused(
+        RestartRefusalReason::ObservationChanged,
+        &format!("lane generation or thread/archive ledger changed: {subject}"),
+    )
 }
 
 pub(crate) struct LedgerRefusal {
@@ -321,7 +351,10 @@ pub(crate) fn ledger_refusal(
             && expected.is_none_or(|expected| actual.get(thread) != expected.get(thread))
     }) {
         return Some(LedgerRefusal {
-            failure: refused(&cause.archived_child_message()),
+            failure: refused(
+                RestartRefusalReason::ArchivedChildWithoutAuthority,
+                &cause.archived_child_message(),
+            ),
             cause: Some(cause),
         });
     }
@@ -351,17 +384,31 @@ pub(crate) fn ordinary_recipe_progress(error: &AdminFailure) -> bool {
 pub(super) fn preflight_error(failure: runtime::RuntimeError) -> AdminFailure {
     use runtime::RuntimeError::*;
     match failure {
-        RestartRunUnavailable { .. } => {
-            error(ErrorCode::UnsupportedCapability, &failure.to_string())
+        // The run's own reason is runtime text and never reaches the wire.
+        RestartRunUnavailable { run_id, .. } => classified(
+            error(
+                ErrorCode::UnsupportedCapability,
+                &format!("restart unsupported: {run_id} cannot supply safe restart evidence"),
+            ),
+            RestartRefusalReason::RunUnavailable,
+        ),
+        RestartAuthorityChanged { .. } => {
+            refused(RestartRefusalReason::AuthorityChanged, &failure.to_string())
         }
-        RestartAuthorityChanged { .. } => refused(&failure.to_string()),
-        RestartObservationChanged => {
-            refused("observation changed at the commit boundary; inspect again")
-        }
-        RestartBusy => refused("lifecycle admission is no longer open"),
-        _ => error(
-            ErrorCode::StorageUnavailable,
-            "restart storage preflight failed",
+        RestartObservationChanged => refused(
+            RestartRefusalReason::ObservationChanged,
+            "observation changed at the commit boundary; inspect again",
+        ),
+        RestartBusy => refused(
+            RestartRefusalReason::AdmissionClosed,
+            "lifecycle admission is no longer open",
+        ),
+        _ => classified(
+            error(
+                ErrorCode::StorageUnavailable,
+                "restart storage preflight failed",
+            ),
+            RestartRefusalReason::StorageUnavailable,
         ),
     }
 }

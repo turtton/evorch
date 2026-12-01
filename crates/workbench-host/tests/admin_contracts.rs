@@ -34,6 +34,7 @@ fn request(n: &str) -> AdminIntent {
             expected_core_epoch: InstanceEpoch(7),
             target_revision: Revision(2),
             operation_id: id(n),
+            interrupt_on_timeout: false,
         },
         confirmed: true,
     }))
@@ -70,6 +71,9 @@ fn status() -> AdminView {
             active_producers: 0,
             cancel_reason: None,
         },
+        diagnostic: None,
+        resolving: None,
+        refusal: None,
     }))
 }
 fn owned(graph: GraphCas) -> owned_graphs::ConfirmedOwnedGraph {

@@ -165,6 +165,7 @@ fn a_third_core_is_excluded_during_new_format_planned_exec() {
             &admin.targets().await.unwrap(),
             &TargetSelector::Current,
             AdminId::new("exclusion-restart").unwrap(),
+            false,
         )
         .unwrap();
         admin

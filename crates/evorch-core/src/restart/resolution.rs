@@ -1,10 +1,12 @@
 //! Memory-only reservation, held through child reap and re-observation. It is
 //! not a run phase, a public restart ID, or admission to capture.
 use super::*;
-use workbench_protocol::namespaces::lifecycle::AdminId;
+use workbench_protocol::namespaces::lifecycle::restart::{
+    RestartPreAttemptRefusal, RestartRefusalReason, RestartResolution,
+};
 
 pub(super) struct Reservation {
-    pub(super) target: AdminId,
+    pub(super) identity: RestartResolution,
     cancel: watch::Sender<bool>,
 }
 
@@ -18,6 +20,22 @@ impl ResolutionLease {
     }
     pub(super) fn authorizes(&self, expected: &Arc<Reservation>) -> bool {
         Arc::ptr_eq(&self.reservation, expected) && !*expected.cancel.borrow()
+    }
+
+    pub(super) fn record_refusal(&self, reason: RestartRefusalReason) {
+        let mut state = self.owner.0.state.lock().unwrap();
+        if state
+            .resolution
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &self.reservation))
+        {
+            state.record_diagnostic(diagnostic::DiagnosticEntry::Refusal(
+                RestartPreAttemptRefusal {
+                    operation_id: self.reservation.identity.operation_id.clone(),
+                    reason,
+                },
+            ));
+        }
     }
 }
 impl Drop for ResolutionLease {
@@ -43,7 +61,7 @@ impl State {
 impl RestartCoordinator {
     pub(super) fn reserve_resolution(
         &self,
-        target: AdminId,
+        identity: RestartResolution,
     ) -> Result<ResolutionLease, RuntimeError> {
         let mut state = self.0.state.lock().unwrap();
         if state.phase != RestartPhase::Running
@@ -53,7 +71,7 @@ impl RestartCoordinator {
             return Err(RuntimeError::RestartBusy);
         }
         let reservation = Arc::new(Reservation {
-            target,
+            identity,
             cancel: watch::channel(false).0,
         });
         state.resolution = Some(reservation.clone());

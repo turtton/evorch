@@ -390,6 +390,7 @@ fn drive_exit(
                 &admin.targets().await.unwrap(),
                 &TargetSelector::Current,
                 AdminId::new("lane-restart").unwrap(),
+                false,
             )
             .unwrap();
             admin

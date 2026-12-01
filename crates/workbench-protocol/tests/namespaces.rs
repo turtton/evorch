@@ -415,12 +415,14 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 
 // Version 3 made a question's creation order (`QuestionView::sequence`) required, which a
 // version 2 peer neither sends nor accepts, so a version 2 client must not get past the
-// handshake: it would otherwise fail at the first frame that carries a question.
+// handshake: it would otherwise fail at the first frame that carries a question. Version 4
+// made the restart interrupt policy a required field of the request, so a version 3 client
+// is refused the same way instead of failing at its first restart request.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(3));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(4));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
-    for earlier in [ProtocolVersion(1), ProtocolVersion(2)] {
+    for earlier in [ProtocolVersion(1), ProtocolVersion(2), ProtocolVersion(3)] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
         let rejected = negotiate(

@@ -156,6 +156,9 @@ pub enum RejectKind {
     AlreadyResolved,
     /// A job that excludes this command is in progress.
     Busy,
+    /// A Stop that could not be confirmed because a restart is being prepared.
+    /// An applied part stays in effect, so nothing here asks to send it again.
+    StopUnconfirmed,
     /// The host cannot do this with its current configuration.
     Unsupported,
     Invalid,

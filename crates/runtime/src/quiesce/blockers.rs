@@ -32,13 +32,13 @@ pub struct UninterruptibleTool {
 
 impl UninterruptibleTool {
     fn new(id: Option<&str>, name: &str, job_id: Option<&str>) -> Self {
-        fn bounded(text: &str) -> String {
-            text.chars().filter(|c| !c.is_control()).take(96).collect()
+        fn bounded(text: &str) -> Option<&str> {
+            (text.len() <= 128 && !text.chars().any(char::is_control)).then_some(text)
         }
         Self {
-            call_id: bounded(id.or(job_id).unwrap_or_default()),
-            job_id: job_id.map(|id| bounded(id).into_boxed_str()),
-            tool_name: bounded(name),
+            call_id: id.and_then(bounded).unwrap_or_default().to_owned(),
+            job_id: job_id.and_then(bounded).map(Into::into),
+            tool_name: bounded(name).unwrap_or_default().to_owned(),
         }
     }
 
@@ -48,6 +48,23 @@ impl UninterruptibleTool {
         } else {
             "not eligible for forced interruption: teardown cannot be confirmed"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UninterruptibleTool;
+
+    #[test]
+    fn a_job_handle_is_not_reported_as_a_call_id_and_no_id_is_rewritten() {
+        let missing = UninterruptibleTool::new(None, "shell", Some("job-6"));
+        assert_eq!(missing.call_id, "");
+        assert_eq!(missing.job_id.as_deref(), Some("job-6"));
+        let with_call = UninterruptibleTool::new(Some("call-1"), "shell", Some("job-6"));
+        assert_eq!(with_call.call_id, "call-1");
+        let invalid = UninterruptibleTool::new(Some("call\n1"), "shell", Some(&"x".repeat(129)));
+        assert_eq!(invalid.call_id, "");
+        assert!(invalid.job_id.is_none());
     }
 }
 

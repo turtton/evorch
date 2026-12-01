@@ -189,6 +189,8 @@ pub struct FeatureError {
     pub code: Option<workbench_protocol::errors::ErrorCode>,
     /// What the core advised the client to do next, when it answered with a refusal.
     pub retry: Option<workbench_protocol::errors::RetryAdvice>,
+    pub restart_refusal:
+        Option<workbench_protocol::namespaces::lifecycle::restart::RestartRefusalReason>,
 }
 
 impl FeatureError {
@@ -198,6 +200,7 @@ impl FeatureError {
             outcome_unknown: false,
             code: None,
             retry: None,
+            restart_refusal: None,
         }
     }
 
@@ -207,6 +210,7 @@ impl FeatureError {
             outcome_unknown: true,
             code: None,
             retry: None,
+            restart_refusal: None,
         }
     }
 

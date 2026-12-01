@@ -23,7 +23,7 @@ fn operations() -> Vec<(&'static str, Value)> {
         ),
         (
             "command",
-            json!({"type":"restart","payload":{"type":"request","payload":{"binding":{"target_id":"current","expected_core_epoch":"2","target_revision":"1","operation_id":"op1"},"confirmed":true}}}),
+            json!({"type":"restart","payload":{"type":"request","payload":{"binding":{"target_id":"current","expected_core_epoch":"2","target_revision":"1","operation_id":"op1","interrupt_on_timeout":false},"confirmed":true}}}),
         ),
         (
             "command",
