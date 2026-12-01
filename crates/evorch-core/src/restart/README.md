@@ -31,15 +31,22 @@ change and is superseded by this summary (#883, #899, #1060, #1143, #1163,
 - **Cold adoption.** A cold start resumes a transaction automatically only with
   one unique, verified, complete clean seal and current authority. Anything else
   (unsealed exit, duplicate or damaged seal, changed durable state, authority or
-  tool mismatch) is "needs attention" and waits for an explicit
-  `core quarantine` / `core graphs` operation. A CLI invocation and its approval
+  tool mismatch) is "needs attention". It comes in two kinds. A quarantined
+  graph shows an ID in `core quarantine list` / `core graphs list` and is
+  disposed of explicitly with those commands. A run without a recovery manifest
+  (`NoCommittedManifest`, e.g. a component left out of the seal because a shell
+  was still running at the end of the natural wait) has no graph ID, is not
+  listed, and cannot be handled by the management CLI: check the restart
+  diagnostic and the conversation state instead. A CLI invocation and its approval
   authority do not continue across processes (5b is not implemented). Archived
   roots defer delivery until unarchive.
-- **DB and WAL.** Since #1174 a clean stop truncates the WAL when the writer
-  closes. Treat `evorch-events.db`, `-wal` and `-shm` as one unit when copying
-  or backing up. Maintenance after a stop is described in
-  `docs/storage-maintenance.md` (auto_vacuum switch, `PRAGMA
-  incremental_vacuum`, manual full VACUUM are three different operations).
+- **DB and WAL.** Since #1174 a clean stop tries to truncate the WAL when the
+  writer closes, but this is not guaranteed (an external reader leaves it
+  non-empty). Treat `evorch-events.db`, `-wal` and `-shm` as one unit when copying
+  or backing up. Before maintenance, confirm the PID has exited and the WAL is
+  empty or absent; `docs/storage-maintenance.md` is the reference
+  (auto_vacuum switch, `PRAGMA incremental_vacuum`, manual full VACUUM are three
+  different operations).
 - **First v3/v4 to v5 switch.** The old core has no clean stop: stop automatic
   restarts, `kill -TERM <PID>`, `tail --pid=<PID> -f /dev/null`, explicitly start
   the new build, confirm `status=ready`, then use the v5 CLI/GUI. See

@@ -136,7 +136,7 @@ Web UI はデスクトップ GUI の別表現であり、機能制限は設け�
 - **restart transaction**: 再起動要求には restart_id を割り当てる。複数クライアント（GUI・CLI）からの要求は、進行中の transaction に統合して 1 回の再起動にまとめる。
 - **後継の起動**: 後継は、検証済みの対象バイナリ（新しい sibling や Nix store path など）へ exec する。旧コアは `.evorch-core.lock` の lifetime FD を後継へ引き継ぎ、単一インスタンスを切らさない。
 - **予定再起動の扱い**: 予定再起動の 1 回はクラッシュ予算（§9）に数えない。
-- **CLI の再接続**: CLI は後継が readiness になるまで最大 120 秒待つ。その後 30 秒以内に、同じ CLI が token で再接続した場合に限り、run を再開する。
+- **CLI の再接続**: （設計上の予定。現行の CLI では 5b 未実装で、invocation はプロセスをまたいで継続せず、この token 再接続は使えない。）CLI は後継が readiness になるまで最大 120 秒待つ。その後 30 秒以内に、同じ CLI が token で再接続した場合に限り、run を再開する。
 - **安全点での停止手順**:
   1. コアは新規ターンの開始を停止する。
   2. 実行中のターンについて、tool call 境界（モデルへのリクエスト前または tool 完了後）まで進行させて checkpoint を保存する。
@@ -147,7 +147,7 @@ Web UI はデスクトップ GUI の別表現であり、機能制限は設け�
   - **cold 採用の条件（clean stop からの再開）**:
     - clean stop（`evorch core stop`、GUI の「Stop core」、`SIGTERM`/`SIGINT`）は自然待ち（45 秒）と封緘予算（受付から計 75 秒）の中で安全点 capture と clean seal を行うが、**45s / 75s はプロセス退出の SLA ではない**（プロセス回収や未完了 I/O の終了時刻を保証しない）。
     - cold 起動時に自動で再開するのは、**一意で検証済みの完全な clean seal と現在の権限（thread・project・binding・catalog/tool 整合）が揃っているときだけ**とする。`resume_intent` 単独では再開しない。
-    - 封印できなかったもの（unsealed・重複/破損 seal・状態不整合・権限/tool 不一致等）は「要確認」（quarantine / `NeedsAttention`）になり、管理 CLI（`quarantine` / `graphs`）による明示処分を待つ。また CLI invocation と承認権限はプロセスをまたいで継続せず、承認は再承認が必要となる。
+    - 封印できなかったもの（unsealed・重複/破損 seal・状態不整合・権限/tool 不一致等）は「要確認」になる。要確認には 2 種類あり、quarantine された graph（`quarantine` / `graphs` の一覧に ID が出るもの）だけが管理 CLI の明示処分を待つ。復旧 manifest がない run（`NoCommittedManifest`。たとえば停止時に shell が実行中で seal から除外された component）には graph ID がなく、管理 CLI では扱えないため、診断と会話の状態で確認する。また CLI invocation と承認権限はプロセスをまたいで継続せず、承認は再承認が必要となる。
 - **長時間シェルジョブの扱い**:
   - コア再起動時に実行中のバックグラウンド shell job が存在する場合、再起動画面に一覧表示する。
   - ユーザーは「ジョブの完了を待ってから再起動」または「ジョブを中断して再起動後にモデルへ再実行を任せる」を選択できる。既定値は「待つ」とする。

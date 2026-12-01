@@ -766,25 +766,32 @@ implementation:
   - **45s / 75s は退出の SLA ではない**（子プロセス回収や未完了 I/O による OS プロセス退出時刻を保証しない）。
 - **次回起動と DB / WAL**:
   - clean stop はコアプロセスを完全に終了するため、**次回はコアの起動が必要**になる。
-  - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、外部 reader 残存時や異常終了時は WAL が残る。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](storage-maintenance.md#resume-intent-の確定と-wal-復旧)）。
-- **停止中の保守（restart・stop とは別の操作）**: clean stop の後は WAL が空なので、停止中の保守に進める。ただし stop も planned restart も、保守を自動では行わない。次の 3 つは別の操作で、手順は [storage-maintenance.md](storage-maintenance.md#停止中に空きページだけを返すpragma-incremental_vacuum) の表にまとまっている。(1) `auto_vacuum` の切替は `evorch maintenance vacuum --apply`（NONE の DB のみ。すでに INCREMENTAL なら「nothing to do」で、バックアップも VACUUM も行わない）。(2) 空きページを返すのは `PRAGMA incremental_vacuum`（INCREMENTAL の DB のみ。NONE では何もしない。返した後に `wal_checkpoint(TRUNCATE)` でファイルが縮む）。(3) INCREMENTAL の DB への full VACUUM は専用コマンドがなく、[手動手順](storage-maintenance.md#既に-incremental-の-db-を停止中に-full-vacuum-する)で行う。
+  - `#1174` 以降の clean stop は writer 終了時に `PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、**空になることは保証しない**（外部 reader 残存時や異常終了時は WAL が残り、checkpoint の busy は警告だけで、CLI の `Seal confirmed` も PID の退出を保証しない）。バックアップを含め、DB（`evorch-events.db`）と `-wal` / `-shm` は常に一組で扱う（[storage-maintenance.md](storage-maintenance.md#resume-intent-の確定と-wal-復旧)）。
+- **停止中の保守（restart・stop とは別の操作）**: PID の退出と、WAL が空または存在しないことを確認してから進む。stop も planned restart も保守を自動では行わない。(1) `auto_vacuum` の切替、(2) 空きページを返す `PRAGMA incremental_vacuum`、(3) INCREMENTAL の DB への手動 full VACUUM は別の操作で、対象の DB と手順は [storage-maintenance.md](storage-maintenance.md#停止中に空きページだけを返すpragma-incremental_vacuum) の表を正本とする（`evorch maintenance vacuum` は INCREMENTAL の DB では「nothing to do」で終わり、バックアップも VACUUM も行わない）。
 
 ### 3. cold 起動時の自動再開と「要確認」
 
 - **自動再開の条件**: cold 起動時は、**一意で検証済みの完全な clean seal と現在の権限（thread・project・binding・catalog/tool 整合）が揃っているときだけ**自動で再開する（`resume_intent` 単独では再開しない）。
+- **「要確認」は 2 種類ある（処分の手段が違う）**:
+  1. **処分できる graph**: quarantine された graph / component。`evorch core quarantine list` や `evorch core graphs list` に **ID が出る**。この ID だけが管理 CLI の処分対象になる。
+  2. **ID のない run（`NoCommittedManifest`）**: 復旧記録（recovery manifest）がなく、再開意図だけが残った run。**graph ID がなく、管理 CLI の一覧にも出ない**ため、`quarantine` / `graphs` では処分できない。たとえば停止時に shell が実行中だったため seal から除外された component（「shell active at end of natural wait」）は復旧 manifest を作らないので、これに当たりうる。診断（`core-<pid>.log` と通知の「N run(s) without committed capture evidence」）と該当する会話の状態を確認し、必要なら会話から作業を指示し直す。
 - **「要確認」になる条件**: unsealed 終了、重複または破損した seal、seal 後の永続状態変化（全体が要確認）、現在の権限・設定・tool カタログ不一致（該当 component のみ要確認）、および CLI invocation は自動再開せず quarantine / `NeedsAttention` となる（承認権限も引き継がれず再承認が必要）。
-- **要確認になったときの明示操作**: `core-<pid>.log`（`evorch_core::restart_diagnostic`）を確認し、`evorch core quarantine list|show|discard ID [--yes]` または `evorch core graphs list|show|release|resume ID [--yes]` で明示的に処分する（未処分 graph が残る間は次の `restart request` が `Conflict` で拒否される）。
+- **要確認になったときの明示操作**: `core-<pid>.log`（`evorch_core::restart_diagnostic`）を確認する。**一覧に ID が出たものだけ**、`evorch core quarantine list|show|discard ID [--yes]` または `evorch core graphs list|show|release|resume ID [--yes]` で明示的に処分する（未処分 graph が残る間は次の `restart request` が `Conflict` で拒否される）。ID のない run は、上の 2. のとおり診断と会話で確認する。
 
 ### 4. protocol v3/v4 から v5 への初回切り替え手順
 
-v3/v4 の旧 core は `evorch core stop`（protocol v5）を持たないため、初回は手動停止と cold 起動で切り替える。
+v3/v4 の旧 core は `evorch core stop`（protocol v5）を持たないため、初回は手動停止と cold 起動で切り替える。v5 の CLI で v3/v4 のコアに `core stop` を実行しても、接続の handshake で拒否される（SIGTERM の案内が出るのは、接続が成立した後で clean-stop の capability がないコアだけ）。v3/v4 には次の手順を使う。
 
-1. **旧 core の自動再起動を止める**: 旧 GUI・クライアントを閉じ、systemd 等の service-manager による自動再起動を無効化・停止する。
+**切り替え前の注意**:
+- **v3 は SIGTERM を受けても clean seal を作らない**（#1163 より前の build）。旧 core を止めても、実行中の作業は新 core に自動では引き継がれない。
+- 旧クライアント（`evorch run` など CLI invocation）を閉じると、その invocation が所有する run と subtree は**停止する**（終了時、または最後の接続が切れたとき。新 core には引き継がれない）。そのため手順 1 で旧クライアントを閉じる**前に**、続ける必要がある作業を完了させるか、結果や状況（メモ・成果物・commit など）を保存しておく。
+
+1. **旧 core の自動再起動を止める**: 作業の完了・保存の後、旧 GUI・クライアントを閉じ、systemd 等の service-manager による自動再起動を無効化・停止する。
 2. **`kill -TERM <PID>` を送る**: `pgrep -af evorch-core` で PID を確認し、`kill -TERM <PID>` を送る（`SIGKILL` は使わない）。
 3. **`tail --pid` で退出を待つ**: `tail --pid=<PID> -f /dev/null` 等で旧 PID の退出を待つ。**旧 PID が退出しても seal 成功の証明にはならない**（旧版や unsealed 終了でも同じように退出する）。
 4. **新しい build を明示的に起動する**: v5 の `evorch-core --config-dir <dir> [--web] --foreground`（または更新後の service-manager）を明示的に起動する。
 5. **`status=ready` を確認する**: `evorch-core` の stdout（JSON 一行）に `"status":"ready"` が出力されたことを確認する。
-6. **v5 の CLI / GUI で接続する**: `evorch core restart status` / `evorch core quarantine list` / `evorch core graphs list` や v5 GUI で接続し、要確認グラフの有無等を確認する。
+6. **v5 の CLI / GUI で接続する**: 手順 4 で起動したコアと同じ設定ディレクトリを、管理 CLI の `--user-config <dir>` に必ず指定する（省略すると既定の設定ディレクトリのコアに接続し、別のコアの結果を見てしまう）。`evorch core restart status --user-config <dir>` / `evorch core quarantine list --user-config <dir>` / `evorch core graphs list --user-config <dir>` や v5 GUI で接続し、要確認 graph（一覧に出る ID）の有無を確認する。ID のない run は、上記「要確認は 2 種類ある」のとおり診断と会話で確認する。
 
 > **PR 20 以前（`owners.db` 等を含む旧 core）からの切り替え補足**: 設定ファイルに `[ownership]` 節が残っていると新 binary は `InvalidField` で起動を拒否するため、切り替え前に節ごと削除する。初回起動で storage migration v81 が適用され downgrade 不可のため、戻す可能性がある場合は事前に `evorch-events.db*`（`-wal` / `-shm` 含む）を退避する。`owners.db` は新コアが触らないため残っていても害はなく、`.ownership-lock` と `.ownership-writer-lock` は新コアも使い続けるため削除しない。
 
