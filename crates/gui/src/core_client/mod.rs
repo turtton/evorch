@@ -159,6 +159,7 @@ impl Shared {
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
         self.cache.composing.clear();
+        self.cache.card_snapshots.clear();
         if self.connected {
             self.connected = false;
             self.features.disconnected();
@@ -262,6 +263,7 @@ impl Shared {
                     TranscriptCut::Live => false,
                 });
         let previous = std::mem::replace(&mut self.cache, cache);
+        previous.card_snapshots.clear();
         if !keep_held_cut {
             self.previous_transcript = self.selected_thread.is_some().then_some(previous);
         }

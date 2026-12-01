@@ -115,3 +115,33 @@ fn a_picture_belongs_to_the_whole_reference() {
     board.ready(&page(1), image(), &[]);
     assert!(matches!(board.view(&ctx, &other), CardView::NotTaken));
 }
+
+fn shared_with_a_picture() -> crate::core_client::Shared {
+    let shared = crate::core_client::Shared::default();
+    shared.cache.card_snapshots.ready(&page(1), image(), &[]);
+    shared
+}
+
+// Given: a card with a picture
+// When: the connection is lost
+// Then: the picture goes with it
+#[test]
+fn a_disconnect_drops_every_picture() {
+    let mut shared = shared_with_a_picture();
+    shared.connected = true;
+    shared.disconnect();
+    assert_eq!(shared.cache.card_snapshots.pictures(), 0);
+}
+
+// Given: a card with a picture and a new projection that keeps the old cut for the screen
+// Then: the kept cut has no picture
+#[test]
+fn the_cut_kept_for_a_new_projection_shows_no_pictures() {
+    let mut shared = shared_with_a_picture();
+    shared.selected_thread = Some(ThreadId::new("thread").unwrap());
+    shared.replace_projection(crate::core_client::cache::Cache::default());
+    assert_eq!(shared.cache.card_snapshots.pictures(), 0);
+    if let Some(previous) = &shared.previous_transcript {
+        assert_eq!(previous.card_snapshots.pictures(), 0);
+    }
+}

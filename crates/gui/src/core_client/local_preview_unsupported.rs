@@ -13,6 +13,15 @@ pub(super) struct Scope {
     pub selection: u64,
 }
 
+/// What `snapshot_room` found (always `Lost` here: nothing can be started).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum SnapshotRoom {
+    Free,
+    Wait,
+    Lost,
+}
+
 pub(super) struct Open {
     pub html: Vec<u8>,
     pub viewport: Viewport,
@@ -100,6 +109,10 @@ impl LocalPreview {
         Err(Error::Start(
             "the offline renderer is only available on Linux".into(),
         ))
+    }
+
+    pub fn snapshot_room(&self, _scope: Scope) -> SnapshotRoom {
+        SnapshotRoom::Lost
     }
 
     pub fn open_snapshot(&self, _scope: Scope, _html: Vec<u8>) -> Result<Tab, Error> {

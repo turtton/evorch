@@ -325,6 +325,27 @@ impl LocalPreview {
         Ok(self.insert(&mut state, SlotKind::Pane, open))
     }
 
+    /// Whether a card snapshot could start now, asked before the page is read so that a page
+    /// is not read for nothing. `Wait` ends when a place is free again.
+    pub fn snapshot_room(&self, scope: Scope) -> SnapshotRoom {
+        let state = self.shared.state.lock().unwrap();
+        if state.stopping || state.scope != Some(scope) {
+            return SnapshotRoom::Wait;
+        }
+        if state.helper_lost || state.cleanup_error.is_some() {
+            return SnapshotRoom::Lost;
+        }
+        let snapshot = state
+            .tabs
+            .values()
+            .any(|slot| slot.kind == SlotKind::Snapshot);
+        if snapshot || state.tabs.len() >= MAX_TABS || state.open_waiting() {
+            SnapshotRoom::Wait
+        } else {
+            SnapshotRoom::Free
+        }
+    }
+
     /// A card snapshot: the page is opened at a fixed size without streaming, captured once and
     /// closed by the worker, which then hands the PNG over. It never takes a place an Open
     /// could use: refused (`Full`, `Busy`) when all places are taken, when an Open waits, or
@@ -336,6 +357,11 @@ impl LocalPreview {
         }
         if let Some(error) = &state.cleanup_error {
             return Err(error.clone());
+        }
+        if state.helper_lost {
+            return Err(Error::Start(
+                "the offline renderer ended unexpectedly".into(),
+            ));
         }
         if state
             .tabs
@@ -452,6 +478,19 @@ struct State {
     tabs: BTreeMap<TabId, Slot>,
     stopping: bool,
     cleanup_error: Option<Error>,
+    /// The helper ended without being asked to (it crashed, its connection or a close failed):
+    /// no card snapshot starts a helper again until an explicit Open has.
+    helper_lost: bool,
+}
+
+/// What [`LocalPreview::snapshot_room`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapshotRoom {
+    Free,
+    /// Occupied for now: asked again when a place is free.
+    Wait,
+    /// The helper ended unasked: no snapshot starts one.
+    Lost,
 }
 
 /// A Browser pane tab, or the one card snapshot.
@@ -734,7 +773,10 @@ impl Worker {
                 .get_or_insert_with(|| Arc::clone(&config.frame_pool))
                 .clone();
             match launcher.start(config_dir, config, &shared.interrupt) {
-                Ok(generation) => self.generation = Some(generation),
+                Ok(generation) => {
+                    self.generation = Some(generation);
+                    shared.state.lock().unwrap().helper_lost = false;
+                }
                 Err(error @ Error::CleanupUnconfirmed(_)) => {
                     fail_all(shared, error, true);
                     return true;
@@ -849,6 +891,9 @@ impl Worker {
 
     fn retire(&mut self, shared: &Shared, cause: Option<Error>) {
         self.idle_until = None;
+        if cause.is_some() {
+            shared.state.lock().unwrap().helper_lost = true;
+        }
         if let Some(generation) = self.generation.take()
             && let Err(error) = generation.stop()
         {

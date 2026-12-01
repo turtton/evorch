@@ -18,7 +18,7 @@ use crate::core_client::{
     card_snapshots::{CardBoard, THUMB_HEIGHT, THUMB_WIDTH},
     connection::html_artifact::{HtmlReadError, HtmlReadKind, HtmlReadScope},
     features::FeatureContext,
-    local_preview::{ActionResult, Error, Status, Tab},
+    local_preview::{ActionResult, Error, SnapshotRoom, Status, Tab},
 };
 
 type Decoded = Arc<Mutex<Option<Result<ColorImage, String>>>>;
@@ -59,6 +59,9 @@ pub(super) struct Snapshots {
     stopped: bool,
     /// The reader said it was busy: nothing is asked for until the read that holds it ends.
     held_back: bool,
+    /// Pictures that could not be kept (every place was held by a card in view): not made again
+    /// until what is in view changes.
+    deferred: Vec<ArtifactRef>,
     /// Reads to take back from the connection at the next pass.
     cancel: Vec<HtmlReadScope>,
 }
@@ -72,6 +75,9 @@ impl Snapshots {
     /// The cards in view now. True when that changed what is asked for.
     pub fn want(&mut self, shown: Vec<ArtifactRef>) -> bool {
         let changed = self.wanted != shown;
+        if changed {
+            self.deferred.clear();
+        }
         self.wanted = shown;
         changed
     }
@@ -111,6 +117,9 @@ impl Snapshots {
         self.stage = Stage::Idle;
         self.stopped = false;
         self.held_back = false;
+        // What was in view belongs to the frame drawn before the change: the next frame says.
+        self.wanted.clear();
+        self.deferred.clear();
     }
 
     /// A read of the pane ended: the reader is free again.
@@ -223,6 +232,7 @@ impl BrowserFeature {
                     Some(Ok(image)) => {
                         if !board.ready(&artifact, image, self.snapshots.wanted()) {
                             board.forget(&artifact);
+                            self.snapshots.deferred.push(artifact);
                         }
                     }
                     Some(Err(error)) => {
@@ -299,6 +309,15 @@ impl BrowserFeature {
         }
     }
 
+    fn snapshot_room(&mut self) -> SnapshotRoom {
+        let scope = self.scope();
+        match (&self.local, scope) {
+            (Local::Running(local), Some(scope)) => local.snapshot_room(scope),
+            (Local::Running(_), None) => SnapshotRoom::Wait,
+            _ => SnapshotRoom::Free,
+        }
+    }
+
     fn reduce_snapshot(&mut self, artifact: ArtifactRef, png: Vec<u8>) {
         let done: Decoded = Arc::default();
         let slot = Arc::clone(&done);
@@ -331,7 +350,7 @@ impl BrowserFeature {
         let selection = ctx.selection().clone();
         let candidates: Vec<ArtifactRef> = self.snapshots.wanted.iter().rev().cloned().collect();
         for artifact in candidates {
-            if board.known(&artifact) {
+            if board.known(&artifact) || self.snapshots.deferred.contains(&artifact) {
                 continue;
             }
             // Only the pages D opens: those of the conversation shown.
@@ -347,6 +366,16 @@ impl BrowserFeature {
             }
             if self.pane_wants_the_reader() {
                 return;
+            }
+            // Before the page is read: a read that finds no place would be repeated for nothing.
+            match self.snapshot_room() {
+                SnapshotRoom::Free => {}
+                SnapshotRoom::Wait => return,
+                SnapshotRoom::Lost => {
+                    self.snapshots.stopped = true;
+                    board.unavailable(&artifact);
+                    return;
+                }
             }
             self.snapshots.next_request += 1;
             let request = self.snapshots.next_request;

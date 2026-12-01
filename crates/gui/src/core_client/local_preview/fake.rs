@@ -74,6 +74,11 @@ impl LocalPreview {
         commit_update(&self.shared, tab, Update::Action(result));
     }
 
+    /// The helper ended without being asked to (what the worker notes when its connection ends).
+    pub(in crate::core_client) fn lose_helper(&self) {
+        self.shared.state.lock().unwrap().helper_lost = true;
+    }
+
     /// The helper answers the Capture of a card snapshot (its tab is closed in the same step).
     pub(in crate::core_client) fn answer_snapshot(
         &self,

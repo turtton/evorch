@@ -444,6 +444,13 @@ fn losing_the_helper_fails_the_snapshot_in_progress() {
         "{:?}",
         result.map(|_| ())
     );
+    // Nothing may start the helper again for a card; an explicit Open is what does.
+    assert_eq!(owner.snapshot_room(SCOPE), SnapshotRoom::Lost);
+    assert!(
+        owner
+            .open_snapshot(SCOPE, b"<p>again</p>".to_vec())
+            .is_err()
+    );
     owner.shutdown().join().unwrap();
 }
 

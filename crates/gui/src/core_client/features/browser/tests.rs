@@ -1470,6 +1470,7 @@ mod flow {
         let (old, _) = comp.snap.held.pop().unwrap();
         comp.with(|f| f.reset());
         comp.snap.hold_read = false;
+        comp.want(&[artifact(1)]);
         comp.pump();
         assert!(comp.snap.reads.iter().any(|(scope, _)| *scope != old));
         comp.settle_until(|c| c.board().pictures() == 1);
@@ -1529,5 +1530,137 @@ mod flow {
             assert!(matches!(f.previews[0].capture, Capture::Idle));
             assert!(f.previews[0].capture_picture.texture().is_some());
         });
+    }
+
+    fn pane_page() -> Open {
+        Open {
+            html: PAGE.as_bytes().to_vec(),
+            viewport: RendererViewport {
+                width: 64,
+                height: 48,
+            },
+            frame_rate: 30,
+            timeout_ms: 1000,
+        }
+    }
+
+    fn open_requests(comp: &Comp) -> usize {
+        comp.asked
+            .iter()
+            .filter(|asked| matches!(asked, Asked::Open(_)))
+            .count()
+    }
+
+    // Given: four pane previews fill the helper, and an uncaptured card comes into view
+    // Then: the page is not read at all (no Get/ReadContent) however long it is drawn
+    // When: one preview is closed
+    // Then: the visible card is read once and gets its picture
+    #[test]
+    fn a_full_pane_means_no_page_is_read_until_a_place_is_free() {
+        let mut comp = Comp::new();
+        for n in 1..=4 {
+            comp.open(n);
+        }
+        comp.want(&[artifact(5)]);
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 0, "no body was read for nothing");
+        let id = comp.with(|f| f.previews[0].id);
+        comp.with(|f| f.requests.push(UiRequest::Close(id)));
+        comp.pump();
+        comp.settle_until(|c| c.board().pictures() == 1);
+        assert_eq!(comp.snapshot_reads(), 1);
+        assert!(comp.board().known(&artifact(5)));
+    }
+
+    // Given: a page read for a card is on its way
+    // When: the places are taken meanwhile and the page arrives to find none
+    // Then: it is not read again however long it is drawn, and when a place is free the
+    //       visible card is read once more and made
+    #[test]
+    fn a_page_that_finds_no_place_is_not_read_again_until_one_is_free() {
+        let mut comp = Comp::new();
+        comp.snap.hold_read = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        let (scope, page) = comp.snap.held.pop().expect("the read is in flight");
+        let (local_scope, mut tabs) = comp.with(|f| {
+            let scope = f.scope().expect("online");
+            let local = f.test_preview().unwrap();
+            let tabs: Vec<_> = (0..MAX_TABS)
+                .map(|_| local.open(scope, pane_page()).ok().unwrap())
+                .collect();
+            (scope, tabs)
+        });
+        let _ = local_scope;
+        comp.snap.hold_read = false;
+        comp.harness
+            .state_mut()
+            .features
+            .html_read(scope, Ok((page, PAGE.as_bytes().to_vec())));
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(
+            comp.snapshot_reads(),
+            1,
+            "no second read while all are held"
+        );
+        assert_eq!(open_requests(&comp), MAX_TABS);
+        drop(tabs.pop());
+        comp.pump();
+        comp.settle_until(|c| c.board().pictures() == 1);
+        assert_eq!(
+            comp.snapshot_reads(),
+            2,
+            "one more read once a place was free"
+        );
+    }
+
+    // Given: a card in view and the helper gone without being asked
+    // Then: no page is read and nothing is started; the card says it is not available
+    #[test]
+    fn a_helper_lost_unasked_is_not_started_again_for_a_card() {
+        let mut comp = Comp::new();
+        comp.with(|f| f.test_preview().unwrap().lose_helper());
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 0);
+        assert!(comp.asked.is_empty());
+        assert!(matches!(
+            comp.board().view(&comp.harness.ctx, &artifact(1)),
+            crate::core_client::card_snapshots::CardView::Unavailable
+        ));
+    }
+
+    // Given: cards in view, and a new projection replaces the session
+    // Then: what was in view is not worked for until the next frame says what is in view
+    #[test]
+    fn a_new_projection_forgets_what_was_in_view() {
+        let mut comp = Comp::new();
+        comp.want(&[artifact(1)]);
+        comp.with(|f| f.reset());
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 0);
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1);
+    }
+
+    // Given: seventeen cards all in view
+    // Then: sixteen pictures are kept, and the seventeenth is not made again and again
+    #[test]
+    fn a_picture_that_cannot_be_kept_is_not_made_again_while_the_view_stays() {
+        let mut comp = Comp::new();
+        let all: Vec<_> = (1..=17).map(artifact).collect();
+        comp.want(&all);
+        comp.pump();
+        comp.settle_until(|c| c.snapshot_reads() == 17 && !c.with(|f| f.snapshots.busy()));
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 17);
+        assert_eq!(comp.board().pictures(), 16);
     }
 }
