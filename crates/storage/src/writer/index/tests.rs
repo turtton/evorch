@@ -2100,17 +2100,19 @@ fn stopping_an_owner_never_joins_a_worker_blocked_on_a_full_writer_queue() {
     let (sender, receiver) = mpsc::sync_channel(1);
     sender.send(Command::Usage(Vec::new())).unwrap();
     let (ready, started) = mpsc::channel();
+    let (closed, finished) = mpsc::channel();
     let (jobs, _work) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         ready.send(()).unwrap();
-        let _ = sender.send(Command::Usage(Vec::new()));
+        assert!(sender.send(Command::Usage(Vec::new())).is_err());
+        closed.send(()).unwrap();
     });
-    started.recv_timeout(Duration::from_secs(30)).unwrap();
+    started.recv().unwrap();
     let conn = Connection::open_in_memory().unwrap();
     let mut job = super::IndexJob::inert();
     job.extractor = Some(super::Extractor {
         jobs,
-        _handle: worker,
+        handle: worker,
     });
     job.in_flight = true;
     super::stop_owner(&mut job, &conn).unwrap();
@@ -2118,9 +2120,9 @@ fn stopping_an_owner_never_joins_a_worker_blocked_on_a_full_writer_queue() {
         job.in_flight,
         "restart must retain the single outstanding worker"
     );
-    let extractor = job.extractor.take().unwrap();
     drop(receiver);
-    extractor._handle.join().unwrap();
+    super::join_extractor(&mut job);
+    finished.try_recv().unwrap();
 }
 
 // Keep a real WAL high-water, not a mocked file size. Autocheckpoint must not

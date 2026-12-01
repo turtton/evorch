@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use event_bus::{BucketKey, Event, UsageBucket};
 use rusqlite::Connection;
@@ -151,7 +151,7 @@ pub(super) fn run_writer_with_index(
         event_retention_cursor: Default::default(),
     };
     let mut seal_barrier = None;
-    loop {
+    let seal_reply = loop {
         let deadline = state.next_flush_at.min(state.next_checkpoint_at);
         let deadline = state
             .index
@@ -653,12 +653,12 @@ pub(super) fn run_writer_with_index(
                 } if commit.same_attempt(permit)));
                 let result =
                     crate::recovery::write_after_barrier(&state.conn, command, qualified.is_some());
-                let _ = reply.send(result);
                 // This seal is the final transaction of this writer. This is
                 // true even if its ACK was lost; the owner reads back from DB.
                 if qualified.is_some_and(|permit| permit.committed()) {
-                    break;
+                    break Some((reply, result));
                 }
+                let _ = reply.send(result);
             }
             Ok(Command::Barrier(permit, reply)) => {
                 let result = flush_usage(&mut state).and_then(|()| {
@@ -794,14 +794,11 @@ pub(super) fn run_writer_with_index(
                 super::admin_audit::run(&state.conn, write, reply);
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                super::index::shutdown(&mut state.index, &state.conn);
+                super::index::release_owner_on_shutdown(&mut state.index, &state.conn);
                 if let Err(error) = flush_usage(&mut state) {
                     tracing::warn!(error = %error, "storage final usage flush failed");
                 }
-                if let Err(error) = state.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
-                    tracing::warn!(error = %error, "storage final checkpoint failed");
-                }
-                break;
+                break None;
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -814,6 +811,34 @@ pub(super) fn run_writer_with_index(
         if seal_barrier.is_none() {
             run_due_work(&mut state, idle);
         }
+    };
+
+    // Drop queued commands and unblock any extractor completion send before
+    // joining its read-only connection. After a seal, no further transactions run.
+    drop(rx);
+    super::index::join_extractor(&mut state.index);
+    checkpoint_on_close(&state.conn);
+    if let Err((_conn, error)) = state.conn.close() {
+        tracing::warn!(%error, "storage writer connection close failed");
+    }
+    // The clean-stop owner opens a reader to verify the seal after this reply.
+    if let Some((reply, result)) = seal_reply {
+        let _ = reply.send(result);
+    }
+}
+
+fn checkpoint_on_close(conn: &Connection) {
+    // External readers can still pin the WAL. Do not wait on them or change
+    // the shutdown result; SQLite keeps the WAL intact when it cannot truncate.
+    let status = conn.busy_timeout(Duration::ZERO).and_then(|()| {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    });
+    match status {
+        Ok(0) => {}
+        Ok(_) => tracing::warn!("storage final WAL checkpoint busy; WAL was not truncated"),
+        Err(error) => tracing::warn!(%error, "storage final WAL checkpoint failed"),
     }
 }
 

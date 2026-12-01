@@ -369,6 +369,49 @@ fn writer_barrier_busy_does_not_authorize_the_seal() {
 }
 
 #[test]
+fn clean_seal_truncates_wal_before_readback_and_vacuum_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::StorageConfig {
+        db_path: dir.path().join("test.db"),
+        ..Default::default()
+    };
+    let db = Database::open(&config).unwrap();
+    let tx = committed(&db, "clean", 1);
+    drop(db);
+
+    let writer = crate::Storage::open(config.clone()).unwrap();
+    let handle = writer.handle();
+    // An idle read-only connection outlives the writer, so SQLite's implicit
+    // last-connection cleanup cannot stand in for explicit truncation.
+    let reader = Database::open_for_inspection(&config.db_path).unwrap();
+    let permit = authority();
+    handle.barrier_for_clean_stop(&permit).unwrap();
+    let sealed = handle
+        .mutate_restart(
+            "clean".into(),
+            Some(tx.revision),
+            RestartMutation::SealCleanStop {
+                capture_digest: tx.manifest_digest.unwrap(),
+                commit: permit,
+            },
+        )
+        .unwrap();
+    assert_eq!(sealed.phase, RestartPhase::Sealed);
+    assert!(
+        handle.barrier().is_err(),
+        "seal must end command processing"
+    );
+    assert_eq!(crate::db::file_sizes(&config.db_path).unwrap().wal, 0);
+    assert_eq!(reader.restart_transaction("clean").unwrap(), Some(sealed));
+    writer.close();
+    drop(reader);
+
+    let preview =
+        crate::maintenance::vacuum_database(&config.db_path, &Default::default()).unwrap();
+    assert!(preview.preview);
+}
+
+#[test]
 fn clean_create_preserves_prior_retry_pending_without_recapturing_it() {
     let db = Database::open_in_memory().unwrap();
     seed(&db, "run");
