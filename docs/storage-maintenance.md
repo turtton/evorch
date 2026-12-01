@@ -27,8 +27,10 @@ resume intent の ACK は、単一 writer が `synchronous=FULL` で **WAL に c
 barrier は先行する buffered usage も保存し、checkpoint が busy または未完了なら失敗を
 返す。
 
-**WAL (`$DB-wal`) を手で消してはいけない。** 異常終了後は、DB 本体と対応する WAL を
-揃えたまま SQLite で開く。checkpoint 前の commit は WAL にしかないことがある。
+**WAL (`$DB-wal`) を手で消してはいけない。** `#1174` 以降の正常終了 / clean stop では writer 終了時に
+`PRAGMA wal_checkpoint(TRUNCATE)` を試行して WAL を空にするが、外部 reader が残っている場合や
+異常終了後は未反映の commit が WAL に残ることがある。バックアップ時も DB 本体と対応する WAL
+（および索引の `-shm`）は一組で扱い、異常終了後は揃えたまま SQLite で開く。
 `-shm` は SQLite が再構築できる索引であり、commit の正本ではない。
 
 この保証は SQLite VFS・OS・ストレージが同期要求を正しく履行することが前提で、媒体故障、
