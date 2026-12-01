@@ -1220,6 +1220,13 @@ impl AgentRuntime {
             if let Some(lead) = lane.lead_thread_id {
                 self.schedule_lane_deliveries(&lead);
             }
+            // The receipt cleared the lane's current close without any ledger event.
+            self.lane_state_changed(
+                &lane.thread_id,
+                event_bus::DiagnosticSeverity::Info,
+                event_bus::event::diagnostic_codes::LANE_INPUT_ACCEPTED,
+                "User input receipt committed",
+            );
         }
         self.schedule_lane_deliveries(&thread);
         Ok(())
@@ -1766,6 +1773,26 @@ impl crate::agent_loop::LoopState {
                 event_bus::DiagnosticSeverity::Info,
                 event_bus::event::diagnostic_codes::LANE_NUDGE_ACCEPTED,
                 "Nudge input receipt committed",
+            );
+        }
+        // Adopting an answer or intervention addressed to the lane's own thread also
+        // clears its current close.
+        let own_lane = store.handle.lane_by_thread(thread).ok().flatten();
+        if let Some(own) = own_lane
+            && missing.iter().any(|n| {
+                n.lane_id == own.lane_id
+                    && matches!(
+                        n.kind,
+                        LaneNotificationKind::Answer { .. }
+                            | LaneNotificationKind::Intervention { .. }
+                    )
+            })
+        {
+            runtime.lane_state_changed(
+                thread,
+                event_bus::DiagnosticSeverity::Info,
+                event_bus::event::diagnostic_codes::LANE_INPUT_ACCEPTED,
+                "Answer or intervention input receipt committed",
             );
         }
         // The storage transaction also committed completed-root wake guards.

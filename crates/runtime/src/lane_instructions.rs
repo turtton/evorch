@@ -57,6 +57,7 @@ impl AgentRuntime {
             return Err(LaneError::new("not_current_lead", "caller is not a lead"));
         };
         let lane_id = request.lane_id.clone();
+        let revises_brief = matches!(request.action, LaneInstructionAction::ReviseBrief { .. });
         let operation = store
             .handle
             .apply_lane_instruction(
@@ -77,12 +78,19 @@ impl AgentRuntime {
                 .ok()
                 .flatten()
         });
-        let destination = store
-            .handle
-            .lane(&lane_id)
-            .ok()
-            .flatten()
-            .map(|lane| lane.thread_id);
+        let lane = store.handle.lane(&lane_id).ok().flatten();
+        // A brief revision moves the revision and clears the lane's current close, but
+        // appends no event of its own: tell the hosts to read the lane again.
+        if revises_brief
+            && operation.changed
+            && !operation.replayed
+            && let Some(lane) = &lane
+        {
+            self.shared.bus.emit(event_bus::Event::new(
+                lane.brief_revised_event(Some(caller.to_string())),
+            ));
+        }
+        let destination = lane.map(|lane| lane.thread_id);
         drop(completion);
         if delivery == Some(LaneInstructionDelivery::Queued)
             && let Some(thread) = destination

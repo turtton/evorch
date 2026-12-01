@@ -508,6 +508,9 @@ pub mod diagnostic_codes {
     pub const LANE_STALL_CHANGED: &str = "lane_stall_changed";
     /// A nudge input receipt committed; re-query the lane state.
     pub const LANE_NUDGE_ACCEPTED: &str = "lane_nudge_accepted";
+    /// A real user input reached a lane (or an answer or intervention was delivered to
+    /// it): its current close may have been cleared; re-query the lane.
+    pub const LANE_INPUT_ACCEPTED: &str = "lane_input_accepted";
     /// A lane's close was newly recorded (by its lead or by a person); re-query the lane.
     /// A close appends no ledger event, so this is the signal a lane view reads again on.
     pub const LANE_CLOSED: &str = "lane_closed";
@@ -527,6 +530,7 @@ pub mod diagnostic_codes {
     pub const ALL: &[&str] = &[
         LANE_STALL_CHANGED,
         LANE_NUDGE_ACCEPTED,
+        LANE_INPUT_ACCEPTED,
         LANE_CLOSED,
         LANE_UNCOLLECTED_CREATION_SUPPRESSED,
         LANE_RESTORE_RETRY_SUPPRESSED,

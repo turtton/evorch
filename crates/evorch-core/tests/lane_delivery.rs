@@ -743,3 +743,106 @@ async fn a_detach_reaches_the_lead_that_detached_the_lane_and_the_lane_thread_wh
     }
     core.boot.shutdown().await.unwrap();
 }
+
+impl Core {
+    /// A person ends the lane from the screen, with the revisions the close dialog read.
+    fn close_by_hand(&self, lane_id: &str, request_id: &str) {
+        use workbench_protocol::lane_management::{CloseLane, HumanLaneCloseKind};
+        use workbench_protocol::namespaces::{LanesCommand, LanesQuery, LanesReply};
+
+        let lane_id = workbench_protocol::lane_attention::LaneId::new(lane_id).unwrap();
+        let QueryReply::Lanes(LanesReply::LaneClosePreview(preview)) = self.query(
+            &format!("{request_id}-preview"),
+            Query::Lanes(LanesQuery::GetLaneClosePreview {
+                lane_id: lane_id.clone(),
+            }),
+        ) else {
+            panic!("a close preview was expected");
+        };
+        let ReplyPayload::Command(_) = self.request(
+            request_id,
+            RequestBody::Command(Command::Lanes(LanesCommand::CloseLane(CloseLane {
+                lane_id,
+                kind: HumanLaneCloseKind::Complete,
+                ready_seq: None,
+                expected_management_revision: preview.management_revision,
+                expected_request_revision: preview.request_revision,
+                note: "checked by hand".into(),
+            }))),
+        ) else {
+            panic!("expected a command reply");
+        };
+    }
+}
+
+impl Client {
+    /// Waits for the lane to be announced with its close standing (`true`) or gone (`false`).
+    async fn lane_close(&mut self, lane_id: &str, standing: bool) {
+        use workbench_protocol::events::UiEvent;
+        use workbench_protocol::namespaces::LanesEvent;
+
+        self.until(|event| match event {
+            UiEvent::Lanes(LanesEvent::LaneChanged { lane, .. })
+                if lane.lane_id.as_str() == lane_id && lane.current_close.is_some() == standing =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
+    let mut core = Core::open().await;
+    let lead = core.start_lead();
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let lane = core
+        .boot
+        .runtime
+        .open_lane(lead, "reopen-lane", brief())
+        .unwrap();
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    let mut client = core.client();
+
+    // A message through the conversation command.
+    core.close_by_hand(&lane.lane_id, "close-1");
+    client.lane_close(&lane.lane_id, true).await;
+    let ReplyPayload::Command(_) = core.request(
+        "reopen",
+        RequestBody::Command(Command::Conversation(ConversationCommand::SendChat(
+            SendChat {
+                project: core.project(),
+                thread: ThreadId::new(&lane.thread_id).unwrap(),
+                submission_id: SubmissionId::new("reopen-1").unwrap(),
+                composer_role: ComposerRole::Orchestrator,
+                text: "please continue the lane".into(),
+                skills: Vec::new(),
+                attachments: Vec::new(),
+                model_preference: None,
+                fork_seed: None,
+            },
+        ))),
+    ) else {
+        panic!("expected a command reply");
+    };
+    client.lane_close(&lane.lane_id, false).await;
+    assert!(
+        core.lane_detail(&lane.lane_id)
+            .summary
+            .current_close
+            .is_none()
+    );
+
+    // A message sent to the live root run itself is the same input.
+    core.close_by_hand(&lane.lane_id, "close-2");
+    client.lane_close(&lane.lane_id, true).await;
+    core.boot
+        .runtime
+        .send_message(lane.root_run_id, "and once more".into())
+        .unwrap();
+    client.lane_close(&lane.lane_id, false).await;
+    core.boot.shutdown().await.unwrap();
+}

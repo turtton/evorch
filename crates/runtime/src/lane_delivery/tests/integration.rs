@@ -236,10 +236,23 @@ async fn run_scale() {
         attention(&f).is_empty(),
         "answers resolve attention, not reading or notification ACKs"
     );
+    let mut events = f.runtime.shared.bus.subscribe();
     for (lane, child) in lanes.iter().zip(children) {
         assert_eq!(
             drive(&f, &lane.thread_id).await,
             LaneDeliveryOutcome::Delivered { notifications: 4 }
+        );
+        assert!(
+            events
+                .drain_pending_snapshot()
+                .into_iter()
+                .any(|e| matches!(
+                    e.kind,
+                    event_bus::EventKind::Diagnostic(d)
+                        if d.code == event_bus::event::diagnostic_codes::LANE_INPUT_ACCEPTED
+                            && d.thread_id.as_deref() == Some(lane.thread_id.as_str())
+                )),
+            "an adopted answer tells the hosts to read the lane again"
         );
         f.runtime.wait(child).await.unwrap();
         assert!(

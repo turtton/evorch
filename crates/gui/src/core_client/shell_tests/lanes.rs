@@ -627,6 +627,44 @@ fn a_closed_lane_threads_row_shows_its_badge_without_a_menu_a_tab_or_a_card() {
     );
 }
 
+// Given: a lane the ledger closed, whose run does not work, with the Continue button, a
+//        supplement or a notice making it work while the close stands
+// When: the sidebar is drawn, then the lane's run works, then a message clears the close
+// Then: the row says closed, then closed · running, then carries no badge and the run's own
+//       state alone
+#[test]
+fn a_closed_lane_that_runs_says_so_and_a_cleared_close_leaves_no_badge() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen.shared.lock().unwrap().cache.runs.insert(
+        "run-4".into(),
+        view(
+            json!({"id": "run-4", "thread": "thr-4", "role": "orchestrator",
+            "phase": "waiting_for_user", "revision": "1"}),
+        ),
+    );
+    screen.settle_lanes_with(&detail_closed(Some("lead_closed")));
+    screen.harness.get_by_label("Lane close: closed");
+
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .get_mut("run-4")
+        .unwrap()
+        .phase = RunPhase::Running;
+    screen.harness.run_steps(2);
+    assert_eq!(close_badges(&screen), 1);
+    screen
+        .harness
+        .get_by_label("Lane close: closed \u{b7} running");
+
+    announce(&mut screen, &detail_closed(None));
+    assert_eq!(close_badges(&screen), 0);
+}
+
 // Given: a lane the ledger closed in each of the three ways
 // When: the sidebar is drawn
 // Then: the row says closed, closed (unverified) or discarded
