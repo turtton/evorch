@@ -420,10 +420,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // is refused the same way instead of failing at its first restart request. Version 6 added
 // the credential fingerprint to every credential slot, which a version 5 client's slot
 // (`deny_unknown_fields`) does not accept, so a version 5 client is refused here instead of
-// losing its connection when it first reads the credential status.
+// losing its connection when it first reads the credential status. Version 7 added the thread
+// list's plan progress (`ThreadSummary::plan_progress`), which a version 6 client does not accept.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(6));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(7));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -431,6 +432,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(3),
         ProtocolVersion(4),
         ProtocolVersion(5),
+        ProtocolVersion(6),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

@@ -548,6 +548,41 @@ fn a_lane_thread_is_marked_without_a_lead_and_an_ordinary_one_carries_no_marker(
     );
 }
 
+#[test]
+fn plan_progress_is_omitted_when_absent_and_carries_only_the_two_counts() {
+    let ordinary = serde_json::to_value(thread_summary()).unwrap();
+    assert!(ordinary.get("plan_progress").is_none(), "{ordinary}");
+    let planned = serde_json::to_value(planned_thread()).unwrap();
+    assert_eq!(
+        planned["plan_progress"],
+        json!({"completed": 3, "total": 7})
+    );
+    assert_eq!(
+        serde_json::from_value::<ThreadSummary>(planned.clone()).unwrap(),
+        planned_thread()
+    );
+    let mut extra = planned;
+    extra["plan_progress"]["weighted_ppm"] = json!(1);
+    assert!(serde_json::from_value::<ThreadSummary>(extra).is_err());
+}
+
+#[test]
+fn plan_progress_must_have_a_total_and_not_exceed_it() {
+    let with = |completed, total| ThreadSummary {
+        plan_progress: Some(workbench_protocol::views::ThreadPlanProgress { completed, total }),
+        ..thread_summary()
+    };
+    for valid in [(0, 1), (3, 7), (7, 7)] {
+        assert!(with(valid.0, valid.1).validate().is_ok(), "{valid:?}");
+    }
+    for invalid in [(0, 0), (1, 0), (8, 7)] {
+        assert!(
+            with(invalid.0, invalid.1).validate().is_err(),
+            "{invalid:?}"
+        );
+    }
+}
+
 // --- capability gating ---------------------------------------------------
 
 #[test]

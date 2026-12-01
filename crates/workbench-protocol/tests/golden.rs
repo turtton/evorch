@@ -388,6 +388,7 @@ fn views_golden() {
             ("thread_summary".into(), thread_summary()),
             ("branched_thread".into(), branched_thread()),
             ("lane_thread".into(), lane_thread()),
+            ("planned_thread".into(), planned_thread()),
         ],
     );
     check(
