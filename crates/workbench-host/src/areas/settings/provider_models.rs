@@ -133,6 +133,85 @@ pub(super) fn candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandbox::{CredentialStore, FileCredentialStore, Secret};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn discovery_checks_the_profiles_oauth_account_and_hides_http_error_bodies() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer account-access-token"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("private provider detail"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileCredentialStore::open(dir.path()).unwrap());
+        let discovery = ModelFetch::production(store.clone());
+        let profile = config::ProviderProfileConfig {
+            provider_type: config::ProviderTypeConfig::AnthropicSubscription,
+            api_protocol: config::ApiProtocolConfig::AnthropicMessages,
+            base_url: server.uri(),
+            credential: config::CredentialRefConfig::Keyring {
+                service: "evorch".into(),
+                account: "oauth-account".into(),
+            },
+            models: vec![config::types::provider::ModelEntryConfig::enabled(
+                "claude-test",
+            )],
+            excluded_models: vec![],
+            default_model: "claude-test".into(),
+            edit_tool: None,
+            show_quota: None,
+        };
+        let fetch = || (discovery.fetcher)("profile-name".into(), profile.clone());
+        let bundle = |access_token: &str, expires_at: u64| {
+            Secret::from(
+                serde_json::json!({
+                    "access_token": access_token,
+                    "refresh_token": "",
+                    "expires_at": expires_at,
+                })
+                .to_string(),
+            )
+        };
+        store
+            .set("profile-name", &bundle("other-access-token", u64::MAX))
+            .unwrap();
+
+        let expected_failure = |message: &str| Err(FetchFailure::Failed(message.into()));
+        let unusable =
+            expected_failure("the provider could not be reached or its answer could not be read");
+        assert_eq!(fetch().await, unusable, "missing OAuth credential");
+        store
+            .set(
+                "oauth-account",
+                &Secret::from("invalid OAuth bundle".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(fetch().await, unusable, "invalid OAuth credential");
+        // An empty refresh token exercises expiry without contacting a live issuer.
+        store
+            .set("oauth-account", &bundle("expired-access-token", 0))
+            .unwrap();
+        assert_eq!(
+            fetch().await,
+            expected_failure("the provider answered HTTP 401"),
+            "expired OAuth credential"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        store
+            .set("oauth-account", &bundle("account-access-token", u64::MAX))
+            .unwrap();
+        assert_eq!(
+            fetch().await,
+            expected_failure("the provider answered HTTP 502"),
+            "the wire failure uses the status, not the provider body"
+        );
+    }
 
     #[test]
     fn candidates_are_sorted_deduplicated_and_bounded_with_the_cut_said() {
