@@ -24,8 +24,6 @@ mod public_restart_archive;
 mod public_restart_lanes;
 #[path = "../shared-test-support/public_restart_product.rs"]
 mod public_restart_product;
-#[path = "../shared-test-support/signal_entry.rs"]
-mod signal_entry;
 #[path = "renderer_support/without_artifact_tool.rs"]
 mod without_artifact_tool;
 

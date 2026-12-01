@@ -77,7 +77,7 @@ pub(super) fn start(env: &IsolatedEnv) -> (ManagedProcess, PathBuf) {
 }
 
 pub(crate) fn run() -> Result<(), BootstrapError> {
-    let mask = crate::signal_entry::mask().clone();
+    let mask = crate::product_exec::old_core::signal_entry::mask().clone();
     let config = PathBuf::from(std::env::var_os("EVORCH_COLD_CACHE_CONFIG").unwrap());
     let identity = ConfigIdentity::new(&config)?;
     let launch = LaunchGuard::acquire(&identity)?;
