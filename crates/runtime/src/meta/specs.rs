@@ -527,6 +527,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn advisor_delegate_schema_describes_each_category_selection_criteria() {
+        let specs = crate::META_OPS.iter().map(|name| tool_spec(name)).collect();
+        let visible =
+            crate::ExecutionPolicy::for_role(agents::Role::Orchestrator).filter_tool_specs(specs);
+        let delegate = visible.iter().find(|spec| spec.name == "delegate").unwrap();
+        let branches = delegate.input_schema["properties"]["target"]["anyOf"]
+            .as_array()
+            .unwrap();
+        let branch = |role: &str| {
+            branches
+                .iter()
+                .find(|branch| branch["properties"]["role"]["const"] == role)
+                .unwrap()
+        };
+
+        for role in ["advisor", "oracle"] {
+            let description = branch(role)["properties"]["category"]["description"]
+                .as_str()
+                .unwrap();
+            let requirements = description
+                .split_once("requirements: ")
+                .and_then(|(_, rest)| rest.split_once(" optimization: "))
+                .map(|(requirements, _)| requirements)
+                .unwrap();
+            let optimization = description
+                .split_once("optimization: ")
+                .and_then(|(_, rest)| rest.split_once(" Omit"))
+                .map(|(optimization, _)| optimization)
+                .unwrap();
+
+            for criterion in [
+                "tensions between requirements",
+                "ways to scope the work",
+                "how an acceptance criterion should be read",
+                "missing acceptance criteria",
+            ] {
+                assert!(requirements.contains(criterion), "{role}: {criterion}");
+            }
+            for criterion in [
+                "lower cost, latency or complexity",
+                "tell cause hypotheses apart by the next check to run",
+                "review finding and the fix disagree",
+            ] {
+                assert!(optimization.contains(criterion), "{role}: {criterion}");
+            }
+
+            assert!(!requirements.contains("tell cause hypotheses apart by the next check to run"));
+            assert!(!requirements.contains("review finding and the fix disagree"));
+            assert!(!optimization.contains("how an acceptance criterion should be read"));
+            assert!(!optimization.contains("missing acceptance criteria"));
+        }
+    }
+
     /// ADR 0046 PR4: the plan-review category says what a plan review returns (the three
     /// verdicts), once; the reviewer branch and the planner branch do not repeat it.
     #[test]
