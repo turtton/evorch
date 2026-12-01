@@ -255,7 +255,7 @@ impl RestartCoordinator {
             .service()
             .invocations()
             .clone();
-        let (operation, prior) = {
+        let (operation, prior) = loop {
             let mut state = self.0.state.lock().unwrap();
             if state.capture_started
                 || matches!(
@@ -264,6 +264,18 @@ impl RestartCoordinator {
                 )
             {
                 return Err("planned capture or another shutdown already owns exit".into());
+            }
+            // An owned cancellation runs outside this mutex (#886). Once runtime
+            // has moved its generation, closing admission makes it retire the
+            // queued launches it was about to persist. Let the owner settle,
+            // then take over as before; otherwise do not wait.
+            if state.owned_cancel().is_some() {
+                let changed = self.subscribe();
+                drop(state);
+                #[cfg(test)]
+                self.0.hooks.clean_stop_waits_for_owner();
+                wait_for_change(changed);
+                continue;
             }
             let operation = CleanStop::new(accepted, signals);
             self.0.runtime.close_clean_stop_admission();
@@ -280,9 +292,11 @@ impl RestartCoordinator {
             state.sealed = None;
             state.attempt = None;
             let prior = state.id.take();
+            // Discard a mark an invalidated owner may have left behind.
+            state.owned_cancel = None;
             state.clean_stop = Some(operation.clone());
             self.publish(&mut state, RestartPhase::ShuttingDown);
-            (operation, prior)
+            break (operation, prior);
         };
         operation.stage(CleanStopProgress::NaturalWait);
         let mut exit = host.take_clean_stop_exit(&self.0.gate)?;
@@ -659,6 +673,25 @@ fn seal(
     }
     db.read_clean_stop_seal(&id, tx.metadata.storage_version)
         .map_err(|e| unknown(text(e)))
+}
+
+/// Block this thread until the coordinator publishes again. Clean stop is a
+/// synchronous call that may run on an executor thread; parking the thread
+/// keeps the wait on the existing `Inner.changed` without another primitive.
+/// `unconstrained` keeps an exhausted task budget from turning it into a spin.
+fn wait_for_change(mut changed: tokio::sync::watch::Receiver<u64>) {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut change = std::pin::pin!(tokio::task::unconstrained(changed.changed()));
+    while change.as_mut().poll(&mut cx).is_pending() {
+        std::thread::park();
+    }
 }
 
 fn text(error: impl ToString) -> String {

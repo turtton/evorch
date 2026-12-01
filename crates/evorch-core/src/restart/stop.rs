@@ -33,6 +33,19 @@ impl RestartCoordinator {
                 Err(RuntimeError::RestartBusy)
             };
         }
+        // Our own cancellation may be waiting for a writer ACK under runtime's
+        // quiesce mutex: answer before delivery or any runtime observation.
+        if state.owned_cancel().is_some() {
+            return Err(RuntimeError::RestartBusy);
+        }
+        // Observed under this guard before delivery changes the runs; shown
+        // only if this Stop goes on to cancel the attempt itself.
+        let blockers = state
+            .attempt
+            .is_some()
+            .then(|| self.0.runtime.restart_blockers());
+        #[cfg(test)]
+        self.0.hooks.stop_delivers();
         // Do not publish Cancelling before terminal admission accepts the Stop.
         let result = delivery.deliver();
         #[cfg(target_os = "linux")]
@@ -44,9 +57,10 @@ impl RestartCoordinator {
             // A successful Stop cancels preparation even before runtime sealing.
             // After sealing, delivery may already have finished that cancellation.
             if result.is_ok() && status == RestartAttemptState::Active {
-                let cancellation = self.0.runtime.cancel_restart_quiesce(&attempt);
-                self.synchronize_attempt(&mut state, &attempt);
-                cancellation?;
+                let id = state.id.expect("an attempt has an ID");
+                self.begin_owned_cancel(&mut state, id, blockers.unwrap_or_default());
+                drop(state);
+                self.run_owned_cancel(id, &attempt).0?;
             }
         } else if result.is_ok() && state.phase == RestartPhase::PreparingDrains {
             Self::abort_worker(&mut state);

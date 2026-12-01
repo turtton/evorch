@@ -423,6 +423,16 @@ impl StorageHandle {
         self.request(|reply| Command::ObserveCleanStop(observer, reply))
     }
 
+    /// Observe this writer's `save_resume_intent` requests on the sending side,
+    /// between a successful send and the wait for its ACK.
+    #[cfg(feature = "test-support")]
+    pub fn observe_resume_intent_sent_for_test(
+        &self,
+        observer: crate::test_support::ResumeIntentSentObserver,
+    ) {
+        *self.3.resume_intent_sent.lock().unwrap() = Some(observer);
+    }
+
     pub(crate) fn thread_ledger_clock(
         &self,
     ) -> &Arc<crate::thread_ledger_fence::ThreadLedgerClock> {
@@ -451,6 +461,8 @@ pub type UsageCommitObserver = dyn Fn(&[Option<String>]) + Send + Sync;
 struct CommitObservers {
     events: std::sync::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
     usage: std::sync::Mutex<Vec<std::sync::Weak<UsageCommitObserver>>>,
+    #[cfg(feature = "test-support")]
+    resume_intent_sent: std::sync::Mutex<Option<crate::test_support::ResumeIntentSentObserver>>,
 }
 impl std::fmt::Debug for CommitObservers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

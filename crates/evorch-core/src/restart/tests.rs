@@ -1,5 +1,7 @@
 use super::*;
 mod approvals;
+mod cancel_window;
+pub(super) use cancel_window::CancelWindowHooks;
 #[cfg(target_os = "linux")]
 mod clean_stop;
 pub(crate) mod finalization;
@@ -315,6 +317,7 @@ fn dto_bounds_blockers_and_omits_internal_incarnations() {
                 uninterruptible_tool: None,
             })
             .collect(),
+        blocker_total: 70,
     };
     let dto = snapshot.to_dto();
     dto.validate().unwrap();

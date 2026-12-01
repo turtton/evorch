@@ -19,6 +19,10 @@ pub enum CleanStopWriterStep {
 
 pub type CleanStopWriterObserver = Arc<dyn Fn(CleanStopWriterStep) + Send + Sync>;
 
+/// Called with the run ID of a `save_resume_intent` request after the request
+/// reached this writer's queue and before its caller waits for the ACK.
+pub type ResumeIntentSentObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Inspect just this SQLite connection, including a snapshot pinned by an
 /// unfinished statement in autocommit mode.
 pub fn has_active_transaction(db: &crate::Database) -> Result<bool, crate::StorageError> {
