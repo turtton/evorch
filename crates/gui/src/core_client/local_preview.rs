@@ -384,8 +384,15 @@ enum Work {
 
 impl State {
     fn next(&mut self) -> Option<(TabId, Work)> {
-        // Free cancelled reservations and turn off hidden streams before
-        // submitting new work (which can take a while in the single executor).
+        // CloseSession can wait for CEF to close the browser. Stop streaming
+        // first, even if the close or a scope change is what hid the tab.
+        if let Some((&id, _)) = self
+            .tabs
+            .iter()
+            .find(|(_, slot)| slot.streaming && (!slot.visible || slot.cancelled))
+        {
+            return Some((id, Work::Streaming(false)));
+        }
         if let Some((&id, slot)) = self.tabs.iter_mut().find(|(_, slot)| slot.cancelled) {
             return Some((
                 id,
@@ -393,13 +400,6 @@ impl State {
                     submitted: slot.open.take().is_none(),
                 },
             ));
-        }
-        if let Some((&id, _)) = self
-            .tabs
-            .iter()
-            .find(|(_, slot)| slot.streaming && !slot.visible)
-        {
-            return Some((id, Work::Streaming(false)));
         }
         if let Some((id, open)) = self
             .tabs
@@ -649,17 +649,18 @@ enum Update {
 
 fn commit_update(shared: &Shared, tab: TabId, update: Update) {
     let mut state = shared.state.lock().unwrap();
-    if let Some(slot) = state.tabs.get_mut(&tab)
-        && !slot.cancelled
-    {
+    if let Some(slot) = state.tabs.get_mut(&tab) {
         let mut out = slot.output.lock().unwrap();
         match update {
+            // A cancelled tab still needs to turn off a stream whose enable
+            // was already in flight. No cancelled result reaches the UI.
+            Update::Streaming(enabled) => slot.streaming = enabled,
+            _ if slot.cancelled => {}
             Update::Opened(viewport) => {
                 slot.opened = true;
                 out.status = Status::Ready(viewport);
             }
             Update::Resized(viewport) => out.status = Status::Ready(viewport),
-            Update::Streaming(enabled) => slot.streaming = enabled,
             Update::Action(result) => out.action = ActionState::Done(result),
         }
     }

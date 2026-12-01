@@ -136,6 +136,15 @@ fn mailbox_disables_hidden_streams_and_preserves_ordered_input() {
     assert!(matches!(next(), Work::Input(Input::ImeSet { .. })));
     assert!(matches!(next(), Work::Input(Input::Insert { .. })));
     assert!(owner.shared.state.lock().unwrap().next().is_none());
+
+    owner.set_scope(None);
+    // Even a late enable acknowledgement cannot leave the stream running while
+    // a cancelled tab waits for CloseSession.
+    commit_update(&owner.shared, tab.id, Update::Streaming(true));
+    assert!(matches!(next(), Work::Streaming(false)));
+    commit_update(&owner.shared, tab.id, Update::Streaming(false));
+    assert!(matches!(next(), Work::Close { submitted: true }));
+    assert!(matches!(tab.status(), Status::Ended(Error::Cancelled)));
 }
 
 #[test]
@@ -302,6 +311,23 @@ fn cef_local_owner_streams_captures_and_joins_on_shutdown() {
         _ => panic!("expected a PNG"),
     }
     assert!(tab.take_frame().is_none());
+    tab.set_visible(true);
+    let profile = || {
+        let mut entries = fs::read_dir(dir.path().join("gui-preview-profiles")).unwrap();
+        let path = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        path
+    };
+    let generation_profile = profile();
+    assert_eq!(next(&events, || tab.take_frame()).tab, tab.id);
+    drop(tab);
+    let reopened = owner
+        .open(SCOPE, page(b"<body>same helper</body>"))
+        .unwrap();
+    ready(&reopened, &events);
+    reopened.set_visible(true);
+    assert_eq!(next(&events, || reopened.take_frame()).tab, reopened.id);
+    assert_eq!(profile(), generation_profile);
     owner.shutdown().join().unwrap();
     assert_eq!(profiles(dir.path()), 0);
 }
