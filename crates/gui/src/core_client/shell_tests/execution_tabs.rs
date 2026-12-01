@@ -82,9 +82,10 @@ impl Screen {
     }
 }
 
-// Given: the default window on thr-1 with 0, 9, 10, 99, 100 and 1000 subagents
+// Given: the default layout on thr-1 in the default 1280×720 window and in a 1440×900 one,
+//        with 0, 9, 10, 99, 100 and 1000 subagents
 // When: the right-hand top tab bar is drawn and each of its tabs is pressed in turn
-// Then: whatever the count, the four tabs do not overlap, lie inside the leaf without the
+// Then: whatever the size and count, the four tabs do not overlap, lie inside the leaf without the
 //       tab bar scrolling, and each comes to the front when pressed; the whole name with the
 //       whole count stays the accessible name
 #[test]
@@ -94,8 +95,13 @@ fn the_four_tabs_fit_the_column_whatever_the_subagent_count() {
         ("Working note tab", CoreTab::WorkingNote),
         ("Teams tab", CoreTab::Feature(FeatureId::Teams)),
     ];
-    for count in [0usize, 9, 10, 99, 100, 1000] {
-        let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let [width, height] = crate::window::DEFAULT_INNER_SIZE;
+    let sizes = [egui::vec2(width, height), egui::vec2(1440.0, 900.0)];
+    for (size, count) in sizes
+        .into_iter()
+        .flat_map(|size| [0usize, 9, 10, 99, 100, 1000].map(|count| (size, count)))
+    {
+        let mut screen = screen(size);
         {
             let mut shared = screen.shared.lock().unwrap();
             for index in 0..count {
@@ -116,20 +122,23 @@ fn the_four_tabs_fit_the_column_whatever_the_subagent_count() {
             if let Some((name, tab)) = front {
                 screen.harness.get_by_label(name).click();
                 screen.harness.run_steps(3);
-                assert_eq!(screen.front_of_leaf(*tab), *tab, "{count}: {name}");
+                assert_eq!(screen.front_of_leaf(*tab), *tab, "{size:?} {count}: {name}");
             }
             let dock = &screen.harness.state().dock;
             let path = dock.find_tab(&execution).unwrap();
             let leaf = dock.leaf(path.node_path()).unwrap();
             let (right, scroll) = (leaf.rect.right(), leaf.scroll);
-            assert_eq!(scroll, 0.0, "{count}: the tab bar scrolls");
+            assert_eq!(scroll, 0.0, "{size:?} {count}: the tab bar scrolls");
             let mut previous_right = f32::MIN;
             for (name, _) in &names {
                 let rect = screen.harness.get_by_label(name).rect();
-                assert!(rect.left() > previous_right, "{count}: {name} overlaps");
+                assert!(
+                    rect.left() > previous_right,
+                    "{size:?} {count}: {name} overlaps"
+                );
                 assert!(
                     rect.right() <= right,
-                    "{count}: {name} sticks out: {rect:?}"
+                    "{size:?} {count}: {name} sticks out: {rect:?}"
                 );
                 previous_right = rect.right();
             }
