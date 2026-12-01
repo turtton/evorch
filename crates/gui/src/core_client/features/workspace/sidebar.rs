@@ -654,6 +654,10 @@ fn pull_request_row(
 const CLOSE_BADGE_HOVER: &str =
     "Only the lane's ledger entry ended: its run was not stopped and nothing was deleted.";
 
+/// What the badge adds while the lane's run works: the close stands though the lane runs.
+const CLOSE_RUNNING_HOVER: &str =
+    "The close is still recorded while the lane runs. Sending the lane a message clears it.";
+
 /// The badge of a lane thread's row whose close stands, once its lane was read. A row on
 /// screen whose lane was not asked for yet asks for it; the hidden pass that only collects
 /// requests asks for nothing. Nothing is drawn for a lane that is unread, refused or not closed.
@@ -663,11 +667,21 @@ fn lane_close_row(ui: &mut Ui, menu: &LaneMenu, row: &ThreadRow<'_>, requests: &
     };
     let thread = &row.summary.id;
     if let Some(kind) = menu.current_close(thread) {
-        close_badge(
-            ui,
-            close_badge_text(kind),
-            &format!("{}\n{CLOSE_BADGE_HOVER}", close_kind_label(kind)),
-        );
+        let (text, hover) = if row.running {
+            (
+                format!("{} \u{b7} running", close_badge_text(kind)),
+                format!(
+                    "{}\n{CLOSE_BADGE_HOVER}\n{CLOSE_RUNNING_HOVER}",
+                    close_kind_label(kind)
+                ),
+            )
+        } else {
+            (
+                close_badge_text(kind).to_owned(),
+                format!("{}\n{CLOSE_BADGE_HOVER}", close_kind_label(kind)),
+            )
+        };
+        close_badge(ui, &text, &hover);
     }
     if !menu.is_known(thread) && ui.is_visible() && ui.is_rect_visible(ui.max_rect()) {
         requests.lanes.push(LaneIntent::Lookup {
