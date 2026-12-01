@@ -62,6 +62,7 @@ fn thread_summary() -> ThreadSummary {
         lead_thread: None,
         branch_origin: None,
         lane: false,
+        plan_progress: None,
         revision: 1.into(),
         updated_at: 1.into(),
     }

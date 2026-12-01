@@ -26,10 +26,12 @@ impl ProtocolVersion {
     /// interrupt policy (`RestartBinding::interrupt_on_timeout`), its typed
     /// diagnostic (`RestartManagementStatus::diagnostic`) and the typed refusal
     /// reason (`ErrorDetails::RestartRefusal`); version 6 adds the credential fingerprint
-    /// (`CredentialSlot::fingerprint`), which a version 5 peer rejects as an unknown field.
+    /// (`CredentialSlot::fingerprint`), which a version 5 peer rejects as an unknown field;
+    /// version 7 adds the thread list's plan progress (`ThreadSummary::plan_progress`), which a
+    /// version 6 peer rejects as an unknown field.
     /// Earlier versions are not spoken at all, so a mismatched core and client fail the
     /// handshake instead of the first decode.
-    pub const CURRENT: Self = Self(6);
+    pub const CURRENT: Self = Self(7);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

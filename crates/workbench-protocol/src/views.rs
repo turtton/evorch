@@ -95,8 +95,21 @@ pub struct ThreadSummary {
     /// (no branching from it) read this, never an id or a lead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lane: bool,
+    /// How many of the thread's plan tasks without subtasks are completed. Absent when the
+    /// thread has no plan or its plan has no tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_progress: Option<ThreadPlanProgress>,
     pub revision: Revision,
     pub updated_at: UnixMillis,
+}
+
+/// The completed and total plan tasks that have no subtasks, for a thread list's progress bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadPlanProgress {
+    pub completed: u32,
+    /// At least 1, and at least `completed`.
+    pub total: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -670,6 +683,14 @@ impl ThreadSummary {
         check_bytes("title", &self.title, MAX_TITLE_BYTES, true)?;
         if let Some(origin) = &self.branch_origin {
             origin.point.validate()?;
+        }
+        if let Some(progress) = &self.plan_progress
+            && (progress.total == 0 || progress.completed > progress.total)
+        {
+            return Err(ValidationError::Inconsistent {
+                field: "plan_progress",
+                reason: "total must be at least 1 and at least completed",
+            });
         }
         Ok(())
     }

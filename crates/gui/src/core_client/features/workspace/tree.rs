@@ -588,6 +588,7 @@ mod tests {
             lead_thread: None,
             branch_origin: None,
             lane: false,
+            plan_progress: None,
             revision: Revision(1),
             updated_at: UnixMillis(updated),
         }

@@ -2686,3 +2686,118 @@ fn assistant_commit_cuts_off_older_bus_deltas_without_closing_the_current_model_
         assert_eq!(history(), commits);
     }
 }
+
+fn plan_op(
+    client_ref: &str,
+    status: Option<event_bus::PlanTaskStatus>,
+) -> storage::conversation_plan::PlanOperation {
+    storage::conversation_plan::PlanOperation::Add {
+        client_ref: client_ref.into(),
+        parent: None,
+        position: None,
+        title: client_ref.into(),
+        description: None,
+        weight: None,
+        status,
+    }
+}
+
+// Given: a subscribed thread list whose thread has no plan
+// When: the plan is written and its saved event reaches the bus, then the plan is cleared
+// Then: the subscriber gets a ThreadChanged with 1 of 2 completed leaves, then one without
+//       progress, and a fresh snapshot agrees with the last one
+#[test]
+fn a_plan_change_reaches_the_thread_list_with_the_counts_and_clear_removes_them() {
+    use storage::conversation_plan::{PlanOperation, PlanUpdate};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (dir, store, bus, runtime) = stored();
+    let project = ProjectId::new("project").unwrap();
+    store
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "thread".into(),
+            project_id: Some(project.as_str().into()),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            title: Some("planned".into()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let p = Projection::new(runtime, rt.handle(), Default::default());
+    p.configure_projects(
+        vec![(project.clone(), dir.path().to_path_buf())],
+        Default::default(),
+    )
+    .unwrap();
+    let progress_in = |snapshot: &workbench_protocol::events::SubscriptionStarted| {
+        snapshot
+            .initial_page
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SnapshotItem::Thread(thread) => Some(thread.plan_progress),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    assert_eq!(progress_in(&sub.started), None);
+
+    let write = |expected_revision: u64, operations: Vec<PlanOperation>| {
+        let applied = store
+            .handle()
+            .update_conversation_plan(PlanUpdate {
+                thread_id: "thread".into(),
+                expected_revision,
+                source_run_id: Some("run-1".into()),
+                operations,
+            })
+            .unwrap();
+        bus.emit(applied.event.expect("a stored event").event);
+    };
+    let next_progress = |sub: &mut Subscription| {
+        rt.block_on(async {
+            loop {
+                match sub.recv().await.expect("open subscription").event {
+                    UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
+                        break thread.plan_progress;
+                    }
+                    UiEvent::Projection(ProjectionEvent::ResyncRequired { reason }) => {
+                        panic!("unexpected resync: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
+
+    write(
+        0,
+        vec![
+            plan_op("done", Some(event_bus::PlanTaskStatus::Completed)),
+            plan_op("open", None),
+        ],
+    );
+    assert_eq!(
+        next_progress(&mut sub),
+        Some(ThreadPlanProgress {
+            completed: 1,
+            total: 2
+        })
+    );
+    assert_eq!(
+        progress_in(&p.subscribe_with_snapshot(&all(None)).unwrap().started),
+        Some(ThreadPlanProgress {
+            completed: 1,
+            total: 2
+        })
+    );
+
+    write(1, vec![PlanOperation::Clear]);
+    assert_eq!(next_progress(&mut sub), None);
+    assert_eq!(
+        progress_in(&p.subscribe_with_snapshot(&all(None)).unwrap().started),
+        None
+    );
+}

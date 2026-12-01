@@ -333,6 +333,30 @@ pub struct PlanSummary {
     pub updated_at_unix_ms: Option<i64>,
 }
 
+/// How many leaves of a plan are completed, out of how many. Parents are not counted; a
+/// plan without leaves has no value (see [`crate::Database::conversation_plan_leaf_counts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanLeafCounts {
+    pub completed: u32,
+    /// At least 1, and at least `completed`.
+    pub total: u32,
+}
+
+impl crate::Database {
+    /// The leaf counts of the plans of `thread_ids`, read in one statement on the reader
+    /// connection. A thread without a plan, with a cleared plan or with a damaged stored
+    /// progress is absent from the map.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails.
+    pub fn conversation_plan_leaf_counts(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<HashMap<String, PlanLeafCounts>, crate::StorageError> {
+        crate::repo::conversation_plan::leaf_counts_for_threads(&self.conn, thread_ids)
+    }
+}
+
 /// One task as a tree page lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanNodeView {
