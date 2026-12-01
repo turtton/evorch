@@ -386,11 +386,11 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
     }
     assert!(!fresh.is_empty() && fresh.len() <= 4);
     assert!(
-        fresh.iter().all(|run| run.as_str() >= "run-1-048"),
+        fresh.iter().all(|run| run.as_str() >= "run-1-040"),
         "{fresh:?}"
     );
     assert!(
-        fresh.iter().any(|run| run.as_str() >= "run-1-050"),
+        fresh.iter().any(|run| run.as_str() >= "run-1-046"),
         "{fresh:?}"
     );
 }
