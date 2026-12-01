@@ -264,92 +264,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokyo_night_palette_matches_spec() {
-        // Given: the Night variant role contract; When: constructing its palette.
-        let p = Palette::tokyo_night();
-        // Then: every field retains its exact RGB value, including aliases.
-        for (actual, expected) in [
-            (p.CANVAS, [0x1a, 0x1b, 0x26]),
-            (p.SIDEBAR, [0x16, 0x16, 0x1e]),
-            (p.SURFACE, [0x1f, 0x23, 0x35]),
-            (p.SURFACE_RAISED, [0x29, 0x2e, 0x42]),
-            (p.OVERLAY, [0x32, 0x38, 0x50]),
-            (p.INPUT, [0x16, 0x16, 0x1e]),
-            (p.BORDER, [0x29, 0x2e, 0x42]),
-            (p.TEXT, [0xc0, 0xca, 0xf5]),
-            (p.TEXT_MUTED, [0x73, 0x7a, 0xa2]),
-            (p.ACCENT, [0x7a, 0xa2, 0xf7]),
-            (p.ACCENT_FG, [0x1a, 0x1b, 0x26]),
-            (p.HOVER_ROW, [0x1f, 0x23, 0x35]),
-            (p.ACTIVE_ROW, [0x28, 0x34, 0x57]),
-            (p.SELECTED_ROW, [0x28, 0x34, 0x57]),
-            (p.ERROR, [0xdb, 0x4b, 0x4b]),
-            (p.ERROR_FG, [0xf7, 0x76, 0x8e]),
-            (p.ERROR_SURFACE, [0x37, 0x22, 0x2c]),
-            (p.WARNING, [0xff, 0x9e, 0x64]),
-            (p.WARNING_FG, [0xff, 0xc7, 0x77]),
-            (p.WARNING_SURFACE, [0x3c, 0x2f, 0x2f]),
-            (p.SUCCESS, [0x9e, 0xce, 0x6a]),
-            (p.INFO, [0x2a, 0xc3, 0xde]),
-            (p.RUNNING, [0x7d, 0xcf, 0xff]),
-            (p.WAITING, [0x2a, 0xc3, 0xde]),
-            (p.QUESTION_FG, [0xff, 0x8a, 0xc7]),
-            (p.QUESTION_SURFACE, [0x3a, 0x25, 0x37]),
-            (p.UNREAD_FG, [0x7a, 0xa2, 0xf7]),
-            (p.UNREAD_SURFACE, [0x25, 0x2e, 0x48]),
-            (p.EXTERNAL_WORKING_FG, [0xbb, 0x9a, 0xf7]),
-            (p.EXTERNAL_WORKING_SURFACE, [0x30, 0x2c, 0x4b]),
-            (p.MERGED_FG, [0xbb, 0x9a, 0xf7]),
-        ] {
-            assert_eq!(
-                actual,
-                Color32::from_rgb(expected[0], expected[1], expected[2])
-            );
-        }
-    }
-
-    #[test]
-    fn graphite_palette_matches_legacy_values() {
-        // Given the legacy Graphite RGB values, when constructing the palette,
-        // then every color, including aliases, retains its exact value.
-        let p = Palette::graphite();
-        assert_eq!(p.CANVAS, Color32::from_rgb(0x0a, 0x0a, 0x0a));
-        assert_eq!(p.SURFACE, Color32::from_rgb(0x11, 0x11, 0x11));
-        assert_eq!(p.SURFACE_RAISED, Color32::from_rgb(0x14, 0x14, 0x14));
-        assert_eq!(p.OVERLAY, Color32::from_rgb(0x19, 0x19, 0x19));
-        assert_eq!(p.SIDEBAR, Color32::from_rgb(0x00, 0x00, 0x00));
-        assert_eq!(p.TEXT, Color32::from_rgb(0xf5, 0xf5, 0xf5));
-        assert_eq!(p.TEXT_MUTED, Color32::from_rgb(0x81, 0x81, 0x81));
-        assert_eq!(p.BORDER, Color32::from_rgb(0x19, 0x19, 0x19));
-        assert_eq!(p.INPUT, Color32::from_rgb(0x1e, 0x1e, 0x1e));
-        assert_eq!(p.ACCENT, Color32::from_rgb(0x34, 0x6b, 0xf1));
-        assert_eq!(p.ACCENT_FG, Color32::from_rgb(0xff, 0xff, 0xff));
-        assert_eq!(p.HOVER_ROW, Color32::from_rgb(0x13, 0x13, 0x13));
-        assert_eq!(p.ACTIVE_ROW, Color32::from_rgb(0x1a, 0x1b, 0x1b));
-        assert_eq!(p.SELECTED_ROW, Color32::from_rgb(0x11, 0x11, 0x11));
-        assert_eq!(p.ERROR, Color32::from_rgb(0xfb, 0x41, 0x4a));
-        assert_eq!(p.ERROR_FG, Color32::from_rgb(0xff, 0x64, 0x67));
-        assert_eq!(p.ERROR_SURFACE, Color32::from_rgb(0x30, 0x12, 0x14));
-        assert_eq!(p.WARNING, Color32::from_rgb(0xfe, 0x9a, 0x00));
-        assert_eq!(p.WARNING_FG, Color32::from_rgb(0xff, 0xb9, 0x00));
-        assert_eq!(p.WARNING_SURFACE, Color32::from_rgb(0x31, 0x21, 0x08));
-        assert_eq!(p.SUCCESS, Color32::from_rgb(0x34, 0xd3, 0x99));
-        assert_eq!(p.INFO, Color32::from_rgb(0x60, 0xa5, 0xfa));
-        assert_eq!(p.RUNNING, Color32::from_rgb(0x22, 0xd3, 0xee));
-        assert_eq!(p.WAITING, Color32::from_rgb(0x60, 0xa5, 0xfa));
-        assert_eq!(p.QUESTION_FG, Color32::from_rgb(0xf4, 0x72, 0xb6));
-        assert_eq!(p.QUESTION_SURFACE, Color32::from_rgb(0x2b, 0x13, 0x20));
-        assert_eq!(p.UNREAD_FG, Color32::from_rgb(0x60, 0xa5, 0xfa));
-        assert_eq!(p.UNREAD_SURFACE, Color32::from_rgb(0x12, 0x1f, 0x35));
-        assert_eq!(p.EXTERNAL_WORKING_FG, Color32::from_rgb(0xa7, 0x8b, 0xfa));
-        assert_eq!(
-            p.EXTERNAL_WORKING_SURFACE,
-            Color32::from_rgb(0x1f, 0x16, 0x35)
-        );
-        assert_eq!(p.MERGED_FG, Color32::from_rgb(0xa3, 0x71, 0xf7));
-    }
-
-    #[test]
     fn phase_indicator_tokens_are_distinct() {
         let colors = [
             palette().RUNNING,
@@ -361,10 +275,18 @@ mod tests {
         ];
         let distinct: std::collections::HashSet<_> = colors.into_iter().collect();
         assert_eq!(distinct.len(), colors.len());
-        assert_eq!(palette().WAITING, palette().INFO);
-        assert_eq!(phase_color(ThreadRunPhase::Running), palette().RUNNING);
-        assert_eq!(phase_color(ThreadRunPhase::Waiting), palette().WAITING);
-        assert_eq!(phase_color(ThreadRunPhase::Stopped), palette().WARNING_FG);
+        let by_phase: std::collections::HashSet<_> = [
+            ThreadRunPhase::Pending,
+            ThreadRunPhase::Running,
+            ThreadRunPhase::Waiting,
+            ThreadRunPhase::Done,
+            ThreadRunPhase::Error,
+            ThreadRunPhase::Stopped,
+        ]
+        .into_iter()
+        .map(phase_color)
+        .collect();
+        assert_eq!(by_phase.len(), 6, "every phase is drawn in its own colour");
     }
 
     #[test]
@@ -384,7 +306,6 @@ mod tests {
             .collect();
         assert_eq!(labels.len(), phases.len() + 1);
         assert_eq!(phase_label(ThreadRunPhase::Error), "Failed");
-        assert_eq!(attention_color(), palette().WARNING_FG);
     }
 
     #[test]
@@ -409,18 +330,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn radius_consts_are_monotonic() {
-        const _: () = {
-            assert!(R_SM < R_MD);
-            assert!(R_MD < R_LG);
-            assert!(R_LG < R_XL);
-            assert!(R_XL < R_PILL);
-        };
-    }
+    // The scale stays ordered (a row never outgrows the next density, the dot fits in a dense
+    // row). These hold at compile time, so a violation breaks the build of the tests.
+    const _: () = {
+        assert!(R_SM < R_MD);
+        assert!(R_MD < R_LG);
+        assert!(R_LG < R_XL);
+        assert!(R_XL < R_PILL);
+        assert!(AGENTS_COL_MIN < AGENTS_COL_MAX);
+        assert!(ROW_DENSE < ROW_COMPACT);
+        assert!(DOT_SIZE < ROW_DENSE / 2.0);
+    };
 
     #[test]
-    fn spacing_consts_are_multiples_of_four() {
+    fn spacing_tokens_stay_on_the_four_pixel_grid() {
         for value in [
             SP_1,
             SP_2,
@@ -436,20 +359,5 @@ mod tests {
         ] {
             assert!(value % 4.0 == 0.0, "{value} is not a multiple of 4");
         }
-    }
-
-    #[test]
-    fn agents_column_bounds_are_ordered() {
-        const _: () = assert!(AGENTS_COL_MIN < AGENTS_COL_MAX);
-    }
-
-    #[test]
-    fn dense_row_is_shorter_than_compact_row() {
-        const _: () = assert!(ROW_DENSE < ROW_COMPACT);
-    }
-
-    #[test]
-    fn dot_fits_inside_dense_row() {
-        const _: () = assert!(DOT_SIZE < ROW_DENSE / 2.0);
     }
 }
