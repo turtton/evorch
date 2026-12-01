@@ -1,9 +1,20 @@
 use super::*;
 use crate::{
-    areas::browser::renderer::OwnerConfig, bootstrap::restart::CommandAccess,
+    CommandHost,
+    areas::{
+        Areas,
+        browser::{BrowserArea, renderer::OwnerConfig},
+    },
+    bootstrap::restart::CommandAccess,
+    commands::CommandService,
     projection::Projection,
+    receipts::Receipts,
 };
-use workbench_protocol::ids::{ProjectId, ThreadId};
+use workbench_protocol::{
+    commands::{Command, CommandReply},
+    ids::{ProjectId, RequestId, SessionId, ThreadId},
+    queries::CommandReceiptState,
+};
 
 struct NoModel;
 #[async_trait::async_trait]
@@ -24,6 +35,7 @@ impl runtime::AgentModel for NoModel {
 struct Fixture {
     _directory: tempfile::TempDir,
     _projection: Arc<Projection>,
+    runtime: runtime::AgentRuntime,
     ledger: sandbox::SpawnLedger,
     service: Arc<RendererService>,
 }
@@ -48,7 +60,7 @@ impl Fixture {
             Arc::new(tools::ToolExecutor::new(bus)),
             Arc::new(NoModel),
         );
-        let projection = Projection::new(runtime, &handle, Default::default());
+        let projection = Projection::new(runtime.clone(), &handle, Default::default());
         let service = Arc::new(RendererService {
             epoch: projection.instance_epoch().get(),
             owner,
@@ -66,6 +78,7 @@ impl Fixture {
         Self {
             _directory: directory,
             _projection: projection,
+            runtime,
             ledger,
             service,
         }
@@ -827,6 +840,87 @@ async fn operation_slots_reuse_only_authorized_terminal_acknowledgements() {
         f.operation(&held[1], &owner).unwrap().state,
         RendererOperationState::Running
     );
+    f.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn operation_acknowledgements_do_not_displace_other_command_receipts() {
+    let f = Fixture::new();
+    let mut host = CommandHost::new(CommandService::new(
+        f.runtime.clone(),
+        tokio::runtime::Handle::current(),
+    ))
+    .with_areas(Areas {
+        browser: BrowserArea {
+            renderer: Some(f.service.owner.clone()),
+            service: Some(f.service.clone()),
+            ..BrowserArea::default()
+        },
+        ..Areas::default()
+    })
+    .with_receipts(Receipts::with_capacity(1));
+    let mut dispatch = |session: &SessionId, request: &RequestId, command, provenance| {
+        let (reply, deferred) =
+            host.handle_request_preparing_archive(session, request, command, provenance);
+        assert!(deferred.is_none());
+        reply
+    };
+    let owner = provenance("owner", Surface::Desktop);
+    let acker = provenance("acker", Surface::Desktop);
+    let owner_session = SessionId::new("owner-session").unwrap();
+    let ack_session = SessionId::new("ack-session").unwrap();
+    let kept_request = RequestId::new("kept").unwrap();
+    let kept = dispatch(
+        &owner_session,
+        &kept_request,
+        Command::Browser(BrowserCommand::CreateRendererSession {}),
+        owner.clone(),
+    )
+    .unwrap();
+    let op = f
+        .command(&acker, BrowserCommand::CreateRendererSession {})
+        .unwrap();
+    assert!(matches!(
+        f.operation(&op, &acker).unwrap().state,
+        RendererOperationState::Completed { .. }
+    ));
+    let ack = Command::Browser(BrowserCommand::AcknowledgeRendererOperation {
+        operation_id: op.clone(),
+    });
+    let acknowledgements = ["ack-0", "ack-1", "ack-2"].map(|id| RequestId::new(id).unwrap());
+    for request in &acknowledgements {
+        assert_eq!(
+            dispatch(&ack_session, request, ack.clone(), acker.clone()).unwrap(),
+            CommandReply::accepted()
+        );
+    }
+    assert!(
+        f.service.state.lock().unwrap().operations[op.as_str()].result_acknowledged,
+        "the owner ACK still applies"
+    );
+    let denied_request = RequestId::new("denied-ack").unwrap();
+    let denied = dispatch(&owner_session, &denied_request, ack, owner).unwrap_err();
+    assert_eq!(denied.code, ErrorCode::PermissionDenied);
+    assert_eq!(denied.correlation_id.as_ref(), Some(&denied_request));
+    assert_eq!(
+        host.command_receipt(&owner_session, &kept_request)
+            .unwrap()
+            .state,
+        CommandReceiptState::Applied { reply: kept }
+    );
+    for request in acknowledgements {
+        assert_eq!(
+            host.command_receipt(&ack_session, &request).unwrap().state,
+            CommandReceiptState::Unknown
+        );
+    }
+    assert_eq!(
+        host.command_receipt(&owner_session, &denied_request)
+            .unwrap()
+            .state,
+        CommandReceiptState::Unknown
+    );
+    drop(host);
     f.finish().await;
 }
 
