@@ -109,7 +109,7 @@ define_categories! {
         role: "worker",
         settings_visible: true,
         delegation: Delegation::Public {
-            guidance: "bounded, well-specified work with nothing to investigate, such as a typo, a localized fix with settled behavior, repeated test runs or measurements under a fixed procedure, or routine commit of reviewed changes with an exact staging scope; give explicit checks and forbidden actions.",
+            guidance: "bounded, well-specified work with nothing to investigate, such as a typo, a routine localized fix with settled behavior, repeated test runs or measurements under a fixed procedure, or routine commit of reviewed changes with an exact staging scope; give explicit checks and forbidden actions.",
         },
         overlay_preset: "category-quick",
         overlay_body: include_str!("../assets/presets/category-quick.md"),
