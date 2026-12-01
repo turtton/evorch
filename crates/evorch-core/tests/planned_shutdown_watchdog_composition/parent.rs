@@ -1,6 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 #[allow(dead_code)]
@@ -12,6 +12,38 @@ mod product;
 use product::Child;
 #[path = "runner_cleanup.rs"]
 mod runner_cleanup;
+
+/// The composition worker creates fixture data directly under the host's scratch
+/// parent. Its ownership root is unique to this test run, so remove that exact
+/// fixed parent after the worker (and any successor) has exited.
+struct ScratchParentCleanup(PathBuf);
+
+impl ScratchParentCleanup {
+    fn for_ownership_root(root: &Path) -> std::io::Result<Self> {
+        let scratch = runtime::scratch::ThreadScratch::for_ownership_root(root)?;
+        Ok(Self(scratch.parent().to_path_buf()))
+    }
+
+    fn clean(&self) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(&self.0) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for ScratchParentCleanup {
+    fn drop(&mut self) {
+        if let Err(error) = self.clean() {
+            eprintln!(
+                "failed to clean composition scratch parent {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::BootstrapError> {
     let product_case = case.starts_with("product_");
     if product_case {
@@ -20,6 +52,13 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
     let root = tempfile::tempdir()?;
     let sockets = test_socket_dir::SocketDir::new();
     std::fs::create_dir(sockets.path().join("ipc"))?;
+    let thread_root = if product_case {
+        sockets.path().join("evorch/threads")
+    } else {
+        sockets.path().join("owners")
+    };
+    std::fs::create_dir_all(&thread_root)?;
+    let scratch_cleanup = ScratchParentCleanup::for_ownership_root(&thread_root)?;
     let exe = exec_fixture::stripped_copy(
         &std::env::current_exe()?,
         &root.path().join("composition-worker"),
@@ -70,7 +109,9 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
                 .ok()
                 .is_some_and(|v| v["status"] == "ready")
         {
-            return product_success(case, child, root.path());
+            product_success(case, child, root.path())?;
+            scratch_cleanup.clean()?;
+            return Ok(());
         }
         if let Some(path) = line.strip_prefix("SCRATCH ") {
             scratch = Some(std::path::PathBuf::from(path.trim_end()));
@@ -82,6 +123,7 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
         if line == "CLEAN_STOP_FINISHED\n" {
             let status = child.0.wait()?;
             assert!(status.success(), "{status}");
+            scratch_cleanup.clean()?;
             return Ok(());
         }
         if line.starts_with("ADOPTED ") {
@@ -92,11 +134,6 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
         }
     }
     assert_eq!(adopted, case.starts_with("planned_"));
-    let thread_root = if product_case {
-        sockets.path().join("evorch/threads")
-    } else {
-        sockets.path().join("owners")
-    };
     assert!(!thread_root.join("owners.db").exists());
     let pending_only = matches!(
         case,
@@ -146,6 +183,7 @@ pub(super) fn run(case: &str) -> Result<(), workbench_host::bootstrap::Bootstrap
         "{case}: exit {}; completion/expiry disposition checked",
         status.code().unwrap()
     );
+    scratch_cleanup.clean()?;
     Ok(())
 }
 

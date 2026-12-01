@@ -1,5 +1,36 @@
 use super::*;
 
+/// Bootstrap uses a fixed scratch parent derived from the test's temporary
+/// ownership root. Tests that write fixture files directly must remove that
+/// parent once the host has shut down.
+struct ScratchParentCleanup(std::path::PathBuf);
+
+impl ScratchParentCleanup {
+    fn for_ownership_root(root: &std::path::Path) -> Self {
+        let scratch = runtime::scratch::ThreadScratch::for_ownership_root(root).unwrap();
+        Self(scratch.parent().to_path_buf())
+    }
+
+    fn clean(&self) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(&self.0) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for ScratchParentCleanup {
+    fn drop(&mut self) {
+        if let Err(error) = self.clean() {
+            eprintln!(
+                "failed to clean bootstrap test scratch parent {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn project_directory_preserves_sidebar_ids_without_writing_sidebar_state() {
     let dir = test_socket_dir::SplitDir::new();
@@ -252,6 +283,7 @@ async fn core_catalog_prices_usage_and_diagnostics_are_flushed_once() {
 async fn restart_quiesce_and_shutdown_preserve_thread_scratch() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
+    let scratch_cleanup = ScratchParentCleanup::for_ownership_root(dir.sockets());
     let mut boot = BootstrappedHost::open(BootstrapOptions {
         config_dir: root.clone(),
         project_root: root.clone(),
@@ -271,6 +303,8 @@ async fn restart_quiesce_and_shutdown_preserve_thread_scratch() {
     assert!(marker.exists());
     boot.shutdown().await.unwrap();
     assert!(marker.exists());
+    drop(boot);
+    scratch_cleanup.clean().unwrap();
 }
 
 #[tokio::test]
