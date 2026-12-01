@@ -485,7 +485,6 @@ default_model = "restart-fixture"
         .try_into()
         .unwrap();
     let runtime = host.runtime.clone();
-    #[allow(clippy::result_large_err)]
     let verify = |run: RunId, mismatch: bool| {
         let manifest_id = format!("{}/{}", meta.capture_id, run);
         let saved: runtime::restore::RunRestoreDescriptor = serde_json::from_str(

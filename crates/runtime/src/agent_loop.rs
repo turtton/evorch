@@ -1463,8 +1463,13 @@ impl LoopState {
                     member,
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     self.model_switches += 1;
-                    if let Err(error) =
-                        compaction::prepare_model_switch(self, &selected, resummarize, member).await
+                    if let Err(error) = compaction::prepare_model_switch(
+                        self,
+                        &selected,
+                        resummarize,
+                        member.map(|member| *member),
+                    )
+                    .await
                     {
                         if let Some(kind) = self.interrupted() {
                             self.finish_interrupted(kind);
@@ -1762,8 +1767,13 @@ impl LoopState {
                 }) if self.model_switches < MAX_MODEL_SWITCHES => {
                     // The router already moved the pin; prepare the history and send again.
                     self.model_switches += 1;
-                    if let Err(error) =
-                        compaction::prepare_model_switch(self, &selected, resummarize, member).await
+                    if let Err(error) = compaction::prepare_model_switch(
+                        self,
+                        &selected,
+                        resummarize,
+                        member.map(|member| *member),
+                    )
+                    .await
                     {
                         if let Some(kind) = self.interrupted() {
                             self.finish_interrupted(kind);

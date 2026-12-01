@@ -118,30 +118,29 @@ fn discovered_catalog() -> ModelCatalog {
 #[test]
 fn skips_explicitly_unsupported_base() {
     // Given: only the first base model explicitly declares tools unsupported.
-    for models in [["k3", "kimi-k3"]] {
-        let mut catalog = discovered_catalog();
-        catalog.merge_discovered(models.map(String::from).into());
-        let mut unsupported = catalog.get("k3").expect("discovered base").clone();
-        unsupported.capabilities.tool_calling = false;
-        unsupported.attributes_confirmed = true;
-        catalog.merge_models_dev(vec![unsupported]);
-        let router = tool_router(catalog, models);
+    let models = ["k3", "kimi-k3"];
+    let mut catalog = discovered_catalog();
+    catalog.merge_discovered(models.map(String::from).into());
+    let mut unsupported = catalog.get("k3").expect("discovered base").clone();
+    unsupported.capabilities.tool_calling = false;
+    unsupported.attributes_confirmed = true;
+    catalog.merge_models_dev(vec![unsupported]);
+    let router = tool_router(catalog, models);
 
-        // When: resolving the candidates.
-        let result = router.resolve(
-            &mut SessionAffinity::default(),
-            "run",
-            &LogicalModelId::from("kimi-k3"),
-        );
+    // When: resolving the candidates.
+    let result = router.resolve(
+        &mut SessionAffinity::default(),
+        "run",
+        &LogicalModelId::from("kimi-k3"),
+    );
 
-        // Then: the unsupported base is skipped even when the next candidate is unknown.
-        assert_eq!(
-            result,
-            Ok(ResolvedRoute {
-                profile: "neuralwatt".into(),
-                model_id: models[1].into(),
-                attributes: Default::default(),
-            })
-        );
-    }
+    // Then: the unsupported base is skipped even when the next candidate is unknown.
+    assert_eq!(
+        result,
+        Ok(ResolvedRoute {
+            profile: "neuralwatt".into(),
+            model_id: models[1].into(),
+            attributes: Default::default(),
+        })
+    );
 }

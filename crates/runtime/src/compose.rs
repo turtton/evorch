@@ -1141,7 +1141,7 @@ impl RoutedModel {
                 return Err(RuntimeError::ModelSwitch {
                     selected: format!("{}/{}", route.profile, route.model_id),
                     resummarize,
-                    member: chain.as_ref().map(|_| route.member_key()),
+                    member: chain.as_ref().map(|_| Box::new(route.member_key())),
                 });
             }
             let accepts_images = self
@@ -1806,7 +1806,10 @@ impl AgentModel for RoutedModel {
             messages,
             resolved.chain.is_some(),
         ) {
-            let member = resolved.chain.as_ref().map(|_| resolved.route.member_key());
+            let member = resolved
+                .chain
+                .as_ref()
+                .map(|_| Box::new(resolved.route.member_key()));
             if let Some(choice) = resolved.chain {
                 routing::pin(
                     &mut self

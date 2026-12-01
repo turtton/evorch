@@ -158,11 +158,11 @@ async fn checkpoint_blob_is_never_sent_to_a_member_that_cannot_replay_it() {
     assert_eq!(
         result,
         Err(RuntimeError::ModelSwitch {
-            member: Some(routing::member_key(
+            member: Some(Box::new(routing::member_key(
                 "profile-1",
                 "model-1",
                 Default::default()
-            )),
+            ))),
             selected: "profile-1/model-1".into(),
             resummarize: true,
         })
@@ -204,11 +204,11 @@ async fn a_switch_returns_to_the_loop_before_the_new_member_is_sent_to() {
     assert_eq!(
         switch,
         Err(RuntimeError::ModelSwitch {
-            member: Some(routing::member_key(
+            member: Some(Box::new(routing::member_key(
                 "profile-1",
                 "model-1",
                 Default::default()
-            )),
+            ))),
             selected: "profile-1/model-1".into(),
             resummarize: false,
         })
