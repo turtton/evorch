@@ -51,23 +51,6 @@ impl UninterruptibleTool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::UninterruptibleTool;
-
-    #[test]
-    fn a_job_handle_is_not_reported_as_a_call_id_and_no_id_is_rewritten() {
-        let missing = UninterruptibleTool::new(None, "shell", Some("job-6"));
-        assert_eq!(missing.call_id, "");
-        assert_eq!(missing.job_id.as_deref(), Some("job-6"));
-        let with_call = UninterruptibleTool::new(Some("call-1"), "shell", Some("job-6"));
-        assert_eq!(with_call.call_id, "call-1");
-        let invalid = UninterruptibleTool::new(Some("call\n1"), "shell", Some(&"x".repeat(129)));
-        assert_eq!(invalid.call_id, "");
-        assert!(invalid.job_id.is_none());
-    }
-}
-
 impl Coordinator {
     pub(crate) fn block(&self, run: RunId, incarnation: &str, kind: RestartBlockerKind) {
         self.block_with(run, incarnation, kind, None);
@@ -239,5 +222,22 @@ impl crate::AgentRuntime {
             }
         }
         blockers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UninterruptibleTool;
+
+    #[test]
+    fn a_job_handle_is_not_reported_as_a_call_id_and_no_id_is_rewritten() {
+        let missing = UninterruptibleTool::new(None, "shell", Some("job-6"));
+        assert_eq!(missing.call_id, "");
+        assert_eq!(missing.job_id.as_deref(), Some("job-6"));
+        let with_call = UninterruptibleTool::new(Some("call-1"), "shell", Some("job-6"));
+        assert_eq!(with_call.call_id, "call-1");
+        let invalid = UninterruptibleTool::new(Some("call\n1"), "shell", Some(&"x".repeat(129)));
+        assert_eq!(invalid.call_id, "");
+        assert!(invalid.job_id.is_none());
     }
 }
