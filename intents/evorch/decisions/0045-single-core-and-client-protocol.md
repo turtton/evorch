@@ -75,7 +75,10 @@ retention reason は `pending_reindex` とする。背景の discovery だけで
 - GPU や CEF のクラッシュがエージェントの作業コンテキストを破壊しない。
 - CEF / browser は、オンデマンドで起動される renderer helper としてコアの外に分離する。これにより、GUI が存在しなくてもエージェントのブラウザ関連の能力を維持する。helper は監視プロセスではなく、コアや GUI の死活監視を行わない。
 - **renderer helper の所有の分担（2026-12-01）**: helper の実体（`evorch-renderer`）と offline の遮断（[ADR 0034](0034-browser-engine-split.md)）は共通とし、所有者を用途で分ける。
-  - **desktop preview（利用者が開いた HTML artifact）は GUI が所有する helper で描画する。** 表示先は現行の Browser pane とする。GUI は artifact の本文を既存の `ArtifactsQuery::Get` と `ReadContent` でコアから取得し（認可と整合性の照合はコアに残る）、表示後の入力・resize・frame・Capture・Notices・Inspect は GUI とその helper の間だけで行う。コアの renderer の資源枠を使わず、描画ごとにコアを往復しない。
+  - **desktop preview（利用者が開いた HTML artifact）は GUI が所有する helper で描画する。** 表示先は現行の Browser pane とする。GUI は artifact の本文を既存の `ArtifactsQuery::Get` と `ReadContent` でコアから取得する。検証の分担は次のとおりとする。
+    - コアは、認可（project/thread、artifact ID）と保存レコード、digest の照合を行う。
+    - GUI は、結合した本文を helper に渡す前に照合する。対象は、返った参照、`text/html`、上限（8 MiB）以内の長さ、offset の連続、EOF、全長、SHA-256 である。不一致・切断・取消のときは helper に渡さない。
+    - 表示後の入力・resize・frame・Capture・Notices・Inspect は、GUI とその helper の間だけで行う。コアの renderer の資源枠を使わず、描画ごとにコアを往復しない。
   - **agent の `inspect_artifact` と agent 用のページはコアが所有する helper で動かす。** GUI の有無にも GUI の寿命にも依存させない。
   - CEF 同梱対象の Linux では、GUI は自分の helper を既存の `process-guard` を通してだけ起動する。GUI が強制終了しても、guard が所有者の終了を検知してその helper のプロセス群だけを終わらせる。helper 自身が GUI を監視するのではない。独自の監視 daemon や PID による掃除は作らない。
   - CEF・helper・bundle が使えないときは、desktop preview は理由と上限付きの HTML ソースを表示し、外部アプリにもコアの renderer にも渡さない（ADR 0034 の 2026-12-01 改訂）。GUI 本体は止めない。

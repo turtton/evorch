@@ -962,9 +962,12 @@ desktop preview を GUI 所有の helper へ移す前に、**現行経路（core
 - **fixture**: 424 byte の静的 HTML。`position:fixed` の全面レイヤが緑で、下へのスクロールで青、上へのスクロールで緑になる。
   文書の高さは 20000px。animation は無い。
 - **① Open → 内容の upload**: GUI の browser feature に `open_preview(ArtifactRef)` を渡した時刻から、
-  page の texture の**中央の画素がページ固有の緑**になった picture の upload 完了（§10.1 の B）まで。
+  page の texture の**中央の画素がページ固有の緑**になった picture を harness が観測するまで。
   ローディング表示や白い初期 frame は数えない。
-  - 参考に「最初の picture（色を問わない）」の値も取った。どの Open でも、内容の upload との差は 1.3ms 以下だった。この差は時刻の取り方の違いの範囲で、白い初期 frame が先に upload されたことはなかった。
+  - **終点には描画が含まれる。** 終点は、その picture の upload（§10.1 の B）だけでなく、同じ tick の offscreen の paint pass と GPU の待機が終わって、`elapsed()` を読んだ時点である。②も同じである。
+    新経路も同じ harness で測れば、この定義のまま比べられる。
+  - 参考に、色を問わず「最初の picture の upload 完了」も取った。こちらは同じ壁時計の tick で取っており、描画を含まない。どの Open でも内容の値との差は 1.3ms 以下だった。
+    最初の picture の色は記録していない。そのため、白い初期 frame が先に upload されなかったとは断定できない。ただし、先にあったとしても、内容の upload との差はこの程度である。
   - **cold**: その process で最初の Open。core が helper を起動し、CEF を初期化する時間を含む。
   - **warm**: preview を閉じ（helper のタブは 0 になる）、25 秒後に同じ artifact を開き直す。core の helper の idle 終了（30 秒）より前なので、helper は再利用される。
     25 秒は §10.3 の lifecycle と同じ間隔で、§10.7 の Busy を避けるためのもの。計画の「閉じて 5 秒後」とは違う。
@@ -1021,6 +1024,10 @@ EVORCH_RENDERER_EXE=$PWD/target/release/evorch-renderer EVORCH_MEASURE_OUT=out.j
 
 ### 11.4 未実施・移行後に行うこと
 
-- 新経路（GUI 所有の helper）では、同じ test、同じ fixture、同じ tick で測る。①は GUI が本文を取得するところから数え、この節に併記する。
+- 新経路（GUI 所有の helper）でも、同じ test、同じ fixture、同じ tick で測る。
+  - ①の起点は、両経路とも `open_preview` の投入とする。新経路では、その後の本文の取得と照合も①の区間に含める。
+  - 終点の定義（§11.1、描画込み）は変えずに、この節に併記する。
+  - 新経路では、test の準備で GUI 所有の helper を起動できるようにする必要がある。
+- この test は、最初の Open を窓を開いてから固定の 2 秒後に投入する。接続の準備完了は確認していない。初期 snapshot がそれより遅れると、Open が消えて runner の timeout まで待ち続けることがありうる（2 run では起きていない）。新経路へ対応させるときに、接続の準備完了を観測してから Open を投入するように直す。
 - 画像込みの大文書、cold の系列の繰り返し、OS の page cache まで cold にする測定は行っていない。
 - p95 の run 間のばらつきも確かめていない（2 run のみ）。

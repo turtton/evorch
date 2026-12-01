@@ -54,6 +54,7 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 ### 用途でエンジンを分ける
 
 - **B（HTMLプレビュー）はCEF OSRをeguiに埋め込む。**
+  - **注（2026-12-01）**: このBの項目のうち、GUIプロセス内でCEFを動かすこと、popup・JSダイアログ・クリップボードの転送、ページからホストへのコピー連携は、**当初のGUI内CEF（旧`CefView`）の設計**である。現在の製品の仕様ではない。CEFはGUIと別プロセスのrenderer helperで動く（[ADR 0045](0045-single-core-and-client-protocol.md) §3）。desktop previewの機能範囲は下記「2026-12-01 改訂」による。そこでは対話ダイアログとコピー連携を含めず、pasteも転送しない。下の「ページはホストのクリップボードを読めない」、agent用ページのダイアログの扱い、用途の限定、遮断の条件は現行も有効である。
   - CEFの描画（OnPaintのCPUバッファ）をwgpuのtextureに書き込み、eguiのpaneに表示する。マウス・ホイール・キー・IME・カーソル・popup・JSダイアログ・クリップボードはevorchが転送する。
   - クリップボードはページからホストへのコピーだけを渡す（2026-10-19）。headlessのCEFは自前のクリップボードを持つので、各ページのcontextにページのscriptより先に入れるhookが、ユーザー操作に伴うコピーを拾ってbrowserプロセスに送る。対象はcopy・cutイベント（`element.select()`後のCtrl+Cと`execCommand('copy')`を含む）と`navigator.clipboard.writeText`である。ページはホストのクリップボードを読めない。
   - 利用者が見ていないagent用のページでは、JSダイアログを誰にも出さない。alertは閉じ、confirmとpromptは取り消し、tool結果に記録する。
@@ -91,7 +92,7 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 
 - **表示先**: 利用者が開いたHTML artifactは、現行の**Browser pane**に表示して操作する。会話カードは上記のとおり静的スナップショットを出し、Openでpaneに大きく表示する。カード内でのライブ操作は範囲外とする（カードの静的スナップショットは別の作業単位）。
 - **描画元**: desktop previewは、GUIが所有するrenderer helper（`evorch-renderer`）で描画する。GUIはartifactの本文をcoreから既存の読み取りで取得し、表示後の入力・resize・frame・Capture・Notices・Inspectはcoreを通さない。agentの`inspect_artifact`は引き続きcoreが所有するhelperで動く。
-- **CEFが使えないとき**: CEF、helper、必要なbundleが使えない場合は、理由と上限付きのHTMLソースをpaneに表示する。**XDG Portalや外部ブラウザには渡さない。coreのrendererにも自動では切り替えない。** 外部アプリは同じ遮断の下にないためである。これにより上記のPortal fallbackは廃止する。
+- **CEFが使えないとき**: CEF、helper、必要なbundleが使えない場合は、理由と上限付きのHTMLソースをpaneに表示する。**XDG Portalや外部ブラウザには渡さない。coreのrendererにも渡さない。** 外部アプリは同じ遮断の下にないためである。これにより上記のPortal fallbackは廃止する。
 - **初回の範囲**: 自己完結したHTML（取り込み時に`<img src>`とCSS `url()`の画像をdata URIとして埋め込んだもの）と、現行のdesktop previewの入力・resize・Capture・Notices・Inspectとする。旧`CefView`の対話ダイアログ、ホストへのコピー連携、追加のHiDPI対応、切断をまたぐページ状態の保存は含めない。
 - **paste**: ホストのクリップボードからの貼り付けはページへ転送しない。現行のdesktop previewは貼り付けを`Input.insertText`として転送しているので、これは意図的な動作の変更である。上記の「ページはホストのクリップボードを読めない」を優先する。通常のキー入力と日本語IMEは維持する。
 - **遮断**: GUI所有のhelperも同じ`evorch-renderer`とofflineの設定（架空origin、request・navigationの遮断、CSP、到達不能なproxy、WebRTC APIの削除、Chromium sandbox）を通す。このADRの遮断の条件は変えない。
@@ -113,7 +114,7 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 - Chromiumが2系統になる。同梱するCEFと、外部のChromiumである。
 - 配布物が約310〜375 MB増える。
 - CEFの更新への追従が月に1回ほど、1回0.5〜1日かかる。cef-rsの`accelerated_osr`はwgpuのversionを固定するので、eguiの更新でCEF側の追従を待つことがある。
-- CEFのbrowserプロセスはGUIと同じプロセスで動くので、libcefの異常終了はGUIごと落ちる。
+- （当初のGUI内CEF、旧`CefView`の構成では）CEFのbrowserプロセスがGUIと同じプロセスで動くので、libcefの異常終了はGUIごと落ちる。現在はGUIと別プロセスのrenderer helperで動くので、GUIを巻き込まない（Open questionsのsidecarの項）。
 - 工数の見込みは次のとおりである。
   - Bの製品化: 3〜4週
   - Aの製品化: 2〜3週
@@ -123,4 +124,4 @@ CEFは`ozone-platform=headless`ならWayland、X11、ディスプレイなしの
 
 - niri上のfcitx5で、CEFでの実際の日本語入力（変換中の表示、候補窓の位置、確定のEnter）が正しく動くか。利用者が実機で確かめる。
 - GPU経路（dmabufの取り込み）を使うかどうか。dev shellのglibcとmesaの不整合を解消してから評価する。
-- ~~CEFをsidecarプロセスに分けて、GUIを巻き込まないようにするか。~~ 解決済み。CEFはGUIと別プロセスの renderer helper（`evorch-renderer`）で動く（[ADR 0045](0045-single-core-and-client-protocol.md) §3）。desktop previewのhelperはGUIが所有し、agent用のhelperはcoreが所有する（2026-12-01）。libcefの異常終了はGUIを巻き込まない（上記Consequencesの「browserプロセスはGUIと同じプロセスで動く」は旧`CefView`の構成のもの）。
+- ~~CEFをsidecarプロセスに分けて、GUIを巻き込まないようにするか。~~ 解決済み。CEFはGUIと別プロセスの renderer helper（`evorch-renderer`）で動く（[ADR 0045](0045-single-core-and-client-protocol.md) §3）。desktop previewのhelperはGUIが所有する方針とし（2026-12-01決定、未実装。現行はcoreが所有）、agent用のhelperはcoreが所有する。libcefの異常終了はGUIを巻き込まない（上記Consequencesの該当項を参照）。

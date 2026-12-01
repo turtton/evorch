@@ -212,8 +212,8 @@ This section covers two different things. Keep them apart:
   The core owns the renderer helper, and the GUI shows the frames in the
   Browser pane.
 - **The legacy in-process `CefView`** ("Isolation and the legacy `CefView`"
-  below): the egui
-  widget in `browser-cef` (`crates/browser-cef/src/view.rs`) that ran CEF
+  below): the egui widget in `browser-cef` (`crates/browser-cef/src/view.rs`)
+  that ran CEF
   inside the GUI process. The product GUI no longer uses it. Its features
   (native popups drawn over the pane, a modal for JS dialogs, copying to the
   host clipboard) are covered only by the `interaction` test of `browser-cef`.
@@ -334,26 +334,32 @@ is therefore not shown to the agent.
   is checked against the artifact store as for `present`.
 - Pages: each run has one page, and at most four are open at once. A run's
   page closes when the run ends or on `close`.
-- Startup (legacy in-process `CefView`; today the core starts
-  `evorch-renderer` on demand, see Building): CEF is not started with the GUI. At startup evorch only checks that
-  the helper (`evorch-cef-helper`) exists and registers the artifact pages
-  and the tool, so the tool schema does not change after startup. CEF is
-  initialized on the GUI thread (which also shuts it down) when the first HTML
-  preview, card snapshot or `inspect_artifact` call needs it.
-  - An `inspect_artifact` call that arrives first asks the GUI thread to
-    initialize CEF and waits for it up to the page timeout (30 seconds). A
-    request that timed out does not start CEF later.
-  - If initialization fails, the tool call returns it as an error; the
-    registered tool is not removed. The result, success or failure, is kept, so
-    later calls do not try again. A preview that cannot start goes to the XDG
+- Startup: the core registers `inspect_artifact` whether or not the helper is
+  installed or running, so the tool schema does not change when the helper
+  starts, stops or crashes. Neither the GUI nor its lifetime is involved. The
+  core starts `evorch-renderer` on demand (see Building); if it cannot, the
+  tool call returns the error and the tool stays registered.
+- Legacy in-process `CefView` (not the current product): CEF was not started
+  with the GUI. At startup evorch only checked that
+  the helper (`evorch-cef-helper`) existed and registered the artifact pages
+  and the tool. CEF was
+  initialized on the GUI thread (which also shut it down) when the first HTML
+  preview, card snapshot or `inspect_artifact` call needed it.
+  - An `inspect_artifact` call that arrived first asked the GUI thread to
+    initialize CEF and waited for it up to the page timeout (30 seconds). A
+    request that timed out did not start CEF later.
+  - If initialization failed, the tool call returned it as an error; the
+    registered tool was not removed. The result, success or failure, was kept, so
+    later calls did not try again. A preview that could not start went to the XDG
     Portal.
-  - While the window is hidden or minimized, eframe skips `ui` but still runs
-    `logic`. The request is served in the `logic` pass, so tool calls do not
+  - While the window was hidden or minimized, eframe skipped `ui` but still ran
+    `logic`. The request was served in the `logic` pass, so tool calls did not
     depend on the window drawing frames.
-- Frame rates: off-screen rendering is capped at 30 fps for the preview window
-  and 10 fps for agent pages. Card snapshots stay at 60 fps: a lower rate
-  exposed a blank-frame capture in the isolation test when it was tried.
-- Runtimes without the GUI do not offer the tool.
+  - Frame rates: off-screen rendering was capped at 30 fps for the preview window
+    and 10 fps for agent pages. Card snapshots stayed at 60 fps: a lower rate
+    exposed a blank-frame capture in the isolation test when it was tried.
+  - Runtimes without the GUI did not offer the tool. The core now offers it
+    without a GUI (ADR 0045 §3).
 - Why it is separate from `browser_*`:
   - It reaches different agents.
   - It needs no network permission.
