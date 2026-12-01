@@ -185,11 +185,41 @@ impl ExecutionControl {
         commit()
     }
 
-    fn forbid_publication(&self) {
+    fn forbid_publication(&self, preserve_stop: bool) {
         self.clear_deferred_resume();
         self.publication.0.cancelled.store(true, Ordering::Release);
-        self.cancel_tx.send_replace(RunInterrupt::Cancel);
+        if preserve_stop {
+            self.signal_lane_drain_cancel();
+        } else {
+            self.cancel_tx.send_replace(RunInterrupt::Cancel);
+        }
         self.approvals.close();
+    }
+
+    pub(super) fn signal_lane_drain_cancel(&self) {
+        self.cancel_tx.send_if_modified(|signal| {
+            if signal.is_interrupted() {
+                return false;
+            }
+            *signal = RunInterrupt::Cancel;
+            true
+        });
+    }
+
+    pub(super) fn cancel_on_lane_drain(&self) {
+        // Stop can arrive after drain releases A/R and before it takes the
+        // publication gate, so the final signal update must preserve it too.
+        self.cancel_with_publication_gate(true);
+    }
+
+    fn cancel_with_publication_gate(&self, preserve_stop: bool) {
+        let _gate = self
+            .publication
+            .0
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.forbid_publication(preserve_stop);
     }
 
     // Only for an unregistered admission, while A prevents registration. No
@@ -343,7 +373,7 @@ impl AgentRuntime {
                 drop(runs);
                 drop(admissions);
                 drop(intents);
-                execution.forbid_publication();
+                execution.forbid_publication(false);
                 self.fence_paused_stop(run, &old, crate::quiesce::StopReason::Cancelled)?;
                 return Ok(());
             }
@@ -374,7 +404,7 @@ impl AgentRuntime {
                     crate::quiesce::StopReason::Cancelled,
                 );
             }
-            execution.forbid_publication();
+            execution.forbid_publication(false);
             drop(runs);
             drop(admissions);
             drop(intents);
@@ -386,13 +416,7 @@ impl AgentRuntime {
     }
 
     pub(super) fn cancel_execution(&self, execution: &Arc<ExecutionControl>) {
-        let _gate = execution
-            .publication
-            .0
-            .gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        execution.forbid_publication();
+        execution.cancel_with_publication_gate(false);
     }
 
     /// Validate before durable snapshot consumption; install only once it

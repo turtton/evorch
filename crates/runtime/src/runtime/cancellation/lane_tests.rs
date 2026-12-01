@@ -162,6 +162,44 @@ async fn pending_lane_stop_is_durable_before_success_and_idempotent_after_settle
 }
 
 #[tokio::test]
+async fn drain_preserves_an_accepted_stop_of_an_unregistered_lane() {
+    use crate::quiesce::StopReason;
+
+    for (stop_first, signal, reason) in [
+        (true, RunInterrupt::Stop, StopReason::OperatorStopped),
+        (false, RunInterrupt::Cancel, StopReason::Cancelled),
+    ] {
+        let f = Fixture::new();
+        f.start(true).await;
+        let execution = f.runtime.execution_snapshot(f.run).unwrap();
+        assert!(f.runtime.inspect_agent(f.run).is_err());
+        // Admission is blocked in the provider. On this current-thread
+        // runtime it cannot settle between Stop and the drain's cancellation.
+        if stop_first {
+            f.runtime.stop(f.run, StopScope::SelfOnly).unwrap();
+        }
+        f.runtime.drain_lane_admissions().await.unwrap();
+        assert_eq!(*execution.cancel_tx.borrow(), signal);
+        assert!(matches!(
+            f.runtime.wait(f.run).await,
+            Err(RuntimeError::RunTerminated { .. })
+        ));
+        assert!(f.runtime.pending_lane_admissions().is_empty());
+        assert!(f.runtime.inspect_agent(f.run).is_err());
+        assert_eq!(f.model.calls.load(Ordering::SeqCst), 0);
+        let intent = f
+            .runtime
+            .resume_intents()
+            .unwrap()
+            .into_iter()
+            .find(|intent| intent.run_id == f.run)
+            .unwrap();
+        assert!(!intent.active);
+        assert_eq!(intent.stop_reason, Some(reason));
+    }
+}
+
+#[tokio::test]
 async fn failed_start_stop_write_is_returned_and_an_explicit_retry_commits_both_writes() {
     let f = Fixture::new();
     f.start(true).await;
