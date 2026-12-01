@@ -321,8 +321,18 @@ impl ConfigStore {
         input: &ProviderInput,
     ) -> Result<Saved, SaveError> {
         self.check_revision(expected)?;
-        let existing = self.existing_models(original_name.unwrap_or_else(|| input_name(input)))?;
         let before = Config::load_unresolved(&self.options()).ok();
+        let name = input_name(input);
+        if original_name != Some(name)
+            && before
+                .as_ref()
+                .is_some_and(|config| config.providers.contains_key(name))
+        {
+            return Err(SaveError::Invalid(format!(
+                "a provider named `{name}` already exists"
+            )));
+        }
+        let existing = self.existing_models(original_name.unwrap_or_else(|| input_name(input)))?;
         let effective = before
             .as_ref()
             .and_then(|config| {
@@ -1228,6 +1238,35 @@ mod tests {
         assert!(!text.contains("local"), "{text}");
         assert_eq!(deleted, store.revision().unwrap());
         assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+    }
+
+    #[test]
+    fn provider_save_rejects_name_collisions_without_replacing_existing_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let local = store
+            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .unwrap();
+        let saved = store
+            .save_provider(&local.revision, None, &provider_input("old"))
+            .unwrap();
+        let before = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+
+        for original_name in [None, Some("old")] {
+            assert!(matches!(
+                store.save_provider(&saved.revision, original_name, &provider_input("local")),
+                Err(SaveError::Invalid(message)) if message.contains("already exists")
+            ));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap(),
+                before,
+                "a conflicting save must leave both profiles intact"
+            );
+        }
+
+        store
+            .save_provider(&saved.revision, Some("local"), &provider_input("local"))
+            .unwrap();
     }
 
     // Given: temporary files left by a save that was cut off, one under the name this store
