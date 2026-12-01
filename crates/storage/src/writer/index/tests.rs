@@ -2394,14 +2394,118 @@ fn a_stale_owner_cannot_clear_the_wal_wait_a_successor_recorded() {
     let successor = peer.lease(&cli(), 3 * S);
     assert!(successor.epoch > lease.epoch);
     // The successor ends the inherited wait and records a new one.
-    assert!(work::clear_wait_if_owner(peer.conn(), &successor, 4 * S).unwrap());
+    assert!(work::clear_wait_if_owner(peer.conn(), &peer.rt, &successor, 4 * S).unwrap());
     assert_eq!(super::wait::set_since(peer.conn(), 5 * S).unwrap(), 5 * S);
     // The previous owner's late clear, whose lease check passed earlier, must
     // neither report success nor touch the new start.
-    assert!(!work::clear_wait_if_owner(fx.conn(), &lease, 6 * S).unwrap());
+    assert!(!work::clear_wait_if_owner(fx.conn(), &fx.rt, &lease, 6 * S).unwrap());
     assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(5 * S));
-    assert!(work::clear_wait_if_owner(peer.conn(), &successor, 6 * S).unwrap());
+    assert!(work::clear_wait_if_owner(peer.conn(), &peer.rt, &successor, 6 * S).unwrap());
     assert_eq!(super::wait::get_since(peer.conn()).unwrap(), None);
+}
+
+#[test]
+fn wal_wait_clear_checks_lease_expiry_after_begin() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+
+    let mut fx = Fixture::new(512 * MIB);
+    let lease = fx.lease(&gui(), S);
+    let since = 2 * S;
+    super::wait::set_since(fx.conn(), since).unwrap();
+    let now = 3 * S;
+    let clock = Arc::new(AtomicI64::new(now));
+    fx.rt.admission_clock = Some(clock.clone());
+    let expires_at_ns = lease.expires_at_ns;
+    fx.conn()
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Begin
+                }
+            ) {
+                // BEGIN has not acquired the lock yet. Only time changes;
+                // the same owner and epoch must be refused at exact expiry.
+                clock.store(expires_at_ns, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+
+    assert_eq!(
+        fx.control(now).step(&lease, now).unwrap(),
+        IndexStepResult::LeaseLost
+    );
+    assert!(fx.rt.last_checkpoint.unwrap().complete());
+    assert_eq!(super::lease::current(fx.conn()).unwrap(), Some(lease));
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(since));
+}
+
+#[test]
+fn wal_wait_expiry_cannot_settle_requests_or_clear_the_successors_wait() {
+    use super::wait::WAL_WAIT_LIMIT_NS;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+    let mut fx = Fixture::new(512 * MIB);
+    fx.save(&verified("run-a", "wait expiry handoff", 1));
+    let lease = fx.lease(&gui(), S);
+    let mut peer = fx.peer();
+    let submitted = peer
+        .control(S)
+        .submit_request(&all(), &cli(), S, HOUR)
+        .unwrap();
+    assert_eq!(submitted.lease, LeaseResult::HeldByOther(lease.clone()));
+    let pin = StatementPin::new(&fx.config.db_path);
+    pressure_for_wait(&mut fx, &lease);
+    let since = 2 * S;
+    waiting(fx.drive(&lease, since));
+    let deadline = since + WAL_WAIT_LIMIT_NS;
+    let before = fx
+        .control(deadline)
+        .request_status(&submitted.request_id, deadline)
+        .unwrap();
+    assert!(matches!(before.progress, RequestProgress::Pending(_)));
+
+    let peer = peer.db.conn;
+    let old_lease = lease.clone();
+    fx.conn()
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Begin
+                }
+            ) {
+                // The failed probe and its outer lease check are already
+                // done, but the expiry transaction does not hold IMMEDIATE.
+                super::lease::release(&peer, &old_lease).unwrap();
+                super::lease::acquire(&peer, &cli(), deadline, HOUR).unwrap();
+                super::wait::clear_since(&peer).unwrap();
+                super::wait::set_since(&peer, deadline).unwrap();
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+
+    assert_eq!(
+        fx.control(deadline).step(&lease, deadline).unwrap(),
+        IndexStepResult::LeaseLost
+    );
+    assert!(!fx.rt.last_checkpoint.unwrap().complete());
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(deadline));
+    let after = fx
+        .control(deadline)
+        .request_status(&submitted.request_id, deadline)
+        .unwrap();
+    assert_eq!(after.progress, before.progress);
+    assert!(
+        matches!(after.owner, Some(successor) if successor.owner == cli() && successor.epoch > lease.epoch)
+    );
+    drop(pin);
 }
 
 #[test]
