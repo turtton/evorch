@@ -33,6 +33,9 @@ pub(super) enum Launcher {
     },
     #[cfg(test)]
     Peer(Box<Peer>),
+    /// [`Self::Peer`] whose requests give up after `grace` beyond their own timeout.
+    #[cfg(test)]
+    PeerGrace(Box<Peer>, Duration),
 }
 
 #[cfg(test)]
@@ -50,13 +53,17 @@ impl Launcher {
         interrupt: &Arc<Interrupt>,
     ) -> Result<Generation, Error> {
         #[cfg(test)]
-        if let Self::Peer(serve) = self {
+        if let Some((serve, grace)) = match self {
+            Self::Peer(serve) => Some((serve, Duration::MAX / 2)),
+            Self::PeerGrace(serve, grace) => Some((serve, *grace)),
+            _ => None,
+        } {
             use std::os::unix::net::UnixStream;
             // Tests intentionally withhold replies. Only the stop event, not
             // the normal Hello/reply timeout, should unblock the worker.
             let config = ClientConfig {
                 hello_timeout: Duration::MAX,
-                reply_grace: Duration::MAX / 2,
+                reply_grace: grace,
                 ..config
             };
             let (control, peer_control) = UnixStream::pair().map_err(Error::start)?;
@@ -134,7 +141,9 @@ impl Launcher {
                 executable,
             } => Ok((runtime.clone(), executable.clone())),
             #[cfg(test)]
-            Self::Peer(_) => unreachable!("test peer supplies its own channels"),
+            Self::Peer(_) | Self::PeerGrace(..) => {
+                unreachable!("test peer supplies its own channels")
+            }
         }
     }
 }

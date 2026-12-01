@@ -22,6 +22,12 @@ pub enum HtmlReadError {
     Client(#[from] ClientError),
     #[error("HTML artifact read cancelled")]
     Cancelled,
+    /// The reader was busy with another transfer, so a snapshot was not started.
+    #[error("HTML artifact reader busy")]
+    Busy,
+    /// An explicit Open took the reader from a snapshot before it finished.
+    #[error("HTML artifact read replaced by an Open")]
+    Replaced,
     #[error("unexpected HTML artifact {0} reply")]
     UnexpectedReply(&'static str),
     #[error("HTML artifact reference mismatch")]
@@ -40,21 +46,41 @@ pub enum HtmlReadError {
     Digest,
 }
 
+/// Who a read is for. The two share the one reader slot but not its fate: an explicit Open
+/// takes the slot from a card snapshot, never the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlReadKind {
+    PaneOpen,
+    CardSnapshot,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HtmlReadScope {
     /// A local connection generation, advanced even for same-core reconnects.
     /// Neither the core instance epoch nor the receipt session ID suffices.
     pub connection: u64,
     pub selection: u64,
-    /// An ID unique to this local Open, not a reusable tab position.
+    /// An ID unique to this local Open or snapshot request, not a reusable tab position.
     pub tab: u64,
+    pub kind: HtmlReadKind,
 }
 
-/// What the Browser pane asks of the connection actor's single reader.
+/// What the Browser feature asks of the connection actor's single reader.
 #[derive(Debug, Clone)]
 pub enum HtmlAction {
+    /// An explicit Open: starts at once, replacing a card snapshot (which is told).
     Read(HtmlReadScope, ArtifactRef),
+    /// A card snapshot: starts only when the reader is free, else is refused as busy.
+    Snapshot(HtmlReadScope, ArtifactRef),
     Cancel(HtmlReadScope),
+}
+
+/// How [`HtmlArtifactReader::try_start_snapshot`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotStart {
+    Started,
+    /// Another transfer holds the slot: nothing was replaced and no query was sent.
+    Busy,
 }
 
 pub struct HtmlReadCompletion {
@@ -100,8 +126,41 @@ struct Pending {
 }
 
 impl HtmlArtifactReader {
-    /// Start a read for a current Open (the owner must reject stale queued Opens).
-    pub fn start(&mut self, client: &WorkbenchClient, scope: HtmlReadScope, artifact: ArtifactRef) {
+    /// Start a read for a current Open (the owner must reject stale queued Opens). A card
+    /// snapshot it displaces is returned, to be told in the same transition that it is
+    /// back to not taken: it will never complete.
+    #[must_use]
+    pub fn start(
+        &mut self,
+        client: &WorkbenchClient,
+        scope: HtmlReadScope,
+        artifact: ArtifactRef,
+    ) -> Option<HtmlReadScope> {
+        let displaced = self
+            .pending
+            .take()
+            .map(|active| active.scope)
+            .filter(|old| old.kind == HtmlReadKind::CardSnapshot && *old != scope);
+        self.install(client, scope, artifact);
+        displaced
+    }
+
+    /// Start a card snapshot only into a free slot, in one step with the check: a transfer in
+    /// progress (of an Open or another snapshot) is left alone and no `Get` is sent.
+    pub fn try_start_snapshot(
+        &mut self,
+        client: &WorkbenchClient,
+        scope: HtmlReadScope,
+        artifact: ArtifactRef,
+    ) -> SnapshotStart {
+        if self.pending.is_some() {
+            return SnapshotStart::Busy;
+        }
+        self.install(client, scope, artifact);
+        SnapshotStart::Started
+    }
+
+    fn install(&mut self, client: &WorkbenchClient, scope: HtmlReadScope, artifact: ArtifactRef) {
         let client = client.clone();
         self.pending = Some(Pending {
             scope,

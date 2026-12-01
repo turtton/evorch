@@ -861,7 +861,7 @@ mod flow {
                     Served::Input { input, .. } => {
                         self.asked.push(Asked::Input(input.cdp().0.into()))
                     }
-                    Served::Close => {}
+                    Served::Close | Served::Snapshot { .. } => {}
                 }
             }
         }
@@ -971,7 +971,7 @@ mod flow {
             .flat_map(|f| f.html.iter())
             .find_map(|a| match a {
                 HtmlAction::Read(scope, artifact) => Some((*scope, artifact.clone())),
-                HtmlAction::Cancel(_) => None,
+                HtmlAction::Cancel(_) | HtmlAction::Snapshot(..) => None,
             })
             .expect("the read was asked for");
         comp.harness.state_mut().selection = selection("u");
@@ -1204,7 +1204,7 @@ mod flow {
             .flat_map(|f| f.html.iter())
             .find_map(|a| match a {
                 HtmlAction::Read(scope, _) => Some(*scope),
-                HtmlAction::Cancel(_) => None,
+                HtmlAction::Cancel(_) | HtmlAction::Snapshot(..) => None,
             })
             .unwrap();
         comp.harness

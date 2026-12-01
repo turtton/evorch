@@ -54,7 +54,7 @@ use super::{
     Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility, data::DataNotice,
 };
 use crate::core_client::{
-    connection::html_artifact::{HtmlReadError, HtmlReadScope},
+    connection::html_artifact::{HtmlReadError, HtmlReadKind, HtmlReadScope},
     local_preview::{self, Action as LocalAction, ActionResult, LocalPreview, Open, Scope, Status},
 };
 use clock::Clock;
@@ -401,6 +401,7 @@ impl BrowserFeature {
             connection: self.connection,
             selection: self.selection,
             tab: self.next_read,
+            kind: HtmlReadKind::PaneOpen,
         };
         p.phase = Phase::Reading(scope.tab);
         p.status = None;

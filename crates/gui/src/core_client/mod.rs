@@ -1037,7 +1037,10 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                     .features
                     .refuse(&action, "client queue is full or closed");
             }
-            Action::Html(connection::html_artifact::HtmlAction::Read(scope, _)) => {
+            Action::Html(
+                connection::html_artifact::HtmlAction::Read(scope, _)
+                | connection::html_artifact::HtmlAction::Snapshot(scope, _),
+            ) => {
                 shared.features.html_read(
                     scope,
                     Err(connection::html_artifact::HtmlReadError::Cancelled),
