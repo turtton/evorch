@@ -251,6 +251,9 @@ pub(crate) fn durable_contract(
 ) -> Result<(Vec<RunId>, crate::quiesce::DurableWaitMode, bool), String> {
     let mut input = input.clone();
     drop_ignored_arguments("wait", &mut input)?;
+    let spec = crate::meta::tool_spec("wait");
+    tools::ToolExecutor::validate_schema("wait", &spec.input_schema, &input)
+        .map_err(|error| error.to_string())?;
     let request = parse::<WaitArgs>(input).and_then(WaitArgs::validate)?;
     Ok((
         request.runs,

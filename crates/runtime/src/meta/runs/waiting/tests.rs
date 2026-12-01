@@ -167,6 +167,17 @@ fn wait_schema_and_argument_validation_agree() {
 }
 
 #[test]
+fn durable_contract_rejects_schema_invalid_normalized_wait_input() {
+    let input = json!({"run_id":"run-2","run_ids":["run-3"],"mode":null});
+    let mut normalized = input.clone();
+    drop_ignored_arguments("wait", &mut normalized).unwrap();
+    let validator =
+        jsonschema::validator_for(&crate::meta::tool_spec("wait").input_schema).unwrap();
+    assert!(!validator.is_valid(&normalized));
+    assert!(durable_contract(&input).is_err());
+}
+
+#[test]
 fn targetless_modes_normalize_without_hiding_invalid_arguments() {
     for input in [json!({}), json!({"mode":"any"}), json!({"mode":"all"})] {
         let original = input.clone();
