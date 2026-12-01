@@ -4,6 +4,8 @@ mod approvals;
 mod fixture;
 #[path = "invocation.rs"]
 mod invocation;
+#[path = "mcp.rs"]
+mod mcp;
 #[path = "resolver.rs"]
 mod resolver;
 #[path = "shell.rs"]
@@ -12,7 +14,7 @@ use fixture::*;
 use std::sync::atomic::Ordering;
 use workbench_host::admin::*;
 use workbench_protocol::{
-    errors::{ErrorCode, RetryAdvice},
+    errors::{ErrorCode, ErrorDetails, RetryAdvice},
     namespaces::lifecycle::{restart::*, *},
     wire::Revision,
 };
@@ -370,10 +372,50 @@ async fn held_restart_mapping_ack_blocks_sealing_but_not_cancellation() {
 }
 
 #[tokio::test]
+async fn diagnostic_join_cap_refuses_extra_operations_without_evicting_accepted_ones() {
+    let f = Fixture::new().await;
+    let hold = f.host.restart_producers()[1].try_enter().unwrap();
+    let mut request = f.request("owner").await;
+    result(&f, request.clone()).await.unwrap();
+
+    for n in 0..32 {
+        let operation = format!("join-{n}");
+        request.binding.operation_id = id(&operation);
+        result(&f, request.clone()).await.unwrap();
+        f.service.wait_operation_inactive(&operation).await;
+    }
+    request.binding.operation_id = id("over-cap");
+    assert_eq!(
+        result(&f, request).await.unwrap_err().details,
+        Some(ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::AdmissionClosed,
+        })
+    );
+    f.submit(f.cancel("cancel-joins"))
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    drop(hold);
+
+    let owner = f.status_for("owner").await.diagnostic.unwrap();
+    assert_eq!(owner.reason, Some(RestartFailureReason::Cancelled));
+    for operation in ["join-0", "join-31"] {
+        let joined = f.status_for(operation).await.diagnostic.unwrap();
+        assert_eq!(joined.operation_id, Some(id(operation)));
+        assert_eq!(joined.restart_id, owner.restart_id);
+        assert_eq!(joined.reason, owner.reason);
+    }
+    assert!(f.status_for("over-cap").await.diagnostic.is_none());
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn canonical_requests_reuse_one_attempt_and_finalization() {
     let f = Fixture::new().await;
     let hold = f.host.restart_producers()[1].try_enter().unwrap();
-    let request = f.request("leader").await;
+    let mut request = f.request("leader").await;
+    request.binding.interrupt_on_timeout = true;
     result(&f, request.clone()).await.unwrap();
     let before = f.core.snapshot();
     let mut duplicate = request.clone();
@@ -382,6 +424,20 @@ async fn canonical_requests_reuse_one_attempt_and_finalization() {
     let after = f.core.snapshot();
     assert_eq!(before.id, after.id);
     assert_eq!(before.revision, after.revision);
+    let mut different_policy = request.clone();
+    different_policy.binding.interrupt_on_timeout = false;
+    assert_eq!(
+        result(&f, different_policy.clone()).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    different_policy.binding.operation_id = id("different-policy");
+    let conflict = result(&f, different_policy).await.unwrap_err();
+    assert_eq!(
+        conflict.details,
+        Some(workbench_protocol::errors::ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::ConditionsConflict
+        })
+    );
     let mut other = request;
     other.binding.target_id = id("other");
     other.binding.operation_id = id("different-target");
@@ -483,6 +539,12 @@ async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
             .unwrap_err();
         assert_eq!(failure.code, ErrorCode::InvalidRequest);
         assert_eq!(failure.retry, RetryAdvice::Never);
+        assert_eq!(
+            failure.details,
+            Some(ErrorDetails::RestartRefusal {
+                reason: RestartRefusalReason::TargetExecutableChanged,
+            })
+        );
         if target == 3 {
             assert_eq!(failure.message, expected);
         } else {

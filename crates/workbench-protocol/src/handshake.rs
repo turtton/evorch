@@ -22,9 +22,12 @@ impl ProtocolVersion {
     /// The only version this crate speaks. Version 2 routes every request, reply
     /// and event through a typed namespace; version 3 adds the required creation
     /// order of a question (`QuestionView::sequence`) and of a shell job
-    /// (`ShellJobView::observed_seq`). Earlier versions are not spoken at all, so
+    /// (`ShellJobView::observed_seq`); version 4 adds the planned restart's
+    /// interrupt policy (`RestartBinding::interrupt_on_timeout`), its typed
+    /// diagnostic (`RestartManagementStatus::diagnostic`) and the typed refusal
+    /// reason (`ErrorDetails::RestartRefusal`). Earlier versions are not spoken at all, so
     /// a mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(3);
+    pub const CURRENT: Self = Self(4);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

@@ -11,6 +11,8 @@ pub enum AdminCommand {
         target: TargetSelector,
         yes: bool,
         no_wait: bool,
+        /// After the natural wait, wait at most 30 seconds more and interrupt.
+        interrupt_on_timeout: bool,
     },
     Cancel,
     Interrupt {
@@ -48,7 +50,12 @@ pub struct Parsed {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
     #[error(
-        "usage: evorch core restart <targets | status | request [--target ID] [--yes] [--no-wait] | cancel | interrupt (--blocker N | --run ID) [--yes]> | evorch core quarantine <list | show ID | discard ID [--yes]> | evorch core graphs <list | show ID | release ID [--yes] | resume ID [--yes]>  [--user-config DIR]"
+        "usage: evorch core restart <targets | status | request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] | cancel | interrupt (--blocker N | --run ID) [--yes]> | evorch core quarantine <list | show ID | discard ID [--yes]> | evorch core graphs <list | show ID | release ID [--yes] | resume ID [--yes]>  [--user-config DIR]\n\
+         \n\
+         --interrupt-on-timeout (default: off): at the safe-point deadline, allow up to 30 more seconds. \
+         Only calls proven undispatched are settled, once with their original call ID. Dispatched tools are not stopped. \
+         On expiry the old core cancels and reopens before capture, or fails closed after capture starts. \
+         --yes only skips confirmation."
     )]
     Usage,
     #[error("{0}")]
@@ -76,6 +83,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, ParseError> {
     let mut target = None;
     let mut yes = false;
     let mut no_wait = false;
+    let mut interrupt_on_timeout = false;
     let mut blocker = None;
     while let Some(word) = words.next() {
         let mut value = |name: &str| {
@@ -85,10 +93,12 @@ pub fn parse(argv: &[String]) -> Result<Parsed, ParseError> {
                 .ok_or_else(|| ParseError::Invalid(format!("{name} needs a value")))
         };
         match word {
+            "--help" => return Err(ParseError::Usage),
             "--user-config" => user_config = Some(value("--user-config")?.into()),
             "--target" => target = Some(value("--target")?),
             "--yes" => yes = true,
             "--no-wait" => no_wait = true,
+            "--interrupt-on-timeout" => interrupt_on_timeout = true,
             "--blocker" => {
                 let text = value("--blocker")?;
                 let index: usize = text.parse().map_err(|_| {
@@ -118,6 +128,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, ParseError> {
             only(target.is_none(), "--target")?;
             only(!yes, "--yes")?;
             only(!no_wait, "--no-wait")?;
+            only(!interrupt_on_timeout, "--interrupt-on-timeout")?;
             only(blocker.is_none(), "--blocker/--run")?;
             match sub {
                 "targets" => AdminCommand::Targets,
@@ -136,11 +147,13 @@ pub fn parse(argv: &[String]) -> Result<Parsed, ParseError> {
                 target,
                 yes,
                 no_wait,
+                interrupt_on_timeout,
             }
         }
         "interrupt" => {
             only(target.is_none(), "--target")?;
             only(!no_wait, "--no-wait")?;
+            only(!interrupt_on_timeout, "--interrupt-on-timeout")?;
             AdminCommand::Interrupt {
                 blocker: blocker.ok_or_else(|| {
                     ParseError::Invalid("interrupt needs --blocker N or --run ID".into())
@@ -247,10 +260,47 @@ mod tests {
             AdminCommand::Request {
                 target: TargetSelector::Current,
                 yes: false,
-                no_wait: false
+                no_wait: false,
+                interrupt_on_timeout: false
             }
         );
         assert_eq!(p(&["restart", "request"]).unwrap(), parsed);
+    }
+
+    #[test]
+    fn interrupting_on_timeout_is_an_explicit_choice_of_a_request_only() {
+        let interrupting = |words: &[&str]| match p(words).unwrap().command {
+            AdminCommand::Request {
+                interrupt_on_timeout,
+                yes,
+                ..
+            } => (interrupt_on_timeout, yes),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            interrupting(&["restart", "request", "--yes"]),
+            (false, true)
+        );
+        assert_eq!(
+            interrupting(&["restart", "request", "--interrupt-on-timeout"]),
+            (true, false)
+        );
+        for sub in ["targets", "status", "cancel"] {
+            assert!(
+                p(&["restart", sub, "--interrupt-on-timeout"]).is_err(),
+                "{sub}"
+            );
+        }
+        assert!(
+            p(&[
+                "restart",
+                "interrupt",
+                "--blocker",
+                "0",
+                "--interrupt-on-timeout"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

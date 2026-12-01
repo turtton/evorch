@@ -88,6 +88,7 @@ async fn restart(socket: &std::path::Path, operation: &str) -> WorkbenchClient {
         &admin.targets().await.unwrap(),
         &TargetSelector::Current,
         AdminId::new(operation).unwrap(),
+        false,
     )
     .unwrap();
     let req = request_restart(binding, confirm(false, true, false).unwrap());

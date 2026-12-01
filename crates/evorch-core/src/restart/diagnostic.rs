@@ -1,8 +1,9 @@
-//! Process-local terminal evidence, retained after reopening admission. The
-//! existing protocol has no diagnostic DTO; this ledger is for core readback.
+//! Process-local restart evidence and its bounded management projection.
 use super::*;
 use runtime::quiesce::RestartBlockerKind;
 use workbench_protocol::namespaces::lifecycle::AdminId;
+#[cfg(target_os = "linux")]
+use workbench_protocol::namespaces::lifecycle::restart::RestartPreAttemptRefusal;
 
 const MAX_DIAGNOSTICS: usize = 32;
 const MAX_CAUSES: usize = 16;
@@ -182,6 +183,7 @@ impl RestartCoordinator {
             .ok()?
             .diagnostics
             .iter()
+            .filter_map(DiagnosticEntry::as_attempt)
             .find(|d| d.attempt == attempt)
             .cloned()
     }
@@ -194,7 +196,8 @@ impl RestartCoordinator {
             .diagnostics
             .iter()
             .rev()
-            .find(|d| d.operation.as_ref() == Some(operation))
+            .filter(|entry| entry.matches(operation))
+            .find_map(DiagnosticEntry::as_attempt)
             .cloned()
     }
 
@@ -224,6 +227,7 @@ impl RestartCoordinator {
         if state
             .diagnostics
             .back()
+            .and_then(DiagnosticEntry::as_attempt)
             .is_some_and(|d| d.attempt == attempt)
         {
             return;
@@ -284,10 +288,7 @@ impl RestartCoordinator {
             total,
             retryable: false,
         };
-        if state.diagnostics.len() == MAX_DIAGNOSTICS {
-            state.diagnostics.pop_front();
-        }
-        state.diagnostics.push_back(diagnostic);
+        state.record_diagnostic(Diagnostic::Attempt(diagnostic));
     }
 
     pub(super) fn cancel_for_failure(
@@ -304,5 +305,306 @@ pub(super) fn classify_failure(error: &RuntimeError) -> PreparationFailure {
     match error {
         RuntimeError::RestartStorage { .. } => PreparationFailure::Storage,
         _ => PreparationFailure::DrainFailed,
+    }
+}
+
+/// The current attempt's wait, or the end of the last one, as the management
+/// status projects it. Built from memory only: the live blockers while the
+/// attempt waits, the evidence saved before admission reopened once it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptDiagnostic {
+    pub operation: Option<AdminId>,
+    pub attempt: RestartId,
+    pub stage: PreparationStage,
+    /// Absent while the attempt is still waiting.
+    pub reason: Option<PreparationFailure>,
+    pub causes: Vec<PreparationCause>,
+    pub total: usize,
+    pub omitted: usize,
+    /// The attempt ended with the old core accepting work again.
+    pub reopened: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum Diagnostic {
+    Attempt(PreparationDiagnostic),
+    #[cfg(target_os = "linux")]
+    Refusal(RestartPreAttemptRefusal),
+}
+
+#[derive(Debug)]
+pub(super) struct DiagnosticEntry {
+    diagnostic: Diagnostic,
+    joined_operations: Vec<AdminId>,
+}
+
+impl DiagnosticEntry {
+    pub(super) fn as_attempt(&self) -> Option<&PreparationDiagnostic> {
+        match &self.diagnostic {
+            Diagnostic::Attempt(diagnostic) => Some(diagnostic),
+            #[cfg(target_os = "linux")]
+            Diagnostic::Refusal(_) => None,
+        }
+    }
+
+    pub(super) fn as_attempt_mut(&mut self) -> Option<&mut PreparationDiagnostic> {
+        match &mut self.diagnostic {
+            Diagnostic::Attempt(diagnostic) => Some(diagnostic),
+            #[cfg(target_os = "linux")]
+            Diagnostic::Refusal(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_refusal(&self) -> Option<&RestartPreAttemptRefusal> {
+        match &self.diagnostic {
+            Diagnostic::Attempt(_) => None,
+            Diagnostic::Refusal(refusal) => Some(refusal),
+        }
+    }
+
+    fn matches(&self, operation: &AdminId) -> bool {
+        let owner = match &self.diagnostic {
+            Diagnostic::Attempt(diagnostic) => diagnostic.operation.as_ref(),
+            #[cfg(target_os = "linux")]
+            Diagnostic::Refusal(refusal) => Some(&refusal.operation_id),
+        };
+        owner == Some(operation) || self.joined_operations.contains(operation)
+    }
+}
+
+impl State {
+    pub(super) fn record_diagnostic(&mut self, diagnostic: Diagnostic) {
+        if self.diagnostics.len() == MAX_DIAGNOSTICS {
+            self.diagnostics.pop_front();
+        }
+        self.diagnostics.push_back(DiagnosticEntry {
+            diagnostic,
+            joined_operations: self.joined_operations.clone(),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn join_diagnostic(&mut self, operation: &AdminId) -> bool {
+        const MAX_JOINED_OPERATIONS: usize = 32;
+        if self.operation.as_ref() == Some(operation)
+            || self
+                .resolution
+                .as_ref()
+                .is_some_and(|r| r.identity.operation_id == *operation)
+            || self.joined_operations.contains(operation)
+        {
+            return true;
+        }
+        if self.joined_operations.len() == MAX_JOINED_OPERATIONS {
+            return false;
+        }
+        self.joined_operations.push(operation.clone());
+        // FailedClosed can keep the attempt live after recording its evidence;
+        // keep the retained entry and live aliases in sync for later readback.
+        if let Some(attempt) = self.id
+            && let Some(entry) = self.diagnostics.back_mut()
+            && entry.as_attempt().is_some_and(|d| d.attempt == attempt)
+        {
+            entry.joined_operations.push(operation.clone());
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pre_attempt_refusal(
+        &self,
+        operation: Option<&AdminId>,
+    ) -> Option<RestartPreAttemptRefusal> {
+        if let Some(operation) = operation {
+            return self
+                .diagnostics
+                .iter()
+                .rev()
+                .filter(|entry| entry.matches(operation))
+                .find_map(DiagnosticEntry::as_refusal)
+                .map(|r| RestartPreAttemptRefusal {
+                    operation_id: operation.clone(),
+                    reason: r.reason,
+                });
+        }
+        if self.id.is_some() || self.resolution.is_some() {
+            return None;
+        }
+        self.diagnostics
+            .back()
+            .and_then(DiagnosticEntry::as_refusal)
+            .cloned()
+    }
+
+    /// A diagnostic belongs to exactly one attempt. While an attempt exists, only
+    /// its own saved evidence or its live blockers are shown; the previous
+    /// attempt's evidence is shown only once no attempt exists.
+    pub(super) fn attempt_diagnostic(
+        &self,
+        blockers: &[runtime::quiesce::RestartBlocker],
+        operation: Option<&AdminId>,
+    ) -> Option<AttemptDiagnostic> {
+        let ended = |d: &PreparationDiagnostic| AttemptDiagnostic {
+            operation: operation.or(d.operation.as_ref()).cloned(),
+            attempt: d.attempt,
+            stage: d.stage,
+            reason: Some(d.reason),
+            causes: d.causes.clone(),
+            total: d.total,
+            omitted: d.omitted,
+            reopened: d.retryable,
+        };
+        if let Some(operation) = operation
+            && (self.id.is_none()
+                || (self.operation.as_ref() != Some(operation)
+                    && !self.joined_operations.contains(operation)))
+        {
+            return self
+                .diagnostics
+                .iter()
+                .rev()
+                .filter(|entry| entry.matches(operation))
+                .find_map(DiagnosticEntry::as_attempt)
+                .map(ended);
+        }
+        let Some(attempt) = self.id else {
+            #[cfg(target_os = "linux")]
+            if self.resolution.is_some() {
+                return None;
+            }
+            return self
+                .diagnostics
+                .back()
+                .and_then(DiagnosticEntry::as_attempt)
+                .map(ended);
+        };
+        if let Some(saved) = self
+            .diagnostics
+            .iter()
+            .rev()
+            .filter_map(DiagnosticEntry::as_attempt)
+            .find(|d| d.attempt == attempt)
+        {
+            return Some(ended(saved));
+        }
+        let causes: Vec<_> = blockers
+            .iter()
+            .take(MAX_CAUSES)
+            .map(|b| PreparationCause {
+                run: b.run,
+                thread: None,
+                blocker: Some(b.kind),
+                uninterruptible_tool: b.uninterruptible_tool.clone(),
+                reason: None,
+            })
+            .collect();
+        Some(AttemptDiagnostic {
+            operation: operation.or(self.operation.as_ref()).cloned(),
+            attempt,
+            stage: self.preparation_stage,
+            reason: None,
+            omitted: blockers.len() - causes.len(),
+            total: blockers.len(),
+            causes,
+            reopened: false,
+        })
+    }
+}
+
+impl AttemptDiagnostic {
+    /// Typed facts only. A tool name, call ID or job ID that is not a valid opaque
+    /// identifier is left out, never rewritten; no internal text is copied.
+    pub fn to_dto(
+        &self,
+    ) -> Option<workbench_protocol::namespaces::lifecycle::restart::RestartDiagnostic> {
+        use workbench_protocol::namespaces::lifecycle::restart as dto;
+        let id = |text: &str| AdminId::new(text).ok();
+        let stage = match self.stage {
+            PreparationStage::EvaluationDrain => dto::RestartStage::EvaluationDrain,
+            PreparationStage::LearningDrain => dto::RestartStage::LearningDrain,
+            PreparationStage::RecipeObservation => dto::RestartStage::RecipeObservation,
+            PreparationStage::ProducerDrain => dto::RestartStage::ProducerDrain,
+            PreparationStage::SafePoints => dto::RestartStage::SafePoints,
+            PreparationStage::ForcedSafePoints => dto::RestartStage::ForcedSafePoints,
+            PreparationStage::HostDrain => dto::RestartStage::HostDrain,
+            PreparationStage::DispatchTailDrain => dto::RestartStage::DispatchTailDrain,
+            PreparationStage::StorageSeal => dto::RestartStage::StorageSeal,
+            PreparationStage::SealedLedgerValidation => dto::RestartStage::SealedLedgerValidation,
+            PreparationStage::TargetValidation => dto::RestartStage::TargetValidation,
+            PreparationStage::AuditMapping => dto::RestartStage::AuditMapping,
+        };
+        let reason = self.reason.map(|reason| match reason {
+            PreparationFailure::Deadline => dto::RestartFailureReason::Deadline,
+            PreparationFailure::InterruptDeadline => dto::RestartFailureReason::InterruptDeadline,
+            PreparationFailure::ObservationExhausted => {
+                dto::RestartFailureReason::ObservationExhausted
+            }
+            PreparationFailure::RecipeUnavailable => dto::RestartFailureReason::RecipeUnavailable,
+            PreparationFailure::MemberChanged => dto::RestartFailureReason::MemberChanged,
+            PreparationFailure::BindingChanged => dto::RestartFailureReason::BindingChanged,
+            PreparationFailure::ApprovalPending => dto::RestartFailureReason::ApprovalPending,
+            PreparationFailure::DrainFailed => dto::RestartFailureReason::DrainFailed,
+            PreparationFailure::Storage => dto::RestartFailureReason::Storage,
+            PreparationFailure::TargetChanged => dto::RestartFailureReason::TargetChanged,
+            PreparationFailure::AuditUnavailable => dto::RestartFailureReason::AuditUnavailable,
+            PreparationFailure::Cancelled => dto::RestartFailureReason::Cancelled,
+        });
+        let causes: Vec<_> = self
+            .causes
+            .iter()
+            .map(|cause| dto::RestartCause {
+                run: workbench_protocol::ids::RunId::new(cause.run.to_string()).ok(),
+                blocker: cause.blocker.map(blocker_kind_dto),
+                tool: cause
+                    .uninterruptible_tool
+                    .as_ref()
+                    .map(|tool| dto::RestartCauseTool {
+                        name: id(&tool.tool_name),
+                        call_id: id(&tool.call_id),
+                        job_id: tool.job_id.as_deref().and_then(id),
+                        not_interruptible: Some(if tool.tool_name == "shell" {
+                            dto::NotInterruptibleReason::ShellDescendantsUnconfirmed
+                        } else {
+                            dto::NotInterruptibleReason::TeardownUnconfirmed
+                        }),
+                    }),
+                reason: cause.reason.map(|reason| match reason {
+                    PreparationCauseReason::ArchivedChildWithoutAuthority => {
+                        dto::RestartCauseReason::ArchivedChildWithoutAuthority
+                    }
+                    PreparationCauseReason::ThreadLedgerChanged => {
+                        dto::RestartCauseReason::ThreadLedgerChanged
+                    }
+                }),
+            })
+            .collect();
+        Some(dto::RestartDiagnostic {
+            operation_id: self.operation.clone(),
+            restart_id: workbench_protocol::ids::RestartId::new(self.attempt.public_id().as_str())
+                .ok()?,
+            stage,
+            reason,
+            total: self.total as u64,
+            omitted: self.omitted as u64,
+            causes,
+            admission_reopened: self.reopened && self.reason.is_some(),
+        })
+    }
+}
+
+pub(super) fn blocker_kind_dto(
+    kind: RestartBlockerKind,
+) -> workbench_protocol::namespaces::lifecycle::RestartBlockerKind {
+    use workbench_protocol::namespaces::lifecycle::RestartBlockerKind as Dto;
+    match kind {
+        RestartBlockerKind::InFlightAdmission => Dto::InFlightAdmission,
+        RestartBlockerKind::AcceptedResumePending => Dto::AcceptedResumePending,
+        RestartBlockerKind::AwaitingSafePoint => Dto::AwaitingSafePoint,
+        RestartBlockerKind::ShellRunning => Dto::ShellRunning,
+        RestartBlockerKind::ShellResultUnobserved => Dto::ShellResultUnobserved,
+        RestartBlockerKind::UnconfirmedRunJs => Dto::UnconfirmedRunJs,
+        RestartBlockerKind::UnfinishedToolBatch => Dto::UnfinishedToolBatch,
+        RestartBlockerKind::ApprovalPending => Dto::ApprovalPending,
     }
 }

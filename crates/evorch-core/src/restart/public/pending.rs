@@ -33,6 +33,9 @@ impl PendingResolution {
         let (send, result) = watch::channel(ResolutionUpdate::default());
         (Self { binding, result }, send)
     }
+    pub(super) fn owner(&self) -> &AdminId {
+        &self.binding.operation_id
+    }
     pub(super) fn join(
         &self,
         audit: RestartAuditBinding,
@@ -83,7 +86,7 @@ enum ResolutionFailure {
     ChildReapUnconfirmed,
     Catalog,
     Target(Option<ProtocolMismatch>),
-    Admission,
+    Admission(RestartRefusalReason),
 }
 impl ResolutionFailure {
     fn reason(&self) -> Cow<'static, str> {
@@ -97,7 +100,7 @@ impl ResolutionFailure {
             Self::Target(Some(mismatch)) => {
                 return Cow::Owned(protocol_mismatch_text(*mismatch));
             }
-            Self::Admission => "restart admission changed or could not be confirmed",
+            Self::Admission(_) => "restart admission changed or could not be confirmed",
         })
     }
     fn outcome(&self) -> AdminOutcome {
@@ -106,8 +109,34 @@ impl ResolutionFailure {
                 AdminOutcome::Cancelled
             }
             Self::Command(ResolveError::Reap) => AdminOutcome::Unknown,
-            Self::Catalog | Self::Admission | Self::ChildReapUnconfirmed => AdminOutcome::Conflict,
+            Self::Catalog | Self::Admission(_) | Self::ChildReapUnconfirmed => {
+                AdminOutcome::Conflict
+            }
             _ => AdminOutcome::Failed,
+        }
+    }
+
+    fn refusal(&self) -> RestartRefusalReason {
+        use RestartRefusalReason::*;
+        match self {
+            Self::ShutdownOrStop | Self::Command(ResolveError::Cancelled) => ResolutionCancelled,
+            Self::Command(ResolveError::TimedOut) => ResolutionDeadline,
+            Self::Command(ResolveError::OutputLimit | ResolveError::InvalidOutput) => {
+                ResolutionOutputInvalid
+            }
+            Self::ChildReapUnconfirmed | Self::Command(ResolveError::Reap) => ChildReapUnconfirmed,
+            Self::Command(_) => ResolutionFailed,
+            Self::LedgerUnavailable => AdmissionClosed,
+            Self::Catalog => TargetChanged,
+            Self::Target(_) => TargetExecutableChanged,
+            Self::Admission(reason) => *reason,
+        }
+    }
+
+    fn admission(error: AdminFailure) -> Self {
+        match error.details {
+            Some(ErrorDetails::RestartRefusal { reason }) => Self::Admission(reason),
+            _ => Self::Admission(RestartRefusalReason::ObservationChanged),
         }
     }
 }
@@ -128,7 +157,8 @@ impl PublicRestartCoordinator {
         };
         if !same_conditions(&pending.binding, binding) {
             return Err(refused(
-                "a resolver with different target conditions already owns the reservation",
+                RestartRefusalReason::ConditionsConflict,
+                "a resolver with different target or interrupt conditions already owns the reservation",
             ));
         }
         Ok(Some(pending))
@@ -151,6 +181,10 @@ impl PublicRestartCoordinator {
                     operation = %binding.operation_id.as_str(), target_id = %binding.target_id.as_str(),
                     reason = %failure.reason(), "restart resolver did not reach preparation");
                 let outcome = failure.outcome();
+                // Serialize refusal publication and reservation release with
+                // join admission. An ACK must not miss the retained evidence.
+                let _state = self.state.lock().unwrap();
+                lease.record_refusal(failure.refusal());
                 result.send_modify(|update| {
                     update.finished = Some(ResolutionCompletion::Complete(outcome))
                 });
@@ -233,7 +267,9 @@ impl PublicRestartCoordinator {
             // transition. A revoked lease cannot claim admission.
             _ if *cancel.borrow() => Err(ResolutionFailure::ShutdownOrStop),
             Ok(Err(failure)) => Err(failure),
-            Err(_) => Err(ResolutionFailure::Admission),
+            Err(_) => Err(ResolutionFailure::Admission(
+                RestartRefusalReason::ObservationChanged,
+            )),
         }
     }
 
@@ -251,12 +287,12 @@ impl PublicRestartCoordinator {
         start.proof = self
             .observe_preflight(Some(&start.proof))
             .await
-            .map_err(|_| ResolutionFailure::Admission)?;
+            .map_err(ResolutionFailure::admission)?;
         let mut fence = None;
         for n in 0..POST_RESOLVE_OBSERVATIONS {
             self.refresh_proof(&mut start.proof, &mut fence)
                 .await
-                .map_err(|_| ResolutionFailure::Admission)?;
+                .map_err(ResolutionFailure::admission)?;
             self.targets
                 .recheck_catalog(&start.binding)
                 .await
@@ -266,17 +302,19 @@ impl PublicRestartCoordinator {
             let (decision, progress, mapping) = {
                 let mut state = self.state.lock().unwrap();
                 if Instant::now() >= deadline {
-                    return Err(ResolutionFailure::Admission);
+                    return Err(ResolutionFailure::Admission(
+                        RestartRefusalReason::ObservationChanged,
+                    ));
                 }
-                let mapping = self
-                    .mapping_admission()
-                    .map_err(|_| ResolutionFailure::Admission)?;
+                let mapping = self.mapping_admission().map_err(|_| {
+                    ResolutionFailure::Admission(RestartRefusalReason::AdmissionClosed)
+                })?;
                 let (decision, progress) = self.admit_proof(
                     &start.proof,
                     fence.as_ref(),
                     AdmissionConditions {
                         binding: &start.binding,
-                        timeout,
+                        policy: preparation_policy(&start.binding, timeout),
                         undisposed: start.revision,
                         reservation: Some(&start.lease),
                     },
@@ -292,7 +330,7 @@ impl PublicRestartCoordinator {
                     return Err(ResolutionFailure::ChildReapUnconfirmed);
                 }
                 Err(_) if progress && n + 1 < POST_RESOLVE_OBSERVATIONS => continue,
-                Err(_) => return Err(ResolutionFailure::Admission),
+                Err(error) => return Err(ResolutionFailure::admission(error)),
             }
         }
         unreachable!("bounded admission loop returns its last decision")

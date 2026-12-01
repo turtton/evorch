@@ -71,6 +71,10 @@ pub enum ErrorDetails {
     Limit {
         limit: u32,
     },
+    /// Which restart check refused, as a classification and never as text.
+    RestartRefusal {
+        reason: crate::namespaces::lifecycle::restart::RestartRefusalReason,
+    },
 }
 
 /// The error a core returns for a failed request.
@@ -173,7 +177,8 @@ impl WorkbenchError {
             Some(
                 ErrorDetails::Revision { .. }
                 | ErrorDetails::Epoch { .. }
-                | ErrorDetails::Limit { .. },
+                | ErrorDetails::Limit { .. }
+                | ErrorDetails::RestartRefusal { .. },
             )
             | None => Ok(()),
         }

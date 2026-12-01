@@ -24,6 +24,9 @@ fn status(phase: RestartPhase, epoch: u64) -> RestartManagementStatus {
             active_producers: 0,
             cancel_reason: None,
         },
+        diagnostic: None,
+        resolving: None,
+        refusal: None,
     }
 }
 

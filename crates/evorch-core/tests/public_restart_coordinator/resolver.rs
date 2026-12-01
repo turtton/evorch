@@ -7,14 +7,17 @@ use tokio::{
 };
 use workbench_host::admin::AdminFacade;
 use workbench_protocol::{
-    errors::{ErrorCode, RetryAdvice},
-    namespaces::lifecycle::{AdminOutcome, LifecycleReply, restart::RestartReply},
+    errors::{ErrorCode, ErrorDetails, RetryAdvice},
+    namespaces::lifecycle::{
+        AdminOutcome, LifecycleReply,
+        restart::{RestartPreAttemptRefusal, RestartRefusalReason, RestartReply},
+    },
     wire::Revision,
 };
 #[path = "../../src/restart/tests/finalization/guard_lost.rs"]
 mod guard_lost;
 
-struct Build {
+pub(super) struct Build {
     started: BufReader<Receiver>,
     release: Sender,
     marker: PathBuf,
@@ -62,7 +65,7 @@ impl Build {
             marker,
         }
     }
-    fn valid(f: &Fixture) -> Self {
+    pub(super) fn valid(f: &Fixture) -> Self {
         Self::install(f, &format!("printf '%s\\n' '{}'", f.root().display()))
     }
     fn count(&self) -> usize {
@@ -72,14 +75,14 @@ impl Build {
             Err(e) => panic!("{e}"),
         }
     }
-    async fn started(&mut self) -> Vec<rustix::process::Pid> {
+    pub(super) async fn started(&mut self) -> Vec<rustix::process::Pid> {
         let mut line = String::new();
         self.started.read_line(&mut line).await.unwrap();
         line.split_whitespace()
             .map(|pid| rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap())
             .collect()
     }
-    async fn finish(&mut self) {
+    pub(super) async fn finish(&mut self) {
         self.release.write_all(b"ok\n").await.unwrap();
     }
 }
@@ -108,7 +111,7 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     response.await.unwrap().unwrap();
     build.started().await;
     assert!(f.core.busy(), "idle exit must retain the resolver");
-    assert_eq!(f.core.snapshot().resolving_target, Some(id("selected")));
+
     assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
     let LifecycleReply::Restart(RestartReply::Status(status)) =
         f.leaf.status(&f.connection.verified).unwrap()
@@ -117,8 +120,15 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     };
     assert!(
         status.status.restart_id.is_none(),
-        "no pre-admission wire state"
+        "resolving is not a restart phase and has no restart ID"
     );
+    let wire = serde_json::to_string(&status).unwrap();
+    let resolving = status.resolving.unwrap();
+    assert_eq!(resolving.target_id, id("selected"));
+    assert_eq!(resolving.operation_id, id("resolve-audited"));
+    for private in [f.root().to_str().unwrap(), "target.sh", "literal ;"] {
+        assert!(!wire.contains(private), "{wire}");
+    }
     assert!(f.host.runtime.learning_gate().is_open());
     assert!(f.host.restart_producers()[1].is_open());
     let _permit = f
@@ -135,6 +145,22 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     join.binding.operation_id = id("resolve-join");
     result(&f, join).await.unwrap();
     result(&f, request.clone()).await.unwrap();
+    let mut different_policy = request.clone();
+    different_policy.binding.interrupt_on_timeout = true;
+    assert_eq!(
+        result(&f, different_policy.clone()).await.unwrap_err().code,
+        ErrorCode::Conflict,
+        "an operation ID cannot be reused with another policy"
+    );
+    different_policy.binding.operation_id = id("rival-policy");
+    let conflict = result(&f, different_policy).await.unwrap_err();
+    assert_eq!(
+        conflict.details,
+        Some(ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::ConditionsConflict
+        })
+    );
+    assert_eq!(build.count(), 1);
     let mut other = request;
     other.binding.operation_id = id("rival-target");
     other.binding.target_id = id("other");
@@ -144,7 +170,7 @@ async fn resolver_waits_for_audit_then_single_flights_without_closing_business()
     f.finalizer.reached.notified().await;
     assert_eq!(build.count(), 1);
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 1);
-    assert!(f.core.snapshot().resolving_target.is_none());
+    assert!(f.core.snapshot().resolving.is_none());
     {
         let checked = f.finalizer.checked.lock().unwrap();
         let target = checked.as_ref().unwrap();
@@ -226,8 +252,8 @@ async fn resolver_rechecks_undisposed_binding_invocation_and_catalog_before_admi
 }
 
 #[tokio::test]
-async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute() {
-    let mut f = Fixture::new().await;
+async fn resolver_refusal_is_retained_for_accepted_joins_without_an_attempt_or_second_spawn() {
+    let f = Fixture::new().await;
     let mut invalid = Build::install(
         &f,
         "printf 'secret-build-log\\n' >&2; printf '/one\\n/two\\n'",
@@ -235,21 +261,67 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
     let request = f.request("invalid-output").await;
     result(&f, request.clone()).await.unwrap();
     invalid.started().await;
-    invalid.finish().await;
-    f.service.wait_operation_inactive("invalid-output").await;
-    let receipt = result(&f, request).await.unwrap().into_receipt();
-    assert_eq!(receipt.outcome, AdminOutcome::Failed);
-    assert!(
-        !serde_json::to_string(&receipt)
-            .unwrap()
-            .contains("secret-build-log")
+    let mut joined = request.clone();
+    joined.binding.operation_id = id("joined-invalid-output");
+    let receipt = result(&f, joined.clone()).await.unwrap().into_receipt();
+    assert_eq!(receipt.operation_id, joined.binding.operation_id);
+    let live = f.status_for(receipt.operation_id.as_str()).await;
+    assert!(live.status.restart_id.is_none());
+    assert_eq!(live.resolving.unwrap().operation_id, receipt.operation_id);
+    let mut rival = joined.clone();
+    rival.binding.operation_id = id("different-policy");
+    rival.binding.interrupt_on_timeout = true;
+    assert_eq!(
+        result(&f, rival).await.unwrap_err().details,
+        Some(ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::ConditionsConflict,
+        })
     );
+    invalid.finish().await;
+    for request in [request, joined] {
+        f.service
+            .wait_operation_inactive(request.binding.operation_id.as_str())
+            .await;
+        assert_eq!(
+            result(&f, request).await.unwrap().into_receipt().outcome,
+            AdminOutcome::Failed,
+        );
+    }
+    for (operation, accepted) in [
+        ("invalid-output", true),
+        ("joined-invalid-output", true),
+        ("different-policy", false),
+        ("an-unrelated-operation", false),
+    ] {
+        let status = f.status_for(operation).await;
+        let wire = serde_json::to_string(&status).unwrap();
+        for private in [
+            "secret-build-log",
+            "literal ;",
+            "/one",
+            "/two",
+            f.root().to_str().unwrap(),
+        ] {
+            assert!(!wire.contains(private), "{wire}");
+        }
+        assert!(status.status.restart_id.is_none());
+        assert!(status.resolving.is_none() && status.diagnostic.is_none());
+        assert_eq!(
+            status.refusal,
+            accepted.then(|| RestartPreAttemptRefusal {
+                operation_id: id(operation),
+                reason: RestartRefusalReason::ResolutionOutputInvalid,
+            })
+        );
+    }
     f.assert_running_untouched();
     assert_eq!(invalid.count(), 1);
-    drop(invalid);
-    std::fs::remove_file(f.root().join("build-start")).unwrap();
-    std::fs::remove_file(f.root().join("build-release")).unwrap();
+    f.shutdown().await;
+}
 
+#[tokio::test]
+async fn resolver_target_replacement_does_not_fall_back_or_reexecute() {
+    let mut f = Fixture::new().await;
     let mut build = Build::valid(&f);
     let hold = f.host.restart_producers()[1].try_enter().unwrap();
     let request = f.request("replaced-output").await;
@@ -268,7 +340,11 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
     );
     assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(build.count(), 2, "each operation spawned once");
+    assert_eq!(
+        build.count(),
+        1,
+        "the replaced target was not resolved again"
+    );
     f.shutdown().await;
 }
 
@@ -341,6 +417,13 @@ async fn resolver_joiners_read_back_the_owner_failure_after_promotion_without_an
     late_join.binding.operation_id = id("resolve-late");
     result(&f, late_join.clone()).await.unwrap();
     f.event(3, "resolve-late").await;
+    let owner = f.status_for("resolve-owner").await.diagnostic.unwrap();
+    for operation in ["resolve-early", "resolve-late"] {
+        let diagnostic = f.status_for(operation).await.diagnostic.unwrap();
+        assert_eq!(diagnostic.operation_id, Some(id(operation)));
+        assert_eq!(diagnostic.restart_id, owner.restart_id);
+        assert!(diagnostic.reason.is_none());
+    }
     let path = f.root().join("target.sh");
     std::fs::remove_file(&path).unwrap();
     drop(hold);
@@ -356,6 +439,16 @@ async fn resolver_joiners_read_back_the_owner_failure_after_promotion_without_an
     assert_eq!(build.count(), 1);
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
+    let mut owner = f.status_for("resolve-owner").await.diagnostic.unwrap();
+    assert!(owner.reason.is_some() && owner.admission_reopened);
+    for operation in ["resolve-early", "resolve-late"] {
+        owner.operation_id = Some(id(operation));
+        assert_eq!(
+            f.status_for(operation).await.diagnostic,
+            Some(owner.clone())
+        );
+    }
+    assert!(f.status_for("unrelated").await.diagnostic.is_none());
     f.shutdown().await;
 }
 
@@ -461,7 +554,7 @@ async fn resolver_sigterm_reaps_the_group_before_lifecycle_returns() {
         }
     );
     result.unwrap();
-    assert!(f.core.snapshot().resolving_target.is_none());
+    assert!(f.core.snapshot().resolving.is_none());
     let after = ledger.child_stats();
     assert_eq!(after.registered - before.registered, 1);
     assert_eq!(after.reaped - before.reaped, 1);

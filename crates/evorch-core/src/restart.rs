@@ -15,11 +15,11 @@ use workbench_host::bootstrap::{
 };
 
 mod diagnostic;
-use diagnostic::{FailureCause, classify_failure};
 pub use diagnostic::{
-    PreparationCause, PreparationCauseReason, PreparationDiagnostic, PreparationFailure,
-    PreparationStage,
+    AttemptDiagnostic, PreparationCause, PreparationCauseReason, PreparationDiagnostic,
+    PreparationFailure, PreparationStage,
 };
+use diagnostic::{FailureCause, classify_failure};
 #[cfg(target_os = "linux")]
 pub mod clean_stop;
 mod finalization;
@@ -96,9 +96,14 @@ pub struct RestartSnapshot {
     pub blockers: Vec<RestartBlocker>,
     pub active_producers: usize,
     pub cancel_reason: Option<RestartCancelReason>,
-    /// Pre-admission resolver reservation. Deliberately not projected to the wire.
+    /// The current attempt's wait, or how the last one ended.
+    pub diagnostic: Option<AttemptDiagnostic>,
     #[cfg(target_os = "linux")]
-    pub resolving_target: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
+    pub refusal:
+        Option<workbench_protocol::namespaces::lifecycle::restart::RestartPreAttemptRefusal>,
+    /// Pre-admission resolver reservation; there is no restart ID at this stage.
+    #[cfg(target_os = "linux")]
+    pub resolving: Option<workbench_protocol::namespaces::lifecycle::restart::RestartResolution>,
 }
 struct State {
     #[cfg(target_os = "linux")]
@@ -133,7 +138,8 @@ struct State {
     cancel_reason: Option<RestartCancelReason>,
     preparation_stage: PreparationStage,
     operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
-    diagnostics: std::collections::VecDeque<PreparationDiagnostic>,
+    joined_operations: Vec<workbench_protocol::namespaces::lifecycle::AdminId>,
+    diagnostics: std::collections::VecDeque<diagnostic::DiagnosticEntry>,
 }
 impl State {
     fn retains_process(&self) -> bool {
@@ -248,6 +254,7 @@ impl RestartCoordinator {
                 cancel_reason: None,
                 preparation_stage: PreparationStage::EvaluationDrain,
                 operation: None,
+                joined_operations: Vec::new(),
                 diagnostics: Default::default(),
             }),
             changed: watch::channel(0).0,
@@ -289,7 +296,10 @@ impl RestartCoordinator {
         }
         if state.phase != phase
             && matches!(phase, RestartPhase::FailedClosed | RestartPhase::Running)
-            && let Some(diagnostic) = state.diagnostics.back()
+            && let Some(diagnostic) = state
+                .diagnostics
+                .back()
+                .and_then(diagnostic::DiagnosticEntry::as_attempt)
             && diagnostic.attempt.generation == state.generation
         {
             diagnostic.log_terminal();
@@ -299,16 +309,41 @@ impl RestartCoordinator {
         self.0.changed.send_replace(state.revision);
     }
     pub fn snapshot(&self) -> RestartSnapshot {
+        self.snapshot_for(None)
+    }
+    fn snapshot_for(
+        &self,
+        operation: Option<&workbench_protocol::namespaces::lifecycle::AdminId>,
+    ) -> RestartSnapshot {
         let state = self.0.state.lock().unwrap();
+        let blockers = self.0.runtime.restart_blockers();
+        let diagnostic = state.attempt_diagnostic(&blockers, operation);
         RestartSnapshot {
             id: state.id,
             phase: state.phase,
             revision: state.revision,
-            blockers: self.0.runtime.restart_blockers(),
+            blockers,
             active_producers: self.0.producers.iter().map(ProducerGate::active).sum(),
             cancel_reason: state.cancel_reason,
+            diagnostic,
             #[cfg(target_os = "linux")]
-            resolving_target: state.resolution.as_ref().map(|r| r.target.clone()),
+            refusal: state.pre_attempt_refusal(operation),
+            #[cfg(target_os = "linux")]
+            resolving: state
+                .resolution
+                .as_ref()
+                .map(|r| &r.identity)
+                .filter(|r| {
+                    operation.is_none_or(|op| {
+                        r.operation_id == *op || state.joined_operations.contains(op)
+                    })
+                })
+                .map(
+                    |r| workbench_protocol::namespaces::lifecycle::restart::RestartResolution {
+                        operation_id: operation.unwrap_or(&r.operation_id).clone(),
+                        target_id: r.target_id.clone(),
+                    },
+                ),
         }
     }
     pub fn busy(&self) -> bool {
@@ -782,13 +817,17 @@ impl RestartCoordinator {
             producer.resume(pause);
         }
         self.record_preparation_failure(state, PreparationFailure::Cancelled, None);
-        if let Some(diagnostic) = state.diagnostics.back_mut()
+        if let Some(diagnostic) = state
+            .diagnostics
+            .back_mut()
+            .and_then(diagnostic::DiagnosticEntry::as_attempt_mut)
             && Some(diagnostic.attempt) == state.id
         {
             diagnostic.retryable = true;
         }
         state.id = None;
         state.operation = None;
+        state.joined_operations.clear();
         state.attempt = None;
         state.recipes = None;
         #[cfg(target_os = "linux")]

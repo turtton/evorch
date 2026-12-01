@@ -11,7 +11,9 @@ mod resolver;
 #[path = "shell.rs"]
 mod shell;
 use super::{RestartCoordinator, RestartId};
-use crate::restart::{PreparationFailure, PreparationStage, resolution::ResolutionLease};
+use crate::restart::{
+    PreparationFailure, PreparationPolicy, PreparationStage, resolution::ResolutionLease,
+};
 use core_launcher::handoff::{
     CurrentElf,
     targets::{CaptureCheckedTarget, RestartTarget},
@@ -33,13 +35,13 @@ use std::{
 };
 use workbench_host::admin::*;
 use workbench_protocol::{
-    errors::{ErrorCode, RetryAdvice, WorkbenchError},
+    errors::{ErrorCode, ErrorDetails, RetryAdvice, WorkbenchError},
     namespaces::lifecycle::{
         AdminId, AdminOutcome, LifecycleCommand, LifecycleQuery, LifecycleReply,
         restart::{
             CancelRestart, InterruptBinding, RestartBinding, RestartCommand,
-            RestartManagementStatus, RestartQuery, RestartReply,
-            RestartTarget as RestartTargetView, RestartTargets,
+            RestartManagementStatus, RestartQuery, RestartRefusalReason, RestartReply,
+            RestartResolution, RestartTarget as RestartTargetView, RestartTargets,
         },
     },
     wire::{InstanceEpoch, Revision},
@@ -164,7 +166,7 @@ pub trait FinalizationOwner: Send + Sync + 'static {
 }
 struct AdmissionConditions<'a> {
     binding: &'a RestartBinding,
-    timeout: std::time::Duration,
+    policy: PreparationPolicy,
     undisposed: Revision,
     reservation: Option<&'a ResolutionLease>,
 }
@@ -178,6 +180,10 @@ struct Prepared {
 struct Active {
     binding: RestartBinding,
     id: RestartId,
+}
+enum DiagnosticJoin<'a> {
+    Attempt(RestartId),
+    Resolution(&'a AdminId),
 }
 #[derive(Default)]
 struct PublicState {
@@ -219,12 +225,43 @@ impl PublicRestartCoordinator {
             state: Arc::default(),
         }
     }
+
+    fn status_view(
+        &self,
+        connection: &VerifiedConnection,
+        operation: Option<&AdminId>,
+    ) -> Result<AdminView, AdminFailure> {
+        if !connection.matches(connection.epoch()) {
+            return Err(conflict());
+        }
+        let snapshot = self.core.snapshot_for(operation);
+        Ok(LifecycleReply::Restart(RestartReply::Status(Box::new(
+            RestartManagementStatus {
+                audit: Default::default(),
+                core_epoch: self.epoch,
+                status: snapshot.to_dto(),
+                resolving: snapshot.resolving,
+                refusal: snapshot.refusal,
+                diagnostic: snapshot
+                    .diagnostic
+                    .as_ref()
+                    .and_then(crate::restart::AttemptDiagnostic::to_dto),
+            },
+        ))))
+    }
+
     fn check_request(&self, binding: &RestartBinding) -> Result<(), AdminFailure> {
         if binding.expected_core_epoch != self.epoch {
-            return Err(refused("core epoch changed"));
+            return Err(refused(
+                RestartRefusalReason::CoreEpochChanged,
+                "core epoch changed",
+            ));
         }
         if !self.targets.matches(binding) {
-            return Err(refused("target ID or catalog revision changed"));
+            return Err(refused(
+                RestartRefusalReason::TargetChanged,
+                "target ID or catalog revision changed",
+            ));
         }
         Ok(())
     }
@@ -239,10 +276,13 @@ impl PublicRestartCoordinator {
         if !self.has_unconfirmed_child_reap() {
             return Ok(());
         }
-        Err(refused(&format!(
-            "operation {}: {CHILD_REAP_REFUSAL}",
-            binding.operation_id.as_str()
-        )))
+        Err(refused(
+            RestartRefusalReason::ChildReapUnconfirmed,
+            &format!(
+                "operation {}: {CHILD_REAP_REFUSAL}",
+                binding.operation_id.as_str()
+            ),
+        ))
     }
     fn canonical(
         &self,
@@ -260,7 +300,8 @@ impl PublicRestartCoordinator {
             Ok(Some(active.id))
         } else {
             Err(refused(
-                "an attempt with different target conditions already owns admission",
+                RestartRefusalReason::ConditionsConflict,
+                "an attempt with different target or interrupt conditions already owns admission",
             ))
         }
     }
@@ -325,10 +366,16 @@ impl PublicRestartCoordinator {
             // Keep a joining audit mapping visible to the host drain. Joining
             // never owns the effect or completes before the canonical outcome.
             let mapping = self.mapping_admission()?;
+            let join = active.map_or(
+                DiagnosticJoin::Resolution(pending.owner()),
+                DiagnosticJoin::Attempt,
+            );
+            self.register_diagnostic_join(join, &binding.operation_id)?;
             let audit = admission.restart_audit();
             return Ok(admission.register(pending.join(audit, mapping)));
         }
         if let Some(id) = active {
+            self.register_diagnostic_join(DiagnosticJoin::Attempt(id), &binding.operation_id)?;
             let audit = admission.restart_audit();
             return Ok(admission.register(Box::pin(async move {
                 audit.bind(&public_id(id)?).await?;
@@ -340,7 +387,12 @@ impl PublicRestartCoordinator {
             .prepared
             .iter()
             .position(|p| p.binding == binding)
-            .ok_or_else(|| refused("inspection proof missing or expired"))?;
+            .ok_or_else(|| {
+                refused(
+                    RestartRefusalReason::ProofExpired,
+                    "inspection proof missing or expired",
+                )
+            })?;
         let prepared = state.prepared.remove(position).unwrap();
         let revision = admission.undisposed_revision().ok_or_else(conflict)?;
         let audit = admission.restart_audit();
@@ -348,7 +400,10 @@ impl PublicRestartCoordinator {
             TargetPlan::Resolve(plan) => {
                 let lease = self
                     .core
-                    .reserve_resolution(binding.target_id.clone())
+                    .reserve_resolution(RestartResolution {
+                        target_id: binding.target_id.clone(),
+                        operation_id: binding.operation_id.clone(),
+                    })
                     .map_err(preflight_error)?;
                 let (pending, result) = PendingResolution::new(binding.clone());
                 state.resolving = Some(pending);
@@ -374,7 +429,7 @@ impl PublicRestartCoordinator {
             prepared.ledger_fence.as_ref(),
             AdmissionConditions {
                 binding: &binding,
-                timeout: target.timeout(),
+                policy: preparation_policy(&binding, target.timeout()),
                 undisposed: revision,
                 reservation: None,
             },
@@ -407,6 +462,33 @@ impl PublicRestartCoordinator {
             owner.bind_audit(id, audit, mapping).await?;
             owner.finish_restart(id, *target, None).await
         })))
+    }
+    fn register_diagnostic_join(
+        &self,
+        join: DiagnosticJoin<'_>,
+        operation: &AdminId,
+    ) -> Result<(), AdminFailure> {
+        let mut state = self.core.0.state.lock().unwrap();
+        let still_current = match join {
+            DiagnosticJoin::Attempt(attempt) => state.id == Some(attempt),
+            DiagnosticJoin::Resolution(owner) => state
+                .resolution
+                .as_ref()
+                .is_some_and(|r| &r.identity.operation_id == owner),
+        };
+        if !still_current {
+            return Err(refused(
+                RestartRefusalReason::ObservationChanged,
+                "the shared restart ended before this request could join",
+            ));
+        }
+        if !state.join_diagnostic(operation) {
+            return Err(refused(
+                RestartRefusalReason::AdmissionClosed,
+                "the shared restart cannot accept more joining operations",
+            ));
+        }
+        Ok(())
     }
     fn mapping_admission(&self) -> Result<runtime::quiesce::HostCommandPermit, AdminFailure> {
         // Keep #710's host drain open until the durable restart-ID mapping
@@ -457,7 +539,7 @@ impl PublicRestartCoordinator {
                     self.core
                         .request_at_boundary(
                             Some(recipes),
-                            conditions.timeout,
+                            conditions.policy,
                             preparation_source.clone(),
                             Some(conditions.binding.operation_id.clone()),
                             ledger_fence,
@@ -546,7 +628,12 @@ impl PublicRestartCoordinator {
                 cancelled(self.core.clone(), id),
             )
             .await
-            .map_err(|_| refused("target executable changed"))?;
+            .map_err(|_| {
+                refused(
+                    RestartRefusalReason::TargetExecutableChanged,
+                    "target executable changed",
+                )
+            })?;
         if let Some(binding) = binding {
             self.targets.recheck_catalog(&binding).await?;
             let targets = self.targets.clone();
@@ -636,16 +723,14 @@ impl AdminFacade for PublicRestartCoordinator {
         Ok(AdminOutcome::Cancelled)
     }
     fn status(&self, connection: &VerifiedConnection) -> Result<AdminView, AdminFailure> {
-        if !connection.matches(connection.epoch()) {
-            return Err(conflict());
-        }
-        Ok(LifecycleReply::Restart(RestartReply::Status(
-            RestartManagementStatus {
-                audit: Default::default(),
-                core_epoch: self.epoch,
-                status: self.core.snapshot().to_dto(),
-            },
-        )))
+        self.status_view(connection, None)
+    }
+    fn status_for(
+        &self,
+        connection: &VerifiedConnection,
+        operation: &AdminId,
+    ) -> Result<AdminView, AdminFailure> {
+        self.status_view(connection, Some(operation))
     }
     fn query<'a>(
         &'a self,
@@ -661,6 +746,9 @@ impl AdminFacade for PublicRestartCoordinator {
                     RestartReply::Targets(self.targets.targets(self.epoch).await?)
                 }
                 LifecycleQuery::Restart(RestartQuery::Status) => return self.status(connection),
+                LifecycleQuery::Restart(RestartQuery::StatusFor { operation_id }) => {
+                    return self.status_for(connection, operation_id);
+                }
                 LifecycleQuery::Restart(RestartQuery::ShellBlockers) => {
                     RestartReply::ShellBlockers(self.shell_blockers(connection)?)
                 }
@@ -675,6 +763,20 @@ fn same_conditions(a: &RestartBinding, b: &RestartBinding) -> bool {
     a.target_id == b.target_id
         && a.expected_core_epoch == b.expected_core_epoch
         && a.target_revision == b.target_revision
+        && a.interrupt_on_timeout == b.interrupt_on_timeout
+}
+
+/// The one place the request's interrupt choice becomes the lifecycle policy, for
+/// a fixed target and for a resolved command target alike. A joiner never reaches
+/// it: `same_conditions` admits it only with the same choice.
+fn preparation_policy(
+    binding: &RestartBinding,
+    natural_wait: std::time::Duration,
+) -> PreparationPolicy {
+    PreparationPolicy {
+        natural_wait,
+        interrupt_on_timeout: binding.interrupt_on_timeout,
+    }
 }
 fn public_id(id: RestartId) -> Result<AdminId, AdminFailure> {
     Ok(id.public_id())
@@ -689,17 +791,23 @@ fn conflict() -> AdminFailure {
     error(ErrorCode::Conflict, "restart binding changed")
 }
 fn invocation_refusal(running: usize) -> AdminFailure {
-    WorkbenchError::new(
-        ErrorCode::Busy,
-        runtime::RuntimeError::RestartRefusedByInvocations { running }.to_string(),
-        RetryAdvice::UserActionRequired,
+    classified(
+        WorkbenchError::new(
+            ErrorCode::Busy,
+            runtime::RuntimeError::RestartRefusedByInvocations { running }.to_string(),
+            RetryAdvice::UserActionRequired,
+        ),
+        RestartRefusalReason::InvocationsRunning,
     )
 }
 fn approval_refusal(pending: usize) -> AdminFailure {
-    WorkbenchError::new(
-        ErrorCode::Busy,
-        runtime::RuntimeError::RestartRefusedByApprovals { pending }.to_string(),
-        RetryAdvice::UserActionRequired,
+    classified(
+        WorkbenchError::new(
+            ErrorCode::Busy,
+            runtime::RuntimeError::RestartRefusedByApprovals { pending }.to_string(),
+            RetryAdvice::UserActionRequired,
+        ),
+        RestartRefusalReason::ApprovalsPending,
     )
 }
 fn invalid() -> AdminFailure {

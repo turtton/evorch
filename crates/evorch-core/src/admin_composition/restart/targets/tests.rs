@@ -95,6 +95,7 @@ async fn only_current_and_local_ids_are_listed_without_paths_or_probes() {
             expected_core_epoch: epoch,
             target_revision: targets.revision,
             operation_id: AdminId::new("inspect").unwrap(),
+            interrupt_on_timeout: false,
         },
         confirmed: true,
     };

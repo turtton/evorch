@@ -368,7 +368,7 @@ fn drive(artifact: &ProductArtifact, in_flight: bool, queued: bool, resolved: bo
         let epoch_before = admin_client.server_hello().instance_epoch.0;
         let targets = admin.targets().await.unwrap();
         let operation = AdminId::new("scenario-restart-1").unwrap();
-        let binding = plan_restart(&targets, &selector, operation.clone()).unwrap();
+        let binding = plan_restart(&targets, &selector, operation.clone(), false).unwrap();
         let proof = confirm(false, true, false).unwrap();
         let receipt = admin
             .send(request_restart(binding, proof))
@@ -707,6 +707,7 @@ pub fn drive_refusals(artifact: &ProductArtifact) -> Refusals {
                     &targets,
                     &TargetSelector::Current,
                     AdminId::new(format!("refusal-{n}")).unwrap(),
+                    false,
                 )
                 .unwrap()
             };

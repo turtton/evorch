@@ -75,7 +75,7 @@ impl AgentModel for ShellModel {
         Ok(response)
     }
 }
-async fn fixture() -> (Fixture, Arc<ShellModel>) {
+async fn held_shell() -> (Fixture, Arc<ShellModel>) {
     let model = Arc::new(ShellModel::default());
     let f = Fixture::with_model(model.clone()).await;
     let run = f
@@ -108,10 +108,15 @@ async fn fixture() -> (Fixture, Arc<ShellModel>) {
             descriptor: None,
         },
     );
-    let request = f.request("request").await;
-    result(&f, request).await.unwrap();
     (f, model)
 }
+
+async fn fixture() -> (Fixture, Arc<ShellModel>) {
+    let (f, model) = held_shell().await;
+    result(&f, f.request("request").await).await.unwrap();
+    (f, model)
+}
+
 async fn binding(f: &Fixture) -> InterruptBinding {
     let mut changes = f.core.subscribe();
     loop {
@@ -174,6 +179,85 @@ async fn shell_deadline_retains_run_thread_and_operation_after_reopen() {
     assert!(cause.blocker.is_some());
     assert!(recorded.retryable);
     tokio::time::resume();
+    model.release_all();
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn command_target_keeps_interrupt_policy_through_real_admission_and_reopen() {
+    use std::time::Duration;
+    let (f, model) = held_shell().await;
+    let mut build = super::resolver::Build::valid(&f);
+    let mut request = f.request("resolve-force").await;
+    request.binding.interrupt_on_timeout = true;
+
+    // Hold the auto-advance clock before submitting so resolver scheduling
+    // cannot consume any of the natural deadline.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+    let (running, started) = tokio::sync::oneshot::channel();
+    let clock = tokio::task::spawn_blocking(move || {
+        running.send(()).unwrap();
+        let _ = hold_clock.recv();
+    });
+    started.await.unwrap();
+    tokio::time::pause();
+
+    let mut changes = f.core.subscribe();
+    result(&f, request.clone()).await.unwrap();
+    build.started().await;
+    build.finish().await;
+
+    let status = || match f.leaf.status(&f.connection.verified).unwrap() {
+        LifecycleReply::Restart(RestartReply::Status(status)) => status,
+        other => panic!("{other:?}"),
+    };
+    let live = loop {
+        if let Some(diagnostic) = status().diagnostic
+            && diagnostic.stage == RestartStage::SafePoints
+        {
+            break diagnostic;
+        }
+        changes.changed().await.unwrap();
+    };
+    assert_eq!(
+        live.operation_id.as_ref(),
+        Some(&request.binding.operation_id)
+    );
+    assert!(live.causes.iter().any(|cause| cause.blocker.is_some()));
+
+    tokio::time::advance(Duration::from_secs(301)).await;
+    loop {
+        let diagnostic = status().diagnostic.unwrap();
+        assert_eq!(diagnostic.reason, None, "{diagnostic:?}");
+        if diagnostic.stage == RestartStage::ForcedSafePoints {
+            break;
+        }
+        changes.changed().await.unwrap();
+    }
+    let attempt = f.core.snapshot().id.unwrap();
+    tokio::time::advance(Duration::from_secs(28)).await;
+    assert_eq!(
+        binding(&f).await.restart_id.as_str(),
+        live.restart_id.as_str()
+    );
+    assert!(status().diagnostic.unwrap().reason.is_none());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(f.core.wait_sealed(attempt).await.is_err());
+    let ended = status().diagnostic.unwrap();
+    assert_eq!(ended.operation_id, live.operation_id);
+    assert_eq!(ended.restart_id, live.restart_id);
+    assert_eq!(ended.reason, Some(RestartFailureReason::InterruptDeadline));
+    assert_eq!(ended.stage, RestartStage::ForcedSafePoints);
+    assert!(ended.admission_reopened);
+    assert_eq!(ended.causes, live.causes);
+    assert!(
+        !serde_json::to_string(&ended)
+            .unwrap()
+            .contains("read value")
+    );
+    tokio::time::resume();
+    drop(release_clock);
+    clock.await.unwrap();
     model.release_all();
     f.shutdown().await;
 }

@@ -14,6 +14,7 @@ import { backoffDelay, EventStream, MAX_BACKOFF_MS } from "../../assets/js/sse.j
 import { composerRoleFor, createStore } from "../../assets/js/store.js";
 import { fetchAllPages } from "../../assets/js/paging.js";
 import { RereadScheduler } from "../../assets/js/reread.js";
+import { adminCommands } from "../../assets/js/restart.js";
 import { coreChanged, PROTOCOL_VERSION, protocolMismatch } from "../../assets/js/format.js";
 import { threadView } from "../../assets/js/views.js";
 import {
@@ -49,6 +50,22 @@ function eq(actual, expected, message = "") {
 }
 
 // ---- wire -------------------------------------------------------------------
+
+test("the web restart request uses v4 and never opts into deadline interruption", () => {
+  const request = adminCommands.requestRestart(
+    { id: "current", revision: "1", interrupt_on_timeout: true },
+    "2",
+    "op-1",
+  );
+  eq(PROTOCOL_VERSION, 4);
+  eq(request.payload.payload.payload.payload.binding, {
+    target_id: "current",
+    expected_core_epoch: "2",
+    target_revision: "1",
+    operation_id: "op-1",
+    interrupt_on_timeout: false,
+  });
+});
 
 test("uuid has version 4 and variant bits", () => {
   const id = uuidFromBytes(new Uint8Array(16).fill(0xff));
@@ -140,11 +157,11 @@ test("a new build, core or epoch counts as a restart", () => {
 });
 
 test("a core on this page's protocol version is not a mismatch", () => {
-  assert(PROTOCOL_VERSION === 3);
-  assert(protocolMismatch({ protocol_version: 3 }) === null);
-  const v2 = protocolMismatch({ protocol_version: 2 });
-  assert(v2 !== null && v2.includes("v3") && v2.includes("v2"));
-  assert(protocolMismatch({ protocol_version: 4 }) !== null);
+  assert(PROTOCOL_VERSION === 4);
+  assert(protocolMismatch({ protocol_version: 4 }) === null);
+  const v3 = protocolMismatch({ protocol_version: 3 });
+  assert(v3 !== null && v3.includes("v4") && v3.includes("v3"));
+  assert(protocolMismatch({ protocol_version: 5 }) !== null);
 });
 
 // ---- store ------------------------------------------------------------------

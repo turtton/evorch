@@ -20,9 +20,11 @@ use workbench_protocol::{
         lifecycle::{
             AdminId, LifecycleQuery, LifecycleReply, RestartPhase,
             restart::{
-                AdminAuditDiagnostics, InterruptBinding, RestartBlocker, RestartBlockerKind,
-                RestartManagementStatus, RestartQuery, RestartReply, RestartStatus, RestartTarget,
-                RestartTargets, ShellBlocker, ShellBlockers,
+                AdminAuditDiagnostics, InterruptBinding, NotInterruptibleReason, RestartBlocker,
+                RestartBlockerKind, RestartCause, RestartCauseTool, RestartDiagnostic,
+                RestartFailureReason, RestartManagementStatus, RestartQuery, RestartReply,
+                RestartStage, RestartStatus, RestartTarget, RestartTargets, ShellBlocker,
+                ShellBlockers,
             },
         },
         mcp::{
@@ -456,6 +458,10 @@ fn lifecycle(reply: RestartReply) -> FeatureReply {
 }
 
 fn answer_restart(shared: &mut Shared, action: Action) {
+    answer_restart_status(shared, action, false);
+}
+
+fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
     let Action::Feature(FeatureAction {
         feature: FeatureId::Restart,
         tag,
@@ -469,28 +475,70 @@ fn answer_restart(shared: &mut Shared, action: Action) {
         RestartQuery::Targets => RestartReply::Targets(RestartTargets {
             core_epoch: InstanceEpoch(7),
             revision: Revision(1),
-            targets: vec![RestartTarget {
-                id: admin("current"),
-                revision: Revision(11),
-            }],
+            targets: ["current", "fixed-id", "command-id"]
+                .into_iter()
+                .map(|id| RestartTarget {
+                    id: admin(id),
+                    revision: Revision(11),
+                })
+                .collect(),
             truncated: false,
         }),
-        RestartQuery::Status => RestartReply::Status(RestartManagementStatus {
-            audit: AdminAuditDiagnostics::default(),
-            core_epoch: InstanceEpoch(7),
-            status: RestartStatus {
-                restart_id: Some(RestartId::new("r1").unwrap()),
-                phase: RestartPhase::WaitingSafePoint,
-                revision: 4,
-                blockers: vec![RestartBlocker {
-                    run: RunId::new("run-1").unwrap(),
-                    kind: RestartBlockerKind::ApprovalPending,
-                }],
-                blocker_total: 1,
-                blocker_omitted: 0,
-                active_producers: 1,
-                cancel_reason: None,
-            },
+        RestartQuery::Status | RestartQuery::StatusFor { .. } => {
+            RestartReply::Status(Box::new(RestartManagementStatus {
+                audit: AdminAuditDiagnostics::default(),
+                core_epoch: InstanceEpoch(7),
+                status: RestartStatus {
+                    restart_id: (!reopened).then(|| RestartId::new("r1").unwrap()),
+                    phase: if reopened {
+                        RestartPhase::Running
+                    } else {
+                        RestartPhase::WaitingSafePoint
+                    },
+                    revision: 4,
+                    blockers: if reopened {
+                        vec![]
+                    } else {
+                        vec![RestartBlocker {
+                            run: RunId::new("run-1").unwrap(),
+                            kind: RestartBlockerKind::ApprovalPending,
+                        }]
+                    },
+                    blocker_total: u64::from(!reopened),
+                    blocker_omitted: 0,
+                    active_producers: 1,
+                    cancel_reason: None,
+                },
+                diagnostic: Some(RestartDiagnostic {
+                    operation_id: Some(admin("restart-operator")),
+                    restart_id: RestartId::new("r1").unwrap(),
+                    stage: RestartStage::SafePoints,
+                    reason: reopened.then_some(RestartFailureReason::Deadline),
+                    causes: vec![RestartCause {
+                        run: Some(RunId::new("run-6").unwrap()),
+                        blocker: Some(RestartBlockerKind::ShellRunning),
+                        tool: Some(RestartCauseTool {
+                            name: Some(admin("shell")),
+                            call_id: Some(admin(&format!("call-{}", "0123456789".repeat(12)))),
+                            job_id: Some(admin("job-6")),
+                            not_interruptible: Some(
+                                NotInterruptibleReason::ShellDescendantsUnconfirmed,
+                            ),
+                        }),
+                        reason: None,
+                    }],
+                    total: 4,
+                    omitted: 3,
+                    admission_reopened: reopened,
+                }),
+                resolving: None,
+                refusal: None,
+            }))
+        }
+        RestartQuery::ShellBlockers if reopened => RestartReply::ShellBlockers(ShellBlockers {
+            blockers: vec![],
+            total: Revision(0),
+            omitted: Revision(0),
         }),
         RestartQuery::ShellBlockers => RestartReply::ShellBlockers(ShellBlockers {
             blockers: vec![ShellBlocker {
@@ -547,6 +595,7 @@ fn the_restart_tab_waits_for_a_safe_point_in_english() {
     screen
         .harness
         .get_by_label_contains("Run run-1 is waiting for approval");
+    screen.harness.get_by_label_contains("3 not listed");
     screen.harness.get_by_label("Interrupt this shell…").click();
     screen.serve(&mut answer_restart);
     screen
@@ -556,6 +605,35 @@ fn the_restart_tab_waits_for_a_safe_point_in_english() {
     screen.harness.get_by_label("Cancel");
     assert_english(&screen);
     screen.capture("restart");
+}
+
+#[test]
+fn the_restart_tab_keeps_the_terminal_diagnostic_after_reopen() {
+    let local = crate::core_client::local::LocalPanes::new(
+        Arc::new(crate::diff::FixtureDiffSource::empty()),
+        None,
+    );
+    let mut screen = screen_from(egui::vec2(1440.0, 900.0), local, |shared| {
+        shared.capabilities.push(Capability::SafeRestart);
+        shared.features.begin_session(&[], Vec::new());
+    });
+    screen.open_feature(FeatureId::Restart, &mut |shared, action| {
+        if !answer_artifacts(shared, &action) {
+            answer_restart_status(shared, action, true);
+        }
+    });
+    screen.harness.get_by_label("Status: Running (revision 4)");
+    screen
+        .harness
+        .get_by_label_contains("the core accepts work again");
+    screen.harness.get_by_label_contains("3 not listed");
+    assert!(
+        screen
+            .harness
+            .query_by_label("Interrupt this shell…")
+            .is_none()
+    );
+    screen.capture("restart-reopened");
 }
 
 fn revision() -> McpRevision {

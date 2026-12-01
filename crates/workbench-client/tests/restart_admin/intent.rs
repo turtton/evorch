@@ -49,6 +49,9 @@ fn status(phase: RestartPhase, revision: u64) -> RestartManagementStatus {
             active_producers: 0,
             cancel_reason: None,
         },
+        diagnostic: None,
+        resolving: None,
+        refusal: None,
     }
 }
 
@@ -82,7 +85,8 @@ fn the_target_is_current_unless_named_and_only_an_opaque_id_is_accepted() {
 
 #[test]
 fn a_restart_is_bound_to_the_revision_and_epoch_that_were_listed() {
-    let binding = plan_restart(&targets(false), &TargetSelector::Current, id("op-1")).unwrap();
+    let binding =
+        plan_restart(&targets(false), &TargetSelector::Current, id("op-1"), false).unwrap();
     assert_eq!(binding.target_id, id("current"));
     assert_eq!(binding.target_revision, Revision(11));
     assert_eq!(binding.expected_core_epoch, InstanceEpoch(7));
@@ -90,6 +94,7 @@ fn a_restart_is_bound_to_the_revision_and_epoch_that_were_listed() {
         &targets(false),
         &TargetSelector::parse("next-build").unwrap(),
         id("op-2"),
+        false,
     )
     .unwrap();
     assert_eq!(named.target_revision, Revision(12));
@@ -99,18 +104,19 @@ fn a_restart_is_bound_to_the_revision_and_epoch_that_were_listed() {
 fn a_target_the_core_did_not_list_is_not_bound() {
     let unknown = TargetSelector::parse("gone").unwrap();
     assert_eq!(
-        plan_restart(&targets(false), &unknown, id("op")),
+        plan_restart(&targets(false), &unknown, id("op"), false),
         Err(IntentError::UnknownTarget("gone".into()))
     );
     assert_eq!(
-        plan_restart(&targets(true), &unknown, id("op")),
+        plan_restart(&targets(true), &unknown, id("op"), false),
         Err(IntentError::TargetsTruncated("gone".into()))
     );
 }
 
 #[test]
 fn the_restart_command_carries_exactly_the_binding_and_a_confirmation() {
-    let binding = plan_restart(&targets(false), &TargetSelector::Current, id("op-1")).unwrap();
+    let binding =
+        plan_restart(&targets(false), &TargetSelector::Current, id("op-1"), false).unwrap();
     let proof = confirm(false, true, false).unwrap();
     let Command::Lifecycle(LifecycleCommand::Restart(RestartCommand::Request(request))) =
         request_restart(binding.clone(), proof)

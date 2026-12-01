@@ -103,13 +103,18 @@ impl LocalTargets {
     ) -> Result<TargetPlan, AdminFailure> {
         let (settings, revision) = self.reload().await?;
         if revision != binding.target_revision {
-            return Err(refused("restart target catalog revision changed"));
+            return Err(refused(
+                RestartRefusalReason::TargetChanged,
+                "restart target catalog revision changed",
+            ));
         }
         let timeout = Duration::from_secs(settings.timeout_secs);
-        let path = match settings
-            .target(binding.target_id.as_str())
-            .map_err(|_| refused("restart target ID is no longer configured"))?
-        {
+        let path = match settings.target(binding.target_id.as_str()).map_err(|_| {
+            refused(
+                RestartRefusalReason::TargetChanged,
+                "restart target ID is no longer configured",
+            )
+        })? {
             None => None,
             Some(RestartTargetConfig::Fixed { path }) => Some(path.as_path()),
             Some(RestartTargetConfig::Command {
@@ -188,7 +193,10 @@ impl LocalTargets {
     ) -> Result<(), AdminFailure> {
         let (_, revision) = self.reload().await?;
         if revision != binding.target_revision || !self.matches(binding) {
-            return Err(refused("restart target catalog revision changed"));
+            return Err(refused(
+                RestartRefusalReason::TargetChanged,
+                "restart target catalog revision changed",
+            ));
         }
         Ok(())
     }
@@ -224,13 +232,15 @@ pub(super) fn protocol_mismatch_text(mismatch: ProtocolMismatch) -> String {
 }
 
 fn incompatible(cause: &io::Error, restart_format: u32, snapshot_format: u32) -> AdminFailure {
-    if let Some(mismatch) = ProtocolMismatch::of(cause) {
-        return error(ErrorCode::InvalidRequest, &protocol_mismatch_text(mismatch));
-    }
-    error(
-        ErrorCode::InvalidRequest,
-        &format!(
+    let message = if let Some(mismatch) = ProtocolMismatch::of(cause) {
+        protocol_mismatch_text(mismatch)
+    } else {
+        format!(
             "restart target executable or handoff format is incompatible (snapshot format {snapshot_format} required; restart transaction format {restart_format} required)"
-        ),
+        )
+    };
+    classified(
+        error(ErrorCode::InvalidRequest, &message),
+        RestartRefusalReason::TargetExecutableChanged,
     )
 }

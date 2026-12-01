@@ -55,10 +55,12 @@ pub enum IntentError {
 }
 
 /// Bind a restart to the target revision and core epoch the person saw.
+/// `interrupt_on_timeout` is the person's explicit choice; nothing defaults it on.
 pub fn plan_restart(
     targets: &RestartTargets,
     selector: &TargetSelector,
     operation_id: AdminId,
+    interrupt_on_timeout: bool,
 ) -> Result<RestartBinding, IntentError> {
     let id = selector.id();
     match targets.targets.iter().find(|t| t.id.as_str() == id) {
@@ -67,6 +69,7 @@ pub fn plan_restart(
             expected_core_epoch: targets.core_epoch,
             target_revision: target.revision,
             operation_id,
+            interrupt_on_timeout,
         }),
         None if targets.truncated => Err(IntentError::TargetsTruncated(id.into())),
         None => Err(IntentError::UnknownTarget(id.into())),

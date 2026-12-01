@@ -163,7 +163,7 @@ impl crate::envelope::RequestBody {
             Self::Command(Command::Lifecycle(LifecycleCommand::Restart(
                 RestartCommand::Cancel(_)
             ))) | Self::Query(Query::Lifecycle(LifecycleQuery::Restart(
-                RestartQuery::Status
+                RestartQuery::Status | RestartQuery::StatusFor { .. }
             )))
         )
     }
@@ -193,6 +193,11 @@ mod tests {
             (
                 "query",
                 json!({"type":"restart","payload":{"type":"status"}}),
+                true,
+            ),
+            (
+                "query",
+                json!({"type":"restart","payload":{"type":"status_for","payload":{"operation_id":"op1"}}}),
                 true,
             ),
             (

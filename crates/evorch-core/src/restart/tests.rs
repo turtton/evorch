@@ -64,6 +64,10 @@ async fn resolver_reservation_arbitrates_idle_exit_and_has_no_preparation_deadli
     let (_dir, mut host) = boot().await;
     let core = RestartCoordinator::new(&host);
     let target = workbench_protocol::namespaces::lifecycle::AdminId::new("next").unwrap();
+    let target = workbench_protocol::namespaces::lifecycle::restart::RestartResolution {
+        operation_id: target.clone(),
+        target_id: target,
+    };
     let lease = core.reserve_resolution(target.clone()).unwrap();
     assert!(!core.try_claim_idle_exit());
     assert!(core.0.state.lock().unwrap().preparation_deadline.is_none());
@@ -291,12 +295,15 @@ async fn sealed_ingress_rejects_before_new_thread_reservation_and_requires_expli
 fn dto_bounds_blockers_and_omits_internal_incarnations() {
     let snapshot = RestartSnapshot {
         #[cfg(target_os = "linux")]
-        resolving_target: None,
+        resolving: None,
+        #[cfg(target_os = "linux")]
+        refusal: None,
         id: None,
         phase: RestartPhase::FailedClosed,
         revision: 9,
         active_producers: 0,
         cancel_reason: None,
+        diagnostic: None,
         blockers: (0..70)
             .map(|_| runtime::quiesce::RestartBlocker {
                 run: runtime::RunId::new(1),

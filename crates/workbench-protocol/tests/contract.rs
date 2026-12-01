@@ -74,7 +74,7 @@ fn version_mismatch_is_rejected_with_a_direction() {
     let hello = client_hello();
     let newer_core = negotiate(
         &hello,
-        &offer(&core, &[ProtocolVersion(4)], &Capability::ALL),
+        &offer(&core, &[ProtocolVersion(5)], &Capability::ALL),
     )
     .unwrap_err();
     assert_eq!(newer_core.reason, RejectReason::UnsupportedVersion);
@@ -82,10 +82,10 @@ fn version_mismatch_is_rejected_with_a_direction() {
         newer_core.recommended_action,
         RecommendedAction::UpgradeClient
     );
-    assert_eq!(newer_core.supported_versions, [ProtocolVersion(4)]);
+    assert_eq!(newer_core.supported_versions, [ProtocolVersion(5)]);
 
     let mut newer_client = client_hello();
-    newer_client.supported_versions = vec![ProtocolVersion(5)];
+    newer_client.supported_versions = vec![ProtocolVersion(6)];
     let rejected = negotiate(
         &newer_client,
         &offer(&core, &[ProtocolVersion::CURRENT], &Capability::ALL),
@@ -944,7 +944,7 @@ fn one_page<T>(item: T) -> Page<T> {
 
 #[test]
 fn request_diagnostics_do_not_reflect_client_tokens() {
-    let marker = "sk-proj-secret-client-token-not-a-schema-name";
+    let marker = "[REDACTED:openai-style-key]";
     let mut extra = request_json("query", json!({"type":"get_core_status"}));
     extra[marker] = json!(true);
     let mut nested = request_json(

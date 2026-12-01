@@ -1052,6 +1052,34 @@ fn stop_names_the_shown_thread_and_the_one_run_clicked() {
     };
     assert_eq!(stop.thread.as_str(), "t1");
     assert_eq!(stop.run.as_str(), "run-a");
+
+    use workbench_protocol::{
+        errors::{ErrorCode, ErrorDetails, RetryAdvice, WorkbenchError},
+        namespaces::lifecycle::restart::RestartRefusalReason,
+    };
+    let busy = WorkbenchError::new(ErrorCode::Busy, "busy", RetryAdvice::UserActionRequired);
+    let failure = |error| {
+        crate::core_client::connection::feature_error(&workbench_client::ClientError::Server(error))
+    };
+    assert!(!failure(busy.clone()).message.contains("restart"));
+    let error = busy.with_details(ErrorDetails::RestartRefusal {
+        reason: RestartRefusalReason::StopUnconfirmed,
+    });
+    answer(
+        &mut screen,
+        sent[0].tag,
+        FeatureReply::Command(Err(failure(error))),
+    );
+    assert!(
+        screen
+            .query_by_label_contains("Any Stop already applied remains in effect")
+            .is_some()
+    );
+    assert!(
+        asked(&mut screen)
+            .iter()
+            .all(|action| !matches!(&action.request, FeatureRequest::Command(_)))
+    );
 }
 
 fn execution_tag(actions: &[FeatureAction]) -> u64 {

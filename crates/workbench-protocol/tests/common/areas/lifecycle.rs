@@ -14,7 +14,7 @@ pub fn samples() -> AreaSamples {
         name: "lifecycle",
         commands: vec![
             de(
-                json!({"type":"lifecycle","payload":{"type":"restart","payload":{"type":"request","payload":{"binding":{"target_id":"current","expected_core_epoch":"2","target_revision":"1","operation_id":"op1"},"confirmed":true}}}}),
+                json!({"type":"lifecycle","payload":{"type":"restart","payload":{"type":"request","payload":{"binding":{"target_id":"current","expected_core_epoch":"2","target_revision":"1","operation_id":"op1","interrupt_on_timeout":false},"confirmed":true}}}}),
             ),
             de(
                 json!({"type":"lifecycle","payload":{"type":"quarantine","payload":{"type":"discard","payload":graph}}}),
@@ -67,7 +67,7 @@ pub fn extra_goldens() -> Vec<(String, Value)> {
             wire::{InstanceEpoch, Revision},
         };
         samples.query_replies[0] = workbench_protocol::queries::QueryReply::Lifecycle(
-            LifecycleReply::Restart(RestartReply::Status(RestartManagementStatus {
+            LifecycleReply::Restart(RestartReply::Status(Box::new(RestartManagementStatus {
                 core_epoch: InstanceEpoch(7),
                 audit: AdminAuditDiagnostics {
                     denial_persistence_failures: Revision(2),
@@ -87,7 +87,10 @@ pub fn extra_goldens() -> Vec<(String, Value)> {
                     active_producers: 0,
                     cancel_reason: None,
                 },
-            })),
+                diagnostic: None,
+                resolving: None,
+                refusal: None,
+            }))),
         );
         out.push((
             "query_reply/lifecycle/restart/status".into(),

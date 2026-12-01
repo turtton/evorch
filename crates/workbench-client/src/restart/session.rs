@@ -59,8 +59,25 @@ impl<'a> RestartAdmin<'a> {
     }
 
     pub async fn status(&self) -> Result<RestartManagementStatus, AdminError> {
-        match self.restart_query(RestartQuery::Status).await? {
-            RestartReply::Status(status) => Ok(status),
+        self.read_status(RestartQuery::Status).await
+    }
+
+    pub async fn status_for(
+        &self,
+        operation_id: &AdminId,
+    ) -> Result<RestartManagementStatus, AdminError> {
+        self.read_status(RestartQuery::StatusFor {
+            operation_id: operation_id.clone(),
+        })
+        .await
+    }
+
+    async fn read_status(
+        &self,
+        query: RestartQuery,
+    ) -> Result<RestartManagementStatus, AdminError> {
+        match self.restart_query(query).await? {
+            RestartReply::Status(status) => Ok(*status),
             _ => Err(AdminError::Unexpected("status query")),
         }
     }

@@ -32,9 +32,12 @@ use std::{
 use workbench_client::{
     ClientError,
     restart::{
-        intent::{BlockerSelector, cancellable},
+        intent::{BlockerSelector, TargetSelector, cancellable, stale_binding},
         reconnect::PlannedEvidence,
-        view::approval_blocked_runs,
+        view::{
+            approval_blocked_runs, describe_diagnostic, describe_pre_attempt_refusal,
+            describe_resolution,
+        },
     },
 };
 use workbench_protocol::{
@@ -70,11 +73,16 @@ fn admin_id(kind: &str) -> AdminId {
 }
 
 fn client_error(error: &FeatureError) -> ClientError {
-    ClientError::Server(WorkbenchError::new(
+    let mut server = WorkbenchError::new(
         error.code.unwrap_or(ErrorCode::Internal),
         error.message.clone(),
         error.retry.unwrap_or(RetryAdvice::Never),
-    ))
+    );
+    if let Some(reason) = error.restart_refusal {
+        server = server
+            .with_details(workbench_protocol::errors::ErrorDetails::RestartRefusal { reason });
+    }
+    ClientError::Server(server)
 }
 
 impl RestartFeature {
@@ -108,6 +116,16 @@ impl RestartFeature {
         for request in self.panel.reconcile_queries() {
             self.send(ctx, request);
         }
+    }
+
+    fn showing_progress(&self) -> bool {
+        self.panel.status().is_some_and(|status| {
+            status.resolving.is_some()
+                || status
+                    .diagnostic
+                    .as_ref()
+                    .is_some_and(|diagnostic| diagnostic.reason.is_none())
+        })
     }
 }
 
@@ -150,12 +168,13 @@ impl Feature for RestartFeature {
         }
     }
 
-    fn maintain(&mut self, ctx: &mut FeatureContext<'_>, _visibility: Visibility) {
+    fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
         if !ctx.connected() || !ctx.has(Capability::SafeRestart) {
             return;
         }
-        let polling =
-            self.panel.restart_in_flight() && self.last_poll.is_none_or(|at| at.elapsed() >= POLL);
+        let polling = (self.panel.restart_in_flight()
+            || (visibility.is_visible() && self.showing_progress()))
+            && self.last_poll.is_none_or(|at| at.elapsed() >= POLL);
         if std::mem::take(&mut self.refresh_due) || polling {
             self.refresh(ctx);
         }
@@ -211,7 +230,7 @@ impl Feature for RestartFeature {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
-        if self.panel.restart_in_flight() {
+        if self.panel.restart_in_flight() || self.showing_progress() {
             ui.ctx().request_repaint_after(POLL);
         }
         let warn = palette().WARNING_FG;
@@ -226,11 +245,30 @@ impl Feature for RestartFeature {
                     text::phase(status.status.phase),
                     status.status.revision
                 )));
+                if let Some(resolving) = &status.resolving {
+                    ui.label(muted(describe_resolution(resolving)));
+                }
+                if let Some(refusal) = &status.refusal {
+                    reason_label(ui, warn, describe_pre_attempt_refusal(refusal));
+                }
                 for run in approval_blocked_runs(&status.status) {
                     reason_label(ui, warn, text::approval_blocker(run));
                 }
                 if let Some(reason) = status.status.cancel_reason {
                     reason_label(ui, warn, text::cancel_reason(reason));
+                }
+                if let Some(diagnostic) = &status.diagnostic {
+                    let listed_shells = self.panel.blockers().is_some_and(|b| {
+                        b.blockers.iter().any(|shell| {
+                            shell.binding.restart_id.as_str() == diagnostic.restart_id.as_str()
+                                && stale_binding(&shell.binding, status).is_none()
+                        })
+                    });
+                    let hint = listed_shells
+                        .then_some("interrupt it explicitly with “Interrupt this shell…” below");
+                    for line in describe_diagnostic(diagnostic, hint) {
+                        reason_label(ui, warn, line.trim_start());
+                    }
                 }
                 if status.audit.denial_persistence_failures.get() > 0 {
                     reason_label(
@@ -281,13 +319,18 @@ impl Feature for RestartFeature {
                 self.confirmation(ui, ctx, &question, "Interrupt");
             }
             None => {
+                self.target_selector(ui);
                 ui.horizontal(|ui| {
                     let idle = !self.panel.restart_in_flight()
+                        && self
+                            .panel
+                            .status()
+                            .is_none_or(|status| status.resolving.is_none())
                         && phase.is_none_or(|p| {
                             p == workbench_protocol::namespaces::lifecycle::RestartPhase::Running
                         });
                     let restart = ui.add_enabled(
-                        idle && self.panel.targets().is_some(),
+                        idle && self.panel.selection_listed(),
                         egui::Button::new(icons::with_icon(
                             icons::ARROW_CLOCKWISE,
                             "Restart core…",
@@ -326,6 +369,40 @@ impl Feature for RestartFeature {
 }
 
 impl RestartFeature {
+    /// The registered targets the core listed, by ID. A path or an argv is not
+    /// shown here, and a target that has disappeared is not replaced by another.
+    fn target_selector(&mut self, ui: &mut egui::Ui) {
+        let Some(targets) = self.panel.targets().cloned() else {
+            return;
+        };
+        let selected = self.panel.selected().id().to_owned();
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("Restart target")
+                .width(240.0)
+                .selected_text(selected.clone())
+                .show_ui(ui, |ui| {
+                    for target in &targets.targets {
+                        let id = target.id.as_str();
+                        if ui.selectable_label(id == selected, id).clicked() {
+                            chosen = Some(id.to_owned());
+                        }
+                    }
+                });
+        });
+        if let Some(id) = chosen
+            && let Ok(selector) = TargetSelector::parse(&id)
+        {
+            self.panel.select(selector);
+        }
+        if !self.panel.selection_listed() {
+            reason_label(ui, palette().WARNING_FG, text::target_unlisted(&selected));
+        }
+        if targets.truncated {
+            ui.label(muted(text::targets_cut_off()));
+        }
+    }
+
     fn confirmation(
         &mut self,
         ui: &mut egui::Ui,

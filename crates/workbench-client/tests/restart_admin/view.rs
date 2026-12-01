@@ -164,6 +164,9 @@ fn the_status_names_each_blocker_and_why_the_last_restart_was_cancelled() {
             active_producers: 0,
             cancel_reason: None,
         },
+        diagnostic: None,
+        resolving: None,
+        refusal: None,
     };
     let lines = describe_status(&status);
     assert!(

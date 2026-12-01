@@ -7,11 +7,16 @@ use crate::{ClientError, TransportError};
 use std::time::Duration;
 use workbench_protocol::{
     ErrorCode, RetryAdvice,
+    errors::ErrorDetails,
     ids::RunId,
     namespaces::lifecycle::{
         AdminOperationState, AdminOutcome, AdminReceipt, RestartBlockerKind, RestartCancelReason,
         RestartPhase, RestartStatus,
-        restart::{RestartManagementStatus, RestartTargets, ShellBlockers},
+        restart::{
+            NotInterruptibleReason, RestartCause, RestartCauseReason, RestartDiagnostic,
+            RestartFailureReason, RestartManagementStatus, RestartPreAttemptRefusal,
+            RestartRefusalReason, RestartResolution, RestartStage, RestartTargets, ShellBlockers,
+        },
     },
 };
 
@@ -51,7 +56,81 @@ pub fn classify(error: &ClientError) -> FailureKind {
     }
 }
 
+/// Which check refused, when the core said so as a classification.
+pub fn refusal_reason(error: &ClientError) -> Option<RestartRefusalReason> {
+    match error {
+        ClientError::Server(e) => match e.details {
+            Some(ErrorDetails::RestartRefusal { reason }) => Some(reason),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn stop_unconfirmed_notice(error: &ClientError) -> Option<&'static str> {
+    (refusal_reason(error) == Some(RestartRefusalReason::StopUnconfirmed)).then_some(
+        "Stop could not be confirmed while a restart is being prepared. Any Stop already applied remains in effect. Check the target run and the restart status.",
+    )
+}
+
+/// What the person can do about a refusal. Only things that exist.
+pub fn refusal_advice(reason: RestartRefusalReason) -> &'static str {
+    match reason {
+        RestartRefusalReason::InvocationsRunning => {
+            "Wait for the running `evorch run` invocation(s) to finish, or stop them, then ask again."
+        }
+        RestartRefusalReason::ApprovalsPending => {
+            "Approve or deny the pending approval(s), or stop the run, then ask again."
+        }
+        RestartRefusalReason::ChildReapUnconfirmed => {
+            "A child process the core started was not confirmed finished. Asking again cannot clear this; see the core's log."
+        }
+        RestartRefusalReason::CoreEpochChanged
+        | RestartRefusalReason::TargetChanged
+        | RestartRefusalReason::ConditionsConflict
+        | RestartRefusalReason::AuthorityChanged
+        | RestartRefusalReason::ObservationChanged
+        | RestartRefusalReason::ProofExpired => {
+            "Read the targets and the status again, then decide again."
+        }
+        RestartRefusalReason::TargetExecutableChanged => {
+            "The target executable changed or is not compatible. Fix or rebuild it, then ask again."
+        }
+        RestartRefusalReason::ArchivedChildWithoutAuthority => {
+            "Unarchive the thread, or wait for its unfinished child to finish, then ask again."
+        }
+        RestartRefusalReason::RunUnavailable => {
+            "A running run cannot be carried over. Wait for it to finish or stop it, then ask again."
+        }
+        RestartRefusalReason::AdmissionClosed => {
+            "A restart is already being prepared or the core is closing. Read the restart status."
+        }
+        RestartRefusalReason::StorageUnavailable => {
+            "The core's storage check failed. Ask again once storage is healthy."
+        }
+        RestartRefusalReason::ResolutionCancelled => "Target resolution was cancelled.",
+        RestartRefusalReason::ResolutionDeadline => "The target resolver ran out of time.",
+        RestartRefusalReason::ResolutionFailed => {
+            "The target resolver failed. Check the local target configuration and core log."
+        }
+        RestartRefusalReason::ResolutionOutputInvalid => {
+            "The target resolver did not provide a usable output directory. Check the local target configuration."
+        }
+        RestartRefusalReason::StopUnconfirmed => {
+            "Check the target run and the restart status before stopping again."
+        }
+    }
+}
+
 pub fn describe_failure(error: &ClientError) -> String {
+    let text = describe_failure_text(error);
+    match refusal_reason(error) {
+        Some(reason) => format!("{text}. {}", refusal_advice(reason)),
+        None => text,
+    }
+}
+
+fn describe_failure_text(error: &ClientError) -> String {
     let detail = match error {
         ClientError::Server(e) => e.message.clone(),
         other => other.to_string(),
@@ -139,6 +218,18 @@ pub fn describe_targets(targets: &RestartTargets) -> Vec<String> {
     lines
 }
 
+pub fn describe_resolution(resolving: &RestartResolution) -> String {
+    format!("Resolving restart target {}", resolving.target_id.as_str())
+}
+
+pub fn describe_pre_attempt_refusal(refusal: &RestartPreAttemptRefusal) -> String {
+    format!(
+        "Operation {} did not reach restart preparation. {}",
+        refusal.operation_id.as_str(),
+        refusal_advice(refusal.reason)
+    )
+}
+
 pub fn describe_status(status: &RestartManagementStatus) -> Vec<String> {
     let s = &status.status;
     let mut lines = vec![format!(
@@ -147,6 +238,12 @@ pub fn describe_status(status: &RestartManagementStatus) -> Vec<String> {
         s.revision,
         status.core_epoch.get()
     )];
+    if let Some(resolving) = &status.resolving {
+        lines.push(format!("  {}", describe_resolution(resolving)));
+    }
+    if let Some(refusal) = &status.refusal {
+        lines.push(format!("  {}", describe_pre_attempt_refusal(refusal)));
+    }
     if let Some(id) = &s.restart_id {
         lines.push(format!("  restart id {id}"));
     }
@@ -173,6 +270,9 @@ pub fn describe_status(status: &RestartManagementStatus) -> Vec<String> {
             "  last restart cancelled: {}",
             cancel_reason(reason)
         ));
+    }
+    if let Some(diagnostic) = &status.diagnostic {
+        lines.extend(describe_diagnostic(diagnostic, None));
     }
     let audit = &status.audit;
     if audit.denial_persistence_failures.get() > 0 || audit.denial_loss.is_some() {
@@ -268,4 +368,178 @@ pub fn describe_expiry(stage: Stage) -> String {
         Stage::RestartingToReady => "the successor core did not accept connections within 120 seconds; the core was not killed and no other core was started".into(),
         Stage::ReadyToReconnect => "the successor was ready but this session was not rebuilt within 30 seconds; nothing was resent".into(),
     }
+}
+
+pub fn stage_name(stage: RestartStage) -> &'static str {
+    match stage {
+        RestartStage::EvaluationDrain => "draining evaluations",
+        RestartStage::LearningDrain => "draining learning work",
+        RestartStage::RecipeObservation => "observing the runs",
+        RestartStage::ProducerDrain => "draining producers",
+        RestartStage::SafePoints => "waiting for the runs to reach a safe point",
+        RestartStage::ForcedSafePoints => {
+            "interrupting what is left (the original wait ended; at most 30 more seconds)"
+        }
+        RestartStage::HostDrain => "draining the host",
+        RestartStage::DispatchTailDrain => "settling the dispatched tool calls",
+        RestartStage::StorageSeal => "sealing storage",
+        RestartStage::SealedLedgerValidation => "validating the sealed state",
+        RestartStage::TargetValidation => "validating the target",
+        RestartStage::AuditMapping => "recording the audit mapping",
+    }
+}
+
+pub fn failure_reason_name(reason: RestartFailureReason) -> &'static str {
+    match reason {
+        RestartFailureReason::Deadline => "the wait for safe points ended",
+        RestartFailureReason::InterruptDeadline => {
+            "the extra window for interrupting ended before the work stopped"
+        }
+        RestartFailureReason::ObservationExhausted => {
+            "the runs kept changing while they were being observed"
+        }
+        RestartFailureReason::RecipeUnavailable => "a run cannot supply what a restart needs",
+        RestartFailureReason::MemberChanged => "the set of runs changed",
+        RestartFailureReason::BindingChanged => "the chat, goal, project or lane authority changed",
+        RestartFailureReason::ApprovalPending => "an approval was pending",
+        RestartFailureReason::DrainFailed => "internal work could not be drained",
+        RestartFailureReason::Storage => "the storage check failed",
+        RestartFailureReason::TargetChanged => "the target executable changed",
+        RestartFailureReason::AuditUnavailable => "the audit record could not be stored",
+        RestartFailureReason::Cancelled => "it was cancelled",
+    }
+}
+
+fn cause_reason_name(reason: RestartCauseReason) -> &'static str {
+    match reason {
+        RestartCauseReason::ArchivedChildWithoutAuthority => {
+            "an unfinished child of an archived thread has no execution authority (unarchive the thread or wait for the child)"
+        }
+        RestartCauseReason::ThreadLedgerChanged => {
+            "its thread or lane changed (inspect it before asking again)"
+        }
+    }
+}
+
+fn not_interruptible_name(reason: NotInterruptibleReason) -> &'static str {
+    match reason {
+        NotInterruptibleReason::ShellDescendantsUnconfirmed => {
+            "not eligible for forced interruption: the teardown of every shell descendant cannot be confirmed"
+        }
+        NotInterruptibleReason::TeardownUnconfirmed => {
+            "not eligible for forced interruption: its teardown cannot be confirmed"
+        }
+    }
+}
+
+fn describe_cause(cause: &RestartCause) -> String {
+    let mut text = match (&cause.run, cause.blocker) {
+        (Some(run), Some(kind)) => format!("    run {run}: {}", blocker_kind_name(kind)),
+        (Some(run), None) => format!("    run {run}"),
+        (None, Some(kind)) => format!("    {}", blocker_kind_name(kind)),
+        (None, None) => "    (not attributed to a run)".to_owned(),
+    };
+    if let Some(tool) = &cause.tool {
+        let mut parts = Vec::new();
+        if let Some(name) = &tool.name {
+            parts.push(format!("tool {}", name.as_str()));
+        }
+        if let Some(call) = &tool.call_id {
+            parts.push(format!("call {}", call.as_str()));
+        }
+        if let Some(job) = &tool.job_id {
+            parts.push(format!("job {}", job.as_str()));
+        }
+        if !parts.is_empty() {
+            text.push_str(&format!(" ({})", parts.join(", ")));
+        }
+        if let Some(reason) = tool.not_interruptible {
+            text.push_str(&format!("; {}", not_interruptible_name(reason)));
+        }
+    }
+    if let Some(reason) = cause.reason {
+        text.push_str(&format!("; {}", cause_reason_name(reason)));
+    }
+    text
+}
+
+pub fn holds_a_shell(diagnostic: &RestartDiagnostic) -> bool {
+    diagnostic.causes.iter().any(|c| {
+        matches!(
+            c.blocker,
+            Some(RestartBlockerKind::ShellRunning | RestartBlockerKind::ShellResultUnobserved)
+        )
+    })
+}
+
+/// The bounded diagnostic as lines. `interrupt_hint` is the surface's own way to
+/// interrupt a shell explicitly; pass it only while the core offers a valid
+/// binding for one. Nothing is said about asking again unless the old core
+/// accepts work again.
+pub fn describe_diagnostic(
+    diagnostic: &RestartDiagnostic,
+    interrupt_hint: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let of = diagnostic
+        .operation_id
+        .as_ref()
+        .map(|op| format!(" (operation {})", op.as_str()))
+        .unwrap_or_default();
+    match diagnostic.reason {
+        None => lines.push(format!("  waiting{of}: {}", stage_name(diagnostic.stage))),
+        Some(reason) => lines.push(format!(
+            "  the last attempt{of} ended while {}: {}",
+            stage_name(diagnostic.stage),
+            failure_reason_name(reason)
+        )),
+    }
+    if diagnostic.total == 0 {
+        lines.push("  no run is listed as holding it up".into());
+    } else {
+        lines.push(format!(
+            "  held up by {} cause(s){}:",
+            diagnostic.total,
+            if diagnostic.omitted > 0 {
+                format!(", {} not listed", diagnostic.omitted)
+            } else {
+                String::new()
+            }
+        ));
+        lines.extend(diagnostic.causes.iter().map(describe_cause));
+    }
+    let shell = holds_a_shell(diagnostic);
+    match diagnostic.reason {
+        None if shell => {
+            let mut next = "  finish the shell: open the run and stop its shell job in the usual way; the restart continues when it ends".to_owned();
+            if let Some(hint) = interrupt_hint {
+                next.push_str(&format!(", or {hint}"));
+            }
+            lines.push(next);
+        }
+        Some(_) if !diagnostic.admission_reopened => lines.push(
+            "  the core stays closed to new work and cannot reopen by itself; do not ask again, see the core's log".into(),
+        ),
+        Some(RestartFailureReason::Cancelled) => {}
+        Some(_) if shell => lines.push(
+            "  the core accepts work again. Finish the shell first (open the run and stop its shell job in the usual way), then ask again".into(),
+        ),
+        Some(_) => lines.push(
+            "  the core accepts work again. Resolve what is listed, then ask again".into(),
+        ),
+        None => {}
+    }
+    lines
+}
+
+/// Whether the diagnostic is the one of the operation this person started.
+/// A diagnostic of another operation is not shown as theirs.
+pub fn diagnostic_of<'a>(
+    status: &'a RestartManagementStatus,
+    operation: &workbench_protocol::namespaces::lifecycle::AdminId,
+) -> Option<&'a RestartDiagnostic> {
+    status
+        .diagnostic
+        .as_ref()
+        .filter(|d| d.operation_id.as_ref() == Some(operation))
 }

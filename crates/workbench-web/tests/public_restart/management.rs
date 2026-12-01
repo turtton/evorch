@@ -43,7 +43,7 @@ fn restart(operation: &str, epoch: &str, revision: &str) -> Value {
         "command",
         json!({"type":"restart","payload":{"type":"request","payload":{
             "binding":{"target_id":"current","expected_core_epoch":epoch,
-                       "target_revision":revision,"operation_id":operation},
+                       "target_revision":revision,"operation_id":operation,"interrupt_on_timeout":false},
             "confirmed":true}}}),
     )
 }

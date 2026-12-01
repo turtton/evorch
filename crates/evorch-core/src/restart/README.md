@@ -185,6 +185,13 @@ Product startup ordering, notifications, ordinary-chat tools alignment, signal/
 internal-stop/exit wiring, T-2/cache scenarios and timing measurements belong to
 PR3b ③b.
 
+Public planned restart waits for safe points and normally cancels and reopens
+admission on timeout. `evorch core restart request --interrupt-on-timeout` opts
+into up to 30 extra seconds from the original deadline at the safe-point stage.
+Only calls proved not dispatched may be settled this way, once with their
+original call ID. Dispatched tools are not stopped by this policy. Expiry before
+capture reopens admission; expiry after capture fails closed.
+
 ### PR3b ③b: Linux product stop and cold startup
 
 The first operator signal or an internal stop request hands off to the same
@@ -533,8 +540,8 @@ operation read the audit row. The reservation retains the core when idle.
 Run Stop and core shutdown cancel the resolver and the owner waits for its
 process group to be reaped. That does not roll back external work (for example,
 work already delegated to a Nix daemon). The existing public Cancel is only
-available after preparation starts; PR5 will consider a public representation
-of the resolving stage.
+available after preparation starts. Restart status shows the registered target ID
+while resolving, without exposing its command or inventing a restart ID.
 
 The resolver budget is `1..=3600` seconds, including guard startup, and does
 not run the safe-point clock. Cancel or expiry before guard Commit prevents

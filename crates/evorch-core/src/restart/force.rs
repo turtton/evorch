@@ -46,7 +46,8 @@ impl ForcePhase {
 
 impl RestartCoordinator {
     /// The policy is fixed at admission and cannot be upgraded by a joiner.
-    /// The protocol/CLI entry point deliberately still uses the default policy.
+    /// This internal entry point preflights recipes; public requests use their
+    /// own admission path with the same policy type.
     pub fn request_planned_with_policy(
         &self,
         recipes: std::collections::BTreeMap<RunId, runtime::quiesce::RecoveryRecipe>,

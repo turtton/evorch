@@ -120,8 +120,28 @@ impl RestartPanel {
         !self.uncertain.is_empty()
     }
 
+    /// Choose the target of the next restart. An open confirmation of another
+    /// target is dropped, never retargeted.
     pub fn select(&mut self, selector: TargetSelector) {
+        if self.selected != selector && matches!(self.confirming, Some(Confirming::Restart(_))) {
+            self.confirming = None;
+        }
         self.selected = selector;
+    }
+
+    pub fn selected(&self) -> &TargetSelector {
+        &self.selected
+    }
+
+    /// Whether the chosen target is one the core listed. A chosen target that
+    /// is gone is shown as gone and is never replaced by another one.
+    pub fn selection_listed(&self) -> bool {
+        self.targets.as_ref().is_some_and(|targets| {
+            targets
+                .targets
+                .iter()
+                .any(|t| t.id.as_str() == self.selected.id())
+        })
     }
 
     /// The reads that bring the screen up to date. Never a command.
@@ -157,7 +177,7 @@ impl RestartPanel {
             }
             LifecycleReply::Restart(RestartReply::Status(status)) => {
                 self.observer.observe_status(status, now);
-                self.status = Some(status.clone());
+                self.status = Some(status.as_ref().clone());
                 self.drop_stale_confirmation();
             }
             LifecycleReply::Restart(RestartReply::ShellBlockers(blockers)) => {
@@ -199,8 +219,12 @@ impl RestartPanel {
     /// An old dialog must not run against a changed target or phase.
     fn drop_stale_confirmation(&mut self) {
         let stale = match (&self.confirming, &self.targets, &self.status) {
-            (Some(Confirming::Restart(binding)), Some(targets), _) => {
+            (Some(Confirming::Restart(binding)), Some(targets), status) => {
                 targets.core_epoch != binding.expected_core_epoch
+                    || status.as_ref().is_some_and(|status| {
+                        status.core_epoch != binding.expected_core_epoch
+                            || status.resolving.is_some()
+                    })
                     || targets
                         .targets
                         .iter()
@@ -226,7 +250,8 @@ impl RestartPanel {
             .targets
             .as_ref()
             .ok_or(IntentError::UnknownTarget(self.selected.id().into()))?;
-        let binding = plan_restart(targets, &self.selected, operation_id)?;
+        // The window offers no way to turn the interrupt policy on.
+        let binding = plan_restart(targets, &self.selected, operation_id, false)?;
         self.confirming = Some(Confirming::Restart(binding));
         Ok(())
     }

@@ -480,6 +480,27 @@ async fn an_audit_failure_is_shown_with_the_receipt() {
 }
 
 #[tokio::test]
+async fn only_the_explicit_cli_flag_sets_the_request_policy_on_the_wire() {
+    for interrupt in [false, true] {
+        let env = env();
+        let a = core(&env, 7);
+        let mut argv = vec!["core", "restart", "request", "--yes", "--no-wait"];
+        if interrupt {
+            argv.push("--interrupt-on-timeout");
+        }
+        let argv = argv.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let command = evorch::cli::core_admin::parse(&argv).unwrap().command;
+        let run = Run::new();
+        assert_eq!(run.drive(&env, command, &NONE, never()).await, 0);
+        let commands = a.restart_commands();
+        let [RestartCommand::Request(request)] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        assert_eq!(request.binding.interrupt_on_timeout, interrupt);
+    }
+}
+
+#[tokio::test]
 async fn a_core_without_safe_restart_is_refused_before_anything_is_sent() {
     let env = env();
     let _a = FakeCore::start(&env.socket, 7, capabilities(false));

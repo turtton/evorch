@@ -133,6 +133,9 @@ impl std::error::Error for CliError {}
 
 impl From<ClientError> for CliError {
     fn from(error: ClientError) -> Self {
+        if let Some(notice) = workbench_client::restart::view::stop_unconfirmed_notice(&error) {
+            return Self::Refused(notice.into());
+        }
         match error {
             ClientError::Transport(TransportError::OutcomeUnknown { request_id }) => {
                 Self::OutcomeUnknown {
@@ -916,6 +919,39 @@ mod tests {
         }
         // Exactly one request was ever written: the client has no retry. Once
         // the client is gone nothing more can arrive.
+        drop(client);
+        assert!(server.recv_request().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_restart_busy_stop_is_not_reported_as_stopped_or_resent() {
+        use workbench_protocol::{
+            errors::{ErrorCode, ErrorDetails, RetryAdvice, WorkbenchError},
+            namespaces::{ExecutionCommand, lifecycle::restart::RestartRefusalReason},
+        };
+        let (client, mut server) = connected().await;
+        let command = Command::Execution(ExecutionCommand::StopChat(
+            workbench_protocol::commands::ThreadTarget {
+                thread: workbench_protocol::ids::ThreadId::new("thr-1").unwrap(),
+            },
+        ));
+        let generic = WorkbenchError::new(ErrorCode::Busy, "busy", RetryAdvice::UserActionRequired);
+        let error = generic.clone().with_details(ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::StopUnconfirmed,
+        });
+        let (outcome, ()) = tokio::join!(send(&client, command), async {
+            let request = server.recv_request().await.unwrap();
+            server.reply(&request.request_id, ReplyResult::Error(error));
+        });
+        let failure = outcome.unwrap_err();
+        let text = failure.to_string();
+        assert!(text.contains("could not be confirmed") && text.contains("remains in effect"));
+        assert!(text.contains("target run") && text.contains("restart status"));
+        assert!(
+            !CliError::from(ClientError::Server(generic))
+                .to_string()
+                .contains("restart")
+        );
         drop(client);
         assert!(server.recv_request().await.is_none());
     }

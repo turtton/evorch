@@ -5,7 +5,7 @@ use workbench_client::{
     ClientError,
     restart::{
         reconnect::Stage,
-        view::{FailureKind, classify},
+        view::{FailureKind, classify, refusal_advice, refusal_reason},
     },
 };
 use workbench_protocol::{
@@ -32,6 +32,14 @@ pub fn phase(phase: RestartPhase) -> &'static str {
 }
 
 pub fn failure(error: &ClientError) -> String {
+    let text = failure_text(error);
+    match refusal_reason(error) {
+        Some(reason) => format!("{text} {}", refusal_advice(reason)),
+        None => text,
+    }
+}
+
+fn failure_text(error: &ClientError) -> String {
     match classify(error) {
         FailureKind::Stale => {
             "Conflict: the target or state you confirmed is no longer current. Nothing was changed. Read it again and decide again.".into()
@@ -56,6 +64,16 @@ pub fn failure(error: &ClientError) -> String {
             other => other.to_string(),
         },
     }
+}
+
+pub fn target_unlisted(id: &str) -> String {
+    format!(
+        "The restart target {id} is no longer registered. Choose another target; nothing was changed."
+    )
+}
+
+pub fn targets_cut_off() -> &'static str {
+    "The target list was cut off; a target that is not shown cannot be chosen here."
 }
 
 pub fn approval_blocker(run: &RunId) -> String {

@@ -141,6 +141,7 @@ fn a_thread_without_a_team_shows_the_empty_board_and_not_the_cores_refusal() {
             outcome_unknown: false,
             code: Some(ErrorCode::NotFound),
             retry: None,
+            restart_refusal: None,
         })),
     );
     screen.get_by_label(crate::panes::team_widgets::EMPTY);

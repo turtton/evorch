@@ -128,6 +128,7 @@ pub fn request(yes: bool, no_wait: bool) -> AdminCommand {
         target: workbench_client::restart::intent::TargetSelector::Current,
         yes,
         no_wait,
+        interrupt_on_timeout: false,
     }
 }
 

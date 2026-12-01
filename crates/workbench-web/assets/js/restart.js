@@ -55,6 +55,7 @@ export const adminCommands = {
         expected_core_epoch: coreEpoch,
         target_revision: target.revision,
         operation_id: operationId,
+        interrupt_on_timeout: false,
       },
       confirmed: true,
     }),

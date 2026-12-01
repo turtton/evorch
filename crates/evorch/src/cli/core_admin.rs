@@ -5,9 +5,20 @@
 //! runtime of its own beyond the one that drives its requests.
 //!
 //! * `restart targets` / `restart status` – read.
-//! * `restart request [--target ID] [--yes] [--no-wait]` – ask for a restart.
-//!   The target defaults to `current`. Without `--yes` a terminal is asked;
-//!   without either nothing is sent.
+//! * `restart request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout]` –
+//!   ask for a restart. The target defaults to `current`. Without `--yes` a terminal
+//!   is asked; without either nothing is sent. `--yes` only skips the question: it
+//!   never turns `--interrupt-on-timeout` on.
+//!
+//!   `--interrupt-on-timeout` (off by default): when the natural wait for safe points
+//!   ends, wait at most 30 seconds more and try to interrupt what still holds the
+//!   restart up. Without it, the natural wait ending cancels the restart and the old
+//!   core accepts work again. With it, an end of the extra wait before the state is
+//!   captured also cancels and reopens; after capture began the restart fails closed.
+//!   It never kills a shell or PTY job, an MCP call or a `run_js` that was already
+//!   dispatched: only a tool call proven not to have been dispatched is settled, once,
+//!   under its original call ID. While it waits, the command prints what holds the
+//!   restart up (runs, tool calls, jobs) and, when the old core reopens, what to do.
 //! * `restart cancel` – turn a restart that is not yet captured back.
 //! * `restart interrupt (--blocker N | --run ID) [--yes]` – interrupt one
 //!   shell that holds the restart up, after confirming exactly it.

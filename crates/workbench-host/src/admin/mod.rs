@@ -71,6 +71,13 @@ pub trait AdminFacade: Send + Sync + 'static {
     fn status(&self, _connection: &VerifiedConnection) -> Result<AdminView, AdminFailure> {
         Err(unavailable())
     }
+    fn status_for(
+        &self,
+        _connection: &VerifiedConnection,
+        _operation: &workbench_protocol::namespaces::lifecycle::AdminId,
+    ) -> Result<AdminView, AdminFailure> {
+        Err(unavailable())
+    }
 }
 pub(crate) fn unavailable() -> AdminFailure {
     failure(

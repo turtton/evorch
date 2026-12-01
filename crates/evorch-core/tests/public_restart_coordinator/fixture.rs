@@ -340,6 +340,12 @@ impl Fixture {
         Self::with_model(Arc::new(model::Model::default())).await
     }
     pub async fn with_model(agent_model: Arc<dyn runtime::AgentModel>) -> Self {
+        Self::with_project(agent_model, |_| ()).await.0
+    }
+    pub async fn with_project<T>(
+        agent_model: Arc<dyn runtime::AgentModel>,
+        setup: impl FnOnce(&std::path::Path) -> T,
+    ) -> (Self, T) {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut sidebar = workspace_state::SidebarState::default();
@@ -351,6 +357,7 @@ impl Fixture {
             serde_json::to_vec(&sidebar).unwrap(),
         )
         .unwrap();
+        let project = setup(&root);
         let mut host = BootstrappedHost::open_for_core_with_test_seams(
             BootstrapOptions {
                 config_dir: root.clone(),
@@ -442,7 +449,7 @@ impl Fixture {
         service.install_operation_reader(Arc::new(host.composition.storage.clone()));
         let mut services = BackgroundServices::default();
         service.register_worker(&mut services);
-        Self {
+        let fixture = Self {
             dir,
             host,
             core,
@@ -458,7 +465,8 @@ impl Fixture {
             events: rx,
             tasks,
             services,
-        }
+        };
+        (fixture, project)
     }
     /// Make the described target claim another workbench protocol than the
     /// running core's (1). It stays a valid description.
@@ -506,6 +514,7 @@ impl Fixture {
                 expected_core_epoch: EPOCH,
                 target_revision: targets.revision,
                 operation_id: id(op),
+                interrupt_on_timeout: false,
             },
             confirmed: true,
         }
@@ -518,6 +527,22 @@ impl Fixture {
             expected_revision: Revision(snapshot.revision),
             operation_id: id(op),
         }))
+    }
+    pub async fn status_for(&self, operation_id: &str) -> Box<RestartManagementStatus> {
+        let query = self
+            .service
+            .authorize_query(
+                self.connection.context.clone(),
+                LifecycleQuery::Restart(RestartQuery::StatusFor {
+                    operation_id: id(operation_id),
+                }),
+            )
+            .unwrap();
+        let response = self.service.query(query).unwrap().await.unwrap().unwrap();
+        match response {
+            LifecycleReply::Restart(RestartReply::Status(status)) => status,
+            other => panic!("expected status for {operation_id}, got {other:?}"),
+        }
     }
     pub async fn event(&mut self, stage: usize, operation: &str) {
         while self.events.recv().await.unwrap() != (stage, operation.to_owned()) {}

@@ -1008,9 +1008,15 @@ pub(crate) fn feature_error(error: &ClientError) -> FeatureError {
                 .with_code(server.code)
                 .with_retry(server.retry)
         }
-        ClientError::Server(server) => FeatureError::new(error.to_string())
-            .with_code(server.code)
-            .with_retry(server.retry),
+        ClientError::Server(server) => {
+            let message = workbench_client::restart::view::stop_unconfirmed_notice(error)
+                .map_or_else(|| error.to_string(), str::to_owned);
+            let mut failure = FeatureError::new(message)
+                .with_code(server.code)
+                .with_retry(server.retry);
+            failure.restart_refusal = workbench_client::restart::view::refusal_reason(error);
+            failure
+        }
         _ => FeatureError::new(error.to_string()),
     }
 }
@@ -1135,8 +1141,9 @@ async fn send_command(
             });
         }
         Err(e) => update(shared, ctx, |s| {
-            pending.rejected_with(s, feature_error(&e));
-            s.status = e.to_string();
+            let failure = feature_error(&e);
+            s.status = failure.message.clone();
+            pending.rejected_with(s, failure);
         }),
     }
 }
