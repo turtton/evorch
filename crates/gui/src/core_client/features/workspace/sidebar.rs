@@ -4,7 +4,7 @@
 use crate::panes::sidebar_widgets::ProjectSort;
 use egui::collapsing_header::CollapsingState;
 use egui::{Align, Layout, Ui};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
 use super::tree::{self, ThreadRow};
@@ -18,14 +18,14 @@ use crate::panes::lane_widgets::{
 };
 use crate::panes::pull_request_widgets::pull_request_badge;
 use crate::panes::sidebar_widgets::{
-    FAMILY_GAP, FAMILY_PAGE, Hidden, INDENT, LEGACY_SORT_CHOICES, ProjectRowView, ToolbarAction,
+    FAMILY_GAP, FAMILY_PAGE, Hidden, LEGACY_SORT_CHOICES, ProjectRowView, ToolbarAction,
     ToolbarView, TrailingView, TreeRails, TreeRowLead, attention_note, family_gap_before,
     family_limit_id, hidden_count_badge, limit_families, project_row, restore_button, roll_up,
-    sidebar_toolbar, title_label, trailing_controls, tree_row_lead,
+    sidebar_toolbar, title_label, trailing_controls, tree_leaf_lead, tree_row_lead,
 };
 use crate::theme::text::muted;
 use crate::theme::tokens::{SP_1, SP_2, palette};
-use crate::theme::widgets::{compact_row_with, empty_state, ghost, reason_label};
+use crate::theme::widgets::{accessible, compact_row_with, empty_state, ghost, reason_label};
 use workbench_protocol::lane_management::LaneManagementAction;
 
 /// The orders the core client offers: the core does not say in which order projects
@@ -306,7 +306,19 @@ fn draw_tree(
 ) {
     let archived = kind == TreeKind::Archived;
     let rows = &lanes.rows[..];
-    let rails = TreeRails::new(rows);
+    // The lane controls are rows of the tree between the thread rows, so the rails reach them.
+    let slots: Vec<(Slot<'_>, usize)> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(index, &(_, depth))| {
+            let controls = lanes.controls.get(&index).into_iter().flatten();
+            std::iter::once((Slot::Row(index), depth)).chain(controls.filter_map(|&lead| {
+                let group = lanes.groups.get(lead)?;
+                Some((Slot::Controls(lead), group.depth))
+            }))
+        })
+        .collect();
+    let rails = TreeRails::new(&slots);
     let clip = ui.clip_rect();
     // Rails bridge the vertical gap between rows so a branch reads as one line.
     let row_gap = ui.spacing().item_spacing.y;
@@ -316,16 +328,36 @@ fn draw_tree(
         .get(scope.project.as_str())
         .map(|access| access.root.as_str());
     let mut collapsed_depth = None;
-    // The threads drawn with their children open: only their lane controls are drawn.
-    let mut open_leads = HashSet::new();
     let project = scope.project.as_str();
-    for (index, &(row, depth)) in rows.iter().enumerate() {
-        if collapsed_depth.is_some_and(|hidden_depth| depth > hidden_depth) {
-            // The last row of a thread's subtree may sit in a folded child; the thread's
-            // controls follow it all the same.
-            lane_controls_after(ui, project, lanes, &open_leads, index, closed);
+    for (slot_index, &(slot, slot_depth)) in slots.iter().enumerate() {
+        if collapsed_depth.is_some_and(|hidden_depth| slot_depth > hidden_depth) {
             continue;
         }
+        let index = match slot {
+            Slot::Row(index) => index,
+            Slot::Controls(lead) => {
+                let Some(group) = lanes.groups.get(lead) else {
+                    continue;
+                };
+                let lead_row = TreeRowLead {
+                    rails: &rails,
+                    index: slot_index,
+                    depth: slot_depth,
+                    has_children: false,
+                    kind: None,
+                    clip,
+                    row_gap,
+                };
+                ui.push_id(("lane-controls", lead), |ui| {
+                    compact_row_with(ui, false, None, |ui| {
+                        tree_leaf_lead(ui, &lead_row);
+                        lane_controls(ui, project, lead, group, closed);
+                    });
+                });
+                continue;
+            }
+        };
+        let (row, depth) = rows[index];
         collapsed_depth = None;
         let has_children = rows.get(index + 1).is_some_and(|(_, next)| *next > depth);
         if family_gap_before(rows, index) {
@@ -365,7 +397,7 @@ fn draw_tree(
                     ui,
                     &TreeRowLead {
                         rails: &rails,
-                        index,
+                        index: slot_index,
                         depth,
                         has_children,
                         kind: row.kind,
@@ -448,8 +480,6 @@ fn draw_tree(
         }
         if has_children && !expansion.is_open() {
             collapsed_depth = Some(depth);
-        } else {
-            open_leads.insert(row.id());
         }
         if !archived
             && let (Some(root), Some(project_root)) = (row.active_root, project_root)
@@ -457,26 +487,15 @@ fn draw_tree(
         {
             ui.label(muted(format!("Shared workspace: {root}")));
         }
-        lane_controls_after(ui, project, lanes, &open_leads, index, closed);
     }
 }
 
-/// Draws the lane controls that follow `rows[index]`, for the threads drawn open.
-fn lane_controls_after(
-    ui: &mut Ui,
-    project: &str,
-    lanes: &tree::LaneLimit<'_>,
-    open_leads: &HashSet<&str>,
-    index: usize,
-    closed: &mut BTreeSet<String>,
-) {
-    for lead in lanes.controls.get(&index).into_iter().flatten() {
-        if open_leads.contains(lead)
-            && let Some(group) = lanes.groups.get(lead)
-        {
-            lane_controls(ui, project, lead, group, closed);
-        }
-    }
+/// What a drawn line of a section's tree is: a thread row by its index in the rows, or the
+/// lane controls of a thread.
+#[derive(Clone, Copy)]
+enum Slot<'a> {
+    Row(usize),
+    Controls(&'a str),
 }
 
 fn sum_hidden(left: Hidden, right: Hidden) -> Hidden {
@@ -487,7 +506,8 @@ fn sum_hidden(left: Hidden, right: Hidden) -> Hidden {
     }
 }
 
-/// The controls after a thread's rows that show, limit and hide its lane list.
+/// The controls of a thread's lane list that show, limit and hide it, drawn in the tree row
+/// they hang in. Each label is cut to the width left, so a narrow sidebar never overflows.
 fn lane_controls(
     ui: &mut Ui,
     project: &str,
@@ -496,41 +516,40 @@ fn lane_controls(
     closed: &mut BTreeSet<String>,
 ) {
     let limit = lane_limit_id(project, lead);
-    ui.horizontal(|ui| {
-        ui.add_space(INDENT * group.depth as f32 + SP_2);
-        if !group.open {
-            if ui
-                .add(ghost(muted(format!("Show lanes ({})", group.total))))
-                .on_hover_text("Show the lanes of this thread, newest first")
-                .clicked()
-            {
-                // Shown again, the list starts over at one page.
-                closed.remove(lead);
-                ui.ctx().data_mut(|data| data.remove::<usize>(limit));
-            }
-            return;
-        }
-        if group.omitted_lanes > 0
-            && ui
-                .add(ghost(muted(format!("See more ({})", group.omitted_lanes))))
-                .on_hover_text(format!(
-                    "Show up to {} more lanes, the oldest and closed ones last",
-                    tree::LANE_PAGE
-                ))
-                .clicked()
-        {
-            let shown = group.total - group.omitted_lanes + tree::LANE_PAGE;
-            ui.ctx().data_mut(|data| data.insert_temp(limit, shown));
-        }
+    if !group.open {
         if ui
-            .add(ghost(muted("Hide lanes")))
-            .on_hover_text("Collapse the lanes of this thread")
+            .add(ghost(muted(format!("Show lanes ({})", group.total))).truncate())
+            .on_hover_text("Show the lanes of this thread, newest first")
             .clicked()
         {
-            closed.insert(lead.to_owned());
+            // Shown again, the list starts over at one page.
+            closed.remove(lead);
             ui.ctx().data_mut(|data| data.remove::<usize>(limit));
         }
-    });
+        return;
+    }
+    if group.omitted_lanes > 0
+        && ui
+            .add(ghost(muted(format!("See more ({})", group.omitted_lanes))).truncate())
+            .on_hover_text(format!(
+                "Show up to {} more lanes, the oldest and closed ones last",
+                tree::LANE_PAGE
+            ))
+            .clicked()
+    {
+        let shown = group.total - group.omitted_lanes + tree::LANE_PAGE;
+        ui.ctx().data_mut(|data| data.insert_temp(limit, shown));
+    }
+    // Short on the row, which a narrow sidebar leaves little of; named in full for assistive
+    // technology and on hover.
+    let hide = ui
+        .add(ghost(muted("Hide")).truncate())
+        .on_hover_text("Hide lanes: collapse the lanes of this thread");
+    accessible(&hide, "Hide lanes");
+    if hide.clicked() {
+        closed.insert(lead.to_owned());
+        ui.ctx().data_mut(|data| data.remove::<usize>(limit));
+    }
 }
 
 /// The row's title, or the field its new title is typed in.

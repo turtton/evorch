@@ -426,6 +426,35 @@ pub struct TreeRowLead<'a> {
     pub row_gap: f32,
 }
 
+/// Draws the indent and the caret slot of a tree row with its rails, inside the row's
+/// horizontal layout, and returns the slot.
+fn branch_slot(ui: &mut Ui, lead: &TreeRowLead<'_>, sense: Sense) -> (Rect, Response) {
+    let TreeRowLead {
+        rails,
+        index,
+        depth,
+        clip,
+        row_gap,
+        ..
+    } = *lead;
+    ui.spacing_mut().item_spacing.x = SP_1;
+    ui.spacing_mut().button_padding.x = SP_1;
+    ui.add_space(depth as f32 * INDENT);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(INDENT, ROW_DENSE), sense);
+    // Rows scrolled out of view need no guides.
+    if rect.bottom() + row_gap >= clip.top() && rect.top() - row_gap <= clip.bottom() {
+        paint_rails(ui, rect, depth, rails, index, row_gap);
+    }
+    (rect, response)
+}
+
+/// Draws the leading part of a row that is no thread but hangs in the tree (the lane
+/// controls): the indent and an empty slot where the elbow of its rails ends. Its
+/// `has_children` and `kind` are not read.
+pub fn tree_leaf_lead(ui: &mut Ui, lead: &TreeRowLead<'_>) {
+    branch_slot(ui, lead, Sense::hover());
+}
+
 /// Draws the leading part of a thread row, inside the row's horizontal layout: the
 /// indent, the caret slot with its rails, and the branch-kind glyph. The caret toggles
 /// `expansion`; its accessible name is "Collapse|Expand children of {name}".
@@ -436,29 +465,20 @@ pub fn tree_row_lead(
     name: impl std::fmt::Display,
 ) {
     let TreeRowLead {
-        rails,
-        index,
-        depth,
         has_children,
         kind,
-        clip,
         row_gap,
+        ..
     } = *lead;
-    ui.spacing_mut().item_spacing.x = SP_1;
-    ui.spacing_mut().button_padding.x = SP_1;
-    ui.add_space(depth as f32 * INDENT);
-    let (rect, toggle) = ui.allocate_exact_size(
-        egui::vec2(INDENT, ROW_DENSE),
+    let (rect, toggle) = branch_slot(
+        ui,
+        lead,
         if has_children {
             Sense::click()
         } else {
             Sense::hover()
         },
     );
-    // Rows scrolled out of view need no guides.
-    if rect.bottom() + row_gap >= clip.top() && rect.top() - row_gap <= clip.bottom() {
-        paint_rails(ui, rect, depth, rails, index, row_gap);
-    }
     if has_children {
         if toggle.clicked() {
             expansion.toggle(ui);
