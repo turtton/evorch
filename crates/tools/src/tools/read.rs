@@ -179,8 +179,8 @@ fn read_range(
     let file = std::fs::File::open(path).map_err(|error| io_error(path, error))?;
     let mut reader = BufReader::new(file);
     let redactor = SecretRedactor::from_env();
-    let mut left =
-        crate::output_context::Context::new(redactor.max_credential_len().saturating_add(4));
+    let context_bytes = redactor.max_credential_len().saturating_add(4);
+    let mut left = crate::output_context::Context::new(context_bytes);
     // read_until / lines は巨大な 1 行を丸ごと確保するため使わない。
     for _ in 1..offset {
         if !skip_line(&mut reader, &mut left).map_err(|error| io_error(path, error))? {
@@ -189,10 +189,11 @@ fn read_range(
     }
     skip_line_bytes(&mut reader, byte_offset, &mut left).map_err(|error| io_error(path, error))?;
 
-    // UTF-8 の最大 4 バイト文字と、続きの存在判定に必要な先読みだけを確保する。
+    // 表示上限の後ろも、検出に必要な最大資格情報長と隣接 UTF-8 文字ぶんだけ読む。
+    // 追加分は表示範囲や continuation cursor に含めない。
     let mut bytes = Vec::with_capacity(MAX_READ_BYTES + 4);
     reader
-        .take((MAX_READ_BYTES + 4) as u64)
+        .take(MAX_READ_BYTES.saturating_add(context_bytes) as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| io_error(path, error))?;
     let line_end = bytes

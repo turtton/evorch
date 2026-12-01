@@ -16,6 +16,50 @@ fn range_body(shown: &ToolResult) -> &str {
         .0
 }
 
+#[test]
+fn read_projects_across_the_byte_limit_without_changing_the_cursor() {
+    let first = "orchard survey";
+    let last = " reference station";
+    let value = [first, last].concat();
+    if !crate::physical_window_tests::with_known_value(
+        module_path!(),
+        "read_projects_across_the_byte_limit_without_changing_the_cursor",
+        &value,
+    ) {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("input.txt");
+    let name = path.to_str().expect("UTF-8 path");
+    let padding = format!("{} ", "x".repeat(MAX_READ_BYTES - first.len() - 1));
+    let benign = [padding.as_str(), first, " ordinary continuation"].concat();
+    std::fs::write(&path, &benign).expect("write harmless sample");
+    let control = read_range(name, 1, 1, 0).unwrap_or_else(|_| panic!("read failed"));
+    assert!(
+        range_body(&control) == &benign[..MAX_READ_BYTES] && !control.has_agent_redactions(),
+        "ordinary body changed"
+    );
+    let detail = control.detail.as_ref().expect("read detail");
+    assert!(
+        detail["truncated"] == true
+            && detail["next_offset"] == 1
+            && detail["next_byte_offset"] == MAX_READ_BYTES,
+        "ordinary truncation metadata changed"
+    );
+
+    std::fs::write(&path, [padding.as_str(), &value].concat()).expect("write protected sample");
+    let protected = read_range(name, 1, 1, 0).unwrap_or_else(|_| panic!("read failed"));
+    assert!(
+        !range_body(&protected).contains(first) && protected.has_agent_redactions(),
+        "byte-limited range did not protect the boundary"
+    );
+    assert!(
+        protected.detail == control.detail,
+        "projection changed the raw cursor"
+    );
+}
+
 #[tokio::test]
 async fn read_projects_at_the_line_limit() {
     let left = ["fixture", " fragment"].concat();

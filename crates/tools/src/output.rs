@@ -838,6 +838,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn marked_json_is_protected_before_the_capture_cap() {
+        let first = ["orchard-", "measurement-"].concat().repeat(8);
+        let last = "reference station";
+        let value = [first.as_str(), last].concat();
+        if !crate::physical_window_tests::with_known_value(
+            module_path!(),
+            "marked_json_is_protected_before_the_capture_cap",
+            &value,
+        ) {
+            return;
+        }
+
+        // The plain producer prelude fits in the capture. The marked JSON
+        // must be protected using its complete line before capping the artifact.
+        let mut source = ToolResult::success("structured result\n");
+        source.mark_structured_tail();
+        source.content.push_str(r#"{"report":""#);
+        let pad_len = CAPTURE_BYTES - source.content.len() - 1 - first.len();
+        source.content.push_str(&"x".repeat(pad_len));
+        source.content.push(' ');
+        source.content.push_str(&value);
+        let trailing = r#" followed by ordinary text"}"#;
+        source.content.push_str(trailing);
+
+        let result = limit_result(source);
+        let path = artifact_path(&result).expect("capture artifact");
+        let saved =
+            std::fs::read_to_string(path).unwrap_or_else(|_| panic!("read artifact failed"));
+        std::fs::remove_file(path).unwrap_or_else(|_| panic!("remove artifact failed"));
+        assert!(
+            !saved.contains(&first) && result.has_agent_redactions(),
+            "artifact did not protect the boundary"
+        );
+        assert!(
+            saved.len() <= CAPTURE_BYTES && saved.ends_with(trailing),
+            "capture did not retain the safe end of the marked line within its cap"
+        );
+    }
+
+    #[test]
     fn artifact_ttl_removes_only_strictly_older_than_seven_days_and_preserves_slot_lock() {
         let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         for (age, removed) in [
