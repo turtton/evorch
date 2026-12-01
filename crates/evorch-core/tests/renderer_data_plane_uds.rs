@@ -105,15 +105,40 @@ async fn resize(a: &mut Peer, tab: &RendererTab, width: u32, height: u32) {
 }
 
 /// Each input takes the same command and operation-result path as the GUI.
+async fn mouse_input(a: &mut Peer, tab: &RendererTab, i: usize, params: serde_json::Value) {
+    let kind = params["type"].as_str().unwrap().to_owned();
+    let op = a
+        .browser(BrowserCommand::RendererCdp {
+            tab: tab.reference.clone(),
+            method: "Input.dispatchMouseEvent".into(),
+            params,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("round {i}, {kind}: {error:?}"));
+    assert!(matches!(a.output(&op).await, RendererOutput::Cdp { .. }));
+}
+
+fn wheel() -> serde_json::Value {
+    serde_json::json!({
+        "type": "mouseWheel", "x": 1, "y": 1, "deltaX": 0, "deltaY": 32,
+        "modifiers": 0,
+    })
+}
+
+async fn scroll_repeatedly(a: &mut Peer, tab: &RendererTab) {
+    // Exceed the table with wheel events alone. Only one operation is outstanding
+    // at a time: mouse_input waits for its terminal result before scrolling again.
+    for i in 0..=MAX_RENDERER_OPERATIONS {
+        mouse_input(a, tab, i + 1, wheel()).await;
+    }
+}
+
 async fn scroll_and_click(a: &mut Peer, tab: &RendererTab) {
     // More operations than the whole table can hold. Only one input is
     // outstanding at a time; Peer waits for the terminal result on events.
     for i in 0..MAX_RENDERER_OPERATIONS.div_ceil(3) {
         for params in [
-            serde_json::json!({
-                "type": "mouseWheel", "x": 1, "y": 1, "deltaX": 0, "deltaY": 32,
-                "modifiers": 0,
-            }),
+            wheel(),
             serde_json::json!({
                 "type": "mousePressed", "x": 1, "y": 1, "button": "left",
                 "buttons": 1, "clickCount": 1, "modifiers": 0, "pointerType": "mouse",
@@ -123,16 +148,7 @@ async fn scroll_and_click(a: &mut Peer, tab: &RendererTab) {
                 "buttons": 0, "clickCount": 1, "modifiers": 0, "pointerType": "mouse",
             }),
         ] {
-            let kind = params["type"].as_str().unwrap().to_owned();
-            let op = a
-                .browser(BrowserCommand::RendererCdp {
-                    tab: tab.reference.clone(),
-                    method: "Input.dispatchMouseEvent".into(),
-                    params,
-                })
-                .await
-                .unwrap_or_else(|error| panic!("round {i}, {kind}: {error:?}"));
-            assert!(matches!(a.output(&op).await, RendererOutput::Cdp { .. }));
+            mouse_input(a, tab, i + 1, params).await;
         }
     }
 }
@@ -355,7 +371,11 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
             }])
             .unwrap();
     }
-    std::fs::write(project_root.join("page.html"), "<p>one</p>").unwrap();
+    std::fs::write(
+        project_root.join("page.html"),
+        r#"<main style="height:4000px"><p>one</p></main>"#,
+    )
+    .unwrap();
     std::fs::write(project_root.join("tiny.png"), TINY_PNG).unwrap();
     let mut large = TINY_PNG.to_vec();
     large.resize(6 * 1024 * 1024, 0);
@@ -517,7 +537,7 @@ async fn run(dir: test_socket_dir::SplitDir, root: std::path::PathBuf) {
     assert!(second.start.sequence > first.start.sequence);
     assert_ne!(second.bgra, first.bgra);
 
-    scroll_and_click(&mut a, &tab).await;
+    scroll_repeatedly(&mut a, &tab).await;
     lost_operation_reply_survives_other_clients(&mut a, &tab, &drop_reply, &mut b, &page).await;
 
     // Capture: the PNG travels on a data connection of the same client.
