@@ -233,6 +233,9 @@ async fn drain(reader: Option<&mut (impl AsyncRead + Unpin)>, tail: &mut Tail) {
 }
 
 #[cfg(test)]
+mod parity_tests;
+
+#[cfg(test)]
 mod tests {
     use sandbox::DirectSandbox;
 

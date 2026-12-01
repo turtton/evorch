@@ -141,17 +141,6 @@ fn keeps_escape_parity_when_the_left_bound_splits_a_backslash_run() {
 }
 
 #[test]
-fn omits_when_a_split_backslash_run_reaches_the_start_of_the_read_context() {
-    let redactor = SecretRedactor::with_known_values([]);
-    let left = format!("{}n", "\\".repeat(redactor.max_credential_len() + 2));
-    let safe = project_window(&redactor, &left, "ordinary text", "");
-    assert!(
-        safe.omitted && safe.text == OMITTED,
-        "unknown escape parity did not omit the display"
-    );
-}
-
-#[test]
 fn permits_replacement_length_changes_but_gives_omission_priority() {
     let short = ["short", " one"].concat();
     let long = ["long ", &"wide".repeat(32)].concat();

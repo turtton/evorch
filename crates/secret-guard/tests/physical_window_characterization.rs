@@ -102,32 +102,33 @@ fn streaming_needs_the_distinguishing_bytes() {
 
 #[test]
 fn physical_cut_preserves_or_rejects_backslash_parity_without_extra_io() {
-    use secret_guard::{project_window, project_window_with_origin};
     let redactor = SecretRedactor::with_known_values([]);
-    for count in [1, 2, redactor.max_credential_len() + 20] {
-        let left = "\\".repeat(count);
-        let unknown = project_window_with_origin(&redactor, &left, "ordinary", "", false);
-        assert!(unknown.omitted, "unknown initial escape parity was trusted");
-        if count <= redactor.max_credential_len() {
-            let known = project_window_with_origin(&redactor, &left, "ordinary", "", true);
-            assert!(
-                !known.omitted && known.text == "ordinary",
-                "file-start parity was lost"
-            );
-        }
-    }
-    let unrelated = ["\\", &".".repeat(redactor.max_credential_len() + 20)].concat();
-    let safe = project_window_with_origin(&redactor, &unrelated, "ordinary", "", false);
+    let value = ["g", "hp", "_", &"a".repeat(36)].concat();
+    let display = ["n", &value, "\nordinary continuation"].concat();
+    let odd = secret_guard::project_window_with_origin(&redactor, "\\", &display, "", true);
+    let even = secret_guard::project_window_with_origin(&redactor, "\\\\", &display, "", true);
     assert!(
-        !safe.omitted && safe.text == "ordinary",
-        "irrelevant earlier run changed display"
+        !odd.omitted && !even.omitted && odd.text != even.text,
+        "known escape parities did not retain their distinct safe displays"
     );
-    let no_left = project_window_with_origin(&redactor, "", "\\ordinary", "", false);
-    assert!(no_left.omitted, "cut display trusted unknown parity");
-    let ordinary = project_window(&redactor, "before", "ordinary", "after");
+    let unknown = secret_guard::project_window_with_origin(&redactor, "\\", &display, "", false);
+    assert!(unknown.omitted, "ambiguous sensitive display was retained");
+    let ordinary = secret_guard::project_window_with_origin(&redactor, "\\", "ordinary", "", false);
     assert!(
-        ordinary.text == "ordinary" && ordinary.replacements == 0,
-        "ordinary context changed"
+        !ordinary.omitted && ordinary.text == "ordinary" && ordinary.replacements == 0,
+        "ambiguous harmless display was changed"
+    );
+    let old_run = [
+        "\\".repeat(redactor.max_credential_len() + 20),
+        "x".into(),
+        ".".repeat(redactor.max_credential_len() + 20),
+    ]
+    .concat();
+    let ordinary =
+        secret_guard::project_window_with_origin(&redactor, &old_run, "ordinary", "", false);
+    assert!(
+        !ordinary.omitted && ordinary.text == "ordinary",
+        "an irrelevant old run changed the display"
     );
 }
 

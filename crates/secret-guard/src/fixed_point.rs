@@ -8,6 +8,7 @@ const OMITTED: &str = "[Tool output omitted]";
 
 /// The result of bounded, repeated redaction on a new text payload.
 #[must_use]
+#[derive(Clone)]
 pub struct FixedPointText {
     pub text: String,
     pub replacements: usize,
@@ -50,8 +51,9 @@ mod projection_tests;
 /// Protect an already selected display window using contiguous, already read
 /// text on either side. Each side supplies up to the maximum credential
 /// length plus one adjacent character for boundary detection. If the left cut
-/// splits a backslash run, keep it in full to preserve escape parity; omit
-/// the display if that run starts before or at the first available byte.
+/// splits a backslash run, preserve its known parity. When its parity is
+/// unknown, compare both interpretations and omit only if their safe displays
+/// differ (or either cannot reach a fixed point).
 ///
 /// The result keeps only the interval shared by the fixed points of the
 /// window, the window with right context, and the window with both contexts.
@@ -69,7 +71,7 @@ pub fn project_window(
 }
 
 /// As [`project_window`], but a physical left cut may have lost the parity of
-/// an initial backslash run. Conservatively omit that ambiguous window.
+/// an initial backslash run. Both parities must agree on the adopted display.
 pub fn project_window_with_origin(
     redactor: &SecretRedactor,
     left: &str,
@@ -78,34 +80,70 @@ pub fn project_window_with_origin(
     starts_at_origin: bool,
 ) -> FixedPointText {
     let original_left = left;
-    let Some((left, right)) = bounded_context(left, right, redactor.max_credential_len()) else {
-        return FixedPointText {
-            text: omission_text(redactor),
-            replacements: 0,
-            omitted: true,
+    let (left, right, unknown_cut) =
+        match bounded_context(left, right, redactor.max_credential_len()) {
+            Some((left, right)) => (left, right, false),
+            None => {
+                let (start, end) = context_edges(left, right, redactor.max_credential_len());
+                (&left[start..], &right[..end], true)
+            }
         };
+    let unknown_initial_run = unknown_cut
+        || (!starts_at_origin
+            && original_left[..original_left.len() - left.len()]
+                .bytes()
+                .all(|byte| byte == b'\\')
+            && (left.starts_with('\\') || (left.is_empty() && display.starts_with('\\'))));
+    // The two interpretations share F(D) and F(D+R). Only ambiguous windows
+    // memoize their at most four distinct inputs; ordinary windows still make
+    // at most three scans and allocate no memo entries.
+    let mut memo: Vec<(String, FixedPointText)> = Vec::new();
+    let mut fixed_point = |input: &str| {
+        if unknown_initial_run && let Some((_, safe)) = memo.iter().find(|(seen, _)| seen == input)
+        {
+            return safe.clone();
+        }
+        let safe = redact_text_to_fixed_point(redactor, input);
+        if unknown_initial_run {
+            memo.push((input.to_owned(), safe.clone()));
+        }
+        safe
     };
-    let unknown_initial_run = !starts_at_origin
-        && original_left[..original_left.len() - left.len()]
-            .bytes()
-            .all(|byte| byte == b'\\')
-        && (left.starts_with('\\') || (left.is_empty() && display.starts_with('\\')));
-    if unknown_initial_run {
+    let mut safe = project_bounded_window(left, display, right, &mut fixed_point);
+    if !unknown_initial_run {
+        return safe;
+    }
+    // Removing one context backslash flips only the unknown initial parity.
+    // If that run begins in D, a virtual context backslash supplies the other
+    // interpretation without changing D or ever being copied into its display.
+    let other_left = left.strip_prefix('\\').unwrap_or("\\");
+    let other = project_bounded_window(other_left, display, right, &mut fixed_point);
+    if safe.omitted || other.omitted || safe.text != other.text {
         return FixedPointText {
             text: omission_text(redactor),
-            replacements: 0,
+            replacements: safe.replacements.max(other.replacements),
             omitted: true,
         };
     }
+    safe.replacements = safe.replacements.max(other.replacements);
+    safe
+}
+
+fn project_bounded_window(
+    left: &str,
+    display: &str,
+    right: &str,
+    fixed_point: &mut impl FnMut(&str) -> FixedPointText,
+) -> FixedPointText {
     if left.is_empty() && right.is_empty() {
-        return redact_text_to_fixed_point(redactor, display);
+        return fixed_point(display);
     }
 
     let mut input = String::with_capacity(left.len() + display.len() + right.len());
     input.push_str(left);
     input.push_str(display);
     input.push_str(right);
-    let full = redact_text_to_fixed_point(redactor, &input);
+    let full = fixed_point(&input);
     if full.omitted {
         return full;
     }
@@ -116,7 +154,7 @@ pub fn project_window_with_origin(
         };
     }
 
-    let mut window = redact_text_to_fixed_point(redactor, display);
+    let mut window = fixed_point(display);
     if window.omitted {
         return window;
     }
@@ -126,7 +164,7 @@ pub fn project_window_with_origin(
     } else if left.is_empty() {
         &full
     } else {
-        right_only = redact_text_to_fixed_point(redactor, &input[left.len()..]);
+        right_only = fixed_point(&input[left.len()..]);
         if right_only.omitted {
             return right_only;
         }
@@ -141,22 +179,24 @@ pub fn project_window_with_origin(
     window
 }
 
-fn bounded_context<'a>(left: &'a str, right: &'a str, max: usize) -> Option<(&'a str, &'a str)> {
+fn context_edges(left: &str, right: &str, max: usize) -> (usize, usize) {
     let left_edge = left.ceil_char_boundary(left.len().saturating_sub(max));
     let adjacent = left[..left_edge]
         .chars()
         .next_back()
         .map_or(0, char::len_utf8);
-    let mut start = left_edge - adjacent;
-    let bytes = left.as_bytes();
-    if start > 0 && bytes[start - 1] == b'\\' && bytes[start] == b'\\' {
-        // The last non-backslash proves where this run started. If there
-        // isn't one in the available text, its parity is unknown.
-        start = bytes[..start].iter().rposition(|&byte| byte != b'\\')? + 1;
-    }
     let right_edge = right.floor_char_boundary(max);
     let next = right[right_edge..].chars().next().map_or(0, char::len_utf8);
-    Some((&left[start..], &right[..right_edge + next]))
+    (left_edge - adjacent, right_edge + next)
+}
+
+fn bounded_context<'a>(left: &'a str, right: &'a str, max: usize) -> Option<(&'a str, &'a str)> {
+    let (mut start, end) = context_edges(left, right, max);
+    let bytes = left.as_bytes();
+    if start > 0 && bytes[start - 1] == b'\\' && bytes[start] == b'\\' {
+        start = bytes[..start].iter().rposition(|&byte| byte != b'\\')? + 1;
+    }
+    Some((&left[start..], &right[..end]))
 }
 
 fn projected_interval(window: &str, middle: &str, full: &str) -> std::ops::Range<usize> {
