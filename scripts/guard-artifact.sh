@@ -83,6 +83,20 @@ prepare() {
   seal "$helper" "$out" test-helper "$profile" "$recipe"
 }
 bind() {
+  # Callers already bound beside the same helper in DEST (an earlier bind of other executables,
+  # e.g. the GUI after the core) stay, unless this bind names the same role and file again or the
+  # file no longer matches its recorded hash (verify would refuse the manifest).
+  keep_bound_callers() {
+    local dest=$1 sha=$2 fresh=$3 old='[]' file bytes csha role
+    if [[ -f "$dest/guard-bundle.json" && ! -L "$dest/guard-bundle.json" ]]; then
+      while IFS=$'\t' read -r role file bytes csha; do
+        [[ "$file" != */* && -n "$file" && -f "$dest/$file" && ! -L "$dest/$file" ]] || continue
+        [[ "$(hash "$dest/$file")" == "$csha" && "$(size "$dest/$file")" == "$bytes" ]] || continue
+        old=$(jq -c --arg role "$role" --arg file "$file" --argjson size "$bytes" --arg sha "$csha" '. + [{role:$role,file:$file,size_bytes:$size,sha256:$sha}]' <<<"$old")
+      done < <(jq -r --arg sha "$sha" 'select(.purpose == "development" and .helper.sha256 == $sha) | .callers[] | [.role,.file,.size_bytes,.sha256] | @tsv' "$dest/guard-bundle.json" 2>/dev/null || true)
+    fi
+    jq -cn --argjson fresh "$fresh" --argjson old "$old" '$fresh + [$old[] | . as $o | select($fresh | any(.role == $o.role and .file == $o.file) | not)]'
+  }
   local bundle='' metadata=''
   while [[ $# -gt 0 ]]; do case "$1" in --bundle) bundle=$2; shift 2;; --build-metadata) metadata=$2; shift 2;; *) die "unknown bind argument $1";; esac; done
   [[ -f "$bundle" ]] || bundle="$bundle/guard-bundle.json"
@@ -93,7 +107,7 @@ bind() {
   jq -rs '[.[] | if has("rust-build-meta") then
       .["rust-build-meta"] as $meta | $meta["non-test-binaries"] | to_entries[] | .value[] | select(.kind == "bin-exe") | {name:.name,path:(if (.path|startswith("/")) then .path else $meta["target-directory"] + "/" + .path end)}
     else select(.reason == "compiler-artifact" and .executable != null and (.target.kind | index("bin")) and .profile.test == false) | {name:.target.name,path:.executable} end]
-    | map(select(.name == "evorch-offline" or .name == "evorch-core")) | unique_by(.path) | .[] | [.name,.path] | @tsv' "$metadata" >"$paths"
+    | map(select(.name == "evorch-offline" or .name == "evorch-core" or .name == "evorch-gui")) | unique_by(.path) | .[] | [.name,.path] | @tsv' "$metadata" >"$paths"
   while IFS=$'\t' read -r name p; do
     [[ -n "$p" ]] || continue
     p=$(realpath "$p"); regular "$p"; dest=$(dirname "$p"); rel=".evorch-guard/$sha/evorch-process-guard"
@@ -101,11 +115,12 @@ bind() {
     [[ ! -L "$dest/.evorch-guard" && ! -L "$dest/.evorch-guard/$sha" ]] || die 'symlink helper directory'
     if [[ ! -f "$dest/$rel" ]]; then install -m 0555 "$helper" "$dest/$rel"; fi
     [[ "$(hash "$dest/$rel")" == "$sha" ]] || die 'immutable development helper mismatch'
-    case "$name" in evorch-offline) role=offline;;evorch-core) role=core;; esac
+    case "$name" in evorch-offline) role=offline;;evorch-core) role=core;;evorch-gui) role=gui;; esac
     jq -cn --arg dir "$dest" --arg role "$role" --arg file "$(basename "$p")" --arg sha "$(hash "$p")" --argjson size "$(size "$p")" '{dir:$dir,caller:{role:$role,file:$file,size_bytes:$size,sha256:$sha}}' >>"$grouped"
   done <"$paths"
   while IFS= read -r dest; do
     callers=$(jq -sc --arg dir "$dest" 'map(select(.dir==$dir)|.caller)' "$grouped")
+    callers=$(keep_bound_callers "$dest" "$sha" "$callers")
     tmp=$(mktemp "$dest/.guard-bundle.XXXXXX")
     jq --arg rel ".evorch-guard/$sha/evorch-process-guard" --argjson callers "$callers" '.purpose="development" | .helper.file=$rel | .helper.build_args=(if .helper.profile == "release" then ["build","--locked","--release","-p","process-guard","--bin","evorch-process-guard"] else ["build","--locked","-p","process-guard","--bin","evorch-process-guard"] end) | .callers=$callers' "$bundle" >"$tmp"
     chmod 0444 "$tmp"; mv -f "$tmp" "$dest/guard-bundle.json"; verify "$dest/guard-bundle.json"

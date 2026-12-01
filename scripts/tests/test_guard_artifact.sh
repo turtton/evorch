@@ -61,6 +61,17 @@ jq -e '.purpose=="development" and .callers[0].role=="core"
 jq -cn --arg app "$app" '{reason:"compiler-artifact",target:{name:"evorch-core",kind:["bin"]},profile:{test:false},executable:$app}' >"$work/compiler.json"
 "$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/compiler.json"
 "$repo/scripts/guard-artifact.sh" verify "$manifest"
+# The real GUI is a caller too (role gui), and binding it later into the same directory keeps the
+# callers bound before (and a later bind of only the core keeps the GUI).
+gui_app="$work/fixture/target/debug/evorch-gui"
+cp "$helper" "$gui_app"
+jq -cn --arg app "$gui_app" '{reason:"compiler-artifact",target:{name:"evorch-gui",kind:["bin"]},profile:{test:false},executable:$app}' >"$work/compiler-gui.json"
+"$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/compiler-gui.json"
+"$repo/scripts/guard-artifact.sh" verify "$manifest"
+jq -e '[.callers[] | [.role,.file]] | sort == [["core","evorch-core"],["gui","evorch-gui"]]' "$manifest" >/dev/null
+"$repo/scripts/guard-artifact.sh" bind-callers --bundle "$bundle" --build-metadata "$work/compiler.json"
+"$repo/scripts/guard-artifact.sh" verify "$manifest"
+jq -e '[.callers[] | [.role,.file]] | sort == [["core","evorch-core"],["gui","evorch-gui"]]' "$manifest" >/dev/null
 # CI binds against the sealed product's distribution bundle, whose recipe names
 # the application packages. The development bundle is a different purpose with
 # the process-guard-only recipe, so binding must rewrite the recipe too.

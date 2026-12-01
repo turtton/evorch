@@ -30,7 +30,11 @@
 #      targets, so neither gui nor evorch may depend on them in any kind. The
 #      client-side crates workbench-client, workbench-protocol, core-instance
 #      and core-launcher are the intended way to reach the core and need no
-#      entry. An entry whose dependency is gone is reported as stale
+#      entry. For gui alone (never evorch) two more crates need no entry: the
+#      CEF-free renderer-ipc, and process-guard, which only a normal dependency
+#      declared for cfg(target_os = "linux") may reach (the owner of the GUI's
+#      local preview helper; a relay to it is refused), and neither reaches
+#      another workspace crate. An entry whose dependency is gone is reported as stale
 #      (a warning; a failure when WORKBENCH_BOUNDARY_STALE_ALLOWLIST=fail).
 #      The walk from gui and evorch through crates outside the workspace is
 #      checked too: such a relay must not reach a workspace crate that the
@@ -121,6 +125,12 @@ RATCHET_CRATES="gui evorch"
 # workbench-client and workbench-protocol) are client-side crates added by PR 04;
 # listing them here keeps the ratchet independent of which PR merges first.
 RATCHET_FREE_TARGETS="workbench-client workbench-protocol core-instance core-launcher test-socket-dir"
+# Free for gui only (never evorch): the CEF-free renderer IPC client, and the process guard that
+# owns the GUI's local preview helper, which only a normal dependency declared for Linux may reach.
+# Neither reaches another workspace crate (checked below). The allowlist stays empty.
+GUI_ONLY_FREE_TARGETS="renderer-ipc"
+GUI_LINUX_ONLY_TARGET=process-guard
+GUI_LINUX_ONLY_CFG='cfg(target_os = "linux")'
 # The one workspace crate the client crates may use as a dev-dependency (rule 8).
 TEST_LEAF=test-socket-dir
 STALE_ALLOWLIST="${WORKBENCH_BOUNDARY_STALE_ALLOWLIST:-warn}"
@@ -387,10 +397,19 @@ ratchet_violations() {
     { seen[$1, $2, $3] = 1; print "A\t" $1 "\t" $2 "\t" $3 "\t" $4 }' "$ALLOWLIST" > "$work/allow.raw"
   grep -v '^A' "$work/allow.raw" || true
   grep '^A' "$work/allow.raw" > "$work/allow.tsv" || true
-  awk -F'\t' -v crates=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " -v file="$ALLOWLIST" -v stale_file="$work/stale.txt" '
+  awk -F'\t' -v crates=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " -v gui_free=" $GUI_ONLY_FREE_TARGETS " -v linux_only="$GUI_LINUX_ONLY_TARGET" -v linux_cfg="$GUI_LINUX_ONLY_CFG" -v file="$ALLOWLIST" -v stale_file="$work/stale.txt" '
+    # The note holds the JSON-encoded target, so the escapes of the quotes are removed first.
+    function permitted(from, to, kind, note,    want, n) {
+      if (index(free, " " to " ")) return 1
+      if (from != "gui") return 0
+      if (index(gui_free, " " to " ")) return 1
+      if (to != linux_only || kind != "normal") return 0
+      want = "target \"" linux_cfg "\""; n = note; gsub(/\\/, "", n)
+      return length(n) >= length(want) && substr(n, length(n) - length(want) + 1) == want
+    }
     FILENAME ~ /allow\.tsv$/ { allow[$2, $3, $4] = $5; next }
     $1 == "W" { ws[$2] = 1; next }
-    $1 == "E" && ($3 in ws) && index(crates, " " $2 " ") && !index(free, " " $3 " ") {
+    $1 == "E" && ($3 in ws) && index(crates, " " $2 " ") && !permitted($2, $3, $4, $5) {
       key = $2 SUBSEP $3 SUBSEP $4
       present[key] = 1
       if ($5 ~ /^declared/) notes[key] = notes[key] ((key in noted) ? " | " : "") $5
@@ -432,7 +451,7 @@ fi
 # crates are checked by their own closure rules and an allowlisted dependency
 # is the ratchet's to remove. Dev edges count only at the root.
 relay_violations() {
-  awk -F'\t' -v roots=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " '
+  awk -F'\t' -v roots=" $RATCHET_CRATES " -v free=" $RATCHET_FREE_TARGETS " -v gui_free=" $GUI_ONLY_FREE_TARGETS " '
     $1 == "W" { ws[$2] = 1 }
     $1 == "E" { n++; from[n] = $2; to[n] = $3; kind[n] = $4; note[n] = $5; out[$2] = out[$2] " " n }
     END {
@@ -448,7 +467,7 @@ relay_violations() {
             if (kind[i] == "dev" && node != root) continue
             t = to[i]
             if (t in ws) {
-              if (node == root || index(free, " " t " ") || (t in reported)) continue
+              if (node == root || index(free, " " t " ") || (root == "gui" && index(gui_free, " " t " ")) || (t in reported)) continue
               reported[t] = 1
               path = " -> " t " [" kind[i] "; " note[i] "]"; cur = node
               while (cur != root) {
@@ -604,6 +623,13 @@ fi
 if has_member core-launcher; then
   closure_violations core-launcher "core-instance $CLIENT $PROTOCOL $TEST_LEAF" >> "$violations"
 fi
+# The two crates the GUI alone may use (rule 7) reach no workspace crate, so the edge from the GUI
+# cannot carry a core, CEF or host crate with it.
+for crate in $GUI_ONLY_FREE_TARGETS $GUI_LINUX_ONLY_TARGET; do
+  if has_member "$crate"; then
+    closure_violations "$crate" "" >> "$violations"
+  fi
+done
 
 # Rule 8. The leaf is checked once the crate exists in the workspace.
 test_leaf_violations() {
