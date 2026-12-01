@@ -328,11 +328,12 @@ fn an_evaluation_with_regression_samples_keeps_its_overview_beside_approve() {
 }
 
 // Given: thr-1 in a 1024×768 and a 1440×900 window, waiting on an eval_start approval whose
-//        candidate changes three roles that each fall back to a second model
+//        candidate changes three roles that each fall back to a second model, and a fourth
+//        that keeps its first model and changes only its fallback
 // When: its whole input has been read
 // Then: the cost, the target sample, each role's line and Approve are in sight together, and
-//       each line is drawn uncut with both first models, its fallback counts dropped first
-//       where the row is too narrow for them
+//       each line is drawn uncut with both first models, its fallbacks dropped first, then
+//       their counts, where the row is too narrow for them
 #[test]
 fn roles_with_fallbacks_keep_both_first_models_beside_approve() {
     let mut overview: serde_json::Value = serde_json::from_str(OVERVIEW).unwrap();
@@ -343,6 +344,8 @@ fn roles_with_fallbacks_keep_both_first_models_beside_approve() {
          "candidate": ["codex/gpt-5.3-codex", "claude/claude-sonnet-5-5"]},
         {"role": "roles.planner", "baseline": ["codex/gpt-5.2", "claude/claude-sonnet-5-5"],
          "candidate": ["claude/claude-opus-5", "codex/gpt-5.3-codex"]},
+        {"role": "reviewer", "baseline": ["codex/gpt-5.3-codex", "claude/claude-sonnet-5-5"],
+         "candidate": ["codex/gpt-5.3-codex", "codex/gpt-5.2"]},
     ]);
     for size in SIZES {
         let mut screen = waiting_on(start_input_with(SUMMARY, overview.clone()), size);
@@ -373,6 +376,16 @@ fn roles_with_fallbacks_keep_both_first_models_beside_approve() {
             );
             assert_in_sight(&screen, &[&line]);
         }
+        let primary = "codex/gpt-5.3-codex";
+        let line = drawn_uncut(
+            &screen,
+            &[
+                format!("reviewer: {primary}, claude/claude-sonnet-5-5 → {primary}, codex/gpt-5.2"),
+                format!("reviewer: {primary} (+1) → {primary} (+1)"),
+                format!("reviewer: {primary} → {primary}"),
+            ],
+        );
+        assert_in_sight(&screen, &[&line]);
         if size.0 < 1440.0 {
             screen.capture("eval-start-approval-fallbacks");
         }

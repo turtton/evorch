@@ -145,20 +145,19 @@ fn side(list: &[String]) -> String {
     }
 }
 
-/// A role's change in one line, the longest first. Both sides keep their first
-/// model, with how many follow and then without; when the first models are the
-/// same, the difference is in the rest, so all are named.
+/// A role's change in one line, the longest first: both sides' first models with
+/// how many follow, then without. When the first models are the same the
+/// difference is in the rest, so every model is named first.
 fn role_lines(role: &ChangedRole) -> Vec<String> {
     let line =
         |baseline: String, candidate: String| format!("{}: {baseline} → {candidate}", role.role);
-    if role.baseline.first() == role.candidate.first() {
-        return vec![line(models(&role.baseline), models(&role.candidate))];
-    }
     let first = |list: &[String]| list.first().cloned().unwrap_or_else(|| "-".into());
-    let mut lines = vec![
-        line(side(&role.baseline), side(&role.candidate)),
-        line(first(&role.baseline), first(&role.candidate)),
-    ];
+    let mut lines = Vec::new();
+    if role.baseline.first() == role.candidate.first() {
+        lines.push(line(models(&role.baseline), models(&role.candidate)));
+    }
+    lines.push(line(side(&role.baseline), side(&role.candidate)));
+    lines.push(line(first(&role.baseline), first(&role.candidate)));
     lines.dedup();
     lines
 }
@@ -456,8 +455,8 @@ mod tests {
 
     // Given: role changes with one model a side, with fallbacks, and with fallbacks only
     // When: said in one line
-    // Then: each side keeps its first model, with the count of the rest and then without;
-    //       when the first models are the same, every model is named so the difference shows
+    // Then: the ways run from longest to shortest: every model when the first models are
+    //       the same, then each side's first model with the count of the rest, then without
     #[test]
     fn a_role_change_keeps_both_sides_in_one_line() {
         for (change, lines) in [
@@ -468,7 +467,11 @@ mod tests {
             ),
             (
                 role(&["a/x", "c/z"], &["a/x", "d/w"]),
-                vec!["worker: a/x, c/z → a/x, d/w"],
+                vec![
+                    "worker: a/x, c/z → a/x, d/w",
+                    "worker: a/x (+1) → a/x (+1)",
+                    "worker: a/x → a/x",
+                ],
             ),
             (role(&[], &["b/y"]), vec!["worker: - → b/y"]),
         ] {
