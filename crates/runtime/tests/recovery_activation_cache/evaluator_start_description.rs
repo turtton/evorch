@@ -1,8 +1,9 @@
 //! The Evaluator's `eval_start` description no longer says the user must approve a launch.
-//! A conversation sent under the previous description resumes on a build whose catalog
-//! differs only in that text: one tools-only, one-request cache boundary on the Evaluator
-//! path. The real Evaluator tools supply the new description; only catalog selection of the
-//! predecessor is emulated, as for the other catalog changes in this suite.
+//! A conversation that already ran a read-only tool under the previous description resumes on
+//! a build whose catalog differs only in that text, and whose instruction catalog differs too:
+//! one tools-only, one-request cache boundary on the Evaluator path. The real Evaluator tools
+//! supply the new description; only catalog selection of the predecessor is emulated, as for
+//! the other catalog changes in this suite.
 use super::*;
 use eval::evaluator::{EvaluatorContext, EvaluatorHost};
 use providers::ToolSpec;
@@ -62,7 +63,8 @@ async fn non_handoff(wire: Wire) {
     let h = harness_with_wire(
         wire,
         vec![
-            text_response("first"),
+            read_response(0),
+            text_response("saved"),
             text_response("resumed"),
             text_response("reuse"),
         ],
@@ -124,14 +126,15 @@ async fn non_handoff(wire: Wire) {
     old.wait(run).await.unwrap();
     super::super::plan_cache::age_record(&config, run);
 
-    let (new, _, mut receiver) = process_with_tools_and_catalog(
+    let (new, _, mut receiver) = process_with_prompts(
         &h,
         &current,
         &storage,
         &config,
         Arc::new(BulkRead),
-        tools,
+        tools.clone(),
         None,
+        successor_prompts(),
     );
     new.resume_chat(
         run,
@@ -160,17 +163,29 @@ async fn non_handoff(wire: Wire) {
         .filter(|request| request.path == wire.path())
         .map(|request| request.body)
         .collect::<Vec<_>>();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
+    let (sent, before, after, reuse) = (&requests[0], &requests[1], &requests[2], &requests[3]);
 
-    // Only the eval_start definition differs, and it carries the text of each build.
-    let (before, after) = (&requests[0], &requests[1]);
+    // The previous build's request carried the read-only result; it is in the sent prefix.
+    assert!(
+        before.to_string().contains("result-0: 日本語とASCII"),
+        "the first request after the tool call carries its result"
+    );
+    assert_ne!(sent["input"], before["input"]);
+
+    // Only the description of eval_start differs, and each side carries its build's text:
+    // the previous one written out above, the new one the production tool declares.
+    let production = tools
+        .iter()
+        .find(|tool| tool.name() == TOOL)
+        .unwrap()
+        .description();
     assert_eq!(
         description(definition(before, TOOL)),
         PREDECESSOR_DESCRIPTION
     );
-    let sent = description(definition(after, TOOL));
-    assert_ne!(sent, PREDECESSOR_DESCRIPTION);
-    assert!(!sent.contains("must approve"), "{sent}");
+    assert_eq!(description(definition(after, TOOL)), production);
+    assert_ne!(production, PREDECESSOR_DESCRIPTION);
     let mut expected_tools = before["tools"].clone();
     let at = expected_tools
         .as_array()
@@ -178,13 +193,20 @@ async fn non_handoff(wire: Wire) {
         .iter()
         .position(|tool| tool["name"] == TOOL || tool["function"]["name"] == TOOL)
         .unwrap();
-    expected_tools[at] = definition(after, TOOL).clone();
+    let entry = &mut expected_tools[at];
+    let text = if entry["description"].is_string() {
+        &mut entry["description"]
+    } else {
+        &mut entry["function"]["description"]
+    };
+    *text = Value::String(production.to_owned());
     assert_eq!(
         after["tools"], expected_tools,
-        "only the eval_start definition changes"
+        "only the eval_start description changes"
     );
 
-    // Sent history, instructions, settings and affinity are unchanged across the boundary.
+    // Sent history (with its ToolResult) is an unchanged prefix, and the instructions of the
+    // build that sent it stay although the successor's catalog says otherwise.
     let (old_input, new_input) = (
         before["input"].as_array().unwrap(),
         after["input"].as_array().unwrap(),
@@ -193,10 +215,21 @@ async fn non_handoff(wire: Wire) {
         old_input.len() < new_input.len() && &new_input[..old_input.len()] == old_input.as_slice(),
         "the catalog change must not rewrite sent history"
     );
-    assert_eq!(
-        after["prompt_cache_key"], before["prompt_cache_key"],
-        "the tools-only boundary preserves cache affinity"
-    );
+    for request in &requests {
+        let wire_text = request.to_string();
+        assert!(wire_text.contains(CONTRACT_BASELINE), "{wire_text}");
+        assert!(
+            !wire_text.contains(SUCCESSOR_BASELINE),
+            "a resumed run regenerated its instructions"
+        );
+    }
+
+    // Affinity is a real key and the same one before and after the boundary.
+    let key = after["prompt_cache_key"].as_str().unwrap_or_default();
+    assert!(!key.is_empty(), "the request carries no prompt_cache_key");
+    for request in &requests {
+        assert_eq!(request["prompt_cache_key"], after["prompt_cache_key"]);
+    }
     let stable = |request: &Value| {
         let mut object = request.as_object().unwrap().clone();
         object.remove("tools");
@@ -206,18 +239,19 @@ async fn non_handoff(wire: Wire) {
     assert_eq!(stable(before), stable(after));
 
     // The next turn reuses the new prefix.
-    assert_eq!(requests[2]["tools"], after["tools"]);
-    assert_append_only(wire.protocol(), after, &requests[2]).unwrap();
-    assert_eq!(requests[2]["prompt_cache_key"], after["prompt_cache_key"]);
+    assert_eq!(reuse["tools"], after["tools"]);
+    assert_append_only(wire.protocol(), after, reuse).unwrap();
+    assert_append_only(wire.protocol(), sent, before).unwrap();
 
-    // The input-derived cache agrees: the changed tools make the boundary request cold,
-    // and the following request reads the whole previous one.
+    // The input-derived cache agrees: only the boundary request is cold, and the next one
+    // reads the whole previous request.
     let usage = completed_requests(&events, run);
     assert_eq!(usage.len(), requests.len());
+    assert_eq!(usage[1].1, usage[0].0, "the old build reuses its prefix");
     assert!(
-        usage[1].1 < usage[0].0,
+        usage[2].1 < usage[1].0,
         "the changed catalog is a one-request cold boundary"
     );
-    assert_eq!(usage[2].1, usage[1].0);
+    assert_eq!(usage[3].1, usage[2].0);
     assert_eq!(h.mock.remaining_scripts(), 0);
 }
