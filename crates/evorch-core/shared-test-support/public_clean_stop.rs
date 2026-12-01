@@ -97,16 +97,20 @@ pub(super) fn measure_empty_cycles(artifact: &ProductArtifact) {
             .iter()
             .map(|s| ms([s.fresh_ready, s.fresh_exit, s.warm_ready, s.warm_exit][index]))
             .collect::<Vec<_>>();
-        values.sort_by(f64::total_cmp);
-        println!(
-            "{label},n={},p50_ms={:.3},p95_ms={:.3},p99_ms={:.3},max_ms={:.3}",
-            values.len(),
-            quantile(&values, 0.50),
-            quantile(&values, 0.95),
-            quantile(&values, 0.99),
-            values.last().unwrap(),
-        );
+        report_timing(label, &mut values);
     }
+}
+
+pub(super) fn report_timing(label: &str, values: &mut [f64]) {
+    values.sort_by(f64::total_cmp);
+    println!(
+        "{label},n={},p50_ms={:.3},p95_ms={:.3},p99_ms={:.3},max_ms={:.3}",
+        values.len(),
+        quantile(values, 0.50),
+        quantile(values, 0.95),
+        quantile(values, 0.99),
+        values.last().unwrap(),
+    );
 }
 
 pub(super) fn core_log(env: &IsolatedEnv, pid: i32) -> String {

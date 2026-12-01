@@ -139,7 +139,16 @@ pub(super) fn drive(artifact: &ProductArtifact) {
         until_waiting(&desktop, &mut events, fresh.run.as_str()).await;
     });
     assert!(!marker.exists());
-    assert_eq!(provider.chat_requests().len(), 3);
+    let requests = provider.chat_requests();
+    assert_eq!(requests.len(), 3);
+    let original_outputs = requests[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool" && message["tool_call_id"] == "approval-before")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(original_outputs, [tools::result::BEFORE_EFFECT]);
     assert!(new.process.signal(Signal::TERM));
     observe_exit(new);
 }

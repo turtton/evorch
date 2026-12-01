@@ -16,7 +16,14 @@ pub(super) fn drive(artifact: &ProductArtifact) {
     let call = "plan-before-cut";
     let provider = StreamingMockOpenAi::spawn_with_prompt_cache_models(
         vec![
-            ScriptedResponse::tool_call("resp_plan", model, 0, call, "plan_read", ["{}"]),
+            ScriptedResponse::tool_call(
+                "resp_plan",
+                model,
+                0,
+                call,
+                "plan_read",
+                [r#"{"view":"tree"}"#],
+            ),
             ScriptedResponse::text_stream("resp_before", model, ["Before restart."]),
             ScriptedResponse::text_stream("resp_first", model, ["First after restart."]),
             ScriptedResponse::text_stream("resp_next", model, ["Next turn."]),
@@ -90,6 +97,10 @@ pub(super) fn drive(artifact: &ProductArtifact) {
 
     let requests = requests();
     assert_eq!(requests.len(), 4, "{requests:?}");
+    let offered = requests[0].body["tools"].as_array().unwrap();
+    for name in ["plan_read", "plan_update"] {
+        assert!(offered.iter().any(|tool| tool["name"] == name), "{name}");
+    }
     let affinity = requests[0].body["prompt_cache_key"]
         .as_str()
         .filter(|key| !key.is_empty())
@@ -108,7 +119,10 @@ pub(super) fn drive(artifact: &ProductArtifact) {
         assert_eq!(items.len(), 1, "{items:?}");
         items[0]
     };
-    assert!(!result(1)["output"].as_str().unwrap().is_empty());
+    let empty_plan: serde_json::Value =
+        serde_json::from_str(result(1)["output"].as_str().unwrap()).unwrap();
+    assert_eq!(empty_plan["revision"], 0);
+    assert_eq!(empty_plan["nodes"], serde_json::json!([]));
     assert_eq!(result(1), result(2));
     assert_eq!(result(2), result(3));
     let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db")).unwrap();

@@ -131,6 +131,33 @@ fn measure_empty_core_cold_cycles() {
 }
 
 #[test]
+#[ignore = "measurement only: serial lane and shell clean-stop cycles"]
+fn measure_clean_lane_cycles() {
+    public_restart_lanes::measure(
+        &ProductArtifact::require_for_measurement(),
+        public_restart_lanes::Exit::Cold,
+    );
+}
+
+#[test]
+#[ignore = "measurement only: serial lane and held shell interrupted-stop cycles"]
+fn measure_interrupted_lane_cycles() {
+    public_restart_lanes::measure(
+        &ProductArtifact::require_for_measurement(),
+        public_restart_lanes::Exit::ColdInterrupt,
+    );
+}
+
+#[test]
+#[ignore = "measurement only: serial lane and shell planned-exec cycles"]
+fn measure_planned_lane_cycles() {
+    public_restart_lanes::measure(
+        &ProductArtifact::require_for_measurement(),
+        public_restart_lanes::Exit::Planned,
+    );
+}
+
+#[test]
 fn a_restart_asked_during_a_turn_preserves_the_sent_prefix_and_settings() {
     check(public_restart_product::drive_with(
         &ProductArtifact::require(),

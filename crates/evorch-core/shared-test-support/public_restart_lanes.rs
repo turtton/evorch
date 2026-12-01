@@ -16,6 +16,7 @@ use product_exec::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 use workbench_client::{
     WorkbenchClient,
     restart::{
@@ -194,15 +195,67 @@ pub(super) enum Exit {
 }
 
 pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
-    drive_exit(artifact, with_shell, Exit::Planned);
+    drive_exit(artifact, with_shell, Exit::Planned, None);
 }
 
 pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
     assert!(exit != Exit::Planned);
-    drive_exit(artifact, true, exit);
+    drive_exit(artifact, true, exit, None);
 }
 
-fn drive_exit(artifact: &ProductArtifact, with_shell: bool, exit: Exit) {
+type Timings = BTreeMap<&'static str, Vec<f64>>;
+
+pub(super) fn measure(artifact: &ProductArtifact, exit: Exit) {
+    let mut measurements = Timings::new();
+    for _ in 0..20 {
+        drive_exit(artifact, true, exit, Some(&mut measurements));
+    }
+    for (stage, mut values) in measurements {
+        super::public_clean_stop::report_timing(stage, &mut values);
+    }
+}
+
+fn record_cold_timing(
+    env: &IsolatedEnv,
+    pid: i32,
+    timings: &mut Timings,
+    exit_ms: f64,
+    ready_ms: f64,
+) {
+    let log = super::public_clean_stop::core_log(env, pid);
+    let stage = |name: &str| -> f64 {
+        let field = format!("stage=\"{name}\" elapsed_ms=");
+        log.lines()
+            .find_map(|line| line.split_once(&field))
+            .unwrap_or_else(|| panic!("missing {name} boundary: {log}"))
+            .1
+            .parse()
+            .unwrap()
+    };
+    let interrupt = stage("interrupt");
+    let reap = stage("reap");
+    let storage = stage("storage");
+    let sealed = stage("sealed");
+    for (name, ms) in [
+        ("lane_accept_to_interrupt", interrupt),
+        ("lane_interrupt_to_reap", reap - interrupt),
+        ("lane_reap_to_storage", storage - reap),
+        ("lane_storage_to_sealed", sealed - storage),
+        ("lane_interrupt_to_sealed", sealed - interrupt),
+        ("lane_ingress_plus_exit_tail", (exit_ms - sealed).max(0.0)),
+        ("lane_signal_to_waitpid", exit_ms),
+        ("lane_successor_to_ready", ready_ms),
+    ] {
+        timings.entry(name).or_default().push(ms);
+    }
+}
+
+fn drive_exit(
+    artifact: &ProductArtifact,
+    with_shell: bool,
+    exit: Exit,
+    timings: Option<&mut Timings>,
+) {
     let cold = exit != Exit::Planned;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -281,7 +334,7 @@ fn drive_exit(artifact: &ProductArtifact, with_shell: bool, exit: Exit) {
     let mut product = ProductLaunch::new(artifact, &env).start().unwrap();
     let ready = product.wait_ready_event().unwrap();
     let pid = product.pid();
-    let (root, lane_record, child, old_epoch, connections) = rt.block_on(async {
+    let (root, lane_record, child, old_epoch, stop_sent, connections) = rt.block_on(async {
         let desktop = connect(&ready.socket, "lane-desktop", LocalSurface::Desktop).await;
         let root = desktop
             .command(chat("open-lane", "start the lane"))
@@ -329,6 +382,7 @@ fn drive_exit(artifact: &ProductArtifact, with_shell: bool, exit: Exit) {
         let cli = connect(&ready.socket, "lane-cli", LocalSurface::Cli).await;
         let admin = RestartAdmin::new(&cli);
         let old_epoch = cli.server_hello().instance_epoch;
+        let stop_sent = Instant::now();
         if cold {
             assert!(product.process.signal(rustix::process::Signal::TERM));
         } else {
@@ -394,10 +448,17 @@ fn drive_exit(artifact: &ProductArtifact, with_shell: bool, exit: Exit) {
                 shell::release(&env);
             }
         }
-        (root, lane, child, old_epoch, (desktop, cli, events))
+        (
+            root,
+            lane,
+            child,
+            old_epoch,
+            stop_sent,
+            (desktop, cli, events),
+        )
     });
     let (product, successor) = if cold {
-        super::public_clean_stop::observe_exit(product);
+        let exited = super::public_clean_stop::observe_exit(product);
         drop(connections);
         if matches!(exit, Exit::ColdInterrupt | Exit::ColdDeadline) {
             let log = super::public_clean_stop::core_log(&env, pid);
@@ -409,6 +470,16 @@ fn drive_exit(artifact: &ProductArtifact, with_shell: bool, exit: Exit) {
             assert!(log.contains(&format!("trigger=\"{trigger}\"")), "{log}");
         }
         let (product, ready) = super::public_clean_stop::boot(artifact, &env);
+        if let Some(timings) = timings {
+            use product_exec::measure::ms;
+            record_cold_timing(
+                &env,
+                pid,
+                timings,
+                ms(exited.duration_since(stop_sent)),
+                ms(ready.at.duration_since(product.started)),
+            );
+        }
         assert_ne!(product.pid(), pid);
         if matches!(exit, Exit::ColdInterrupt | Exit::ColdDeadline) {
             let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db"))
@@ -447,6 +518,14 @@ fn drive_exit(artifact: &ProductArtifact, with_shell: bool, exit: Exit) {
         let successor = product
             .wait_ready_event()
             .unwrap_or_else(|e| panic!("successor Ready: {e:?}\n{}", product.process.stderr()));
+        if let Some(timings) = timings {
+            timings
+                .entry("lane_planned_request_to_ready")
+                .or_default()
+                .push(product_exec::measure::ms(
+                    successor.at.duration_since(stop_sent),
+                ));
+        }
         drop(connections);
         assert_eq!(product.pid(), pid);
         (product, successor)
