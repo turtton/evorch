@@ -2,7 +2,8 @@
 #![cfg(target_os = "linux")]
 use sandbox::{
     ChildKind, SpawnLedger,
-    owned::{OwnedPtyChild, OwnedPtyCommand},
+    ledger::ChildStats,
+    owned::{OwnedCommand, OwnedPtyChild, OwnedPtyCommand, OwnedSession},
 };
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -140,6 +141,95 @@ impl Drop for Reaper {
         }
     }
 }
+
+#[test]
+fn guard_loss_at_exec_ok_leaves_an_unconfirmed_launch() {
+    let Ok(case) = std::env::var("OWNED_GUARD_LOSS_CASE") else {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("guard-loss.so");
+        fixture("owned-guard-loss.c", &library, true);
+        for case in ["async", "session", "pty"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "guard_loss_at_exec_ok_leaves_an_unconfirmed_launch",
+                    "--nocapture",
+                ])
+                .env("OWNED_GUARD_LOSS_CASE", case)
+                .env("LD_PRELOAD", &library)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    // The fixture kills only the guard. Adopt and reap the test target even
+    // when the implementation fails an assertion.
+    let _reaper = Reaper::new();
+    let ledger = SpawnLedger::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let shell = std::env::var_os("EVORCH_TEST_SHELL").unwrap_or_else(|| "/bin/sh".into());
+    let args = ["-c", "kill -STOP $$"];
+    let error = {
+        let admission = ledger.admit().unwrap();
+        match case.as_str() {
+            "async" | "session" => {
+                let mut command = OwnedCommand::new(&shell);
+                command.args(args);
+                if case == "async" {
+                    let _runtime = rt.enter();
+                    admission
+                        .spawn_owned(ChildKind::ShellJob, None, &mut command)
+                        .unwrap_err()
+                } else {
+                    OwnedSession::spawn_in(
+                        &admission,
+                        ChildKind::SandboxSession,
+                        None,
+                        &mut command,
+                    )
+                    .unwrap_err()
+                }
+            }
+            "pty" => {
+                let mut command = OwnedPtyCommand::new(&shell);
+                command.args(args);
+                admission
+                    .spawn_owned_pty(ChildKind::ShellJob, None, &command, size())
+                    .unwrap_err()
+            }
+            _ => unreachable!(),
+        }
+    };
+    assert!(
+        sandbox::owned::launch_cleanup_unconfirmed(&error),
+        "{error}"
+    );
+    assert!(ledger.children().is_empty(), "no owner was returned");
+    assert_eq!(
+        ledger.child_stats(),
+        ChildStats {
+            registered: 1,
+            reaped: 0,
+            unconfirmed: 1,
+        }
+    );
+    ledger.close_fence();
+    assert_eq!(
+        rt.block_on(ledger.reap_all_children()).unwrap_err().0.len(),
+        1
+    );
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ControlEnd {
     Eof,

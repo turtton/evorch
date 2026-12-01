@@ -408,11 +408,7 @@ mod client {
                         LaunchProgress::SpawnErrorReported => matches!(joined, Ok(true)),
                         LaunchProgress::Reaped => joined.is_ok(),
                     };
-                    if (startup.control.is_some()
-                        || reap_deadline.is_some()
-                        || startup.before_commit.is_some())
-                        && !confirmed
-                    {
+                    if !confirmed {
                         Err(io::Error::other(LaunchCleanupUnconfirmed))
                     } else {
                         Err(e)
