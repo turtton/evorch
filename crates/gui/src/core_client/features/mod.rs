@@ -950,6 +950,13 @@ impl Features {
         }
     }
 
+    /// The page cards in view in the frame just drawn (empty when none is). True when that
+    /// changed what the Browser feature is to take pictures of.
+    pub fn snapshot_candidates(&mut self, shown: Vec<ArtifactRef>) -> bool {
+        self.browser_mut()
+            .is_some_and(|browser| browser.want_snapshots(shown))
+    }
+
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
         self.features.iter_mut().find_map(|f| f.as_execution_mut())
     }

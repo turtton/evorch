@@ -5,6 +5,7 @@ mod attention;
 pub mod auto_reconnect;
 pub mod branches;
 pub mod cache;
+pub mod card_snapshots;
 mod clean_stop;
 mod composing;
 mod disconnect_log;
@@ -1433,6 +1434,19 @@ impl CoreClientScreen {
             // modal that was just opened reads its snapshot in it.
             ui.ctx().request_repaint();
         }
+        // The page cards in view in this frame, every frame: a frame with none clears what was
+        // wanted, so a card that scrolled away or a tab that went behind is not worked for.
+        let mut shown: Vec<_> = Vec::new();
+        for effect in &effects {
+            if let shell::Effect::SnapshotCandidate(artifact) = effect
+                && !shown.contains(artifact)
+            {
+                shown.push(artifact.clone());
+            }
+        }
+        if shared.features.snapshot_candidates(shown) {
+            ui.ctx().request_repaint();
+        }
         for effect in effects {
             if matches!(effect, shell::Effect::ThemeSettings) {
                 self.theme.open = true;
@@ -1631,6 +1645,7 @@ fn apply_effect(
     {
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
+            shell::Effect::SnapshotCandidate(_) => {}
             shell::Effect::ShellOutput(key) => {
                 let action = Action::ShellOutput {
                     projection: shared.projection,

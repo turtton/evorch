@@ -735,6 +735,11 @@ impl Window {
             .map_or(0, |browser| browser.results_taken())
     }
 
+    /// How many page pictures the conversation's cards hold (taken once, before any Open).
+    pub fn card_pictures(&self) -> usize {
+        self.shared.lock().unwrap().cache.card_snapshots.pictures()
+    }
+
     /// How many previews of the Browser pane have a picture on screen.
     pub fn pictures_shown(&self) -> usize {
         self.shared

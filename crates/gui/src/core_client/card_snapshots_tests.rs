@@ -1,0 +1,117 @@
+use super::*;
+use workbench_protocol::ids::{ProjectId, ThreadId};
+
+fn page(n: u32) -> ArtifactRef {
+    ArtifactRef {
+        project: ProjectId::new("project").unwrap(),
+        thread: ThreadId::new("thread").unwrap(),
+        artifact_id: format!("artifact-{n:032x}"),
+        digest: "a".repeat(64),
+    }
+}
+
+fn image() -> ColorImage {
+    ColorImage::filled([4, 2], egui::Color32::RED)
+}
+
+// Given: sixteen pictures, the oldest two of pages no longer in view
+// When: a seventeenth arrives
+// Then: the oldest page out of view goes, the count stays at the bound, and the new one is kept
+#[test]
+fn the_oldest_picture_out_of_view_makes_room_for_a_new_one() {
+    let board = CardBoard::default();
+    for n in 0..MAX_PICTURES as u32 {
+        assert!(board.ready(&page(n), image(), &[]));
+    }
+    let shown: Vec<_> = (2..MAX_PICTURES as u32).map(page).collect();
+    assert!(board.ready(&page(100), image(), &shown));
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    assert!(!board.known(&page(0)), "the oldest out of view went");
+    assert!(board.known(&page(1)) && board.known(&page(100)));
+}
+
+// Given: sixteen pictures of pages all in view
+// When: another picture arrives
+// Then: it is not kept and its page stays not taken, while the sixteen stay
+#[test]
+fn a_picture_that_would_push_out_a_card_in_view_is_not_kept() {
+    let board = CardBoard::default();
+    let shown: Vec<_> = (0..MAX_PICTURES as u32).map(page).collect();
+    for artifact in &shown {
+        assert!(board.ready(artifact, image(), &shown));
+    }
+    board.making(&page(100));
+    assert!(!board.ready(&page(100), image(), &shown));
+    board.forget(&page(100));
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    assert!(!board.known(&page(100)));
+}
+
+// Given: failures and unavailable marks next to a full set of pictures
+// When: a picture arrives for a page out of view
+// Then: marks hold no pixels and do not count against the pictures
+#[test]
+fn failures_do_not_count_against_the_pictures() {
+    let board = CardBoard::default();
+    for n in 0..64 {
+        board.failed(&page(1000 + n));
+        board.unavailable(&page(2000 + n));
+    }
+    for n in 0..MAX_PICTURES as u32 {
+        assert!(board.ready(&page(n), image(), &[]));
+    }
+    assert_eq!(board.pictures(), MAX_PICTURES);
+    assert!(board.known(&page(1000)) && board.known(&page(2000)));
+}
+
+// Given: a page whose request gave way (making), and another that failed
+// When: both are forgotten
+// Then: only the one in the making goes back to not taken; a failure stays until cleared
+#[test]
+fn a_request_that_gave_way_is_not_a_failure() {
+    let board = CardBoard::default();
+    board.making(&page(1));
+    board.failed(&page(2));
+    board.forget(&page(1));
+    board.forget(&page(2));
+    assert!(!board.known(&page(1)));
+    assert!(board.known(&page(2)));
+    board.clear();
+    assert!(!board.known(&page(2)));
+}
+
+// Given: a picture and a held cut made from a copy of the board
+// When: the picture is drawn
+// Then: it is uploaded once, and the copy shows none (a pictureless cut)
+#[test]
+fn a_picture_is_uploaded_once_and_a_clone_has_none() {
+    let ctx = egui::Context::default();
+    let board = CardBoard::default();
+    assert!(matches!(board.view(&ctx, &page(1)), CardView::NotTaken));
+    board.ready(&page(1), image(), &[]);
+    let first = match board.view(&ctx, &page(1)) {
+        CardView::Picture(texture) => texture.id(),
+        _ => panic!("the picture"),
+    };
+    match board.view(&ctx, &page(1)) {
+        CardView::Picture(texture) => assert_eq!(texture.id(), first),
+        _ => panic!("the picture"),
+    }
+    assert!(matches!(
+        board.clone().view(&ctx, &page(1)),
+        CardView::NotTaken
+    ));
+}
+
+// Given: two pages of one conversation that differ in the digest only
+// When: one has a picture
+// Then: the other does not: a picture belongs to the whole reference
+#[test]
+fn a_picture_belongs_to_the_whole_reference() {
+    let ctx = egui::Context::default();
+    let board = CardBoard::default();
+    let mut other = page(1);
+    other.digest = "b".repeat(64);
+    board.ready(&page(1), image(), &[]);
+    assert!(matches!(board.view(&ctx, &other), CardView::NotTaken));
+}

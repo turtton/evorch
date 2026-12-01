@@ -446,3 +446,37 @@ fn losing_the_helper_fails_the_snapshot_in_progress() {
     );
     owner.shutdown().join().unwrap();
 }
+
+// Given: the real helper (real CEF) and a page with a colour marker
+// When: a card snapshot is taken, then a pane tab is opened
+// Then: the picture carries the marker, nothing of the snapshot is left (no tab, no stream),
+//       and the pane tab opens and streams
+#[test]
+#[ignore = "real CEF: build both renderer binaries and set EVORCH_GUI_TEST_RENDERER"]
+fn cef_snapshot_shows_the_page_and_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, events) = local_owner(dir.path(), cef());
+    let snapshot = owner
+        .open_snapshot(SCOPE, b"<body style='background:#369'>".to_vec())
+        .unwrap();
+    let png = match snapshot_result(&snapshot, &events).unwrap() {
+        ActionResult::Capture(png) => png,
+        _ => panic!("a PNG"),
+    };
+    let picture = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!((picture.width(), picture.height()), (960, 540));
+    assert_eq!(picture.get_pixel(480, 270).0, [0x33, 0x66, 0x99, 0xff]);
+    assert_eq!(tab_count(&owner), 0);
+    drop(snapshot);
+
+    let pane = owner
+        .open(SCOPE, page(b"<body style='background:#963'>"))
+        .ok()
+        .unwrap();
+    ready(&pane, &events);
+    pane.set_visible(true);
+    let frame = next(&events, || pane.take_frame());
+    let at = frame.bgra.len() / 2;
+    assert_eq!(&frame.bgra[at..at + 4], &[0x33, 0x66, 0x99, 0xff]);
+    owner.shutdown().join().unwrap();
+}

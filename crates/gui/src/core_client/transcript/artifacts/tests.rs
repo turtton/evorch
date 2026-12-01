@@ -247,3 +247,226 @@ fn the_fingerprint_follows_what_changes_the_height_of_a_card() {
     );
     assert_eq!(hashed(&one), hashed(&one.clone()));
 }
+
+fn reference(id: u8) -> ArtifactRef {
+    ArtifactRef {
+        project: ProjectId::new("p-1").unwrap(),
+        thread: ThreadId::new("thr").unwrap(),
+        artifact_id: format!("artifact-{id:032x}"),
+        digest: format!("{id:064x}"),
+    }
+}
+
+fn candidates(state: &mut State) -> Vec<ArtifactRef> {
+    std::mem::take(&mut state.effects)
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::SnapshotCandidate(artifact) => Some(artifact),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A conversation of `count` cards, each presenting one page (`artifact-{n}`), in a window
+/// too small to show them all.
+fn long_conversation(count: u8, read_only: bool) -> Harness<'static, State> {
+    long_conversation_logged(count, read_only, std::rc::Rc::default())
+}
+
+/// As [`long_conversation`], and `log` gets the number of candidates each pass left in the
+/// effects (a pass that is only measured must leave none).
+fn long_conversation_logged(
+    count: u8,
+    read_only: bool,
+    log: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+) -> Harness<'static, State> {
+    let rows = (1..=count)
+        .map(|n| {
+            card(
+                "r",
+                u64::from(n),
+                "thr",
+                serde_json::json!([artifact(n, &format!("Page {n}"), "text/html", None)]),
+            )
+        })
+        .collect();
+    let state = State {
+        cache: cache(rows, &[("thr", "p-1")]),
+        requested: BTreeSet::new(),
+        effects: Vec::new(),
+    };
+    Harness::builder()
+        .with_size(egui::vec2(480.0, 360.0))
+        .build_ui_state(
+            move |ui, state: &mut State| {
+                let thread = ThreadId::new("thr").unwrap();
+                super::super::render_transcript(
+                    ui,
+                    &mut state.requested,
+                    TranscriptView {
+                        cache: &state.cache,
+                        scope: Scope::Thread(&thread),
+                        base: None,
+                        chips: None,
+                        branch: None,
+                        find: None,
+                    },
+                    |_| {},
+                    |_, _| {},
+                    &mut state.effects,
+                    read_only,
+                );
+                log.borrow_mut().push(
+                    state
+                        .effects
+                        .iter()
+                        .filter(|effect| matches!(effect, Effect::SnapshotCandidate(_)))
+                        .count(),
+                );
+            },
+            state,
+        )
+}
+
+// Given: a card of two pages and an image, a picture in each state the first page can have
+// Then: the rows below the first page's frame sit where they sat, whatever the frame shows,
+//       and only the pages get a frame
+#[test]
+fn a_page_row_keeps_one_frame_height_in_every_state() {
+    let row = card(
+        "r",
+        1,
+        "thr",
+        serde_json::json!([
+            artifact(1, "First", "text/html", None),
+            artifact(2, "Second", "text/html", None),
+            artifact(3, "Plain", "image/png", None),
+        ]),
+    );
+    let mut harness = harness(cache(vec![row], &[("thr", "p-1")]));
+    let board = harness.state().cache.card_snapshots.handle();
+    harness.run_steps(3);
+    let second = |harness: &Harness<'_, State>| harness.get_by_label("Second").rect().min.y;
+    let plain = |harness: &Harness<'_, State>| harness.get_by_label("Plain").rect().min.y;
+    let (before, before_plain) = (second(&harness), plain(&harness));
+    let first_to_second = before - harness.get_by_label("First").rect().min.y;
+    assert!(
+        first_to_second >= PREVIEW_HEIGHT,
+        "the first page's frame is between the rows: {first_to_second}"
+    );
+    let picture = || egui::ColorImage::filled([32, 18], egui::Color32::RED);
+    let states: [Box<dyn Fn()>; 4] = [
+        Box::new(|| board.making(&reference(1))),
+        Box::new(|| board.failed(&reference(1))),
+        Box::new(|| board.unavailable(&reference(1))),
+        Box::new(|| {
+            assert!(board.ready(&reference(1), picture(), &[]));
+        }),
+    ];
+    for set in states {
+        board.clear();
+        set();
+        harness.run_steps(3);
+        assert_eq!(second(&harness), before);
+        assert_eq!(plain(&harness), before_plain);
+    }
+}
+
+// Given: a long conversation of page cards in a small window
+// When: it settles
+// Then: only the cards whose frame is in view ask for a picture, none of those above the view,
+//       and the newest is among them
+#[test]
+fn only_the_frames_in_view_ask_for_a_picture() {
+    let mut harness = long_conversation(12, false);
+    harness.run_steps(6);
+    candidates(harness.state_mut());
+    harness.step();
+    let asked = candidates(harness.state_mut());
+    assert!(asked.contains(&reference(12)), "{asked:?}");
+    assert!(!asked.contains(&reference(1)), "{asked:?}");
+    assert!(asked.len() < 12);
+}
+
+// Given: a conversation drawn for the first time
+// When: only that first frame (which measures) has run
+// Then: nothing is asked for; the next frames do
+#[test]
+fn a_frame_that_is_only_measured_asks_for_nothing() {
+    let log = std::rc::Rc::default();
+    let mut harness = long_conversation_logged(3, false, std::rc::Rc::clone(&log));
+    harness.run_steps(6);
+    let log = log.borrow();
+    assert_eq!(
+        log[0], 0,
+        "the pass that only measures asks for nothing: {log:?}"
+    );
+    assert!(
+        log.iter().any(|&n| n > 0),
+        "the passes after it do: {log:?}"
+    );
+}
+
+// Given: the same conversation as a held cut (read only)
+// Then: no frame in it asks for anything
+#[test]
+fn a_held_cut_asks_for_nothing() {
+    let mut harness = long_conversation(6, true);
+    harness.run_steps(6);
+    assert!(harness.state().effects.is_empty());
+}
+
+// Given: a picture frame under the pointer
+// When: the wheel turns over it
+// Then: the conversation scrolls, as it does anywhere else
+#[test]
+fn the_wheel_over_a_frame_scrolls_the_conversation() {
+    let mut harness = long_conversation(12, false);
+    harness.run_steps(6);
+    let title = |harness: &Harness<'_, State>| harness.get_by_label("Page 12").rect();
+    let at = title(&harness);
+    let over_frame = egui::pos2(at.center().x, at.max.y + PREVIEW_HEIGHT / 2.0);
+    harness.hover_at(over_frame);
+    harness.run_steps(1);
+    let before = title(&harness).min.y;
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 80.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    harness.run_steps(6);
+    assert!(
+        (title(&harness).min.y - before).abs() > 1.0,
+        "the conversation did not move"
+    );
+}
+
+// Given: a page card
+// When: Open is pressed
+// Then: the pane request is the only effect it makes besides what the frame asks the picture for
+#[test]
+fn open_makes_the_pane_effect_and_nothing_else() {
+    let mut harness = harness(cache(
+        vec![card(
+            "r",
+            1,
+            "thr",
+            serde_json::json!([artifact(1, "Report", "text/html", None)]),
+        )],
+        &[("thr", "p-1")],
+    ));
+    harness.run_steps(3);
+    harness.state_mut().effects.clear();
+    harness.get_by_label("Open Report").click();
+    harness.run_steps(2);
+    let others: Vec<_> = harness
+        .state_mut()
+        .effects
+        .drain(..)
+        .filter(|effect| !matches!(effect, Effect::SnapshotCandidate(_)))
+        .collect();
+    assert!(
+        matches!(others.as_slice(), [Effect::OpenArtifact(open)] if open.reference == reference(1))
+    );
+}
