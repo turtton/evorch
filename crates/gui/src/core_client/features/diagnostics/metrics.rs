@@ -1,22 +1,44 @@
-use workbench_protocol::{namespaces::diagnostics::UsageValue, views::RunContextUsage};
+use workbench_protocol::{
+    namespaces::diagnostics::{RequestTiming, UsageValue},
+    views::RunContextUsage,
+};
 
 pub(crate) const CACHE_HINT: &str =
-    "Billed cache hit rate: cached input tokens / all input tokens in the retained usage ledger.";
+    "Cache hit rate of the latest request: its cached input tokens / all its input tokens.";
 pub(crate) const RATE_HINT: &str = "Reported output tokens / full provider request duration (not just visible output or time after the first visible token).";
 pub(crate) const TTFT_HINT: &str = "Time to first token, when observed on a completed response.";
 
-pub(crate) fn cache_text(usage: Option<&UsageValue>) -> String {
-    let Some(totals) = usage
+/// The cache hit rate of the latest request, `cache 80.0%`: `cache —` when no request
+/// reported its tokens, `cache 0%` when it hit nothing.
+pub(crate) fn cache_text(latest: &RequestTiming) -> String {
+    match (latest.input_tokens, latest.cache_read_tokens) {
+        (Some(input), Some(cached)) if input > 0 => cache_percent(cached, input),
+        _ => "cache —".into(),
+    }
+}
+
+/// What the cache hover says: the latest request's rate, and the cached and all input tokens
+/// the retained usage ledger holds for the scope, such as `1.20M / 1.50M`.
+pub(crate) fn cache_hint(cumulative: Option<&UsageValue>) -> String {
+    let totals = cumulative
         .map(|value| &value.totals)
-        .filter(|t| t.input_tokens > 0)
-    else {
-        return "cache —".into();
-    };
-    if totals.cache_read_tokens == 0 {
+        .filter(|totals| totals.input_tokens > 0);
+    match totals {
+        Some(totals) => format!(
+            "{CACHE_HINT}\nCumulative cached / all input tokens: {} / {}",
+            crate::format::compact_count(totals.cache_read_tokens),
+            crate::format::compact_count(totals.input_tokens),
+        ),
+        None => format!("{CACHE_HINT}\nCumulative cached / all input tokens: —"),
+    }
+}
+
+fn cache_percent(cached: u64, input: u64) -> String {
+    if cached == 0 {
         return "cache 0%".into();
     }
-    let input = u128::from(totals.input_tokens);
-    let tenths = (u128::from(totals.cache_read_tokens) * 1_000 + input / 2) / input;
+    let input = u128::from(input);
+    let tenths = (u128::from(cached) * 1_000 + input / 2) / input;
     format!("cache {}.{}%", tenths / 10, tenths % 10)
 }
 
@@ -61,7 +83,24 @@ mod tests {
     use workbench_protocol::namespaces::diagnostics::UsageTotals;
 
     #[test]
-    fn cache_hits_use_normalized_total_input_and_distinguish_zero_from_missing() {
+    fn the_cache_rate_is_the_latest_requests_and_distinguishes_zero_from_missing() {
+        let latest = |input_tokens, cache_read_tokens| RequestTiming {
+            input_tokens,
+            cache_read_tokens,
+            ..Default::default()
+        };
+        assert_eq!(cache_text(&latest(Some(100), Some(25))), "cache 25.0%");
+        assert_eq!(cache_text(&latest(Some(3), Some(2))), "cache 66.7%");
+        assert_eq!(cache_text(&latest(Some(100), Some(100))), "cache 100.0%");
+        assert_eq!(cache_text(&latest(Some(100), Some(0))), "cache 0%");
+        assert_eq!(cache_text(&latest(Some(0), Some(0))), "cache —");
+        assert_eq!(cache_text(&latest(None, None)), "cache —");
+        assert_eq!(cache_text(&latest(Some(100), None)), "cache —");
+        assert_eq!(cache_text(&RequestTiming::default()), "cache —");
+    }
+
+    #[test]
+    fn the_cache_hover_gives_the_cumulative_cached_and_all_input_tokens() {
         let usage = |input_tokens, cache_read_tokens| UsageValue {
             totals: UsageTotals {
                 input_tokens,
@@ -71,9 +110,11 @@ mod tests {
             },
             incomplete: false,
         };
-        assert_eq!(cache_text(Some(&usage(100, 25))), "cache 25.0%");
-        assert_eq!(cache_text(Some(&usage(100, 0))), "cache 0%");
-        assert_eq!(cache_text(Some(&usage(0, 0))), "cache —");
+        let hint = cache_hint(Some(&usage(1_500_000, 1_200_000)));
+        assert!(hint.starts_with(CACHE_HINT), "{hint}");
+        assert!(hint.ends_with("1.20M / 1.50M"), "{hint}");
+        assert!(cache_hint(Some(&usage(0, 0))).ends_with(": —"));
+        assert!(cache_hint(None).ends_with(": —"));
     }
 
     #[test]

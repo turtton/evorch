@@ -311,11 +311,13 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
                                     latest: RequestTiming {
                                         tokens_per_second_x10: Some(333),
                                         ttft_ms: Some(840),
+                                        ..Default::default()
                                     },
                                 }),
                                 conversation_average: RequestTiming {
                                     tokens_per_second_x10: Some(500),
                                     ttft_ms: Some(1_200),
+                                    ..Default::default()
                                 },
                             }),
                         })),
@@ -428,10 +430,12 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
                             latest: RequestTiming {
                                 tokens_per_second_x10: Some(333),
                                 ttft_ms: Some(840),
+                                ..Default::default()
                             },
                             average: RequestTiming {
                                 tokens_per_second_x10: Some(500),
                                 ttft_ms: Some(1_200),
+                                ..Default::default()
                             },
                         }),
                     })),

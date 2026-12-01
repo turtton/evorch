@@ -517,7 +517,10 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
         writer.flush_usage_now().unwrap();
     };
     write(vec![
-        request("b", "root-2", 2, 3_000, Some(840)),
+        UsageRequestRecord {
+            cache_read_tokens: 60,
+            ..request("b", "root-2", 2, 3_000, Some(840))
+        },
         UsageRequestRecord {
             purpose: Some("agent".into()),
             ..request("a", "root-2", 2, 1_000, Some(1_560))
@@ -534,9 +537,18 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     let timing = |tokens_per_second_x10, ttft_ms| RequestTiming {
         tokens_per_second_x10,
         ttft_ms,
+        ..Default::default()
+    };
+    let with_tokens = |timing: RequestTiming, input_tokens, cache_read_tokens| RequestTiming {
+        input_tokens: Some(input_tokens),
+        cache_read_tokens: Some(cache_read_tokens),
+        ..timing
     };
     let run = w.read(|| ask_run_usage(&w, "r", "root-2")).data.unwrap();
-    assert_eq!(run.latest, timing(Some(333), Some(840)));
+    assert_eq!(
+        run.latest,
+        with_tokens(timing(Some(333), Some(840)), 100, 60)
+    );
     assert_eq!(run.average, timing(Some(500), Some(1_200)));
     let read_thread = |id| w.read(|| ask_thread_usage(&w, id, "t")).data.unwrap();
     let thread = read_thread("before-child");
@@ -580,7 +592,7 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     let zero_duration = read_thread("zero-duration");
     assert_eq!(
         zero_duration.current_root_latest.unwrap().latest,
-        timing(None, None)
+        with_tokens(timing(None, None), 100, 0)
     );
     assert_eq!(
         zero_duration.conversation_average,

@@ -17,7 +17,7 @@ use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
-    CACHE_HINT, RATE_HINT, TTFT_HINT, cache_text, context_metric, rate_text, ttft_text,
+    RATE_HINT, TTFT_HINT, cache_hint, cache_text, context_metric, rate_text, ttft_text,
 };
 use super::features::diagnostics::{LaneCost, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -1205,7 +1205,7 @@ fn status_strip(
             &cost_hint("Main agent cost (excludes subagents)", main_agent),
             false,
         );
-        metric_detailed(ui, &cache_text(main_agent), CACHE_HINT, false);
+        metric_detailed(ui, &cache_text(&latest), &cache_hint(main_agent), false);
         metric_detailed(
             ui,
             &format!(
@@ -1248,7 +1248,9 @@ fn status_strip(
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
-    use workbench_protocol::namespaces::diagnostics::{RequestTiming, RootTiming};
+    use workbench_protocol::namespaces::diagnostics::{
+        RequestTiming, RootTiming, UsageTotals, UsageValue,
+    };
 
     fn cache(runs: &[(&str, Option<&str>, &str)]) -> Cache {
         let mut cache = Cache::default();
@@ -1285,11 +1287,13 @@ mod tests {
                 latest: RequestTiming {
                     tokens_per_second_x10: Some(333),
                     ttft_ms: Some(840),
+                    ..Default::default()
                 },
             }),
             conversation_average: RequestTiming {
                 tokens_per_second_x10: Some(500),
                 ttft_ms: Some(1_200),
+                ..Default::default()
             },
         };
         let mut harness = Harness::builder()
@@ -1310,6 +1314,59 @@ mod tests {
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());
         assert_eq!(harness.query_all_by_label("$—").count(), 1);
+    }
+
+    // Given: a current root whose latest request read 150 of 200 input tokens from the cache,
+    //        and a conversation ledger of 30 of 100
+    // When: the status strip is drawn, and again with the latest of another root
+    // Then: the cache metric is the latest request's rate with the cumulative counts in its
+    //       hover; a latest of another root reads as a dash
+    #[test]
+    fn status_strip_shows_the_latest_requests_cache_rate_and_hovers_the_cumulative_counts() {
+        let thread = ThreadId::new("thr").unwrap();
+        let cache = cache(&[("old", None, "done"), ("current", None, "running")]);
+        let usage = |latest_run: &str| ThreadUsage {
+            thread: thread.clone(),
+            total: Default::default(),
+            conversation: UsageValue {
+                totals: UsageTotals {
+                    input_tokens: 100,
+                    cache_read_tokens: 30,
+                    ..Default::default()
+                },
+                incomplete: false,
+            },
+            current_root_latest: Some(RootTiming {
+                run: RunId::new(latest_run).unwrap(),
+                latest: RequestTiming {
+                    input_tokens: Some(200),
+                    cache_read_tokens: Some(150),
+                    ..Default::default()
+                },
+            }),
+            conversation_average: Default::default(),
+        };
+        let root = RunId::new("current").unwrap();
+        for (latest_run, shown) in [("current", "cache 75.0%"), ("old", "cache —")] {
+            let usage = usage(latest_run);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(260.0, 160.0))
+                .build_ui(|ui| {
+                    ui.style_mut().interaction.tooltip_delay = 0.0;
+                    status_strip(
+                        ui,
+                        &cache,
+                        &thread,
+                        Some(&root),
+                        Activity::default(),
+                        Some(&usage),
+                    );
+                });
+            harness.run();
+            harness.get_by_label(shown).hover();
+            harness.run();
+            harness.get_by_label_contains("Cumulative cached / all input tokens: 30 / 100");
+        }
     }
 
     fn of(cache: &Cache, root: Option<&str>) -> Activity {

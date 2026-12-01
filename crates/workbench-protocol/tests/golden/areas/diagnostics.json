@@ -314,6 +314,8 @@
           },
           "current_root_latest": {
             "latest": {
+              "cache_read_tokens": 800,
+              "input_tokens": 1000,
               "tokens_per_second_x10": 333,
               "ttft_ms": 840
             },

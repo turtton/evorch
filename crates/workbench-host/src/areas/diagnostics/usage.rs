@@ -89,6 +89,8 @@ impl<'a> Timing<'a> {
                     None
                 },
                 ttft_ms: row.ttft_ms,
+                input_tokens: row.usage_reported.then_some(row.input_tokens),
+                cache_read_tokens: row.usage_reported.then_some(row.cache_read_tokens),
             })
     }
 
@@ -96,6 +98,7 @@ impl<'a> Timing<'a> {
         RequestTiming {
             tokens_per_second_x10: rate(self.output, self.duration_ms),
             ttft_ms: rounded_ratio(self.ttft_ms, self.ttft_count),
+            ..RequestTiming::default()
         }
     }
 }

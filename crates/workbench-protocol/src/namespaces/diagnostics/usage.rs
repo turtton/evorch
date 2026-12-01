@@ -61,11 +61,20 @@ pub struct RootTiming {
 }
 
 /// Missing observations are not zero. Rates are rounded to the nearest tenth of a token/s.
+///
+/// The token counts are of the latest successful response request alone, for the cache hit
+/// rate of that request (`cache_read_tokens / input_tokens`, the input being the normalised
+/// total that includes the cached part). They are absent in an average, and when the
+/// provider reported no usage for the request.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestTiming {
     pub tokens_per_second_x10: Option<u64>,
     pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
 }
 
 /// The usage of one run alone: the runs it started are not included.
