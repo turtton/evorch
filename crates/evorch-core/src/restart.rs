@@ -1017,10 +1017,13 @@ impl RestartCoordinator {
     ) -> Option<RestartPhase> {
         use runtime::quiesce::RestartAttemptState as Status;
         let mut state = self.0.state.lock().unwrap();
-        // Clean stop or shutdown invalidated the ID and discarded the owner;
-        // a later attempt keeps its own state.
+        // Shutdown invalidated the ID and discarded the owner (clean stop waits
+        // for it instead); another runtime attempt keeps its own state.
         if state.id != Some(id)
-            || state.attempt.is_none()
+            || state
+                .attempt
+                .as_ref()
+                .is_none_or(|current| current.generation() != attempt.generation())
             || state
                 .owned_cancel
                 .as_ref()

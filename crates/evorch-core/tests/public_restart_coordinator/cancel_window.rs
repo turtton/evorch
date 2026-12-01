@@ -6,6 +6,7 @@ use evorch_core::restart::{
     RestartCoordinator, RestartPhase as CorePhase, public::PublicRestartCoordinator,
 };
 use std::sync::{Arc, Mutex, atomic::Ordering, mpsc};
+use storage::admin_audit::{AuditOutcome, AuditState::Finished};
 use workbench_host::admin::{AdminFacade, AdminFailure, AdminIntent};
 use workbench_protocol::{
     errors::{ErrorCode, ErrorDetails},
@@ -17,6 +18,43 @@ use workbench_protocol::{
     },
     wire::Revision,
 };
+
+/// Holds its first call until released, so the run making it is a live
+/// restart blocker; later calls answer at once.
+#[derive(Default)]
+struct HeldFirstCall {
+    checkpoint: model::Model,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+#[async_trait::async_trait]
+impl runtime::AgentModel for HeldFirstCall {
+    fn selected_model(&self, role: runtime::Role, hint: Option<&str>) -> String {
+        self.checkpoint.selected_model(role, hint)
+    }
+    fn requires_admission(&self) -> bool {
+        false
+    }
+    fn checkpoint_provider_input(&self, run: &str) -> Option<runtime::quiesce::ProviderInput> {
+        self.checkpoint.checkpoint_provider_input(run)
+    }
+    async fn complete(
+        &self,
+        invocation: &runtime::AgentInvocationContext,
+        role: runtime::Role,
+        messages: &[providers::Message],
+        tools: &[providers::ToolSpec],
+    ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.checkpoint
+            .complete(invocation, role, messages, tools)
+            .await
+    }
+}
 
 async fn core_phase(f: &Fixture, expected: CorePhase) {
     let mut changes = f.core.subscribe();
@@ -96,21 +134,81 @@ fn hold_save(
     (held, release)
 }
 
-fn status_phase(view: workbench_host::admin::AdminView) -> (RestartPhase, Option<String>) {
+/// Phase, restart ID and the (run, kind) of every blocker shown, with the
+/// total the status reports.
+type Shown = (RestartPhase, Option<String>, Vec<(String, String)>, u64);
+fn shown(view: workbench_host::admin::AdminView) -> Shown {
     let LifecycleReply::Restart(RestartReply::Status(status)) = view else {
         panic!("expected a restart status")
     };
+    let status = status.status;
     (
-        status.status.phase,
-        status.status.restart_id.map(|id| id.as_str().to_owned()),
+        status.phase,
+        status.restart_id.map(|id| id.as_str().to_owned()),
+        status
+            .blockers
+            .iter()
+            .map(|b| (b.run.as_str().to_owned(), format!("{:?}", b.kind)))
+            .collect(),
+        status.blocker_total,
     )
+}
+
+/// The runtime's blockers as a status shows them.
+fn blockers_of(runtime: &runtime::AgentRuntime) -> Vec<(String, String)> {
+    runtime
+        .restart_blockers()
+        .iter()
+        .map(|b| (b.run.to_string(), format!("{:?}", b.kind)))
+        .collect()
+}
+
+/// The durable audit row of an operation: its state and outcome.
+fn audit(
+    f: &Fixture,
+    operation: &str,
+) -> Option<(storage::admin_audit::AuditState, Option<AuditOutcome>)> {
+    storage::Database::open(&f.host.composition.storage)
+        .unwrap()
+        .admin_audit_record(operation)
+        .unwrap()
+        .map(|row| (row.state, row.outcome))
 }
 
 // The held canceller and the controller stay off the executor; inspection
 // runs on the blocking thread through the runtime handle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_cancel_waits_for_the_ack_without_holding_the_public_guard() {
-    let f = Fixture::new().await;
+    let model = Arc::new(HeldFirstCall::default());
+    let f = Fixture::with_model(model.clone()).await;
+    // A chat inside a model call: a blocker the window must show as it was.
+    // Its recipe lets the restart be requested at all.
+    let busy = f
+        .host
+        .runtime
+        .delegate_chat(
+            "busy",
+            runtime::Role::Worker,
+            "held inside its model call".into(),
+            runtime::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    model.entered.notified().await;
+    f.recipes.0.lock().unwrap().insert(
+        busy,
+        runtime::quiesce::RecoveryRecipe {
+            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+            policy: runtime::quiesce::ResumePolicy::CoreOwned,
+            goal_id: None,
+            team: None,
+            lane: None,
+            descriptor: None,
+        },
+    );
     // Keeps the attempt waiting for safe points after its runtime attempt began.
     let hold = f.host.runtime.producer_gate().try_enter().unwrap();
     let queued = owner_with_queued_run(&f).await;
@@ -122,6 +220,13 @@ async fn public_cancel_waits_for_the_ack_without_holding_the_public_guard() {
     let core = f.core.clone();
     let verified = f.connection.verified.clone();
     let handle = tokio::runtime::Handle::current();
+    // What the cancellation will fix when it starts: the attempt is held at
+    // its safe points and nothing else runs.
+    let known = blockers_of(&f.host.runtime);
+    assert!(
+        known.iter().any(|(run, _)| *run == busy.to_string()),
+        "{known:?}"
+    );
     tokio::task::spawn_blocking(move || {
         let (tried, intents) = mpsc::channel();
         let canceller = {
@@ -130,10 +235,16 @@ async fn public_cancel_waits_for_the_ack_without_holding_the_public_guard() {
         };
         held.recv().unwrap();
         let cancel = intents.try_iter().last().unwrap();
-        let expected = (RestartPhase::Cancelling, Some(public.as_str().to_owned()));
-        assert_eq!(status_phase(leaf.status(&verified).unwrap()), expected);
+        let total = known.len() as u64;
+        let expected = (
+            RestartPhase::Cancelling,
+            Some(public.as_str().to_owned()),
+            known,
+            total,
+        );
+        assert_eq!(shown(leaf.status(&verified).unwrap()), expected);
         assert_eq!(
-            status_phase(leaf.status_for(&verified, &id("owner")).unwrap()),
+            shown(leaf.status_for(&verified, &id("owner")).unwrap()),
             expected
         );
         // A resend of the Cancel being executed is a conflict, not a wait.
@@ -156,10 +267,19 @@ async fn public_cancel_waits_for_the_ack_without_holding_the_public_guard() {
     })
     .await
     .unwrap();
+    model.release.notify_one();
     assert_eq!(f.core.snapshot().phase, CorePhase::Running);
     f.service.wait_operation_inactive("owner").await;
     let owner = f.status_for("owner").await.diagnostic.unwrap();
     assert_eq!(owner.reason, Some(RestartFailureReason::Cancelled));
+    // The owner's operation is durably finished as cancelled: it did not
+    // return `AwaitRestartRecovery` and stay started. The refused late
+    // request was never accepted.
+    assert_eq!(
+        audit(&f, "owner"),
+        Some((Finished, Some(AuditOutcome::Cancelled)))
+    );
+    assert_eq!(audit(&f, "late"), None);
     assert!(f.status_for("late").await.diagnostic.is_none());
     assert_eq!(
         f.host.runtime.wait(queued).await.unwrap(),
@@ -220,6 +340,16 @@ async fn a_join_inspected_before_the_cancellation_is_refused_at_commit() {
     assert_eq!(cancelled.unwrap(), AdminOutcome::Cancelled);
     f.service.wait_operation_inactive("joiner").await;
     f.service.wait_operation_inactive("owner").await;
+    // Both operations are durably finished: the owner as cancelled, the
+    // refused joiner before any effect. Neither stayed started.
+    assert_eq!(
+        audit(&f, "owner"),
+        Some((Finished, Some(AuditOutcome::Cancelled)))
+    );
+    assert_eq!(
+        audit(&f, "joiner"),
+        Some((Finished, Some(AuditOutcome::AbortedBeforeEffect)))
+    );
     // No alias was created for the refused join.
     assert!(f.status_for("joiner").await.diagnostic.is_none());
     let owner = f.status_for("owner").await.diagnostic.unwrap();

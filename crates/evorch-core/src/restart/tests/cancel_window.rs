@@ -15,6 +15,8 @@ pub(in crate::restart) struct CancelWindowHooks {
     published: Mutex<Vec<RestartPhase>>,
     selects: Mutex<Option<mpsc::Sender<()>>>,
     waits: Mutex<Option<mpsc::Sender<()>>>,
+    clean_stop_waits: Mutex<Option<mpsc::Sender<()>>>,
+    delivers: Mutex<Option<mpsc::Sender<()>>>,
     sealing: Mutex<Option<Hook>>,
     owned: Mutex<Option<Hook>>,
 }
@@ -29,6 +31,15 @@ impl CancelWindowHooks {
     /// The preparation worker found an owned cancellation and waits for it.
     pub(in crate::restart) fn worker_waits_for_owner(&self) {
         notify(&self.waits);
+    }
+    /// Clean stop found an owned cancellation and waits for it to settle.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(in crate::restart) fn clean_stop_waits_for_owner(&self) {
+        notify(&self.clean_stop_waits);
+    }
+    /// A Stop passed the coordinator's checks and is about to be delivered.
+    pub(in crate::restart) fn stop_delivers(&self) {
+        notify(&self.delivers);
     }
     /// Preparation is about to take the state lock to begin sealing.
     pub(in crate::restart) fn before_sealing(&self) {
@@ -297,8 +308,12 @@ async fn stop_before_sealing_cancels_outside_the_coordinator_lock() {
             controller.request(),
             Err(RuntimeError::RestartBusy)
         ));
+        // The worker may republish the unchanged phase, which moves the
+        // revision; the fixed blockers and the published phases do not move.
         let again = controller.snapshot();
-        assert_eq!(again.revision, fixed.revision);
+        assert_eq!(again.id, Some(id));
+        assert_eq!(again.phase, RestartPhase::Cancelling);
+        assert_eq!(again.blockers, fixed.blockers);
         assert_eq!(again.blocker_total, fixed.blocker_total);
         assert_only_cancelling(&published_since(&controller, start));
         drop(release);
@@ -433,48 +448,302 @@ async fn the_fixed_mark_owns_even_when_empty_and_keeps_the_untruncated_total() {
     host.shutdown().await.unwrap();
 }
 
+/// Where the owner of a cancellation is when a clean stop is requested.
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clean_stop_in_the_window_invalidates_the_owner_without_reopening() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerAt {
+    /// Runtime moved its generation and waits for the manual-launch gate,
+    /// before the save of the queued intent.
+    BeforeSave,
+    /// The owner sent that save and has not read its ACK.
+    AfterSave,
+}
+
+/// Hold runtime's manual-launch gate until the returned sender drops.
+fn hold_manual_gate(runtime: &AgentRuntime) -> (std::thread::JoinHandle<()>, mpsc::Sender<()>) {
+    let (entered, held) = mpsc::channel();
+    let (open, opened) = mpsc::channel::<()>();
+    let runtime = runtime.clone();
+    let gate = std::thread::spawn(move || {
+        runtime.with_manual_launch_gate_for_test(|| {
+            entered.send(()).unwrap();
+            // Returns at once after the sender was dropped.
+            let _ = opened.recv();
+        })
+    });
+    held.recv().unwrap();
+    (gate, open)
+}
+
+/// Exception to the event-only rule (test-policy): runtime moves the
+/// generation and marks the cancellation without notifying anyone, and the
+/// owner then blocks on the held manual-launch gate, which signals nothing
+/// either. Runtime code is out of scope here, so the transition is polled.
+/// Both writes happen under runtime's quiesce mutex, which this read takes,
+/// and nothing but the held gate can stop the owner in between.
+#[cfg(target_os = "linux")]
+fn owner_moved_the_generation(runtime: &AgentRuntime, attempt: &RestartAttempt) {
+    use runtime::quiesce::RestartAttemptState as Status;
+    loop {
+        match runtime.restart_attempt_state(attempt) {
+            Status::Active => std::thread::yield_now(),
+            Status::Cancelling => return,
+            other => panic!(
+                "the owner left Active as {other:?} instead of stopping at the manual-launch gate"
+            ),
+        }
+    }
+}
+
+/// #886 review: closing admission after runtime moved the generation but
+/// before it saved the queued intent made runtime retire the queued launch.
+/// A clean stop now waits for the owner and then takes over as before.
+#[cfg(target_os = "linux")]
+async fn clean_stop_waits_for_the_owner(at: OwnerAt) {
     use crate::restart::clean_stop::{CleanStopOrigin, CleanStopProgress};
     let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
     let core = RestartCoordinator::new(&host);
-    let gate = host.runtime.producer_gate();
-    let held = gate.try_enter().unwrap();
+    let held = host.runtime.producer_gate().try_enter().unwrap();
     let (id, queued) = request_with_queued_run(&core).await;
-    let (saved, release) = hold_save(host.storage_writer(), queued);
+    // The clean stop's caller also reports its return here, so a clean stop
+    // that does not wait is observed rather than awaited forever.
+    let (arrived, events) = mpsc::channel();
+    *core.0.hooks.clean_stop_waits.lock().unwrap() = Some(arrived.clone());
+    let writer = host.storage_writer().clone();
     let controller = core.clone();
-    let (_host, op) = tokio::task::spawn_blocking(move || {
+    let (host, op) = tokio::task::spawn_blocking(move || {
+        let runtime = host.runtime.clone();
+        let attempt = controller.0.state.lock().unwrap().attempt.clone().unwrap();
         let owner = controller.clone();
+        let (saves, gate, held_save, release) = match at {
+            OwnerAt::BeforeSave => {
+                let saves = observe_saves(&writer);
+                let (gate, open) = hold_manual_gate(&runtime);
+                (Some(saves), Some(gate), None, open)
+            }
+            OwnerAt::AfterSave => {
+                let (saved, release) = hold_save(&writer, queued);
+                (None, None, Some(saved), release)
+            }
+        };
         let cancel = caller(move || owner.cancel(id));
-        saved.recv().unwrap();
-        let meta = super::clean_stop::metadata(&host);
-        let op = controller
-            .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta)
-            .unwrap();
-        // Read the state directly: with the owner gone, a status would again
-        // observe runtime's blockers and wait for the held save, as on main.
-        {
-            let state = controller.0.state.lock().unwrap();
-            assert_eq!(state.phase, RestartPhase::ShuttingDown);
-            assert_eq!(state.id, None);
-            assert!(state.owned_cancel.is_none());
+        match held_save {
+            None => owner_moved_the_generation(&runtime, &attempt),
+            Some(saved) => saved.recv().unwrap(),
         }
+        let stopper = controller.clone();
+        let meta = super::clean_stop::metadata(&host);
+        let clean = caller(move || {
+            let op = stopper.request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta);
+            let _ = arrived.send(());
+            (host, op)
+        });
+        events.recv().unwrap();
+        // Read the state directly: a waiting clean stop changed nothing yet.
+        let waited = {
+            let state = controller.0.state.lock().unwrap();
+            (
+                state.phase,
+                state.id,
+                state.owned_cancel().is_some(),
+                state.clean_stop.is_none(),
+            )
+        };
+        let unsaved = saves.as_ref().map(|saves| saves.try_recv().is_err());
         drop(release);
-        // The runtime's own result is returned; the late owner settles nothing.
-        let _ = cancel.join().unwrap();
-        (host, op)
+        if let Some(gate) = gate {
+            gate.join().unwrap();
+        }
+        let cancelled = cancel.join().unwrap();
+        let (host, op) = clean.join().unwrap();
+        if let Some(saves) = saves {
+            assert_eq!(unsaved, Some(true), "the queued intent was saved too early");
+            assert_eq!(
+                saves.try_recv().ok(),
+                Some(queued.to_string()),
+                "the owner never persisted the queued intent"
+            );
+        }
+        assert!(cancelled.is_ok(), "the owner failed: {cancelled:?}");
+        assert_eq!(
+            waited,
+            (RestartPhase::Cancelling, Some(id), true, true),
+            "the clean stop did not wait for the owner"
+        );
+        (host, op.unwrap())
     })
     .await
     .unwrap();
     let after = core.snapshot();
     assert_eq!(after.phase, RestartPhase::ShuttingDown);
     assert_eq!(after.id, None);
-    assert!(gate.try_enter().is_none());
     assert!(core.0.state.lock().unwrap().owned_cancel.is_none());
     drop(held);
+    let finished = op.finished().await;
+    assert!(
+        matches!(finished, CleanStopProgress::Sealed { .. }),
+        "{finished:?}"
+    );
+    // The queued launch the owner persisted was launched and the clean stop
+    // captured it as resumable. A retired launch ends its intent as terminal
+    // and fails the run.
+    let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
+    let row = db.resume_intent(&queued.to_string()).unwrap().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&row.payload).unwrap();
+    assert_eq!(payload["active"], true, "{payload}");
+    assert!(payload["stop_reason"].is_null(), "{payload}");
+    assert!(!payload["checkpoint"].is_null(), "{payload}");
+    assert_ne!(
+        host.runtime.inspect_agent(queued).unwrap().phase,
+        event_bus::AgentRunPhase::Error
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_stop_waits_for_an_owner_that_moved_the_generation_before_its_save() {
+    clean_stop_waits_for_the_owner(OwnerAt::BeforeSave).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_stop_waits_for_an_owner_holding_its_save_ack() {
+    clean_stop_waits_for_the_owner(OwnerAt::AfterSave).await;
+}
+
+/// A save that fails still settles the owner: the mark is gone and the
+/// failed attempt answers as it does on main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_save_settles_the_owner_and_clears_the_mark() {
+    let model = Arc::new(Model::default());
+    let (_dir, mut host) = boot_with_model(model.clone()).await;
+    let core = RestartCoordinator::new(&host);
+    let other = finished_run(&host.runtime).await;
+    let held = host.runtime.producer_gate().try_enter().unwrap();
+    let (id, queued) = request_with_queued_run(&core).await;
+    let db = rusqlite::Connection::open(&host.composition.storage.db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_cancel_update BEFORE UPDATE ON resume_intents BEGIN SELECT RAISE(ABORT, 'cancel failed'); END;
+         CREATE TRIGGER reject_cancel_insert BEFORE INSERT ON resume_intents BEGIN SELECT RAISE(ABORT, 'cancel failed'); END;",
+    )
+    .unwrap();
+    let owner = core.clone();
+    let cancelled = tokio::task::spawn_blocking(move || owner.cancel(id))
+        .await
+        .unwrap();
+    // FailedClosed answers the explicit Cancel with Busy, as on main.
+    assert!(matches!(cancelled, Err(RuntimeError::RestartBusy)));
+    let failed = core.snapshot();
+    assert_eq!(failed.phase, RestartPhase::FailedClosed);
+    assert!(core.0.state.lock().unwrap().owned_cancel.is_none());
+    // No mark answers for the failed owner: Stop is delivered terminal-only.
+    let delivers = channel(&core.0.hooks.delivers);
     assert!(!matches!(
-        op.finished().await,
-        CleanStopProgress::NaturalWait
+        core.stop(other, StopScope::SelfOnly),
+        Err(RuntimeError::RestartBusy)
     ));
+    delivers.try_recv().unwrap();
+    // A new request is refused by FailedClosed itself, as on main.
+    assert!(matches!(core.request(), Err(RuntimeError::RestartBusy)));
+    assert!(matches!(
+        host.runtime.wait(queued).await,
+        Err(RuntimeError::Model { reason }) if reason.contains("cancel failed")
+    ));
+    db.execute_batch("DROP TRIGGER reject_cancel_update; DROP TRIGGER reject_cancel_insert;")
+        .unwrap();
+    drop(held);
+    let _ = host.shutdown().await;
+}
+
+/// Runtime cancels the sealed attempt itself (a direct runtime cancel), and
+/// its finish waits for the held manual-launch gate: the coordinator observes
+/// `Cancelling` without owning it.
+async fn unowned_cancelling(
+    core: &RestartCoordinator,
+    runtime: &AgentRuntime,
+    finished: RunId,
+) -> (
+    RestartId,
+    std::thread::JoinHandle<()>,
+    mpsc::Sender<()>,
+    std::thread::JoinHandle<Result<(), RuntimeError>>,
+) {
+    let id = core.request().unwrap();
+    core.wait_sealed(id).await.unwrap();
+    let (gate, open) = hold_manual_gate(runtime);
+    let canceller = {
+        let runtime = runtime.clone();
+        caller(move || runtime.cancel(finished))
+    };
+    phase(core, RestartPhase::Cancelling).await;
+    assert!(core.0.state.lock().unwrap().owned_cancel.is_none());
+    (id, gate, open, canceller)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unowned_cancelling_attempt_keeps_the_paths_of_main() {
+    let (_dir, mut host) = boot_with_model(Arc::new(Model::default())).await;
+    let core = RestartCoordinator::new(&host);
+    let finished = finished_run(&host.runtime).await;
+    let target = finished_run(&host.runtime).await;
+    let runtime = host.runtime.clone();
+    // Status, a new request and Stop.
+    let (id, gate, open, canceller) = unowned_cancelling(&core, &runtime, finished).await;
+    let delivers = channel(&core.0.hooks.delivers);
+    let controller = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let status = controller.snapshot();
+        assert_eq!(status.id, Some(id));
+        assert_eq!(status.phase, RestartPhase::Cancelling);
+        assert_eq!(status.blockers, controller.0.runtime.restart_blockers());
+        assert!(matches!(
+            controller.request(),
+            Err(RuntimeError::RestartBusy)
+        ));
+        // Stop is not refused: it reaches delivery, which then waits for
+        // runtime's own cancellation as on main.
+        let stopper = controller.clone();
+        let stop = caller(move || stopper.stop(target, StopScope::SelfOnly));
+        delivers.recv().unwrap();
+        drop(open);
+        gate.join().unwrap();
+        assert!(!matches!(
+            stop.join().unwrap(),
+            Err(RuntimeError::RestartBusy)
+        ));
+        let _ = canceller.join().unwrap();
+    })
+    .await
+    .unwrap();
+    phase(&core, RestartPhase::Running).await;
+    // An explicit Cancel of such an attempt owns the cancellation it calls.
+    // Runtime answers it as stale once its own cancellation finished; the
+    // mark is gone afterwards and the attempt reopens as on main.
+    let (next, gate, open, canceller) = unowned_cancelling(&core, &runtime, finished).await;
+    let (owning, owned) = mpsc::channel();
+    *core.0.hooks.owned.lock().unwrap() = Some(Box::new(move || owning.send(()).unwrap()));
+    let controller = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let owner = controller.clone();
+        let cancel = caller(move || owner.cancel(next));
+        owned.recv().unwrap();
+        // While it waits, the explicit Cancel is an owner like any other.
+        assert!(matches!(
+            controller.stop(target, StopScope::SelfOnly),
+            Err(RuntimeError::RestartBusy)
+        ));
+        drop(open);
+        gate.join().unwrap();
+        assert!(cancel.join().unwrap().is_err());
+        let _ = canceller.join().unwrap();
+    })
+    .await
+    .unwrap();
+    phase(&core, RestartPhase::Running).await;
+    assert!(core.0.state.lock().unwrap().owned_cancel.is_none());
+    assert!(!matches!(
+        core.stop(target, StopScope::SelfOnly),
+        Err(RuntimeError::RestartBusy)
+    ));
+    host.shutdown().await.unwrap();
 }

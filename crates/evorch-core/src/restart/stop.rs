@@ -44,6 +44,8 @@ impl RestartCoordinator {
             .attempt
             .is_some()
             .then(|| self.0.runtime.restart_blockers());
+        #[cfg(test)]
+        self.0.hooks.stop_delivers();
         // Do not publish Cancelling before terminal admission accepts the Stop.
         let result = delivery.deliver();
         #[cfg(target_os = "linux")]
