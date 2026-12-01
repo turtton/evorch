@@ -41,10 +41,20 @@ purple `MERGED_FG` (Graphite `#a371f7`, Tokyo Night `#bb9af7`). The bar's collap
 the number, state icon and word, the CI summary (`CI failing 2/5`), a status when this window
 does not poll the thread (`Not tracked in this window · last fetched 5m 12s ago`), stale or
 failed, and the head branch. Expanded it grows upward to at most 40% of the conversation area
-and scrolls inside: failed checks one by one, passes on one line, branches, head and local
-HEAD, review decision, fetch time and any local-checkout mismatch; the Refresh and Unlink row
-stays fixed. Unlink is the only way out and there is no Link… on the bar. A move into CI
-failure expands the bar once; a bar the person closed stays closed. Success is never drawn
+and has three tabs (the card of ADR 0043, shared by the bar and the Pull requests tab): the
+Overview (the default) draws the pull request description as Markdown, Checks lists failed
+checks one by one with passes on one line, and Details holds the branches, head, local HEAD
+and fetch time. Above the tabs stay the repository, the title, the review decision and, when
+they hold, the status lines and any local-checkout mismatch. The tab content is a viewport of
+one height (about 120pt) that scrolls inside, so switching never moves the controls; lines
+wrap at the card's width and a wide table or code line scrolls sideways inside the viewport.
+Below 640pt the summary line and the controls wrap, as in the Pull requests tab. The chosen
+tab is the window's own (no command), kept per thread, and starts again on the Overview for
+another link. The description is third-party text drawn passively: images and raw HTML are
+never drawn or loaded, a link opens only on a click and only when it is an absolute http(s)
+address. The Refresh and Unlink row stays fixed. Unlink is the only way out and there is no
+Link… on the bar. A move into CI failure expands the bar once, on the Checks tab; a bar the
+person closed stays closed. Success is never drawn
 for no checks, a partial list, an unknown state or a failed fetch. No trust-boundary note is
 shown; mismatch, fetch failure and not-signed-in are. A `gh pr create` output gets a chip
 under its card (`owner/repo#N`, Link PR / Ignore) that becomes one linked line. CI failed and

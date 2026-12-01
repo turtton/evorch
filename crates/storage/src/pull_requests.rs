@@ -22,8 +22,9 @@
 //! - **Snapshots are ordered by the sequence handed out when a fetch starts.** A result
 //!   older than the stored one is refused; a failure never erases the last success; the
 //!   attempt metadata is ordered the same way. Any number of processes can write.
-//! - **Facts only.** No pull request body, comment or log text is stored. A check keeps a
-//!   sanitized single-line name; the review decision is the structured enum.
+//! - **Facts only.** No comment or log text is stored, and the pull request description is
+//!   kept apart from the facts as the display-only [`DisplayBody`] (like the title). A
+//!   check keeps a sanitized single-line name; the review decision is the structured enum.
 //! - **Retention.** The thread-keyed tables are reclaimed with their thread, writes for a
 //!   deleted thread are refused ([`StorageError::Tombstoned`]) and the facts of a key no
 //!   thread references any more are cleared.
@@ -46,6 +47,9 @@ pub const PULL_REQUEST_CHECK_ID_MAX_CHARS: usize = 128;
 pub const PULL_REQUEST_BRANCH_MAX_CHARS: usize = 255;
 /// Longest pull request title kept for display, in characters.
 pub const PULL_REQUEST_TITLE_MAX_CHARS: usize = 256;
+/// The bytes of a pull request description (UTF-8) kept for display; the same size as one
+/// inline message on the wire.
+pub const PULL_REQUEST_BODY_MAX_BYTES: usize = 16 * 1024;
 /// Longest stored fetch error message (or inheritance attempt note), in characters.
 pub const PULL_REQUEST_ERROR_MAX_CHARS: usize = 256;
 /// Candidates one thread keeps, decided ones included; a full thread takes no new one.
@@ -683,6 +687,83 @@ impl DisplayTitle {
     }
 }
 
+/// A pull request description made safe to keep and to draw: the text of a third party,
+/// redacted, bounded and free of control and invisible format characters. Unlike
+/// [`DisplayTitle`] it keeps its lines, blank lines, tabs and indentation (it is Markdown).
+/// Display only: it is never part of [`PullRequestFacts`], so it reaches neither a review's
+/// facts nor its manifest, and no agent input is built from it. The GUI draws it through a
+/// passive renderer only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayBody(String);
+
+impl DisplayBody {
+    /// Cleans `raw`: control characters other than tab and line breaks, and invisible format
+    /// characters (zero-width and bidirectional controls) are dropped, every line break
+    /// (`\r\n`, `\r`, `\n`) becomes `\n`, the whole text is redacted (so a credential that
+    /// crosses the limit is masked before anything is cut), and only then is it cut at
+    /// [`PULL_REQUEST_BODY_MAX_BYTES`] on a character boundary and stripped of trailing
+    /// white space and leading blank lines. `None` when nothing but white space is left.
+    /// Idempotent. The result always passes the wire's multi-line text check at the same size.
+    ///
+    /// Like [`DisplayTitle::from_untrusted`], it takes the safe side where masking exactly
+    /// would be intricate: when characters had to be dropped *and* SecretGuard finds anything
+    /// in either `raw` or the text without them, the whole body is dropped. A line break is
+    /// not such a character, so a Windows-style body is kept and its secrets are masked.
+    #[must_use]
+    pub fn from_untrusted(raw: &str) -> Option<Self> {
+        let redactor = secret_guard::SecretRedactor::from_env();
+        let normalized = normalize_line_breaks(raw);
+        let visible: String = normalized
+            .chars()
+            .filter(|ch| !is_dropped_in_body(*ch))
+            .collect();
+        if visible.len() != normalized.len()
+            && (holds_secret(&redactor, &normalized) || holds_secret(&redactor, &visible))
+        {
+            return None;
+        }
+        let mut text = redactor.redact(&visible).text;
+        if text.len() > PULL_REQUEST_BODY_MAX_BYTES {
+            let mut end = PULL_REQUEST_BODY_MAX_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        text.truncate(text.trim_end().len());
+        let first = text.find(|ch: char| !ch.is_whitespace())?;
+        // Leading blank lines carry nothing; the indentation of the first line stays.
+        let keep_from = text[..first].rfind('\n').map_or(0, |at| at + 1);
+        Some(Self(text.split_off(keep_from)))
+    }
+
+    /// The cleaned text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn normalize_line_breaks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_dropped_in_body(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\t' | '\n')) || is_invisible_format(ch)
+}
+
 /// Whether SecretGuard finds anything in `text`, by either of its entry points.
 fn holds_secret(redactor: &secret_guard::SecretRedactor, text: &str) -> bool {
     redactor.detect(text).is_some() || redactor.redact(text).count > 0
@@ -707,6 +788,8 @@ fn is_invisible_format(ch: char) -> bool {
 pub struct PullRequestDisplay {
     /// The title; `None` when the fetch gave none that could be kept.
     pub title: Option<DisplayTitle>,
+    /// The description (Markdown); `None` when the fetch gave none that could be kept.
+    pub body: Option<DisplayBody>,
 }
 
 /// A failed fetch.

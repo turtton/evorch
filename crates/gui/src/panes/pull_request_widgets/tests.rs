@@ -276,3 +276,247 @@ fn what_makes_auto_fix_wait_is_said_and_never_stops_the_person() {
     let ready = auto_fix_controls_of(&input(5, 0, false), 0);
     assert_eq!(chip_texts(&ready), ["5 left"]);
 }
+
+mod description {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// Takes every image request (and answers none), whatever the address.
+    #[derive(Clone, Default)]
+    struct RecordingLoader(Arc<Mutex<Vec<String>>>);
+
+    impl egui::load::ImageLoader for RecordingLoader {
+        fn id(&self) -> &str {
+            concat!(module_path!(), "::RecordingLoader")
+        }
+
+        fn load(
+            &self,
+            _: &egui::Context,
+            uri: &str,
+            _: egui::load::SizeHint,
+        ) -> egui::load::ImageLoadResult {
+            self.0.lock().unwrap().push(uri.to_owned());
+            Err(egui::load::LoadError::NotSupported)
+        }
+
+        fn forget(&self, _: &str) {}
+
+        fn forget_all(&self) {}
+
+        fn byte_size(&self) -> usize {
+            0
+        }
+    }
+
+    struct Drawn {
+        harness: Harness<'static>,
+        requested: Arc<Mutex<Vec<String>>>,
+        opened: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drawn {
+        fn requested(&self) -> Vec<String> {
+            self.requested.lock().unwrap().clone()
+        }
+
+        fn has_label_containing(&self, text: &str) -> bool {
+            self.harness
+                .query_all_by_label_contains(text)
+                .next()
+                .is_some()
+        }
+    }
+
+    /// Draws `markdown` as a pull request's description (`passive`) or, for the control of the
+    /// tests, as an ordinary viewer would.
+    fn draw(markdown: String, passive: bool) -> Drawn {
+        let loader = RecordingLoader::default();
+        let requested = loader.0.clone();
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(400.0, 900.0))
+            .build_ui(move |ui| {
+                crate::theme::install(ui.ctx());
+                let width = ui.available_width();
+                if passive {
+                    super::super::body::show(ui, &markdown, width);
+                } else {
+                    egui_commonmark::CommonMarkViewer::new().show(
+                        ui,
+                        &mut egui_commonmark::CommonMarkCache::default(),
+                        &markdown,
+                    );
+                }
+                ui.ctx().output(|output| {
+                    sink.borrow_mut()
+                        .extend(output.commands.iter().filter_map(|command| match command {
+                            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                            _ => None,
+                        }));
+                });
+            });
+        harness.ctx.add_image_loader(Arc::new(loader));
+        harness.run_steps(4);
+        Drawn {
+            harness,
+            requested,
+            opened,
+        }
+    }
+
+    /// Every kind of address an image can name, among them the ones that reach the disk (the
+    /// preview scheme the local loader of this window serves, `file:` and a relative path).
+    const DESTINATIONS: [&str; 6] = [
+        "http://tracker.example.com/pixel.png",
+        "https://tracker.example.com/pixel.png",
+        "img/local.png",
+        "file:///etc/passwd",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "evorch-preview://preview/secret.png",
+    ];
+
+    /// The same image, and raw HTML, in every place the viewer reads events from.
+    fn hostile(destination: &str) -> String {
+        let image = format!("![ALT-TEXT]({destination})");
+        format!(
+            "SURROUND-START\n\n\
+             top {image}\n\n\
+             | head | cell |\n|---|---|\n| cell {image} | <b>HTML-CELL</b> <img src=\"{destination}\"> |\n\n\
+             > quoted {image}\n> <div>HTML-QUOTE</div>\n\n\
+             > [!NOTE]\n> alerted {image}\n> <div>HTML-ALERT</div>\n\n\
+             - item {image} <span>HTML-ITEM</span>\n  - nested {image}\n\n\
+             linked [![ALT-TEXT]({destination})](https://example.com/page)\n\n\
+             by reference ![ALT-TEXT][img]\n\n[img]: {destination}\n\n\
+             <div>HTML-BLOCK</div>\n\n\
+             inline <b>HTML-INLINE</b> <img src=\"{destination}\"> tail\n\n\
+             <img src=\"{destination}\">\n\n\
+             SURROUND-END"
+        )
+    }
+
+    // Given: a description with an image, in every kind of address, and raw HTML, in the text, a
+    // table cell, a quote, an alert, a list item, a link and a reference / When: it is drawn as
+    // a pull request's description / Then: no image is requested from any loader, no HTML tag or
+    // block is drawn (as a widget or as text; the plain text between inline tags stays), and the
+    // text around them is
+    #[test]
+    fn images_and_raw_html_are_never_loaded_or_drawn_wherever_they_sit() {
+        for destination in DESTINATIONS {
+            let drawn = draw(hostile(destination), true);
+            assert_eq!(drawn.requested(), Vec::<String>::new(), "{destination}");
+            for wanted in [
+                "SURROUND-START",
+                "top",
+                "quoted",
+                "alerted",
+                "item",
+                "nested",
+                "inline",
+                "HTML-CELL",
+                "HTML-ITEM",
+                "HTML-INLINE",
+                "tail",
+                "SURROUND-END",
+            ] {
+                assert!(
+                    drawn.has_label_containing(wanted),
+                    "{wanted} is not drawn for {destination}"
+                );
+            }
+            for hidden in [
+                "ALT-TEXT",
+                "HTML-QUOTE",
+                "HTML-ALERT",
+                "HTML-BLOCK",
+                "<",
+                "src=",
+            ] {
+                assert!(
+                    !drawn.has_label_containing(hidden),
+                    "{hidden} is drawn for {destination}"
+                );
+            }
+        }
+    }
+
+    // Given: the same descriptions / When: they are drawn by an ordinary viewer instead / Then:
+    // its images are requested, which is what the test above guards against (the recorder sees
+    // what a viewer asks for)
+    #[test]
+    fn an_ordinary_viewer_would_request_those_images() {
+        for destination in DESTINATIONS {
+            let drawn = draw(hostile(destination), false);
+            assert!(
+                !drawn.requested().is_empty(),
+                "the recorder missed the request for {destination}"
+            );
+        }
+    }
+
+    const LINKS: &str = "[web](https://example.com/a) [plain](http://example.com/b) \
+        [file](file:///etc/hosts) [mail](mailto:me@example.com) [script](javascript:alert) \
+        [preview](evorch-preview://preview/x) [relative](src/main.rs) [fragment](#top) \
+        <https://auto.example.com/c>";
+
+    // Given: a description with links of every kind / When: it is drawn and the pointer rests
+    // on each / Then: nothing is opened; only a click opens, and only an absolute http(s)
+    // address, once, at the address written; any other link is plain text a click does nothing to
+    #[test]
+    fn a_link_is_opened_only_by_a_click_and_only_when_it_is_a_web_address() {
+        let mut drawn = draw(LINKS.to_owned(), true);
+        assert!(drawn.opened.borrow().is_empty(), "drawing opens nothing");
+        for name in [
+            "web", "plain", "file", "mail", "script", "preview", "relative", "fragment",
+        ] {
+            drawn.harness.get_by_label(name).hover();
+            drawn.harness.run_steps(2);
+        }
+        assert!(drawn.opened.borrow().is_empty(), "hovering opens nothing");
+
+        for name in ["file", "mail", "script", "preview", "relative", "fragment"] {
+            drawn.harness.get_by_label(name).click();
+            drawn.harness.run_steps(2);
+            assert!(drawn.opened.borrow().is_empty(), "{name} was opened");
+        }
+        for (name, url) in [
+            ("web", "https://example.com/a"),
+            ("plain", "http://example.com/b"),
+        ] {
+            drawn.opened.borrow_mut().clear();
+            drawn.harness.get_by_label(name).click();
+            drawn.harness.run_steps(2);
+            assert_eq!(*drawn.opened.borrow(), [url], "{name}");
+        }
+    }
+
+    // Given: a description that is Markdown from section to section, with names of no kind a
+    // template would have / When: it is drawn / Then: every section is there as written
+    // (headings and lists as such, the code as code), nothing summarized or picked
+    #[test]
+    fn the_description_is_drawn_whole_as_markdown() {
+        let drawn = draw(
+            "# First\n\nintro words\n\n## Zebra notes\n\n- alpha\n- beta\n\n### Quux\n\n`inline code`\n\n```\nfenced code\n```\n\n## The very last section\n\nfinal words"
+                .to_owned(),
+            true,
+        );
+        for text in [
+            "First",
+            "intro words",
+            "Zebra notes",
+            "alpha",
+            "beta",
+            "Quux",
+            "inline code",
+            "The very last section",
+            "final words",
+        ] {
+            assert!(drawn.has_label_containing(text), "{text}");
+        }
+        assert!(!drawn.has_label_containing("# "), "markers are not text");
+    }
+}

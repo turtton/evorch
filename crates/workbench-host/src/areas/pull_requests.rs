@@ -980,6 +980,11 @@ fn snapshot_view(snapshot: &stored::PullRequestSnapshot) -> SnapshotView {
             .title
             .as_ref()
             .map(|title| title.as_str().to_owned()),
+        body: snapshot
+            .display
+            .body
+            .as_ref()
+            .map(|body| body.as_str().to_owned()),
         fetched_at: snapshot.fetched_at_ns.map(millis),
         last_failure: snapshot
             .last_attempt
@@ -1077,5 +1082,125 @@ mod origin_tests {
             .collect();
         assert_eq!(origins, [(1, "run-a", "call-1"), (2, "run-b", "call-1")]);
         view.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use workbench_protocol::namespaces::pull_requests::MAX_BODY_BYTES;
+
+    fn facts() -> stored::PullRequestFacts {
+        stored::PullRequestFacts {
+            state: stored::PullRequestState::Open,
+            base_branch: "main".into(),
+            head_repository: None,
+            head_branch: "feat".into(),
+            head_sha: "a".repeat(40),
+            checks: Vec::new(),
+            checks_complete: true,
+            review_decision: stored::ReviewDecision::None,
+        }
+    }
+
+    /// Stores `raw` as the description of a linked pull request through the single writer and
+    /// reads the thread back the way a client's query does.
+    fn thread_view_of(raw: &str) -> ThreadPullRequest {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pull-requests.db");
+        let storage = storage::Storage::open(storage::StorageConfig {
+            db_path: path.clone(),
+            ..storage::StorageConfig::default()
+        })
+        .unwrap();
+        let handle = storage.handle();
+        let key = stored::PullRequestKey::github("o/r", 7).unwrap();
+        handle
+            .link_pull_request(stored::LinkPullRequest {
+                thread_id: "thread-1".into(),
+                key: key.clone(),
+                expected_revision: 0,
+                at_ns: 1,
+            })
+            .unwrap();
+        let seq = handle.begin_pull_request_fetch(&key).unwrap();
+        handle
+            .commit_pull_request_fetch_with_display(
+                &key,
+                seq,
+                facts(),
+                stored::PullRequestDisplay {
+                    title: None,
+                    body: stored::DisplayBody::from_untrusted(raw),
+                },
+                2,
+            )
+            .unwrap();
+        let reader = storage::Database::open_read_only(&path).unwrap();
+        read_thread(&reader, "thread-1").unwrap().into_view(
+            ThreadId::new("thread-1").unwrap(),
+            true,
+            true,
+            HeadAttribution::Unknown,
+        )
+    }
+
+    // Given: descriptions with every kind of character the storage cleans (C0, C1, DEL, invisible
+    // format, CRLF) and one that overflows the limit / When: stored, read back and put on the wire
+    // / Then: the reply validates, the Markdown lines survive and the sizes agree
+    #[test]
+    fn a_stored_body_always_passes_the_wire_rules_and_keeps_its_paragraphs() {
+        assert_eq!(MAX_BODY_BYTES, stored::PULL_REQUEST_BODY_MAX_BYTES);
+        let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+        let hostile = format!(
+            "# Title\r\n\r\nnul\u{0} bel\u{7} del\u{7f} c1\u{85} esc\u{1b} bidi\u{202e} zw\u{200b}\r\n\r\n\
+             - a\r\n\t- b\r\n"
+        );
+        let windows_secret = format!("key {token}\r\n\r\nafter");
+        for raw in [
+            hostile.as_str(),
+            windows_secret.as_str(),
+            "plain\r\n\r\ntext\r\n",
+            &"長".repeat(10_000),
+            &format!("{} {token}", "n".repeat(MAX_BODY_BYTES - 8)),
+        ] {
+            let view = thread_view_of(raw);
+            let body = view
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.body.as_deref());
+            assert!(body.is_some_and(|body| !body.is_empty()), "{raw:?}");
+            view.validate().unwrap();
+            let body = body.unwrap();
+            assert!(body.len() <= MAX_BODY_BYTES);
+            assert!(!body.contains('\r') && !body.contains("A1b2C3d4E5"));
+        }
+
+        let windows = thread_view_of("plain\r\n\r\ntext\r\n");
+        assert_eq!(
+            windows.snapshot.unwrap().body.as_deref(),
+            Some("plain\n\ntext")
+        );
+    }
+
+    // Given: a reply whose description breaks the wire rules / When: validated / Then: refused
+    #[test]
+    fn the_wire_refuses_a_body_over_the_limit_or_with_controls() {
+        let view = thread_view_of("text");
+        for bad in [
+            "x".repeat(MAX_BODY_BYTES + 1),
+            "a\u{1b}[31m".to_owned(),
+            "a\u{85}b".to_owned(),
+            String::new(),
+        ] {
+            let mut view = view.clone();
+            view.snapshot.as_mut().unwrap().body = Some(bad.clone());
+            assert!(view.validate().is_err(), "{bad:?}");
+        }
+        for good in ["x".repeat(MAX_BODY_BYTES), "a\r\n\tb\nc".to_owned()] {
+            let mut view = view.clone();
+            view.snapshot.as_mut().unwrap().body = Some(good);
+            view.validate().unwrap();
+        }
     }
 }

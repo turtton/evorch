@@ -58,6 +58,7 @@ use workspace_state::{
 
 const THREAD: &str = "t1";
 const MARKER: &str = "[harness-notice kind=pr_checks_failed";
+const BODY_MARKER: &str = "BODY-ONLY-FOR-THE-WINDOW-5d2f";
 
 struct Unisolated;
 impl runtime::SandboxFactory for Unisolated {
@@ -124,7 +125,12 @@ fn failing(head: &str) -> FetchedPullRequest {
         requested: key(),
         canonical: key(),
         url: "https://github.com/owner/repo/pull/7".into(),
-        display: Default::default(),
+        display: PullRequestDisplay {
+            title: None,
+            body: DisplayBody::from_untrusted(&format!(
+                "{BODY_MARKER}\n\n- a description for the card"
+            )),
+        },
         fetched_at_ns: 1,
         facts: PullRequestFacts {
             state: PullRequestState::Open,
@@ -764,6 +770,19 @@ auto_fix_enabled = {auto}
         "the third carries the same single notice"
     );
     assert_eq!(logs.requests().len(), 1, "one log request for one notice");
+    assert!(
+        read(&core)
+            .snapshot
+            .and_then(|snapshot| snapshot.body)
+            .is_some_and(|body| body.contains(BODY_MARKER)),
+        "the window was given the description, so its absence below is not for want of one"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains(BODY_MARKER)),
+        "a description is for the window only: it is on no wire to the provider"
+    );
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
         assert!(pair[1].to_string().len() > pair[0].to_string().len());

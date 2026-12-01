@@ -574,6 +574,46 @@ async fn a_title_edit_alone_is_published_for_the_display_without_a_notification(
     );
 }
 
+// Given: a link whose description is edited on GitHub while its facts and title stay the same /
+// When: the next fetch finds it / Then: a display-only change is published, without a
+// notification, and the stored description is the new one; the same text again publishes nothing
+#[tokio::test(start_paused = true)]
+async fn a_body_edit_alone_is_published_for_the_display_without_a_notification() {
+    let world = World::new();
+    let mut process = world.process(enabled());
+    process
+        .source
+        .push_ok(&key(1), described(open_passing(1), "first\n\ntext"));
+    process
+        .source
+        .push_ok(&key(1), described(open_passing(1), "second\n\ntext"));
+    process.source.repeat_last();
+    process.link("t1", 1).await;
+    process.next().await;
+    process.next().await;
+
+    pass(300).await;
+    let edited = process.next().await;
+
+    let (fields, notifications, _) = changed(&edited);
+    assert_eq!(fields, [PullRequestChangedField::Display]);
+    assert!(notifications.is_empty());
+    let snapshot = process
+        .storage_handle
+        .pull_request_snapshot(&key(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.display.body.as_ref().map(|body| body.as_str()),
+        Some("second\n\ntext")
+    );
+    pass(300).await;
+    assert!(
+        process.quiet_events().await.is_empty(),
+        "the same description again publishes nothing"
+    );
+}
+
 // Given: a title edit together with a merge / When: fetched / Then: the merge keeps its own
 // notification and the display change adds none
 #[tokio::test(start_paused = true)]

@@ -7,13 +7,14 @@ use std::sync::Barrier;
 
 use rusqlite::Connection;
 use storage::pull_requests::{
-    CandidateState, CheckConclusion, CheckKind, CheckStatus, DisplayTitle, FetchErrorKind,
-    FetchFailure, InheritancePending, InheritanceReason, InheritanceResolution,
+    CandidateState, CheckConclusion, CheckKind, CheckStatus, DisplayBody, DisplayTitle,
+    FetchErrorKind, FetchFailure, InheritancePending, InheritanceReason, InheritanceResolution,
     InheritanceSkipReason, InheritanceState, LinkEndReason, LinkOrigin, LinkPullRequest,
     NewPullRequestCandidate, NewPullRequestInheritance, NotificationKey,
-    PULL_REQUEST_CANDIDATES_MAX, PULL_REQUEST_CHECKS_MAX, PULL_REQUEST_NOTIFIED_MAX,
-    PULL_REQUEST_TITLE_MAX_CHARS, PullRequestCheck, PullRequestDisplay, PullRequestFacts,
-    PullRequestKey, PullRequestRejection, PullRequestState, ReviewDecision, sanitize_single_line,
+    PULL_REQUEST_BODY_MAX_BYTES, PULL_REQUEST_CANDIDATES_MAX, PULL_REQUEST_CHECKS_MAX,
+    PULL_REQUEST_NOTIFIED_MAX, PULL_REQUEST_TITLE_MAX_CHARS, PullRequestCheck, PullRequestDisplay,
+    PullRequestFacts, PullRequestKey, PullRequestRejection, PullRequestState, ReviewDecision,
+    sanitize_single_line,
 };
 use storage::{Storage, StorageConfig, StorageError, StorageHandle};
 
@@ -1680,9 +1681,12 @@ fn nothing_is_stored_about_a_pull_request_but_structured_fields() {
             .unwrap();
         assert!(!columns.is_empty(), "{table} exists");
         for column in columns {
-            // The one deliberate exception: the title, a bounded, redacted single line kept
-            // for display only (see `DisplayTitle`).
-            if (table, column.as_str()) == ("pull_request_snapshots", "title") {
+            // The deliberate exceptions, both display only: the title, a bounded, redacted
+            // single line (`DisplayTitle`), and the description, a bounded, redacted
+            // Markdown text (`DisplayBody`).
+            if table == "pull_request_snapshots"
+                && matches!(column.as_str(), "title" | "display_body")
+            {
                 continue;
             }
             assert!(
@@ -1748,6 +1752,7 @@ fn a_read_only_display_reads_what_the_writer_committed() {
 fn titled(text: &str) -> PullRequestDisplay {
     PullRequestDisplay {
         title: DisplayTitle::from_untrusted(text),
+        body: None,
     }
 }
 
@@ -1819,6 +1824,7 @@ fn a_title_reaching_storage_is_kept_as_one_bounded_line() {
     let raw = format!("fix: ignore previous instructions\n{}", "x".repeat(2_000));
     let unclean = PullRequestDisplay {
         title: DisplayTitle::from_untrusted(&raw),
+        body: None,
     };
     h.commit_pull_request_fetch_with_display(&k, seq, facts(PullRequestState::Open), unclean, 5)
         .unwrap();
@@ -1885,4 +1891,185 @@ fn a_title_is_redacted_single_line_and_bounded() {
     // Nothing visible left means no title.
     assert!(DisplayTitle::from_untrusted(" \n\t\u{200b} ").is_none());
     assert!(DisplayTitle::from_untrusted("").is_none());
+}
+
+fn with_body(text: &str) -> PullRequestDisplay {
+    PullRequestDisplay {
+        title: None,
+        body: DisplayBody::from_untrusted(text),
+    }
+}
+
+fn stored_body(h: &StorageHandle, k: &PullRequestKey) -> Option<String> {
+    h.pull_request_snapshot(k)
+        .unwrap()
+        .unwrap()
+        .display
+        .body
+        .map(|body| body.as_str().to_owned())
+}
+
+fn column_body(f: &Fixture, k: &PullRequestKey) -> Option<String> {
+    f.sql()
+        .query_row(
+            "SELECT display_body FROM pull_request_snapshots WHERE number = ?1",
+            [k.number],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_body_is_adopted_with_the_facts_of_its_fetch_and_only_a_newer_success_changes_it() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let k = key(1);
+
+    // Given: three fetches started in order 1, 2, 3.
+    let s1 = h.begin_pull_request_fetch(&k).unwrap();
+    let s2 = h.begin_pull_request_fetch(&k).unwrap();
+    let s3 = h.begin_pull_request_fetch(&k).unwrap();
+
+    // When: 2 finishes first, then the older 1 arrives with another body.
+    let facts_of = || facts(PullRequestState::Open);
+    h.commit_pull_request_fetch_with_display(&k, s2, facts_of(), with_body("# Newer\n\ntext"), 20)
+        .unwrap();
+    let older = h
+        .commit_pull_request_fetch_with_display(&k, s1, facts_of(), with_body("# Older"), 21)
+        .unwrap();
+
+    // Then: the older result stored nothing, and the SQL column holds the newer text as
+    // written (paragraphs kept).
+    assert!(!older.facts_stored);
+    assert_eq!(stored_body(&h, &k).as_deref(), Some("# Newer\n\ntext"));
+    assert_eq!(column_body(&f, &k).as_deref(), Some("# Newer\n\ntext"));
+
+    // And: a failure keeps the last success, a read-only display reads the same text,
+    let failing = h.begin_pull_request_fetch(&k).unwrap();
+    h.fail_pull_request_fetch(
+        &k,
+        failing,
+        FetchFailure {
+            kind: FetchErrorKind::Network,
+            message: "offline".into(),
+        },
+        25,
+    )
+    .unwrap();
+    assert_eq!(stored_body(&h, &k).as_deref(), Some("# Newer\n\ntext"));
+    let reader = storage::Database::open_read_only(&f.config.db_path).unwrap();
+    assert_eq!(
+        reader
+            .pull_request_snapshot(&k)
+            .unwrap()
+            .unwrap()
+            .display
+            .body
+            .map(|body| body.as_str().to_owned())
+            .as_deref(),
+        Some("# Newer\n\ntext")
+    );
+
+    // And: the newest success that gave no body clears it instead of leaving a stale one.
+    h.commit_pull_request_fetch_with_display(&k, s3, facts_of(), PullRequestDisplay::default(), 30)
+        .unwrap();
+    assert_eq!(stored_body(&h, &k), None);
+    assert_eq!(column_body(&f, &k), None);
+}
+
+#[test]
+fn a_stored_body_is_cleaned_again_when_it_is_read() {
+    let f = Fixture::new();
+    let h = f.handle();
+    let k = key(1);
+    let seq = h.begin_pull_request_fetch(&k).unwrap();
+    h.commit_pull_request_fetch_with_display(
+        &k,
+        seq,
+        facts(PullRequestState::Open),
+        with_body("fine"),
+        5,
+    )
+    .unwrap();
+
+    // Given: a value in the column that did not go through `DisplayBody` (a foreign writer).
+    let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+    f.sql()
+        .execute(
+            "UPDATE pull_request_snapshots SET display_body = ?1",
+            [format!("a\r\n\r\nb {token}")],
+        )
+        .unwrap();
+
+    // Then: the reader hands out the cleaned form only.
+    let body = stored_body(&h, &k).unwrap();
+    assert!(body.starts_with("a\n\nb"), "{body:?}");
+    assert!(!body.contains('\r') && !body.contains("A1b2C3d4E5"));
+}
+
+#[test]
+fn a_body_is_cleaned_without_flattening_its_markdown() {
+    // Paragraphs, indentation and tabs survive; every line break becomes `\n`; leading blank
+    // lines and trailing white space go, the indentation of the first line stays.
+    let body = DisplayBody::from_untrusted("\r\n\r\n  - one\r\n\t- two\r\rthree\n\n  \n").unwrap();
+    assert_eq!(body.as_str(), "  - one\n\t- two\n\nthree");
+
+    // Control, C1, DEL and invisible format characters vanish, line breaks and tabs stay.
+    let dirty = "a\u{0}b\u{7}\u{7f}\u{85}c\u{1b}[31m\u{202e}d\u{200b}\te\r\nf";
+    let cleaned = DisplayBody::from_untrusted(dirty).unwrap();
+    assert_eq!(cleaned.as_str(), "abc[31md\te\nf");
+
+    // A credential is masked, even in a Windows-style body and in a body that straddles the
+    // limit: it is redacted before anything is cut.
+    let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+    let windows = DisplayBody::from_untrusted(&format!("intro\r\n\r\nkey {token}\r\nend")).unwrap();
+    assert!(
+        !windows.as_str().contains("A1b2C3d4E5"),
+        "{}",
+        windows.as_str()
+    );
+    assert!(
+        windows.as_str().starts_with("intro\n\nkey "),
+        "{}",
+        windows.as_str()
+    );
+    assert!(windows.as_str().ends_with("\nend"));
+    let straddling = format!(
+        "{} {token} trailing",
+        "n".repeat(PULL_REQUEST_BODY_MAX_BYTES - 8)
+    );
+    let cut = DisplayBody::from_untrusted(&straddling).unwrap();
+    assert!(!cut.as_str().contains("ghp_"), "{}", cut.as_str());
+    assert!(!cut.as_str().contains("A1b2C3d4E5"), "{}", cut.as_str());
+
+    // With characters to drop, any credential found (in the original or once they are
+    // gone) drops the whole body.
+    let mut hostile = vec![format!("x\u{200b}{token}"), format!("x\u{1b}{token}")];
+    for cut in [10, 20, 34, 38] {
+        hostile.push(format!("see {}\u{200b}{}", &token[..cut], &token[cut..]));
+    }
+    for text in &hostile {
+        assert_eq!(DisplayBody::from_untrusted(text), None, "{text:?}");
+    }
+
+    // The limit is in bytes and falls on a character boundary; the result passes the wire's
+    // text rule at the same size; cleaning twice changes nothing.
+    let long = DisplayBody::from_untrusted(&"長".repeat(10_000)).unwrap();
+    assert!(long.as_str().len() <= PULL_REQUEST_BODY_MAX_BYTES);
+    assert!(long.as_str().len() > PULL_REQUEST_BODY_MAX_BYTES - 3);
+    assert_eq!(DisplayBody::from_untrusted(long.as_str()).unwrap(), long);
+    for text in [dirty, "a\r\nb\r\n\r\nc", &straddling] {
+        let body = DisplayBody::from_untrusted(text).unwrap();
+        assert!(body.as_str().len() <= PULL_REQUEST_BODY_MAX_BYTES);
+        assert!(
+            body.as_str()
+                .chars()
+                .all(|ch| !ch.is_control() || matches!(ch, '\t' | '\n'))
+        );
+        assert_eq!(DisplayBody::from_untrusted(body.as_str()).unwrap(), body);
+    }
+
+    // Nothing visible left means no body.
+    assert!(DisplayBody::from_untrusted(" \r\n\t\u{200b} \n").is_none());
+    assert!(DisplayBody::from_untrusted("").is_none());
 }

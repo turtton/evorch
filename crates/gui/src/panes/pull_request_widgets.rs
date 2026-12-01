@@ -14,6 +14,8 @@ use std::time::Duration;
 use egui::{Align, Color32, Layout, RichText, Sense, Ui};
 use workbench_protocol::namespaces::pull_requests::{PullRequestState, ReviewDecision};
 
+mod body;
+
 use crate::format;
 use crate::theme::icons;
 use crate::theme::text::{h3, medium, muted};
@@ -712,6 +714,32 @@ pub struct FactsRows<'a> {
     pub checks_complete: bool,
 }
 
+/// The tabs of the expanded bar. Overview (the description) is the first one drawn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrTab {
+    #[default]
+    Overview,
+    Checks,
+    Details,
+}
+
+impl PrTab {
+    pub const ALL: [Self; 3] = [Self::Overview, Self::Checks, Self::Details];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Checks => "Checks",
+            Self::Details => "Details",
+        }
+    }
+}
+
+/// The height of the tab's content, the same for every tab so that switching never moves
+/// the controls below it. Bounded by what the bar may take.
+pub const TAB_VIEWPORT_HEIGHT: f32 = 120.0;
+
 /// Everything the bar draws, built by its owner from what it read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarView<'a> {
@@ -720,6 +748,10 @@ pub struct BarView<'a> {
     pub label: Option<String>,
     /// The cleaned title, drawn as plain text.
     pub title: Option<&'a str>,
+    /// The cleaned description (Markdown), drawn passively in the Overview tab.
+    pub body: Option<&'a str>,
+    /// The selected tab of the expanded details.
+    pub tab: PrTab,
     pub glyph: PrGlyph,
     pub ci: String,
     pub statuses: Vec<Status>,
@@ -748,6 +780,8 @@ pub enum BarChoice {
     SendToAgent,
     ResetCount,
     ToggleExpanded,
+    /// A tab of the expanded details; the selection is the screen's own, no command.
+    SelectTab(PrTab),
 }
 
 /// Draws the bar as a bottom panel. `conversation_height` is the height of the area the bar
@@ -764,14 +798,17 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
         .frame(frame)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = SP_1;
-            let fixed = ui.spacing().interact_size.y + SP_1 * 4.0 + 2.0;
+            let mut fixed = ui.spacing().interact_size.y + SP_1 * 4.0 + 2.0;
+            if ui.available_width() < SUMMARY_ROW_MIN_WIDTH {
+                fixed += WRAPPED_SUMMARY_EXTRA;
+            }
             if view.expanded {
                 let room = (max_bar_height(conversation_height) - fixed).max(ROW_DENSE);
                 egui::ScrollArea::vertical()
                     .id_salt("pull-request-details")
                     .max_height(room)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| details(ui, view));
+                    .show(ui, |ui| details(ui, view, room, &mut asked));
                 ui.separator();
             }
             summary_row(ui, view, &mut asked);
@@ -784,23 +821,15 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
 pub fn bar_inline(ui: &mut Ui, view: &BarView<'_>, details_height: f32) -> Option<BarChoice> {
     let mut asked = None;
     ui.spacing_mut().item_spacing.y = SP_1;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = SP_2;
-        summary_facts(ui, view, &mut asked);
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = SP_2;
-        auto_fix_toggle(ui, view, &mut asked);
-        send_and_reset(ui, view, &mut asked, ControlOrder::LeftToRight);
-        refresh_and_unlink(ui, view, &mut asked, ControlOrder::LeftToRight);
-    });
+    summary_wrapped(ui, view, &mut asked);
     if view.expanded {
         ui.separator();
+        let room = details_height.max(ROW_DENSE);
         egui::ScrollArea::vertical()
             .id_salt("pull-request-details")
-            .max_height(details_height.max(ROW_DENSE))
+            .max_height(room)
             .auto_shrink([false, true])
-            .show(ui, |ui| details(ui, view));
+            .show(ui, |ui| details(ui, view, room, &mut asked));
     }
     asked
 }
@@ -965,7 +994,31 @@ fn auto_fix_toggle(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice
     }
 }
 
+/// Narrower than this the one-row summary has no room for its facts and its controls, so they
+/// wrap (as in the Pull requests tab) instead of running over one another.
+const SUMMARY_ROW_MIN_WIDTH: f32 = 640.0;
+/// What the wrapped summary takes beyond one row, when the bar limits its height.
+const WRAPPED_SUMMARY_EXTRA: f32 = 64.0;
+
+/// The summary, then the controls, each wrapping within the width.
+fn summary_wrapped(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_2;
+        summary_facts(ui, view, asked);
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_2;
+        auto_fix_toggle(ui, view, asked);
+        send_and_reset(ui, view, asked, ControlOrder::LeftToRight);
+        refresh_and_unlink(ui, view, asked, ControlOrder::LeftToRight);
+    });
+}
+
 fn summary_row(ui: &mut Ui, view: &BarView<'_>, asked: &mut Option<BarChoice>) {
+    if ui.available_width() < SUMMARY_ROW_MIN_WIDTH {
+        summary_wrapped(ui, view, asked);
+        return;
+    }
     // One row tall. `with_layout` alone fills all the height left, which a panel keeps from
     // the last frame, so a bar that was expanded would stay as tall after collapsing.
     let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -1063,8 +1116,13 @@ fn hover(response: egui::Response, text: &str) -> egui::Response {
         .on_disabled_hover_text(text.to_owned())
 }
 
-fn details(ui: &mut Ui, view: &BarView<'_>) {
+/// The expanded part of the bar, within `room`: what identifies the pull request and whatever
+/// needs attention, then the tab row, then the selected tab in a viewport of a fixed height.
+/// The status lines and the checkout warnings sit between the two and stay in view whichever tab
+/// is open.
+fn details(ui: &mut Ui, view: &BarView<'_>, room: f32, asked: &mut Option<BarChoice>) {
     ui.spacing_mut().item_spacing.y = SP_1;
+    let top = ui.cursor().top();
     let Some(facts) = &view.facts else {
         ui.label(muted(match view.failure_message {
             Some(message) => format!("Not fetched yet: {message}"),
@@ -1072,51 +1130,26 @@ fn details(ui: &mut Ui, view: &BarView<'_>) {
         }));
         return;
     };
-    if let Some(label) = &view.label {
-        ui.label(medium(label));
-    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_2;
+        if let Some(label) = &view.label {
+            ui.label(medium(label));
+        }
+        ui.label(muted(format!("Review: {}", review_word(facts.review))));
+    });
     if let Some(title) = view.title {
-        ui.add(egui::Label::new(title).wrap());
+        // Two lines at most, so a long title cannot push the tabs out of reach; the summary row
+        // and the hover of a cut title carry the rest.
+        let mut job = egui::text::LayoutJob::simple(
+            title.to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+            ui.available_width(),
+        );
+        job.wrap.max_rows = 2;
+        ui.add(egui::Label::new(job).wrap()).on_hover_text(title);
     }
-    checks(ui, facts, view.failure_message.is_none());
-    ui.add_space(SP_1);
-    egui::Grid::new("pull-request-facts")
-        .num_columns(2)
-        .spacing([SP_3, SP_1])
-        .show(ui, |ui| {
-            let row = |ui: &mut Ui, name: &str, value: RichText| {
-                ui.label(muted(name));
-                ui.label(value);
-                ui.end_row();
-            };
-            row(ui, "State", RichText::new(state_word(facts.state)));
-            row(
-                ui,
-                "Branch",
-                RichText::new(format!("{} ← {}", facts.base_branch, facts.head_branch)),
-            );
-            row(
-                ui,
-                "Head",
-                RichText::new(facts.head_sha).monospace().size(FONT_SMALL),
-            );
-            if let Some(local) = view.local_head {
-                row(
-                    ui,
-                    "Local HEAD",
-                    RichText::new(local).monospace().size(FONT_SMALL),
-                );
-            }
-            row(ui, "Review", RichText::new(review_word(facts.review)));
-            if let Some(at) = view.fetched_at_ns {
-                ui.label(muted("Fetched"));
-                ui.label(age(view.now_ns, at))
-                    .on_hover_text(format::utc_timestamp(
-                        chrono::DateTime::from_timestamp_nanos(at),
-                    ));
-                ui.end_row();
-            }
-        });
+    tab_row(ui, view, facts, asked);
     for line in status_lines(view) {
         ui.label(RichText::new(line.text).color(line.color));
     }
@@ -1126,17 +1159,119 @@ fn details(ui: &mut Ui, view: &BarView<'_>) {
                 .color(palette().WARNING_FG),
         );
     }
+    // What the header took is off the room; the rest is the content, the same on every tab
+    // because the header is.
+    let viewport =
+        (room - (ui.cursor().top() - top) - SP_1).clamp(ROW_DENSE * 2.0, TAB_VIEWPORT_HEIGHT);
+    tab_content(ui, view, facts, viewport);
+}
+
+fn tab_row(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>, asked: &mut Option<BarChoice>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SP_1;
+        for tab in PrTab::ALL {
+            let selected = view.tab == tab;
+            let mut text = RichText::new(tab.label());
+            if tab == PrTab::Checks && facts.checks.iter().any(CheckRow::failed) {
+                text = text.color(palette().ERROR_FG);
+            }
+            if ui.selectable_label(selected, text).clicked() && !selected {
+                *asked = Some(BarChoice::SelectTab(tab));
+            }
+        }
+    });
+}
+
+/// The selected tab, in a scroll area of the same height for every tab. Lines wrap at the
+/// width of the card; only what cannot (a wide table or code line) scrolls sideways, inside
+/// the viewport, so the card never grows wider than the room it was given.
+fn tab_content(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>, viewport: f32) {
+    let width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
+    egui::ScrollArea::both()
+        .id_salt(("pull-request-tab", view.number, view.tab))
+        .auto_shrink([false, false])
+        .max_height(viewport)
+        .show(ui, |ui| {
+            ui.set_max_width(width);
+            match view.tab {
+                PrTab::Overview => match view.body {
+                    Some(body) => body::show(ui, body, width),
+                    None => {
+                        ui.label(muted("No description"));
+                    }
+                },
+                PrTab::Checks => {
+                    if !checks(ui, facts, view.failure_message.is_none()) {
+                        ui.label(muted("No checks reported"));
+                    }
+                }
+                PrTab::Details => facts_grid(ui, view, facts),
+            }
+        });
+}
+
+/// A value that may have no break in it (a hash, a branch): it wraps anywhere.
+fn breakable(ui: &mut Ui, text: &str, monospace: bool) {
+    let font = if monospace {
+        egui::FontId::monospace(FONT_SMALL)
+    } else {
+        egui::TextStyle::Body.resolve(ui.style())
+    };
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        font,
+        ui.visuals().text_color(),
+        ui.available_width(),
+    );
+    job.wrap.break_anywhere = true;
+    ui.add(egui::Label::new(job).wrap());
+}
+
+fn facts_grid(ui: &mut Ui, view: &BarView<'_>, facts: &FactsRows<'_>) {
+    egui::Grid::new(("pull-request-facts", view.number))
+        .num_columns(2)
+        .spacing([SP_3, SP_1])
+        .show(ui, |ui| {
+            ui.label(muted("State"));
+            ui.label(state_word(facts.state));
+            ui.end_row();
+            ui.label(muted("Branch"));
+            breakable(
+                ui,
+                &format!("{} ← {}", facts.base_branch, facts.head_branch),
+                false,
+            );
+            ui.end_row();
+            ui.label(muted("Head"));
+            breakable(ui, facts.head_sha, true);
+            ui.end_row();
+            if let Some(local) = view.local_head {
+                ui.label(muted("Local HEAD"));
+                breakable(ui, local, true);
+                ui.end_row();
+            }
+            if let Some(at) = view.fetched_at_ns {
+                ui.label(muted("Fetched"));
+                ui.label(age(view.now_ns, at))
+                    .on_hover_text(format::utc_timestamp(
+                        chrono::DateTime::from_timestamp_nanos(at),
+                    ));
+                ui.end_row();
+            }
+        });
 }
 
 /// Failures one by one, the checks still running one by one, and everything that passed on one
-/// line.
-fn checks(ui: &mut Ui, facts: &FactsRows<'_>, fetch_worked: bool) {
+/// line. Returns whether anything was drawn.
+fn checks(ui: &mut Ui, facts: &FactsRows<'_>, fetch_worked: bool) -> bool {
     if facts.state != PullRequestState::Open && facts.checks.is_empty() {
-        return;
+        return false;
     }
+    let mut drawn = false;
     let mut passed = 0;
     for check in &facts.checks {
         if check.failed() {
+            drawn = true;
             ui.label(
                 RichText::new(icons::with_icon(
                     icons::X,
@@ -1145,6 +1280,7 @@ fn checks(ui: &mut Ui, facts: &FactsRows<'_>, fetch_worked: bool) {
                 .color(palette().ERROR_FG),
             );
         } else if !check.completed() {
+            drawn = true;
             ui.label(
                 RichText::new(icons::with_icon(
                     icons::CIRCLE,
@@ -1155,6 +1291,7 @@ fn checks(ui: &mut Ui, facts: &FactsRows<'_>, fetch_worked: bool) {
         } else if check.passed() {
             passed += 1;
         } else {
+            drawn = true;
             ui.label(
                 RichText::new(icons::with_icon(
                     icons::QUESTION,
@@ -1165,6 +1302,7 @@ fn checks(ui: &mut Ui, facts: &FactsRows<'_>, fetch_worked: bool) {
         }
     }
     if passed > 0 {
+        drawn = true;
         // A pass is only drawn as success while the list is the whole list and the newest fetch
         // worked; otherwise it is a count, in neutral.
         let (icon, color) = if fetch_worked && facts.checks_complete {
@@ -1175,8 +1313,10 @@ fn checks(ui: &mut Ui, facts: &FactsRows<'_>, fetch_worked: bool) {
         ui.label(RichText::new(icons::with_icon(icon, format!("{passed} passed"))).color(color));
     }
     if !facts.checks_complete {
+        drawn = true;
         ui.label(muted("The list of checks is incomplete"));
     }
+    drawn
 }
 
 /// `#12 ✓`: the pull request's number and its glyph. The glyph class also has a word, in the

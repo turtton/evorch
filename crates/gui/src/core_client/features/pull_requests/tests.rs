@@ -5,7 +5,7 @@ use crate::core_client::features::execution::tests::{
 use crate::core_client::features::{
     FeatureAction, FeatureError, FeatureFrame, FeatureReply, FeatureRequest, FeatureView,
 };
-use crate::panes::pull_request_widgets::{INPUT_LABEL, MOVE_LABEL, PrGlyph};
+use crate::panes::pull_request_widgets::{INPUT_LABEL, MOVE_LABEL, PrGlyph, PrTab};
 use egui::accesskit::Role;
 use egui_kittest::{
     Harness,
@@ -23,6 +23,7 @@ use workbench_protocol::{
 
 const THREAD: &str = "t1";
 const HEAD: &str = "0123456789abcdef";
+const OVERVIEW_BODY: &str = "## Summary\n\nHonour the redirect target.\n\n- one\n- two";
 
 fn reference() -> PullRequestRef {
     PullRequestRef {
@@ -83,6 +84,7 @@ fn open_snapshot(failing: bool) -> SnapshotView {
             review_decision: ReviewDecision::None,
         }),
         title: Some("Fix the redirect".into()),
+        body: Some(OVERVIEW_BODY.into()),
         fetched_at: Some(UnixMillis(u64::try_from(now_ns() / 1_000_000).unwrap())),
         last_failure: None,
         consecutive_failures: 0,
@@ -599,29 +601,84 @@ fn the_bar_is_offered_only_for_the_selected_linked_thread() {
     );
 }
 
+/// The thread changed on the core and the screen reads it again, getting `view`.
+fn reread(screen: &mut Harness<'static, Screen>, view: ThreadPullRequest) {
+    feature(screen).event(&UiEvent::PullRequests(
+        PullRequestsEvent::PullRequestChanged {
+            thread: thread(),
+            pull_request: reference(),
+            change: PullRequestChange::FactsChanged,
+            link_revision: Revision(4),
+            transition_seq: Sequence(2),
+            notifications: vec![],
+        },
+    ));
+    let read = asked(screen);
+    assert_eq!(read.len(), 1);
+    answer(screen, read[0].tag, thread_reply(view));
+}
+
+fn chosen_tab(screen: &mut Harness<'static, Screen>) -> PrTab {
+    feature(screen).bar().unwrap().view.tab
+}
+
+// Given: a bar whose tab the person chose / When: the thread is read again with the same link,
+// then with another link, then a failure begins / Then: choosing sends nothing to the core, a
+// read of the same link keeps the tab, another link starts on the Overview again, and only a
+// move into failure opens the Checks
+#[test]
+fn the_chosen_tab_is_the_screens_own_and_follows_the_link_and_a_move_into_failure() {
+    let mut screen = loaded(view(true));
+    assert_eq!(chosen_tab(&mut screen), PrTab::Overview);
+
+    let select = feature(&mut screen)
+        .bar()
+        .unwrap()
+        .action(BarChoice::SelectTab(PrTab::Details));
+    feature(&mut screen).enqueue_bar(select);
+    screen.run_steps(2);
+    assert_eq!(chosen_tab(&mut screen), PrTab::Details);
+    assert!(
+        asked(&mut screen).is_empty(),
+        "choosing a tab sends nothing"
+    );
+
+    reread(&mut screen, view(true));
+    assert_eq!(
+        chosen_tab(&mut screen),
+        PrTab::Details,
+        "a re-read keeps it"
+    );
+
+    let mut relinked = view(true);
+    relinked.link.as_mut().unwrap().link_revision = Revision(5);
+    reread(&mut screen, relinked);
+    assert_eq!(
+        chosen_tab(&mut screen),
+        PrTab::Overview,
+        "another link starts on the Overview"
+    );
+
+    let mut relinked_failing = failing(view(true));
+    relinked_failing.link.as_mut().unwrap().link_revision = Revision(5);
+    reread(&mut screen, relinked_failing);
+    assert_eq!(chosen_tab(&mut screen), PrTab::Checks);
+}
+
 #[test]
 fn a_move_into_failure_expands_the_bar_once() {
     let mut screen = loaded(view(true));
     let expanded =
         |screen: &mut Harness<'static, Screen>| feature(screen).bar().unwrap().view.expanded;
     assert!(!expanded(&mut screen));
-    let refresh = |screen: &mut Harness<'static, Screen>, view: ThreadPullRequest| {
-        feature(screen).event(&UiEvent::PullRequests(
-            PullRequestsEvent::PullRequestChanged {
-                thread: thread(),
-                pull_request: reference(),
-                change: PullRequestChange::FactsChanged,
-                link_revision: Revision(4),
-                transition_seq: Sequence(2),
-                notifications: vec![],
-            },
-        ));
-        let read = asked(screen);
-        assert_eq!(read.len(), 1);
-        answer(screen, read[0].tag, thread_reply(view));
-    };
+    let refresh = reread;
     refresh(&mut screen, failing(view(true)));
     assert!(expanded(&mut screen), "a move into failure expands the bar");
+    assert_eq!(
+        chosen_tab(&mut screen),
+        PrTab::Checks,
+        "and opens on the checks"
+    );
     let toggle = feature(&mut screen)
         .bar()
         .unwrap()
@@ -1006,7 +1063,12 @@ fn a_bar_press_is_dropped_when_a_newer_read_lands_before_it_is_applied() {
     screen.get_by_label(failure_label(ErrorCode::StaleRevision, false));
 }
 
+/// The bar on its Checks tab (the one a failure opens), 800 wide.
 fn drawn_bar(shown: ThreadPullRequest, expanded: bool) -> Harness<'static> {
+    drawn_bar_on(shown, expanded, PrTab::Checks)
+}
+
+fn drawn_bar_on(shown: ThreadPullRequest, expanded: bool, tab: PrTab) -> Harness<'static> {
     let mut harness = Harness::new_ui(move |ui| {
         crate::theme::install(ui.ctx());
         let bar = view::bar_view(
@@ -1016,6 +1078,7 @@ fn drawn_bar(shown: ThreadPullRequest, expanded: bool) -> Harness<'static> {
                 collapsible: true,
                 actions_enabled: true,
                 now_ns: now_ns(),
+                tab,
             },
         )
         .expect("a linked thread has a bar");
@@ -1239,12 +1302,56 @@ fn a_failing_titled_bar(title: &str) -> ThreadPullRequest {
     shown
 }
 
-// Given: a failing pull request with a title, and a local checkout at another commit
-// When: the bar is drawn collapsed, then expanded
-// Then: the collapsed bar is the number, state, title and CI words and leaves the check list,
-// the branch and the commits to the details, which carry them
+/// A bar that keeps the tab chosen on it, as the screen does, in a card `width` wide, and a
+/// handle to read the tab chosen so far.
+fn tabbed_bar(
+    shown: ThreadPullRequest,
+    width: f32,
+    inline: bool,
+) -> (Harness<'static>, std::rc::Rc<std::cell::Cell<PrTab>>) {
+    const HEIGHT: f32 = 800.0;
+    let tab = std::rc::Rc::new(std::cell::Cell::new(PrTab::default()));
+    let chosen = tab.clone();
+    let harness = Harness::builder()
+        .with_size(egui::vec2(width, HEIGHT))
+        .build_ui(move |ui| {
+            crate::theme::install(ui.ctx());
+            let bar = view::bar_view(
+                &shown,
+                view::BarShape {
+                    expanded: true,
+                    collapsible: true,
+                    actions_enabled: true,
+                    now_ns: now_ns(),
+                    tab: chosen.get(),
+                },
+            )
+            .expect("a linked thread has a bar");
+            let asked = if inline {
+                widgets::bar_inline(ui, &bar, HEIGHT * 0.6)
+            } else {
+                widgets::bar(ui, &bar, HEIGHT)
+            };
+            if let Some(BarChoice::SelectTab(next)) = asked {
+                chosen.set(next);
+            }
+        });
+    (harness, tab)
+}
+
+/// Presses the tab named `name` and lets the bar settle.
+fn open_tab(harness: &mut Harness<'static>, name: &str) {
+    harness.get_by_label(name).click();
+    harness.run_steps(4);
+}
+
+// Given: a failing pull request with a title, a description and a local checkout at another
+// commit / When: the bar is drawn collapsed, then expanded and each tab is pressed in turn /
+// Then: the collapsed bar is the number, state, title and CI words and leaves everything else
+// to the details; the header keeps the review and the checkout warning in view whichever tab is
+// open; each tab shows its own content and hides the others'
 #[test]
-fn the_collapsed_bar_is_a_summary_and_the_expanded_one_lists_checks_and_facts() {
+fn the_collapsed_bar_is_a_summary_and_each_tab_of_the_expanded_one_shows_its_own_part() {
     let mut shown = a_failing_titled_bar("feat(gui): show the pull request title");
     shown.local_head = Some("bbbbbbbbbbbb".into());
     shown
@@ -1265,23 +1372,143 @@ fn the_collapsed_bar_is_a_summary_and_the_expanded_one_lists_checks_and_facts() 
     ] {
         assert!(has_label(&collapsed, wanted), "{wanted}");
     }
-    for details in ["feat/x", "test · failure", "main ← feat/x"] {
+    for details in [
+        "feat/x",
+        "test · failure",
+        "main ← feat/x",
+        "Honour the redirect target.",
+    ] {
         assert!(!has_label_containing(&collapsed, details), "{details}");
     }
 
-    let expanded = drawn_bar(shown, true);
-    for wanted in [
-        "test · failure",
-        "1 passed",
-        "main ← feat/x",
-        "Review required",
-        "0123456",
+    let (mut bar, tab) = tabbed_bar(shown, 800.0, false);
+    bar.run_steps(4);
+    let always = [
+        "Review: Review required",
         "Local HEAD bbbbbbb differs from the pull request head 0123456",
-    ] {
-        assert!(has_label_containing(&expanded, wanted), "{wanted}");
+    ];
+    let overview = ["Honour the redirect target."];
+    let checks = ["test · failure", "1 passed"];
+    let details = [
+        "main ← feat/x",
+        "0123456789abcdef",
+        "bbbbbbbbbbbb",
+        "Fetched",
+    ];
+    let expect = |bar: &Harness<'static>, shows: &[&str], hides: &[&[&str]]| {
+        for wanted in always.iter().chain(shows) {
+            assert!(has_label_containing(bar, wanted), "{wanted}");
+        }
+        for hidden in hides.iter().copied().flatten() {
+            assert!(!has_label_containing(bar, hidden), "{hidden}");
+        }
+    };
+    assert_eq!(tab.get(), PrTab::Overview, "the Overview is the first tab");
+    expect(&bar, &overview, &[&checks, &details]);
+    open_tab(&mut bar, "Checks");
+    assert_eq!(tab.get(), PrTab::Checks);
+    expect(&bar, &checks, &[&overview, &details]);
+    open_tab(&mut bar, "Details");
+    assert_eq!(tab.get(), PrTab::Details);
+    expect(&bar, &details, &[&overview, &checks]);
+    open_tab(&mut bar, "Overview");
+    expect(&bar, &overview, &[&checks, &details]);
+}
+
+// Given: a pull request without a description, and one without checks / When: their tabs are
+// opened / Then: each says it has nothing instead of drawing an empty box
+#[test]
+fn a_tab_without_content_says_so() {
+    let without_body = changed_snapshot(|snapshot| snapshot.body = None);
+    drawn_bar_on(without_body, true, PrTab::Overview).get_by_label("No description");
+    let without_checks = with_checks(vec![], true);
+    drawn_bar_on(without_checks, true, PrTab::Checks).get_by_label("No checks reported");
+}
+
+// Given: a description with a heading, a list and a section deep in the text / When: the
+// Overview is drawn / Then: it is the Markdown as written (nothing summarized or selected): the
+// heading and the list are drawn as such, without their markers
+#[test]
+fn the_overview_draws_the_description_as_markdown_without_choosing_sections() {
+    let body = "## Summary\n\nFirst paragraph.\n\n- one\n- two\n\n### Odd name\n\nlast words";
+    let shown = changed_snapshot(|snapshot| snapshot.body = Some(body.into()));
+    let harness = drawn_bar_on(shown, true, PrTab::Overview);
+    for text in ["Summary", "First paragraph.", "one", "two"] {
+        assert!(has_label(&harness, text), "{text}");
+    }
+    assert!(!has_label_containing(&harness, "##"));
+}
+
+// Given: failing facts, a very long description, an unbroken branch and hash, in cards 220,
+// 340 and 700 wide, in the conversation bar and in the Pull requests tab / When: each tab is
+// opened / Then: nothing is drawn outside the card, the content area has the same height on
+// every tab, the end of a long description is reachable by scrolling, and the controls stay
+// on screen and pressable
+#[test]
+fn the_card_holds_at_narrow_widths_in_both_places() {
+    let long_branch = "feature/an-unbroken-branch-name-".repeat(6);
+    for inline in [false, true] {
+        for width in [220.0_f32, 340.0, 700.0] {
+            let mut shown = failing(view(true));
+            shown.local_head = Some("b".repeat(40));
+            {
+                let snapshot = shown.snapshot.as_mut().unwrap();
+                snapshot.title =
+                    Some("長いタイトルがカードの幅に収まらず折り返される場合の確認".repeat(3));
+                let facts = snapshot.facts.as_mut().unwrap();
+                facts.head_branch = long_branch.clone();
+                facts.head_sha = "a".repeat(40);
+                let mut body = (0..40)
+                    .map(|line| format!("paragraph {line} with words that wrap around"))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                body.push_str("\n\n| a very wide table heading | another wide heading |\n|---|---|\n| cell | cell |\n\n```\nlet unbroken = \"a very long line of code that cannot wrap at all\";\n```\n\nTHE-END");
+                snapshot.body = Some(body);
+            }
+            let (mut bar, tab) = tabbed_bar(shown, width, inline);
+            bar.run_steps(4);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+            let mut content_heights = Vec::new();
+            for name in ["Overview", "Checks", "Details"] {
+                open_tab(&mut bar, name);
+                let place = format!("{name} at {width} (inline {inline})");
+                assert_eq!(tab.get().label(), name, "{place}");
+                for control in ["Refresh", "Unlink", "Overview", "Checks", "Details"] {
+                    let rect = bar.get_by_label(control).rect();
+                    assert!(
+                        screen.contains_rect(rect),
+                        "{control} is off the card: {rect:?}, {place}"
+                    );
+                }
+                let nodes: Vec<_> = bar
+                    .root()
+                    .children_recursive()
+                    .filter_map(|node| node.accesskit_node().label().map(|_| node.rect()))
+                    .collect();
+                // Text may be clipped by the content area, but nothing sits right of the card.
+                for rect in &nodes {
+                    assert!(rect.left() < width + 1.0, "{rect:?} is outside, {place}");
+                }
+                content_heights.push(content_height(&bar, name));
+            }
+            assert!(
+                content_heights
+                    .windows(2)
+                    .all(|pair| (pair[0] - pair[1]).abs() < 1.0),
+                "the content area changes height with the tab: {content_heights:?}"
+            );
+        }
     }
 }
 
+/// The height of the tab's content area: from the bottom of the tab row to the top of the
+/// summary row's controls, which is the same for every tab.
+fn content_height(bar: &Harness<'static>, _tab: &str) -> f32 {
+    bar.get_by_label("Details").rect().bottom();
+    let top = bar.get_by_label("Details").rect().bottom();
+    let bottom = bar.get_by_label("Refresh").rect().top();
+    bottom - top
+}
 // Given: a pull request without a title
 // Then: the bar names its branch instead; with a title the branch is not on the summary
 #[test]
@@ -1359,6 +1586,7 @@ fn clicked_on_bar(shown: ThreadPullRequest, control: &str) -> (Harness<'static>,
                 collapsible: true,
                 actions_enabled: true,
                 now_ns: now_ns(),
+                tab: PrTab::Checks,
             },
         )
         .expect("a linked thread has a bar");
@@ -1423,6 +1651,7 @@ fn an_expanded_bar_with_sixty_checks_stays_within_its_limit_and_keeps_refresh_us
                     collapsible: true,
                     actions_enabled: true,
                     now_ns: now_ns(),
+                    tab: PrTab::Checks,
                 },
             )
             .expect("a linked thread has a bar");
@@ -1529,6 +1758,7 @@ fn a_local_checkout_that_disagrees_is_warned_about() {
                 collapsible: true,
                 actions_enabled: true,
                 now_ns: now_ns(),
+                tab: PrTab::Checks,
             },
         )
         .unwrap()
@@ -1611,7 +1841,18 @@ fn a_bar_without_the_auto_fix_answer_offers_refresh_and_unlink_and_no_notice_wor
         .filter_map(|node| node.accesskit_node().label().map(|label| label.to_string()))
         .collect();
     buttons.sort();
-    assert_eq!(buttons, ["Collapse pull request", "Refresh", "Unlink"]);
+    // The tabs only change what is drawn; the operations are Refresh and Unlink.
+    assert_eq!(
+        buttons,
+        [
+            "Checks",
+            "Collapse pull request",
+            "Details",
+            "Overview",
+            "Refresh",
+            "Unlink"
+        ]
+    );
     assert_eq!(
         harness.query_all_by_role(Role::CheckBox).count(),
         0,
@@ -1631,4 +1872,83 @@ fn a_bar_without_the_auto_fix_answer_offers_refresh_and_unlink_and_no_notice_wor
         assert!(!shows_word(&harness, word), "{word}");
     }
     assert!(!has_label(&harness, "Send to agent"));
+}
+
+fn long_description(lines: usize) -> String {
+    let mut body = (0..lines)
+        .map(|line| format!("paragraph {line} with words that wrap around"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    body.push_str("\n\nTHE-END");
+    body
+}
+
+// Given: a description far taller than the content area, in cards 220 and 340 wide / When: the
+// pointer is over it and the wheel scrolls down / Then: the end was out of the content area
+// before and is inside it after, and the tabs and Refresh have not moved
+#[test]
+fn the_end_of_a_long_description_is_reached_by_scrolling_inside_the_card() {
+    for width in [220.0_f32, 340.0] {
+        let shown = changed_snapshot(|snapshot| snapshot.body = Some(long_description(60)));
+        let (mut bar, _tab) = tabbed_bar(shown, width, false);
+        bar.run_steps(4);
+        let refresh = bar.get_by_label("Refresh").rect();
+        let tabs = bar.get_by_label("Details").rect();
+        let end = bar.get_by_label("THE-END").rect();
+        assert!(end.top() > refresh.top(), "{end:?} starts below the card");
+        let summary_top = bar.get_by_label("Collapse pull request").rect().top();
+        bar.hover_at(egui::pos2(width / 2.0, tabs.bottom() + 24.0));
+        bar.run_steps(2);
+        for _ in 0..40 {
+            bar.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -400.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            bar.run_steps(2);
+        }
+        let end = bar.get_by_label("THE-END").rect();
+        assert!(
+            end.top() >= tabs.bottom() - 1.0 && end.bottom() <= summary_top + 1.0,
+            "the end is not in the content area at {width}: {end:?}, tabs {tabs:?}, summary at {summary_top}"
+        );
+        assert_eq!(bar.get_by_label("Refresh").rect(), refresh);
+        assert_eq!(bar.get_by_label("Details").rect(), tabs);
+    }
+}
+
+// Given: a failing pull request with a long description / When: each tab is drawn at 220, 340 and
+// 700 wide, in the conversation bar and in the Pull requests tab / Then: the frames are saved
+// to `EVORCH_CORE_CLIENT_CAPTURE` with `-<place>-<width>-<tab>` on the stem, when that variable
+// is set (for a person to look at the narrow cards).
+#[test]
+fn card_capture_at_narrow_widths() {
+    let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
+        return;
+    };
+    for (place, inline) in [("bar", false), ("tab", true)] {
+        for width in [220.0_f32, 340.0, 700.0] {
+            let mut shown = failing(view(true));
+            shown.local_head = Some("b".repeat(40));
+            {
+                let snapshot = shown.snapshot.as_mut().unwrap();
+                snapshot.title =
+                    Some("Honour next on login, and a title long enough to wrap".into());
+                snapshot.facts.as_mut().unwrap().head_sha = "a".repeat(40);
+                snapshot.body = Some(
+                    "## Summary\n\nHonour the `next` query parameter after login so users land back on the page they asked for.\n\n## Changes\n\n- `src/auth/login.rs`: validate `next`\n- `src/auth/session.rs`: carry `next` through the redirect\n\n| file | change |\n|---|---|\n| login.rs | validate |\n\n```\nlet next = sanitize(request.query(\"next\"));\n```\n\n## Test plan\n\n- [x] `cargo test -p auth`\n- [ ] Manual check on staging\n\nSee [the issue](https://example.com/issues/41).".into(),
+                );
+            }
+            let (mut bar, _tab) = tabbed_bar(shown, width, inline);
+            bar.run_steps(4);
+            for name in ["Overview", "Checks", "Details"] {
+                open_tab(&mut bar, name);
+                let mut path = std::path::PathBuf::from(&path);
+                let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+                path.set_file_name(format!("{stem}-{place}-{width}-{name}.png"));
+                bar.render().unwrap().save(path).unwrap();
+            }
+        }
+    }
 }
