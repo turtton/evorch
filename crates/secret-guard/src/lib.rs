@@ -109,6 +109,14 @@ impl SecretRedactor {
         Self { known_values }
     }
 
+    pub(crate) fn max_known_backslash_prefix(&self) -> usize {
+        self.known_values
+            .iter()
+            .map(|spelling| spelling.len() - spelling.trim_start_matches('\\').len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The design bound [`MAX_CREDENTIAL_BYTES`], or the byte length of the
     /// longest configured credential spelling (including JSON escapes), if greater.
     #[must_use]
