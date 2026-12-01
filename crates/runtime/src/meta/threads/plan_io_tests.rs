@@ -328,7 +328,7 @@ fn a_result_whose_tool_cannot_be_named_is_hidden_like_plan_output() {
     let search = l.call(
         who,
         "thread_search",
-        json!({"query": "AMBIGUOUS-RESULT-BODY"}),
+        json!({"query": "AMBIGUOUS-RESULT-BODY", "kinds": ["tool_result"]}),
     );
     assert_eq!(count(&search), 0, "{search}");
     let read = l.call(
@@ -338,4 +338,43 @@ fn a_result_whose_tool_cannot_be_named_is_hidden_like_plan_output() {
     );
     assert!(!read.to_string().contains("AMBIGUOUS"), "{read}");
     assert!(read.to_string().contains("ORDINARYREPLY mixed"), "{read}");
+}
+
+#[test]
+fn hidden_plan_blocks_are_paid_for_by_the_scan_budget_and_no_public_hit_is_lost() {
+    let f = Fixture::new();
+    let own = f.own();
+    // 200 consecutive hidden blocks sit before each public hit, far beyond one page.
+    let mut messages = Vec::new();
+    for round in 0..3 {
+        let ids: Vec<String> = (0..100).map(|i| format!("p{round}-{i}")).collect();
+        messages.push(assistant(
+            ids.iter()
+                .map(|id| call_use(id, "plan_update", json!({"title": id})))
+                .collect(),
+        ));
+        messages.push(user(
+            ids.iter().map(|id| call_result(id, "ok", false)).collect(),
+        ));
+        messages.push(assistant(vec![text(&format!("PUBLICNEEDLE {round}"))]));
+    }
+    f.native_run("run-100", Some("own"), None, messages);
+    f.index("run-100");
+    let max_block = f.max_block_bytes();
+    let args =
+        json!({"query": "PUBLICNEEDLE", "kinds": ["conversation", "tool_use", "tool_result"]});
+    for sweep in [limits(7, 1024), limits(64, 4096)] {
+        let pages = f.drain(own, args.clone(), sweep);
+        assert!(pages.len() > 3, "{sweep:?}");
+        for (page, stats) in &pages {
+            assert_scan_bounds(*stats, sweep, max_block, 2);
+            assert_clean(page, "hidden run");
+        }
+        let (counts, refs) = collected(&pages);
+        assert_eq!(counts, BTreeMap::from([("own".to_owned(), 3)]), "{sweep:?}");
+        let expected: Vec<_> = ["run-100#2.0", "run-100#5.0", "run-100#8.0"]
+            .map(|reference| ("own".to_owned(), reference.to_owned()))
+            .into();
+        assert_eq!(refs, expected, "{sweep:?}");
+    }
 }

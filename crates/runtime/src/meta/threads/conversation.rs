@@ -154,15 +154,12 @@ impl<'s> Stream<'s> {
             self.after = None;
             self.batch = end;
         }
-        // Plan tool input and output are dropped here, before anything is
-        // charged, matched or counted, so no hit, snippet, count or resume
-        // position can come from them. The scan position above already
-        // advanced past them.
+        // Plan tool blocks stay in the buffer so the scan budget pays for every
+        // row it reads; `search` skips them before matching or collecting.
         self.buffer.extend(
             chunk
                 .blocks
                 .into_iter()
-                .filter(|block| !is_plan_block(block))
                 .map(|block| (batch + block.position.seq, block)),
         );
         Ok(())
@@ -171,8 +168,9 @@ impl<'s> Stream<'s> {
 
 /// An indexed tool block that is a plan tool's input or output, or a result
 /// whose tool is unknown. Index tool names are resolved at extraction, like
-/// [`super::normalize`] does for the saved messages.
-fn is_plan_block(block: &ConversationCandidate) -> bool {
+/// [`super::normalize`] does for the saved messages. Such a block is charged to
+/// the scan budget but never matched, counted or shown.
+pub(super) fn is_plan_block(block: &ConversationCandidate) -> bool {
     match block.kind {
         IndexBlockKind::ToolUse => is_plan_io(false, block.tool_name.as_deref()),
         IndexBlockKind::ToolResult | IndexBlockKind::ToolError => {

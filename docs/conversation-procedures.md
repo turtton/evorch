@@ -115,15 +115,17 @@ through these tools; it calls `plan_read`.
 
 - `history_read` keeps the record, so counts and offsets are unchanged, and
   replaces its `content` with `{"type":"omitted","reason":"conversation_plan_io"}`.
+  A `content_offset` taken from the earlier, longer content of such a record is
+  no longer valid; read the record again from offset `0`.
 - `thread_read`, `thread_grep` and `thread_search` leave the block out. Message
   ordinals and block indexes of the other blocks do not change, so existing refs
-  keep pointing at the same records.
+  keep pointing at the same records. A search still reads the hidden blocks
+  within its scan budget, so a continuation cursor makes progress through them.
 - Nothing stored changes: the saved messages, the history already sent to the
   provider (including earlier `plan_read` results), the user-facing transcript,
   working notes, ordinary conversation text, text a parent shared on purpose in
   a brief or delegation prompt, and the results of other tools stay as they
-  were. Thread search from the GUI uses the same scan and does not match plan
-  input or output either.
+  were.
 
 Known remainder: this does not remove plan content that was copied before this
 rule into another record, such as a working note, a brief, an assistant
