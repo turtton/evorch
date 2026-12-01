@@ -232,13 +232,15 @@ pub(super) fn protocol_mismatch_text(mismatch: ProtocolMismatch) -> String {
 }
 
 fn incompatible(cause: &io::Error, restart_format: u32, snapshot_format: u32) -> AdminFailure {
-    if let Some(mismatch) = ProtocolMismatch::of(cause) {
-        return error(ErrorCode::InvalidRequest, &protocol_mismatch_text(mismatch));
-    }
-    error(
-        ErrorCode::InvalidRequest,
-        &format!(
+    let message = if let Some(mismatch) = ProtocolMismatch::of(cause) {
+        protocol_mismatch_text(mismatch)
+    } else {
+        format!(
             "restart target executable or handoff format is incompatible (snapshot format {snapshot_format} required; restart transaction format {restart_format} required)"
-        ),
+        )
+    };
+    classified(
+        error(ErrorCode::InvalidRequest, &message),
+        RestartRefusalReason::TargetExecutableChanged,
     )
 }

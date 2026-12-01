@@ -54,7 +54,6 @@ impl WaveInterrupts {
         if runtime.shared.quiesce.running() {
             return;
         }
-        let forcing = state.active_lifecycle_interrupt().is_some();
         // Prefer a pending shell for the retained cause, otherwise pick the
         // first original call position rather than HashMap iteration order.
         if let Some(PendingCall {
@@ -62,9 +61,7 @@ impl WaveInterrupts {
             name,
             shell_poll,
             ..
-        }) = pending
-            .filter(|call| forcing || call.name == "shell")
-            .min_by_key(|call| (call.name != "shell", call.index))
+        }) = pending.min_by_key(|call| (call.name != "shell", call.index))
         {
             let job_id = if name != "shell" {
                 None

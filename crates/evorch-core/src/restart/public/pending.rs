@@ -33,6 +33,9 @@ impl PendingResolution {
         let (send, result) = watch::channel(ResolutionUpdate::default());
         (Self { binding, result }, send)
     }
+    pub(super) fn owner(&self) -> &AdminId {
+        &self.binding.operation_id
+    }
     pub(super) fn join(
         &self,
         audit: RestartAuditBinding,
@@ -178,6 +181,9 @@ impl PublicRestartCoordinator {
                     operation = %binding.operation_id.as_str(), target_id = %binding.target_id.as_str(),
                     reason = %failure.reason(), "restart resolver did not reach preparation");
                 let outcome = failure.outcome();
+                // Serialize refusal publication and reservation release with
+                // join admission. An ACK must not miss the retained evidence.
+                let _state = self.state.lock().unwrap();
                 lease.record_refusal(failure.refusal());
                 result.send_modify(|update| {
                     update.finished = Some(ResolutionCompletion::Complete(outcome))

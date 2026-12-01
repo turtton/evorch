@@ -29,12 +29,10 @@ impl ResolutionLease {
             .as_ref()
             .is_some_and(|r| Arc::ptr_eq(r, &self.reservation))
         {
-            state.record_diagnostic(diagnostic::DiagnosticEntry::Refusal(
-                RestartPreAttemptRefusal {
-                    operation_id: self.reservation.identity.operation_id.clone(),
-                    reason,
-                },
-            ));
+            state.record_diagnostic(diagnostic::Diagnostic::Refusal(RestartPreAttemptRefusal {
+                operation_id: self.reservation.identity.operation_id.clone(),
+                reason,
+            }));
         }
     }
 }
@@ -47,6 +45,7 @@ impl Drop for ResolutionLease {
             .is_some_and(|r| Arc::ptr_eq(r, &self.reservation))
         {
             state.resolution = None;
+            state.joined_operations.clear();
             self.owner.0.changed.send_replace(state.revision);
         }
     }

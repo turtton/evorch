@@ -181,6 +181,10 @@ struct Active {
     binding: RestartBinding,
     id: RestartId,
 }
+enum DiagnosticJoin<'a> {
+    Attempt(RestartId),
+    Resolution(&'a AdminId),
+}
 #[derive(Default)]
 struct PublicState {
     // At most the common continuation capacity. Superseded inspections may conflict,
@@ -362,10 +366,16 @@ impl PublicRestartCoordinator {
             // Keep a joining audit mapping visible to the host drain. Joining
             // never owns the effect or completes before the canonical outcome.
             let mapping = self.mapping_admission()?;
+            let join = active.map_or(
+                DiagnosticJoin::Resolution(pending.owner()),
+                DiagnosticJoin::Attempt,
+            );
+            self.register_diagnostic_join(join, &binding.operation_id)?;
             let audit = admission.restart_audit();
             return Ok(admission.register(pending.join(audit, mapping)));
         }
         if let Some(id) = active {
+            self.register_diagnostic_join(DiagnosticJoin::Attempt(id), &binding.operation_id)?;
             let audit = admission.restart_audit();
             return Ok(admission.register(Box::pin(async move {
                 audit.bind(&public_id(id)?).await?;
@@ -452,6 +462,33 @@ impl PublicRestartCoordinator {
             owner.bind_audit(id, audit, mapping).await?;
             owner.finish_restart(id, *target, None).await
         })))
+    }
+    fn register_diagnostic_join(
+        &self,
+        join: DiagnosticJoin<'_>,
+        operation: &AdminId,
+    ) -> Result<(), AdminFailure> {
+        let mut state = self.core.0.state.lock().unwrap();
+        let still_current = match join {
+            DiagnosticJoin::Attempt(attempt) => state.id == Some(attempt),
+            DiagnosticJoin::Resolution(owner) => state
+                .resolution
+                .as_ref()
+                .is_some_and(|r| &r.identity.operation_id == owner),
+        };
+        if !still_current {
+            return Err(refused(
+                RestartRefusalReason::ObservationChanged,
+                "the shared restart ended before this request could join",
+            ));
+        }
+        if !state.join_diagnostic(operation) {
+            return Err(refused(
+                RestartRefusalReason::AdmissionClosed,
+                "the shared restart cannot accept more joining operations",
+            ));
+        }
+        Ok(())
     }
     fn mapping_admission(&self) -> Result<runtime::quiesce::HostCommandPermit, AdminFailure> {
         // Keep #710's host drain open until the durable restart-ID mapping

@@ -1,8 +1,9 @@
-//! Process-local terminal evidence, retained after reopening admission. The
-//! existing protocol has no diagnostic DTO; this ledger is for core readback.
+//! Process-local restart evidence and its bounded management projection.
 use super::*;
 use runtime::quiesce::RestartBlockerKind;
 use workbench_protocol::namespaces::lifecycle::AdminId;
+#[cfg(target_os = "linux")]
+use workbench_protocol::namespaces::lifecycle::restart::RestartPreAttemptRefusal;
 
 const MAX_DIAGNOSTICS: usize = 32;
 const MAX_CAUSES: usize = 16;
@@ -195,8 +196,8 @@ impl RestartCoordinator {
             .diagnostics
             .iter()
             .rev()
-            .filter_map(DiagnosticEntry::as_attempt)
-            .find(|d| d.operation.as_ref() == Some(operation))
+            .filter(|entry| entry.matches(operation))
+            .find_map(DiagnosticEntry::as_attempt)
             .cloned()
     }
 
@@ -287,7 +288,7 @@ impl RestartCoordinator {
             total,
             retryable: false,
         };
-        state.record_diagnostic(DiagnosticEntry::Attempt(diagnostic));
+        state.record_diagnostic(Diagnostic::Attempt(diagnostic));
     }
 
     pub(super) fn cancel_for_failure(
@@ -325,51 +326,115 @@ pub struct AttemptDiagnostic {
 }
 
 #[derive(Debug)]
-pub(super) enum DiagnosticEntry {
+pub(super) enum Diagnostic {
     Attempt(PreparationDiagnostic),
     #[cfg(target_os = "linux")]
-    Refusal(workbench_protocol::namespaces::lifecycle::restart::RestartPreAttemptRefusal),
+    Refusal(RestartPreAttemptRefusal),
+}
+
+#[derive(Debug)]
+pub(super) struct DiagnosticEntry {
+    diagnostic: Diagnostic,
+    joined_operations: Vec<AdminId>,
 }
 
 impl DiagnosticEntry {
-    fn as_attempt(&self) -> Option<&PreparationDiagnostic> {
-        match self {
-            Self::Attempt(diagnostic) => Some(diagnostic),
+    pub(super) fn as_attempt(&self) -> Option<&PreparationDiagnostic> {
+        match &self.diagnostic {
+            Diagnostic::Attempt(diagnostic) => Some(diagnostic),
             #[cfg(target_os = "linux")]
-            Self::Refusal(_) => None,
+            Diagnostic::Refusal(_) => None,
         }
+    }
+
+    pub(super) fn as_attempt_mut(&mut self) -> Option<&mut PreparationDiagnostic> {
+        match &mut self.diagnostic {
+            Diagnostic::Attempt(diagnostic) => Some(diagnostic),
+            #[cfg(target_os = "linux")]
+            Diagnostic::Refusal(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_refusal(&self) -> Option<&RestartPreAttemptRefusal> {
+        match &self.diagnostic {
+            Diagnostic::Attempt(_) => None,
+            Diagnostic::Refusal(refusal) => Some(refusal),
+        }
+    }
+
+    fn matches(&self, operation: &AdminId) -> bool {
+        let owner = match &self.diagnostic {
+            Diagnostic::Attempt(diagnostic) => diagnostic.operation.as_ref(),
+            #[cfg(target_os = "linux")]
+            Diagnostic::Refusal(refusal) => Some(&refusal.operation_id),
+        };
+        owner == Some(operation) || self.joined_operations.contains(operation)
     }
 }
 
 impl State {
-    pub(super) fn record_diagnostic(&mut self, entry: DiagnosticEntry) {
+    pub(super) fn record_diagnostic(&mut self, diagnostic: Diagnostic) {
         if self.diagnostics.len() == MAX_DIAGNOSTICS {
             self.diagnostics.pop_front();
         }
-        self.diagnostics.push_back(entry);
+        self.diagnostics.push_back(DiagnosticEntry {
+            diagnostic,
+            joined_operations: self.joined_operations.clone(),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn join_diagnostic(&mut self, operation: &AdminId) -> bool {
+        const MAX_JOINED_OPERATIONS: usize = 32;
+        if self.operation.as_ref() == Some(operation)
+            || self
+                .resolution
+                .as_ref()
+                .is_some_and(|r| r.identity.operation_id == *operation)
+            || self.joined_operations.contains(operation)
+        {
+            return true;
+        }
+        if self.joined_operations.len() == MAX_JOINED_OPERATIONS {
+            return false;
+        }
+        self.joined_operations.push(operation.clone());
+        // FailedClosed can keep the attempt live after recording its evidence;
+        // keep the retained entry and live aliases in sync for later readback.
+        if let Some(attempt) = self.id
+            && let Some(entry) = self.diagnostics.back_mut()
+            && entry.as_attempt().is_some_and(|d| d.attempt == attempt)
+        {
+            entry.joined_operations.push(operation.clone());
+        }
+        true
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn pre_attempt_refusal(
         &self,
         operation: Option<&AdminId>,
-    ) -> Option<workbench_protocol::namespaces::lifecycle::restart::RestartPreAttemptRefusal> {
-        let refusal = |entry: &DiagnosticEntry| match entry {
-            DiagnosticEntry::Refusal(refusal) => Some(refusal.clone()),
-            DiagnosticEntry::Attempt(_) => None,
-        };
+    ) -> Option<RestartPreAttemptRefusal> {
         if let Some(operation) = operation {
             return self
                 .diagnostics
                 .iter()
                 .rev()
-                .filter_map(refusal)
-                .find(|r| r.operation_id == *operation);
+                .filter(|entry| entry.matches(operation))
+                .find_map(DiagnosticEntry::as_refusal)
+                .map(|r| RestartPreAttemptRefusal {
+                    operation_id: operation.clone(),
+                    reason: r.reason,
+                });
         }
         if self.id.is_some() || self.resolution.is_some() {
             return None;
         }
-        self.diagnostics.back().and_then(refusal)
+        self.diagnostics
+            .back()
+            .and_then(DiagnosticEntry::as_refusal)
+            .cloned()
     }
 
     /// A diagnostic belongs to exactly one attempt. While an attempt exists, only
@@ -381,7 +446,7 @@ impl State {
         operation: Option<&AdminId>,
     ) -> Option<AttemptDiagnostic> {
         let ended = |d: &PreparationDiagnostic| AttemptDiagnostic {
-            operation: d.operation.clone(),
+            operation: operation.or(d.operation.as_ref()).cloned(),
             attempt: d.attempt,
             stage: d.stage,
             reason: Some(d.reason),
@@ -391,14 +456,16 @@ impl State {
             reopened: d.retryable,
         };
         if let Some(operation) = operation
-            && self.operation.as_ref() != Some(operation)
+            && (self.id.is_none()
+                || (self.operation.as_ref() != Some(operation)
+                    && !self.joined_operations.contains(operation)))
         {
             return self
                 .diagnostics
                 .iter()
                 .rev()
-                .filter_map(DiagnosticEntry::as_attempt)
-                .find(|d| d.operation.as_ref() == Some(operation))
+                .filter(|entry| entry.matches(operation))
+                .find_map(DiagnosticEntry::as_attempt)
                 .map(ended);
         }
         let Some(attempt) = self.id else {
@@ -433,7 +500,7 @@ impl State {
             })
             .collect();
         Some(AttemptDiagnostic {
-            operation: self.operation.clone(),
+            operation: operation.or(self.operation.as_ref()).cloned(),
             attempt,
             stage: self.preparation_stage,
             reason: None,

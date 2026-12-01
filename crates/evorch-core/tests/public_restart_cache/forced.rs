@@ -19,7 +19,10 @@ use workbench_client::restart::{
 };
 use workbench_protocol::{
     handshake::LocalSurface,
-    namespaces::lifecycle::{AdminId, restart::RestartStage},
+    namespaces::lifecycle::{
+        AdminId,
+        restart::{RestartPhase, RestartStage},
+    },
 };
 
 const BEFORE_CALL: &str = "already-sent-result";
@@ -117,7 +120,16 @@ fn public_interrupt_preserves_cache_and_settles_one_undispatched_call() {
         // while the mock is holding the response; it cannot cross its safe point
         // naturally, so observing another stage never authorizes release.
         loop {
-            let status = admin.status().await.unwrap();
+            let status = admin.status_for(&operation).await.unwrap();
+            assert!(
+                matches!(
+                    status.status.phase,
+                    RestartPhase::Requested
+                        | RestartPhase::PreparingDrains
+                        | RestartPhase::WaitingSafePoint
+                ),
+                "left preparation before reporting the forced stage: {status:?}"
+            );
             if let Some(diagnostic) = status.diagnostic {
                 assert_eq!(diagnostic.operation_id.as_ref(), Some(&operation));
                 assert_eq!(diagnostic.reason, None, "{diagnostic:?}");

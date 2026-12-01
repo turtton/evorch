@@ -9,8 +9,8 @@ use workbench_host::admin::AdminFacade;
 use workbench_protocol::{
     errors::{ErrorCode, ErrorDetails, RetryAdvice},
     namespaces::lifecycle::{
-        AdminOutcome, LifecycleQuery, LifecycleReply,
-        restart::{RestartPreAttemptRefusal, RestartQuery, RestartRefusalReason, RestartReply},
+        AdminOutcome, LifecycleReply,
+        restart::{RestartPreAttemptRefusal, RestartRefusalReason, RestartReply},
     },
     wire::Revision,
 };
@@ -252,8 +252,8 @@ async fn resolver_rechecks_undisposed_binding_invocation_and_catalog_before_admi
 }
 
 #[tokio::test]
-async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute() {
-    let mut f = Fixture::new().await;
+async fn resolver_refusal_is_retained_for_accepted_joins_without_an_attempt_or_second_spawn() {
+    let f = Fixture::new().await;
     let mut invalid = Build::install(
         &f,
         "printf 'secret-build-log\\n' >&2; printf '/one\\n/two\\n'",
@@ -261,34 +261,40 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
     let request = f.request("invalid-output").await;
     result(&f, request.clone()).await.unwrap();
     invalid.started().await;
-    invalid.finish().await;
-    f.service.wait_operation_inactive("invalid-output").await;
-    let receipt = result(&f, request).await.unwrap().into_receipt();
-    assert_eq!(receipt.outcome, AdminOutcome::Failed);
-    assert!(
-        !serde_json::to_string(&receipt)
-            .unwrap()
-            .contains("secret-build-log")
+    let mut joined = request.clone();
+    joined.binding.operation_id = id("joined-invalid-output");
+    let receipt = result(&f, joined.clone()).await.unwrap().into_receipt();
+    assert_eq!(receipt.operation_id, joined.binding.operation_id);
+    let live = f.status_for(receipt.operation_id.as_str()).await;
+    assert!(live.status.restart_id.is_none());
+    assert_eq!(live.resolving.unwrap().operation_id, receipt.operation_id);
+    let mut rival = joined.clone();
+    rival.binding.operation_id = id("different-policy");
+    rival.binding.interrupt_on_timeout = true;
+    assert_eq!(
+        result(&f, rival).await.unwrap_err().details,
+        Some(ErrorDetails::RestartRefusal {
+            reason: RestartRefusalReason::ConditionsConflict,
+        })
     );
-    for (op, expected) in [
-        (
-            "invalid-output",
-            Some(RestartPreAttemptRefusal {
-                operation_id: id("invalid-output"),
-                reason: RestartRefusalReason::ResolutionOutputInvalid,
-            }),
-        ),
-        ("an-unrelated-operation", None),
+    invalid.finish().await;
+    for request in [request, joined] {
+        f.service
+            .wait_operation_inactive(request.binding.operation_id.as_str())
+            .await;
+        assert_eq!(
+            result(&f, request).await.unwrap().into_receipt().outcome,
+            AdminOutcome::Failed,
+        );
+    }
+    for (operation, accepted) in [
+        ("invalid-output", true),
+        ("joined-invalid-output", true),
+        ("different-policy", false),
+        ("an-unrelated-operation", false),
     ] {
-        let query = LifecycleQuery::Restart(RestartQuery::StatusFor {
-            operation_id: id(op),
-        });
-        let query = f
-            .service
-            .authorize_query(f.connection.context.clone(), query)
-            .unwrap();
-        let response = f.service.query(query).unwrap().await.unwrap().unwrap();
-        let wire = serde_json::to_string(&response).unwrap();
+        let status = f.status_for(operation).await;
+        let wire = serde_json::to_string(&status).unwrap();
         for private in [
             "secret-build-log",
             "literal ;",
@@ -298,19 +304,24 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
         ] {
             assert!(!wire.contains(private), "{wire}");
         }
-        let LifecycleReply::Restart(RestartReply::Status(status)) = response else {
-            panic!("expected status for {op}");
-        };
         assert!(status.status.restart_id.is_none());
         assert!(status.resolving.is_none() && status.diagnostic.is_none());
-        assert_eq!(status.refusal, expected);
+        assert_eq!(
+            status.refusal,
+            accepted.then(|| RestartPreAttemptRefusal {
+                operation_id: id(operation),
+                reason: RestartRefusalReason::ResolutionOutputInvalid,
+            })
+        );
     }
     f.assert_running_untouched();
     assert_eq!(invalid.count(), 1);
-    drop(invalid);
-    std::fs::remove_file(f.root().join("build-start")).unwrap();
-    std::fs::remove_file(f.root().join("build-release")).unwrap();
+    f.shutdown().await;
+}
 
+#[tokio::test]
+async fn resolver_target_replacement_does_not_fall_back_or_reexecute() {
+    let mut f = Fixture::new().await;
     let mut build = Build::valid(&f);
     let hold = f.host.restart_producers()[1].try_enter().unwrap();
     let request = f.request("replaced-output").await;
@@ -329,7 +340,11 @@ async fn resolver_failure_and_target_replacement_do_not_fall_back_or_reexecute()
     );
     assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(build.count(), 2, "each operation spawned once");
+    assert_eq!(
+        build.count(),
+        1,
+        "the replaced target was not resolved again"
+    );
     f.shutdown().await;
 }
 
@@ -402,6 +417,13 @@ async fn resolver_joiners_read_back_the_owner_failure_after_promotion_without_an
     late_join.binding.operation_id = id("resolve-late");
     result(&f, late_join.clone()).await.unwrap();
     f.event(3, "resolve-late").await;
+    let owner = f.status_for("resolve-owner").await.diagnostic.unwrap();
+    for operation in ["resolve-early", "resolve-late"] {
+        let diagnostic = f.status_for(operation).await.diagnostic.unwrap();
+        assert_eq!(diagnostic.operation_id, Some(id(operation)));
+        assert_eq!(diagnostic.restart_id, owner.restart_id);
+        assert!(diagnostic.reason.is_none());
+    }
     let path = f.root().join("target.sh");
     std::fs::remove_file(&path).unwrap();
     drop(hold);
@@ -417,6 +439,16 @@ async fn resolver_joiners_read_back_the_owner_failure_after_promotion_without_an
     assert_eq!(build.count(), 1);
     assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
+    let mut owner = f.status_for("resolve-owner").await.diagnostic.unwrap();
+    assert!(owner.reason.is_some() && owner.admission_reopened);
+    for operation in ["resolve-early", "resolve-late"] {
+        owner.operation_id = Some(id(operation));
+        assert_eq!(
+            f.status_for(operation).await.diagnostic,
+            Some(owner.clone())
+        );
+    }
+    assert!(f.status_for("unrelated").await.diagnostic.is_none());
     f.shutdown().await;
 }
 

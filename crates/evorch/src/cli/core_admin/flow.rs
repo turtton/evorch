@@ -230,7 +230,7 @@ impl Flow<'_> {
         ));
         if binding.interrupt_on_timeout {
             self.say(
-                "--interrupt-on-timeout: when the wait for safe points ends, it waits at most 30 seconds more and tries to interrupt what is left. A shell, PTY, MCP call or run_js that was already dispatched is not killed; before the state is captured the restart is then cancelled, after that it fails closed",
+                "--interrupt-on-timeout: when the wait for safe points ends, it waits at most 30 seconds more and tries to interrupt what is left. A shell, PTY, MCP call or run_js that was already dispatched is not killed. If this extra deadline is also reached, the restart is cancelled before capture or fails closed once capture has started.",
             );
         }
         let proof = match self.confirmed(yes, "Restart the core now? [y/N] ") {

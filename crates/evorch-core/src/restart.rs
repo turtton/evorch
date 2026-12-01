@@ -138,6 +138,7 @@ struct State {
     cancel_reason: Option<RestartCancelReason>,
     preparation_stage: PreparationStage,
     operation: Option<workbench_protocol::namespaces::lifecycle::AdminId>,
+    joined_operations: Vec<workbench_protocol::namespaces::lifecycle::AdminId>,
     diagnostics: std::collections::VecDeque<diagnostic::DiagnosticEntry>,
 }
 impl State {
@@ -253,6 +254,7 @@ impl RestartCoordinator {
                 cancel_reason: None,
                 preparation_stage: PreparationStage::EvaluationDrain,
                 operation: None,
+                joined_operations: Vec::new(),
                 diagnostics: Default::default(),
             }),
             changed: watch::channel(0).0,
@@ -294,7 +296,10 @@ impl RestartCoordinator {
         }
         if state.phase != phase
             && matches!(phase, RestartPhase::FailedClosed | RestartPhase::Running)
-            && let Some(diagnostic::DiagnosticEntry::Attempt(diagnostic)) = state.diagnostics.back()
+            && let Some(diagnostic) = state
+                .diagnostics
+                .back()
+                .and_then(diagnostic::DiagnosticEntry::as_attempt)
             && diagnostic.attempt.generation == state.generation
         {
             diagnostic.log_terminal();
@@ -328,8 +333,17 @@ impl RestartCoordinator {
                 .resolution
                 .as_ref()
                 .map(|r| &r.identity)
-                .filter(|r| operation.is_none_or(|operation| r.operation_id == *operation))
-                .cloned(),
+                .filter(|r| {
+                    operation.is_none_or(|op| {
+                        r.operation_id == *op || state.joined_operations.contains(op)
+                    })
+                })
+                .map(
+                    |r| workbench_protocol::namespaces::lifecycle::restart::RestartResolution {
+                        operation_id: operation.unwrap_or(&r.operation_id).clone(),
+                        target_id: r.target_id.clone(),
+                    },
+                ),
         }
     }
     pub fn busy(&self) -> bool {
@@ -803,13 +817,17 @@ impl RestartCoordinator {
             producer.resume(pause);
         }
         self.record_preparation_failure(state, PreparationFailure::Cancelled, None);
-        if let Some(diagnostic::DiagnosticEntry::Attempt(diagnostic)) = state.diagnostics.back_mut()
+        if let Some(diagnostic) = state
+            .diagnostics
+            .back_mut()
+            .and_then(diagnostic::DiagnosticEntry::as_attempt_mut)
             && Some(diagnostic.attempt) == state.id
         {
             diagnostic.retryable = true;
         }
         state.id = None;
         state.operation = None;
+        state.joined_operations.clear();
         state.attempt = None;
         state.recipes = None;
         #[cfg(target_os = "linux")]
