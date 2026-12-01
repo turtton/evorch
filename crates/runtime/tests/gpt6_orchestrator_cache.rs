@@ -1,7 +1,8 @@
 //! gpt-6.x は GPT-5 以降の family に分類され、Orchestrator の `delegate` 説明に
 //! `SUBAGENT_CONTEXT_NOTE` が付く。通常ターンでは System と tools (順序込み) が不変で、
-//! snapshot のある run は開始時 family を復元後も意図的に固定する。snapshot 導入前の
-//! record だけは復元時の family を使い、その後の tools と prefix は固定される。
+//! ツール説明の snapshot は開始時 family を復元後も固定する。モデル依存 System
+//! の固定表があれば、復元後の実メンバー変更では該当する枠だけ置き換わる。
+//! 固定表がなければ System は変えず、その後の tools と prefix も固定される。
 mod support;
 
 use std::sync::Arc;
@@ -24,7 +25,8 @@ use tools::ToolExecutor;
 const LEGACY_MODEL: &str = "legacy-model";
 const GPT6_MODEL: &str = "gpt-6.1-sol";
 const KEY_ENV: &str = "EVORCH_GPT6_CACHE_KEY";
-const FAMILY_MARK: &str = "GPT5-FAMILY-MARK";
+const FAMILY_MARK: &str = "GPT-FAMILY-MARK";
+const GENERIC_MARK: &str = "GENERIC-FAMILY-MARK";
 
 fn reply(index: usize, model: &str) -> ScriptedResponse {
     ScriptedResponse::text_stream(&format!("reply-{index}"), model, ["done"])
@@ -74,8 +76,7 @@ models = [{{ route = "{route}" }}]
     .unwrap()
 }
 
-/// 本番と同じ composition root で runtime を作る。ユーザー preset の `family-gpt` は
-/// 目印の本文に上書きし、System が再合成されたかどうかを見分けられるようにする。
+/// 本番と同じ composition root で runtime を作り、family の差分を識別する。
 fn build_runtime(
     directory: &std::path::Path,
     config: &Config,
@@ -87,6 +88,11 @@ fn build_runtime(
     std::fs::write(
         user_dir.join("presets/family-gpt.md"),
         format!("{FAMILY_MARK}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        user_dir.join("presets/family-generic.md"),
+        format!("{GENERIC_MARK}\n"),
     )
     .unwrap();
     let bus = Arc::new(EventBus::new(1024));
@@ -245,17 +251,32 @@ async fn gpt6_orchestrator_keeps_system_and_tools_byte_stable_across_turns() {
 // delegate の追記を再選択しない。これは B の意図した挙動変更である。
 #[tokio::test]
 async fn stored_initial_family_is_intentionally_frozen_across_restore() {
-    assert_restored_family(true).await;
+    assert_restored_family(SavedSections::ToolsOnly).await;
 }
 
 // 導入前の record は現在設定の説明 override を選ばず、従来どおり family を計算する。
 // 最初の復元後は tools と prefix が固定され、入力由来 mock cache を再利用する。
 #[tokio::test]
 async fn pre_snapshot_chat_recomputes_family_once_then_stays_fixed() {
-    assert_restored_family(false).await;
+    assert_restored_family(SavedSections::Neither).await;
 }
 
-async fn assert_restored_family(has_snapshot: bool) {
+// 現行 snapshot: 実メンバーの変更で System の family だけが切り替わる。
+#[tokio::test]
+async fn restored_chat_changes_only_the_model_system_slot_on_member_transition() {
+    assert_restored_family(SavedSections::Both).await;
+}
+
+#[derive(Clone, Copy)]
+enum SavedSections {
+    Neither,
+    ToolsOnly,
+    Both,
+}
+
+async fn assert_restored_family(saved: SavedSections) {
+    let has_tool_snapshot = !matches!(saved, SavedSections::Neither);
+    let has_model_system = matches!(saved, SavedSections::Both);
     let review_storage = support::ReviewStorage::new();
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
         vec![
@@ -271,7 +292,7 @@ async fn assert_restored_family(has_snapshot: bool) {
         ..Default::default()
     };
     let storage = Storage::open(storage_config.clone()).unwrap();
-    // 保存側: family を持たないモデルでの chat。
+    // 保存側: generic family のモデルでの chat。
     let legacy_config = load_config(directory.path(), &mock, "legacy");
     let (legacy, mut legacy_events) =
         build_runtime(directory.path(), &legacy_config, &storage_config, &storage);
@@ -294,13 +315,15 @@ async fn assert_restored_family(has_snapshot: bool) {
     drop(legacy);
     let handle = storage.handle();
     let mut descriptor: Value = serde_json::from_str(&record.config_json).unwrap();
-    assert!(descriptor.get("tool_descriptions").is_some());
-    if !has_snapshot {
-        // 導入前 build の record を再現する。稼働中の writer は上の wait で完了済み。
-        descriptor
-            .as_object_mut()
-            .unwrap()
-            .remove("tool_descriptions");
+    let fields = descriptor.as_object_mut().unwrap();
+    assert!(fields.contains_key("tool_descriptions"));
+    assert!(fields.contains_key("model_system"));
+    if !has_model_system {
+        // 固定表導入前の build。旧 snapshot の System バイト一致を引き続き検証する。
+        fields.remove("model_system");
+        if !has_tool_snapshot {
+            fields.remove("tool_descriptions");
+        }
         record.config_json = descriptor.to_string();
         handle.upsert_run_context(&record).unwrap();
     }
@@ -333,7 +356,7 @@ async fn assert_restored_family(has_snapshot: bool) {
         0
     );
     assert_eq!(tool_names(first), tool_names(before));
-    if has_snapshot {
+    if has_tool_snapshot {
         // 初期 family が保存されていれば、新しい family の追記を足さない。
         assert_eq!(tools_of(first), tools_of(before));
     } else {
@@ -348,22 +371,33 @@ async fn assert_restored_family(has_snapshot: bool) {
             }
         }
     }
-    // 保存済みの System は再合成されない (gpt-5 以降の family section が復元後も入らない)。
-    for request in &requests {
-        assert_eq!(system_of(request), system_of(before));
+    if has_model_system {
+        let old = system_of(before)["content"].as_str().unwrap();
+        assert_eq!(old.matches(GENERIC_MARK).count(), 1);
+        let mut expected = before.clone();
+        expected["model"] = GPT6_MODEL.into();
+        expected["messages"][0]["content"] = old.replace(GENERIC_MARK, FAMILY_MARK).into();
+        assert_eq!(system_of(first), system_of(&expected));
+        assert_eq!(system_of(second), system_of(&expected));
+        assert_append_only(CacheProtocol::OpenAi, &expected, first).unwrap();
+    } else {
+        // 固定表のない旧 System は再合成しない。GPT family も復元後に足さない。
+        for request in &requests {
+            assert_eq!(system_of(request), system_of(before));
+        }
+        assert!(
+            !system_of(first)["content"]
+                .to_string()
+                .contains(FAMILY_MARK)
+        );
     }
-    assert!(
-        !system_of(first)["content"]
-            .to_string()
-            .contains(FAMILY_MARK)
-    );
     // いずれの record も、復元後の tools と prefix は固定され cache を再利用する。
     assert_eq!(tools_of(second), tools_of(first));
     assert_eq!(
         delegate_description(second)
             .matches(SUBAGENT_CONTEXT_NOTE)
             .count(),
-        usize::from(!has_snapshot)
+        usize::from(!has_tool_snapshot)
     );
     assert_append_only(CacheProtocol::OpenAi, first, second).unwrap();
     assert_eq!(usage.len(), 2);
