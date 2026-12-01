@@ -55,7 +55,7 @@ pub(super) enum Stream {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum InspectKind {
+pub(in crate::core_client) enum InspectKind {
     Layout,
     Accessibility,
     Document,

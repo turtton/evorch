@@ -44,7 +44,7 @@ const META: u32 = 4;
 const SHIFT: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Button {
+pub(in crate::core_client) enum Button {
     Left,
     Middle,
     Right,
@@ -77,14 +77,14 @@ impl Button {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct KeyInfo {
+pub(in crate::core_client) struct KeyInfo {
     pub key: String,
     pub code: &'static str,
     pub vk: i32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Input {
+pub(in crate::core_client) enum Input {
     Move {
         x: f64,
         y: f64,
@@ -230,7 +230,7 @@ fn key_params(kind: &str, key: &KeyInfo, modifiers: u32) -> Value {
 
 /// Inputs waiting to be sent, in the order the user made them.
 #[derive(Default)]
-pub(super) struct InputQueue {
+pub(in crate::core_client) struct InputQueue {
     items: VecDeque<Input>,
     dropped: u64,
     /// Buttons whose press was dropped: the release is dropped with it.

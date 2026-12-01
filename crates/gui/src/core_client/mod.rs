@@ -15,8 +15,12 @@ pub use attachments::ClientAttachmentDraft;
 pub mod connection;
 pub mod conversation;
 pub mod features;
+// D wires the owner to the Browser pane. Keep the unused allowance local to C.
 pub mod launch_progress;
 pub mod local;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod local_preview;
 pub mod notifications;
 pub mod persistence;
 pub mod run_tabs;

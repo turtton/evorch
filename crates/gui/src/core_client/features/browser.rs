@@ -38,10 +38,10 @@
 //! * A command whose outcome is unknown is not sent again; `Busy` is retried
 //!   only as the core advises, a few times.
 mod frame;
-mod input;
+pub(in crate::core_client) mod input;
 pub mod observation;
 mod ops;
-mod preview;
+pub(in crate::core_client) mod preview;
 mod view;
 
 pub(in crate::core_client) use view::page_has_focus;
