@@ -107,25 +107,59 @@ fn expanded_lookahead_caps_bytes_fetched_from_the_underlying_reader() {
 }
 
 #[test]
-fn expanded_lookahead_keeps_the_base_window_on_short_reads_and_eof() {
+fn expanded_lookahead_reads_through_short_reads_to_cap_or_eof() {
     let base_limit = MAX_READ_BYTES + 4;
+    let max_credential_len = 8193;
+    let cap = base_limit + max_credential_len;
     let full_input = vec![b'x'; 64 * 1024];
     for (len, max_chunk) in [
         (0, 1024),
         (base_limit - 1, 1024),
         (base_limit, 1024),
+        (base_limit + 1, 1024),
         (full_input.len(), 1024),
         (full_input.len(), base_limit),
     ] {
         let input = &full_input[..len];
         let (base, base_calls, _) = window_io(input, 0, max_chunk, base_window_bytes);
         let (window, calls, fetched) = window_io(input, 0, max_chunk, |reader| {
-            read_window_bytes(reader, 8193).unwrap_or_else(|_| panic!("window read failed"))
+            read_window_bytes(reader, max_credential_len)
+                .unwrap_or_else(|_| panic!("window read failed"))
         });
-        assert!(window.starts_with(&base), "short read lost base bytes");
-        assert!(calls <= base_calls, "short read added an underlying read");
-        assert!(fetched <= base_limit + 8193, "short read exceeded the cap");
+        assert!(
+            window.starts_with(&base) && window.len() == len.min(cap),
+            "short read lost bytes before the cap or EOF"
+        );
+        assert!(fetched <= cap, "short read exceeded the cap");
+        if len < base_limit {
+            assert!(
+                calls <= base_calls,
+                "read added an underlying call before the base window was filled"
+            );
+        }
     }
+}
+
+#[test]
+fn read_keeps_protecting_the_byte_boundary_after_a_short_read() {
+    let first = "orchard survey";
+    let last = " reference station";
+    let value = [first, last].concat();
+    let padding = format!("{} ", "x".repeat(MAX_READ_BYTES - first.len() - 1));
+    let input = [padding.as_str(), &value, " ordinary continuation"].concat();
+    let source = CountedRead {
+        remaining: input.as_bytes(),
+        max_chunk: MAX_READ_BYTES + 4,
+        calls: 0,
+        fetched: 0,
+    };
+    let redactor = SecretRedactor::with_known_values([value]);
+    let shown = read_range_from("input.txt", source, 1, 1, 0, &redactor)
+        .unwrap_or_else(|_| panic!("read failed"));
+    assert!(
+        !range_body(&shown).contains(first) && shown.has_agent_redactions(),
+        "short read left a fragment in the display"
+    );
 }
 
 #[test]

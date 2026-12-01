@@ -177,8 +177,25 @@ fn read_range(
 ) -> Result<ToolResult, ToolError> {
     file_metadata(path)?;
     let file = std::fs::File::open(path).map_err(|error| io_error(path, error))?;
-    let mut reader = BufReader::new(file);
-    let redactor = SecretRedactor::from_env();
+    read_range_from(
+        path,
+        file,
+        offset,
+        limit,
+        byte_offset,
+        &SecretRedactor::from_env(),
+    )
+}
+
+fn read_range_from(
+    path: &str,
+    source: impl IoRead,
+    offset: u64,
+    limit: u64,
+    byte_offset: u64,
+    redactor: &SecretRedactor,
+) -> Result<ToolResult, ToolError> {
+    let mut reader = BufReader::new(source);
     let max_credential_len = redactor.max_credential_len();
     let mut left = crate::output_context::Context::new(max_credential_len.saturating_add(4));
     // read_until / lines は巨大な 1 行を丸ごと確保するため使わない。
@@ -234,7 +251,7 @@ fn read_range(
         // and raw cursor unchanged.
         let left_text = String::from_utf8_lossy(&left.bytes);
         content = notes.text(secret_guard::project_window_with_origin(
-            &redactor,
+            redactor,
             &left_text,
             &content,
             right,
@@ -248,7 +265,7 @@ fn read_range(
     }
     if truncated {
         let next = serde_json::json!({"path": path, "offset": next_offset, "byte_offset": next_byte_offset, "limit": limit});
-        let next = notes.text(json_redacted(&redactor, &next));
+        let next = notes.text(json_redacted(redactor, &next));
         content.push_str(&format!("\n\n[Output truncated (range limit: {limit} lines / {MAX_READ_BYTES} bytes). Continue with read({next}).]"));
     }
     let mut result = ToolResult::success(content).with_detail(serde_json::json!({
@@ -268,17 +285,17 @@ fn read_window_bytes(
     reader: BufReader<impl IoRead>,
     max_credential_len: usize,
 ) -> std::io::Result<Vec<u8>> {
-    let base_limit = MAX_READ_BYTES + 4;
-    let mut bytes = vec![0; base_limit.saturating_add(max_credential_len)];
+    let read_limit = (MAX_READ_BYTES + 4).saturating_add(max_credential_len);
+    let mut bytes = vec![0; read_limit];
     // Keep unread bytes fetched by the line skips, then bypass the buffer so
     // a refill cannot fetch past the remaining allowance.
     let buffered = reader.buffer();
     let mut end = buffered.len().min(bytes.len());
     bytes[..end].copy_from_slice(&buffered[..end]);
     let mut source = reader.into_inner();
-    // Request lookahead in reads the base window still needs. Retry a short
-    // read only until the base window is filled or EOF is reached.
-    while end < base_limit {
+    // A short read is not EOF. Don't project the window without its available
+    // right context, even if the bytes for display have already been read.
+    while end < read_limit {
         match source.read(&mut bytes[end..]) {
             Ok(0) => break,
             Ok(count) => end += count,
