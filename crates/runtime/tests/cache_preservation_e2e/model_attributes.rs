@@ -44,7 +44,7 @@ fn harness_for(
     catalog: Value,
     script: Vec<ScriptedResponse>,
 ) -> Harness {
-    let harness = harness_with_catalog(
+    harness_with_catalog(
         Wire::Codex,
         MODEL,
         Some(catalog),
@@ -57,8 +57,7 @@ fn harness_for(
         |config| {
             config.routing.routes.insert("worker".into(), members);
         },
-    );
-    harness
+    )
 }
 
 /// Run store the chat turns need; keep the returned storage alive for the test.
