@@ -119,39 +119,26 @@ mod tests {
     }
 
     #[test]
-    fn default_keybinds_resolve_focus_actions() {
-        // Given: default keybind settings
+    fn default_keybinds_resolve_every_workbench_action() {
         let keymap = Keymap::from_settings(&KeybindSettings::default());
 
-        // When / Then: each focus action resolves with the expected chord
-        let ctx = run_with_key(Key::Num1, Modifiers::COMMAND);
-        assert_eq!(
-            keymap.action_for_input(&ctx.input(|i| i.clone())),
-            Some(KeyAction::FocusAgentPane)
-        );
-
-        let ctx = run_with_key(Key::Num2, Modifiers::COMMAND);
-        assert_eq!(
-            keymap.action_for_input(&ctx.input(|i| i.clone())),
-            Some(KeyAction::FocusTerminalPane)
-        );
-    }
-
-    #[test]
-    fn default_keybinds_resolve_save_and_reset() {
-        let keymap = Keymap::from_settings(&KeybindSettings::default());
-
-        let ctx = run_with_key(Key::S, Modifiers::COMMAND);
-        assert_eq!(
-            keymap.action_for_input(&ctx.input(|i| i.clone())),
-            Some(KeyAction::SaveLayout)
-        );
-
-        let ctx = run_with_key(Key::R, Modifiers::COMMAND | Modifiers::SHIFT);
-        assert_eq!(
-            keymap.action_for_input(&ctx.input(|i| i.clone())),
-            Some(KeyAction::ResetLayout)
-        );
+        for (key, modifiers, action) in [
+            (Key::Num1, Modifiers::COMMAND, KeyAction::FocusAgentPane),
+            (Key::Num2, Modifiers::COMMAND, KeyAction::FocusTerminalPane),
+            (Key::S, Modifiers::COMMAND, KeyAction::SaveLayout),
+            (
+                Key::R,
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                KeyAction::ResetLayout,
+            ),
+        ] {
+            let ctx = run_with_key(key, modifiers);
+            assert_eq!(
+                keymap.action_for_input(&ctx.input(|i| i.clone())),
+                Some(action),
+                "{key:?}"
+            );
+        }
     }
 
     #[test]

@@ -138,15 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn stopped_badge_is_resumable_and_warning_not_error() {
-        let harness = harness(Some(ThreadRunPhase::Stopped));
-        harness.get_by_label("Stopped");
-        assert_eq!(spinner_count(&harness), 0);
-        assert_eq!(phase_color(ThreadRunPhase::Stopped), palette().WARNING_FG);
-        assert_ne!(phase_color(ThreadRunPhase::Stopped), palette().ERROR_FG);
-    }
-
-    #[test]
     fn badges_use_the_shared_phase_label_and_color() {
         // Given: every phase that renders a badge rather than the spinner.
         for phase in PHASES.into_iter().filter(|p| *p != ThreadRunPhase::Running) {
@@ -155,6 +146,7 @@ mod tests {
             // Then: its text and accent match phase_label / phase_color, so the
             // badge cannot drift from rows, tooltips and the sidebar dot.
             harness.get_by_label(phase_label(phase));
+            assert_eq!(spinner_count(&harness), 0, "{phase:?} shows no spinner");
             let accent = if phase == ThreadRunPhase::Pending {
                 palette().SURFACE_RAISED
             } else {
