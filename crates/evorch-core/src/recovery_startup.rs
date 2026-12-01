@@ -6,7 +6,6 @@ use runtime::{
     AgentRuntime, CurrentRecoveryAuthority, PausedRecoveryComponent, RecoveryModels, RunId,
     quiesce::{RecoveryReport, RunRecoveryRecord},
 };
-use std::collections::BTreeSet;
 use storage::recovery::{RecoveryClaimState, RecoveryManifestRecord};
 use workbench_host::{
     bootstrap::{
@@ -321,16 +320,11 @@ impl<'a> StartupCoordinator<'a> {
                     .map_err(|_| StartupBlocked::NeedsAttention)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let resume = manifest
-            .members
-            .iter()
-            .filter(|m| m.resume)
-            .map(|m| {
-                m.run_id
-                    .parse::<RunId>()
-                    .map_err(|_| StartupBlocked::NeedsAttention)
-            })
-            .collect::<Result<BTreeSet<_>, _>>()?;
+        let resume = self
+            .inputs
+            .runtime
+            .recovery_execution_members(id)
+            .map_err(|_| StartupBlocked::NeedsAttention)?;
         let bindings = bindings::load_with_sidebar(
             self.inputs.storage,
             self.inputs.projects,
@@ -417,9 +411,6 @@ impl<'a> StartupCoordinator<'a> {
         &self,
         manifest: &RecoveryManifestRecord,
     ) -> Result<(CurrentRecoveryAuthority, CommandBindings), StartupBlocked> {
-        if !self.catalog.is_available() {
-            return Err(StartupBlocked::CatalogUnavailable);
-        }
         let records = manifest
             .members
             .iter()
@@ -428,16 +419,14 @@ impl<'a> StartupCoordinator<'a> {
                     .map_err(|_| StartupBlocked::NeedsAttention)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let resume = manifest
-            .members
-            .iter()
-            .filter(|m| m.resume)
-            .map(|m| {
-                m.run_id
-                    .parse::<RunId>()
-                    .map_err(|_| StartupBlocked::NeedsAttention)
-            })
-            .collect::<Result<BTreeSet<_>, _>>()?;
+        let resume = self
+            .inputs
+            .runtime
+            .recovery_execution_members(&manifest.manifest_id)
+            .map_err(|_| StartupBlocked::NeedsAttention)?;
+        if !resume.is_empty() && !self.catalog.is_available() {
+            return Err(StartupBlocked::CatalogUnavailable);
+        }
         let bindings = bindings::load_with_sidebar(
             self.inputs.storage,
             self.inputs.projects,
@@ -584,6 +573,9 @@ impl<'a> StartupCoordinator<'a> {
                     &self.inputs.options.ownership_root,
                 )
                 .map_err(|_| StartupBlocked::NeedsAttention)?;
+            if matches!(paused.claim().state, RecoveryClaimState::Released { .. }) {
+                return Err(StartupBlocked::Released);
+            }
             paused.claim().clone()
         };
         let proof = self

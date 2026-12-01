@@ -115,9 +115,9 @@ impl AgentRuntime {
                     Ok((row, bundle))
                 })
                 .map_err(error)?;
-            let intent =
-                ResumeIntent::decode(intent.ok_or_else(|| error("missing archive intent"))?)
-                    .map_err(error)?;
+            let row = intent.ok_or_else(|| error("missing archive intent"))?;
+            let replay_allowed = storage::resume_intent::validate_replay(&row).map_err(error)?;
+            let mut intent = ResumeIntent::decode(row).map_err(error)?;
             let bundle = bundle.ok_or_else(|| error("missing archive snapshot"))?;
             if record.run_id != intent.run_id
                 || record.version != 1
@@ -144,6 +144,11 @@ impl AgentRuntime {
             }
             if member.resume {
                 crate::restore::validate_recovery_waits(&bundle.record, &record.waits)?;
+            }
+            if member.resume && !replay_allowed {
+                intent.revoke_replay();
+                intent.active = false;
+                intent.resume_requested = false;
             }
             sources.push(RecoverySource {
                 record,
@@ -192,8 +197,9 @@ impl AgentRuntime {
         }
         self.shared
             .quiesce
-            .adopt_unstarted(sources.into_iter().map(|s| s.intent));
+            .adopt_unstarted(sources.iter().map(|s| s.intent.clone()));
         relations.publish(self, &mut endpoints);
+        self.publish_replay_rejections(&sources);
         Ok(true)
     }
 }

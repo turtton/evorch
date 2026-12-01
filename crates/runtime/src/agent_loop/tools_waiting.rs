@@ -2,10 +2,13 @@
 #[cfg(test)]
 mod legacy_fixtures_tests;
 #[cfg(test)]
+mod replay_exit_tests;
+#[cfg(test)]
 mod tests;
 use super::LoopState;
 use crate::quiesce::{
-    DurableWait, DurableWaitMode, ObservedGeneration, WaitContinuation, WaitKind, WaitPayload,
+    DurableWait, DurableWaitMode, ObservedGeneration, SafePointOutcome, WaitContinuation, WaitKind,
+    WaitPayload,
 };
 use providers::ContentBlock;
 use std::collections::HashSet;
@@ -149,18 +152,18 @@ impl LoopState {
 
     /// Called only while an observation future is alive. A failed proof parks
     /// fail-closed; it never returns a successful safety acknowledgement.
-    pub(crate) async fn quiesce_tools_waiting(&mut self) {
+    pub(crate) async fn quiesce_tools_waiting(&mut self) -> SafePointOutcome {
         let Some(runtime) = self.runtime() else {
-            return;
+            return SafePointOutcome::Continue;
         };
         // Retirement is not an ACK. An unprovable batch still has to leave its
         // observer without recording a result or waiting for an external event.
         if self.interrupted().is_none() && runtime.clean_retiring() {
             self.clean_retired = true;
-            return;
+            return SafePointOutcome::Exit;
         }
         if runtime.shared.quiesce.running() {
-            return;
+            return SafePointOutcome::Continue;
         }
         match self.pending_waits() {
             Ok(waits) => self.recovery_waits = waits,
@@ -172,11 +175,11 @@ impl LoopState {
                     &self.task.publication.incarnation(),
                     crate::quiesce::RestartBlockerKind::UnfinishedToolBatch,
                 );
-                return;
+                return SafePointOutcome::Continue;
             }
         }
-        self.quiesce_safe_point(crate::checkpoint::CheckpointBoundary::ToolsWaiting)
-            .await;
+        self.park_at_safe_point(crate::checkpoint::CheckpointBoundary::ToolsWaiting)
+            .await
     }
 
     pub(super) async fn resume_recovery_waits(&mut self) -> bool {
@@ -189,7 +192,7 @@ impl LoopState {
                 .extend(wait.questions.iter().map(|g| g.id.clone()));
             self.meta_call_id = Some(wait.tool_call_id.clone());
             let results = Box::pin(crate::meta::resume_wait(self, &runtime, &wait)).await;
-            if self.clean_retired {
+            if self.clean_retired || results.iter().any(|(_, dispatch)| dispatch.ends_run_loop()) {
                 return false;
             }
             self.meta_call_id = None;

@@ -40,36 +40,92 @@ impl Database {
         let tx = self.conn.unchecked_transaction()?;
         let mut old = 0;
         let mut new = 0;
+        let mut revoked = 0;
+        let current_claim = super::claim(&tx, &expected.claim_id).ok();
         let mut ids = BTreeSet::new();
         for m in &expected.members {
             if !ids.insert(&m.run_id) {
                 return Ok(Indeterminate);
             }
-            let row: Option<(String, u64)> = tx
+            let row: Option<(String, u64, String)> = tx
                 .query_row(
-                    "SELECT incarnation,revision FROM resume_intents WHERE run_id=?1 \
+                    "SELECT incarnation,revision,payload FROM resume_intents WHERE run_id=?1 \
                  AND NOT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id=?1)",
                     [&m.run_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
             match row {
-                Some((inc, rev)) if inc == m.old_incarnation && rev == m.reserved_revision => {
-                    old += 1
+                Some((inc, rev, payload)) if inc == m.old_incarnation => {
+                    let value = intent_json(&payload)?;
+                    if revoked_projection(&value)?
+                        && (rev == m.reserved_revision
+                            || m.reserved_revision.checked_add(1) == Some(rev))
+                    {
+                        let manifest = load(&tx, &expected.manifest_id)
+                            .map_err(|_| invalid("invalid activation manifest"))?;
+                        let Some(member) = manifest
+                            .members
+                            .iter()
+                            .find(|member| member.run_id == m.run_id)
+                        else {
+                            return Ok(Indeterminate);
+                        };
+                        let identity = exact_json(&member.record_json)?;
+                        if member.incarnation != inc
+                            || member.intent_revision.checked_add(1) != Some(m.reserved_revision)
+                            || value.get("run_id").and_then(|v| v.as_str())
+                                != Some(m.run_id.as_str())
+                            || value.get("incarnation").and_then(|v| v.as_str())
+                                != Some(inc.as_str())
+                            || value.get("role") != identity.get("role")
+                            || value.get("parent_run_id") != identity.get("parent")
+                            || value
+                                .get("snapshot")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value::<RunContextReceipt>(v).ok())
+                                != member.snapshot
+                        {
+                            return Ok(Indeterminate);
+                        }
+                        crate::resume_intent::validate_payload(&ResumeIntentRecord {
+                            run_id: m.run_id.clone(),
+                            incarnation: inc,
+                            payload,
+                        })?;
+                        revoked += 1;
+                        if rev == m.reserved_revision {
+                            old += 1;
+                        }
+                    } else if rev == m.reserved_revision {
+                        old += 1;
+                    } else {
+                        return Ok(Indeterminate);
+                    }
                 }
-                Some((inc, rev)) if inc == m.new_incarnation && rev > m.reserved_revision => {
+                Some((inc, rev, _)) if inc == m.new_incarnation && rev > m.reserved_revision => {
                     new += 1
                 }
                 _ => return Ok(Indeterminate),
             }
         }
-        Ok(if new == expected.members.len() {
-            Activated
-        } else if old == expected.members.len() {
-            NotActivated
-        } else {
-            Indeterminate
-        })
+        Ok(
+            if new == expected.members.len()
+                || (new > 0
+                    && new + revoked == expected.members.len()
+                    && current_claim.as_ref().is_some_and(|claim| {
+                        claim.state == RecoveryClaimState::Activated
+                            && claim.members == expected.members
+                            && claim.manifest_id == expected.manifest_id
+                    }))
+            {
+                Activated
+            } else if old == expected.members.len() {
+                NotActivated
+            } else {
+                Indeterminate
+            },
+        )
     }
 }
 
@@ -83,18 +139,29 @@ pub(super) fn activate(
     let manifest =
         load(conn, &claim.manifest_id).map_err(|_| invalid("corrupt recovery manifest"))?;
     restart::validate_activation_follow_ups(conn, &manifest)?;
-    let resume: BTreeSet<_> = manifest
+    let captured: BTreeSet<_> = manifest
         .members
         .iter()
         .filter(|m| m.resume)
         .map(|m| m.run_id.as_str())
         .collect();
+    let mut resume = BTreeSet::new();
+    let mut revoked = Vec::new();
+    for member in manifest.members.iter().filter(|m| m.resume) {
+        let row = member_intent(conn, &member.run_id)?;
+        if crate::resume_intent::validate_replay(&row)? {
+            resume.insert(member.run_id.as_str());
+        } else {
+            let projected = revoked_projection(&intent_json(&row.payload)?)?;
+            revoked.push((member, row, projected));
+        }
+    }
     let claimed: BTreeSet<_> = claim.members.iter().map(|m| m.run_id.as_str()).collect();
     let supplied: BTreeSet<_> = request.intents.iter().map(|m| m.run_id.as_str()).collect();
     if resume.is_empty()
-        || resume != claimed
+        || captured != claimed
         || resume != supplied
-        || claim.members.len() != resume.len()
+        || claim.members.len() != captured.len()
         || request.intents.len() != resume.len()
     {
         return Err(invalid("activation membership mismatch"));
@@ -174,7 +241,14 @@ pub(super) fn activate(
             return Err(invalid("activation manifest identity mismatch"));
         }
         expected["incarnation"] = serde_json::Value::String(m.new_incarnation.clone());
-        if exact_json(&intent.payload)? != expected {
+        let mut supplied = exact_json(&intent.payload)?;
+        // A missing flag in an old build is the same healthy value as false,
+        // but malformed types must never be coerced into healthy evidence.
+        for value in [&mut expected, &mut supplied] {
+            let flag = crate::resume_intent::replay_secret_detected(value)?;
+            value["replay_secret_detected"] = flag.into();
+        }
+        if supplied != expected || !crate::resume_intent::validate_replay(intent)? {
             return Err(invalid("activation changed captured intent"));
         }
     }
@@ -193,6 +267,24 @@ pub(super) fn activate(
         super::restart::RestartDisposition::Activated,
         None,
     )?;
+    for (member, row, projected) in revoked {
+        if projected {
+            continue;
+        }
+        let reserved = claim
+            .members
+            .iter()
+            .find(|m| m.run_id == member.run_id)
+            .ok_or_else(|| invalid("missing rejected activation member"))?;
+        let terminal = crate::resume_intent::revoke_replay(&row, true)?;
+        let changed = conn.execute(
+            "UPDATE resume_intents SET payload=?4 WHERE run_id=?1 AND incarnation=?2 AND revision=?3",
+            params![member.run_id, member.incarnation, reserved.reserved_revision, terminal.payload],
+        )?;
+        if changed != 1 {
+            return Err(invalid("rejected activation member CAS conflict"));
+        }
+    }
     for intent in &request.intents {
         let m = claim
             .members

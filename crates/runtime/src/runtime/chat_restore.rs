@@ -122,7 +122,6 @@ impl AgentRuntime {
         mut authority: RunConfig,
         after_stop: Option<ResumeFence>,
     ) -> Result<RunId, RuntimeError> {
-        self.reset_auto_wakes(run_id);
         authority.initial_thread_goal = None;
         self.continue_chat_fenced(run_id, ChatContinuation::Resume, authority, after_stop)
             .map(|outcome| outcome.expect("ordinary Continue always has a run"))
@@ -191,6 +190,7 @@ impl AgentRuntime {
                     reason: RunRestoreFailure::ThreadDeleted(deleted),
                 })
             })?;
+        self.ensure_replay_allowed(run_id).map_err(&error)?;
         let (mut authority, input) = prepare()?;
         authority.initial_thread_goal = None;
         self.continue_chat_under_gates(
@@ -346,6 +346,21 @@ impl AgentRuntime {
         };
         self.deny_deleted_run(&run_id.to_string())
             .map_err(|deleted| fail(RunRestoreFailure::ThreadDeleted(deleted)))?;
+        let live = lock_runs(&self.shared.runs)
+            .get(&run_id)
+            .is_some_and(|entry| {
+                entry.archived_waiting.is_none()
+                    && matches!(
+                        *entry.phase_rx.borrow(),
+                        AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
+                    )
+            });
+        if !live {
+            self.ensure_replay_allowed(run_id)?;
+        }
+        if matches!(continuation, ChatContinuation::Resume) {
+            self.reset_auto_wakes(run_id);
+        }
         if let Some(fence) = &after_stop {
             let intents = self
                 .shared
@@ -1228,6 +1243,7 @@ impl AgentRuntime {
                     Some(record) => {
                         let source = crate::meta::parse_run_id(&record.run_id)
                             .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
+                        self.ensure_replay_allowed(source)?;
                         self.ensure_no_saved_compaction(source)?;
                         let descriptor: RunRestoreDescriptor =
                             serde_json::from_str(&record.config_json).map_err(|error| {

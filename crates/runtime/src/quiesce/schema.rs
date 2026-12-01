@@ -69,6 +69,8 @@ pub struct ResumeIntent {
     pub initial_input: Option<DurableInput>,
     pub inputs: Vec<DurableInput>,
     pub active: bool,
+    #[serde(default)]
+    pub replay_secret_detected: bool,
     /// Deferred user Continue evidence, not authority to resume after a restart.
     pub resume_requested: bool,
     pub stop_reason: Option<StopReason>,
@@ -84,6 +86,34 @@ pub struct ResumeIntent {
 }
 
 impl ResumeIntent {
+    pub(crate) fn revoke_replay(&mut self) {
+        self.replay_secret_detected = true;
+        self.provider_input = None;
+        self.checkpoint = None;
+        self.compactions.clear();
+        self.responses_replay = Default::default();
+        self.route_pins.clear();
+        self.boundary_pending = false;
+    }
+
+    pub(crate) fn validate_replay(&self) -> Result<bool, storage::StorageError> {
+        storage::resume_intent::validate_replay(&storage::resume_intent::ResumeIntentRecord {
+            run_id: self.run_id.to_string(),
+            incarnation: self.incarnation.clone(),
+            payload: serde_json::to_string(self).map_err(|_| {
+                storage::StorageError::Serialization("invalid resume intent".into())
+            })?,
+        })
+    }
+
+    pub(crate) fn terminal_replay_revoked(&self) -> bool {
+        let mut terminal = self.clone();
+        terminal.revoke_replay();
+        terminal.active = false;
+        terminal.resume_requested = false;
+        self.stop_reason.is_none() && *self == terminal
+    }
+
     /// Re-admission loads history and compactions from the run-context snapshot,
     /// not from the intent. Keep tools: capture and cache diagnostics use the
     /// exact previously sent catalog, including for terminal graph members.
@@ -99,7 +129,8 @@ impl ResumeIntent {
         }
     }
     pub(crate) fn decode(row: storage::resume_intent::ResumeIntentRecord) -> Result<Self, String> {
-        let intent: Self = serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;
+        let intent: Self = serde_json::from_str(&row.payload)
+            .map_err(|_| "invalid resume intent payload".to_owned())?;
         if intent.version != 1
             || intent.run_id.to_string() != row.run_id
             || intent.incarnation != row.incarnation

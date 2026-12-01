@@ -1135,7 +1135,9 @@ impl LoopState {
                         })
                         .collect();
                     let dispatched = meta::wait_delegates(self, &runtime, children).await;
-                    if self.clean_retired {
+                    if self.clean_retired
+                        || dispatched.iter().any(meta::DispatchResult::ends_run_loop)
+                    {
                         return false;
                     }
                     self.finish_delegate_wave(ids.into_iter().zip(dispatched), skipped);
@@ -1493,13 +1495,14 @@ impl LoopState {
                         } else {
                             meta::dispatch(self, &name, input).await
                         };
-                        if self.clean_retired {
+                        if self.clean_retired || dispatch.ends_run_loop() {
                             return false;
                         }
                         self.meta_call_id = None;
                         self.ledger_meta_completed(&name, &id, &dispatch);
                         let error_class = self.record_tool_outcome(&name, &dispatch.result, None);
                         if let Some(input) = progress_input
+                            && self.interrupted().is_none()
                             && self.observe_progress(&name, &input, &dispatch.result)
                             && stalled.is_none()
                         {
@@ -1513,6 +1516,7 @@ impl LoopState {
                             .present_result(self, id, dispatch.result);
                         self.publish_message_count();
                         match dispatch.terminal {
+                            meta::Terminal::ExitRunLoop => return false,
                             meta::Terminal::Continue => continue,
                             meta::Terminal::Finish(result) => {
                                 return self.finish_tool_batch(&result, remaining).await;
@@ -1677,6 +1681,13 @@ impl LoopState {
                     return false;
                 }
                 if self.stop_for_run_js_unconfirmed() {
+                    return false;
+                }
+                // A parked wait records an error to close the batch on Stop or
+                // Cancel. That error must not replace the accepted interrupt
+                // with a stall or budget failure after the results are saved.
+                if let Some(kind) = self.interrupted() {
+                    self.finish_interrupted(kind);
                     return false;
                 }
                 if let Some((id, name, input, error)) = stalled {

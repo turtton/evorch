@@ -28,6 +28,7 @@ impl AgentRuntime {
             .claim
             .members
             .iter()
+            .filter(|member| !revoked_stop_member(observed, member))
             .map(|m| m.run_id.parse::<RunId>().map_err(error))
             .collect::<Result<BTreeSet<_>, _>>()?;
         if authority.members.keys().copied().collect::<BTreeSet<_>>() != ids {
@@ -95,6 +96,9 @@ impl AgentRuntime {
         let mut stopped = Vec::new();
         let mut intents = Vec::new();
         for member in &current.claim.members {
+            if revoked_stop_member(&current, member) {
+                continue;
+            }
             let id = member.run_id.parse::<RunId>().map_err(error)?;
             let record: RunRecoveryRecord = serde_json::from_str(
                 &current
@@ -164,4 +168,48 @@ impl AgentRuntime {
         // Keep the index: terminality/release remains unproven for this claim.
         Ok(())
     }
+}
+
+pub(super) fn revoked_stop_member(
+    observed: &storage::recovery::RecoveryClaimSnapshot,
+    member: &storage::recovery::RecoveryClaimMember,
+) -> bool {
+    let Some(original) = observed
+        .manifest
+        .members
+        .iter()
+        .find(|m| m.run_id == member.run_id)
+    else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_str::<RunRecoveryRecord>(&original.record_json) else {
+        return false;
+    };
+    let Some(row) = observed.intents.iter().find(|r| r.run_id == member.run_id) else {
+        return false;
+    };
+    let Some(intent) = row
+        .intent
+        .clone()
+        .and_then(|r| ResumeIntent::decode(r).ok())
+    else {
+        return false;
+    };
+    intent.incarnation == member.old_incarnation
+        && intent.parent_run_id == record.parent
+        && intent.role == record.role
+        && record.run_id == intent.run_id
+        && original.incarnation == member.old_incarnation
+        && original.intent_revision.checked_add(1) == Some(member.reserved_revision)
+        && (row.revision == Some(member.reserved_revision)
+            || (observed.claim.state == storage::recovery::RecoveryClaimState::Activated
+                && row.revision == member.reserved_revision.checked_add(1)))
+        && match &intent.snapshot {
+            Some(crate::checkpoint::SnapshotReference::RunContext { receipt }) => {
+                original.snapshot.as_ref() == Some(receipt)
+            }
+            None => original.snapshot.is_none(),
+            _ => false,
+        }
+        && intent.terminal_replay_revoked()
 }

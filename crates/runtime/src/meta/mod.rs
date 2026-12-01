@@ -48,6 +48,8 @@ use crate::escalation::EscalationMemo;
 
 /// dispatch が run ループへ返す終端指示。
 pub(crate) enum Terminal {
+    /// The loop already selected its terminal phase; unwind without a ToolResult.
+    ExitRunLoop,
     /// run を継続する。
     Continue,
     /// 最終テキストを公開して run を正常終端させる (finish meta-op)。
@@ -65,6 +67,10 @@ pub(crate) struct DispatchResult {
 }
 
 impl DispatchResult {
+    pub(crate) fn ends_run_loop(&self) -> bool {
+        matches!(self.terminal, Terminal::ExitRunLoop)
+    }
+
     fn set_legacy_preview(&mut self, content: String) {
         if content != self.result.content {
             self.result.note_agent_redactions(true);
@@ -201,6 +207,13 @@ pub(crate) fn structured_success(json: String) -> DispatchResult {
 /// split a credential nor leave the head of one for a later pass to miss.
 pub(crate) fn redacted_text(text: &str) -> String {
     secret_guard::redact_text_to_fixed_point(&secret_guard::SecretRedactor::from_env(), text).text
+}
+
+pub(super) fn exit_run_loop() -> DispatchResult {
+    DispatchResult {
+        terminal: Terminal::ExitRunLoop,
+        ..success("wait ended with its run")
+    }
 }
 
 pub(super) fn success(content: impl Into<String>) -> DispatchResult {

@@ -34,6 +34,14 @@ impl AgentRuntime {
         descriptor: &RunRestoreDescriptor,
     ) -> Result<RestoredState, RuntimeError> {
         let record = &bundle.record;
+        let run = record
+            .run_id
+            .parse::<RunId>()
+            .map_err(|_| RuntimeError::RunRestoreFailed {
+                run_id: record.run_id.clone(),
+                reason: RunRestoreFailure::CorruptContext("invalid run identity".into()),
+            })?;
+        self.ensure_replay_allowed(run)?;
         self.deny_deleted_run(&record.run_id).map_err(|deleted| {
             RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),

@@ -136,6 +136,11 @@ enum Command {
         Option<String>,
         IntentReplyTx<()>,
     ),
+    SaveLiveResumeIntent(
+        crate::resume_intent::ResumeIntentRecord,
+        Option<bool>,
+        IntentReplyTx<crate::resume_intent::LiveResumeIntentWrite>,
+    ),
     RetireResumeIntent(
         crate::resume_intent::ResumeIntentRecord,
         IntentReplyTx<crate::resume_intent::ResumeIntentWriteOutcome>,

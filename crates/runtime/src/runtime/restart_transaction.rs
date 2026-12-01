@@ -29,6 +29,9 @@ pub struct RestartRecipeMember {
     pub role: String,
     pub conversation: bool,
     pub active: bool,
+    /// Terminal-only rendezvous member: no resume recipe or execution authority.
+    /// Kept in the full inventory so healthy descendants retain their root graph.
+    pub replay_secret_detected: bool,
     pub waiting: bool,
     pub lane: bool,
     pub team: bool,
@@ -201,6 +204,11 @@ impl AgentRuntime {
             };
             let root = super::recovery_graph::root_of(intent.run_id, &intents)
                 .map_err(|_| refused("invalid recovery parent graph"))?;
+            if intent.replay_secret_detected {
+                // Still counted by quiesce, shell accounting and dispatch drain.
+                // Its loop finalizes only after reaching a genuine safe point.
+                continue;
+            }
             let recipe = recipes
                 .get(&root)
                 .ok_or_else(|| refused("missing root recipe"))?;
@@ -415,6 +423,7 @@ impl AgentRuntime {
                     role: intent.role.clone(),
                     conversation: config.conversation,
                     active: intent.active,
+                    replay_secret_detected: intent.replay_secret_detected,
                     waiting: *entry.phase_rx.borrow() == AgentRunPhase::Waiting
                         && archive_waiting_intent(intent),
                     lane: config.lane_scope.is_some(),

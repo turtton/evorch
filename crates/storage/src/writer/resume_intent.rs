@@ -13,6 +13,16 @@ pub(super) enum SnapshotIntentExpectation {
 }
 
 impl StorageHandle {
+    /// A FULL durable update of an already registered incarnation. `terminal`
+    /// selects retirement or an unregistered stop, with their existing CAS.
+    pub fn save_live_resume_intent(
+        &self,
+        record: crate::resume_intent::ResumeIntentRecord,
+        terminal: Option<bool>,
+    ) -> Result<crate::resume_intent::LiveResumeIntentWrite, StorageError> {
+        self.resume_intent_request(|reply| Command::SaveLiveResumeIntent(record, terminal, reply))
+    }
+
     /// ACK means the single writer committed the intent to WAL with
     /// `synchronous=FULL`, after flushing earlier buffered usage. It does not
     /// checkpoint the database.

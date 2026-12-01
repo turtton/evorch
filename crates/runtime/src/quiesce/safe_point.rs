@@ -2,30 +2,59 @@ use super::*;
 use crate::agent_loop::LoopState;
 use crate::checkpoint::{CheckpointBoundary, RunCheckpoint, SnapshotReference};
 
+pub(crate) enum SafePointOutcome {
+    Continue,
+    Interrupted(crate::InterruptKind),
+    ReplayRevoked,
+    Exit,
+}
+
 impl LoopState {
+    /// At boundaries outside an open wait, an interrupt can transition directly
+    /// to the terminal phase. A wait must present its result first.
+    pub(crate) async fn quiesce_safe_point(&mut self, boundary: CheckpointBoundary) -> bool {
+        match self.park_at_safe_point(boundary).await {
+            SafePointOutcome::Continue => true,
+            SafePointOutcome::Interrupted(kind) => {
+                self.finish_interrupted(kind);
+                false
+            }
+            SafePointOutcome::ReplayRevoked | SafePointOutcome::Exit => false,
+        }
+    }
+
     /// No hook exists inside a parallel wave: only the complete batch and all of
     /// its results can reach this boundary. Stop/Cancel remains a separate path.
-    pub(crate) async fn quiesce_safe_point(&mut self, boundary: CheckpointBoundary) -> bool {
+    pub(crate) async fn park_at_safe_point(
+        &mut self,
+        boundary: CheckpointBoundary,
+    ) -> SafePointOutcome {
         if !self.has_open_tool_batch() {
             self.shell_result_batch_open = false;
         }
         let Some(runtime) = self.runtime() else {
-            return true;
+            return SafePointOutcome::Continue;
         };
+        if self
+            .intent_activity_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.finish_error("durable intent persistence failed".into());
+            return SafePointOutcome::Exit;
+        }
         if runtime.shared.quiesce.running() && self.acknowledge_restart_shell_results().is_ok() {
-            return true;
+            return SafePointOutcome::Continue;
         }
         let mut changes = runtime.shared.quiesce.subscribe();
         let mut shell_changes = self.shared.executor.subscribe_shell_job_changes();
         let parked_generation = runtime.shared.quiesce.lock().generation;
         loop {
             if let Some(kind) = self.interrupted() {
-                self.finish_interrupted(kind);
-                return false;
+                return SafePointOutcome::Interrupted(kind);
             }
             if runtime.clean_retiring() {
                 self.clean_retired = true;
-                return false;
+                return SafePointOutcome::Exit;
             }
             if runtime.shared.quiesce.resume_permitted(parked_generation)
                 && self.acknowledge_restart_shell_results().is_ok()
@@ -34,7 +63,7 @@ impl LoopState {
                 // pending ACK before post-tools notices can see this job again.
                 // A continued failure parks on changes below, without a spin or
                 // turning an ACK failure into a storage-health failure.
-                return true;
+                return SafePointOutcome::Continue;
             }
             {
                 let _checkpoint = runtime
@@ -73,7 +102,7 @@ impl LoopState {
                             RestartBlockerKind::UnfinishedToolBatch
                         };
                         self.record_restart_safety_blocker(&runtime, &incarnation, kind);
-                        return true;
+                        return SafePointOutcome::Continue;
                     }
                     if let Err(error) = self.stage_restart_shell_results() {
                         runtime.shared.quiesce.fail(error);
@@ -95,11 +124,23 @@ impl LoopState {
                             .quiesce
                             .clear_blocker(self.task.run_id, &incarnation);
                         match self.capture_safe_point(boundary) {
-                            Ok(()) => runtime.shared.quiesce.acknowledge(
-                                self.task.run_id,
-                                &self.task.publication.incarnation(),
-                                generation,
-                            ),
+                            Ok(()) => {
+                                if runtime
+                                    .shared
+                                    .quiesce
+                                    .replay_revoked(self.task.run_id, &incarnation)
+                                {
+                                    self.finish_error(
+                                        storage::resume_intent::REPLAY_SECRET_REASON.into(),
+                                    );
+                                    return SafePointOutcome::ReplayRevoked;
+                                }
+                                runtime.shared.quiesce.acknowledge(
+                                    self.task.run_id,
+                                    &self.task.publication.incarnation(),
+                                    generation,
+                                );
+                            }
                             Err(error) => runtime.shared.quiesce.fail_with(error),
                         }
                     }
@@ -107,8 +148,8 @@ impl LoopState {
             }
             tokio::select! {
                 biased;
-                changed = self.channels.cancel_rx.changed() => { if changed.is_err() { return false; } }
-                changed = changes.changed() => { if changed.is_err() { return false; } }
+                changed = self.channels.cancel_rx.changed() => { if changed.is_err() { return SafePointOutcome::Exit; } }
+                changed = changes.changed() => { if changed.is_err() { return SafePointOutcome::Exit; } }
                 changed = async {
                     match shell_changes.as_mut() {
                         Some(changes) => changes.changed().await,

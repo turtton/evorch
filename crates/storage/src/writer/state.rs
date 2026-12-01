@@ -634,6 +634,12 @@ pub(super) fn run_writer_with_index(
                 });
                 let _ = reply.send(result);
             }
+            Ok(Command::SaveLiveResumeIntent(record, terminal, reply)) => {
+                let result = with_full_intent_commit(&mut state, true, |state| {
+                    crate::resume_intent::save_live(&state.conn, &record, terminal)
+                });
+                let _ = reply.send(result);
+            }
             Ok(Command::RetireResumeIntent(record, reply)) => {
                 let result = with_full_intent_commit(&mut state, true, |state| {
                     crate::resume_intent::retire(&state.conn, &record)

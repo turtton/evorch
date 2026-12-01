@@ -266,7 +266,10 @@ fn prepared_unexecuted(s: &RecoveryClaimSnapshot) -> bool {
                         && o.intent
                             .as_ref()
                             .and_then(|r| ResumeIntent::decode(r.clone()).ok())
-                            .is_some_and(|i| i.active && i.stop_reason.is_none())
+                            .is_some_and(|i| {
+                                (i.active && i.stop_reason.is_none() && !i.replay_secret_detected)
+                                    || stop::revoked_stop_member(s, m)
+                            })
                 })
         })
 }
@@ -331,10 +334,21 @@ fn coherent(s: &RecoveryClaimSnapshot, activated: bool) -> bool {
                 return false;
             }
             if activated {
-                intent.incarnation == c.new_incarnation
+                (intent.incarnation == c.new_incarnation
                     && o.revision == c.reserved_revision.checked_add(1)
                     && intent.active
-                    && intent.stop_reason.is_none()
+                    && intent.stop_reason.is_none())
+                    || (intent.incarnation == c.old_incarnation
+                        && stop::revoked_stop_member(s, c)
+                        && (o.revision == Some(c.reserved_revision)
+                            || o.revision == c.reserved_revision.checked_add(1))
+                        && match &intent.snapshot {
+                            Some(crate::checkpoint::SnapshotReference::RunContext { receipt }) => {
+                                m.snapshot.as_ref() == Some(receipt)
+                            }
+                            None => m.snapshot.is_none(),
+                            _ => false,
+                        })
             } else {
                 intent.incarnation == c.old_incarnation
                     && (o.revision == Some(c.reserved_revision)

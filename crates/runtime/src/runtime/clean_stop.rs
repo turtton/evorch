@@ -119,7 +119,8 @@ impl AgentRuntime {
                 let id = record.run_id.to_string();
                 let root = record.root.to_string();
                 let snapshot = snapshot_receipt(intent);
-                let resume = intent.active && intent.stop_reason.is_none();
+                let resume =
+                    intent.active && intent.stop_reason.is_none() && !intent.replay_secret_detected;
                 let lane = store
                     .with_database(|db| {
                         record

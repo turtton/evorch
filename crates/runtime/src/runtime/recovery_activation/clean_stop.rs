@@ -146,12 +146,7 @@ impl AgentRuntime {
         if super::super::recovery_graph::edges(&records) != manifest.edges {
             return Err(error("cold graph edge differs from the checkpoint"));
         }
-        let expected = manifest
-            .members
-            .iter()
-            .zip(&records)
-            .filter_map(|(member, record)| member.resume.then_some(record.run_id))
-            .collect::<BTreeSet<_>>();
+        let expected = self.recovery_execution_members(manifest_id)?;
         if expected != authority.members.keys().copied().collect() {
             return Err(error("cold authority membership mismatch"));
         }
@@ -178,8 +173,9 @@ impl AgentRuntime {
                     ))
                 })
                 .map_err(error)?;
-            let intent = ResumeIntent::decode(row.ok_or_else(|| error("cold intent missing"))?)
-                .map_err(error)?;
+            let row = row.ok_or_else(|| error("cold intent missing"))?;
+            let replay_allowed = storage::resume_intent::validate_replay(&row).map_err(error)?;
+            let intent = ResumeIntent::decode(row).map_err(error)?;
             if record.version != 1
                 || record.run_id.to_string() != member.run_id
                 || record.old_incarnation != member.incarnation
@@ -189,7 +185,8 @@ impl AgentRuntime {
                 || intent.parent_run_id != record.parent
                 || intent.role != record.role
                 || record.next_message_id > store.next_recovery_message_id
-                || member.resume != (intent.active && intent.stop_reason.is_none())
+                || (member.resume != (intent.active && intent.stop_reason.is_none())
+                    && !intent.terminal_replay_revoked())
                 || !record.recipe.policy.core_owned()
                 || record.recipe.team.is_some()
                 || record.recipe.goal_id.is_some()
@@ -229,6 +226,9 @@ impl AgentRuntime {
                 }) {
                     return Err(error("cold retained Waiting thread authority changed"));
                 }
+            }
+            if member.resume && !replay_allowed {
+                continue;
             }
             use super::super::restart_handoff::{
                 predecessor_wire_snapshot, tool_snapshot, wire_tool_snapshot,
