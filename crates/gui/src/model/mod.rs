@@ -14,6 +14,7 @@ pub mod fuzzy;
 pub mod lane_attention;
 pub mod latest_job;
 pub mod local_day;
+pub mod model_attributes;
 pub mod model_picker;
 pub mod notifications;
 pub mod provider_defaults;

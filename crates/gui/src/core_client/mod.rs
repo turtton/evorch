@@ -1668,6 +1668,11 @@ fn apply_effect(
                     workspace.refresh_skills(&project);
                 }
             }
+            shell::Effect::ModelLists(profiles) => {
+                if let Some(settings) = shared.features.settings_mut() {
+                    settings.want_model_capabilities(profiles);
+                }
+            }
             shell::Effect::Reveal(feature) => shared.features.reveal(feature),
             shell::Effect::Open(shell::CoreTab::Plan) => shell::focus_beside(
                 dock,

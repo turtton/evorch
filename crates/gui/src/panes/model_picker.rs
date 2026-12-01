@@ -1,16 +1,19 @@
 //! Composer model button and the modal it opens: a fuzzy search over provider
-//! and model names, then the reasoning effort of the model picked.
+//! and model names, then the options of the model picked (reasoning effort, speed and
+//! Daybreak), drawn from the choices the model is listed with and applied together.
 
 use egui::{Key, Modifiers};
 use workbench_protocol::commands::ModelPreference;
+use workbench_protocol::model_attributes::DaybreakAccess;
 
+use crate::model::model_attributes::{Offer, daybreak_label, speed_label};
 use crate::model::model_picker::{
-    ModelPickerState, PickerRow, PickerStage, ProfileSummary, effort_rows, picker_rows,
-    preference_label, same_model,
+    ModelPickerState, OptionAxis, PickerRow, PickerStage, ProfileSummary, display_name,
+    option_choices, picker_rows, preference_label, same_model, selection_label,
 };
 use crate::theme::text::{h3, muted};
 use crate::theme::tokens::*;
-use crate::theme::widgets::surface_frame;
+use crate::theme::widgets::{primary_button, surface_frame, switch};
 
 #[derive(Clone, Copy)]
 pub struct ModelPickerContext<'a> {
@@ -26,9 +29,17 @@ pub const SEARCH_LABEL: &str = "Search providers and models";
 /// Model list entry that clears the explicit selection.
 pub const AUTOMATIC_LABEL: &str = "Automatic routing";
 /// Effort entry that sends no explicit effort.
-pub const DEFAULT_EFFORT_LABEL: &str = "Default effort";
-/// Heading of the effort step.
+pub const DEFAULT_EFFORT_LABEL: &str = "Default";
+/// Accessible name of the effort slider.
 pub const EFFORT_HEADING: &str = "Reasoning effort";
+/// Accessible name of a speed slider.
+pub const SPEED_LABEL: &str = "Speed";
+/// Accessible name of a Daybreak slider.
+pub const DAYBREAK_LABEL: &str = "Daybreak";
+/// Heading of the options step.
+pub const OPTIONS_HEADING: &str = "Options";
+/// The button that makes the options the selection.
+pub const APPLY_LABEL: &str = "Apply";
 
 /// How the model button sits in its row.
 #[derive(Clone, Copy, Default)]
@@ -50,19 +61,20 @@ pub fn model_picker_with(
     let enabled = context.enabled && !context.profiles.is_empty();
     let label = context
         .preference
-        .map(|preference| match &preference.reasoning_effort {
-            Some(effort) => format!("{} · {effort}", preference_label(preference)),
-            None => preference_label(preference),
-        })
+        .map(|preference| selection_label(preference, context.profiles))
         .or_else(|| context.default_model.map(str::to_owned))
         .unwrap_or_else(|| "Select model".into());
     // Keys act on the modal only when it was already open; the Enter that pressed
     // this button must not also pick a row.
     let was_open = state.open;
-    let hover = match style.hover_note {
-        Some(note) => format!("Choose the model and reasoning effort\n{note}"),
-        None => "Choose the model and reasoning effort".to_owned(),
-    };
+    // The label may be a display name: the hover always names the profile and model ID.
+    let mut hover = "Choose the model and its options".to_owned();
+    if let Some(preference) = context.preference {
+        hover = format!("{}\n{hover}", preference_label(preference));
+    }
+    if let Some(note) = style.hover_note {
+        hover = format!("{hover}\n{note}");
+    }
     let button = egui::Button::new(&label).truncate();
     let button = match style.max_width {
         // The slot is allocated in the row's own layout, so a button that does not
@@ -104,14 +116,13 @@ fn picker_modal(
     state: &mut ModelPickerState,
     accept_keys: bool,
 ) -> Option<Option<ModelPreference>> {
-    let keys = accept_keys.then(|| read_keys(ctx));
+    let options = matches!(state.stage, PickerStage::Options { .. });
+    let keys = accept_keys.then(|| read_keys(ctx, options));
     if keys.is_some_and(|keys| keys.escape) {
+        // Esc in the options step drops the draft: nothing is chosen.
         match state.stage {
             PickerStage::Models => state.close(),
-            PickerStage::Effort { .. } => {
-                state.stage = PickerStage::Models;
-                state.focus_query = true;
-            }
+            PickerStage::Options { .. } => state.back(),
         }
         if !state.open {
             return None;
@@ -124,11 +135,9 @@ fn picker_modal(
         .show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() * 0.5).min(PICKER_MAX_WIDTH) - SP_4 * 2.0);
             ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_2);
-            chosen = match state.stage.clone() {
+            chosen = match state.stage {
                 PickerStage::Models => models_step(ui, context, state, keys),
-                PickerStage::Effort { model, selected } => {
-                    effort_step(ui, context, state, &model, selected, keys)
-                }
+                PickerStage::Options { .. } => options_step(ui, context, state, keys),
             };
         });
     if chosen.is_none() && state.open && modal.should_close() {
@@ -142,13 +151,16 @@ struct Keys {
     up: bool,
     down: bool,
     enter: bool,
-    /// Closes the model list; in the effort step it returns to the list.
+    /// Closes the model list; in the options step it returns to the list.
     escape: bool,
+    /// Change the focused option (the options step only: the search box keeps them).
+    left: bool,
+    right: bool,
 }
 
 /// Takes the picker's keys out of the frame so that nothing drawn after it, such
 /// as the composer below, also reacts to them.
-fn read_keys(ctx: &egui::Context) -> Keys {
+fn read_keys(ctx: &egui::Context, options: bool) -> Keys {
     ctx.input_mut(|input| {
         let mut press = |key| input.consume_key(Modifiers::NONE, key);
         Keys {
@@ -156,6 +168,8 @@ fn read_keys(ctx: &egui::Context) -> Keys {
             down: press(Key::ArrowDown),
             enter: press(Key::Enter),
             escape: press(Key::Escape),
+            left: options && press(Key::ArrowLeft),
+            right: options && press(Key::ArrowRight),
         }
     })
 }
@@ -239,7 +253,10 @@ fn row_texts(row: &PickerRow, current: Option<&ModelPreference>) -> (String, Str
     match row {
         PickerRow::Automatic => (AUTOMATIC_LABEL.into(), String::new(), current.is_none()),
         PickerRow::Model(option) => (
-            preference_label(&option.preference),
+            match &option.display_name {
+                Some(name) => format!("{name} ({})", preference_label(&option.preference)),
+                None => preference_label(&option.preference),
+            },
             option.provider.into(),
             current.is_some_and(|current| same_model(current, &option.preference)),
         ),
@@ -353,48 +370,245 @@ fn picker_row(
     response
 }
 
-fn effort_step(
+/// The options step: one row per option the model has a choice of, edited as a draft that
+/// Apply (or Enter) makes the selection and Back (or Esc) drops.
+fn options_step(
     ui: &mut egui::Ui,
     context: ModelPickerContext<'_>,
     state: &mut ModelPickerState,
-    model: &ModelPreference,
-    selected: usize,
     keys: Option<Keys>,
 ) -> Option<Option<ModelPreference>> {
     let keys = keys.unwrap_or_default();
-    ui.label(h3(EFFORT_HEADING));
+    let profiles = context.profiles;
+    if keys.up || keys.down {
+        state.move_focus(profiles, keys.down);
+    }
+    if keys.left || keys.right {
+        state.step_value(profiles, keys.right);
+    }
+    let PickerStage::Options {
+        draft,
+        initial,
+        focus,
+    } = &mut state.stage
+    else {
+        return None;
+    };
+    let choices = option_choices(initial, profiles);
+    let axes = choices.axes();
+    ui.label(h3(OPTIONS_HEADING));
+    let mut back = false;
     ui.horizontal(|ui| {
-        ui.label(muted(preference_label(model)));
-        if ui.small_button("Back").clicked() {
-            state.stage = PickerStage::Models;
-            state.focus_query = true;
-        }
+        ui.label(muted(model_title(draft, profiles)));
+        back = ui.small_button("Back").clicked();
     });
-    let efforts = effort_rows(model, context.profiles);
-    let selected = step(selected, efforts.len(), keys);
-    let mut chosen = None;
-    for (index, effort) in efforts.iter().enumerate() {
-        let text = effort.as_deref().unwrap_or(DEFAULT_EFFORT_LABEL);
-        let response = picker_row(
-            ui,
-            index == selected,
-            text,
-            "",
-            *effort == model.reasoning_effort,
-        );
-        if response.clicked() {
-            chosen = Some(index);
+    for (index, axis) in axes.iter().enumerate() {
+        let focused = index == *focus;
+        let changed = match axis {
+            OptionAxis::Effort => {
+                let mut position = choices
+                    .efforts
+                    .iter()
+                    .position(|effort| *effort == draft.reasoning_effort)
+                    .unwrap_or(0);
+                let name = draft
+                    .reasoning_effort
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_EFFORT_LABEL.to_owned());
+                let moved = discrete_slider(
+                    ui,
+                    &name,
+                    EFFORT_HEADING,
+                    &mut position,
+                    choices.efforts.len(),
+                    focused,
+                );
+                if moved {
+                    draft.reasoning_effort = choices.efforts[position].clone();
+                }
+                moved
+            }
+            OptionAxis::Speed => {
+                let values: Vec<_> = choices.speeds.iter().map(|(value, _)| *value).collect();
+                let changed = attribute_row(
+                    ui,
+                    SPEED_LABEL,
+                    &values,
+                    &mut draft.speed,
+                    speed_label,
+                    focused,
+                );
+                let offer = choices
+                    .speeds
+                    .iter()
+                    .find(|(value, _)| *value == draft.speed)
+                    .map(|(_, offer)| *offer);
+                diagnostic(ui, speed_label(draft.speed), offer);
+                changed
+            }
+            OptionAxis::Daybreak => {
+                let values: Vec<_> = choices.daybreaks.iter().map(|(value, _)| *value).collect();
+                let changed = attribute_row(
+                    ui,
+                    DAYBREAK_LABEL,
+                    &values,
+                    &mut draft.daybreak,
+                    |value| match value {
+                        DaybreakAccess::Off => "Daybreak off",
+                        DaybreakAccess::Blue => "Daybreak Blue",
+                        DaybreakAccess::Red => "Daybreak Red",
+                    },
+                    focused,
+                );
+                let offer = choices
+                    .daybreaks
+                    .iter()
+                    .find(|(value, _)| *value == draft.daybreak)
+                    .map(|(_, offer)| *offer);
+                diagnostic(
+                    ui,
+                    &format!("Daybreak {}", daybreak_label(draft.daybreak)),
+                    offer,
+                );
+                changed
+            }
+        };
+        if changed {
+            *focus = index;
         }
     }
-    if let PickerStage::Effort { selected: kept, .. } = &mut state.stage {
-        *kept = selected;
+    let mut apply = false;
+    ui.horizontal(|ui| {
+        ui.label(muted("Applies to next message"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            apply = primary_button(ui, APPLY_LABEL).clicked();
+        });
+    });
+    if back {
+        state.back();
+        return None;
     }
-    if keys.enter && chosen.is_none() {
-        chosen = Some(selected);
+    if apply || keys.enter {
+        return state.apply();
     }
-    state.choose_effort(context.profiles, chosen?)
+    None
 }
 
+/// The model the options are for: its display name when the list gave one, and always the
+/// profile and model ID that tell it apart.
+fn model_title(model: &ModelPreference, profiles: &[ProfileSummary]) -> String {
+    match display_name(model, profiles) {
+        Some(name) => format!("{name} · {}", preference_label(model)),
+        None => preference_label(model),
+    }
+}
+
+/// One attribute row: a switch for two values (named by the one that is not the default), a
+/// slider named by the chosen value for more.
+fn attribute_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    name: &str,
+    values: &[T],
+    selected: &mut T,
+    label: impl Fn(T) -> &'static str,
+    focused: bool,
+) -> bool {
+    if let [off, on] = values {
+        let mut checked = *selected == *on;
+        let changed = ui
+            .horizontal(|ui| {
+                let response = switch(ui, &mut checked, label(*on));
+                focus_ring(ui, &response, focused);
+                ui.label(label(*on));
+                response.changed()
+            })
+            .inner;
+        if changed {
+            *selected = if checked { *on } else { *off };
+        }
+        return changed;
+    }
+    let mut position = values
+        .iter()
+        .position(|value| value == selected)
+        .unwrap_or(0);
+    let moved = discrete_slider(
+        ui,
+        label(*selected),
+        name,
+        &mut position,
+        values.len(),
+        focused,
+    );
+    if moved {
+        *selected = values[position];
+    }
+    moved
+}
+
+/// `<value>:` and a slider over `count` steps; the slider's accessible name is `name`.
+fn discrete_slider(
+    ui: &mut egui::Ui,
+    value: &str,
+    name: &str,
+    position: &mut usize,
+    count: usize,
+    focused: bool,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            egui::vec2(OPTION_LABEL_WIDTH, ui.spacing().interact_size.y),
+            egui::Label::new(format!("{value}:")).truncate(),
+        );
+        let response = ui.add(
+            egui::Slider::new(position, 0..=count.saturating_sub(1))
+                .show_value(false)
+                .step_by(1.0),
+        );
+        let enabled = response.enabled();
+        let at = *position as f64;
+        response.widget_info(|| egui::WidgetInfo::slider(enabled, at, name));
+        focus_ring(ui, &response, focused);
+        response.changed()
+    })
+    .inner
+}
+
+/// Marks the row the arrow keys change.
+fn focus_ring(ui: &egui::Ui, response: &egui::Response, focused: bool) {
+    if focused {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            egui::CornerRadius::same(R_SM),
+            egui::Stroke::new(1.0, palette().ACCENT),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// Why a kept value cannot be chosen anew, under its row.
+fn diagnostic(ui: &mut egui::Ui, value: &str, offer: Option<Option<Offer>>) {
+    let reason = match offer {
+        Some(Some(offer)) => offer.reason(),
+        Some(None) => Some("This model's connection cannot send it"),
+        None => None,
+    };
+    if let Some(reason) = reason {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "{value}: {reason}. It is kept until you change it."
+                ))
+                .size(FONT_SMALL)
+                .color(palette().WARNING_FG),
+            )
+            .wrap(),
+        );
+    }
+}
+
+/// Width of the `<value>:` text before a slider, so the sliders line up.
+const OPTION_LABEL_WIDTH: f32 = 120.0;
 /// Modal content width limit; the modal is narrower on small windows.
 const PICKER_MAX_WIDTH: f32 = 560.0;
 /// Visible height of the model list before it scrolls.

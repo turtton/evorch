@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use workbench_protocol::commands::ModelPreference;
-use workbench_protocol::namespaces::settings::ProviderKind;
+use workbench_protocol::model_attributes::{AttributeReach, DaybreakAccess, ModelSpeed};
+use workbench_protocol::namespaces::settings::{ModelCapabilities, ProviderKind};
+
+use super::model_attributes::{AttributeOptions, Offer, attributes_label};
 
 /// Credential-free provider metadata the picker lists, from the core's model choices.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +15,11 @@ pub struct ProfileSummary {
     pub default_model: Option<String>,
     /// Configured effort choices by model ID; absent models use the common defaults.
     pub effort_levels: BTreeMap<String, Vec<String>>,
+    /// What the profile's adapter can carry, as the core judges it.
+    pub attributes: AttributeReach,
+    /// What the provider's model list says of each model, by ID: empty until it was read.
+    /// Its display names are labels only; a selection names the model by its ID.
+    pub details: BTreeMap<String, ModelCapabilities>,
 }
 
 /// Which step of the picker modal is showing.
@@ -20,11 +28,49 @@ pub enum PickerStage {
     /// Searching the provider/model list.
     #[default]
     Models,
-    /// Choosing the reasoning effort of the model just picked.
-    Effort {
-        model: ModelPreference,
-        selected: usize,
+    /// The options of the model just picked, edited as a draft: nothing is chosen until Apply.
+    Options {
+        draft: ModelPreference,
+        /// The selection the step opened with; a value it holds stays choosable even when the
+        /// model does not offer it, so going through the options never drops it.
+        initial: ModelPreference,
+        /// The option row the arrow keys change, as an index into [`OptionChoices::axes`].
+        focus: usize,
     },
+}
+
+/// One row of the options step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionAxis {
+    Effort,
+    Speed,
+    Daybreak,
+}
+
+/// What each option row of a model offers. A row with one choice has nothing to choose and is
+/// not shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionChoices {
+    /// `None` is the default effort.
+    pub efforts: Vec<Option<String>>,
+    /// The speeds that may be chosen, and the saved one with its offer (`None`: the adapter
+    /// cannot carry it) when it is not offered.
+    pub speeds: Vec<(ModelSpeed, Option<Offer>)>,
+    pub daybreaks: Vec<(DaybreakAccess, Option<Offer>)>,
+}
+
+impl OptionChoices {
+    pub fn axes(&self) -> Vec<OptionAxis> {
+        [
+            (OptionAxis::Effort, self.efforts.len()),
+            (OptionAxis::Speed, self.speeds.len()),
+            (OptionAxis::Daybreak, self.daybreaks.len()),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(axis, _)| axis)
+        .collect()
+    }
 }
 
 /// State of the model picker modal, shared by every composer.
@@ -63,8 +109,14 @@ impl ModelPickerState {
         self.stage = PickerStage::Models;
     }
 
-    /// Applies a row of the model list. Returns the new selection once it is final;
-    /// a model that offers reasoning effort moves to the effort step instead.
+    /// Back or Esc in the options step: the model list again, with nothing chosen.
+    pub fn back(&mut self) {
+        self.stage = PickerStage::Models;
+        self.focus_query = true;
+    }
+
+    /// Applies a row of the model list. Returns the new selection once it is final; a model
+    /// with options to choose moves to the options step instead.
     pub fn choose_row(
         &mut self,
         row: &PickerRow,
@@ -78,37 +130,97 @@ impl ModelPickerState {
             }
             PickerRow::Model(option) => {
                 let model = switch_model(current, option.preference.clone(), profiles);
-                let efforts = effort_rows(&model, profiles);
-                if efforts.len() <= 1 {
+                if option_choices(&model, profiles).axes().is_empty() {
                     self.close();
                     return Some(Some(model));
                 }
-                let selected = efforts
-                    .iter()
-                    .position(|effort| *effort == model.reasoning_effort)
-                    .unwrap_or(0);
-                self.stage = PickerStage::Effort { model, selected };
+                self.stage = PickerStage::Options {
+                    draft: model.clone(),
+                    initial: model,
+                    focus: 0,
+                };
                 None
             }
         }
     }
 
-    /// Applies the highlighted effort of the effort step.
-    pub fn choose_effort(
-        &mut self,
-        profiles: &[ProfileSummary],
-        index: usize,
-    ) -> Option<Option<ModelPreference>> {
-        let PickerStage::Effort { model, .. } = &self.stage else {
+    /// Apply or Enter in the options step: the draft is the selection.
+    pub fn apply(&mut self) -> Option<Option<ModelPreference>> {
+        let PickerStage::Options { draft, .. } = &self.stage else {
             return None;
         };
-        let reasoning_effort = effort_rows(model, profiles).get(index)?.clone();
-        let selected = ModelPreference {
-            reasoning_effort,
-            ..model.clone()
-        };
+        let chosen = draft.clone();
         self.close();
-        Some(Some(selected))
+        Some(Some(chosen))
+    }
+
+    /// The draft of the options step.
+    pub fn draft_mut(&mut self) -> Option<&mut ModelPreference> {
+        match &mut self.stage {
+            PickerStage::Options { draft, .. } => Some(draft),
+            PickerStage::Models => None,
+        }
+    }
+
+    /// Moves the focused option row (`down`: to the next).
+    pub fn move_focus(&mut self, profiles: &[ProfileSummary], down: bool) {
+        let PickerStage::Options { initial, focus, .. } = &mut self.stage else {
+            return;
+        };
+        let rows = option_choices(initial, profiles).axes().len();
+        if rows == 0 {
+            return;
+        }
+        *focus = if down {
+            (*focus + 1) % rows
+        } else {
+            (*focus + rows - 1) % rows
+        };
+    }
+
+    /// Moves the value of the focused option row by one (`forward`: to the next), stopping at
+    /// either end.
+    pub fn step_value(&mut self, profiles: &[ProfileSummary], forward: bool) {
+        let PickerStage::Options {
+            draft,
+            initial,
+            focus,
+        } = &mut self.stage
+        else {
+            return;
+        };
+        let choices = option_choices(initial, profiles);
+        let Some(axis) = choices.axes().get(*focus).copied() else {
+            return;
+        };
+        fn moved<T: Clone + PartialEq>(values: &[T], current: &T, forward: bool) -> Option<T> {
+            let index = values.iter().position(|value| value == current)?;
+            let next = if forward {
+                (index + 1).min(values.len() - 1)
+            } else {
+                index.saturating_sub(1)
+            };
+            values.get(next).cloned()
+        }
+        match axis {
+            OptionAxis::Effort => {
+                if let Some(effort) = moved(&choices.efforts, &draft.reasoning_effort, forward) {
+                    draft.reasoning_effort = effort;
+                }
+            }
+            OptionAxis::Speed => {
+                let values: Vec<_> = choices.speeds.iter().map(|(speed, _)| *speed).collect();
+                if let Some(speed) = moved(&values, &draft.speed, forward) {
+                    draft.speed = speed;
+                }
+            }
+            OptionAxis::Daybreak => {
+                let values: Vec<_> = choices.daybreaks.iter().map(|(value, _)| *value).collect();
+                if let Some(daybreak) = moved(&values, &draft.daybreak, forward) {
+                    draft.daybreak = daybreak;
+                }
+            }
+        }
     }
 }
 
@@ -117,6 +229,8 @@ impl ModelPickerState {
 pub struct ModelOption {
     pub preference: ModelPreference,
     pub provider: &'static str,
+    /// The model list's name for it, a label only.
+    pub display_name: Option<String>,
 }
 
 /// One row of the model list.
@@ -144,8 +258,9 @@ pub fn provider_label(provider_type: ProviderKind) -> &'static str {
 }
 
 /// Rows matching `query`, best match first. Every word of the query must match the
-/// profile name, the provider type or the model name; an empty query lists
-/// everything with automatic routing first.
+/// profile name, the provider type, the model ID or its display name; an empty query lists
+/// everything with automatic routing first. Each profile and model is one row, whatever
+/// options it has.
 pub fn picker_rows(profiles: &[ProfileSummary], query: &str) -> Vec<PickerRow> {
     let mut rows: Vec<(u32, PickerRow)> = Vec::new();
     if let Some(score) = super::fuzzy::score(["automatic routing", "auto"], query) {
@@ -156,6 +271,7 @@ pub fn picker_rows(profiles: &[ProfileSummary], query: &str) -> Vec<PickerRow> {
             .iter()
             .find(|profile| profile.name == preference.profile)
             .map_or("", |profile| provider_label(profile.provider_type));
+        let display_name = display_name(&preference, profiles).map(str::to_owned);
         let model = preference.model.as_deref().unwrap_or("default");
         let joined = format!("{}/{model}", preference.profile);
         let fields = [
@@ -163,6 +279,7 @@ pub fn picker_rows(profiles: &[ProfileSummary], query: &str) -> Vec<PickerRow> {
             provider,
             model,
             joined.as_str(),
+            display_name.as_deref().unwrap_or(""),
         ];
         if let Some(score) = super::fuzzy::score(fields, query) {
             rows.push((
@@ -170,6 +287,7 @@ pub fn picker_rows(profiles: &[ProfileSummary], query: &str) -> Vec<PickerRow> {
                 PickerRow::Model(ModelOption {
                     preference,
                     provider,
+                    display_name,
                 }),
             ));
         }
@@ -178,7 +296,7 @@ pub fn picker_rows(profiles: &[ProfileSummary], query: &str) -> Vec<PickerRow> {
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-/// Rows of the effort step: the default effort, then each level the model offers
+/// Rows of the effort option: the default effort, then each level the model offers
 /// (and the current custom effort, so it stays visible).
 pub fn effort_rows(
     preference: &ModelPreference,
@@ -200,12 +318,69 @@ pub fn effort_rows(
     rows
 }
 
+/// What each option row offers for `initial`'s model; the values `initial` holds stay
+/// choosable.
+pub fn option_choices(initial: &ModelPreference, profiles: &[ProfileSummary]) -> OptionChoices {
+    let options = attribute_options(initial, profiles);
+    OptionChoices {
+        efforts: effort_rows(initial, profiles),
+        speeds: options.speed.choices(initial.speed),
+        daybreaks: options.daybreak.choices(initial.daybreak),
+    }
+}
+
+/// The speeds and Daybreak programs the preference's model is listed with.
+pub fn attribute_options(
+    preference: &ModelPreference,
+    profiles: &[ProfileSummary],
+) -> AttributeOptions {
+    let Some(profile) = profiles
+        .iter()
+        .find(|profile| profile.name == preference.profile)
+    else {
+        return AttributeOptions::default();
+    };
+    let model = preference.model.as_ref().or(profile.default_model.as_ref());
+    AttributeOptions::of(
+        profile.attributes,
+        model.and_then(|model| profile.details.get(model)),
+    )
+}
+
+/// The model list's name of the preference's model, when it was read and has one.
+pub fn display_name<'a>(
+    preference: &ModelPreference,
+    profiles: &'a [ProfileSummary],
+) -> Option<&'a str> {
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.name == preference.profile)?;
+    let model = preference
+        .model
+        .as_ref()
+        .or(profile.default_model.as_ref())?;
+    profile.details.get(model)?.display_name.as_deref()
+}
+
+/// The profile and model ID: what tells a selection apart.
 pub fn preference_label(preference: &ModelPreference) -> String {
     format!(
         "{} / {}",
         preference.profile,
         preference.model.as_deref().unwrap_or("default")
     )
+}
+
+/// How a selection is named on the composer's button: the display name (else the profile and
+/// model ID), the effort and the attributes it sends.
+pub fn selection_label(preference: &ModelPreference, profiles: &[ProfileSummary]) -> String {
+    let mut parts = vec![
+        display_name(preference, profiles)
+            .map_or_else(|| preference_label(preference), str::to_owned),
+    ];
+    parts.extend(preference.reasoning_effort.clone());
+    parts.extend(attributes_label(preference.speed, preference.daybreak));
+    parts.join(" · ")
 }
 
 pub fn profile_options(profiles: &[ProfileSummary]) -> Vec<ModelPreference> {
@@ -242,7 +417,7 @@ pub fn profile_options(profiles: &[ProfileSummary]) -> Vec<ModelPreference> {
         .collect()
 }
 
-/// Whether two preferences select the same profile and model, ignoring effort.
+/// Whether two preferences select the same profile and model, ignoring effort and attributes.
 pub fn same_model(a: &ModelPreference, b: &ModelPreference) -> bool {
     a.profile == b.profile && a.model == b.model
 }
@@ -275,7 +450,9 @@ pub fn effort_choices(preference: &ModelPreference, profiles: &[ProfileSummary])
     super::effort::effort_choices(levels.map(Vec::as_slice))
 }
 
-/// Selects `next`, keeping the current effort only when the new model offers it.
+/// Selects `next`. The current effort is kept only when the new model offers it. The current
+/// speed and Daybreak are kept as they are for the same model (a saved value is never dropped
+/// by opening the options), and for another model only when it offers them.
 pub fn switch_model(
     current: Option<&ModelPreference>,
     mut next: ModelPreference,
@@ -284,6 +461,20 @@ pub fn switch_model(
     next.reasoning_effort = current
         .and_then(|current| current.reasoning_effort.clone())
         .filter(|effort| effort_choices(&next, profiles).contains(effort));
+    if let Some(current) = current {
+        if same_model(current, &next) {
+            next.speed = current.speed;
+            next.daybreak = current.daybreak;
+        } else {
+            let options = attribute_options(&next, profiles);
+            if options.speed.offers(current.speed) {
+                next.speed = current.speed;
+            }
+            if options.daybreak.offers(current.daybreak) {
+                next.daybreak = current.daybreak;
+            }
+        }
+    }
     next
 }
 
@@ -311,6 +502,8 @@ mod tests {
                     )
                 })
                 .collect(),
+            attributes: Default::default(),
+            details: Default::default(),
         }
     }
 
@@ -410,6 +603,7 @@ mod tests {
             PickerRow::Model(ModelOption {
                 preference: preference(profile, model),
                 provider: "",
+                display_name: None,
             })
         };
         let mut state = ModelPickerState::default();
@@ -430,21 +624,22 @@ mod tests {
             state.choose_row(&row("p", "deep"), Some(&current), &profiles),
             None
         );
+        let kept = ModelPreference {
+            reasoning_effort: Some("high".into()),
+            ..preference("p", "deep")
+        };
         assert_eq!(
             state.stage,
-            PickerStage::Effort {
-                model: ModelPreference {
-                    reasoning_effort: Some("high".into()),
-                    ..preference("p", "deep")
-                },
-                selected: 2,
+            PickerStage::Options {
+                draft: kept.clone(),
+                initial: kept,
+                focus: 0,
             }
         );
-        // Index 0 is Default effort, which clears it.
-        assert_eq!(
-            state.choose_effort(&profiles, 0),
-            Some(Some(preference("p", "deep")))
-        );
+        // Left to the start is Default effort, which clears it; Apply takes the draft.
+        state.step_value(&profiles, false);
+        state.step_value(&profiles, false);
+        assert_eq!(state.apply(), Some(Some(preference("p", "deep"))));
         assert!(!state.open);
         // Automatic routing is final at once.
         state.open(Some(&current), &profiles);
@@ -493,6 +688,8 @@ mod tests {
                 ("claude-opus-4-7".into(), vec![]),
             ]
             .into(),
+            attributes: Default::default(),
+            details: Default::default(),
         }];
         for (model, expected) in [
             (None, vec!["low", "medium", "high"]),
@@ -511,6 +708,185 @@ mod tests {
                 effort_choices(&preference, &profiles),
                 expected,
                 "{model:?}"
+            );
+        }
+    }
+
+    mod attributes {
+        use super::*;
+        use workbench_protocol::namespaces::settings::CapabilityState::{
+            self, Supported, Unknown, Unsupported,
+        };
+
+        fn caps(
+            id: &str,
+            [fast, ultrafast, blue, red]: [CapabilityState; 4],
+        ) -> (String, ModelCapabilities) {
+            (
+                id.into(),
+                ModelCapabilities {
+                    id: id.into(),
+                    display_name: Some(format!("Display {id}")),
+                    reasoning_efforts: vec![],
+                    default_reasoning_effort: None,
+                    fast,
+                    ultrafast,
+                    daybreak_blue: blue,
+                    daybreak_red: red,
+                },
+            )
+        }
+
+        /// A Codex profile with no effort levels configured, so only the attributes decide.
+        fn codex(details: Vec<(String, ModelCapabilities)>) -> [ProfileSummary; 1] {
+            let mut summary = profile(
+                "codex",
+                ProviderKind::OpenaiCodex,
+                &["two", "three", "unread"],
+                &[("two", &[]), ("three", &[]), ("unread", &[])],
+            );
+            summary.attributes = AttributeReach {
+                fast: true,
+                catalog: true,
+            };
+            summary.details = details.into_iter().collect();
+            [summary]
+        }
+
+        fn profiles() -> [ProfileSummary; 1] {
+            codex(vec![
+                caps("two", [Supported, Unsupported, Supported, Unsupported]),
+                caps("three", [Supported, Supported, Supported, Supported]),
+            ])
+        }
+
+        fn row(model: &str) -> PickerRow {
+            PickerRow::Model(ModelOption {
+                preference: preference("codex", model),
+                provider: "",
+                display_name: None,
+            })
+        }
+
+        // Given: a model offering two speeds and two programs, and one offering three of each
+        // Then: two choices make a row of two, three a row of three; only offered values and
+        //       the defaults are among them
+        #[test]
+        fn rows_hold_what_the_model_offers_two_or_three() {
+            let profiles = profiles();
+            let two = option_choices(&preference("codex", "two"), &profiles);
+            assert_eq!(
+                two.speeds,
+                vec![
+                    (ModelSpeed::Standard, Some(Offer::Offered)),
+                    (ModelSpeed::Fast, Some(Offer::Offered))
+                ]
+            );
+            assert_eq!(two.daybreaks.len(), 2);
+            assert_eq!(two.axes(), vec![OptionAxis::Speed, OptionAxis::Daybreak]);
+            let three = option_choices(&preference("codex", "three"), &profiles);
+            assert_eq!(three.speeds.len(), 3);
+            assert_eq!(three.daybreaks.len(), 3);
+            // A model the list was not read for has nothing to choose but the defaults.
+            assert!(
+                option_choices(&preference("codex", "unread"), &profiles)
+                    .axes()
+                    .is_empty()
+            );
+        }
+
+        // Given: the options step of a model
+        // When: values are changed and Back is pressed, then changed and applied
+        // Then: Back chooses nothing; Apply chooses exactly the draft
+        #[test]
+        fn options_are_a_draft_until_apply() {
+            let profiles = profiles();
+            let mut state = ModelPickerState::default();
+            state.open(None, &profiles);
+            assert_eq!(state.choose_row(&row("three"), None, &profiles), None);
+            state.step_value(&profiles, true);
+            state.step_value(&profiles, true);
+            assert_eq!(state.draft_mut().unwrap().speed, ModelSpeed::Ultrafast);
+            state.back();
+            assert!(state.open);
+            assert_eq!(state.stage, PickerStage::Models);
+            assert_eq!(state.choose_row(&row("three"), None, &profiles), None);
+            assert_eq!(state.draft_mut().unwrap().speed, ModelSpeed::Standard);
+            state.step_value(&profiles, true);
+            state.move_focus(&profiles, true);
+            state.step_value(&profiles, true);
+            assert_eq!(
+                state.apply(),
+                Some(Some(ModelPreference {
+                    speed: ModelSpeed::Fast,
+                    daybreak: DaybreakAccess::Blue,
+                    ..preference("codex", "three")
+                }))
+            );
+            assert!(!state.open);
+        }
+
+        // Given: a saved Fast the model list does not confirm
+        // When: the options are opened for that model and for another one
+        // Then: for the same model it is kept and can be put back after turning it off; another
+        //       model that does not offer it starts without it
+        #[test]
+        fn a_saved_unconfirmed_value_is_kept_but_not_carried_to_another_model() {
+            let profiles = codex(vec![
+                caps("two", [Unknown, Unsupported, Supported, Unsupported]),
+                caps("three", [Unsupported, Supported, Supported, Supported]),
+            ]);
+            let saved = ModelPreference {
+                speed: ModelSpeed::Fast,
+                ..preference("codex", "two")
+            };
+            let mut state = ModelPickerState::default();
+            state.open(Some(&saved), &profiles);
+            assert_eq!(state.choose_row(&row("two"), Some(&saved), &profiles), None);
+            let PickerStage::Options { initial, .. } = &state.stage else {
+                panic!("the options step")
+            };
+            assert_eq!(
+                option_choices(initial, &profiles).speeds,
+                vec![
+                    (ModelSpeed::Standard, Some(Offer::Offered)),
+                    (ModelSpeed::Fast, Some(Offer::Unconfirmed))
+                ]
+            );
+            state.step_value(&profiles, false);
+            assert_eq!(state.draft_mut().unwrap().speed, ModelSpeed::Standard);
+            state.step_value(&profiles, true);
+            assert_eq!(state.draft_mut().unwrap().speed, ModelSpeed::Fast);
+            assert_eq!(
+                switch_model(Some(&saved), preference("codex", "three"), &profiles).speed,
+                ModelSpeed::Standard
+            );
+            let blue = ModelPreference {
+                daybreak: DaybreakAccess::Blue,
+                ..saved
+            };
+            assert_eq!(
+                switch_model(Some(&blue), preference("codex", "three"), &profiles).daybreak,
+                DaybreakAccess::Blue
+            );
+        }
+
+        #[test]
+        fn the_label_names_the_display_name_effort_and_attributes() {
+            let profiles = profiles();
+            let chosen = ModelPreference {
+                reasoning_effort: Some("high".into()),
+                speed: ModelSpeed::Fast,
+                daybreak: DaybreakAccess::Blue,
+                ..preference("codex", "two")
+            };
+            assert_eq!(
+                selection_label(&chosen, &profiles),
+                "Display two · high · Fast · Daybreak Blue"
+            );
+            assert_eq!(
+                selection_label(&preference("codex", "unread"), &profiles),
+                "codex / unread"
             );
         }
     }

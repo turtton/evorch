@@ -20,13 +20,15 @@ use crate::theme::text::{medium, muted};
 use crate::theme::widgets::{accessible, soft_frame, spinner};
 use workbench_protocol::namespaces::auth::CredentialFingerprint;
 use workbench_protocol::namespaces::settings::{
-    AccountCapabilities, CapabilityState, FetchProviderModels, ProviderModelCandidates,
+    AccountCapabilities, CapabilityState, FetchProviderModels, ModelCapabilities, ProviderKind,
+    ProviderModelCandidates,
 };
 
 pub(super) enum ProbePhase {
     Running,
     Failed(String),
-    Ready(Option<AccountCapabilities>),
+    /// What the account offers, and what the list says of each model it offered.
+    Ready(Option<AccountCapabilities>, Vec<ModelCapabilities>),
 }
 
 pub(super) struct AccountProbe {
@@ -170,7 +172,7 @@ impl SettingsFeature {
             return false;
         };
         probe.phase = match found {
-            Ok(found) => ProbePhase::Ready(found.account),
+            Ok(found) => ProbePhase::Ready(found.account, found.details.clone()),
             Err(reason) => ProbePhase::Failed(reason.clone()),
         };
         true
@@ -192,6 +194,51 @@ impl SettingsFeature {
                 probe.phase =
                     ProbePhase::Failed("The connection to the core was reset. Retry.".into());
             }
+        }
+    }
+
+    /// The model lists read for the current connection and credential of the saved providers
+    /// whose adapter has a catalog, by profile: what the Routing rows and the chat's model
+    /// picker offer from. A profile whose list is not read (yet, or for this credential) is
+    /// absent, so nothing it says of an earlier credential is offered.
+    pub fn model_capabilities(&self) -> BTreeMap<String, Vec<ModelCapabilities>> {
+        let Some(snapshot) = &self.snapshot else {
+            return BTreeMap::new();
+        };
+        snapshot
+            .providers
+            .iter()
+            .filter_map(
+                |view| match self.current_account(view).map(|probe| &probe.phase) {
+                    Some(ProbePhase::Ready(_, details)) => {
+                        Some((view.name.clone(), details.clone()))
+                    }
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
+    /// Something that offers speeds and Daybreak (the chat's model picker) shows the profiles
+    /// `names`: their model lists are read through the same path as the ACCOUNT card, without
+    /// it having been opened, and with the credential status read first.
+    pub fn want_model_capabilities(&mut self, names: impl IntoIterator<Item = String>) {
+        self.capabilities_wanted.extend(names);
+    }
+
+    /// Asks for the model list of each wanted saved Codex provider, once per connection and
+    /// credential (see [`Self::request_account_capabilities`]).
+    pub(super) fn request_wanted_capabilities(&mut self, ctx: &mut FeatureContext<'_>) {
+        let wanted = std::mem::take(&mut self.capabilities_wanted);
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        for view in snapshot
+            .providers
+            .iter()
+            .filter(|view| view.kind == ProviderKind::OpenaiCodex && wanted.contains(&view.name))
+        {
+            self.request_account_capabilities(ctx, &snapshot.revision, view);
         }
     }
 
@@ -238,7 +285,7 @@ impl SettingsFeature {
                         accessible(&button, "Retry reading Daybreak access");
                         retry = button.clicked();
                     }
-                    Some(ProbePhase::Ready(account)) => {
+                    Some(ProbePhase::Ready(account, _)) => {
                         let (blue, red) = account.map_or(
                             (CapabilityState::Unknown, CapabilityState::Unknown),
                             |account| (account.daybreak_blue, account.daybreak_red),

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::model_attributes::AttributeOptions;
 use workbench_protocol::namespaces::settings::{
     BindingProvider, BindingSettingsView, ModelKind, RouteCandidate as WireCandidate,
 };
@@ -14,9 +15,9 @@ pub struct RouteCandidate {
     /// The model override; without it the profile's default model is used.
     pub model: Option<String>,
     pub auto: bool,
-    /// Carried through a save unchanged; this view has no control for it.
+    /// Sent with this candidate; the same model in another row with other attributes is
+    /// another fallback member.
     pub speed: workbench_protocol::model_attributes::ModelSpeed,
-    /// Carried through a save unchanged; this view has no control for it.
     pub daybreak: workbench_protocol::model_attributes::DaybreakAccess,
 }
 
@@ -85,6 +86,8 @@ pub struct ProviderInfo {
     pub default_kind: ModelKind,
     /// Every model with whether it is enabled and the kind it has.
     pub models: Vec<(String, bool, ModelKind)>,
+    /// What the profile's adapter can carry, as the core judges it.
+    pub attributes: workbench_protocol::model_attributes::AttributeReach,
 }
 
 impl From<&BindingProvider> for ProviderInfo {
@@ -98,6 +101,7 @@ impl From<&BindingProvider> for ProviderInfo {
                 .iter()
                 .map(|model| (model.id.clone(), model.enabled, model.kind))
                 .collect(),
+            attributes: provider.attributes,
         }
     }
 }
@@ -458,6 +462,50 @@ impl RoutingSettingsModel {
         }
     }
 
+    /// The speeds and Daybreak programs `candidate` can be given: what its profile's adapter
+    /// carries, and within that what the model list `details` (by profile) says of the model it
+    /// names, or of the profile's default. Never another candidate's model: each row is
+    /// judged alone. An image model takes none.
+    pub fn candidate_options(
+        &self,
+        candidate: &RouteCandidate,
+        details: &BTreeMap<
+            String,
+            Vec<workbench_protocol::namespaces::settings::ModelCapabilities>,
+        >,
+    ) -> AttributeOptions {
+        let Some(provider) = self.providers.get(&candidate.profile) else {
+            return AttributeOptions::default();
+        };
+        if self.candidate_kind(candidate) == Some(ModelKind::ImageGeneration) {
+            return AttributeOptions::default();
+        }
+        let model = candidate
+            .model
+            .as_deref()
+            .unwrap_or(&provider.default_model);
+        AttributeOptions::of(
+            provider.attributes,
+            details
+                .get(&candidate.profile)
+                .and_then(|models| models.iter().find(|entry| entry.id == model)),
+        )
+    }
+
+    /// Puts a copy of candidate `index` right after it, so the copy can be given other
+    /// attributes: the same model in two rows is two fallback members when they differ.
+    pub fn duplicate_candidate(&mut self, route: &str, index: usize) {
+        if let Some(candidates) = self.routes.get_mut(route)
+            && let Some(candidate) = candidates.get(index)
+        {
+            let copy = RouteCandidate {
+                auto: false,
+                ..candidate.clone()
+            };
+            candidates.insert(index + 1, copy);
+        }
+    }
+
     /// Changes the profile only if it can serve the route's kind. A missing fitting
     /// override is not `None`: that would silently select an incompatible default.
     /// Returns whether the change was accepted, leaving the candidate intact on failure.
@@ -486,6 +534,21 @@ impl RoutingSettingsModel {
         let candidate = &mut self.routes.get_mut(route).expect("route exists")[index];
         candidate.profile = profile.into();
         candidate.model = model;
+        // What the new profile's adapter cannot carry at all would only be refused on save.
+        let options = AttributeOptions::of(
+            self.providers
+                .get(profile)
+                .map(|provider| provider.attributes)
+                .unwrap_or_default(),
+            None,
+        );
+        let candidate = &mut self.routes.get_mut(route).expect("route exists")[index];
+        if options.speed.offer(candidate.speed).is_none() {
+            candidate.speed = Default::default();
+        }
+        if options.daybreak.offer(candidate.daybreak).is_none() {
+            candidate.daybreak = Default::default();
+        }
         true
     }
 

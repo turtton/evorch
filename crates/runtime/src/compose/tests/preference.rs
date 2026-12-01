@@ -208,6 +208,7 @@ fn routed_model_lists_available_profiles() {
                 models: vec!["model-a".into(), "model-a".into()],
                 default_model: Some("model-a".into()),
                 effort_levels: BTreeMap::new(),
+                api_protocol: model::ApiProtocol::OpenAiCompletions,
             },
             ProfileSummary {
                 name: "profile-b".into(),
@@ -215,6 +216,7 @@ fn routed_model_lists_available_profiles() {
                 models: vec!["model-b".into(), "override-b".into()],
                 default_model: Some("model-b".into()),
                 effort_levels: BTreeMap::new(),
+                api_protocol: model::ApiProtocol::OpenAiCompletions,
             },
         ]
     );

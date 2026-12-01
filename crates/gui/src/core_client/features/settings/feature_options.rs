@@ -11,7 +11,7 @@ use super::*;
 use crate::core_client::features::{FeatureError, pull_requests::PullRequestIntent};
 use crate::theme::{
     text::h3,
-    widgets::{badge, icon_button, surface_frame},
+    widgets::{badge, icon_button, surface_frame, switch},
 };
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
@@ -409,37 +409,6 @@ fn joined(names: &[&str]) -> String {
         [one] => (*one).to_owned(),
         [init @ .., last] => format!("{} and {last}", init.join(", ")),
     }
-}
-
-/// A switch: `on` is flipped by a click. Its accessible name is `label`.
-fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(32.0, 18.0), egui::Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    let enabled = ui.is_enabled();
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, label)
-    });
-    if ui.is_rect_visible(rect) {
-        let p = palette();
-        let track = match (*on, enabled) {
-            (true, true) => p.ACCENT,
-            (true, false) => p.ACCENT.gamma_multiply(0.5),
-            (false, _) => p.INPUT,
-        };
-        let knob = if *on { p.ACCENT_FG } else { p.TEXT_MUTED };
-        ui.painter().rect_filled(rect, 9.0, track);
-        let x = if *on {
-            rect.right() - 9.0
-        } else {
-            rect.left() + 9.0
-        };
-        ui.painter()
-            .circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn chip(ui: &mut egui::Ui, restart: bool) {

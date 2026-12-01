@@ -249,6 +249,10 @@ pub(super) fn composer(
                         pane.model_choice = choice;
                     }
                 }
+                let lists = pane.model_picker.wanted_lists(pane.model_catalog.as_ref());
+                if !lists.is_empty() {
+                    effects.push(Effect::ModelLists(lists));
+                }
                 attachments(ui, io, project, thread, effects);
                 super::queue::reattach_hint(ui, io, thread);
                 // As tall as the input, so the attach "+" on its left and the buttons on
@@ -476,6 +480,7 @@ fn selectors(
         let chosen = pane.model_picker.show(
             ui,
             pane.model_catalog.as_ref(),
+            &pane.model_details,
             &pane.model_choice,
             role == ComposerRole::Orchestrator,
             can_choose,

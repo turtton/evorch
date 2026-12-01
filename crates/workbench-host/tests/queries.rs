@@ -52,6 +52,7 @@ impl runtime::AgentModel for MetadataModel {
                 "chat".into(),
                 vec!["low".into(), "custom".into()],
             )]),
+            api_protocol: model::ApiProtocol::OpenAiCodexResponses,
         }]
     }
     fn route_pins(&self, _: &str) -> Vec<runtime::RoutePinRecord> {
@@ -110,6 +111,14 @@ fn model_choices_come_from_the_applied_project_model_and_are_credential_free() {
             format!("{expected}/Orchestrator")
         );
         assert_eq!(catalog.worker.reasoning_effort.as_deref(), Some("custom"));
+        // The adapter's reach is the core's judgement of the profile's protocol.
+        assert_eq!(
+            catalog.profiles[0].attributes,
+            workbench_protocol::model_attributes::AttributeReach {
+                fast: true,
+                catalog: true,
+            }
+        );
         let wire = serde_json::to_value(catalog).unwrap();
         assert_eq!(
             wire["profiles"][0]
@@ -119,6 +128,7 @@ fn model_choices_come_from_the_applied_project_model_and_are_credential_free() {
                 .cloned()
                 .collect::<Vec<_>>(),
             [
+                "attributes",
                 "default_model",
                 "effort_levels",
                 "models",

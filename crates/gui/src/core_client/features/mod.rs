@@ -637,6 +637,11 @@ pub trait Feature: Send {
     fn as_settings_mut(&mut self) -> Option<&mut settings::SettingsFeature> {
         None
     }
+
+    /// The settings feature itself, for the model lists the chat's model picker offers from.
+    fn as_settings(&self) -> Option<&settings::SettingsFeature> {
+        None
+    }
 }
 
 /// Sections the composition was asked to open, and the ones moved to the top of the column.
@@ -1368,6 +1373,13 @@ impl<'a> DockPass<'a> {
     pub fn pull_requests(&self) -> Option<&pull_requests::PullRequestsFeature> {
         self.is_available(FeatureId::PullRequests)
             .then(|| self.features.iter().find_map(|f| f.as_pull_requests()))
+            .flatten()
+    }
+
+    /// The settings feature while it is available.
+    pub fn settings(&self) -> Option<&settings::SettingsFeature> {
+        self.is_available(FeatureId::Settings)
+            .then(|| self.features.iter().find_map(|f| f.as_settings()))
             .flatten()
     }
 

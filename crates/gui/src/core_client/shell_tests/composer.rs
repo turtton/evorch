@@ -916,6 +916,7 @@ fn offer_models(default: &str) {
                 models: vec!["m1".into(), "m2".into()],
                 default_model: None,
                 effort_levels: Default::default(),
+                attributes: Default::default(),
             }],
         );
     });

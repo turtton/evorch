@@ -30,30 +30,51 @@ async fn waiting(
 
 #[tokio::test]
 async fn adopted_model_and_effort_choices_preserve_history_and_reuse_each_new_prefix() {
-    scenario(false).await;
+    scenario(false, false).await;
 }
 
 #[tokio::test]
 async fn planned_restart_preserves_adopted_selection_and_internal_wake_prefix() {
-    scenario(true).await;
+    scenario(true, false).await;
 }
 
-async fn scenario(restart: bool) {
-    let mut choices = vec![
-        ("primary", PRIMARY_MODEL, Some("low"), true),
-        ("small", SMALL_MODEL, Some("low"), true),
-        ("small", SMALL_MODEL, Some("high"), true),
-        ("primary", PRIMARY_MODEL, None, false), // Role default
-        ("primary", PRIMARY_MODEL, None, true),  // Same effective selection
-        ("small", SMALL_MODEL, Some("low"), true),
-    ];
+// Given: a run on an explicit model at standard speed
+// When: the next inputs choose the same model and effort with fast (an attribute-only change),
+//       keep fast, then go back to standard
+// Then: only the inputs that change the speed change the settings, once each, at their first
+//       request (the tier is sent as `service_tier`); the turn that keeps fast sends what the
+//       previous one did and extends its prefix; every new prefix is reused by the next request
+#[tokio::test]
+async fn an_explicit_speed_change_is_one_boundary_and_its_prefix_is_reused() {
+    scenario(false, true).await;
+}
+
+async fn scenario(restart: bool, attributes: bool) {
+    use config::ModelSpeed::{Fast, Standard};
+    let mut choices = if attributes {
+        vec![
+            ("primary", PRIMARY_MODEL, Some("low"), true, Standard),
+            ("primary", PRIMARY_MODEL, Some("low"), true, Fast),
+            ("primary", PRIMARY_MODEL, Some("low"), true, Fast),
+            ("primary", PRIMARY_MODEL, Some("low"), true, Standard),
+        ]
+    } else {
+        vec![
+            ("primary", PRIMARY_MODEL, Some("low"), true, Standard),
+            ("small", SMALL_MODEL, Some("low"), true, Standard),
+            ("small", SMALL_MODEL, Some("high"), true, Standard),
+            ("primary", PRIMARY_MODEL, None, false, Standard), // Role default
+            ("primary", PRIMARY_MODEL, None, true, Standard),  // Same effective selection
+            ("small", SMALL_MODEL, Some("low"), true, Standard),
+        ]
+    };
     if restart {
         choices.insert(2, choices[1]);
     }
     let scripts = choices
         .iter()
         .enumerate()
-        .flat_map(|(i, (_, model, _, _))| {
+        .flat_map(|(i, (_, model, _, _, _))| {
             [
                 read(model, i),
                 ScriptedResponse::text_stream(&format!("done-{i}"), model, ["complete"]),
@@ -168,14 +189,14 @@ summarizer = "structural"
         .unwrap();
     let mut observed = vec![];
     waiting(&mut events, run, &mut observed).await;
-    for (turn, (profile, model, effort, explicit)) in choices[1..].iter().enumerate() {
+    for (turn, (profile, model, effort, explicit, speed)) in choices[1..].iter().enumerate() {
         let update = if *explicit {
             ModelPreferenceUpdate::explicit(ModelPreference {
                 profile: (*profile).into(),
                 model: Some((*model).into()),
                 reasoning_effort: effort.map(str::to_owned),
                 daybreak: Default::default(),
-                speed: Default::default(),
+                speed: *speed,
             })
         } else {
             ModelPreferenceUpdate::RoleDefault
@@ -336,16 +357,33 @@ summarizer = "structural"
         assert_eq!(pair[0]["model"], choices[i].1);
         assert_eq!(pair[0]["max_tokens"], 321, "turn {i}");
         assert_eq!(pair[0]["reasoning_effort"].as_str(), choices[i].2);
+        // The explicitly chosen speed reaches the wire on both requests of its turn.
+        let tier = (choices[i].4 == Fast).then_some("priority");
+        assert_eq!(pair[0]["service_tier"].as_str(), tier, "turn {i}");
+        assert_eq!(pair[1]["service_tier"].as_str(), tier, "turn {i}");
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
         assert_eq!(pair[0]["tools"], requests[0]["tools"]);
         assert_eq!(pair[0]["messages"][0], requests[0]["messages"][0]);
         if i > 0 {
             let mut previous = requests[i * 2 - 1].clone();
+            if attributes {
+                // Only the speed may differ from the previous turn: a turn that keeps it sends
+                // the previous request's settings unchanged.
+                assert_eq!(previous["model"], pair[0]["model"], "turn {i}");
+                assert_eq!(previous["reasoning_effort"], pair[0]["reasoning_effort"]);
+                assert_eq!(
+                    previous["service_tier"] != pair[0]["service_tier"],
+                    choices[i].4 != choices[i - 1].4,
+                    "turn {i}"
+                );
+            }
             previous["model"] = pair[0]["model"].clone();
-            if let Some(effort) = pair[0].get("reasoning_effort") {
-                previous["reasoning_effort"] = effort.clone();
-            } else {
-                previous.as_object_mut().unwrap().remove("reasoning_effort");
+            for setting in ["reasoning_effort", "service_tier"] {
+                if let Some(value) = pair[0].get(setting) {
+                    previous[setting] = value.clone();
+                } else {
+                    previous.as_object_mut().unwrap().remove(setting);
+                }
             }
             assert_append_only(CacheProtocol::OpenAi, &previous, &pair[0]).unwrap();
         }

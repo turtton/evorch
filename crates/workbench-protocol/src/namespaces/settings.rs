@@ -758,6 +758,14 @@ pub struct ModelProfileChoice {
     pub models: Vec<String>,
     pub default_model: Option<String>,
     pub effort_levels: std::collections::BTreeMap<String, Vec<String>>,
+    /// The speeds and Daybreak programs the profile's adapter can carry; absent: only
+    /// standard and off. What each model offers within it is read from the provider's model
+    /// list (`fetch_provider_models`), the one discovery path.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::AttributeReach::is_none"
+    )]
+    pub attributes: crate::model_attributes::AttributeReach,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

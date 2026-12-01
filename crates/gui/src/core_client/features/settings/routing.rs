@@ -5,8 +5,10 @@
 use super::rows::{
     chip, click_row, error_chip, muted_chip, named_combo, named_row, route_chip, warning_chip,
 };
+use crate::model::model_attributes::{AttributeOptions, Offer, daybreak_label, speed_label};
 use crate::model::role_settings::ROLES;
 use crate::model::routing_settings::{ModelChoices, RouteCandidate, RoutingSettingsModel};
+use crate::panes::core_model_picker::ModelDetails;
 use crate::theme::{
     icons,
     text::{medium, muted},
@@ -227,6 +229,7 @@ pub(super) fn routing_body(
     model: &mut RoutingSettingsModel,
     state: &mut RoutingUi,
     height: f32,
+    details: &ModelDetails,
     editable: bool,
 ) -> Option<RouteAction> {
     let mut action = None;
@@ -293,7 +296,7 @@ pub(super) fn routing_body(
                 ui.label(muted("No route matches the filter."));
             }
             for info in shown {
-                if let Some(next) = card(ui, model, state, info, editable) {
+                if let Some(next) = card(ui, model, state, info, (editable, details)) {
                     action = Some(next);
                 }
             }
@@ -317,7 +320,7 @@ fn card(
     model: &mut RoutingSettingsModel,
     state: &mut RoutingUi,
     info: &RouteInfo,
-    editable: bool,
+    (editable, details): (bool, &ModelDetails),
 ) -> Option<RouteAction> {
     let open = model.selected.as_deref() == Some(info.key.as_str());
     let mut action = None;
@@ -353,7 +356,7 @@ fn card(
                 if open {
                     ui.add_space(SP_1);
                     if let Some(next) = ui
-                        .add_enabled_ui(editable, |ui| card_body(ui, model, state, info))
+                        .add_enabled_ui(editable, |ui| card_body(ui, model, state, info, details))
                         .inner
                     {
                         action = Some(next);
@@ -466,6 +469,7 @@ fn card_body(
     model: &mut RoutingSettingsModel,
     state: &mut RoutingUi,
     info: &RouteInfo,
+    details: &ModelDetails,
 ) -> Option<RouteAction> {
     let mut action = None;
     if state.renaming.as_deref() == Some(info.key.as_str()) {
@@ -517,7 +521,7 @@ fn card_body(
             }
         });
     }
-    candidates(ui, model, info);
+    candidates(ui, model, info, details);
     action
 }
 
@@ -572,18 +576,32 @@ fn name_editor(
 }
 
 /// The candidates of the open route as a table: order, provider, model, auto, and the arrows
-/// that reorder them (the only way to).
-fn candidates(ui: &mut egui::Ui, model: &mut RoutingSettingsModel, info: &RouteInfo) {
+/// that reorder them (the only way to). Under each candidate a row of its speed and Daybreak,
+/// from what its own profile and model offer.
+fn candidates(
+    ui: &mut egui::Ui,
+    model: &mut RoutingSettingsModel,
+    info: &RouteInfo,
+    details: &ModelDetails,
+) {
     let key = info.key.as_str();
     let count = model.routes.get(key).map_or(0, Vec::len);
     let choices: Vec<ModelChoices> = (0..count)
         .map(|index| model.model_choices(key, index))
+        .collect();
+    let options: Vec<AttributeOptions> = model
+        .routes
+        .get(key)
+        .into_iter()
+        .flatten()
+        .map(|candidate| model.candidate_options(candidate, details))
         .collect();
     let profile_names = model.profile_names.clone();
     let fresh = model.new_candidate(key);
     let mut refit = None;
     let mut movement = None;
     let mut removal = None;
+    let mut duplicate = None;
     let mut append = false;
     if let Some(candidates) = model.routes.get_mut(key) {
         egui::Grid::new(("candidates", key))
@@ -665,8 +683,18 @@ fn candidates(ui: &mut egui::Ui, model: &mut RoutingSettingsModel, info: &RouteI
                         {
                             removal = Some(index);
                         }
+                        if icon_button(
+                            ui,
+                            icons::COPY,
+                            &format!("Duplicate candidate {}", index + 1),
+                        )
+                        .clicked()
+                        {
+                            duplicate = Some(index);
+                        }
                     });
                     ui.end_row();
+                    attribute_row(ui, &name, candidate, &options[index]);
                 }
             });
         if let Some((from, to)) = movement {
@@ -682,6 +710,9 @@ fn candidates(ui: &mut egui::Ui, model: &mut RoutingSettingsModel, info: &RouteI
             candidates.push(fresh);
         }
     }
+    if let Some(index) = duplicate {
+        model.duplicate_candidate(key, index);
+    }
     if let Some((index, profile)) = refit {
         if model.change_candidate_profile(key, index, &profile) {
             model.validation_error = None;
@@ -690,6 +721,108 @@ fn candidates(ui: &mut egui::Ui, model: &mut RoutingSettingsModel, info: &RouteI
                 "Profile `{profile}` has no model matching route `{}`; profile change cancelled",
                 info.name
             ));
+        }
+    }
+}
+
+/// The row under a candidate: its speed and Daybreak as segments (under the provider and the
+/// model column), and why a saved value is kept although it cannot be chosen anew. A value the
+/// row's own model does not offer is drawn but cannot be pressed.
+fn attribute_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    candidate: &mut RouteCandidate,
+    options: &AttributeOptions,
+) {
+    ui.label("");
+    if options.is_fixed() && candidate.speed.is_default() && candidate.daybreak.is_default() {
+        ui.label(muted("No speed or Daybreak options for this model"));
+        for _ in 0..3 {
+            ui.label("");
+        }
+        ui.end_row();
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(muted("Speed"));
+        segments(
+            ui,
+            &format!("{name} speed"),
+            &options.speed.choices_with_all(candidate.speed),
+            &mut candidate.speed,
+            speed_label,
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label(muted("Daybreak"));
+        segments(
+            ui,
+            &format!("{name} Daybreak"),
+            &options.daybreak.choices_with_all(candidate.daybreak),
+            &mut candidate.daybreak,
+            daybreak_label,
+        );
+    });
+    ui.horizontal(|ui| {
+        for (value, offer) in [
+            (
+                speed_label(candidate.speed),
+                options.speed.offer(candidate.speed),
+            ),
+            (
+                daybreak_label(candidate.daybreak),
+                options.daybreak.offer(candidate.daybreak),
+            ),
+        ] {
+            match offer {
+                Some(Offer::Offered) => {}
+                Some(Offer::Unconfirmed) => {
+                    warning_chip(ui, format!("{value} unconfirmed"))
+                        .on_hover_text(Offer::Unconfirmed.reason().unwrap_or_default());
+                }
+                Some(Offer::NotOffered) => {
+                    error_chip(ui, format!("{value} not offered"))
+                        .on_hover_text(Offer::NotOffered.reason().unwrap_or_default());
+                }
+                None => {
+                    error_chip(ui, format!("{value} cannot be sent"))
+                        .on_hover_text("This provider's connection cannot send it");
+                }
+            }
+        }
+    });
+    ui.label("");
+    ui.end_row();
+}
+
+/// One segment per value. The selected value is always pressable (it is what is saved); any
+/// other is pressable only when the model offers it.
+fn segments<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    name: &str,
+    values: &[(T, Option<Offer>)],
+    selected: &mut T,
+    label: fn(T) -> &'static str,
+) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for (value, offer) in values {
+        let on = *value == *selected;
+        let enabled = on || *offer == Some(Offer::Offered);
+        let text = label(*value);
+        let response = ui.add_enabled(enabled, egui::Button::selectable(on, text).small());
+        let accessible = format!("{name} {text}");
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, on, &accessible)
+        });
+        let response = match offer.and_then(Offer::reason) {
+            Some(reason) => response.on_disabled_hover_text(reason),
+            None if offer.is_none() => {
+                response.on_disabled_hover_text("This provider's connection cannot send it")
+            }
+            None => response,
+        };
+        if response.clicked() && enabled {
+            *selected = *value;
         }
     }
 }

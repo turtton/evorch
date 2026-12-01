@@ -35,6 +35,7 @@ pub fn provider(
                 kind: *kind,
             })
             .collect(),
+        attributes: Default::default(),
     }
 }
 

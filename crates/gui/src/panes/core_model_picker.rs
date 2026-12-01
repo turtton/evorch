@@ -1,18 +1,27 @@
-//! Protocol-only surface around the unchanged embedded model picker.
+//! Protocol-only surface around the embedded model picker.
+use std::collections::BTreeMap;
+
+use crate::model::model_attributes::attributes_label;
 use crate::model::model_picker::ModelPickerState;
 use crate::model::model_picker::ProfileSummary;
 use workbench_protocol::commands::{ModelChoice, ModelPreference};
-use workbench_protocol::namespaces::settings::ProjectModelChoices;
+use workbench_protocol::namespaces::settings::{ModelCapabilities, ProjectModelChoices};
 
 /// Widest the model button grows in the composer; a longer model name is elided.
 pub const MAX_BUTTON_WIDTH: f32 = 260.0;
+
+/// What the model lists of the saved providers say, by profile (see
+/// `SettingsFeature::model_capabilities`).
+pub type ModelDetails = BTreeMap<String, Vec<ModelCapabilities>>;
 
 #[derive(Default)]
 pub struct CoreModelPicker {
     state: ModelPickerState,
 }
 
-pub fn profiles(catalog: &ProjectModelChoices) -> Vec<ProfileSummary> {
+/// The core's choices joined with what the model lists say of their models. A model list
+/// adds labels and offers to the models the core lists; it adds no model.
+pub fn profiles(catalog: &ProjectModelChoices, details: &ModelDetails) -> Vec<ProfileSummary> {
     catalog
         .profiles
         .iter()
@@ -22,6 +31,17 @@ pub fn profiles(catalog: &ProjectModelChoices) -> Vec<ProfileSummary> {
             models: p.models.clone(),
             default_model: p.default_model.clone(),
             effort_levels: p.effort_levels.clone(),
+            attributes: p.attributes,
+            details: if p.attributes.catalog {
+                details
+                    .get(&p.name)
+                    .into_iter()
+                    .flatten()
+                    .map(|model| (model.id.clone(), model.clone()))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
         })
         .collect()
 }
@@ -42,15 +62,32 @@ impl CoreModelPicker {
         self.state.close();
     }
 
+    /// The profiles whose model lists the open picker offers from: their reads are asked for
+    /// while it is open, and only then.
+    pub fn wanted_lists(&self, catalog: Option<&ProjectModelChoices>) -> Vec<String> {
+        if !self.state.open {
+            return Vec::new();
+        }
+        catalog
+            .into_iter()
+            .flat_map(|catalog| &catalog.profiles)
+            .filter(|profile| profile.attributes.catalog)
+            .map(|profile| profile.name.clone())
+            .collect()
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         catalog: Option<&ProjectModelChoices>,
+        details: &ModelDetails,
         selected: &ModelChoice,
         orchestrator: bool,
         enabled: bool,
     ) -> Option<ModelChoice> {
-        let profiles = catalog.map(profiles).unwrap_or_default();
+        let profiles = catalog
+            .map(|catalog| profiles(catalog, details))
+            .unwrap_or_default();
         let preference = preference(selected);
         let default = catalog.map(|c| {
             if orchestrator {
@@ -59,9 +96,11 @@ impl CoreModelPicker {
                 &c.worker
             }
         });
-        let default_label = default.map(|d| match &d.reasoning_effort {
-            Some(effort) => format!("{} · {effort}", d.model),
-            None => d.model.clone(),
+        let default_label = default.map(|d| {
+            let mut parts = vec![d.model.clone()];
+            parts.extend(d.reasoning_effort.clone());
+            parts.extend(attributes_label(d.speed, d.daybreak));
+            parts.join(" · ")
         });
         // The note that used to be a line under the button is its hover text, so the
         // picker takes no row of its own beside the role and team buttons.
@@ -70,7 +109,8 @@ impl CoreModelPicker {
         } else {
             "Applies to next message"
         };
-        super::model_picker::model_picker_with(
+        let was_open = self.state.open;
+        let chosen = super::model_picker::model_picker_with(
             ui,
             super::model_picker::ModelPickerContext {
                 profiles: &profiles,
@@ -84,7 +124,12 @@ impl CoreModelPicker {
                 hover_note: Some(hover_note),
             },
         )
-        .map(choice)
+        .map(choice);
+        if self.state.open && !was_open {
+            // The model lists are asked for in the settings feature's next pass.
+            ui.ctx().request_repaint();
+        }
+        chosen
     }
 }
 
@@ -127,7 +172,14 @@ mod tests {
                         ui.set_max_width(row);
                         ui.horizontal_wrapped(|ui| {
                             let _ = ui.button("Worker");
-                            picker.show(ui, Some(&catalog), &ModelChoice::RoleDefault, false, true);
+                            picker.show(
+                                ui,
+                                Some(&catalog),
+                                &ModelDetails::new(),
+                                &ModelChoice::RoleDefault,
+                                false,
+                                true,
+                            );
                         });
                     });
                 });
