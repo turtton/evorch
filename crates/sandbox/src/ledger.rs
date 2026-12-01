@@ -305,9 +305,9 @@ impl Admission<'_> {
         ))
     }
 
-    /// A controlled launch may have reached the target without yielding an
-    /// authenticated owner or a reap receipt. Keep the failure sticky across
-    /// planned exit rather than treating the missing owner as an empty ledger.
+    /// A guard-backed launch may have reached the target without yielding an
+    /// authenticated owner or a reap receipt. Keep the failure sticky rather
+    /// than treating the missing owner as an empty ledger.
     #[cfg(target_os = "linux")]
     pub(crate) fn record_unconfirmed_owned_launch(&self) {
         if let Some(ledger) = self.ledger() {

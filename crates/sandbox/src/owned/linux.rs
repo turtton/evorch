@@ -106,6 +106,18 @@ impl Owner {
     fn spawn(command: &mut OwnedCommand) -> io::Result<Self> {
         Ok(Self::from_guard(command.launch()?))
     }
+    fn spawn_in(
+        admission: &Admission<'_>,
+        kind: ChildKind,
+        label: Option<&str>,
+        command: &mut OwnedCommand,
+    ) -> io::Result<Self> {
+        let mut owner = Self::spawn(command).inspect_err(|error| {
+            record_unconfirmed_launch(admission, error);
+        })?;
+        owner.register(admission, kind, label);
+        Ok(owner)
+    }
     fn from_guard(mut child: GuardChild) -> Self {
         let pid = child.target_id();
         let stdin = child.take_stdin();
@@ -212,9 +224,9 @@ impl OwnedSession {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        let mut session = Self::spawn(command)?;
-        session.owner.register(admission, kind, label);
-        Ok(session)
+        Ok(Self {
+            owner: Owner::spawn_in(admission, kind, label, command)?,
+        })
     }
     pub fn id(&self) -> Option<u32> {
         self.owner.group.id()
@@ -351,11 +363,7 @@ impl OwnedChild {
         label: Option<&str>,
         command: &mut OwnedCommand,
     ) -> io::Result<Self> {
-        let mut owner = Owner::spawn(command).inspect_err(|error| {
-            record_unconfirmed_launch(admission, error);
-        })?;
-        owner.register(admission, kind, label);
-        Self::from_owner(owner)
+        Self::from_owner(Owner::spawn_in(admission, kind, label, command)?)
     }
     pub(super) fn spawn_in_controlled(
         admission: &Admission<'_>,
