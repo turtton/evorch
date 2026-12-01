@@ -4,7 +4,7 @@
 //! which hands an image to the artifacts feature and a page to the browser preview.
 use std::hash::{Hash, Hasher};
 
-use egui::{Label, RichText, Ui};
+use egui::{Align2, Color32, FontId, Label, Rect, RichText, Sense, Ui, pos2, vec2};
 use workbench_protocol::{
     ids::ThreadId,
     namespaces::artifacts::{ArtifactPresentationView, ArtifactRef, PresentedArtifactView},
@@ -13,12 +13,17 @@ use workbench_protocol::{
 
 use super::Effect;
 use super::cards::Env;
+use crate::core_client::card_snapshots::CardView;
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::*;
 use crate::theme::widgets::{accessible, ghost, soft_frame};
 
 const HTML: &str = "text/html";
+
+/// The height of a page card's picture frame, whatever it shows (a fixed height keeps the
+/// rows below it, and the scroll position, where they are when a picture arrives).
+const PREVIEW_HEIGHT: f32 = 120.0;
 
 /// What Open on a card asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,18 +107,66 @@ pub(super) fn card(ui: &mut Ui, env: &mut Env<'_, '_>, message: &CommittedMessag
                 }
                 for (at, item) in presentation.artifacts.iter().enumerate() {
                     ui.push_id(at, |ui| {
+                        let request = open_request(project, &message.thread, item);
                         if row(ui, item, project.is_some()) {
-                            match open_request(project, &message.thread, item) {
+                            match request.clone() {
                                 Some(request) => env.effects.push(Effect::OpenArtifact(request)),
                                 None => env.effects.push(Effect::Status(
                                     "This artifact cannot be opened.".to_owned(),
                                 )),
                             }
                         }
+                        if item.media_type == HTML {
+                            picture(ui, env, request.as_ref());
+                        }
                     });
                 }
             });
         },
+    );
+}
+
+/// The still picture of a page, in a frame of one height for every state. A frame in view asks
+/// for its picture; the frame itself takes no focus and leaves the wheel to the conversation.
+fn picture(ui: &mut Ui, env: &mut Env<'_, '_>, request: Option<&OpenArtifact>) {
+    let (frame, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), PREVIEW_HEIGHT), Sense::hover());
+    ui.painter()
+        .rect_filled(frame, R_SM, palette().SURFACE_RAISED);
+    let view = match request {
+        Some(request) => {
+            if ui.is_rect_visible(frame) {
+                env.effects
+                    .push(Effect::SnapshotCandidate(request.reference.clone()));
+            }
+            env.cache.card_snapshots.view(ui.ctx(), &request.reference)
+        }
+        None => CardView::Unavailable,
+    };
+    let words = match view {
+        CardView::Picture(texture) => {
+            let size = texture.size_vec2();
+            let scale = (frame.width() / size.x).min(frame.height() / size.y);
+            let shown = Rect::from_center_size(frame.center(), size * scale);
+            ui.painter().image(
+                texture.id(),
+                shown,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
+        }
+        CardView::NotTaken => "Preview not loaded",
+        CardView::Making => "Preparing preview…",
+        CardView::Failed => "Preview could not be shown",
+        CardView::Unavailable => "Preview not available",
+    };
+    ui.painter().text(
+        frame.center(),
+        Align2::CENTER_CENTER,
+        words,
+        FontId::proportional(FONT_SMALL),
+        palette().TEXT_MUTED,
     );
 }
 

@@ -5,6 +5,7 @@ mod attention;
 pub mod auto_reconnect;
 pub mod branches;
 pub mod cache;
+pub mod card_snapshots;
 mod clean_stop;
 mod composing;
 mod disconnect_log;
@@ -158,6 +159,7 @@ impl Shared {
     /// a collapsed/minimized feature cannot retain core-derived bodies or textures.
     fn disconnect(&mut self) {
         self.cache.composing.clear();
+        self.cache.card_snapshots.clear();
         if self.connected {
             self.connected = false;
             self.features.disconnected();
@@ -261,6 +263,7 @@ impl Shared {
                     TranscriptCut::Live => false,
                 });
         let previous = std::mem::replace(&mut self.cache, cache);
+        previous.card_snapshots.clear();
         if !keep_held_cut {
             self.previous_transcript = self.selected_thread.is_some().then_some(previous);
         }
@@ -1037,7 +1040,10 @@ pub fn enqueue(tx: &tokio::sync::mpsc::Sender<Action>, shared: &mut Shared, acti
                     .features
                     .refuse(&action, "client queue is full or closed");
             }
-            Action::Html(connection::html_artifact::HtmlAction::Read(scope, _)) => {
+            Action::Html(
+                connection::html_artifact::HtmlAction::Read(scope, _)
+                | connection::html_artifact::HtmlAction::Snapshot(scope, _),
+            ) => {
                 shared.features.html_read(
                     scope,
                     Err(connection::html_artifact::HtmlReadError::Cancelled),
@@ -1430,6 +1436,19 @@ impl CoreClientScreen {
             // modal that was just opened reads its snapshot in it.
             ui.ctx().request_repaint();
         }
+        // The page cards in view in this frame, every frame: a frame with none clears what was
+        // wanted, so a card that scrolled away or a tab that went behind is not worked for.
+        let mut shown: Vec<_> = Vec::new();
+        for effect in &effects {
+            if let shell::Effect::SnapshotCandidate(artifact) = effect
+                && !shown.contains(artifact)
+            {
+                shown.push(artifact.clone());
+            }
+        }
+        if shared.features.snapshot_candidates(shown) {
+            ui.ctx().request_repaint();
+        }
         for effect in effects {
             if matches!(effect, shell::Effect::ThemeSettings) {
                 self.theme.open = true;
@@ -1628,6 +1647,7 @@ fn apply_effect(
     {
         match effect {
             shell::Effect::Send(action) => enqueue(actions, shared, *action),
+            shell::Effect::SnapshotCandidate(_) => {}
             shell::Effect::ShellOutput(key) => {
                 let action = Action::ShellOutput {
                     projection: shared.projection,

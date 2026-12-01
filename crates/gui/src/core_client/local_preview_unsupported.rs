@@ -13,6 +13,15 @@ pub(super) struct Scope {
     pub selection: u64,
 }
 
+/// What `snapshot_room` found (always `Lost` here: nothing can be started).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum SnapshotRoom {
+    Free,
+    Wait,
+    Lost,
+}
+
 pub(super) struct Open {
     pub html: Vec<u8>,
     pub viewport: Viewport,
@@ -30,6 +39,10 @@ pub(super) enum Error {
     Cancelled,
     #[error("All {} offline preview tabs are in use", renderer_ipc::MAX_TABS)]
     Full,
+    #[error("The offline renderer is busy with an Open or another snapshot")]
+    Busy,
+    #[error("The card snapshot gave way to an Open")]
+    Superseded,
     #[error("The offline renderer tab ended: {0:?}")]
     Gone(renderer_ipc::TabGoneReason),
     #[error(transparent)]
@@ -93,6 +106,16 @@ impl LocalPreview {
     pub fn set_scope(&self, _scope: Option<Scope>) {}
 
     pub fn open(&self, _scope: Scope, _open: Open) -> Result<Tab, Error> {
+        Err(Error::Start(
+            "the offline renderer is only available on Linux".into(),
+        ))
+    }
+
+    pub fn snapshot_room(&self, _scope: Scope) -> SnapshotRoom {
+        SnapshotRoom::Lost
+    }
+
+    pub fn open_snapshot(&self, _scope: Scope, _html: Vec<u8>) -> Result<Tab, Error> {
         Err(Error::Start(
             "the offline renderer is only available on Linux".into(),
         ))

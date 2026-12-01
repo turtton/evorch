@@ -28,6 +28,8 @@ pub struct Cache {
     pub shell_jobs: super::shell_jobs::JobCatalog,
     /// The output of the jobs the conversation's cards asked for.
     pub shell_tails: super::transcript_shell_output::ShellTails,
+    /// The pictures page cards show (see [`super::card_snapshots`]); a clone has none.
+    pub card_snapshots: super::card_snapshots::CardBoard,
     pub questions: BTreeMap<String, QuestionView>,
     pub approvals: BTreeMap<String, ApprovalView>,
     pub receipts: BTreeMap<String, InputReceipt>,

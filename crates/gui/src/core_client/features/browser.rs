@@ -36,6 +36,7 @@ mod frame;
 pub(in crate::core_client) mod input;
 pub mod observation;
 pub(in crate::core_client) mod preview;
+mod snapshot;
 mod view;
 
 pub(in crate::core_client) use view::page_has_focus;
@@ -54,7 +55,7 @@ use super::{
     Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility, data::DataNotice,
 };
 use crate::core_client::{
-    connection::html_artifact::{HtmlReadError, HtmlReadScope},
+    connection::html_artifact::{HtmlReadError, HtmlReadKind, HtmlReadScope},
     local_preview::{self, Action as LocalAction, ActionResult, LocalPreview, Open, Scope, Status},
 };
 use clock::Clock;
@@ -134,6 +135,9 @@ pub struct BrowserFeature {
     selected: Option<PreviewId>,
     next_preview: PreviewId,
     local: Local,
+    snapshots: snapshot::Snapshots,
+    /// Asks the window for another frame (a result of a background thread is ready).
+    repaint: Option<Wake>,
     /// A session of the core is installed (between `reset` and `disconnected`).
     online: bool,
     /// Advance on a disconnect and on a change of the selection, so that what was started
@@ -177,6 +181,8 @@ impl BrowserFeature {
             selected: None,
             next_preview: 0,
             local: Local::Unconfigured,
+            snapshots: snapshot::Snapshots::default(),
+            repaint: None,
             online: false,
             connection: 1,
             selection: 1,
@@ -192,6 +198,7 @@ impl BrowserFeature {
 
     /// Gives the window its offline renderer. Nothing starts until a page is opened.
     pub fn configure_preview(&mut self, config_dir: PathBuf, wake: Wake) {
+        self.repaint = Some(wake.clone());
         self.local = Local::Configured(PreviewConfig {
             dir: config_dir,
             wake,
@@ -211,6 +218,7 @@ impl BrowserFeature {
         bundle: PathBuf,
         renderer: PathBuf,
     ) {
+        self.repaint = Some(wake.clone());
         self.local = Local::Configured(PreviewConfig {
             dir: config_dir,
             wake,
@@ -225,6 +233,11 @@ impl BrowserFeature {
             Local::Running(local) => Some(local.shutdown()),
             _ => None,
         }
+    }
+
+    /// The page cards in view; the pictures of the newest are taken one at a time.
+    pub fn want_snapshots(&mut self, shown: Vec<ArtifactRef>) -> bool {
+        self.snapshots.want(shown)
     }
 
     /// How many frames of the local renderer were put on screen so far (an end-to-end test
@@ -352,6 +365,7 @@ impl BrowserFeature {
         for idx in 0..self.previews.len() {
             self.drive_preview(idx, now);
         }
+        self.drive_snapshots(ctx);
     }
 
     fn apply_request(&mut self, request: UiRequest, ctx: &mut FeatureContext<'_>) {
@@ -401,6 +415,7 @@ impl BrowserFeature {
             connection: self.connection,
             selection: self.selection,
             tab: self.next_read,
+            kind: HtmlReadKind::PaneOpen,
         };
         p.phase = Phase::Reading(scope.tab);
         p.status = None;
@@ -658,6 +673,8 @@ impl Feature for BrowserFeature {
                 p.phase = Phase::Lost(LOST_STALE_OPEN.to_owned());
             }
         }
+        // A picture in the making belongs to the projection it was started in.
+        self.reset_snapshots();
         self.sync_scope();
     }
 
@@ -691,11 +708,20 @@ impl Feature for BrowserFeature {
         self.reading.map(|r| r.scope)
     }
 
+    fn html_snapshot_scope(&self) -> Option<HtmlReadScope> {
+        self.snapshots.scope()
+    }
+
     fn html_read(
         &mut self,
         scope: HtmlReadScope,
         result: Result<(ArtifactRef, Vec<u8>), HtmlReadError>,
     ) {
+        if scope.kind == HtmlReadKind::CardSnapshot {
+            self.snapshots.arrived(scope, result);
+            return;
+        }
+        self.snapshots.release();
         let Some(reading) = self.reading.take_if(|r| r.scope == scope) else {
             return;
         };
@@ -726,6 +752,7 @@ impl Feature for BrowserFeature {
         self.online = false;
         self.connection += 1;
         self.reading = None;
+        self.reset_snapshots();
         // Every page started under the connection that is gone ends, and with it its tab.
         for p in &mut self.previews {
             if !matches!(p.phase, Phase::Lost(_) | Phase::Unavailable(_)) {
@@ -758,6 +785,9 @@ impl Feature for BrowserFeature {
         if let Some(reading) = self.reading.take() {
             ctx.cancel_html(reading.scope);
         }
+        // The pictures of the conversation left are not kept for its return.
+        self.reset_snapshots();
+        ctx.cache().card_snapshots.clear();
         self.previews.clear();
         self.selected = None;
         self.sync_scope();
@@ -769,6 +799,9 @@ impl Feature for BrowserFeature {
         if visibility.is_visible() {
             // `render` follows and does the work with the texture context.
             return;
+        }
+        if visibility.minimized {
+            self.snapshots.clear_wanted();
         }
         // Collapsed, minimized or unavailable: nothing is on screen, so no frame is wanted.
         // The drive step tells each tab it is hidden, which stops its frames.

@@ -700,6 +700,9 @@ mod flow {
         fn html_scope(&self) -> Option<HtmlReadScope> {
             self.with(|f| f.html_scope())
         }
+        fn html_snapshot_scope(&self) -> Option<HtmlReadScope> {
+            self.with(|f| f.html_snapshot_scope())
+        }
         fn html_read(
             &mut self,
             scope: HtmlReadScope,
@@ -738,6 +741,22 @@ mod flow {
         core_requests: usize,
         asked: Vec<Asked>,
         serial: u64,
+        /// Card snapshots: how the connection and the renderer answer them.
+        snap: Snap,
+    }
+
+    #[derive(Default)]
+    struct Snap {
+        /// A snapshot read is left unanswered (held here) instead of served.
+        hold_read: bool,
+        held: Vec<(HtmlReadScope, ArtifactRef)>,
+        /// The reader is occupied: a snapshot is refused as busy.
+        busy: bool,
+        reads: Vec<(HtmlReadScope, ArtifactRef)>,
+        /// Tabs of the owner whose Capture was asked for.
+        tabs: Vec<TabId>,
+        capture_error: Option<crate::core_client::local_preview::Error>,
+        woken: Option<std::sync::mpsc::Receiver<()>>,
     }
 
     const CAPS: [Capability; 2] = [Capability::Queries, Capability::Commands];
@@ -782,7 +801,16 @@ mod flow {
                 core_requests: 0,
                 asked: Vec::new(),
                 serial: 0,
+                snap: Snap::default(),
             };
+            let (wake, woken) = std::sync::mpsc::channel();
+            let wake = std::sync::Mutex::new(wake);
+            comp.with(|f| {
+                f.repaint = Some(Arc::new(move || {
+                    let _ = wake.lock().unwrap().send(());
+                }));
+            });
+            comp.snap.woken = Some(woken);
             comp.with(|f| f.reset());
             comp.harness.run_steps(1);
             comp
@@ -812,7 +840,27 @@ mod flow {
                 frame.actions.iter().filter(|a| !observation(a)).count() + frame.data.len();
             for action in frame.html {
                 self.html.push(action.clone());
+                if let HtmlAction::Snapshot(scope, artifact) = action {
+                    self.snap.reads.push((scope, artifact.clone()));
+                    let result = if self.snap.busy {
+                        Err(HtmlReadError::Busy)
+                    } else if self.snap.hold_read {
+                        self.snap.held.push((scope, artifact));
+                        continue;
+                    } else {
+                        Ok((artifact, page.to_vec()))
+                    };
+                    self.harness.state_mut().features.html_read(scope, result);
+                    continue;
+                }
                 if let HtmlAction::Read(scope, artifact) = action {
+                    // An Open takes the reader from a snapshot waiting on it, and says so.
+                    for (displaced, _) in std::mem::take(&mut self.snap.held) {
+                        self.harness
+                            .state_mut()
+                            .features
+                            .html_read(displaced, Err(HtmlReadError::Replaced));
+                    }
                     self.harness
                         .state_mut()
                         .features
@@ -860,6 +908,14 @@ mod flow {
                     }
                     Served::Input { input, .. } => {
                         self.asked.push(Asked::Input(input.cdp().0.into()))
+                    }
+                    Served::Snapshot { tab } => {
+                        self.snap.tabs.push(tab);
+                        let answer = match self.snap.capture_error.take() {
+                            Some(error) => Err(error),
+                            None => Ok(png(8, 4)),
+                        };
+                        self.with(|f| f.test_preview().unwrap().answer_snapshot(tab, answer));
                     }
                     Served::Close => {}
                 }
@@ -971,7 +1027,7 @@ mod flow {
             .flat_map(|f| f.html.iter())
             .find_map(|a| match a {
                 HtmlAction::Read(scope, artifact) => Some((*scope, artifact.clone())),
-                HtmlAction::Cancel(_) => None,
+                HtmlAction::Cancel(_) | HtmlAction::Snapshot(..) => None,
             })
             .expect("the read was asked for");
         comp.harness.state_mut().selection = selection("u");
@@ -1204,7 +1260,7 @@ mod flow {
             .flat_map(|f| f.html.iter())
             .find_map(|a| match a {
                 HtmlAction::Read(scope, _) => Some(*scope),
-                HtmlAction::Cancel(_) => None,
+                HtmlAction::Cancel(_) | HtmlAction::Snapshot(..) => None,
             })
             .unwrap();
         comp.harness
@@ -1221,5 +1277,390 @@ mod flow {
         comp.harness.get_by_label("Open again").click();
         comp.pump();
         comp.with(|f| assert!(f.previews[0].is_open()));
+    }
+
+    // ---- card snapshots ---------------------------------------------------
+
+    impl Comp {
+        fn board(&self) -> crate::core_client::card_snapshots::CardBoard {
+            self.harness.state().cache.card_snapshots.handle()
+        }
+
+        fn want(&mut self, shown: &[ArtifactRef]) {
+            self.with(|f| f.want_snapshots(shown.to_vec()));
+        }
+
+        /// Waits for the background reduction (its signal), then lets the feature take it.
+        fn settle_until(&mut self, done: impl Fn(&Comp) -> bool) {
+            while !done(self) {
+                self.snap
+                    .woken
+                    .as_ref()
+                    .unwrap()
+                    .recv()
+                    .expect("the reduction signals when it ends");
+                self.pump();
+            }
+        }
+
+        fn snapshot_reads(&self) -> usize {
+            self.snap.reads.len()
+        }
+    }
+
+    // Given: a page card in view
+    // When: the feature takes its turn
+    // Then: the page is read as a snapshot (never as an Open), the owner makes one tab of the
+    //       card's page, a small picture lands on the board, the card is not asked for again, and
+    //       the core was asked for the page only
+    #[test]
+    fn a_card_in_view_gets_one_picture_and_is_not_asked_again() {
+        let mut comp = Comp::new();
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1);
+        assert!(matches!(
+            comp.snap.reads[0].0.kind,
+            HtmlReadKind::CardSnapshot
+        ));
+        assert_eq!(comp.asked, [Asked::Open(PAGE.as_bytes().to_vec())]);
+        comp.settle_until(|c| c.board().pictures() == 1);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1, "a re-render does not ask again");
+        assert_eq!(comp.snap.tabs.len(), 1);
+        assert_eq!(comp.core_requests, 0);
+        assert!(comp.with(|f| f.previews.is_empty()), "no pane is made");
+    }
+
+    // Given: a snapshot read waits on the connection
+    // When: an explicit Open takes the reader (the card is told it was replaced)
+    // Then: the card is not failed; the Open runs; and after it the card is asked for again
+    #[test]
+    fn an_open_replaces_a_waiting_snapshot_and_the_card_restarts_after_it() {
+        let mut comp = Comp::new();
+        comp.snap.hold_read = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert_eq!(comp.snap.held.len(), 1);
+        comp.snap.hold_read = false;
+        comp.open(2);
+        comp.with(|f| assert!(f.previews[0].is_open()));
+        assert_eq!(comp.snapshot_reads(), 2, "the card was asked for again");
+        assert!(comp.board().known(&artifact(1)));
+        comp.settle_until(|c| c.board().pictures() == 1);
+        comp.with(|f| assert!(f.previews[0].is_open(), "the pane page lives on"));
+    }
+
+    // Given: the reader is busy with another read
+    // When: a snapshot is refused as busy
+    // Then: the card goes back to not taken, no request follows by itself, and when the pane's
+    //       read ends it is asked for again
+    #[test]
+    fn a_busy_reader_holds_the_card_back_until_the_pane_read_ends() {
+        let mut comp = Comp::new();
+        comp.snap.busy = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1, "no request loop");
+        assert!(!comp.board().known(&artifact(1)));
+        comp.snap.busy = false;
+        comp.open(2);
+        comp.settle_until(|c| c.board().pictures() == 1);
+        assert_eq!(comp.snapshot_reads(), 2);
+    }
+
+    // Given: a pane Open waits for its read, and a card is in view
+    // Then: the pane's read goes first and the card is not asked for meanwhile
+    #[test]
+    fn no_snapshot_is_asked_while_the_pane_waits_for_its_page() {
+        let mut comp = Comp::new();
+        comp.harness.state_mut().features.open_preview(artifact(2));
+        comp.want(&[artifact(1)]);
+        comp.harness.run_steps(2);
+        let frames = std::mem::take(&mut comp.harness.state_mut().frames);
+        let kinds: Vec<_> = frames
+            .iter()
+            .flat_map(|f| f.html.iter())
+            .map(|a| matches!(a, HtmlAction::Read(..)))
+            .collect();
+        assert_eq!(kinds, [true], "only the pane's read: {frames:?}");
+        for frame in frames {
+            comp.serve(frame, PAGE.as_bytes());
+        }
+        comp.pump();
+        comp.settle_until(|c| c.board().pictures() == 1);
+    }
+
+    // Given: a snapshot read in flight in conversation A
+    // When: the conversation changes to B and back to A, and the old read's result arrives
+    // Then: the old read is cancelled, its late result opens nothing, and the card is asked for
+    //       again under a new scope
+    #[test]
+    fn a_late_snapshot_of_an_earlier_conversation_is_not_made() {
+        let mut comp = Comp::new();
+        comp.snap.hold_read = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        let (old, page) = comp.snap.held.pop().expect("the read is waiting");
+        comp.harness.state_mut().selection = selection("u");
+        comp.want(&[]);
+        comp.harness.run_steps(2);
+        let frames = std::mem::take(&mut comp.harness.state_mut().frames);
+        assert!(
+            frames
+                .iter()
+                .flat_map(|f| f.html.iter())
+                .any(|a| matches!(a, HtmlAction::Cancel(scope) if *scope == old)),
+            "the old read was cancelled"
+        );
+        comp.harness.state_mut().selection = selection("t");
+        comp.harness.run_steps(2);
+        comp.harness
+            .state_mut()
+            .features
+            .html_read(old, Ok((page, PAGE.as_bytes().to_vec())));
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert!(comp.asked.is_empty(), "the late page opened nothing");
+        assert_eq!(comp.snapshot_reads(), 2);
+        assert_ne!(comp.snap.reads[1].0, old);
+        assert!(!comp.board().known(&artifact(1)) || comp.board().pictures() == 0);
+        comp.snap.hold_read = false;
+        let (scope, page) = comp.snap.held.pop().unwrap();
+        comp.harness
+            .state_mut()
+            .features
+            .html_read(scope, Ok((page, PAGE.as_bytes().to_vec())));
+        comp.pump();
+        assert_eq!(comp.asked.len(), 1, "only the new request is made");
+    }
+
+    // Given: a snapshot read in flight
+    // When: the connection is lost, and later a read of that scope is delivered
+    // Then: nothing is asked for while offline, and the late read opens nothing
+    #[test]
+    fn a_disconnect_ends_snapshot_work_and_nothing_starts_offline() {
+        let mut comp = Comp::new();
+        comp.snap.hold_read = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        let (scope, page) = comp.snap.held.pop().unwrap();
+        comp.harness.state_mut().features.disconnected();
+        assert_eq!(comp.with(|f| f.html_snapshot_scope()), None);
+        comp.harness
+            .state_mut()
+            .features
+            .html_read(scope, Ok((page, PAGE.as_bytes().to_vec())));
+        comp.pump();
+        assert!(comp.asked.is_empty());
+        assert_eq!(comp.snapshot_reads(), 1, "nothing asked offline");
+    }
+
+    // Given: a snapshot read in flight
+    // When: a new snapshot of the core replaces the projection (a resync with the connection kept)
+    // Then: the read is taken back and the card is asked for again in the new projection
+    #[test]
+    fn a_resync_takes_back_the_read_in_flight() {
+        let mut comp = Comp::new();
+        comp.snap.hold_read = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        let (old, _) = comp.snap.held.pop().unwrap();
+        comp.with(|f| f.reset());
+        comp.snap.hold_read = false;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert!(comp.snap.reads.iter().any(|(scope, _)| *scope != old));
+        comp.settle_until(|c| c.board().pictures() == 1);
+    }
+
+    // Given: a stream of pages, each alone in view in turn
+    // Then: at most sixteen pictures are kept and the oldest, out of view, go first
+    #[test]
+    fn at_most_sixteen_pictures_are_kept() {
+        let mut comp = Comp::new();
+        for n in 1..=17 {
+            comp.want(&[artifact(n)]);
+            comp.pump();
+            comp.settle_until(|c| c.board().known(&artifact(n)) && !c.with(|f| f.snapshots.busy()));
+        }
+        assert_eq!(comp.board().pictures(), 16);
+        assert!(!comp.board().known(&artifact(1)));
+        assert!(comp.board().known(&artifact(17)));
+    }
+
+    // Given: the helper is lost while a card's picture is made
+    // Then: that card says it failed, the other card in view is not asked for, and nothing
+    //       starts the helper again
+    #[test]
+    fn a_lost_helper_stops_the_snapshots_without_restarting_it() {
+        let mut comp = Comp::new();
+        comp.snap.capture_error = Some(crate::core_client::local_preview::Error::Gone(
+            renderer_ipc::TabGoneReason::Crashed,
+        ));
+        comp.want(&[artifact(1), artifact(2)]);
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1);
+        assert!(matches!(
+            comp.board().view(&comp.harness.ctx, &artifact(2)),
+            crate::core_client::card_snapshots::CardView::Failed
+        ));
+        assert!(!comp.board().known(&artifact(1)));
+    }
+
+    // Given: a picture made in the same window as a pane preview
+    // When: the pane asks for its Capture
+    // Then: it is answered and shown: the reduction takes none of the pane's decoders
+    #[test]
+    fn a_pane_capture_is_not_refused_by_a_picture_being_made() {
+        let mut comp = Comp::new();
+        comp.open(1);
+        comp.want(&[artifact(2)]);
+        comp.pump();
+        let id = comp.with(|f| f.previews[0].id);
+        comp.with(|f| f.requests.push(UiRequest::Do(id, Action::Capture)));
+        comp.pump();
+        comp.settle_until(|c| c.board().pictures() == 1);
+        comp.pump();
+        comp.with(|f| {
+            assert!(matches!(f.previews[0].capture, Capture::Idle));
+            assert!(f.previews[0].capture_picture.texture().is_some());
+        });
+    }
+
+    fn pane_page() -> Open {
+        Open {
+            html: PAGE.as_bytes().to_vec(),
+            viewport: RendererViewport {
+                width: 64,
+                height: 48,
+            },
+            frame_rate: 30,
+            timeout_ms: 1000,
+        }
+    }
+
+    fn open_requests(comp: &Comp) -> usize {
+        comp.asked
+            .iter()
+            .filter(|asked| matches!(asked, Asked::Open(_)))
+            .count()
+    }
+
+    // Given: four pane previews fill the helper, and an uncaptured card comes into view
+    // Then: the page is not read at all (no Get/ReadContent) however long it is drawn
+    // When: one preview is closed
+    // Then: the visible card is read once and gets its picture
+    #[test]
+    fn a_full_pane_means_no_page_is_read_until_a_place_is_free() {
+        let mut comp = Comp::new();
+        for n in 1..=4 {
+            comp.open(n);
+        }
+        comp.want(&[artifact(5)]);
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 0, "no body was read for nothing");
+        let id = comp.with(|f| f.previews[0].id);
+        comp.with(|f| f.requests.push(UiRequest::Close(id)));
+        comp.pump();
+        comp.settle_until(|c| c.board().pictures() == 1);
+        assert_eq!(comp.snapshot_reads(), 1);
+        assert!(comp.board().known(&artifact(5)));
+    }
+
+    // Given: a page read for a card is on its way
+    // When: the places are taken meanwhile and the page arrives to find none
+    // Then: it is not read again however long it is drawn, and when a place is free the
+    //       visible card is read once more and made
+    #[test]
+    fn a_page_that_finds_no_place_is_not_read_again_until_one_is_free() {
+        let mut comp = Comp::new();
+        comp.snap.hold_read = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        let (scope, page) = comp.snap.held.pop().expect("the read is in flight");
+        let (local_scope, mut tabs) = comp.with(|f| {
+            let scope = f.scope().expect("online");
+            let local = f.test_preview().unwrap();
+            let tabs: Vec<_> = (0..MAX_TABS)
+                .map(|_| local.open(scope, pane_page()).ok().unwrap())
+                .collect();
+            (scope, tabs)
+        });
+        let _ = local_scope;
+        comp.snap.hold_read = false;
+        comp.harness
+            .state_mut()
+            .features
+            .html_read(scope, Ok((page, PAGE.as_bytes().to_vec())));
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(
+            comp.snapshot_reads(),
+            1,
+            "no second read while all are held"
+        );
+        assert_eq!(open_requests(&comp), MAX_TABS);
+        drop(tabs.pop());
+        comp.pump();
+        comp.settle_until(|c| c.board().pictures() == 1);
+        assert_eq!(
+            comp.snapshot_reads(),
+            2,
+            "one more read once a place was free"
+        );
+    }
+
+    // Given: a card in view and the helper gone without being asked
+    // Then: no page is read and nothing is started; the card says it is not available
+    #[test]
+    fn a_helper_lost_unasked_is_not_started_again_for_a_card() {
+        let mut comp = Comp::new();
+        comp.with(|f| f.test_preview().unwrap().lose_helper());
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 0);
+        assert!(comp.asked.is_empty());
+        assert!(matches!(
+            comp.board().view(&comp.harness.ctx, &artifact(1)),
+            crate::core_client::card_snapshots::CardView::Unavailable
+        ));
+    }
+
+    // Given: cards in view, and a new projection replaces the session
+    // Then: what was in view is not worked for until the next frame says what is in view
+    #[test]
+    fn a_new_projection_forgets_what_was_in_view() {
+        let mut comp = Comp::new();
+        comp.want(&[artifact(1)]);
+        comp.with(|f| f.reset());
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 0);
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 1);
+    }
+
+    // Given: seventeen cards all in view
+    // Then: sixteen pictures are kept, and the seventeenth is not made again and again
+    #[test]
+    fn a_picture_that_cannot_be_kept_is_not_made_again_while_the_view_stays() {
+        let mut comp = Comp::new();
+        let all: Vec<_> = (1..=17).map(artifact).collect();
+        comp.want(&all);
+        comp.pump();
+        comp.settle_until(|c| c.snapshot_reads() == 17 && !c.with(|f| f.snapshots.busy()));
+        comp.pump();
+        comp.harness.run_steps(4);
+        comp.pump();
+        assert_eq!(comp.snapshot_reads(), 17);
+        assert_eq!(comp.board().pictures(), 16);
     }
 }

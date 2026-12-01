@@ -7,7 +7,7 @@ use renderer_ipc::{
 };
 use std::{os::unix::net::UnixStream, sync::mpsc::channel};
 
-fn peer(serve: impl FnOnce(UnixStream, UnixStream) + Send + 'static) -> Launcher {
+pub(super) fn peer(serve: impl FnOnce(UnixStream, UnixStream) + Send + 'static) -> Launcher {
     let serve = Mutex::new(Some(serve));
     Launcher::Peer(Box::new(move |control, frames| {
         let serve = serve.lock().unwrap().take().expect("one test generation");
@@ -15,7 +15,7 @@ fn peer(serve: impl FnOnce(UnixStream, UnixStream) + Send + 'static) -> Launcher
     }))
 }
 
-fn request(control: &UnixStream) -> Option<RequestFrame> {
+pub(super) fn request(control: &UnixStream) -> Option<RequestFrame> {
     match read_message(control, CONTROL_LIMITS, Vec::new(), Duration::MAX) {
         Ok(message) => {
             assert_eq!(message.kind, Kind::Request);
@@ -111,7 +111,7 @@ fn failed_resize_does_not_overtake_another_tabs_streaming_disable() {
     owner.shutdown().join().unwrap();
 }
 
-fn answer_hello(control: &UnixStream, hello: RequestFrame) {
+pub(super) fn answer_hello(control: &UnixStream, hello: RequestFrame) {
     respond(
         control,
         hello,
@@ -122,7 +122,7 @@ fn answer_hello(control: &UnixStream, hello: RequestFrame) {
     );
 }
 
-fn answer_open(control: &UnixStream) -> TabId {
+pub(super) fn answer_open(control: &UnixStream) -> TabId {
     let req = request(control).unwrap();
     let Request::OpenArtifact(open) = &req.request else {
         panic!("expected Open, got {:?}", req.request)

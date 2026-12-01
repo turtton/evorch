@@ -67,14 +67,16 @@ pub(super) fn live_presence(cache: &Cache, live: &LiveTool) -> Option<bool> {
     job_of_live(cache, live).map(running)
 }
 
-/// Takes back the shell output reads that frame drew from `from` on.
+/// Takes back what that frame asked for from `from` on, as a frame that is only measured or
+/// thrown away is not what the person sees: the shell output reads and the page pictures.
 pub(super) fn drop_reads(effects: &mut Vec<Effect>, from: usize) {
     let drawn: Vec<_> = effects.drain(from..).collect();
-    effects.extend(
-        drawn
-            .into_iter()
-            .filter(|effect| !matches!(effect, Effect::ShellOutput(_))),
-    );
+    effects.extend(drawn.into_iter().filter(|effect| {
+        !matches!(
+            effect,
+            Effect::ShellOutput(_) | Effect::SnapshotCandidate(_)
+        )
+    }));
 }
 
 /// Draws the output of `job`. When it is in view and the projection has not read it yet, the

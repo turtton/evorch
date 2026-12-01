@@ -517,6 +517,20 @@ async fn a_window_process() {
                 ));
             }
         }
+        // The card gets its picture with no Open; a later Open runs the page in the pane.
+        "card" => {
+            window.until(|w| w.card_pictures() == 1).await;
+            say("card picture");
+            assert_eq!(window.pictures_shown(), 0, "no pane preview was made");
+            window.harness.run_steps(16);
+            assert_eq!(window.card_pictures(), 1);
+            say("rendered again");
+            open_from_the_card(&mut window).await;
+            picture_on_screen(&mut window).await;
+            inspect_until(&mut window, |w| reported_width(w).is_some()).await;
+            say("pane works");
+            assert_eq!(window.card_pictures(), 1);
+        }
         // A window whose renderer cannot be had: the pane says why and shows the page's source.
         "fallback" => {
             open_from_the_card(&mut window).await;
@@ -1107,4 +1121,59 @@ async fn a_killed_window_takes_only_its_own_helper_with_it() {
         .await
         .expect("the agent's page still answers");
     bystander.finish().await;
+}
+
+// Given: a conversation whose card presents a page, in a window with the product's renderer
+// When: the card is in view, and later Open is pressed
+// Then: the card gets its picture before any Open, from the window's own helper, with one
+//       read of the page through the core; drawing again asks for nothing more; after the
+//       capture no preview exists (no pane, no stream) and the core's renderer never started;
+//       and Open then runs the page, which answers inspection, while the card keeps its picture.
+//       Every isolation probe of the page is refused on the capture path as on the pane's
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
+async fn a_card_shows_its_page_before_open_and_open_then_runs_it() {
+    support::use_real_helper();
+    let (port, hits) = loopback_listener();
+    let page = support::interactive_page(port);
+    let env = support::start_with(
+        &[("page.html", page.into_bytes(), "text/html")],
+        true,
+        &[(support::ASSET, support::asset_png())],
+    )
+    .await;
+    let tap = support::tap(&env, "card");
+    let watcher = data_peer::Peer::connect(&env.socket, "watcher").await;
+    let dir = tempfile::tempdir().unwrap();
+    let copy = support::gui_copy(dir.path(), "bound", true);
+
+    let mut window = GuiProcess::start(&env, &tap, &copy, "card", &dir.path().join("cfg"), &[]);
+    window.until_line("card picture").await;
+    let reads = tap.wire.lock().unwrap().count("read_content");
+    assert!(reads >= 1, "the card's page was read through the core");
+    window.until_line("rendered again").await;
+    assert_eq!(
+        tap.wire.lock().unwrap().count("read_content"),
+        reads,
+        "drawing the card again asked for nothing"
+    );
+    window.until_line("pane works").await;
+    window.until_line("done").await;
+    window.finish().await;
+    tap.settled().await;
+
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    {
+        let wire = tap.wire.lock().unwrap();
+        assert!(
+            wire.count("read_content") > reads,
+            "Open read the page again"
+        );
+        assert_eq!(wire.renderer_calls(), Vec::<String>::new());
+        assert_eq!(wire.other_connections, 0);
+    }
+    let status = core_renderer(&watcher).await;
+    assert_eq!(status.phase, RendererPhase::Stopped, "{status:?}");
+    assert_eq!(status.tabs_used, 0);
+    assert_eq!(env.run_tabs(), 0);
 }

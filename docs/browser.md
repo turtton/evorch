@@ -222,8 +222,9 @@ This section covers two different things. Keep them apart:
 
 - **Where it opens.** Open on an HTML artifact card in the conversation, or
   Open preview in the Artifacts view, opens the artifact in the Browser pane.
-  Other artifacts open in the Artifacts view. The conversation card shows no
-  snapshot today, only the artifact's title, type and Open.
+  Other artifacts open in the Artifacts view. The card of an HTML artifact also
+  shows one still picture of the page (see "Pictures on cards" below); Open
+  does not wait for it and does not use it.
 - **Who renders it.** The window renders the page in a helper it starts itself.
   The GUI reads the stored HTML of the artifact from the core with the
   artifact queries `Get` and `ReadContent` (the whole page, checked against
@@ -254,7 +255,23 @@ This section covers two different things. Keep them apart:
 - **Isolation.** The isolation is the same as below: the artifact origin,
   request and navigation filtering, the CSP, the unreachable proxy, and WebRTC
   removal.
-
+- **Pictures on cards.** A card of an HTML artifact has a frame of a fixed height
+  (120 points, in every state). While the frame is in view, the window reads the
+  page the same way as an Open (the one verified read of the connection, only
+  when it is free), opens it in a short-lived tab of the same helper (960x540,
+  scale 1, no streaming; the open waits for 500 ms and the one Capture for
+  250 ms), closes the tab, and keeps a 320x180 picture in memory: nothing is
+  written to disk. This is the only reason the helper starts without an Open: it
+  starts when an HTML card is in view and the window is connected, not at
+  startup (it still stops 30 seconds after its last tab closed). One picture is
+  made at a time, the newest card in view first, and there are at most 16 per
+  conversation. A card out of view, a measured frame, a held history, a hidden
+  or minimized window and a disconnected window start nothing. There is no retry:
+  a picture that could not be made says so until the conversation or the
+  connection changes. A pane Open always goes first: it takes the reader and its
+  tab place from a picture in the making, and the card is asked for again
+  afterwards. Isolation is that of the pane (same helper, same offline page
+  policy); nothing of a card is interactive.
 Figures for Open and wheel input before and after the move are in
 [renderer-measurement.md](renderer-measurement.md) §11.
 

@@ -25,6 +25,9 @@ pub(in crate::core_client) enum Served {
         input: Input,
     },
     Close,
+    Snapshot {
+        tab: TabId,
+    },
 }
 
 impl LocalPreview {
@@ -63,11 +66,26 @@ impl LocalPreview {
             }
             Work::Action(action) => Served::Action { tab, action },
             Work::Input(input) => Served::Input { input },
+            Work::SnapshotCapture => Served::Snapshot { tab },
         })
     }
 
     pub(in crate::core_client) fn answer(&self, tab: TabId, result: Result<ActionResult, Error>) {
         commit_update(&self.shared, tab, Update::Action(result));
+    }
+
+    /// The helper ended without being asked to (what the worker notes when its connection ends).
+    pub(in crate::core_client) fn lose_helper(&self) {
+        self.shared.state.lock().unwrap().helper_lost = true;
+    }
+
+    /// The helper answers the Capture of a card snapshot (its tab is closed in the same step).
+    pub(in crate::core_client) fn answer_snapshot(
+        &self,
+        tab: TabId,
+        result: Result<Vec<u8>, Error>,
+    ) {
+        finish_snapshot(&self.shared, tab, result);
     }
 
     /// A frame of the helper, kept only while the tab is shown and streaming.

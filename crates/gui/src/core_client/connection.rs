@@ -552,9 +552,21 @@ pub async fn serve(
                             Action::Html(action) => match action {
                                 html_artifact::HtmlAction::Read(scope, artifact) => {
                                     // A read the feature has already given up is not started.
-                                    let live = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).features.html_scope() == Some(scope);
-                                    if live {
-                                        html.start(&client, scope, artifact);
+                                    let live = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).features.html_live(scope);
+                                    if live
+                                        && let Some(displaced) = html.start(&client, scope, artifact)
+                                    {
+                                        // The Open took the slot: the snapshot is told in the
+                                        // same turn and never waits for a completion that cannot come.
+                                        update(&shared, &ctx, |s| s.features.html_read(displaced, Err(html_artifact::HtmlReadError::Replaced)));
+                                    }
+                                }
+                                html_artifact::HtmlAction::Snapshot(scope, artifact) => {
+                                    let live = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).features.html_live(scope);
+                                    if live
+                                        && html.try_start_snapshot(&client, scope, artifact) == html_artifact::SnapshotStart::Busy
+                                    {
+                                        update(&shared, &ctx, |s| s.features.html_read(scope, Err(html_artifact::HtmlReadError::Busy)));
                                     }
                                 }
                                 html_artifact::HtmlAction::Cancel(scope) => html.cancel(scope),
@@ -1096,10 +1108,8 @@ async fn feature_query(client: &WorkbenchClient, query: Query) -> Result<QueryRe
 /// A completion of another read (one already finished when its scope was replaced) is dropped: it
 /// says nothing about the read that is waiting now.
 fn deliver_html(s: &mut Shared, completion: html_artifact::HtmlReadCompletion) {
-    let Some(scope) = s.features.html_scope() else {
-        return;
-    };
-    if completion.scope() != scope {
+    let scope = completion.scope();
+    if !s.features.html_live(scope) {
         return;
     }
     let result = completion.into_current(Some(scope));
@@ -1531,7 +1541,10 @@ pub(super) fn refuse_while_disconnected(
             Action::Feature(action) => {
                 s.features.refuse(&action, "disconnected");
             }
-            Action::Html(html_artifact::HtmlAction::Read(scope, _)) => {
+            Action::Html(
+                html_artifact::HtmlAction::Read(scope, _)
+                | html_artifact::HtmlAction::Snapshot(scope, _),
+            ) => {
                 s.features
                     .html_read(scope, Err(html_artifact::HtmlReadError::Cancelled));
             }
@@ -2230,6 +2243,7 @@ pub(super) mod tests {
             connection: 1,
             selection: 1,
             tab,
+            kind: html_artifact::HtmlReadKind::PaneOpen,
         };
         let told = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(Mutex::new(Shared::default()));
@@ -2247,9 +2261,9 @@ pub(super) mod tests {
         // The core goes away: every read ends at once, with an error.
         drop(core);
         let mut reader = HtmlArtifactReader::default();
-        reader.start(&client, scope(1), artifact.clone());
+        let _ = reader.start(&client, scope(1), artifact.clone());
         let old = reader.next().await;
-        reader.start(&client, scope(2), artifact);
+        let _ = reader.start(&client, scope(2), artifact);
         let new = reader.next().await;
         let ctx = egui::Context::default();
         update(&shared, &ctx, |s| deliver_html(s, old));

@@ -13,6 +13,7 @@ const SCOPE: HtmlReadScope = HtmlReadScope {
     connection: 1,
     selection: 1,
     tab: 1,
+    kind: HtmlReadKind::PaneOpen,
 };
 
 fn reference(text: &str) -> ArtifactRef {
@@ -62,7 +63,7 @@ async fn start(
     )
     .await;
     let mut reader = HtmlArtifactReader::default();
-    reader.start(&client, SCOPE, artifact.clone());
+    let _ = reader.start(&client, SCOPE, artifact.clone());
     (reader, client, core)
 }
 
@@ -244,7 +245,7 @@ async fn preserves_core_refusal_and_discards_partial_bytes_on_disconnect() {
             if error.code == ErrorCode::PermissionDenied
     ));
 
-    reader.start(&client, SCOPE, artifact.clone());
+    let _ = reader.start(&client, SCOPE, artifact.clone());
     let first = request(&mut reader, &mut core, get(&artifact)).await;
     answer(&core, first, metadata(&artifact, 6));
     let first = request(&mut reader, &mut core, content(&artifact, 0, 5)).await;
@@ -276,14 +277,14 @@ async fn a_late_reply_and_cancel_from_the_first_a_do_not_affect_the_new_a() {
     reader.cancel(SCOPE);
     let mut artifact_b = reference("B");
     artifact_b.thread = ThreadId::new("B").unwrap();
-    reader.start(&client, middle, artifact_b.clone());
+    let _ = reader.start(&client, middle, artifact_b.clone());
     let late_b = request(&mut reader, &mut core, get(&artifact_b)).await;
     let fresh = HtmlReadScope {
         selection: 3,
         tab: 3,
         ..SCOPE
     };
-    reader.start(&client, fresh, artifact.clone());
+    let _ = reader.start(&client, fresh, artifact.clone());
     reader.cancel(SCOPE);
     let current = request(&mut reader, &mut core, get(&artifact)).await;
     assert_ne!(current.request_id, late.request_id);
@@ -346,7 +347,7 @@ async fn a_verified_completion_still_needs_the_live_connection_selection_and_ope
         None,
         Some(SCOPE),
     ] {
-        reader.start(&client, SCOPE, artifact.clone());
+        let _ = reader.start(&client, SCOPE, artifact.clone());
         let get = request(&mut reader, &mut core, get(&artifact)).await;
         answer(&core, get, metadata(&artifact, 1));
         let body = request(&mut reader, &mut core, content(&artifact, 0, 5)).await;
@@ -366,4 +367,126 @@ async fn a_verified_completion_still_needs_the_live_connection_selection_and_ope
             ));
         }
     }
+}
+
+const SNAPSHOT: HtmlReadScope = HtmlReadScope {
+    connection: 1,
+    selection: 1,
+    tab: 9,
+    kind: HtmlReadKind::CardSnapshot,
+};
+
+fn reference_in(text: &str, thread: &str) -> ArtifactRef {
+    let mut artifact = reference(text);
+    artifact.thread = ThreadId::new(thread).unwrap();
+    artifact
+}
+
+// Given: an explicit Open is mid-transfer on the one reader
+// When: a card snapshot asks to start
+// Then: it is refused as busy, sends no `Get`, and the Open completes unharmed
+#[tokio::test]
+async fn a_snapshot_never_starts_over_a_transfer_in_progress() {
+    let open = reference("open");
+    let card = reference_in("card", "B");
+    let (mut reader, client, mut core) = start(&open, 32).await;
+    let get_open = request(&mut reader, &mut core, get(&open)).await;
+    answer(&core, get_open, metadata(&open, 4));
+
+    assert_eq!(
+        reader.try_start_snapshot(&client, SNAPSHOT, card.clone()),
+        SnapshotStart::Busy
+    );
+
+    // Every request that follows is the Open's: a `Get` of the card would fail this match.
+    let body = request(&mut reader, &mut core, content(&open, 0, 32)).await;
+    answer(&core, body, chunk(&open, 0, "open", true));
+    assert_eq!(
+        reader.next().await.into_current(Some(SCOPE)).unwrap(),
+        (open, b"open".to_vec())
+    );
+    // The slot is free again: the snapshot starts, and only now sends its `Get`.
+    assert_eq!(
+        reader.try_start_snapshot(&client, SNAPSHOT, card.clone()),
+        SnapshotStart::Started
+    );
+    let get_card = request(&mut reader, &mut core, get(&card)).await;
+    answer(&core, get_card, metadata(&card, 4));
+    let body = request(&mut reader, &mut core, content(&card, 0, 32)).await;
+    answer(&core, body, chunk(&card, 0, "card", true));
+    assert_eq!(
+        reader.next().await.into_current(Some(SNAPSHOT)).unwrap(),
+        (card, b"card".to_vec())
+    );
+}
+
+// Given: a snapshot waits for the reply to its chunk request
+// When: an explicit Open starts, then the old snapshot's reply and cancel arrive late
+// Then: the Open's `Get` is sent without waiting for the old reply, the displaced snapshot is
+//       named, the late reply and the old cancel leave the Open alone, and once it completes
+//       a new snapshot request can start
+#[tokio::test]
+async fn an_open_takes_the_slot_from_a_waiting_snapshot_and_a_late_cancel_cannot_undo_it() {
+    let card = reference_in("card", "B");
+    let open = reference("open");
+    let (mut reader, client, mut core) = start(&card, 32).await;
+    // `start` used the pane scope; replace it by a snapshot in the same slot.
+    reader.cancel(SCOPE);
+    assert_eq!(
+        reader.try_start_snapshot(&client, SNAPSHOT, card.clone()),
+        SnapshotStart::Started
+    );
+    let get_card = request(&mut reader, &mut core, get(&card)).await;
+    answer(&core, get_card, metadata(&card, 4));
+    let waiting = request(&mut reader, &mut core, content(&card, 0, 32)).await;
+
+    let displaced = reader.start(&client, SCOPE, open.clone());
+    assert_eq!(displaced, Some(SNAPSHOT));
+    let get_open = request(&mut reader, &mut core, get(&open)).await;
+    answer(&core, waiting, chunk(&card, 0, "card", true));
+    reader.cancel(SNAPSHOT);
+    answer(&core, get_open, metadata(&open, 4));
+    let body = request(&mut reader, &mut core, content(&open, 0, 32)).await;
+    answer(&core, body, chunk(&open, 0, "open", true));
+    let completed = reader.next().await;
+    assert_eq!(completed.scope(), SCOPE);
+    assert_eq!(
+        completed.into_current(Some(SCOPE)).unwrap(),
+        (open, b"open".to_vec())
+    );
+    assert_eq!(
+        reader.try_start_snapshot(
+            &client,
+            HtmlReadScope {
+                tab: 10,
+                ..SNAPSHOT
+            },
+            card.clone()
+        ),
+        SnapshotStart::Started
+    );
+    let _ = request(&mut reader, &mut core, get(&card)).await;
+}
+
+// Given: a snapshot read finished and was dequeued
+// When: its scope is no longer the live one
+// Then: it is delivered as cancelled, never as a page
+#[tokio::test]
+async fn a_finished_snapshot_of_a_replaced_request_is_not_delivered() {
+    let card = reference_in("card", "B");
+    let (mut reader, client, mut core) = start(&card, 32).await;
+    reader.cancel(SCOPE);
+    let _ = reader.try_start_snapshot(&client, SNAPSHOT, card.clone());
+    let get_card = request(&mut reader, &mut core, get(&card)).await;
+    answer(&core, get_card, metadata(&card, 4));
+    let body = request(&mut reader, &mut core, content(&card, 0, 32)).await;
+    answer(&core, body, chunk(&card, 0, "card", true));
+    let completed = reader.next().await;
+    assert!(matches!(
+        completed.into_current(Some(HtmlReadScope {
+            tab: 10,
+            ..SNAPSHOT
+        })),
+        Err(HtmlReadError::Cancelled)
+    ));
 }

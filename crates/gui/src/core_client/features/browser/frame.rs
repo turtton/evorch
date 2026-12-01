@@ -78,6 +78,45 @@ pub(super) fn decode_capture(bytes: &[u8]) -> Result<ColorImage, PixelError> {
     Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
+/// A card snapshot's Capture as a picture of at most `max_w` x `max_h`, in proportion. The
+/// decoder is held to the same limits as [`decode_capture`] before it allocates, and the large
+/// image is gone when this returns.
+pub(super) fn decode_thumbnail(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Result<ColorImage, PixelError> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| PixelError::Decode(e.to_string()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_WIDTH);
+    limits.max_image_height = Some(MAX_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let rgba = reader
+        .decode()
+        .map_err(|e| PixelError::Decode(e.to_string()))?
+        .to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    if w == 0 || h == 0 {
+        return Err(PixelError::Size);
+    }
+    // Never enlarged: a picture smaller than the frame stays as it is.
+    let scale = (f64::from(max_w) / f64::from(w))
+        .min(f64::from(max_h) / f64::from(h))
+        .min(1.0);
+    let (tw, th) = (
+        ((f64::from(w) * scale).round() as u32).max(1),
+        ((f64::from(h) * scale).round() as u32).max(1),
+    );
+    let small = image::imageops::thumbnail(&rgba, tw, th);
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [small.width() as usize, small.height() as usize],
+        small.as_raw(),
+    ))
+}
+
 /// Decoder threads that may be alive at once. A decode cannot be interrupted,
 /// so a thread counts until it really ends, also when its job was dropped.
 pub(super) const MAX_DECODERS: usize = 2;

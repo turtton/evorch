@@ -1,7 +1,9 @@
 use super::profile::Profile;
 use super::*;
 
+mod gate;
 mod ipc;
+mod snapshot;
 
 use std::{
     fs,

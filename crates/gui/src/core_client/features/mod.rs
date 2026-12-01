@@ -99,7 +99,7 @@ mod layout;
 use std::{collections::BTreeSet, time::Instant};
 
 use super::cache::Cache;
-use super::connection::html_artifact::{HtmlAction, HtmlReadError, HtmlReadScope};
+use super::connection::html_artifact::{HtmlAction, HtmlReadError, HtmlReadKind, HtmlReadScope};
 use data::{DataAction, DataInbox, DataNotice, DataPayload, DataRequest, DataSource};
 use workbench_protocol::namespaces::artifacts::ArtifactRef;
 use workbench_protocol::{
@@ -389,6 +389,14 @@ impl FeatureContext<'_> {
         }
     }
 
+    /// Browser only: read the verified HTML of `artifact` for a card snapshot, if the reader is
+    /// free. The connection answers `Busy` instead of replacing the transfer in progress.
+    pub fn snapshot_html(&mut self, scope: HtmlReadScope, artifact: ArtifactRef) {
+        if self.feature == FeatureId::Browser {
+            self.frame.html.push(HtmlAction::Snapshot(scope, artifact));
+        }
+    }
+
     /// Browser only: stop the read of `scope`, if it is still the one in flight.
     pub fn cancel_html(&mut self, scope: HtmlReadScope) {
         if self.feature == FeatureId::Browser {
@@ -498,6 +506,11 @@ pub trait Feature: Send {
     /// Browser only: the read this feature is waiting for on the connection, if any. The actor
     /// delivers a completion only while this is still its scope.
     fn html_scope(&self) -> Option<HtmlReadScope> {
+        None
+    }
+
+    /// Browser only: the card snapshot read this feature waits for, if any (see [`Self::html_scope`]).
+    fn html_snapshot_scope(&self) -> Option<HtmlReadScope> {
         None
     }
 
@@ -911,7 +924,18 @@ impl Features {
             .and_then(|f| f.html_scope())
     }
 
-    /// Deliver the outcome of a read to the Browser pane.
+    /// Whether the Browser feature still waits for the read of `scope`, of either kind.
+    pub fn html_live(&self, scope: HtmlReadScope) -> bool {
+        self.features
+            .iter()
+            .find(|f| f.id() == FeatureId::Browser)
+            .is_some_and(|f| match scope.kind {
+                HtmlReadKind::PaneOpen => f.html_scope() == Some(scope),
+                HtmlReadKind::CardSnapshot => f.html_snapshot_scope() == Some(scope),
+            })
+    }
+
+    /// Deliver the outcome of a read to the Browser feature.
     pub fn html_read(
         &mut self,
         scope: HtmlReadScope,
@@ -924,6 +948,13 @@ impl Features {
         {
             f.html_read(scope, result);
         }
+    }
+
+    /// The page cards in view in the frame just drawn (empty when none is). True when that
+    /// changed what the Browser feature is to take pictures of.
+    pub fn snapshot_candidates(&mut self, shown: Vec<ArtifactRef>) -> bool {
+        self.browser_mut()
+            .is_some_and(|browser| browser.want_snapshots(shown))
     }
 
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
