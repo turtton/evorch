@@ -4,9 +4,9 @@ use event_bus::{AgentRunPhase, Event, ToolEvent};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message};
 use runtime::{AgentInvocationContext, AgentModel, Role, RuntimeError};
 use workspace_state::{SidebarDocument, SidebarStore, ThreadRecord};
-const NOW: i64 = 8_000_000_000_000_000_000;
+pub(super) const NOW: i64 = 8_000_000_000_000_000_000;
 #[derive(Default)]
-struct Pause {
+pub(super) struct Pause {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -37,7 +37,7 @@ impl AgentModel for Pause {
         })
     }
 }
-struct Direct;
+pub(super) struct Direct;
 impl runtime::SandboxFactory for Direct {
     fn build(
         &self,
@@ -246,7 +246,7 @@ async fn tool_body_retention_running_waiting_and_snapshot_races_do_not_delete() 
     core.shutdown().await.unwrap();
 }
 
-fn append_tool_output(
+pub(super) fn append_tool_output(
     core: &BootstrappedHost,
     db: &rusqlite::Connection,
     run_id: &str,
