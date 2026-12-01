@@ -131,7 +131,7 @@ async fn restored_checkpoint_with_unknown_edit_interface_resummarizes_once() {
                     )
                     .await,
                 Err(RuntimeError::ModelSwitch {
-                    member: Some(routing::member_key("local", "gpt-5.5")),
+                    member: (!explicit).then(|| routing::member_key("local", "gpt-5.5")),
                     selected: "local/gpt-5.5".into(),
                     resummarize: true
                 })
