@@ -889,7 +889,7 @@
           "minimum": 0
         },
         "keep_recent_tokens": {
-          "description": "圧縮せずに保持する直近トークン数。",
+          "description": "圧縮後に保持する直近トークン数の目標。安全な境界がなければ、これを下回る量しか保持しないことがある。",
           "type": "integer",
           "format": "uint64",
           "default": 20000,

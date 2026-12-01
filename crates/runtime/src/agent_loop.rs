@@ -1502,6 +1502,7 @@ impl LoopState {
                     return;
                 }
             }
+            let mut boundary_compactions = compaction::diagnostics::BoundaryCompactions::default();
             let requested_gen = *self.channels.compact_rx.borrow();
             if !self.boundary_context_deferred && requested_gen > self.compaction.last_handled_gen {
                 if self.benchmark.is_some() {
@@ -1511,7 +1512,9 @@ impl LoopState {
                     return;
                 }
                 self.compaction.last_handled_gen = requested_gen;
-                if let Err(error) = compaction::compact_now(self, CompactionReason::Manual).await {
+                let result = compaction::compact_now(self, CompactionReason::Manual).await;
+                boundary_compactions.observe(&result);
+                if let Err(error) = result {
                     tracing::warn!(%error, "manual compaction failed");
                 }
             } else if !self.boundary_context_deferred {
@@ -1529,7 +1532,9 @@ impl LoopState {
                     window,
                 ) == TriggerDecision::Trigger
                 {
-                    match compaction::compact_now(self, CompactionReason::Automatic).await {
+                    let result = compaction::compact_now(self, CompactionReason::Automatic).await;
+                    boundary_compactions.observe(&result);
+                    match result {
                         Ok(outcome) if outcome.still_above_threshold => tracing::warn!(
                             estimated_tokens_before = outcome.estimated_tokens_before,
                             estimated_tokens_after = outcome.estimated_tokens_after,
@@ -1563,7 +1568,7 @@ impl LoopState {
             let (window, _) = self.resolved_context_window();
             self.append_boundary_context();
             let mut visible_messages = self.context.visible_messages();
-            let mut estimated = self.estimated_context_tokens(&visible_messages);
+            let (mut estimated, mut estimate_basis) = self.estimated_context(&visible_messages);
             // A cooldown or the post-compaction latch must not terminate a run
             // when one more compaction can still make the next request fit.
             while estimated >= window && !self.boundary_context_deferred {
@@ -1573,11 +1578,14 @@ impl LoopState {
                     );
                     return;
                 }
-                match compaction::compact_now(self, CompactionReason::Automatic).await {
+                let result = compaction::compact_now(self, CompactionReason::Automatic).await;
+                boundary_compactions.observe(&result);
+                match result {
                     Ok(_) => {
                         self.append_boundary_context();
                         visible_messages = self.context.visible_messages();
-                        let after = self.estimated_context_tokens(&visible_messages);
+                        let after;
+                        (after, estimate_basis) = self.estimated_context(&visible_messages);
                         if after >= estimated {
                             estimated = after;
                             break;
@@ -1591,7 +1599,18 @@ impl LoopState {
                 }
             }
             if estimated >= window {
-                self.finish_error(format!("ContextWindowExhausted: compaction could not reduce the projected context ({estimated} tokens) below model window {window}; conversation checkpoint retained. Reduce context or change the compaction/model settings before resuming."));
+                let reason = compaction::diagnostics::exhausted_reason(
+                    estimated,
+                    window,
+                    estimate_basis,
+                    &boundary_compactions,
+                    &compaction::diagnostics::ContextBreakdown::measure(
+                        &visible_messages,
+                        &self.tool_specs,
+                    ),
+                );
+                compaction::diagnostics::emit_exhausted(self, &reason);
+                self.finish_error(reason);
                 return;
             }
             if self.boundary_pending || self.host_inputs().unrecorded().next().is_some() {

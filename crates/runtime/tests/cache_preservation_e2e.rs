@@ -2988,6 +2988,19 @@ async fn compaction_restarts_cache_with_catalog(
     catalog_capabilities: Option<Value>,
     reason: CompactionReason,
 ) -> Harness {
+    compaction_restarts_cache_keeping(wire, catalog_capabilities, reason, 1)
+        .await
+        .0
+}
+
+/// The shared compaction scenario with `keep_recent_tokens` as given; also returns the
+/// observed events.
+async fn compaction_restarts_cache_keeping(
+    wire: Wire,
+    catalog_capabilities: Option<Value>,
+    reason: CompactionReason,
+    keep_recent_tokens: u64,
+) -> (Harness, Vec<Event>) {
     let review_storage = support::ReviewStorage::new();
     let automatic = reason == CompactionReason::Automatic;
     let old_reply =
@@ -3008,7 +3021,10 @@ async fn compaction_restarts_cache_with_catalog(
         Vec::new(),
         None,
         0.5,
-        model_tool_descriptions_cache::configure,
+        move |config| {
+            model_tool_descriptions_cache::configure(config);
+            config.compaction.keep_recent_tokens = keep_recent_tokens;
+        },
     );
     let run = harness.runtime.delegate_background(
         Role::Worker,
@@ -3036,7 +3052,36 @@ async fn compaction_restarts_cache_with_catalog(
         EventKind::Compaction(CompactionEvent::Compacted {reason: actual, ..}) if *actual == reason)));
     verify_trace(&harness, run, &events, 1);
     model_tool_descriptions_cache::assert_overrides(&harness);
-    harness
+    (harness, events)
+}
+
+// Given: an automatic compaction whose keep target is smaller than the oversized last answer,
+// so no safe boundary exists at or before the target
+// When: the follow-up arrives / Then: the fallback cut is the one history replacement, the
+// follow-up stays outside the compacted range, and the next turns reuse the new wire prefix
+#[tokio::test]
+async fn automatic_fallback_compaction_replaces_history_once_then_warms_a_new_prefix() {
+    let (_harness, events) = compaction_restarts_cache_keeping(
+        Wire::ChatCompletions,
+        None,
+        CompactionReason::Automatic,
+        100,
+    )
+    .await;
+
+    let ranges: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Compaction(CompactionEvent::Compacted {
+                compacted_range_start,
+                compacted_range_end,
+                ..
+            }) => Some((*compacted_range_start, *compacted_range_end)),
+            _ => None,
+        })
+        .collect();
+    // system, goal | read call, read result, oversized answer | follow-up
+    assert_eq!(ranges, vec![(2, 5)]);
 }
 
 #[tokio::test]

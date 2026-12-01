@@ -175,6 +175,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // compaction: every failure comes from the summary model, provider-side
         // compaction, or summary size limits; the structural summarizer cannot fail.
         COMPACTION_FAILED => TransientOrExternal,
+        // compaction: no safe cut or a context that cannot fit the window; the run's
+        // own terminal reason already reaches the run-error intake, so these are evidence only.
+        COMPACTION_NOTHING_TO_COMPACT | CONTEXT_PREFLIGHT_EXHAUSTED => Ignored,
         // run_context: successful checkpoint is routine telemetry.
         CONTEXT_CHECKPOINT_SAVED => Ignored,
         // sandbox/network/MCP: access decisions and scope policy, not internal faults.
