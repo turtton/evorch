@@ -1,0 +1,206 @@
+//! One cancellable HTML transfer on the desktop control connection. The actor
+//! polls `next` alongside its other work; the reader never takes the UI lock.
+
+use std::{future, pin::Pin};
+
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use workbench_client::{ClientError, ConnectionState, TransportError, WorkbenchClient};
+use workbench_protocol::{
+    namespaces::artifacts::{ArtifactRef, ArtifactsQuery, ArtifactsReply, MAX_CONTENT_CHUNK_BYTES},
+    queries::{Query, QueryReply},
+};
+
+const MAX_HTML_BYTES: u64 = 8 * 1024 * 1024;
+type ReadResult = Result<(ArtifactRef, Vec<u8>), HtmlReadError>;
+type Transfer = Pin<Box<dyn Future<Output = ReadResult> + Send>>;
+
+#[derive(Debug, thiserror::Error)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(in crate::core_client) enum HtmlReadError {
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("HTML artifact read cancelled")]
+    Cancelled,
+    #[error("unexpected HTML artifact {0} reply")]
+    UnexpectedReply(&'static str),
+    #[error("HTML artifact reference mismatch")]
+    Reference,
+    #[error("artifact is not text/html")]
+    MediaType,
+    #[error("HTML artifact exceeds 8 MiB ({0} bytes)")]
+    TooLarge(u64),
+    #[error("HTML artifact chunk offset mismatch")]
+    Offset,
+    #[error("invalid HTML artifact chunk length")]
+    ChunkLength,
+    #[error("HTML artifact EOF does not match its declared length")]
+    Eof,
+    #[error("HTML artifact SHA-256 mismatch")]
+    Digest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::core_client) struct HtmlReadScope {
+    /// A local connection generation, advanced even for same-core reconnects.
+    /// Neither the core instance epoch nor the receipt session ID suffices.
+    pub connection: u64,
+    pub selection: u64,
+    /// An ID unique to this local Open, not a reusable tab position.
+    pub tab: u64,
+}
+
+pub(in crate::core_client) struct HtmlReadCompletion {
+    scope: HtmlReadScope,
+    connection: watch::Receiver<ConnectionState>,
+    result: ReadResult,
+}
+
+impl HtmlReadCompletion {
+    /// Check at delivery against the live scope, not a copy taken before an
+    /// await. A switch or close may race completed I/O. Deliver in the same
+    /// state transition as the check, without another await.
+    pub fn into_current(self, current: Option<HtmlReadScope>) -> ReadResult {
+        if current != Some(self.scope) {
+            return Err(HtmlReadError::Cancelled);
+        }
+        if let ConnectionState::Closed(error) = &*self.connection.borrow() {
+            return Err(ClientError::from(error.clone()).into());
+        }
+        if self.connection.has_changed().is_err() {
+            return Err(ClientError::from(TransportError::Disconnected).into());
+        }
+        self.result
+    }
+}
+
+/// The connection actor owns one slot. Replacement drops the old transfer,
+/// including its partial buffer, before polling the new one.
+#[derive(Default)]
+pub(in crate::core_client) struct HtmlArtifactReader {
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    scope: HtmlReadScope,
+    connection: watch::Receiver<ConnectionState>,
+    transfer: Transfer,
+}
+
+impl HtmlArtifactReader {
+    /// Start a read for a current Open (the owner must reject stale queued Opens).
+    pub fn start(&mut self, client: &WorkbenchClient, scope: HtmlReadScope, artifact: ArtifactRef) {
+        let client = client.clone();
+        self.pending = Some(Pending {
+            scope,
+            connection: client.watch_connection(),
+            transfer: Box::pin(async move { read(&client, artifact).await }),
+        });
+    }
+
+    /// Invalidate a transfer on selection change, tab close or reconnect. A
+    /// delayed cancellation for an old Open cannot cancel its replacement.
+    /// The owner must also invalidate the live scope for any completion already
+    /// dequeued.
+    /// An already-sent query may finish in core, but no more chunks are sent
+    /// and WorkbenchClient discards the cancelled query's reply.
+    pub fn cancel(&mut self, scope: HtmlReadScope) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|active| active.scope == scope)
+        {
+            self.pending = None;
+        }
+    }
+
+    /// Safe to poll in `select!`: dropping `next` while pending leaves the
+    /// transfer in the slot. Only a completion (or explicit cancellation)
+    /// removes it. An empty slot waits indefinitely, so it cannot spin.
+    pub async fn next(&mut self) -> HtmlReadCompletion {
+        let Some(pending) = &mut self.pending else {
+            return future::pending().await;
+        };
+        let result = pending.transfer.as_mut().await;
+        let Pending {
+            scope, connection, ..
+        } = self.pending.take().expect("the completed transfer");
+        HtmlReadCompletion {
+            scope,
+            connection,
+            result,
+        }
+    }
+}
+
+async fn read(client: &WorkbenchClient, artifact: ArtifactRef) -> ReadResult {
+    let reply = client
+        .query(Query::Artifacts(ArtifactsQuery::Get {
+            artifact: artifact.clone(),
+        }))
+        .await?;
+    let QueryReply::Artifacts(ArtifactsReply::Metadata(meta)) = reply else {
+        return Err(HtmlReadError::UnexpectedReply("metadata"));
+    };
+    if meta.reference != artifact {
+        return Err(HtmlReadError::Reference);
+    }
+    if meta.media_type != "text/html" {
+        return Err(HtmlReadError::MediaType);
+    }
+    if meta.byte_len > MAX_HTML_BYTES {
+        return Err(HtmlReadError::TooLarge(meta.byte_len));
+    }
+
+    let mut bytes = Vec::with_capacity(meta.byte_len as usize);
+    let mut hash = Sha256::new();
+    let max_bytes =
+        (MAX_CONTENT_CHUNK_BYTES as u32).min(client.server_hello().limits.max_body_chunk_bytes);
+    loop {
+        let offset = bytes.len() as u64;
+        let reply = client
+            .query(Query::Artifacts(ArtifactsQuery::ReadContent {
+                artifact: artifact.clone(),
+                offset,
+                max_bytes,
+            }))
+            .await?;
+        let QueryReply::Artifacts(ArtifactsReply::Content {
+            artifact: reference,
+            offset: returned_offset,
+            text,
+            eof,
+        }) = reply
+        else {
+            return Err(HtmlReadError::UnexpectedReply("content"));
+        };
+        if reference != artifact {
+            return Err(HtmlReadError::Reference);
+        }
+        if returned_offset != offset {
+            return Err(HtmlReadError::Offset);
+        }
+        // UTF-8 chunks may be shorter than requested to avoid splitting a
+        // scalar. Offset, digest and length all refer to its original bytes.
+        let len = text.len() as u64;
+        let end = offset + len;
+        if len > u64::from(max_bytes) || end > meta.byte_len || (len == 0 && !eof) {
+            return Err(HtmlReadError::ChunkLength);
+        }
+        if eof != (end == meta.byte_len) {
+            return Err(HtmlReadError::Eof);
+        }
+        hash.update(text.as_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        if eof {
+            break;
+        }
+    }
+    if format!("{:x}", hash.finalize()) != artifact.digest {
+        return Err(HtmlReadError::Digest);
+    }
+    Ok((artifact, bytes))
+}
+
+#[cfg(test)]
+mod tests;
