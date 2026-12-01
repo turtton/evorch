@@ -132,7 +132,7 @@ fn every_runtime_owned_tool_is_free_of_codex_lite_unsupported_keywords() {
 
 // Given: the `wait` tool, whose exclusivity of run_id / run_ids is a `oneOf` of `not` branches
 // When: the Lite wire copy drops them
-// Then: the canonical definition keeps them (the handler still rejects run_id together with run_ids)
+// Then: the canonical schema keeps the constraint; argument normalization merges valid target sets first
 #[test]
 fn the_canonical_wait_schema_keeps_its_exclusivity_constraint() {
     let spec = MetaOp::from_name("wait").unwrap().spec();

@@ -34,6 +34,7 @@ pub(in crate::meta) fn inbox_snapshot(
 pub(in crate::meta) const MAX_WAIT_RUNS: usize = 8;
 const OUTPUT_BYTES: usize = 4096;
 const REASON_BYTES: usize = 1024;
+const TOO_MANY_WAIT_TARGETS: &str = "wait accepts at most 8 unique targets; reduce the combined run_id/run_ids targets to 8 or fewer, or use only one field";
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,15 +54,16 @@ pub(in crate::meta) struct WaitArgs {
 
 /// Normalizes a meta call's arguments before schema validation. Every meta op
 /// first has empty strings and arrays for optional properties treated as
-/// omitted. Then, for a wait, it removes arguments that older transcripts
-/// taught models to send and that a wait now ignores: `timeout_ms`, from the
-/// time a wait had a deadline. Valid targetless modes also normalize to the
-/// implicit Any contract. The recorded tool call keeps the original input.
-pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) {
+/// omitted. For a wait, it combines `run_id` and `run_ids` before schema
+/// validation, removes ignored `timeout_ms`, and normalizes targetless modes
+/// to the implicit Any contract. The recorded tool call keeps the original
+/// input.
+pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) -> Result<(), String> {
     crate::meta::arguments::omit_empty_optional_arguments(name, input);
     if name == "wait"
         && let Some(object) = input.as_object_mut()
     {
+        normalize_wait_targets(object)?;
         object.remove("timeout_ms");
         if !object.contains_key("run_id")
             && !object.contains_key("run_ids")
@@ -73,6 +75,49 @@ pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) {
             object.remove("mode");
         }
     }
+    Ok(())
+}
+
+/// Consolidate the supported legacy and plural target forms before the
+/// unchanged public schema validates their normalized representation.
+fn normalize_wait_targets(object: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(Value::Array(values)) = object.get("run_ids") else {
+        return Ok(());
+    };
+    let Some(mut run_ids) = values
+        .iter()
+        .map(Value::as_str)
+        .map(|value| value.map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+    else {
+        // Preserve malformed values so normal schema validation reports them.
+        return Ok(());
+    };
+    let run_id = match object.get("run_id") {
+        Some(Value::String(run_id)) => Some(run_id.clone()),
+        Some(_) => return Ok(()),
+        None => None,
+    };
+
+    if let Some(run_id) = &run_id {
+        run_ids.insert(0, run_id.clone());
+    }
+    let mut unique = Vec::with_capacity(run_ids.len());
+    let mut seen = HashSet::with_capacity(run_ids.len());
+    for run_id in run_ids {
+        if seen.insert(run_id.clone()) {
+            unique.push(run_id);
+        }
+    }
+    if unique.len() > MAX_WAIT_RUNS {
+        return Err(TOO_MANY_WAIT_TARGETS.into());
+    }
+
+    if run_id.is_some() {
+        object.remove("run_id");
+    }
+    object.insert("run_ids".into(), json!(unique));
+    Ok(())
 }
 
 #[derive(Default)]
@@ -161,19 +206,24 @@ struct WaitRequest {
 impl WaitArgs {
     fn validate(self) -> Result<WaitRequest, String> {
         let legacy = self.run_id.is_some() && self.run_ids.is_none() && self.mode.is_none();
-        let runs = match (self.run_id, self.run_ids) {
+        let targets = match (self.run_id, self.run_ids) {
+            (Some(run), Some(mut runs)) => {
+                runs.insert(0, run);
+                runs
+            }
             (Some(run), None) => vec![run],
-            (None, Some(runs)) if (1..=MAX_WAIT_RUNS).contains(&runs.len()) => runs,
+            (None, Some(runs)) if !runs.is_empty() => runs,
             (None, None) => Vec::new(),
             (None, Some(_)) => return Err("run_ids must contain 1 to 8 runs".into()),
-            _ => return Err("provide exactly one of run_id or run_ids".into()),
         };
-        let runs = runs
-            .iter()
-            .map(|id| parse_run_id(id))
+        let mut runs = targets
+            .into_iter()
+            .map(|id| parse_run_id(&id))
             .collect::<Result<Vec<_>, _>>()?;
-        if runs.iter().copied().collect::<HashSet<_>>().len() != runs.len() {
-            return Err("run_ids must not contain duplicates".into());
+        let mut seen = HashSet::with_capacity(runs.len());
+        runs.retain(|run| seen.insert(*run));
+        if runs.len() > MAX_WAIT_RUNS {
+            return Err(TOO_MANY_WAIT_TARGETS.into());
         }
         let mode = if runs.is_empty() {
             WaitMode::Any
@@ -200,7 +250,7 @@ pub(crate) fn durable_contract(
     input: &Value,
 ) -> Result<(Vec<RunId>, crate::quiesce::DurableWaitMode, bool), String> {
     let mut input = input.clone();
-    drop_ignored_arguments("wait", &mut input);
+    drop_ignored_arguments("wait", &mut input)?;
     let request = parse::<WaitArgs>(input).and_then(WaitArgs::validate)?;
     Ok((
         request.runs,

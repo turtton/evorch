@@ -866,7 +866,7 @@ impl LoopState {
             }
             let mut validated = Vec::with_capacity(segment.len());
             for (id, name, mut input) in segment {
-                meta::drop_ignored_arguments(&name, &mut input);
+                let normalization = meta::drop_ignored_arguments(&name, &mut input);
                 #[cfg(test)]
                 self.tool_mutation_hook(HookPoint::BeforeToolBatchValidation);
                 let validation = self.validate_execution_mutation().await;
@@ -887,20 +887,22 @@ impl LoopState {
                         name.as_str(),
                         "task_claim" | "task_complete" | "finding_append"
                     );
-                let mut permission = if matches!(
-                    name.as_str(),
-                    "task_claim" | "task_complete" | "finding_append"
-                ) {
-                    Ok(())
-                } else {
-                    self.guard_team_artifact(&name, &input).and_then(|()| {
-                        if self.shared.executor.requires_scope_gate(&name) {
-                            Ok(())
-                        } else {
-                            self.policy.authorize(&name).map_err(|e| e.to_string())
-                        }
-                    })
-                };
+                let mut permission = normalization.and_then(|()| {
+                    if matches!(
+                        name.as_str(),
+                        "task_claim" | "task_complete" | "finding_append"
+                    ) {
+                        Ok(())
+                    } else {
+                        self.guard_team_artifact(&name, &input).and_then(|()| {
+                            if self.shared.executor.requires_scope_gate(&name) {
+                                Ok(())
+                            } else {
+                                self.policy.authorize(&name).map_err(|e| e.to_string())
+                            }
+                        })
+                    }
+                });
                 if retired {
                     permission = Ok(());
                 }
