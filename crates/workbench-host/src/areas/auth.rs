@@ -222,9 +222,17 @@ fn read_slots(profiles: &[Profile], credentials: &dyn CredentialStore) -> Vec<Cr
             let state = match &profile.credential {
                 config::CredentialRefConfig::Keyring { account, .. } => {
                     match credentials.get(account) {
-                        Ok(Some(secret)) => CredentialState::Present {
-                            expires_at_unix: expiry(profile.kind, secret.expose()),
-                        },
+                        Ok(Some(secret)) => {
+                            let expires_at_unix = expiry(profile.kind, secret.expose());
+                            // Codex needs the ID token claims to identify the account.
+                            if profile.kind == config::ProviderTypeConfig::OpenAiCodex
+                                && expires_at_unix.is_none()
+                            {
+                                CredentialState::Missing
+                            } else {
+                                CredentialState::Present { expires_at_unix }
+                            }
+                        }
                         Ok(None) => CredentialState::Missing,
                         Err(_) => CredentialState::Unavailable,
                     }

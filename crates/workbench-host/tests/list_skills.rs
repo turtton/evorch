@@ -132,21 +132,33 @@ fn a_project_lists_the_skills_its_messages_can_mention() {
 }
 
 #[test]
-fn a_repository_skill_is_listed_for_its_project_only() {
-    let world = world(1, "d");
-    write_skill(
-        &world.project_root.join(".agents/evorch/skills"),
-        "repo-only",
-        "in the repo",
+fn an_untrusted_project_falls_back_to_user_and_builtin_skills() {
+    let world = world(2, "from the user");
+    let repo_skills = world.project_root.join(".agents/evorch/skills");
+    write_skill(&repo_skills, "repo-only", "in the repo");
+    write_skill(&repo_skills, "skill-000", "from the repo");
+    let advertised = |skills: Vec<SkillSummary>| {
+        skills
+            .into_iter()
+            .map(|skill| (skill.name, skill.description))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let skills = world.list(project()).unwrap();
+    let trusted = advertised(skills);
+    assert_eq!(trusted["repo-only"], "in the repo");
+    assert_eq!(trusted["skill-000"], "from the repo");
+    world.runtime.set_project_trust(
+        world.project_root.clone(),
+        runtime::ProjectTrust::Unapproved,
     );
-    let skills = world.list(project()).unwrap();
-    assert!(skills.iter().any(|skill| skill.name == "repo-only"));
-    let unapproved = world.project_root.clone();
-    world
-        .runtime
-        .set_project_trust(unapproved, runtime::ProjectTrust::Unapproved);
-    let skills = world.list(project()).unwrap();
-    assert!(skills.iter().all(|skill| skill.name != "repo-only"));
+    let untrusted = advertised(world.list(project()).unwrap());
+    assert!(!untrusted.contains_key("repo-only"));
+    assert_eq!(untrusted["skill-000"], "from the user");
+    assert_eq!(untrusted["skill-001"], "from the user");
+    assert_eq!(
+        untrusted["git-best-practices"],
+        trusted["git-best-practices"]
+    );
 }
 
 #[test]
