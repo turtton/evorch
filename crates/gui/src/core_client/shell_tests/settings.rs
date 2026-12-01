@@ -540,6 +540,9 @@ fn fetch_models_of(screen: &mut Screen, provider: &str, models: &[&str]) {
         operation::{OperationState, OperationView},
         wire::Revision,
     };
+    // A Codex provider's ACCOUNT card asked for the account's models when it opened; that
+    // earlier read is not the one the panel starts.
+    let _ = screen.settle();
     screen.harness.get_by_label("Fetch models").click();
     let sent = screen.settle();
     let (tag, operation_id) = sent
@@ -607,6 +610,8 @@ fn fetch_models_of(screen: &mut Screen, provider: &str, models: &[&str]) {
                 provider: provider.into(),
                 models: models.iter().map(|id| (*id).to_owned()).collect(),
                 truncated: false,
+                details: Vec::new(),
+                account: None,
             },
         )))),
     );

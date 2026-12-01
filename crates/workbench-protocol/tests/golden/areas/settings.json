@@ -492,6 +492,25 @@
   "query_reply/settings/provider_models": {
     "payload": {
       "payload": {
+        "account": {
+          "daybreak_blue": "supported",
+          "daybreak_red": "unsupported"
+        },
+        "details": [
+          {
+            "daybreak_blue": "unknown",
+            "daybreak_red": "unknown",
+            "default_reasoning_effort": "low",
+            "display_name": "Model A",
+            "fast": "supported",
+            "id": "model-a",
+            "reasoning_efforts": [
+              "low",
+              "high"
+            ],
+            "ultrafast": "unsupported"
+          }
+        ],
         "models": [
           "model-a",
           "model-b"

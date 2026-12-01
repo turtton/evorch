@@ -653,12 +653,25 @@ impl ProviderClient for CodexClient {
     }
     /// Discovery goes through the request session so an idle profile refreshes its token,
     /// and uses the client version its requests send.
-    async fn list_models(&self, _: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
+    async fn list_models(&self, auth: &ProviderAuth) -> Result<Option<Vec<String>>, ProviderError> {
+        Ok(self.list_model_catalog(auth).await?.map(|models| {
+            models
+                .into_iter()
+                .map(|model| model.slug)
+                .collect::<Vec<_>>()
+        }))
+    }
+
+    /// The same listing as `list_models`, through the same session, cache and snapshot.
+    async fn list_model_catalog(
+        &self,
+        _: &ProviderAuth,
+    ) -> Result<Option<Vec<crate::CodexModelInfo>>, ProviderError> {
         let outcome = self.catalog_outcome(false).await?;
         outcome
             .models
             .as_ref()
-            .map(|models| Some(models.iter().map(|model| model.slug.clone()).collect()))
+            .map(|models| Some(models.clone()))
             .map_err(|error| match error.clone() {
                 ProviderError::Http { status, .. } => ProviderError::Http {
                     status,

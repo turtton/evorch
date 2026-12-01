@@ -42,6 +42,7 @@ use workbench_protocol::{
     queries::{Query, QueryReply},
 };
 
+mod account_capabilities;
 mod config_file;
 mod feature_options;
 mod modal;
@@ -155,6 +156,8 @@ pub struct SettingsFeature {
     /// The model fetch of the provider being edited, and the fetches whose result is to be read.
     fetch: Option<Fetch>,
     read_models: Vec<OperationId>,
+    /// The read of what the account of the selected Codex provider is offered.
+    account: Option<account_capabilities::AccountProbe>,
     /// What the controller of the `auth` area holds: the credential of every provider.
     auth: AuthFeature,
     modal: Option<Modal>,
@@ -193,6 +196,7 @@ impl Default for SettingsFeature {
             selected: None,
             login_after_save: None,
             fetch: None,
+            account: None,
             read_models: Vec::new(),
             auth: AuthFeature::default(),
             modal: None,
@@ -347,6 +351,7 @@ impl SettingsFeature {
         self.selected = None;
         self.login_after_save = None;
         self.fetch = None;
+        self.account = None;
         self.auth.cancel_confirm();
         self.confirm_delete = None;
         self.confirm_close = false;
@@ -708,6 +713,7 @@ impl Feature for SettingsFeature {
         self.snapshot_in_flight = false;
         self.stale = true;
         self.read_models.clear();
+        self.account_reset();
         if let Some(fetch) = &mut self.fetch {
             fetch.phase = model_fetch::FetchPhase::Failed(
                 "The connection to the core was reset. Fetch again.".into(),

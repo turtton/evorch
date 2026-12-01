@@ -79,7 +79,10 @@ pub const NESTED_COMMANDS: &[super::NestedOperation] = &[super::NestedOperation 
 /// Largest configuration text, in bytes. Larger files are not shown or saved
 /// through the wire (the frame budget doubles for JSON escaping).
 pub mod provider_models;
-pub use provider_models::{FetchProviderModels, ProviderModelCandidates};
+pub use provider_models::{
+    AccountCapabilities, CapabilityState, FetchProviderModels, ModelCapabilities,
+    ProviderModelCandidates,
+};
 
 pub const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
 pub const MAX_PROVIDERS: usize = 64;

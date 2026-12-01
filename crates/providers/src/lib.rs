@@ -37,9 +37,10 @@ pub use message::{
     RequestTurnContext, Role, ServiceTier, ToolChoice, ToolResultContent, ToolSpec, Usage,
 };
 pub use models::{
-    CODEX_CLIENT_VERSION, CodexCatalogCache, CodexModelCapabilities, CodexModelInfo,
-    default_codex_catalog_cache, list_codex_models, list_codex_models_with_cache, list_models,
-    verify_connectivity,
+    AdvertisedValues, CODEX_CLIENT_VERSION, CatalogSupport, CodexCatalogCache,
+    CodexModelCapabilities, CodexModelInfo, DaybreakProgram, SERVICE_TIER_PRIORITY,
+    SERVICE_TIER_ULTRAFAST, account_daybreak_support, default_codex_catalog_cache,
+    list_codex_models, list_codex_models_with_cache, list_models, verify_connectivity,
 };
 pub use responses_replay::{
     ResolvedResponsesScope, ResponsesAccount, ResponsesDialect, ResponsesOutputPosition,

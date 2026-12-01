@@ -149,7 +149,7 @@ impl FetchTarget {
         }
     }
 
-    fn matches(&self, view: &ProviderView) -> bool {
+    pub(super) fn matches(&self, view: &ProviderView) -> bool {
         self.name == view.name
             && self.kind == view.kind
             && self.base_url == view.base_url

@@ -1661,3 +1661,84 @@ fn a_status_asked_before_the_latest_refresh_does_not_allow_a_deletion() {
     settle(&mut screen, &status_reply());
     assert!(!is_disabled(&screen, "Remove key"));
 }
+
+fn auth_operation(
+    id: &OperationId,
+    kind: AuthOperationKind,
+    profile: &str,
+    state: OperationState,
+) -> AuthOperationView {
+    AuthOperationView {
+        operation: OperationView {
+            operation_id: id.clone(),
+            state,
+            revision: Revision(1),
+            result: None,
+        },
+        kind,
+        profile: Some(profile.into()),
+        message: None,
+    }
+}
+
+// Given: a read of an account made before a sign-in, key or deletion of that profile's credential
+// Then: the profile's sign-in epoch moved only when such an operation ended successfully
+#[test]
+fn the_sign_in_epoch_moves_when_a_profile_credential_is_replaced_or_removed() {
+    let mut auth = AuthFeature::default();
+    assert_eq!(auth.sign_in_epoch("work"), 0);
+    let mut n = 0;
+    let mut end = |auth: &mut AuthFeature, kind, profile: &str, state| {
+        n += 1;
+        let id = OperationId::new(format!("op-{n}")).unwrap();
+        let pending = auth_operation(&id, kind, profile, OperationState::Pending);
+        auth.operations.insert(id.clone(), pending);
+        auth.operation_update(auth_operation(&id, kind, profile, state));
+    };
+    end(
+        &mut auth,
+        AuthOperationKind::Login,
+        "work",
+        OperationState::Ready,
+    );
+    assert_eq!(auth.sign_in_epoch("work"), 1);
+    end(
+        &mut auth,
+        AuthOperationKind::SaveApiKey,
+        "work",
+        OperationState::Ready,
+    );
+    end(
+        &mut auth,
+        AuthOperationKind::DeleteCredential,
+        "work",
+        OperationState::Ready,
+    );
+    assert_eq!(auth.sign_in_epoch("work"), 3);
+    end(
+        &mut auth,
+        AuthOperationKind::Login,
+        "work",
+        OperationState::Failed {
+            code: ErrorCode::Internal,
+        },
+    );
+    end(
+        &mut auth,
+        AuthOperationKind::RefreshStatus,
+        "work",
+        OperationState::Ready,
+    );
+    end(
+        &mut auth,
+        AuthOperationKind::Login,
+        "other",
+        OperationState::Ready,
+    );
+    assert_eq!(
+        auth.sign_in_epoch("work"),
+        3,
+        "a failure, a refresh or another profile"
+    );
+    assert_eq!(auth.sign_in_epoch("other"), 1);
+}

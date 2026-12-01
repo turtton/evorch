@@ -66,9 +66,17 @@ struct CodexModel {
     #[serde(default, deserialize_with = "lenient")]
     max_context_window: Option<u64>,
     /// Entries are read one by one: anything that is not an object with a string `id` is
-    /// not an advertisement, and a malformed list advertises nothing.
+    /// not an advertisement. Kept raw so a missing or malformed list stays distinguishable
+    /// from an advertised empty one.
     #[serde(default, deserialize_with = "lenient")]
-    service_tiers: Vec<serde_json::Value>,
+    service_tiers: Option<serde_json::Value>,
+    /// The catalog's display name; any other type is ignored.
+    #[serde(default, deserialize_with = "lenient")]
+    display_name: Option<String>,
+    /// `{"cyber": ["standard", "daybreak_blue", ...]}`, caller-specific. Kept raw: see
+    /// [`CodexModelInfo::daybreak_support`].
+    #[serde(default, deserialize_with = "lenient")]
+    available_access_programs: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "lenient")]
     additional_speed_tiers: Vec<serde_json::Value>,
     #[serde(default, deserialize_with = "lenient")]
@@ -152,6 +160,149 @@ pub struct CodexModelInfo {
     pub supports_fast: bool,
     /// 要求形状を決める能力情報。
     pub capabilities: CodexModelCapabilities,
+    /// The catalog's display name, when it gives a usable one.
+    pub display_name: Option<String>,
+    /// The tier ids of `service_tiers` (`priority`, `ultrafast`, ...).
+    pub service_tiers: AdvertisedValues,
+    /// The programs of `available_access_programs.cyber` for the calling account.
+    pub cyber_programs: AdvertisedValues,
+}
+
+/// Wire value of the Codex fast tier (`service_tier`).
+pub const SERVICE_TIER_PRIORITY: &str = "priority";
+/// Wire value of the Codex ultrafast tier (`service_tier`).
+pub const SERVICE_TIER_ULTRAFAST: &str = "ultrafast";
+
+/// Whether the catalog establishes that one value of an attribute can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogSupport {
+    /// The catalog advertises the value.
+    Supported,
+    /// A list that could be read completely does not hold the value.
+    Unsupported,
+    /// The catalog is silent, empty where emptiness proves nothing, or unreadable.
+    Unknown,
+}
+
+/// What one list of a catalog entry advertises. A list that is missing or not a list
+/// is [`Self::Unreadable`]; entries that are not readable make it [`Self::Partial`], so
+/// that a value found in it still counts but a value absent from it proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AdvertisedValues {
+    #[default]
+    Unreadable,
+    Partial(Vec<String>),
+    Complete(Vec<String>),
+}
+
+impl AdvertisedValues {
+    /// `entry_id` reads one entry; `None` marks an entry that is not an advertisement.
+    fn read(
+        list: Option<&serde_json::Value>,
+        entry_id: impl Fn(&serde_json::Value) -> Option<String>,
+    ) -> Self {
+        let Some(serde_json::Value::Array(entries)) = list else {
+            return Self::Unreadable;
+        };
+        let values: Vec<String> = entries.iter().filter_map(&entry_id).collect();
+        if values.len() == entries.len() {
+            Self::Complete(values)
+        } else {
+            Self::Partial(values)
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        match self {
+            Self::Unreadable => false,
+            Self::Partial(values) | Self::Complete(values) => values.iter().any(|v| v == value),
+        }
+    }
+
+    /// Support from a list in which an empty answer is a real answer.
+    fn support(&self, value: &str) -> CatalogSupport {
+        if self.contains(value) {
+            CatalogSupport::Supported
+        } else if matches!(self, Self::Complete(_)) {
+            CatalogSupport::Unsupported
+        } else {
+            CatalogSupport::Unknown
+        }
+    }
+
+    /// Whether the list establishes anything by what it lacks: an empty list does not.
+    fn is_conclusive(&self) -> bool {
+        matches!(self, Self::Complete(values) if !values.is_empty())
+    }
+}
+
+/// A Daybreak program a request can name (`access_programs.cyber`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaybreakProgram {
+    Blue,
+    Red,
+}
+
+impl DaybreakProgram {
+    /// The value in the catalog and on the wire.
+    #[must_use]
+    pub const fn wire_value(self) -> &'static str {
+        match self {
+            Self::Blue => "daybreak_blue",
+            Self::Red => "daybreak_red",
+        }
+    }
+}
+
+impl CodexModelInfo {
+    /// Whether this model's `service_tiers` establishes that `tier` can be requested. A list
+    /// that was read completely and lacks the tier is [`CatalogSupport::Unsupported`], an empty
+    /// one included; `additional_speed_tiers` and the model name are no evidence.
+    #[must_use]
+    pub fn service_tier_support(&self, tier: &str) -> CatalogSupport {
+        self.service_tiers.support(tier)
+    }
+
+    /// Whether this model's `available_access_programs.cyber` establishes that `program` can
+    /// be requested. Only a complete, nonempty list that lacks it is
+    /// [`CatalogSupport::Unsupported`]; a missing, empty or unreadable list is
+    /// [`CatalogSupport::Unknown`].
+    #[must_use]
+    pub fn daybreak_support(&self, program: DaybreakProgram) -> CatalogSupport {
+        if self.cyber_programs.contains(program.wire_value()) {
+            CatalogSupport::Supported
+        } else if self.cyber_programs.is_conclusive() {
+            CatalogSupport::Unsupported
+        } else {
+            CatalogSupport::Unknown
+        }
+    }
+}
+
+/// What the whole catalog says of `program` for the calling account:
+/// [`CatalogSupport::Supported`] when any model advertises it, [`CatalogSupport::Unsupported`]
+/// when the catalog is not empty and every model has a readable nonempty program list without
+/// it, else [`CatalogSupport::Unknown`]. Call it on the complete catalog, before models are
+/// hidden or cut.
+#[must_use]
+pub fn account_daybreak_support(
+    models: &[CodexModelInfo],
+    program: DaybreakProgram,
+) -> CatalogSupport {
+    if models
+        .iter()
+        .any(|model| model.daybreak_support(program) == CatalogSupport::Supported)
+    {
+        CatalogSupport::Supported
+    } else if !models.is_empty()
+        && models
+            .iter()
+            .all(|model| model.daybreak_support(program) == CatalogSupport::Unsupported)
+    {
+        CatalogSupport::Unsupported
+    } else {
+        CatalogSupport::Unknown
+    }
 }
 
 /// Codex backend へ名乗る Codex CLI のバージョン。
@@ -205,10 +356,19 @@ async fn fetch_codex_models(
 }
 
 fn codex_model_info(model: CodexModel) -> CodexModelInfo {
-    let advertises_priority = model
-        .service_tiers
-        .iter()
-        .any(|tier| tier.get("id").and_then(serde_json::Value::as_str) == Some("priority"));
+    let service_tiers = AdvertisedValues::read(model.service_tiers.as_ref(), |tier| {
+        tier.get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    });
+    let cyber_programs = AdvertisedValues::read(
+        model
+            .available_access_programs
+            .as_ref()
+            .and_then(|programs| programs.get("cyber")),
+        |program| program.as_str().map(str::to_owned),
+    );
+    let advertises_priority = service_tiers.contains(SERVICE_TIER_PRIORITY);
     let supports_fast = advertises_priority
         || model
             .additional_speed_tiers
@@ -241,6 +401,12 @@ fn codex_model_info(model: CodexModel) -> CodexModelInfo {
             .or(model.max_context_window.filter(|window| *window > 0)),
         supports_fast,
         capabilities,
+        display_name: model
+            .display_name
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty()),
+        service_tiers,
+        cyber_programs,
     }
 }
 

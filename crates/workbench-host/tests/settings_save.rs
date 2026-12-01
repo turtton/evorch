@@ -1103,7 +1103,7 @@ mod fetch {
                     let mut models: Vec<String> =
                         (0..MAX_MODELS + 3).map(|i| format!("m{i:04}")).collect();
                     models.push("m0000".into());
-                    Ok(models)
+                    Ok(models.into())
                 })
             }),
         );

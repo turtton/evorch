@@ -105,6 +105,8 @@ pub struct AuthFeature {
     awaiting_status: bool,
     /// Counts the refreshes that began: a status asked in an older one is no proof.
     generation: u64,
+    /// Per provider, how many sign-ins, saved keys and deletions of its credential ended.
+    sign_ins: BTreeMap<String, u64>,
     now: fn() -> u64,
 }
 
@@ -130,6 +132,7 @@ impl Default for AuthFeature {
             trusting: None,
             awaiting_status: false,
             generation: 0,
+            sign_ins: BTreeMap::new(),
             now: unix_now,
         }
     }
@@ -241,12 +244,24 @@ impl AuthFeature {
         let state = view.operation.state;
         let kind = view.kind;
         let detail = view.message.clone();
+        let profile = view.profile.clone();
         self.operations.insert(id.clone(), view);
         self.lost.remove(&id);
         if !state.is_final() {
             return;
         }
         self.status_stale = true;
+        if matches!(state, OperationState::Ready)
+            && matches!(
+                kind,
+                AuthOperationKind::Login
+                    | AuthOperationKind::SaveApiKey
+                    | AuthOperationKind::DeleteCredential
+            )
+            && let Some(profile) = profile
+        {
+            *self.sign_ins.entry(profile).or_default() += 1;
+        }
         if kind == AuthOperationKind::RefreshStatus
             && self.trusting.as_ref() == Some(&id)
             && matches!(state, OperationState::Ready)
@@ -380,6 +395,12 @@ impl AuthFeature {
             (self.now)(),
         );
         (summary.tone.color(), summary.text, summary.tone == Tone::Ok)
+    }
+
+    /// Changes when the credential behind `profile` was replaced or removed here, so a read
+    /// made with the earlier one is not taken for the new one's.
+    pub(super) fn sign_in_epoch(&self, profile: &str) -> u64 {
+        self.sign_ins.get(profile).copied().unwrap_or(0)
     }
 
     /// Forget a question about deleting a credential.

@@ -1792,6 +1792,8 @@ fn candidates(
         provider: "local".into(),
         models: models.iter().map(|id| (*id).to_owned()).collect(),
         truncated,
+        details: Vec::new(),
+        account: None,
     }
 }
 
@@ -2216,4 +2218,331 @@ fn candidates_are_not_added_while_the_provider_is_being_saved() {
         settings_asked(&mut screen).is_empty(),
         "the remaining candidate needs no refetch"
     );
+}
+
+mod account {
+    use super::*;
+    use crate::core_client::features::FeatureView;
+    use workbench_protocol::handshake::Capability;
+    use workbench_protocol::namespaces::settings::{
+        AccountCapabilities, CapabilityState, FetchProviderModels, ProviderModelCandidates,
+    };
+
+    const CODEX_URL: &str = "https://chatgpt.example.test/codex";
+
+    fn codex(name: &str, base_url: &str) -> ProviderView {
+        ProviderView {
+            kind: ProviderKind::OpenaiCodex,
+            base_url: base_url.into(),
+            credential: CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: format!("{name}-account"),
+            },
+            ..provider(name)
+        }
+    }
+
+    fn loaded_with(providers: Vec<ProviderView>) -> Harness<'static, Screen> {
+        let mut screen = screen(Box::<SettingsFeature>::default(), None);
+        let first = asked(&mut screen);
+        answer(
+            &mut screen,
+            first[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+                SettingsSnapshot {
+                    revision: revision('a'),
+                    applied_revision: Some(revision('a')),
+                    apply_failure: None,
+                    document: DOCUMENT.into(),
+                    providers,
+                    problem: None,
+                    provider_templates: provider_templates(),
+                },
+            ))))),
+        );
+        screen.set_size(egui::vec2(1100.0, 1700.0));
+        screen
+    }
+
+    /// Opens Providers and keeps what the open asked for (`open_modal` drops it).
+    fn open_providers(screen: &mut Harness<'static, Screen>) {
+        screen
+            .state_mut()
+            .feature
+            .as_settings_mut()
+            .expect("the settings feature")
+            .open_modal(SettingsTab::Providers);
+        screen.run_steps(4);
+    }
+
+    fn fetches(screen: &mut Harness<'static, Screen>) -> Vec<(u64, FetchProviderModels)> {
+        settings_asked(screen)
+            .iter()
+            .filter_map(|action| match command_of(action) {
+                Command::Settings(SettingsCommand::FetchProviderModels(fetch)) => {
+                    Some((action.tag, fetch.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pending(screen: &mut Harness<'static, Screen>, tag: u64, fetch: &FetchProviderModels) {
+        answer(
+            screen,
+            tag,
+            command_reply(view(
+                &fetch.operation_id,
+                SettingsOperationKind::FetchProviderModels,
+                OperationState::Pending,
+            )),
+        );
+    }
+
+    fn ended(screen: &mut Harness<'static, Screen>, id: &OperationId, state: OperationState) {
+        let mut ended = view(id, SettingsOperationKind::FetchProviderModels, state);
+        ended.message = Some("the provider answered HTTP 502".into());
+        screen.state_mut().feature.event(&completed(ended));
+        screen.run_steps(2);
+    }
+
+    /// Answers the read of what finished fetch `id` found.
+    fn read_found(
+        screen: &mut Harness<'static, Screen>,
+        id: &OperationId,
+        account: Option<AccountCapabilities>,
+    ) {
+        let reads: Vec<_> = settings_asked(screen)
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    query_of(action),
+                    Query::Settings(SettingsQuery::GetProviderModels { operation_id }) if operation_id == id
+                )
+            })
+            .collect();
+        assert_eq!(reads.len(), 1, "the result is read once");
+        answer(
+            screen,
+            reads[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProviderModels(
+                ProviderModelCandidates {
+                    account,
+                    ..candidates(id, &["gpt-5-codex"], false)
+                },
+            )))),
+        );
+    }
+
+    /// Runs `f` with the context a feature gets while it renders, as the headless screen builds it.
+    fn with_context(
+        screen: &mut Screen,
+        f: impl FnOnce(&mut dyn crate::core_client::features::Feature, &mut FeatureContext<'_>),
+    ) {
+        let capabilities = [Capability::Queries, Capability::Commands];
+        let view = FeatureView {
+            connected: true,
+            capabilities: &capabilities,
+            cache: &screen.cache,
+            selection: &screen.selection,
+        };
+        let mut ctx = FeatureContext {
+            data: &mut crate::core_client::features::data::DataInbox::default(),
+            feature: screen.feature.id(),
+            view,
+            frame: &mut screen.frame,
+        };
+        f(screen.feature.as_mut(), &mut ctx);
+    }
+
+    fn account_of(blue: CapabilityState, red: CapabilityState) -> Option<AccountCapabilities> {
+        Some(AccountCapabilities {
+            daybreak_blue: blue,
+            daybreak_red: red,
+        })
+    }
+
+    // Given: a saved Codex provider
+    // When: its ACCOUNT is opened and the screen is drawn again and again
+    // Then: the core is asked for its models once, by provider name and revision only
+    #[test]
+    fn opening_the_account_of_a_codex_provider_reads_its_models_once() {
+        let mut screen = loaded_with(vec![codex("work", CODEX_URL)]);
+        open_providers(&mut screen);
+        let sent = fetches(&mut screen);
+        assert_eq!(sent.len(), 1);
+        let (tag, fetch) = &sent[0];
+        assert_eq!(fetch.provider, "work");
+        assert_eq!(fetch.expected_revision, revision('a'));
+        pending(&mut screen, *tag, fetch);
+        screen.get_by_label_contains("Reading the account's models");
+        screen.run_steps(8);
+        assert!(
+            fetches(&mut screen).is_empty(),
+            "drawing does not ask again"
+        );
+    }
+
+    // Given: providers that are not a Codex subscription
+    // When: Providers is opened
+    // Then: nothing is asked for their account
+    #[test]
+    fn other_providers_have_no_account_read() {
+        let mut screen = loaded('a');
+        screen.set_size(egui::vec2(1100.0, 1700.0));
+        open_providers(&mut screen);
+        assert!(fetches(&mut screen).is_empty());
+        assert!(screen.query_by_label_contains("Daybreak").is_none());
+    }
+
+    // Given: the account's read ended
+    // Then: each program says what the core counted, Blue and Red apart; a core that
+    //       sent no summary reads as unknown
+    #[test]
+    fn each_daybreak_program_shows_what_the_account_offers() {
+        for (account, blue, red) in [
+            (
+                account_of(CapabilityState::Supported, CapabilityState::Unsupported),
+                "Available",
+                "Not offered",
+            ),
+            (
+                account_of(CapabilityState::Unknown, CapabilityState::Supported),
+                "Unknown",
+                "Available",
+            ),
+            (None, "Unknown", "Unknown"),
+        ] {
+            let mut screen = loaded_with(vec![codex("work", CODEX_URL)]);
+            open_providers(&mut screen);
+            let (tag, fetch) = fetches(&mut screen).remove(0);
+            pending(&mut screen, tag, &fetch);
+            ended(&mut screen, &fetch.operation_id, OperationState::Ready);
+            read_found(&mut screen, &fetch.operation_id, account);
+            screen.get_by_label(&format!("Daybreak Blue: {blue}"));
+            screen.get_by_label(&format!("Daybreak Red: {red}"));
+            screen.run_steps(6);
+            assert!(fetches(&mut screen).is_empty());
+        }
+    }
+
+    // Given: the read failed
+    // Then: the failure is shown, drawing does not repeat it, and Retry asks once more
+    #[test]
+    fn a_failed_read_is_repeated_only_by_retry() {
+        let mut screen = loaded_with(vec![codex("work", CODEX_URL)]);
+        open_providers(&mut screen);
+        let (tag, fetch) = fetches(&mut screen).remove(0);
+        pending(&mut screen, tag, &fetch);
+        ended(
+            &mut screen,
+            &fetch.operation_id,
+            OperationState::Failed {
+                code: ErrorCode::Internal,
+            },
+        );
+        screen.get_by_label_contains("could not be read: the provider answered HTTP 502");
+        screen.run_steps(8);
+        assert!(
+            fetches(&mut screen).is_empty(),
+            "a failure is not repeated by drawing"
+        );
+
+        screen.get_by_label("Retry reading Daybreak access").click();
+        let again = fetches(&mut screen);
+        assert_eq!(again.len(), 1);
+        assert_ne!(again[0].1.operation_id, fetch.operation_id);
+        screen.get_by_label_contains("Reading the account's models");
+    }
+
+    // Given: a read in flight
+    // When: the saved connection of the provider changes
+    // Then: it is read again for the new connection, and the answer to the old one is dropped
+    #[test]
+    fn a_changed_connection_drops_the_old_answer_and_reads_again() {
+        let mut screen = loaded_with(vec![codex("work", CODEX_URL)]);
+        open_providers(&mut screen);
+        let (tag, old) = fetches(&mut screen).remove(0);
+        pending(&mut screen, tag, &old);
+
+        read_snapshot(
+            &mut screen,
+            'b',
+            vec![codex("work", "https://other.example.test/codex")],
+            None,
+        );
+        let (tag, new) = fetches(&mut screen).remove(0);
+        assert_eq!(new.expected_revision, revision('b'));
+        pending(&mut screen, tag, &new);
+
+        ended(&mut screen, &old.operation_id, OperationState::Ready);
+        assert!(
+            settings_asked(&mut screen).iter().all(|action| !matches!(
+                &action.request,
+                crate::core_client::features::FeatureRequest::Query(Query::Settings(
+                    SettingsQuery::GetProviderModels { .. }
+                ))
+            )),
+            "the old operation is no longer read"
+        );
+        screen.get_by_label_contains("Reading the account's models");
+
+        ended(&mut screen, &new.operation_id, OperationState::Ready);
+        read_found(
+            &mut screen,
+            &new.operation_id,
+            account_of(CapabilityState::Supported, CapabilityState::Supported),
+        );
+        screen.get_by_label("Daybreak Blue: Available");
+    }
+
+    // Given: a connection that does not change
+    // When: the model-list panel is used for the same provider
+    // Then: the account card keeps its own answer
+    #[test]
+    fn the_model_list_panel_and_the_account_do_not_take_each_others_answers() {
+        let mut screen = loaded_with(vec![codex("work", CODEX_URL)]);
+        open_providers(&mut screen);
+        let (tag, account) = fetches(&mut screen).remove(0);
+        pending(&mut screen, tag, &account);
+
+        screen.get_by_label("Fetch models").click();
+        let (tag, panel) = fetches(&mut screen).remove(0);
+        pending(&mut screen, tag, &panel);
+        assert_ne!(panel.operation_id, account.operation_id);
+
+        ended(&mut screen, &panel.operation_id, OperationState::Ready);
+        read_found(&mut screen, &panel.operation_id, None);
+        screen.get_by_label_contains("1 available");
+        screen.get_by_label_contains("Reading the account's models");
+
+        ended(&mut screen, &account.operation_id, OperationState::Ready);
+        read_found(
+            &mut screen,
+            &account.operation_id,
+            account_of(CapabilityState::Unsupported, CapabilityState::Unsupported),
+        );
+        screen.get_by_label("Daybreak Blue: Not offered");
+        screen.get_by_label_contains("1 available");
+    }
+
+    // Given: the screen of Routing or a picker, which draws no ACCOUNT card
+    // When: it asks for the account of a saved Codex provider
+    // Then: the same command goes out once, and a later ask for the same connection joins it
+    #[test]
+    fn a_request_without_drawing_the_card_uses_the_same_path_and_joins() {
+        let mut screen = loaded_with(vec![codex("work", CODEX_URL)]);
+        let view = codex("work", CODEX_URL);
+        for _ in 0..2 {
+            with_context(screen.state_mut(), |feature, ctx| {
+                feature
+                    .as_settings_mut()
+                    .expect("the settings feature")
+                    .request_account_capabilities(ctx, &revision('a'), &view);
+            });
+        }
+        let sent = fetches(&mut screen);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1.provider, "work");
+    }
 }

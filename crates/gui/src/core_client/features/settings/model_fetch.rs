@@ -63,6 +63,9 @@ impl SettingsFeature {
         state: OperationState,
         message: Option<String>,
     ) {
+        if self.account_ended(id, &state, message.as_deref()) {
+            return;
+        }
         let ready = matches!(state, OperationState::Ready);
         let phase = match state {
             OperationState::Pending => return,
@@ -101,6 +104,9 @@ impl SettingsFeature {
         id: &OperationId,
         found: Result<ProviderModelCandidates, String>,
     ) {
+        if self.account_read(id, &found) {
+            return;
+        }
         let Some(fetch) = self.fetch_of(id) else {
             return;
         };
@@ -116,6 +122,9 @@ impl SettingsFeature {
 
     /// The fetch of operation `id` has no result to show (it was lost, or never reached the core).
     pub(super) fn fetch_lost(&mut self, id: &OperationId, reason: &str) {
+        if self.account_lost(id, &reason.replace("Fetch again.", "Retry.")) {
+            return;
+        }
         if let Some(fetch) = self.fetch_of(id) {
             fetch.phase = FetchPhase::Failed(reason.to_owned());
         }
