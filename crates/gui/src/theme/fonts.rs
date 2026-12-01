@@ -108,6 +108,15 @@ fn resolve_cjk_font() -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    // Given: the fontconfig query that picks the system CJK font
+    // Then: it asks for the sans family with Japanese language coverage, whatever fonts the host has
+    #[test]
+    fn the_cjk_lookup_asks_for_japanese_sans() {
+        let mut parts = FONT_QUERY.split(':');
+        assert_eq!(parts.next(), Some("sans"));
+        assert!(parts.any(|property| property == "lang=ja"), "{FONT_QUERY}");
+    }
+
     #[test]
     fn text_fonts_lead_and_cjk_falls_back() {
         // Given: a CJK font is available.

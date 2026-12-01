@@ -275,6 +275,18 @@ mod tests {
         ];
         let distinct: std::collections::HashSet<_> = colors.into_iter().collect();
         assert_eq!(distinct.len(), colors.len());
+        let by_phase: std::collections::HashSet<_> = [
+            ThreadRunPhase::Pending,
+            ThreadRunPhase::Running,
+            ThreadRunPhase::Waiting,
+            ThreadRunPhase::Done,
+            ThreadRunPhase::Error,
+            ThreadRunPhase::Stopped,
+        ]
+        .into_iter()
+        .map(phase_color)
+        .collect();
+        assert_eq!(by_phase.len(), 6, "every phase is drawn in its own colour");
     }
 
     #[test]

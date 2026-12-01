@@ -168,22 +168,67 @@ pub fn install_preset(ctx: &egui::Context, preset: ThemePreset) {
 mod tests {
     use super::*;
 
+    // Given: the presets whose selection draws text over the selection fill
+    // Then: that text reads at 4.5:1; High Contrast keeps its accent-coloured selection text
+    // (its own contrast is a known colour issue outside this check)
     #[test]
-    fn graphite_selection_text_contrasts_with_its_background() {
-        let p = Palette::graphite();
-        let visuals = visuals_for(ThemePreset::Graphite);
-        let foreground = visuals.selection.stroke.color;
-        let background = visuals.selection.bg_fill;
-
-        assert_eq!(foreground, p.ACCENT_FG);
-        assert!(contrast_ratio(foreground, background) >= 4.5);
+    fn selected_text_contrasts_with_the_selection_fill() {
+        for preset in [ThemePreset::Graphite, ThemePreset::TokyoNight] {
+            let visuals = visuals_for(preset);
+            assert!(
+                contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill) >= 4.5,
+                "{preset:?}"
+            );
+        }
+        assert_eq!(
+            visuals_for(ThemePreset::Graphite).selection.stroke.color,
+            Palette::graphite().ACCENT_FG
+        );
         assert_eq!(
             visuals_for(ThemePreset::HighContrast)
                 .selection
                 .stroke
                 .color,
-            p.ACCENT
+            Palette::graphite().ACCENT
         );
+    }
+
+    // Given: Tokyo Night and Graphite
+    // Then: the surfaces a person sees first (canvas, windows, inputs, rows, buttons, links and
+    // the active outline) are Tokyo Night's own, so a preset cannot fall back to Graphite's look
+    #[test]
+    fn tokyo_night_shows_its_own_surfaces_not_graphites() {
+        let night = visuals_for(ThemePreset::TokyoNight);
+        let graphite = visuals_for(ThemePreset::Graphite);
+        for (what, tokyo, other) in [
+            ("canvas", night.panel_fill, graphite.panel_fill),
+            ("window", night.window_fill, graphite.window_fill),
+            ("input", night.extreme_bg_color, graphite.extreme_bg_color),
+            ("row", night.faint_bg_color, graphite.faint_bg_color),
+            (
+                "selection",
+                night.selection.bg_fill,
+                graphite.selection.bg_fill,
+            ),
+            ("link", night.hyperlink_color, graphite.hyperlink_color),
+            (
+                "button",
+                night.widgets.inactive.bg_fill,
+                graphite.widgets.inactive.bg_fill,
+            ),
+            (
+                "hovered button",
+                night.widgets.hovered.bg_fill,
+                graphite.widgets.hovered.bg_fill,
+            ),
+            (
+                "active outline",
+                night.widgets.active.bg_stroke.color,
+                graphite.widgets.active.bg_stroke.color,
+            ),
+        ] {
+            assert_ne!(tokyo, other, "{what}");
+        }
     }
 
     fn contrast_ratio(foreground: Color32, background: Color32) -> f32 {
@@ -209,8 +254,10 @@ mod tests {
 
     // Given: every preset, built without installing any process-global palette
     // When: its visuals are read the way egui draws widgets, text, links and selections
-    // Then: each text colour stays readable on the fill it is drawn over, whichever preset is
-    // chosen, and the full style carries those same visuals
+    // Then: each text colour stays readable on the fills it is drawn over (a button's fill and
+    // weak fill, a static label's panel), and the full style carries those same visuals.
+    // Body text is held to 4.5:1. The 3:1 used for muted text and for Graphite's link is a
+    // floor that detects a regression of the current colours, not WCAG AA for body text.
     #[test]
     fn every_preset_keeps_its_text_readable_on_the_fills_it_is_drawn_over() {
         for preset in [
@@ -229,19 +276,32 @@ mod tests {
             ];
             for (state, widget) in widgets {
                 let least = if state == "noninteractive" { 3.0 } else { 4.5 };
-                assert!(
-                    contrast_ratio(widget.fg_stroke.color, widget.bg_fill) >= least,
-                    "{preset:?} {state} text on its fill"
-                );
+                for (fill_name, fill) in
+                    [("fill", widget.bg_fill), ("weak fill", widget.weak_bg_fill)]
+                {
+                    assert!(
+                        contrast_ratio(widget.fg_stroke.color, fill) >= least,
+                        "{preset:?} {state} text on its {fill_name}"
+                    );
+                }
             }
-            // Muted text (static labels, weak text, links) is held to 3:1, the rest to 4.5:1.
+            let link_least = if preset == ThemePreset::TokyoNight {
+                4.5
+            } else {
+                3.0
+            };
             for (what, color, least) in [
-                ("hyperlink", v.hyperlink_color, 3.0),
+                ("hyperlink", v.hyperlink_color, link_least),
                 ("error", v.error_fg_color, 4.5),
                 ("warning", v.warn_fg_color, 4.5),
                 (
                     "weak text",
                     v.weak_text_color.expect("weak text colour"),
+                    3.0,
+                ),
+                (
+                    "static label",
+                    v.widgets.noninteractive.fg_stroke.color,
                     3.0,
                 ),
             ] {
