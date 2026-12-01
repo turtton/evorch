@@ -98,6 +98,40 @@ Each thread's current trusted root owns and reconciles only its own plan. Lane
 activity does not propagate, automatically transfer, or synchronize plans
 between threads.
 
+## History tools do not replay plan input or output
+
+A plan is read only with `plan_read`, by the root that owns it. The four tools
+that replay saved conversation history (`history_read`, `thread_read`,
+`thread_grep` and `thread_search`) never return the input or output of
+`plan_read` or `plan_update`, whoever calls them. That covers every caller:
+the owning root, its children, a lane root of the same project and that lane's
+children, and every way of reaching a record: hits, hit counts, snippets,
+`around` refs and their neighbours, continuation cursors and the existing
+search index. A `ToolResult` whose tool name cannot be determined from its
+call (no matching call, or one call ID used by two different tools) is treated
+the same way, because it may be plan output. The check is made when history is
+read, not by who owns the plan, so an owning root also cannot get its plan back
+through these tools; it calls `plan_read`.
+
+- `history_read` keeps the record, so counts and offsets are unchanged, and
+  replaces its `content` with `{"type":"omitted","reason":"conversation_plan_io"}`.
+- `thread_read`, `thread_grep` and `thread_search` leave the block out. Message
+  ordinals and block indexes of the other blocks do not change, so existing refs
+  keep pointing at the same records.
+- Nothing stored changes: the saved messages, the history already sent to the
+  provider (including earlier `plan_read` results), the user-facing transcript,
+  working notes, ordinary conversation text, text a parent shared on purpose in
+  a brief or delegation prompt, and the results of other tools stay as they
+  were. Thread search from the GUI uses the same scan and does not match plan
+  input or output either.
+
+Known remainder: this does not remove plan content that was copied before this
+rule into another record, such as a working note, a brief, an assistant
+message or a tool result of another tool. Those records are ordinary
+conversation and stay readable. Plan content a root itself writes into such
+records later is not filtered either; only the plan tools' own input and output
+are.
+
 ## Durability and one-time switch notice
 
 The plan is durable conversation state. Restart, compaction, and escalation

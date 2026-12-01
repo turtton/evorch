@@ -89,12 +89,39 @@ impl FromStr for Ref {
     }
 }
 
+/// The conversation plan tools. A plan is readable only through them, by the
+/// run that owns it; history tools never replay their input or output.
+pub(crate) const PLAN_TOOLS: [&str; 2] = ["plan_read", "plan_update"];
+
+/// Whether a saved tool block is a plan tool's input or output. A result whose
+/// call cannot be matched to exactly one tool name is treated the same way,
+/// because its origin is unknown. `result` is false for a tool use, which always
+/// carries its own name.
+pub(crate) fn is_plan_io(result: bool, tool_name: Option<&str>) -> bool {
+    tool_name.map_or(result, |name| PLAN_TOOLS.contains(&name))
+}
+
 /// Decode only canonical messages. System, reasoning, all Anthropic replay data
 /// and Compaction are excluded; image bytes are replaced before redaction.
+/// Plan tool input and output are excluded too, keeping every other block's
+/// ordinal and index.
 pub(crate) fn normalize(
     record: &RunContextRecord,
     redactor: &SecretRedactor,
 ) -> Result<NormalizedRun, String> {
+    let mut run = decode(record, redactor)?;
+    for message in &mut run.messages {
+        message.blocks.retain(|block| match block.kind {
+            BlockKind::ToolUse => !is_plan_io(false, block.tool_name.as_deref()),
+            BlockKind::ToolResult => !is_plan_io(true, block.tool_name.as_deref()),
+            BlockKind::Text | BlockKind::ImageNote => true,
+        });
+    }
+    Ok(run)
+}
+
+/// [`normalize`] before the plan exclusion, for comparison with the index.
+fn decode(record: &RunContextRecord, redactor: &SecretRedactor) -> Result<NormalizedRun, String> {
     let run_id = record
         .run_id
         .parse()
@@ -395,7 +422,7 @@ mod tests {
             }],
             is_error: error,
         };
-        let mut run = normalize(
+        let mut run = decode(
             &record(vec![
                 message(
                     Role::Assistant,
@@ -490,13 +517,83 @@ mod tests {
             ),
         ];
         let redactor = SecretRedactor::with_known_values([]);
-        let run = normalize(&record(messages), &redactor).unwrap();
+        let run = decode(&record(messages.clone()), &redactor).unwrap();
         assert_eq!(run.messages[1].blocks[0].tool_name, None);
+        // Its origin is unknown, so the history tools do not show the result.
+        let shown = normalize(&record(messages), &redactor).unwrap();
+        assert!(shown.messages[1].blocks.is_empty());
         let mut bad = record(vec![]);
         bad.messages_json = "known-secret-value".into();
         assert_eq!(
             normalize(&bad, &redactor).unwrap_err(),
             "invalid saved messages"
+        );
+    }
+
+    #[test]
+    fn plan_tools_are_exactly_the_registered_plan_tool_names() {
+        use crate::meta::MetaOp;
+        for name in PLAN_TOOLS {
+            assert!(
+                matches!(
+                    MetaOp::from_name(name),
+                    Some(MetaOp::PlanRead | MetaOp::PlanUpdate)
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            [MetaOp::PlanRead.spec().name, MetaOp::PlanUpdate.spec().name],
+            PLAN_TOOLS.map(String::from)
+        );
+    }
+
+    #[test]
+    fn plan_io_is_dropped_without_moving_other_blocks() {
+        let call = |id: &str, name: &str| ContentBlock::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input: json!({"title": "canary"}),
+        };
+        let result = |id: &str| ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text {
+                text: "canary".into(),
+            }],
+            is_error: false,
+        };
+        let messages = vec![
+            message(
+                Role::Assistant,
+                vec![
+                    call("p", "plan_update"),
+                    call("s", "shell"),
+                    call("q", "plan_read"),
+                ],
+            ),
+            message(
+                Role::User,
+                vec![result("p"), result("s"), result("q"), result("?")],
+            ),
+        ];
+        let run = normalize(&record(messages), &SecretRedactor::with_known_values([])).unwrap();
+        let kept: Vec<_> = run
+            .messages
+            .iter()
+            .map(|message| {
+                message
+                    .blocks
+                    .iter()
+                    .map(|block| (block.index, block.tool_name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                vec![(1, Some("shell".to_owned()))],
+                vec![(1, Some("shell".to_owned()))]
+            ]
         );
     }
 }

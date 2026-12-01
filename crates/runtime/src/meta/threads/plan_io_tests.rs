@@ -1,0 +1,341 @@
+//! The history tools never replay `plan_read` / `plan_update` input or output,
+//! whoever asks, while every other record stays readable at its old position.
+//!
+//! Three layers share one project: the lead root, its direct child, and a lane
+//! root with a child of its own. Each root's plan holds a canary that must stay
+//! out of every thread tool's answer, including the roots' own.
+use super::*;
+
+const LEAD_PLAN: &str = "PLANCANARY-LEAD-7f3a";
+const LANE_PLAN: &str = "PLANCANARY-LANE-91c2";
+const ORPHAN: &str = "PLANCANARY-ORPHAN-5d10";
+const CANARIES: [&str; 3] = [LEAD_PLAN, LANE_PLAN, ORPHAN];
+
+fn call_use(id: &str, name: &str, input: Value) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+    }
+}
+
+fn call_result(id: &str, body: &str, is_error: bool) -> ContentBlock {
+    ContentBlock::ToolResult {
+        tool_call_id: id.into(),
+        content: vec![ToolResultContent::Text { text: body.into() }],
+        is_error,
+    }
+}
+
+/// A root that planned, read the plan back, and then used an ordinary tool.
+/// Ordinals: 0 user, 1 assistant (text, plan_update), 2 plan_update result,
+/// 3 plan_read, 4 plan_read result, 5 shell, 6 shell result and an orphan result.
+fn owner(label: &str, canary: &str) -> Vec<Message> {
+    vec![
+        user(vec![text(&format!("ORDINARYTEXT kickoff {label}"))]),
+        assistant(vec![
+            text(&format!("ORDINARYREPLY {label}")),
+            call_use(
+                "u1",
+                "plan_update",
+                json!({"expected_revision":0,"operations":[{"op":"add","client_ref":"a","title":canary}]}),
+            ),
+        ]),
+        user(vec![call_result(
+            "u1",
+            &json!({"revision":1,"created":[["a","t1"]],"title":canary}).to_string(),
+            false,
+        )]),
+        assistant(vec![call_use("r1", "plan_read", json!({"view":"tree"}))]),
+        user(vec![call_result(
+            "r1",
+            &json!({"revision":1,"nodes":[{"id":"t1","title":canary}]}).to_string(),
+            false,
+        )]),
+        assistant(vec![call_use(
+            "s1",
+            "shell",
+            json!({"cmd":"echo OTHERTOOLINPUT"}),
+        )]),
+        user(vec![
+            call_result("s1", &format!("OTHERTOOLRESULT {label}"), false),
+            call_result("lost", &format!("{ORPHAN} {canary}"), false),
+        ]),
+    ]
+}
+
+struct Layers {
+    f: Fixture,
+}
+
+impl Layers {
+    fn new() -> Self {
+        let f = Fixture::new();
+        f.thread("lead", Some(f.project.path()), "run-100", |_| {});
+        f.thread("lane", Some(f.project.path()), "run-200", |_| {});
+        f.native_run("run-100", Some("lead"), None, owner("lead", LEAD_PLAN));
+        f.native_run(
+            "run-101",
+            None,
+            Some("run-100"),
+            vec![
+                user(vec![text("BRIEFTEXT shared by the lead")]),
+                assistant(vec![call_use(
+                    "u2",
+                    "plan_update",
+                    json!({"expected_revision":0,"operations":[{"op":"clear"}],"note":LEAD_PLAN}),
+                )]),
+                user(vec![call_result(
+                    "u2",
+                    &format!("denied: {LEAD_PLAN}"),
+                    true,
+                )]),
+            ],
+        );
+        f.native_run("run-200", Some("lane"), None, owner("lane", LANE_PLAN));
+        f.native_run(
+            "run-201",
+            None,
+            Some("run-200"),
+            vec![
+                user(vec![text("BRIEFTEXT shared by the lane")]),
+                assistant(vec![call_use("e1", "shell", json!({"cmd":"false"}))]),
+                user(vec![call_result("e1", "shell failed", true)]),
+            ],
+        );
+        f.store()
+            .handle
+            .append_run_ledger("run-100", "NOTETEXT lead working note")
+            .unwrap();
+        for run in ["run-100", "run-101", "run-200", "run-201"] {
+            f.index(run);
+        }
+        Self { f }
+    }
+
+    fn who<'a>(&'a self, run: &'a str, thread: &'a str) -> Who<'a> {
+        (run, Some(thread), Some(self.f.project.path()))
+    }
+
+    /// Everyone who can ask: both roots and one child under each.
+    fn callers(&self) -> [Who<'_>; 4] {
+        [
+            self.who("run-100", "lead"),
+            self.who("run-101", "lead"),
+            self.who("run-200", "lane"),
+            self.who("run-201", "lane"),
+        ]
+    }
+
+    fn call(&self, who: Who<'_>, tool: &str, input: Value) -> Value {
+        self.f.call(who, tool, input).unwrap()
+    }
+}
+
+fn assert_clean(output: &Value, context: &str) {
+    let text = output.to_string();
+    for canary in CANARIES {
+        assert!(!text.contains(canary), "{context}: {canary} in {text}");
+    }
+    assert!(!text.contains("plan_update"), "{context}: {text}");
+    assert!(!text.contains("plan_read"), "{context}: {text}");
+}
+
+#[test]
+fn no_caller_reads_any_plan_input_or_output_through_the_four_history_tools() {
+    let l = Layers::new();
+    for who in l.callers() {
+        for thread in ["lead", "lane", "run-100", "run-101", "run-200", "run-201"] {
+            let context = format!("{} reading {thread}", who.0);
+            let reads = [
+                json!({"thread": thread}),
+                json!({"thread": thread, "view": "messages"}),
+                json!({"thread": thread, "view": "messages", "max_bytes": 1024}),
+            ];
+            for input in reads {
+                assert_clean(&l.call(who, "thread_read", input), &context);
+            }
+            let grep = l.call(
+                who,
+                "thread_grep",
+                json!({"thread": thread, "pattern": "PLANCANARY|plan_(read|update)", "regex": true}),
+            );
+            assert_eq!(grep["total_hits"], 0, "{context}: {grep}");
+            assert_clean(&grep, &context);
+            let search = l.call(
+                who,
+                "thread_search",
+                json!({"query": "PLANCANARY", "kinds": ["conversation", "tool_use", "tool_result"]}),
+            );
+            assert_eq!(count(&search), 0, "{context}: {search}");
+            assert_clean(&search, &context);
+        }
+        let pages = l.f.drain(
+            who,
+            json!({"query": "PLANCANARY", "kinds": ["tool_use", "tool_result"]}),
+            limits(1, 200),
+        );
+        for (page, _) in pages {
+            assert_eq!(count(&page), 0, "{page}");
+            assert_clean(&page, "paged search");
+        }
+    }
+}
+
+#[test]
+fn a_ref_on_a_plan_block_and_its_neighbours_show_no_plan_content() {
+    let l = Layers::new();
+    let lane = l.who("run-201", "lane");
+    // A guarded ref on the visible reply, moved onto the plan_update call
+    // beside it, still resolves against the canonical snapshot.
+    let found = l.call(lane, "thread_search", json!({"query": "ORDINARYREPLY"}));
+    let reference = found["threads"][0]["snippets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|snippet| snippet["text"].as_str().unwrap().contains("lead"))
+        .map(|snippet| snippet["ref"].as_str().unwrap().to_owned())
+        .unwrap();
+    assert!(reference.starts_with("run-100#1.0@"), "{reference}");
+    let moved = reference.replacen("#1.0@", "#1.1@", 1);
+    for around in [reference, moved, "run-100#1.1".into(), "run-100#6.1".into()] {
+        let read = l.call(
+            lane,
+            "thread_read",
+            json!({"thread": "lead", "view": "messages", "around": around, "before": 8, "after": 8}),
+        );
+        assert_clean(&read, &around);
+        assert!(read.to_string().contains("ORDINARYREPLY lead"), "{around}");
+    }
+}
+
+#[test]
+fn other_records_keep_their_positions_and_stay_readable() {
+    let l = Layers::new();
+    let lane = l.who("run-201", "lane");
+    let read = l.call(
+        lane,
+        "thread_read",
+        json!({"thread": "lead", "view": "messages"}),
+    );
+    let shown = read.to_string();
+    assert_eq!(read["message_count"], 7, "{shown}");
+    for kept in [
+        "ORDINARYTEXT kickoff lead",
+        "ORDINARYREPLY lead",
+        "OTHERTOOLINPUT",
+        "OTHERTOOLRESULT lead",
+        r#""ref":"run-100#1.0""#,
+        r#""ref":"run-100#5.0""#,
+        r#""ref":"run-100#6.0""#,
+    ] {
+        assert!(shown.contains(kept), "{kept}: {shown}");
+    }
+    // Plan blocks leave their slots empty instead of shifting the others.
+    for gone in [r#""ref":"run-100#1.1""#, r#""ref":"run-100#6.1""#] {
+        assert!(!shown.contains(gone), "{gone}: {shown}");
+    }
+    let grep = l.call(
+        lane,
+        "thread_grep",
+        json!({"thread": "lead", "pattern": "OTHERTOOLRESULT"}),
+    );
+    assert_eq!(grep["hits"][0]["ref"], "run-100#6.0");
+    assert_eq!(grep["hits"][0]["tool_name"], "shell");
+}
+
+#[test]
+fn conversation_working_notes_briefs_and_other_tools_stay_visible_to_everyone() {
+    let l = Layers::new();
+    for who in l.callers() {
+        for (tool, input, wanted) in [
+            (
+                "thread_grep",
+                json!({"thread": "lead", "pattern": "BRIEFTEXT|OTHERTOOLRESULT|ORDINARYREPLY", "regex": true, "runs": ["run-100", "run-101"]}),
+                3,
+            ),
+            (
+                "thread_grep",
+                json!({"thread": "lane", "pattern": "BRIEFTEXT|OTHERTOOLRESULT|ORDINARYREPLY", "regex": true}),
+                3,
+            ),
+        ] {
+            let grep = l.call(who, tool, input);
+            assert_eq!(
+                grep["total_hits"].as_u64().unwrap(),
+                wanted,
+                "{}: {grep}",
+                who.0
+            );
+        }
+        let search = l.call(
+            who,
+            "thread_search",
+            json!({"query": "OTHERTOOLRESULT", "kinds": ["tool_result"]}),
+        );
+        assert_eq!(count(&search), 2, "{}: {search}", who.0);
+        let note = l.call(
+            who,
+            "thread_search",
+            json!({"query": "NOTETEXT", "kinds": ["working_note"]}),
+        );
+        assert_eq!(count(&note), 1, "{}: {note}", who.0);
+        let overview = l.call(who, "thread_read", json!({"thread": "lane"}));
+        assert_eq!(
+            overview["child_runs"]["latest"][0]["last_tool_error"],
+            json!({"tool_name": "shell", "class": "error"}),
+            "{overview}"
+        );
+        let lead = l.call(who, "thread_read", json!({"thread": "lead"}));
+        assert!(
+            lead.to_string().contains("NOTETEXT lead working note"),
+            "{lead}"
+        );
+        assert_eq!(
+            lead["child_runs"]["latest"][0]["last_tool_error"],
+            Value::Null,
+            "a plan_update failure is not reported: {lead}"
+        );
+    }
+}
+
+#[test]
+fn a_result_whose_tool_cannot_be_named_is_hidden_like_plan_output() {
+    let l = Layers::new();
+    // The same call ID used for two different tools names neither result.
+    l.f.native_run(
+        "run-300",
+        Some("mixed"),
+        None,
+        vec![
+            assistant(vec![
+                call_use("x", "shell", json!({})),
+                call_use("x", "plan_read", json!({})),
+            ]),
+            user(vec![call_result("x", "AMBIGUOUS-RESULT-BODY", false)]),
+            assistant(vec![text("ORDINARYREPLY mixed")]),
+        ],
+    );
+    l.f.thread("mixed", Some(l.f.project.path()), "run-300", |_| {});
+    l.f.index("run-300");
+    let who = l.who("run-100", "lead");
+    let grep = l.call(
+        who,
+        "thread_grep",
+        json!({"thread": "mixed", "pattern": "AMBIGUOUS"}),
+    );
+    assert_eq!(grep["total_hits"], 0, "{grep}");
+    let search = l.call(
+        who,
+        "thread_search",
+        json!({"query": "AMBIGUOUS-RESULT-BODY"}),
+    );
+    assert_eq!(count(&search), 0, "{search}");
+    let read = l.call(
+        who,
+        "thread_read",
+        json!({"thread": "mixed", "view": "messages"}),
+    );
+    assert!(!read.to_string().contains("AMBIGUOUS"), "{read}");
+    assert!(read.to_string().contains("ORDINARYREPLY mixed"), "{read}");
+}
