@@ -10,6 +10,8 @@ use storage::{
 mod atomic_guard;
 #[path = "lane_delivery/control.rs"]
 mod control;
+#[path = "lane_delivery/legacy_notice.rs"]
+mod legacy_notice;
 #[path = "lane_delivery/recovery.rs"]
 mod recovery;
 #[path = "lane_delivery/rollback.rs"]

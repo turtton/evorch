@@ -10,6 +10,7 @@ fn chat_authority() -> RunConfig {
 }
 mod foreground;
 mod instructions;
+mod legacy_notice;
 mod nudge;
 mod recovery;
 struct Host {

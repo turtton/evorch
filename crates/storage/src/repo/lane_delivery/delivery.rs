@@ -34,19 +34,42 @@ fn page(
     } else {
         ""
     };
-    let mut statement=conn.prepare(&format!("SELECT n.payload FROM lane_notifications n WHERE n.destination_thread_id=?1 AND n.notification_id>?2 AND n.state!='obsolete' AND {LIVE_NOTICE}{settled} ORDER BY n.notification_id LIMIT 20"))?;
-    let values = statement
-        .query_map(params![destination, after], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let query = format!(
+        "SELECT n.notification_id,n.payload FROM lane_notifications n WHERE n.destination_thread_id=?1 AND n.notification_id>?2 AND n.state!='obsolete' AND {LIVE_NOTICE}{settled} ORDER BY n.notification_id LIMIT 20"
+    );
+    let mut statement = conn.prepare(&query)?;
     let mut result = Vec::new();
-    for value in values {
-        let notice: LaneNotification = parse(&value)?;
-        if json(&(&result, &notice))?.len() > LANE_DELIVERY_PAGE_BYTES - 512 {
-            break;
+    let mut cursor = after.to_owned();
+    loop {
+        let rows = statement
+            .query_map(params![destination, cursor], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(result);
+        };
+        cursor = last.clone();
+        for (notification_id, value) in rows {
+            // Read-only: a row from an older build that no longer decodes is left
+            // out instead of failing the whole listing (claims set pending ones aside).
+            let Ok(notice) = parse::<LaneNotification>(&value) else {
+                tracing::warn!(
+                    destination_thread_id = %destination,
+                    notification_id = %notification_id,
+                    "undecodable lane notification skipped in inbox page"
+                );
+                continue;
+            };
+            if json(&(&result, &notice))?.len() > LANE_DELIVERY_PAGE_BYTES - 512 {
+                return Ok(result);
+            }
+            result.push(notice);
         }
-        result.push(notice);
+        if !result.is_empty() {
+            return Ok(result);
+        }
     }
-    Ok(result)
 }
 pub(crate) fn destination(
     conn: &Connection,
@@ -165,30 +188,72 @@ pub(crate) fn claim<N: OutboxNotice>(
         ),
         [&request.destination_thread_id],
     )?;
-    let mut statement = tx.prepare(N::ELIGIBLE_QUERY)?;
-    let values = statement
-        .query_map(
-            params![request.destination_thread_id, request.allow_non_waking],
-            |r| r.get::<_, String>(0),
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    let mut notifications = Vec::new();
-    let mut extra_bytes = 0;
-    for value in values {
-        let notice: N = parse(&value)?;
-        extra_bytes += notice.presentation_reservation(&tx, &request.destination_thread_id)?;
-        // This tuple serialization charges at least the escaped reference lines
-        // (including their newlines). PR notices reserve no extra bytes.
-        if json(&(&notifications, &notice))?.len() + extra_bytes
-            > LANE_DELIVERY_PAGE_BYTES - LANE_DELIVERY_HEADER_RESERVE_BYTES
-        {
+    let mut quarantined = 0usize;
+    let mut notifications;
+    loop {
+        let mut statement = tx.prepare(N::ELIGIBLE_QUERY)?;
+        let values = statement
+            .query_map(
+                params![request.destination_thread_id, request.allow_non_waking],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        notifications = Vec::new();
+        let mut extra_bytes = 0;
+        let mut undecodable = Vec::new();
+        for (value, notification_id) in values {
+            let notice: N = match parse(&value) {
+                Ok(notice) => notice,
+                // A row written by an older build can no longer be decoded. It must
+                // not block the destination's decodable notices: set it aside below.
+                Err(StorageError::Serialization(_)) if N::QUARANTINE_UNDECODABLE => {
+                    undecodable.push(notification_id);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if !undecodable.is_empty() {
+                // The page is re-selected once the bad rows are obsolete.
+                continue;
+            }
+            extra_bytes += notice.presentation_reservation(&tx, &request.destination_thread_id)?;
+            // This tuple serialization charges at least the escaped reference lines
+            // (including their newlines). PR notices reserve no extra bytes.
+            if json(&(&notifications, &notice))?.len() + extra_bytes
+                > LANE_DELIVERY_PAGE_BYTES - LANE_DELIVERY_HEADER_RESERVE_BYTES
+            {
+                break;
+            }
+            notifications.push(notice);
+        }
+        if undecodable.is_empty() {
             break;
         }
-        notifications.push(notice);
+        // Same destination epoch/lease fence as the rest of this claim (checked
+        // above, same transaction). Only an unreceived pending row may be retired;
+        // anything else cannot be set aside, so surface a failure.
+        for notification_id in undecodable {
+            let changed = tx.execute(
+                "UPDATE lane_notifications SET state='obsolete' WHERE notification_id=?1 AND destination_thread_id=?2 AND source_kind='lane' AND state='pending' AND receipt_prompt_id IS NULL",
+                params![notification_id, request.destination_thread_id],
+            )?;
+            if changed != 1 {
+                return Err(StorageError::Serialization(format!(
+                    "undecodable lane notification {notification_id} cannot be set aside"
+                )));
+            }
+            quarantined += 1;
+            // Ids and destination only: the payload may hold stored user data.
+            tracing::warn!(
+                destination_thread_id = %request.destination_thread_id,
+                notification_id = %notification_id,
+                "undecodable lane notification set aside as obsolete"
+            );
+        }
     }
     if notifications.is_empty() {
-        if repaired != 0 {
+        if repaired != 0 || quarantined != 0 {
             tx.commit()?;
         }
         return Ok(LaneClaimResult::Empty);
@@ -391,6 +456,7 @@ pub(crate) fn receipt_ids<N: OutboxNotice>(
 /// One source per claim: the concrete notice type fixes all SQL selection and
 /// receipt identity. Destination lease, fencing, snapshot adoption and ACK are shared.
 pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
+    const QUARANTINE_UNDECODABLE: bool = false;
     const LIVE_NOTICE: &'static str;
     const ELIGIBLE_QUERY: &'static str;
     const RECEIPT_PREFIX: &'static str;
@@ -420,6 +486,7 @@ pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
     ) -> Result<(), StorageError>;
 }
 impl OutboxNotice for LaneNotification {
+    const QUARANTINE_UNDECODABLE: bool = true;
     const LIVE_NOTICE: &'static str = LIVE_NOTICE;
     const RECEIPT_PREFIX: &'static str = "lane-notification:";
     const PROVENANCE_KIND: &'static str = "lane_notification";
@@ -431,7 +498,7 @@ impl OutboxNotice for LaneNotification {
              AND (n.event_kind='answer' OR COALESCE(json_extract(l.wake_guard_json,'$.suppressed'),0)=0)
              AND (n.event_kind<>'instruction' OR i.instruction_seq=(SELECT MIN(p.instruction_seq) FROM lane_instructions p JOIN lane_notifications pn ON pn.notification_id=p.notification_id WHERE p.lane_id=n.lane_id AND pn.state='pending'))
          )
-         SELECT payload FROM eligible
+         SELECT payload,notification_id FROM eligible
          WHERE ?2 OR EXISTS(SELECT 1 FROM eligible WHERE event_kind IN ('question','ready','failed','answer','nudge','instruction'))
          ORDER BY CASE WHEN ?2 OR event_kind IN ('question','ready','failed','answer','nudge','instruction') THEN 0 ELSE 1 END,
                   seq, notification_id LIMIT 20";
