@@ -1,4 +1,5 @@
 //! Linux-only bounded syscall surface. No logging on the termination path.
+use super::state::Kind;
 use std::{
     ffi::{c_int, c_short, c_void},
     fs::{File, OpenOptions},
@@ -55,8 +56,12 @@ const O_NONBLOCK: c_int = if MIPS {
 } else {
     0x800
 };
-const DIAGNOSTIC: &[u8] = b"evorch-core: planned shutdown exceeded 10s; exiting with code 74\n";
-const _: () = assert!(DIAGNOSTIC.len() < 512); // POSIX minimum PIPE_BUF.
+const PLANNED_DIAGNOSTIC: &[u8] =
+    b"evorch-core: planned shutdown exceeded 10s; exiting with code 74\n";
+// Does not claim a cause: it is not known whether a writer, a join or a drop stalled.
+const NORMAL_DIAGNOSTIC: &[u8] = b"evorch-core: shutdown exceeded 85s; writer acknowledgements and cleanup cannot be confirmed; exiting with code 74\n";
+// POSIX minimum PIPE_BUF: one write is atomic and never partially blocks.
+const _: () = assert!(PLANNED_DIAGNOSTIC.len() < 512 && NORMAL_DIAGNOSTIC.len() < 512);
 
 pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: fcntl validates the integer and returns exclusive fd ownership.
@@ -196,19 +201,24 @@ impl Diagnostic {
         }
         Self::None
     }
-    pub(super) fn terminate(&self) -> ! {
-        // No destructor, error construction, retry, logger, heap or lock.
+    pub(super) fn terminate(&self, kind: Kind) -> ! {
+        // No destructor, error construction, retry, logger, heap or lock: the
+        // kind only selects one of two static byte strings.
         // SIGPIPE was blocked before ACK; socket additionally uses NOSIGNAL.
+        let message = match kind {
+            Kind::Normal => NORMAL_DIAGNOSTIC,
+            Kind::Planned => PLANNED_DIAGNOSTIC,
+        };
         unsafe {
             match self {
                 Self::Pipe(fd) => {
-                    write(fd.as_raw_fd(), DIAGNOSTIC.as_ptr().cast(), DIAGNOSTIC.len());
+                    write(fd.as_raw_fd(), message.as_ptr().cast(), message.len());
                 }
                 Self::Socket(fd) => {
                     send(
                         fd.as_raw_fd(),
-                        DIAGNOSTIC.as_ptr().cast(),
-                        DIAGNOSTIC.len(),
+                        message.as_ptr().cast(),
+                        message.len(),
                         MSG_DONTWAIT | MSG_NOSIGNAL,
                     );
                 }

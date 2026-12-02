@@ -23,7 +23,10 @@ change and is superseded by this summary (#883, #899, #1060, #1143, #1163,
 - **Clean stop (Linux).** `evorch core stop [--yes] [--user-config DIR]`, the
   GUI's "Stop core" and a real SIGTERM/SIGINT enter the same `CleanStop` owner.
   Natural wait is 45 s, the seal budget 75 s from acceptance; neither is an exit
-  SLA. A second request ends the natural wait only when it comes over the same
+  SLA. The whole shutdown is separately bounded by the OS watchdog's fixed
+  85 s (D-3a2-A): past it the core `_exit(74)`s and an unreturned writer
+  acknowledgement is **unknown**, never read as "not committed". A second
+  request ends the natural wait only when it comes over the same
   existing connection (or is a real signal), never from another process or a
   new connection. A GUI that asked for the stop does not reconnect or spawn a
   core until the user chooses Reconnect. An individual Stop only stops its own
@@ -531,19 +534,63 @@ events observe progress only and grant no production authority.
 ### D-3a2-A: Linux core watchdog (not the complete D-3a2 guarantee)
 
 D-3a's stage-5 drain deadline does not bound shutdown or runtime destruction.
-The independent OS watchdog adds a separate, fixed **10 seconds**, armed once
-when both this incarnation's irreversible capture and explicit SIGINT/SIGTERM
-have been observed, in either order. Cold and planned entry start ineligible;
-request acceptance or successor origin alone never qualifies. Idle exit,
-startup/listener errors, successful exec, and shutdown without capture do not
-arm it. Non-Linux retains its previous behavior and has **no watchdog guarantee**.
+The independent OS watchdog adds one absolute deadline per process. Its kind
+and its deadline are one atomic word, so the diagnostic always belongs to the
+deadline that won:
+
+| Condition | Deadline | Diagnostic |
+|---|---|---|
+| Ordinary shutdown: the first observed real SIGINT/SIGTERM, or the product starting to tear down, whichever is first | **85 s** from that moment | `shutdown exceeded 85s; writer acknowledgements and cleanup cannot be confirmed` |
+| Planned: this incarnation's irreversible capture **and** a real signal, in either order | **10 s** from the second of the two | `planned shutdown exceeded 10s` |
+| Both apply | The **earlier absolute** deadline. A later event only shortens: a capture with 2 s left in the 85 s never extends it to 10 s, and a repeated signal, accept, join or runtime drop never renews it. | that of the winner |
+
+The 85 s is the existing 75 s seal budget (which contains the 45 s natural
+wait) plus 10 s for the exit work after it. The 10 s is an allowance, not a
+measurement; a manager with a shorter stop limit still ends the process first.
+The 45/75 s budgets themselves are unchanged. The clock starts at the first
+observed signal, so a signal that arrives during a long cold boot or while a
+stop waits for an owned cancellation (below) has already used part of the 85 s
+when the stop is accepted: the budget left after acceptance is shorter, not
+renewed. Capture alone, request acceptance or successor origin alone never arm
+the 10 s.
+
+Teardown starts (and so the 85 s runs without any signal) at: an accepted
+clean stop (the exit owner is settled, outside the coordinator mutex; a refused
+stop starts nothing); the exit of the lifecycle loop for any reason (signal,
+idle, accept error, stop) before approvals or joins; a cold start failure that
+goes to web/host shutdown without a loop; and, as the last line of defence for
+every return, error or unwind, immediately before Tokio runtime destruction.
+A stop that is itself still waiting for an owned cancellation to settle
+(`clean_stop_waits_for_owner`) has not yet been accepted; with no signal that
+wait has no bound, with one the 85 s applies. Reader failure stops the core as a
+teardown without forging a signal. The watchdog never consumes the signal, so
+it does not change the clean stop's signal receipt count.
+
+Why a deadline for the whole process and not a timeout per acknowledgement: the
+writer ACK waits (`SaveResumeIntent`, Barrier and seal ACKs in `storage`) block
+a thread and, once the command is sent, an ACK that does not arrive does not
+mean the commit did not happen. Turning it into `WriterClosed` or `Unsealed`
+and continuing would report an unknown outcome as a known one, and a
+`spawn_blocking` join still keeps Tokio's runtime destruction waiting. So the
+ACK contract is unchanged and the process ends at the deadline; the next cold
+boot validates the durable evidence.
+
+Non-Linux retains its previous behavior and has **no watchdog guarantee**.
 
 Both product entries use the same outer runtime lifetime. The watchdog is
 prepared after single-threaded entry/adoption, before Tokio, and is completed
 only after runtime destruction. It observes a CLOEXEC duplicate of the existing
-signal inbox without consuming it. Both ordinary and stopped-reader consuming
-paths observe pending signals before reading; a stopped executor/reader or host
-lock cannot stop the OS watcher. Capture publication performs no fd I/O.
+signal inbox without consuming it; once the product's signal source is live
+(cold: entry; planned successor: after Ready, with the inbox handover; never
+before, so the boot guard keeps its own exit codes) the watcher itself sees a
+pending signal even while the lifecycle task is stuck. Until a signal is seen it
+waits on the control fd, the inbox and the remaining time; after that it parks
+with the remaining time as its timeout (an unconsumed signalfd stays readable,
+so it is not polled again) and `unpark` from the capture or `notify` from a
+reader hook or the clock wakes it onto a shortened deadline. Both ordinary and
+stopped-reader consuming paths observe pending signals before reading; a
+stopped executor/reader or host lock cannot stop the OS watcher. Capture
+publication performs no fd I/O.
 
 Expiry atomically wins against normal completion and calls **_exit(74)** without
 Drop. It performs no DB/owner/generation/scratch/TX mutation, logger, formatting,

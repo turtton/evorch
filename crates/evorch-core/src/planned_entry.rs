@@ -75,6 +75,9 @@ pub fn run(
             pending.confirm_ready(listener, at_ms, &inbox).await;
         backend.republish_endpoint(instance.clone(), published);
         // The watchdog no longer reads the inbox. Transfer, do not create a second one.
+        // Pre-Ready the boot guard owned every signal; from the transfer on the
+        // watchdog observes (without consuming) a pending one itself.
+        observer.watch_signals();
         let signals = OperatorSignals::from_inbox(inbox)?;
         listener.set_nonblocking(true)?;
         let listener = tokio::net::UnixListener::from_std(listener)?;

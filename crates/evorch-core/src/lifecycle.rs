@@ -137,6 +137,8 @@ impl LifecycleDriver {
     ) -> std::io::Result<()> {
         self.restart.set_shutdown_watchdog(observer.clone())?;
         observer.installed_lifecycle();
+        // Idempotent: the product entries already enabled it at their own boundary.
+        observer.watch_signals();
         self.watchdog = Some(observer);
         Ok(())
     }
@@ -463,6 +465,12 @@ impl LifecycleDriver {
                 },
             }
         };
+        // Every exit from the loop (signal, accepted stop, idle, accept error)
+        // is a teardown, before approvals, joins or any acknowledgement wait.
+        #[cfg(target_os = "linux")]
+        if let Some(observer) = &self.watchdog {
+            observer.teardown_started();
+        }
         #[cfg(target_os = "linux")]
         let cleaning = clean_stop.is_some();
         #[cfg(not(target_os = "linux"))]

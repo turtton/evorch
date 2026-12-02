@@ -67,6 +67,11 @@ fn channel(slot: &Mutex<Option<mpsc::Sender<()>>>) -> mpsc::Receiver<()> {
     *slot.lock().unwrap() = Some(tx);
     rx
 }
+/// Reports each time a clean stop starts waiting for an owned cancellation.
+#[cfg(all(target_os = "linux", feature = "bootstrap-test-support"))]
+pub(super) fn clean_stop_wait_events(core: &RestartCoordinator) -> mpsc::Receiver<()> {
+    channel(&core.0.hooks.clean_stop_waits)
+}
 fn published_since(core: &RestartCoordinator, start: usize) -> Vec<RestartPhase> {
     core.0.hooks.published.lock().unwrap()[start..].to_vec()
 }
@@ -93,7 +98,7 @@ fn observe_saves_with(
 /// before it reads the ACK, until the returned sender drops. The
 /// writer itself keeps running. For a composition whose writer requests pass
 /// through an admission that the paused writer would also block.
-fn hold_save(
+pub(super) fn hold_save(
     writer: &storage::StorageHandle,
     run: RunId,
 ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
@@ -120,7 +125,7 @@ fn pause(writer: &storage::StorageHandle) -> mpsc::Sender<()> {
 }
 /// A synchronous caller off the executor. Cancellation replays queued work,
 /// which spawns onto this runtime.
-fn caller<T: Send + 'static>(
+pub(super) fn caller<T: Send + 'static>(
     call: impl FnOnce() -> T + Send + 'static,
 ) -> std::thread::JoinHandle<T> {
     let runtime = tokio::runtime::Handle::current();

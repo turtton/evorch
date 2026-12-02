@@ -68,10 +68,10 @@ pidfds and a subreaper, never an unbounded `waitid`.
   lifecycle read) raced the stall's own event and was removed. A `Deadline::arm`
   that renews therefore PASSES this leaf. **Parent-approved substitute: this leaf
   does not reach the deadline-update path, so W4 is covered by the unit tests**
-  `restart::shutdown_watchdog_tests::deadline_is_ten_seconds_once_and_overflow_fails_closed`
-  (state.rs:13, a re-arm at 99 s must keep 10_000_000_017) and
-  `...::capture_and_signal_are_order_independent_and_duplicate_does_not_extend`
-  (:83, a duplicate signal/capture must keep 10_000_000_700). With W4 applied both
+  `restart::shutdown_watchdog_tests::deadline_is_armed_once_then_only_ever_shortened`
+  (a later or equal candidate must keep the armed deadline) and
+  `...::capture_and_signal_are_order_independent_and_a_duplicate_does_not_extend`
+  (a duplicate signal/capture must keep `PLANNED + 700`). With W4 applied both
   FAIL (the baseline runs 18/18 PASS); recorded in the PR.
 * **Other incarnation** (an exec'd successor does not inherit the capture): left
   to `planned_shutdown_watchdog_composition::product_exec` (product ELF).
@@ -109,5 +109,7 @@ consecutive passes.
 
 Applied to `lifecycle/shutdown_watchdog{,/state}.rs` and `process-guard`. Results
 are in the PR. A mutation that does not reach the path is not evidence:
-signal-only arming needs the watcher to observe the inbox before capture, so that
-mutation also removes the capture gate in `watch`.
+arming the 10 s planned deadline from a signal alone (no capture) is caught by
+`restart::shutdown_watchdog_tests` (a signal alone carries the ordinary 85 s
+deadline and the ordinary diagnostic). The watcher observes the inbox before any
+capture since the ordinary deadline exists.

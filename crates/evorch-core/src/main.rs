@@ -135,6 +135,13 @@ async fn serve(
     #[cfg(target_os = "linux")] mask: Arc<core_instance::handoff::BlockedShutdownSignals>,
 ) -> Result<(), BootstrapError> {
     // The runtime exists and the entry work that needs one thread is done.
+    // From here the watchdog itself observes a pending signal. A signal during
+    // a long boot therefore starts the 85 s shutdown budget before the stop is
+    // accepted, which only shortens what is left after acceptance.
+    #[cfg(target_os = "linux")]
+    observer.watch_signals();
+    #[cfg(target_os = "linux")]
+    let teardown = observer.clone();
     evorch_core::logging::start();
     let instance = Arc::new(Instance::acquire_default(&launch)?);
     #[cfg(target_os = "linux")]
@@ -195,6 +202,8 @@ async fn serve(
     let server = match WebServer::start(web_config, backend.clone()).await {
         Ok(s) => s,
         Err(e) => {
+            #[cfg(target_os = "linux")]
+            teardown.teardown_started();
             host.shutdown().await?;
             return Err(e.into());
         }
@@ -205,6 +214,8 @@ async fn serve(
     }) {
         Ok(l) => l,
         Err(e) => {
+            #[cfg(target_os = "linux")]
+            teardown.teardown_started();
             if let Some(s) = server {
                 s.shutdown().await?;
             }
@@ -213,6 +224,8 @@ async fn serve(
         }
     };
     if let Err(e) = backend.publish_endpoint(instance.clone()) {
+        #[cfg(target_os = "linux")]
+        teardown.teardown_started();
         if let Some(s) = server {
             s.shutdown().await?;
         }
@@ -224,6 +237,8 @@ async fn serve(
         .activate_cold_product(&CoreGraphRecovery::for_cold_product(instance.clone()))
         .await
     {
+        #[cfg(target_os = "linux")]
+        teardown.teardown_started();
         backend.close();
         if let Some(s) = server {
             s.shutdown().await?;

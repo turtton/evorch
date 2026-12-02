@@ -4,84 +4,191 @@ use std::sync::{Arc, Barrier};
 #[path = "shutdown_watchdog_sink_tests.rs"]
 mod sink_tests;
 
+const NORMAL: u64 = test_clock::NORMAL_NS;
+const PLANNED: u64 = test_clock::PLANNED_NS;
+const NORMAL_KIND: test_clock::Kind = test_clock::Kind::Normal;
+const PLANNED_KIND: test_clock::Kind = test_clock::Kind::Planned;
+
 #[test]
-fn deadline_is_ten_seconds_once_and_overflow_fails_closed() {
+fn deadline_is_armed_once_then_only_ever_shortened() {
     let state = Decision::new();
-    state.arm(17);
-    assert_eq!(state.get(), 10_000_000_017);
-    state.arm(99_000_000_000);
-    assert_eq!(state.get(), 10_000_000_017);
-    assert!(!state.expire(10_000_000_016));
-    assert!(state.expire(10_000_000_017));
-    assert!(!state.complete(0));
-    for now in [
-        u64::MAX,
-        u64::MAX - 10_000_000_000,
-        u64::MAX - 10_000_000_001,
-    ] {
-        let state = Decision::new();
-        state.arm(now);
-        assert_eq!(state.get(), 1);
-        assert!(state.expire(now));
-    }
+    assert!(state.arm(17, NORMAL_KIND));
+    assert_eq!(test_clock::parts(state.get()), (NORMAL + 17, NORMAL_KIND));
+    // A later or equal candidate never extends, whatever its kind.
+    assert!(!state.arm(99_000_000_000, NORMAL_KIND));
+    assert!(!state.arm(75_000_000_017, PLANNED_KIND));
+    assert_eq!(test_clock::parts(state.get()), (NORMAL + 17, NORMAL_KIND));
+    // An earlier one shortens it and carries its own diagnostic kind.
+    assert!(state.arm(700, PLANNED_KIND));
+    assert_eq!(
+        test_clock::parts(state.get()),
+        (PLANNED + 700, PLANNED_KIND)
+    );
+    assert!(!state.arm(0, NORMAL_KIND));
+    assert!(!state.arm(800, PLANNED_KIND));
+    assert_eq!(
+        test_clock::parts(state.get()),
+        (PLANNED + 700, PLANNED_KIND)
+    );
+    assert!(!state.expire(PLANNED + 699));
+    assert!(state.expire(PLANNED + 700));
+    // Terminal states cannot be re-armed.
+    assert!(!state.arm(0, PLANNED_KIND));
+    assert_eq!(state.get(), test_clock::EXPIRED_STATE);
 }
 #[test]
-fn completion_at_9999ms_wins_but_at_10000ms_cannot() {
-    let before = Decision::new();
-    before.arm(0);
-    assert!(before.complete(9_999_000_000));
-    assert!(!before.expire(10_000_000_000));
-    assert_eq!(before.get(), test_clock::COMPLETED_STATE);
-    let at = Decision::new();
-    at.arm(0);
-    assert!(!at.complete(10_000_000_000));
-    assert!(at.expire(10_000_000_000));
-    assert_eq!(at.get(), test_clock::EXPIRED_STATE);
+fn overflow_fails_closed_for_both_kinds() {
+    for (now, kind) in [
+        (u64::MAX, PLANNED_KIND),
+        (u64::MAX - PLANNED, PLANNED_KIND),
+        (u64::MAX - PLANNED - 1, PLANNED_KIND),
+        (u64::MAX, NORMAL_KIND),
+        (u64::MAX / 2, NORMAL_KIND),
+    ] {
+        let state = Decision::new();
+        assert!(state.arm(now, kind));
+        assert_eq!(test_clock::parts(state.get()), (1, kind));
+        assert!(state.expire(now));
+    }
+    // An overflowing later event still only shortens.
+    let state = Decision::new();
+    state.arm(0, NORMAL_KIND);
+    assert!(state.arm(u64::MAX, PLANNED_KIND));
+    assert_eq!(test_clock::parts(state.get()), (1, PLANNED_KIND));
+}
+#[test]
+fn completion_just_before_the_deadline_wins_but_at_the_deadline_cannot() {
+    for (kind, budget) in [(NORMAL_KIND, NORMAL), (PLANNED_KIND, PLANNED)] {
+        let before = Decision::new();
+        before.arm(0, kind);
+        assert!(before.complete(budget - 1_000_000));
+        assert!(!before.expire(budget));
+        assert_eq!(before.get(), test_clock::COMPLETED_STATE);
+        let at = Decision::new();
+        at.arm(0, kind);
+        assert!(!at.complete(budget));
+        assert!(at.expire(budget));
+        assert_eq!(at.get(), test_clock::EXPIRED_STATE);
+    }
 }
 #[test]
 fn terminal_cas_race_has_exactly_one_winner() {
     let state = Arc::new(Decision::new());
-    state.arm(0);
+    state.arm(0, PLANNED_KIND);
     let start = Arc::new(Barrier::new(3));
     let a = state.clone();
     let ba = start.clone();
     let complete = std::thread::spawn(move || {
         ba.wait();
-        a.complete(9_999_000_000)
+        a.complete(PLANNED - 1_000_000)
     });
     let b = state.clone();
     let bb = start.clone();
     let expire = std::thread::spawn(move || {
         bb.wait();
-        b.expire(10_000_000_000)
+        b.expire(PLANNED)
     });
     start.wait();
     assert_ne!(complete.join().unwrap(), expire.join().unwrap());
     assert!([test_clock::COMPLETED_STATE, test_clock::EXPIRED_STATE].contains(&state.get()));
 }
 #[test]
-fn capture_and_signal_are_order_independent_and_duplicate_does_not_extend() {
+fn signal_alone_arms_the_ordinary_budget_and_capture_alone_arms_nothing() {
+    let clock = TestClock::default();
+    let observer = clock.observer();
+    observer.capture_started();
+    clock.advance_to(100_000_000_000, &observer);
+    assert_eq!(test_clock::deadline(&observer), test_clock::DORMANT_STATE);
+    let clock = TestClock::default();
+    let observer = clock.observer();
+    clock.advance_to(5, &observer);
+    test_clock::signal(&observer);
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (NORMAL + 5, NORMAL_KIND)
+    );
+}
+#[test]
+fn teardown_arms_the_ordinary_budget_without_a_signal_and_never_extends_or_forges() {
+    let clock = TestClock::default();
+    let observer = clock.observer();
+    clock.advance_to(7, &observer);
+    observer.teardown_started();
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (NORMAL + 7, NORMAL_KIND)
+    );
+    clock.advance_to(900, &observer);
+    observer.teardown_started();
+    test_clock::signal(&observer);
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (NORMAL + 7, NORMAL_KIND),
+        "a repeat or a later signal never renews the ordinary budget"
+    );
+    // The teardown was not a signal: capture still waits for a real one.
+    observer.capture_started();
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (PLANNED + 900, PLANNED_KIND),
+        "the real signal that followed, with the capture, shortens it"
+    );
+    let clock = TestClock::default();
+    let observer = clock.observer();
+    observer.teardown_started();
+    observer.capture_started();
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (NORMAL, NORMAL_KIND),
+        "teardown plus capture is not a signal: no planned deadline"
+    );
+}
+#[test]
+fn capture_and_signal_are_order_independent_and_a_duplicate_does_not_extend() {
     for signal_first in [false, true] {
         let clock = TestClock::default();
         let observer = clock.observer();
         if signal_first {
             test_clock::signal(&observer);
+            assert_eq!(
+                test_clock::parts(test_clock::deadline(&observer)),
+                (NORMAL, NORMAL_KIND)
+            );
         } else {
             observer.capture_started();
+            assert_eq!(test_clock::deadline(&observer), test_clock::DORMANT_STATE);
         }
-        assert_eq!(test_clock::deadline(&observer), test_clock::DORMANT_STATE);
         clock.advance_to(700, &observer);
         if signal_first {
             observer.capture_started();
         } else {
             test_clock::signal(&observer);
         }
-        assert_eq!(test_clock::deadline(&observer), 10_000_000_700);
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (PLANNED + 700, PLANNED_KIND)
+        );
         clock.advance_to(900, &observer);
         test_clock::signal(&observer);
         observer.capture_started();
-        assert_eq!(test_clock::deadline(&observer), 10_000_000_700);
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (PLANNED + 700, PLANNED_KIND)
+        );
     }
+}
+#[test]
+fn a_late_capture_never_extends_a_shorter_remaining_ordinary_budget() {
+    let clock = TestClock::default();
+    let observer = clock.observer();
+    test_clock::signal(&observer);
+    clock.advance_to(NORMAL - 2_000_000_000, &observer);
+    observer.capture_started();
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (NORMAL, NORMAL_KIND),
+        "2 s remain: the planned 10 s must not push the deadline out"
+    );
 }
 #[test]
 fn simultaneous_observation_cannot_lose_both_bits() {
@@ -103,7 +210,10 @@ fn simultaneous_observation_cannot_lose_both_bits() {
     start.wait();
     capture.join().unwrap();
     signal.join().unwrap();
-    assert_eq!(test_clock::deadline(&observer), 10_000_000_000);
+    assert_eq!(
+        test_clock::parts(test_clock::deadline(&observer)),
+        (PLANNED, PLANNED_KIND)
+    );
 }
 #[test]
 fn before_capture_completion_wakes_parked_thread_and_reports_missing_wiring() {
@@ -132,23 +242,32 @@ fn runtime_unwind_still_completes_and_joins_after_drop() {
 }
 #[test]
 fn runtime_drop_unit_child_is_killed_only_by_os_watchdog() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "restart::shutdown_watchdog_tests::runtime_drop_unit_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("TOKIO_WORKER_THREADS", "2")
-        .output()
-        .unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(74),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("planned shutdown exceeded 10s"));
+    // `planned`: capture + signal. `bare`: no signal and no capture at all;
+    // only the product's teardown (here the outer lifetime) starts the clock.
+    for (case, text, absent) in [
+        (
+            "planned",
+            "planned shutdown exceeded 10s",
+            "shutdown exceeded 85s",
+        ),
+        ("bare", "shutdown exceeded 85s", "planned shutdown"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "restart::shutdown_watchdog_tests::runtime_drop_unit_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("EVORCH_WATCHDOG_UNIT_CASE", case)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(74), "{case}: {stderr}");
+        assert!(stderr.contains(text), "{case}: {stderr}");
+        assert!(!stderr.contains(absent), "{case}: {stderr}");
+    }
 }
 #[test]
 #[ignore = "subprocess-only unit: deliberately terminates with _exit(74)"]
@@ -160,6 +279,7 @@ fn runtime_drop_unit_child() {
         }
     }
     let clock = TestClock::default();
+    let bare = std::env::var("EVORCH_WATCHDOG_UNIT_CASE").is_ok_and(|case| case == "bare");
     let controlled = clock.clone();
     let (drop_entered, drop_seen) = std::sync::mpsc::channel();
     let (worker_entered, worker_seen) = std::sync::mpsc::channel();
@@ -178,13 +298,21 @@ fn runtime_drop_unit_child() {
             });
             task_seen.recv().unwrap();
             worker_seen.recv().unwrap();
-            observer.capture_started();
-            test_clock::signal(&observer);
-            assert_eq!(test_clock::deadline(&observer), 10_000_000_000);
+            let due = if bare {
+                NORMAL
+            } else {
+                observer.capture_started();
+                test_clock::signal(&observer);
+                assert_eq!(
+                    test_clock::parts(test_clock::deadline(&observer)),
+                    (PLANNED, PLANNED_KIND)
+                );
+                PLANNED
+            };
             std::thread::spawn(move || {
                 let _keep_worker_blocked = release;
                 drop_seen.recv().unwrap();
-                controlled.advance_to(10_000_000_000, &observer);
+                controlled.advance_to(due, &observer);
                 // Keep the worker blocked until process exit, including after advance.
                 loop {
                     std::thread::park();
@@ -259,10 +387,16 @@ fn real_inbox_hook_child() {
             .unwrap();
         assert!(!signals.is_empty());
         assert!(!probe.is_pending().unwrap());
-        assert_eq!(test_clock::deadline(&observer), test_clock::DORMANT_STATE);
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (NORMAL, NORMAL_KIND)
+        );
         clock.advance_to(700, &observer);
         observer.capture_started();
-        assert_eq!(test_clock::deadline(&observer), 10_000_000_700);
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (PLANNED + 700, PLANNED_KIND)
+        );
         return;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -290,12 +424,21 @@ fn real_inbox_hook_child() {
         assert!(!probe.is_pending().unwrap());
     }
     if signal_first {
-        assert_eq!(test_clock::deadline(&observer), test_clock::DORMANT_STATE);
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (NORMAL, NORMAL_KIND)
+        );
         clock.advance_to(700, &observer);
         observer.capture_started();
-        assert_eq!(test_clock::deadline(&observer), 10_000_000_700);
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (PLANNED + 700, PLANNED_KIND)
+        );
     } else {
-        assert_eq!(test_clock::deadline(&observer), 10_000_000_000);
+        assert_eq!(
+            test_clock::parts(test_clock::deadline(&observer)),
+            (PLANNED, PLANNED_KIND)
+        );
     }
 }
 
@@ -320,25 +463,173 @@ fn completed_outer_lifetime_joins_before_late_clock_and_never_expires() {
     clock.advance_to(10_000_000_000, &observer);
     assert_eq!(test_clock::deadline(&observer), test_clock::COMPLETED_STATE);
 }
-#[test]
-fn one_observation_alone_never_arms_even_after_ten_seconds() {
-    for capture in [false, true] {
-        let clock = TestClock::default();
-        clock
-            .run((), |(), _, observer| {
-                test_clock::wire(&observer);
-                if capture {
-                    observer.capture_started();
-                } else {
-                    test_clock::signal(&observer);
-                }
-                clock.advance_to(100_000_000_000, &observer);
-                assert_eq!(test_clock::deadline(&observer), test_clock::DORMANT_STATE);
-                Ok(())
-            })
-            .unwrap_or_else(|failure| panic!("setup: {}", failure.error))
-            .unwrap();
+fn next_wait(
+    probes: &std::sync::mpsc::Receiver<test_clock::WaitProbe>,
+    accept: impl Fn(&test_clock::WaitProbe) -> bool,
+) -> test_clock::WaitProbe {
+    // A blocking receive of the watcher's own report: no polling, no timeout.
+    loop {
+        let wait = probes.recv().expect("the watcher is alive");
+        if accept(&wait) {
+            return wait;
+        }
     }
+}
+#[test]
+fn one_observation_alone_matches_its_contract_over_virtual_time() {
+    let clock = TestClock::default();
+    clock
+        .run((), |(), _, observer| {
+            test_clock::wire(&observer);
+            observer.capture_started();
+            clock.advance_to(100_000_000_000, &observer);
+            assert_eq!(test_clock::deadline(&observer), test_clock::DORMANT_STATE);
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("setup: {}", failure.error))
+        .unwrap();
+    // A signal alone no longer dies at the planned 10 s: only the ordinary
+    // budget runs, and finishing inside it completes normally.
+    let clock = TestClock::default();
+    let mut saved = None;
+    clock
+        .run((), |(), _, observer| {
+            test_clock::wire(&observer);
+            test_clock::signal(&observer);
+            clock.advance_to(PLANNED + 1, &observer);
+            clock.advance_to(NORMAL - 1_000_000, &observer);
+            assert_eq!(
+                test_clock::parts(test_clock::deadline(&observer)),
+                (NORMAL, NORMAL_KIND)
+            );
+            saved = Some(observer);
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("setup: {}", failure.error))
+        .unwrap();
+    assert_eq!(
+        test_clock::deadline(&saved.unwrap()),
+        test_clock::COMPLETED_STATE
+    );
+}
+#[test]
+fn real_clock_wait_after_a_signal_alone_is_bounded_and_ignores_the_inbox() {
+    let (sender, probes) = test_clock::probe();
+    test_clock::run_real_clock(sender, (), |(), _, observer| {
+        test_clock::wire(&observer);
+        test_clock::signal(&observer);
+        let wait = next_wait(&probes, |wait| wait.deadline.is_some());
+        assert_eq!(wait.deadline.map(|(_, kind)| kind), Some(NORMAL_KIND));
+        assert!(!wait.inbox, "an unconsumed signal must not be polled again");
+        assert!(
+            0 < wait.timeout_ms && wait.timeout_ms <= 85_000,
+            "{}",
+            wait.timeout_ms
+        );
+        Ok(())
+    })
+    .unwrap_or_else(|failure| panic!("setup: {}", failure.error))
+    .unwrap();
+}
+#[test]
+fn real_clock_wait_after_a_teardown_alone_is_bounded_and_watches_the_inbox() {
+    let (sender, probes) = test_clock::probe();
+    test_clock::run_real_clock(sender, (), |(), _, observer| {
+        test_clock::wire(&observer);
+        observer.watch_signals();
+        observer.teardown_started();
+        let wait = next_wait(&probes, |wait| wait.deadline.is_some());
+        assert_eq!(wait.deadline.map(|(_, kind)| kind), Some(NORMAL_KIND));
+        assert!(wait.inbox, "a signal after the teardown must still be seen");
+        assert!(
+            0 < wait.timeout_ms && wait.timeout_ms <= 85_000,
+            "{}",
+            wait.timeout_ms
+        );
+        Ok(())
+    })
+    .unwrap_or_else(|failure| panic!("setup: {}", failure.error))
+    .unwrap();
+}
+#[test]
+fn a_capture_after_a_signal_the_watcher_saw_moves_its_wait_to_the_planned_deadline() {
+    use std::io::Write;
+    let (sender, probes) = test_clock::probe();
+    let clock = TestClock::with_probe(sender);
+    let (inbox, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    clock
+        .run_with_peer((), inbox, |(), _, observer| {
+            test_clock::wire(&observer);
+            observer.watch_signals();
+            clock.advance_to(1_000_000_000, &observer);
+            // Readable inbox: the watcher itself observes it; nobody else does.
+            peer.write_all(&[1]).unwrap();
+            let first = next_wait(&probes, |wait| wait.deadline.is_some());
+            assert_eq!(
+                first,
+                test_clock::WaitProbe {
+                    inbox: false,
+                    deadline: Some((1_000_000_000 + NORMAL, NORMAL_KIND)),
+                    timeout_ms: -1,
+                }
+            );
+            // No clock move and no notify: only the capture's own unpark.
+            observer.capture_started();
+            let second = next_wait(&probes, |wait| {
+                wait.deadline.is_some_and(|(_, kind)| kind == PLANNED_KIND)
+            });
+            assert_eq!(
+                second.deadline,
+                Some((1_000_000_000 + PLANNED, PLANNED_KIND))
+            );
+            assert!(!second.inbox);
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("setup: {}", failure.error))
+        .unwrap();
+}
+#[test]
+fn watcher_observes_a_real_sigterm_itself_while_the_reader_is_stopped_and_expires() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "restart::shutdown_watchdog_tests::watcher_real_sigterm_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("EVORCH_MASKED_TEST_CHILD", "1")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(74), "{stderr}");
+    assert!(stderr.contains("shutdown exceeded 85s"), "{stderr}");
+    assert!(!stderr.contains("planned shutdown"), "{stderr}");
+}
+#[test]
+#[ignore = "subprocess-only: real SIGTERM, then deliberately terminates with _exit(74)"]
+fn watcher_real_sigterm_child() {
+    let mask = crate::signal_test_entry::mask();
+    let inbox = mask.inbox().unwrap();
+    let (sender, probes) = test_clock::probe();
+    let clock = TestClock::with_probe(sender);
+    let controlled = clock.clone();
+    let _: std::io::Result<()> = clock
+        .run_with_inbox((), inbox, |(), _, _inbox, observer| {
+            // The reader never runs: this inbox is held, unread, by this closure.
+            observer.watch_signals();
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+                .unwrap();
+            let wait = next_wait(&probes, |wait| wait.deadline.is_some());
+            assert_eq!(wait.deadline, Some((NORMAL, NORMAL_KIND)));
+            assert!(!wait.inbox);
+            controlled.advance_to(NORMAL, &observer);
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap_or_else(|failure| panic!("setup: {}", failure.error));
+    panic!("expiry returned");
 }
 #[test]
 fn closed_synthetic_fd_is_hup_not_a_shutdown_observation() {

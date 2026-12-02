@@ -69,7 +69,12 @@ impl Drop for Reap {
         let _ = self.0.wait();
     }
 }
-fn child(case: &str, stderr: Stdio) -> Reap {
+/// Both diagnostics ride the same sink: (kind, its fixed text).
+const KINDS: [(&str, &str); 2] = [
+    ("planned", "planned shutdown exceeded 10s"),
+    ("normal", "shutdown exceeded 85s"),
+];
+fn child(kind: &str, case: &str, stderr: Stdio) -> Reap {
     Reap(
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -80,6 +85,7 @@ fn child(case: &str, stderr: Stdio) -> Reap {
             ])
             .env("EVORCH_MASKED_TEST_CHILD", "1")
             .env("EVORCH_WATCHDOG_SINK", case)
+            .env("EVORCH_WATCHDOG_KIND", kind)
             .env("TOKIO_WORKER_THREADS", "2")
             .stdout(Stdio::null())
             .stderr(stderr)
@@ -92,65 +98,78 @@ fn expired(child: &mut Reap) {
 }
 #[test]
 fn diagnostic_pipe_full_and_disconnected_never_block_or_change_stderr_flags() {
-    for case in ["pipe", "full", "disconnected"] {
-        let (reader, mut writer) = io::pipe().unwrap();
-        if case == "full" {
-            fill(&mut writer);
-        }
-        let before = flags(&writer);
-        let mut reader = if case == "disconnected" {
-            drop(reader);
-            None
-        } else {
-            Some(reader)
-        };
-        let mut process = child(case, writer.try_clone().unwrap().into());
-        expired(&mut process);
-        assert_eq!(flags(&writer), before, "{case} changed original OFD flags");
-        drop(writer);
-        if let Some(reader) = &mut reader {
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).unwrap();
-            let diagnostic =
-                String::from_utf8_lossy(&bytes).contains("planned shutdown exceeded 10s");
-            assert_eq!(diagnostic, case == "pipe");
+    for (kind, text) in KINDS {
+        for case in ["pipe", "full", "disconnected"] {
+            let (reader, mut writer) = io::pipe().unwrap();
+            if case == "full" {
+                fill(&mut writer);
+            }
+            let before = flags(&writer);
+            let mut reader = if case == "disconnected" {
+                drop(reader);
+                None
+            } else {
+                Some(reader)
+            };
+            let mut process = child(kind, case, writer.try_clone().unwrap().into());
+            expired(&mut process);
+            assert_eq!(
+                flags(&writer),
+                before,
+                "{kind}/{case} changed original OFD flags"
+            );
+            drop(writer);
+            if let Some(reader) = &mut reader {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).unwrap();
+                let diagnostic = String::from_utf8_lossy(&bytes).contains(text);
+                assert_eq!(diagnostic, case == "pipe", "{kind}/{case}");
+            }
         }
     }
 }
 #[test]
 fn diagnostic_socket_full_and_disconnected_never_block_or_sigpipe() {
-    for case in ["socket", "full", "disconnected"] {
-        let (reader, mut writer) = UnixStream::pair().unwrap();
-        if case == "full" {
-            fill(&mut writer);
-        }
-        let before = flags(&writer);
-        let mut reader = if case == "disconnected" {
-            drop(reader);
-            None
-        } else {
-            Some(reader)
-        };
-        let stderr: std::os::fd::OwnedFd = writer.try_clone().unwrap().into();
-        let mut process = child(case, stderr.into());
-        expired(&mut process);
-        assert_eq!(flags(&writer), before);
-        drop(writer);
-        if let Some(reader) = &mut reader {
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&bytes).contains("planned shutdown exceeded 10s"),
-                case == "socket"
-            );
+    for (kind, text) in KINDS {
+        for case in ["socket", "full", "disconnected"] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            if case == "full" {
+                fill(&mut writer);
+            }
+            let before = flags(&writer);
+            let mut reader = if case == "disconnected" {
+                drop(reader);
+                None
+            } else {
+                Some(reader)
+            };
+            let stderr: std::os::fd::OwnedFd = writer.try_clone().unwrap().into();
+            let mut process = child(kind, case, stderr.into());
+            expired(&mut process);
+            assert_eq!(flags(&writer), before);
+            drop(writer);
+            if let Some(reader) = &mut reader {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&bytes).contains(text),
+                    case == "socket",
+                    "{kind}/{case}"
+                );
+            }
         }
     }
 }
 #[test]
 fn diagnostic_omits_regular_tty_and_closed_stderr() {
+    for (kind, _) in KINDS {
+        omits_regular_tty_and_closed_stderr(kind);
+    }
+}
+fn omits_regular_tty_and_closed_stderr(kind: &str) {
     let file = tempfile::tempfile().unwrap();
     let before = flags(&file);
-    let mut process = child("file", file.try_clone().unwrap().into());
+    let mut process = child(kind, "file", file.try_clone().unwrap().into());
     expired(&mut process);
     assert_eq!(file.metadata().unwrap().len(), 0);
     assert_eq!(flags(&file), before);
@@ -166,7 +185,7 @@ fn diagnostic_omits_regular_tty_and_closed_stderr() {
         .unwrap();
     let slave = OpenOptions::new().write(true).open(name).unwrap();
     let before = flags(&slave);
-    let mut process = child("tty", slave.try_clone().unwrap().into());
+    let mut process = child(kind, "tty", slave.try_clone().unwrap().into());
     expired(&mut process);
     assert_eq!(flags(&slave), before);
     nonblock(&master, true);
@@ -175,7 +194,7 @@ fn diagnostic_omits_regular_tty_and_closed_stderr() {
         io::ErrorKind::WouldBlock
     );
     drop(slave);
-    let mut process = child("closed", Stdio::null());
+    let mut process = child(kind, "closed", Stdio::null());
     expired(&mut process);
 }
 #[test]
@@ -187,14 +206,20 @@ fn sink_child() {
     if std::env::var("EVORCH_WATCHDOG_SINK").unwrap() == "closed" {
         assert_eq!(unsafe { close(2) }, 0);
     }
+    let kind = std::env::var("EVORCH_WATCHDOG_KIND").unwrap();
     let clock = TestClock::default();
     let controlled = clock.clone();
     let _: io::Result<()> = clock
         .run_with_inbox((), inbox, |(), _, _inbox, observer| {
-            observer.capture_started();
+            let due = if kind == "planned" {
+                observer.capture_started();
+                test_clock::PLANNED_NS
+            } else {
+                test_clock::NORMAL_NS
+            };
             test_clock::signal(&observer);
-            assert_eq!(test_clock::deadline(&observer), 10_000_000_000);
-            controlled.advance_to(10_000_000_000, &observer);
+            assert_eq!(test_clock::parts(test_clock::deadline(&observer)).0, due);
+            controlled.advance_to(due, &observer);
             loop {
                 std::thread::park();
             }
