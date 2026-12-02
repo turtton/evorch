@@ -346,7 +346,7 @@ impl AgentRuntime {
             let row = db.resume_intent(id)?;
             let revision = db
                 .snapshot_bundle(id)
-                .map_err(crate::restore::provenance::storage_error)?
+                .map_err(storage::StorageError::from)?
                 .map(|bundle| bundle.snapshot_revision);
             Ok((row, revision))
         });

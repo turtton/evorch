@@ -6,7 +6,20 @@ use storage::{
     Database, RunContextRecord, RunLedgerEntry, StorageConfig, StorageError, StorageHandle,
 };
 
+use crate::run::ParseRunIdError;
 use crate::{Role, RunId};
+
+/// Why [`RunStore::open`] failed. Each cause keeps its concrete type as `source()`, so a
+/// database failure and a stored run ID that is not valid stay distinguishable.
+#[derive(Debug, thiserror::Error)]
+pub enum RunStoreOpenError {
+    /// The database could not be opened or read.
+    #[error("run store storage failed: {0}")]
+    Storage(#[from] StorageError),
+    /// The database holds a run ID this build cannot parse.
+    #[error("a persisted run ID is invalid: {0}")]
+    InvalidPersistedRunId(#[source] ParseRunIdError),
+}
 
 pub struct RunStore {
     pub(crate) db_path: std::path::PathBuf,
@@ -302,13 +315,13 @@ impl RunStore {
     ///
     /// # Errors
     /// DB を開けない場合に storage のエラーを返す。
-    pub fn open(config: &StorageConfig, handle: StorageHandle) -> Result<Self, StorageError> {
+    pub fn open(config: &StorageConfig, handle: StorageHandle) -> Result<Self, RunStoreOpenError> {
         let database = Database::open(config)?;
         let mut latest_run_id = None;
         for id in database.persisted_run_ids()? {
             let id = id
                 .parse::<RunId>()
-                .map_err(|error| StorageError::Serialization(error.to_string()))?;
+                .map_err(RunStoreOpenError::InvalidPersistedRunId)?;
             latest_run_id = latest_run_id.max(Some(id));
         }
         // Invalid/old members are not executable; do not let one corrupt
@@ -352,7 +365,7 @@ impl RunStore {
             .lock()
             .map_err(|error| StorageError::Io(error.to_string()))?
             .snapshot_bundle(&run_id.to_string())
-            .map_err(crate::restore::provenance::storage_error)
+            .map_err(storage::StorageError::from)
     }
 
     pub(crate) fn restore_parent(
@@ -789,5 +802,57 @@ mod review_tests {
             .map(|request| request.attachments[0].body.clone())
             .collect();
         assert_eq!(bodies, ["first", "second", "first"]);
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn open_reports_a_stored_run_id_that_does_not_parse_with_its_concrete_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            db_path: dir.path().join("invalid-run-id.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let valid = crate::run_ids::RunIds::default().next().to_string();
+        storage
+            .handle()
+            .record_review_evidence(&[evidence_row(&valid, "not-a-run-id", "host_chat", "text")])
+            .unwrap();
+        let error = RunStore::open(&config, storage.handle())
+            .err()
+            .expect("an unparseable stored run ID must fail the open");
+        let RunStoreOpenError::InvalidPersistedRunId(parse) = &error else {
+            panic!("expected InvalidPersistedRunId, got {error:?}");
+        };
+        assert_eq!(parse, &"not-a-run-id".parse::<RunId>().unwrap_err());
+        let source = error.source().expect("the parse error is the source");
+        assert!(source.downcast_ref::<ParseRunIdError>().is_some());
+        assert!(
+            !matches!(error, RunStoreOpenError::Storage(_)),
+            "a bad stored ID is not a database failure"
+        );
+    }
+
+    #[test]
+    fn open_keeps_a_database_failure_as_the_storage_error_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            db_path: dir.path().join("kept.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        std::fs::remove_file(&config.db_path).unwrap();
+        std::fs::create_dir(&config.db_path).unwrap();
+        let error = RunStore::open(&config, storage.handle())
+            .err()
+            .expect("a directory in place of the database must fail the open");
+        assert!(matches!(error, RunStoreOpenError::Storage(_)), "{error:?}");
+        let source = error.source().expect("the storage error is the source");
+        assert!(source.downcast_ref::<StorageError>().is_some());
     }
 }

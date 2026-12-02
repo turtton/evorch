@@ -187,3 +187,60 @@ fn restore_preserves_the_unknown_reason_and_never_upgrades_after_append() {
         }
     );
 }
+
+#[test]
+fn a_lost_cas_is_stale_mutation_and_is_reported_as_replaced_not_as_a_validation_failure() {
+    use storage::thread_index::SnapshotApiError as E;
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("cas.db"),
+        ..Default::default()
+    };
+    let store = storage::Storage::open(config.clone()).unwrap();
+    let messages = [message(Role::User, "hello")];
+    let write = ConversationProvenance::default()
+        .write(record("run-1", &messages, "[]"), 0)
+        .unwrap();
+    let receipt = store.handle().save_snapshot_bundle(&write).unwrap();
+    let reader = storage::Database::open(&config).unwrap();
+    let before = reader.snapshot_bundle("run-1").unwrap().unwrap();
+    let stale = ConversationProvenance::from_bundle(&before)
+        .write(
+            record("run-1", &messages, "[]"),
+            receipt.snapshot_revision + 1,
+        )
+        .unwrap();
+    let error = store.handle().save_snapshot_bundle(&stale).unwrap_err();
+    assert_eq!(error, E::RevisionConflict);
+    assert_eq!(
+        storage::StorageError::from(E::RevisionConflict),
+        storage::StorageError::StaleMutation
+    );
+    let reason = save_failure_reason(&error);
+    assert!(reason.contains("replaced by a newer save"), "{reason}");
+    assert_eq!(
+        save_failure_reason(E::Storage(storage::StorageError::StaleMutation)),
+        reason
+    );
+    assert_eq!(reader.snapshot_bundle("run-1").unwrap().unwrap(), before);
+}
+
+#[test]
+fn a_rejected_snapshot_is_reported_by_its_cause_not_by_a_debug_dump() {
+    use storage::thread_index::{ExtractionError, SnapshotApiError as E};
+    assert_eq!(
+        save_failure_reason(E::InvalidSnapshot),
+        "run context snapshot is not valid JSON"
+    );
+    assert_eq!(
+        save_failure_reason(E::CommitDeclined),
+        "snapshot commit was declined"
+    );
+    let reason = save_failure_reason(E::InvalidProvenance(ExtractionError::NoteRunMismatch));
+    assert!(reason.contains("NoteRunMismatch"), "{reason}");
+    assert!(!reason.contains("InvalidProvenance"), "{reason}");
+    assert_eq!(
+        save_failure_reason(E::Storage(storage::StorageError::WriterClosed)),
+        storage::StorageError::WriterClosed.to_string()
+    );
+}

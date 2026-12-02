@@ -925,7 +925,7 @@ impl AgentRuntime {
                 Err(error) => {
                     return Err(Self::review_error(
                         run_id,
-                        crate::restore::provenance::storage_error(error),
+                        storage::StorageError::from(error),
                     ));
                 }
             };
