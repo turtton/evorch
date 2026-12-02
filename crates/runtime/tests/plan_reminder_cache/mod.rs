@@ -354,3 +354,41 @@ async fn a_given_reminder_is_neither_lost_nor_repeated_by_a_restore_or_a_compact
     h.runtime.cancel(run).unwrap();
     h.runtime.wait(run).await.unwrap();
 }
+
+/// Through the tools, each start makes the delegated run's own leaf, so the plan is not empty
+/// after the first: two starts never produce the empty-plan reminder.
+#[tokio::test]
+async fn two_delegations_through_the_tools_leave_a_plan_that_is_not_empty_and_no_reminder() {
+    let delegate = |id: &str, prompt: &str| {
+        ScriptedResponse::tool_call(
+            id,
+            MODEL,
+            0,
+            id,
+            "delegate",
+            [json!({"target":{"role":"worker"},"prompt":prompt}).to_string()],
+        )
+    };
+    let script = vec![
+        delegate("first", "First change"),
+        text_response("First done"),
+        delegate("second", "Second change"),
+        text_response("Second done"),
+        text_response("All done"),
+    ];
+    let mut h = harness(script, 1_000_000);
+    let (_config, _db) = store(&mut h);
+    let run = conversation(&h, Role::Orchestrator, "plan-reminder-delegates");
+    let _ = through_phase(&mut h.receiver, run, AgentRunPhase::Done).await;
+    let requests = chat_requests(&h);
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|request| {
+        !request.to_string().contains(STALLED)
+            && !request.to_string().contains("Two assignments started")
+    }));
+    let plan = h
+        .runtime
+        .conversation_plan_summary("plan-reminder-delegates")
+        .unwrap();
+    assert_eq!(plan.progress.node_count, 2);
+}
