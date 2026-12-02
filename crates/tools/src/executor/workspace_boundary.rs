@@ -1,8 +1,13 @@
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use sandbox::pinned::TargetSelection;
 use sandbox::{BoundaryRegion, PathAccess, SandboxBoundary};
 
 use super::ToolExecutor;
+use crate::file_scope::{
+    AuthorizedFileTargets, FileScope, open_pass_through_selected, open_selected,
+};
 use crate::tools::file_access::{JUSTIFICATION, SANDBOX_ACCESS};
 use crate::tools::shell_escalation::FileAccessRequest;
 use crate::{Permissions, ToolError, ToolExecutionContext, ToolResult};
@@ -117,15 +122,7 @@ impl ToolExecutor {
                 detail: "output artifact is outside the tool output store".into(),
             });
         }
-        let directory = root.join(".benchmark-tool-output");
-        if !existing_ancestor_is_inside(&directory, root)? {
-            return Err(ToolError::InvalidArgs {
-                detail: "trial output directory escapes the workspace".into(),
-            });
-        }
-        std::fs::create_dir_all(&directory).map_err(io_error)?;
-        let destination = directory.join(format!("{}.log", uuid::Uuid::new_v4()));
-        std::fs::copy(source, &destination).map_err(io_error)?;
+        let destination = publish_artifact(&shared, &source, root)?;
         let path = destination.to_string_lossy().into_owned();
         result.content = result.content.replace(&original, &path);
         if let Some(artifact) = result
@@ -154,38 +151,62 @@ impl ToolExecutor {
     /// Runs before the tool, so a denial never reads or returns file content.
     /// Only the path boundary is lifted here; role capabilities and the
     /// approval policy are enforced independently of this check.
+    ///
+    /// On success the returned scope names, for every path the call touches,
+    /// the region root and names the tool has to open (see [`FileScope`]).
     pub(super) async fn enforce_file_boundary(
         &self,
         ctx: &ToolExecutionContext,
         name: &str,
         args: &serde_json::Value,
-    ) -> Result<(), ToolError> {
+    ) -> Result<FileScope, ToolError> {
         let deny = |reason: String| ToolError::ExecutionDenied {
             tool_name: name.into(),
             reason,
             guidance: None,
         };
         if name == "browser_upload_file" {
-            return self.enforce_upload_boundary(args).map_err(deny);
+            return self
+                .enforce_upload_boundary(args)
+                .map(|()| FileScope::Unrestricted)
+                .map_err(deny);
         }
         if !is_file_tool(name) {
-            return Ok(());
+            return Ok(FileScope::Unrestricted);
         }
         let unsandboxed =
             args.get(SANDBOX_ACCESS).and_then(serde_json::Value::as_str) == Some("unsandboxed");
-        if self
+        let workspace = self
             .workspace_boundary
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-        {
-            return if unsandboxed {
-                Err(deny(
+            .clone();
+        if let Some(root) = workspace {
+            if unsandboxed {
+                return Err(deny(
                     "benchmark file tools cannot leave the recorded workspace".into(),
-                ))
-            } else {
-                Ok(())
-            };
+                ));
+            }
+            let targets = self.file_boundary_targets(name, args).map_err(deny)?;
+            // The inputs were checked against the recorded root. From here on the
+            // root stays that very path: it is not resolved a second time, so a
+            // link put in its place now cannot choose another workspace.
+            crate::file_scope::before_selection();
+            let mut bound = Vec::new();
+            for (path, _, entry, location) in
+                resolve_targets(targets).map_err(|path| deny(unresolvable_denial(&path)))?
+            {
+                let selection =
+                    TargetSelection::select_within(&root, PathAccess::ReadWrite, &location)
+                        .ok_or_else(|| {
+                            deny(
+                                "benchmark tool access must stay inside the recorded workspace"
+                                    .into(),
+                            )
+                        })?;
+                bound.push((path, entry, selection));
+            }
+            return Ok(FileScope::Bounded(AuthorizedFileTargets::new(bound)));
         }
         let Some(regions) = self
             .file_boundary
@@ -194,19 +215,21 @@ impl ToolExecutor {
             .clone()
             .map(|boundary| boundary.regions())
         else {
-            return Ok(());
+            return Ok(FileScope::Unrestricted);
         };
         let targets = self.file_boundary_targets(name, args).map_err(deny)?;
         let write = targets.iter().any(|(_, write, _)| *write);
+        // An unresolvable path never reaches a reviewer: the approval could not
+        // be bound to a location that does not exist yet as one.
+        let resolved = resolve_targets(targets).map_err(|path| deny(unresolvable_denial(&path)))?;
         let mut outside = Vec::new();
         let mut violation = None;
-        for (path, write, entry) in targets {
-            let location = if entry {
-                canonical_entry_location(&path)
-            } else {
-                canonical_location(&path)
-            };
-            let placement = place(&regions, location.as_deref());
+        let mut bound = Vec::with_capacity(resolved.len());
+        for (path, write, entry, location) in resolved {
+            let selection = TargetSelection::select(&regions, &location)
+                .ok_or_else(|| deny(unresolvable_denial(&path)))?;
+            let placement = selection.access();
+            bound.push((path, entry, selection));
             let allowed = match placement {
                 Some(PathAccess::ReadWrite) => true,
                 Some(PathAccess::ReadOnly) => !write,
@@ -215,18 +238,17 @@ impl ToolExecutor {
             if allowed {
                 continue;
             }
-            let target = location.unwrap_or(path);
             if violation.is_none() {
-                violation = Some((target.clone(), placement.is_some()));
+                violation = Some((location.clone(), placement.is_some()));
             }
-            if !outside.contains(&target) {
-                outside.push(target);
+            if !outside.contains(&location) {
+                outside.push(location);
             }
         }
         // unsandboxed only lifts the path boundary, so a call that stays
         // inside it has nothing to review and runs as if isolated.
         let Some((path, read_only)) = violation else {
-            return Ok(());
+            return Ok(FileScope::Bounded(AuthorizedFileTargets::new(bound)));
         };
         if !unsandboxed {
             return Err(deny(boundary_denial(
@@ -264,7 +286,9 @@ impl ToolExecutor {
         let decision = gate.decide_file_access(ctx, &request).await;
         use crate::tools::shell_escalation::EscalationDecision;
         match decision {
-            EscalationDecision::Approve => Ok(()),
+            EscalationDecision::Approve => {
+                Ok(FileScope::Bounded(AuthorizedFileTargets::new(bound)))
+            }
             EscalationDecision::Shutdown(shutdown) => Err(shutdown.into()),
             decision @ (EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. }) => {
                 let (reason, guidance) = decision.denial().expect("denial");
@@ -462,6 +486,78 @@ fn canonical_entry_location(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(canonical_location(path.parent()?)?.join(path.file_name()?))
+}
+
+/// Copies the stored output at `source` (inside `shared`) into the trial's
+/// `.benchmark-tool-output` directory below `root`, and returns the copy's path.
+///
+/// Both ends are opened from their region roots without following a link, so a
+/// name replaced after the checks cannot make the copy read or write elsewhere.
+/// A partial copy is removed; the caller changes nothing it reports until this
+/// has returned.
+fn publish_artifact(shared: &Path, source: &Path, root: &Path) -> Result<PathBuf, ToolError> {
+    use sandbox::pinned::{
+        TargetKind, create_child_file, open_or_create_child_directory, remove_child_file,
+    };
+
+    const DIRECTORY: &str = ".benchmark-tool-output";
+    // Both roots are already canonical here (the store was just resolved, the
+    // workspace was recorded), and neither is resolved again.
+    let not_below = || ToolError::InvalidArgs {
+        detail: "output artifact location is not below its root".into(),
+    };
+    let from = TargetSelection::select_within(shared, PathAccess::ReadOnly, source)
+        .ok_or_else(not_below)?;
+    let input = open_selected(&from).map_err(io_error)?;
+    if input.kind() != TargetKind::File {
+        return Err(ToolError::InvalidArgs {
+            detail: "output artifact is not a regular file".into(),
+        });
+    }
+    let mut input = input.into_file();
+    let into =
+        TargetSelection::select_within(root, PathAccess::ReadWrite, root).ok_or_else(not_below)?;
+    let workspace = open_pass_through_selected(&into).map_err(io_error)?;
+    let directory =
+        open_or_create_child_directory(&workspace, OsStr::new(DIRECTORY)).map_err(io_error)?;
+    let name = format!("{}.log", uuid::Uuid::new_v4());
+    let permissions = input.metadata().map_err(io_error)?.permissions();
+    let mut output =
+        create_child_file(&directory, OsStr::new(&name), &permissions).map_err(io_error)?;
+    if let Err(error) = std::io::copy(&mut input, &mut output) {
+        let _ = remove_child_file(&directory, OsStr::new(&name));
+        return Err(io_error(error));
+    }
+    Ok(root.join(DIRECTORY).join(name))
+}
+
+/// Resolves every target to its canonical location, or names the first that
+/// cannot be placed safely.
+fn resolve_targets(
+    targets: Vec<(PathBuf, bool, bool)>,
+) -> Result<Vec<(PathBuf, bool, bool, PathBuf)>, PathBuf> {
+    targets
+        .into_iter()
+        .map(|(path, write, entry)| {
+            let location = if entry {
+                canonical_entry_location(&path)
+            } else {
+                canonical_location(&path)
+            };
+            match location {
+                Some(location) => Ok((path, write, entry, location)),
+                None => Err(path),
+            }
+        })
+        .collect()
+}
+
+/// Why no review is offered for a path: there is no safe place to bind it to.
+fn unresolvable_denial(path: &Path) -> String {
+    format!(
+        "{} is outside the sandbox boundary: it cannot be resolved to one safe location (it is relative, contains `..`, is a dangling symlink, or has an ancestor that does not resolve), so the file to access cannot be fixed and no review can be requested for it. Nothing was changed or read. Specify the path again with every symlink already resolved: an absolute path without `..` to an existing file, or to a new file inside an existing directory. If the location is needed repeatedly, ask the user to register it as an allowed directory of the project.",
+        path.display()
+    )
 }
 
 /// Like bwrap, the last mounted region covering a path decides its access.
@@ -679,6 +775,7 @@ mod allowed_identity_compatibility_tests {
         std::fs::create_dir(&allowed).unwrap();
         std::fs::create_dir(&other).unwrap();
         let regions = vec![BoundaryRegion {
+            identity: None,
             path: allowed.clone(),
             access: PathAccess::ReadWrite,
         }];

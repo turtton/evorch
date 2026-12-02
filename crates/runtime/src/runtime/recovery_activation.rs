@@ -332,7 +332,7 @@ impl AgentRuntime {
                             storage::StorageError::Io("missing recovery intent".into())
                         })?,
                         db.snapshot_bundle(&member.run_id)
-                            .map_err(crate::restore::provenance::storage_error)?,
+                            .map_err(storage::StorageError::from)?,
                     ))
                 })
                 .map_err(error)?;

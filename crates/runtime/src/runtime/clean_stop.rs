@@ -208,7 +208,7 @@ impl AgentRuntime {
                         Ok((
                             db.resume_intent(&id)?,
                             db.snapshot_bundle(&id)
-                                .map_err(crate::restore::provenance::storage_error)?,
+                                .map_err(storage::StorageError::from)?,
                         ))
                     })
                     .map_err(clean_error)?;

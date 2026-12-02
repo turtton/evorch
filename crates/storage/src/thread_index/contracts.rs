@@ -288,6 +288,75 @@ pub trait SnapshotCommitGate: Send + Sync {
     fn permit_commit(&self) -> bool;
 }
 
+impl std::fmt::Display for SnapshotApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The cause is reachable through `source()`; it is not repeated here.
+            Self::Storage(_) => formatter.write_str("snapshot storage operation failed"),
+            Self::RevisionConflict => formatter.write_str("snapshot revision conflict"),
+            Self::InvalidSnapshot => formatter.write_str("run context snapshot is not valid JSON"),
+            Self::InvalidProvenance(error) => {
+                write!(formatter, "invalid snapshot provenance: {error}")
+            }
+            Self::CommitDeclined => formatter.write_str("snapshot commit was declined"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotApiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::InvalidProvenance(error) => Some(error),
+            Self::RevisionConflict | Self::InvalidSnapshot | Self::CommitDeclined => None,
+        }
+    }
+}
+
+/// A snapshot the storage layer refused to commit although the database worked:
+/// [`SnapshotApiError::InvalidSnapshot`], [`SnapshotApiError::InvalidProvenance`] or a
+/// commit gate's [`SnapshotApiError::CommitDeclined`] (which was a `Serialization`
+/// error before, and keeps that classification).
+///
+/// The refusal is boxed because [`SnapshotApiError`] itself holds a [`StorageError`].
+/// The only way to build one is `StorageError::from(SnapshotApiError)`, which never
+/// wraps a storage failure or a revision conflict: those keep their own
+/// [`StorageError`] variants, so a database or locking failure cannot be mistaken for
+/// bad data.
+#[derive(Debug, PartialEq)]
+pub struct SnapshotRejection(Box<SnapshotApiError>);
+
+impl SnapshotRejection {
+    /// The refusal as the snapshot API reported it. Never `Storage` or `RevisionConflict`.
+    pub fn cause(&self) -> &SnapshotApiError {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SnapshotRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// The single conversion from the snapshot API's error to the storage error. A
+/// storage failure is returned as it is, a lost compare-and-swap is
+/// [`StorageError::StaleMutation`], and only a rejected snapshot becomes
+/// [`StorageError::SnapshotValidation`], which keeps the cause.
+impl From<SnapshotApiError> for StorageError {
+    fn from(error: SnapshotApiError) -> Self {
+        match error {
+            SnapshotApiError::Storage(error) => error,
+            SnapshotApiError::RevisionConflict => Self::StaleMutation,
+            rejected @ (SnapshotApiError::InvalidSnapshot
+            | SnapshotApiError::InvalidProvenance(_)
+            | SnapshotApiError::CommitDeclined) => {
+                Self::SnapshotValidation(SnapshotRejection(Box::new(rejected)))
+            }
+        }
+    }
+}
+
 impl From<StorageError> for SnapshotApiError {
     fn from(error: StorageError) -> Self {
         Self::Storage(error)

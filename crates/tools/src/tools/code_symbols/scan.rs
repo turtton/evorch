@@ -5,12 +5,14 @@
 //! followed. Files are opened non-blocking and checked on the open descriptor,
 //! so a FIFO that replaced a file cannot stall the scan.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, Dir, FileType};
+use sandbox::pinned;
 
 /// Directory names never entered, besides every entry starting with a dot.
 const SKIPPED_DIRECTORY: &str = "target";
@@ -20,24 +22,6 @@ pub(super) enum Listing {
     Files(Vec<String>),
     /// More than the allowed number of entries; no candidate set was fixed.
     TooManyEntries,
-}
-
-pub(super) fn open_root_directory(path: &Path) -> io::Result<OwnedFd> {
-    Ok(rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
-        Mode::empty(),
-    )?)
-}
-
-/// Opens an explicitly named file. The caller named it, and the executor
-/// already placed its referent inside the run's boundary.
-pub(super) fn open_named_file(path: &Path) -> io::Result<File> {
-    Ok(File::from(rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?))
 }
 
 /// Lists the `.rs` files below `root` in a fixed order.
@@ -113,23 +97,13 @@ pub(super) fn open_listed_file(root: &OwnedFd, relative: &str) -> io::Result<Fil
         Some((directory, name)) => (open_directory(root, directory)?, name),
         None => (root.try_clone()?, relative),
     };
-    Ok(File::from(rustix::fs::openat(
-        &directory,
-        name,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?))
+    pinned::open_child_file(&directory, OsStr::new(name))
 }
 
 fn open_directory(root: &OwnedFd, relative: &str) -> io::Result<OwnedFd> {
     let mut current = root.try_clone()?;
     for component in relative.split('/').filter(|part| !part.is_empty()) {
-        current = rustix::fs::openat(
-            current.as_fd(),
-            component,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?;
+        current = pinned::open_child_directory(&current, OsStr::new(component))?;
     }
     Ok(current)
 }

@@ -334,6 +334,15 @@ pub struct Window {
     pub actor: tokio::task::JoinHandle<()>,
 }
 
+/// What a conversation's card holds of its page (see [`Window::card_outcome`]).
+pub enum CardOutcome {
+    /// Not taken yet, or being made.
+    Waiting,
+    Picture,
+    /// Given up, for this reason.
+    Gone(String),
+}
+
 /// Where a window connects: a core's identity and socket, and the conversation it shows.
 #[derive(Clone)]
 pub struct Connect {
@@ -738,6 +747,43 @@ impl Window {
     /// How many page pictures the conversation's cards hold (taken once, before any Open).
     pub fn card_pictures(&self) -> usize {
         self.shared.lock().unwrap().cache.card_snapshots.pictures()
+    }
+
+    /// What the card of `artifact` holds now: the picture, a verdict that none will come, or
+    /// neither yet. The board keeps a failure for the conversation (the card is not asked for
+    /// again), so `Gone` is final.
+    pub fn card_outcome(&self, artifact: &ArtifactRef) -> CardOutcome {
+        use gui::core_client::card_snapshots::CardView;
+        let board = self.shared.lock().unwrap().cache.card_snapshots.handle();
+        match board.view(&self.harness.ctx, artifact) {
+            CardView::NotTaken | CardView::Making => CardOutcome::Waiting,
+            CardView::Picture(_) => CardOutcome::Picture,
+            CardView::Failed => CardOutcome::Gone(
+                "Failed: the card's picture could not be made (the window's log says why)"
+                    .to_owned(),
+            ),
+            CardView::Unavailable => CardOutcome::Gone(
+                "Unavailable: no picture can be made here (no renderer, or the renderer was lost)"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Waits for the card of `artifact` to get its picture, as every change of the shared
+    /// client is seen, and ends with the reason when the card has instead been given up (it is
+    /// never asked for again, so no later change brings a picture).
+    pub async fn card_picture(&mut self, artifact: &ArtifactRef) -> Result<(), String> {
+        let mut outcome = CardOutcome::Waiting;
+        self.until(|window| {
+            outcome = window.card_outcome(artifact);
+            !matches!(outcome, CardOutcome::Waiting)
+        })
+        .await;
+        match outcome {
+            CardOutcome::Picture => Ok(()),
+            CardOutcome::Gone(reason) => Err(reason),
+            CardOutcome::Waiting => unreachable!("the wait ends on a verdict"),
+        }
     }
 
     /// How many previews of the Browser pane have a picture on screen.

@@ -10,7 +10,7 @@ pub fn upsert(
 ) -> Result<crate::RunContextReceipt, StorageError> {
     crate::repo::thread_index::stage_legacy_snapshot(conn, record)
         .map(|(_, receipt)| receipt)
-        .map_err(crate::repo::thread_index::into_storage_error)
+        .map_err(StorageError::from)
 }
 
 /// A snapshot after credential redaction, serialized exactly as it is stored.

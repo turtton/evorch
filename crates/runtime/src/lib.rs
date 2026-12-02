@@ -139,7 +139,7 @@ pub use run::{
     AgentInspection, AgentSummary, ParseRunIdError, PromptOrigin, ReviewBasis, RunConfig,
     RunContextUsage, RunId, RunPurpose, WaitingObservation, WorkspaceInspection,
 };
-pub use run_store::RunStore;
+pub use run_store::{RunStore, RunStoreOpenError};
 pub use runtime::{
     AgentRuntime, AnswerOutcome, AnswerQuestionError, ChatResumeObservation,
     ColdComponentRejection, ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority,

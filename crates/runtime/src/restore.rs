@@ -885,7 +885,7 @@ fn write_snapshot_gated(
                 .handle
                 .save_snapshot_bundle_with_host_inputs(&write, &host_write),
         }
-        .map_err(provenance::storage_error)?
+        .map_err(storage::StorageError::from)?
     };
     // The transaction that committed our revision also computed the receipt
     // from the redacted bytes it wrote; a concurrent replacement would have
