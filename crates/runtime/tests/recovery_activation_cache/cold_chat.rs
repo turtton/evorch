@@ -346,7 +346,7 @@ async fn clean_stop_cold_boot_rejects_a_removal_the_role_grant_does_not_explain(
 }
 
 async fn check_cold_investigator(role: Role, wire: Wire, predecessor: Predecessor) {
-    use investigator_catalog::{COMMON, definition_name, names, tools_of};
+    use investigator_catalog::{COMMON, definition_name, names, tool_result_sent, tools_of};
     let h = harness_with_wire(
         wire,
         vec![
@@ -587,16 +587,4 @@ async fn check_cold_investigator(role: Role, wire: Wire, predecessor: Predecesso
     assert_eq!(usage[3].1, usage[2].0);
     assert_eq!(h.mock.remaining_scripts(), 0);
     assert_eq!(db.recovery_claims().unwrap().len(), 1);
-}
-
-pub(super) fn tool_result_sent(wire: Wire, request: &Value) -> bool {
-    let history = if matches!(wire, Wire::ChatCompletions) {
-        "messages"
-    } else {
-        "input"
-    };
-    request[history].as_array().unwrap().iter().any(|item| {
-        (item["role"] == "tool" && item["tool_call_id"] == "call-0")
-            || (item["type"] == "function_call_output" && item["call_id"] == "call-0")
-    })
 }

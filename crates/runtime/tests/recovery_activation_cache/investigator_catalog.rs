@@ -666,7 +666,7 @@ async fn planned(role: Role, wire: Wire, case: Planned) {
     // appends to the new prefix, and the tool list changes exactly once.
     wait_liveness::assert_tools_only_boundary(wire, false, &requests[1..], 1);
     assert!(
-        cold_chat::tool_result_sent(wire, &requests[boundary]),
+        tool_result_sent(wire, &requests[boundary]),
         "the sent ToolResult survives the boundary"
     );
     assert_eq!(
@@ -687,4 +687,16 @@ async fn planned(role: Role, wire: Wire, case: Planned) {
     );
     assert_eq!(usage[3].1, usage[2].0);
     assert_eq!(h.mock.remaining_scripts(), 0);
+}
+
+pub(super) fn tool_result_sent(wire: Wire, request: &Value) -> bool {
+    let history = if matches!(wire, Wire::ChatCompletions) {
+        "messages"
+    } else {
+        "input"
+    };
+    request[history].as_array().unwrap().iter().any(|item| {
+        (item["role"] == "tool" && item["tool_call_id"] == "call-0")
+            || (item["type"] == "function_call_output" && item["call_id"] == "call-0")
+    })
 }
