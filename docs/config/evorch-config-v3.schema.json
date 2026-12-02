@@ -963,7 +963,7 @@
       "additionalProperties": false
     },
     "CooldownConfig": {
-      "description": "失敗後のクールダウン期間 (ADR 0030)。\n\nRetry-After などプロバイダが期間を示した場合はそちらを優先する。認証エラーは\n期間を持たず、runtime の再構成 (設定の再読み込み) まで続く。",
+      "description": "失敗後のクールダウン期間 (ADR 0030)。\n\nRetry-After などプロバイダが期間を示した場合はそちらを優先する。一般の認証エラーは\nこの設定によらず、固定 60 秒プロファイル全体を止める。",
       "type": "object",
       "properties": {
         "quota_secs": {

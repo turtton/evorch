@@ -97,7 +97,7 @@ impl RoutedModel {
                             &route.profile,
                             &route.model_id,
                             std::time::Duration::from_secs(60),
-                            std::time::Instant::now(),
+                            tokio::time::Instant::now().into_std(),
                         );
                     }
                     // Unlike chat, the image packet explicitly includes unsupported endpoints.
