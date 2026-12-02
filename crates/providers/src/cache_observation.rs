@@ -279,7 +279,7 @@ impl CacheMarks {
     pub fn role_chain(destination: Option<String>) -> Self {
         Self {
             role_chain: true,
-            role_chain_destination: destination,
+            role_chain_destination: destination.filter(|member| !member.is_empty()),
             ..Self::default()
         }
     }
@@ -477,9 +477,11 @@ impl AgentCacheObservation {
     /// includes every attribute the router distinguishes members by).
     #[must_use]
     pub fn for_member(&self, member: impl Into<Arc<str>>) -> Self {
+        let member: Arc<str> = member.into();
         Self {
             inner: Arc::clone(&self.inner),
-            member: Some(member.into()),
+            // An empty identity identifies nothing: it is no member at all.
+            member: (!member.is_empty()).then_some(member),
         }
     }
 
@@ -542,6 +544,9 @@ impl AgentCacheObservation {
             && !inner.unusable_restore
             && last.protocol == attempt.protocol
             && last.same_member(&attempt)
+            // A re-send that cannot be tied to the member of the recorded request (or goes to
+            // another) is classified on its own: it never inherits that request's boundary.
+            && last.member.as_deref() == attempt.member
             && last.input == *stored
         {
             let repeated = diagnosis.clone();
@@ -579,12 +584,15 @@ fn classify(
     use CacheBoundary as B;
     use CacheIncomparableReason as R;
     let mut incomparable = BTreeSet::new();
-    // A role-chain mark explains a request only when it leaves the member the previous one
-    // went to and arrives at the member the switch was prepared for.
+    // A role-chain mark explains a request only when all three are established: the switch
+    // was prepared for a known member, the request goes to that very member, and it left the
+    // member the previous request went to. A missing identity on either side proves nothing.
     let reaches_destination = marks
         .role_chain_destination
         .as_deref()
-        .is_none_or(|destination| attempt.member.is_none_or(|member| member == destination));
+        .filter(|destination| !destination.is_empty())
+        .zip(attempt.member.filter(|member| !member.is_empty()))
+        .is_some_and(|(destination, member)| destination == member);
     let role_chain_applies = marks.role_chain
         && reaches_destination
         && previous.is_some_and(|last| !last.same_member(attempt));

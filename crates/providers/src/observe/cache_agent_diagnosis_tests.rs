@@ -237,42 +237,139 @@ fn a_restart_or_a_reconnect_with_unchanged_tools_is_stable_and_the_same_process_
     assert_eq!(diagnosis.unexplained, [C::Tools]);
 }
 
-#[test]
-fn a_role_chain_switch_explains_everything_but_the_affinity_key() {
-    let handle = warmed();
-    handle.commit(&CacheMarks::role_chain(None));
+const MEMBER_A: &str = r#"{"profile":"prof","model":"m1"}"#;
+const MEMBER_B: &str = r#"{"profile":"prof","model":"m2"}"#;
+const MEMBER_C: &str = r#"{"profile":"prof","model":"m3"}"#;
+
+fn send_as(
+    handle: &AgentCacheObservation,
+    member: Option<&str>,
+    wire: &Wire,
+) -> CacheInputDiagnosis {
+    let handle = member.map_or_else(|| handle.clone(), |member| handle.for_member(member));
+    send_to(&handle, CHAT, wire.model, &wire.json())
+}
+
+fn warmed_on(member: &str) -> AgentCacheObservation {
+    let handle = handle();
+    send_as(&handle, Some(member), &Wire::new());
+    handle
+}
+
+fn switched_wire() -> Wire {
     let mut wire = Wire::new();
     wire.model = "m2";
     wire.system = "other preset";
     wire.tools = vec!["edit"];
     wire.history = vec!["summary"];
-    let mut attempt = observer(
-        Some(&handle),
-        RequestPurpose::Agent,
-        CHAT,
-        "m2",
-        &wire.json(),
-    );
-    attempt.emit_started();
-    let diagnosis = attempt.cache_input_diagnosis.clone().unwrap();
+    wire
+}
+
+#[test]
+fn a_role_chain_switch_explains_everything_but_the_affinity_key() {
+    let handle = warmed_on(MEMBER_A);
+    handle.commit(&CacheMarks::role_chain(Some(MEMBER_B.into())));
+    let diagnosis = send_as(&handle, Some(MEMBER_B), &switched_wire());
     assert_eq!(diagnosis.outcome, O::Expected);
     assert_eq!(diagnosis.boundaries, [B::RoleChain]);
 
-    let handle = warmed();
-    handle.commit(&CacheMarks::role_chain(None));
+    let handle = warmed_on(MEMBER_A);
+    handle.commit(&CacheMarks::role_chain(Some(MEMBER_B.into())));
+    let mut wire = switched_wire();
     wire.key = "key-2";
-    let mut attempt = observer(
-        Some(&handle),
-        RequestPurpose::Agent,
-        CHAT,
-        "m2",
-        &wire.json(),
-    );
-    attempt.emit_started();
-    let diagnosis = attempt.cache_input_diagnosis.clone().unwrap();
+    let diagnosis = send_as(&handle, Some(MEMBER_B), &wire);
     assert_eq!(diagnosis.outcome, O::Unexpected);
     assert_eq!(diagnosis.unexplained, [C::AffinityKey]);
     assert_eq!(diagnosis.boundaries, [B::RoleChain]);
+}
+
+// Given: a warm run on member A and a switch to B prepared, the request itself going to a
+// model that differs (so the move is plain to see)
+// Then: only "prepared for B, sent to B, left A" is a role-chain boundary; a missing or empty
+// identity on either side, or another destination, is silent and claims no boundary
+#[test]
+fn a_role_chain_boundary_needs_both_identities_and_that_they_agree() {
+    let cases: [(Option<&str>, Option<&str>, bool); 8] = [
+        (Some(MEMBER_B), Some(MEMBER_B), true),
+        (Some(MEMBER_B), Some(MEMBER_C), false),
+        (None, Some(MEMBER_B), false),
+        (Some(MEMBER_B), None, false),
+        (None, None, false),
+        (Some(""), Some(""), false),
+        (Some(""), Some(MEMBER_B), false),
+        (Some(MEMBER_B), Some(""), false),
+    ];
+    for (prepared, sent_to, boundary) in cases {
+        let handle = warmed_on(MEMBER_A);
+        handle.commit(&CacheMarks::role_chain(prepared.map(str::to_owned)));
+        let diagnosis = send_as(&handle, sent_to, &switched_wire());
+        if boundary {
+            assert_eq!(diagnosis.outcome, O::Expected, "{diagnosis:?}");
+            assert_eq!(diagnosis.boundaries, [B::RoleChain]);
+        } else {
+            let case = format!("prepared {prepared:?}, sent to {sent_to:?}: {diagnosis:?}");
+            assert_eq!(diagnosis.outcome, O::Incomparable, "{case}");
+            assert_eq!(
+                diagnosis.incomparable,
+                [R::ModelSwitchWithoutMemberChange],
+                "{case}"
+            );
+            assert!(diagnosis.boundaries.is_empty(), "{case}");
+            assert!(diagnosis.unexplained.is_empty(), "{case}");
+            assert!(diagnosis.notice().is_none(), "{case}");
+        }
+    }
+}
+
+// Given: a switch to B that was proved and sent
+// When: the same wire is sent again
+// Then: a re-send to B repeats the verdict; one that cannot be tied to B, or goes to the
+// member it came from, is classified on its own and never inherits the boundary
+#[test]
+fn a_re_send_inherits_the_role_chain_boundary_only_when_it_is_provably_to_the_same_member() {
+    let proved = || {
+        let handle = warmed_on(MEMBER_A);
+        handle.commit(&CacheMarks::role_chain(Some(MEMBER_B.into())));
+        let first = send_as(&handle, Some(MEMBER_B), &switched_wire());
+        assert_eq!(first.boundaries, [B::RoleChain]);
+        handle
+    };
+    let again = send_as(&proved(), Some(MEMBER_B), &switched_wire());
+    assert_eq!(again.outcome, O::Expected);
+    assert_eq!(again.boundaries, [B::RoleChain]);
+    for unproven in [None, Some(MEMBER_C), Some("")] {
+        let other = send_as(&proved(), unproven, &switched_wire());
+        assert!(other.boundaries.is_empty(), "{unproven:?}: {other:?}");
+        assert_eq!(other.outcome, O::Stable, "{unproven:?}: {other:?}");
+    }
+}
+
+// Given: a complete snapshot saved after the switch was prepared and before its first request
+// Then: the run restored from it still explains that request; the same snapshot without the
+// prepared destination does not
+#[test]
+fn a_restored_role_chain_evidence_needs_its_destination() {
+    let restored = |marks: &CacheMarks| {
+        let source = warmed_on(MEMBER_A);
+        let saved = serde_json::to_string(&source.snapshot_with(marks)).unwrap();
+        let snapshot: CacheObservationSnapshot = serde_json::from_str(&saved).unwrap();
+        AgentCacheObservation::restore(Some(&snapshot), "run", "boot-1", false)
+    };
+    let diagnosis = send_as(
+        &restored(&CacheMarks::role_chain(Some(MEMBER_B.into()))),
+        Some(MEMBER_B),
+        &switched_wire(),
+    );
+    assert_eq!(diagnosis.outcome, O::Expected, "{diagnosis:?}");
+    assert_eq!(diagnosis.boundaries, [B::RoleChain]);
+    let diagnosis = send_as(
+        &restored(&CacheMarks::role_chain(None)),
+        Some(MEMBER_B),
+        &switched_wire(),
+    );
+    assert_eq!(diagnosis.outcome, O::Incomparable);
+    assert_eq!(diagnosis.incomparable, [R::ModelSwitchWithoutMemberChange]);
+    assert!(diagnosis.boundaries.is_empty());
 }
 
 // Given: two members of one profile and model that differ only in an attribute the router
