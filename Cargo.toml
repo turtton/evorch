@@ -61,6 +61,8 @@ xxhash-rust = { version = "0.8", default-features = false, features = ["xxh64"] 
 similar = "2"
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = "3"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
 thiserror = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio = { version = "1", features = ["sync"] }

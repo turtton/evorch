@@ -94,7 +94,7 @@ pub(crate) fn bind_destination(
         .checked_add(1)
         .ok_or(StorageError::OutOfRange("destination epoch"))?;
     if action == LaneDestinationAction::ExplicitUserResume {
-        resolve_recovery_destination(&tx, thread)?;
+        resolve_recovery_destination_keeping_chat_resume(&tx, thread)?;
     }
     tx.commit()?;
     Ok(epoch)

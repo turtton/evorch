@@ -78,3 +78,11 @@ Role を personality ではなく capability boundary とする。
 - あわせて Reviewer の `plan-review` カテゴリを実装前の設計・計画レビュー（design and plan review）に拡張し、承認時は合意済み設計制約の一覧を返す。
 
 > [ADR 0046](0046-development-roles-and-review-rounds.md) により一部改訂: Planner は自 run の scratch に限り計画・試作の書込みと実行ができ、計画改訂ごとの別 context 審査要件は緩和する一方、実装者と最終 Reviewer は分離する。
+
+## 2026-12-02 確定: 読み取り専用のコード探索ツール `code_symbols` を追加する（PR #1255）
+
+- 標準ツール `code_symbols` を追加する。Rust のみ対応し、`.rs` ファイルの宣言一覧（outline）と、ファイルまたはディレクトリ内の宣言名の完全一致検索を、`read` で確認できるパスと行範囲で返す。本文・参照解決・呼び出し関係・関連ファイルの順位付けは行わない。出現箇所の検索は `grep`、原文は `read` が担う。
+- `Permissions::read_only()` の探索ツールで、`grep` と同じ 8 role に許可する: Orchestrator / Explorer / Worker / Reviewer / WebResearcher / Planner / Advisor / Evaluator。`read` のみの MultimodalLooker には許可しない。
+- 目的別の Reviewer のうち `ThreadGoalReview` / `LaneVerification` は `grep` と同様に許可する。`LessonExtract` / `LessonReview` の専用ツール集合は拡張しない。
+- ファイル境界は `read` / `grep` と同じ扱い（ADR 0033）。`sandbox_access` / `justification` を持ち、benchmark では workspace 固定とする。宣言一覧は本文を読んだ証拠ではないため `FileAccess::Read` を発行しない。`run_js` からは呼べない。
+- role と approval policy は緩めない。標準 catalog に 1 件増えるため、ツール定義の追加は cache の 1 要求限りの tools-only 境界として扱う（AGENTS.md の cache correctness gate）。

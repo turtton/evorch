@@ -22,7 +22,7 @@ use crate::sanitize::{escape_control_markers, escape_control_markers_in_value};
 use crate::schema;
 use crate::tool::{BuiltinTool, Permissions, Tool, ToolExecutionMode};
 use crate::tools::{
-    ApplyPatch, Edit, GitDiff, Grep, Read, RunJs, Shell, WebFetch, WebSearch, Write,
+    ApplyPatch, CodeSymbols, Edit, GitDiff, Grep, Read, RunJs, Shell, WebFetch, WebSearch, Write,
 };
 
 #[cfg(test)]
@@ -245,6 +245,7 @@ impl ToolExecutor {
             TypeId::of::<Write>(),
             TypeId::of::<ApplyPatch>(),
             TypeId::of::<Grep>(),
+            TypeId::of::<CodeSymbols>(),
             TypeId::of::<Shell>(),
             TypeId::of::<GitDiff>(),
             TypeId::of::<WebFetch>(),
@@ -388,12 +389,13 @@ impl ToolExecutor {
             None => shell,
         };
         let [edit, write, apply_patch] = executor.post_edit_tools();
-        let standard: [Arc<dyn Tool>; 8] = [
+        let standard: [Arc<dyn Tool>; 9] = [
             Arc::new(Read),
             edit,
             write,
             apply_patch,
             Arc::new(Grep::default()),
+            Arc::new(CodeSymbols::default()),
             Arc::new(shell),
             Arc::new(GitDiff::new(sandbox)),
             Arc::new(RunJs::new()),
@@ -527,7 +529,7 @@ impl ToolExecutor {
             return args;
         };
         let keys: &[&str] = match name {
-            "read" | "write" | "edit" | "grep" => &["path"],
+            "read" | "write" | "edit" | "grep" | "code_symbols" => &["path"],
             "shell" | "git_diff" => &["cwd"],
             _ => &[],
         };
@@ -535,7 +537,9 @@ impl ToolExecutor {
             for key in keys {
                 if let Some(path) = object.get(*key).and_then(serde_json::Value::as_str) {
                     let path = std::path::Path::new(path);
-                    if path.is_relative() {
+                    // Joining "" would turn an empty path into the workspace root.
+                    let empty_search_root = name == "code_symbols" && path.as_os_str().is_empty();
+                    if path.is_relative() && !empty_search_root {
                         object.insert(
                             (*key).into(),
                             root.join(path).to_string_lossy().into_owned().into(),

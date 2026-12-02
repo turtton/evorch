@@ -6,27 +6,38 @@ fn additional_roles_have_least_privilege_capabilities() {
     let cases = [
         (
             "WebResearcher",
-            ["read", "grep", "web_search", "web_fetch", "run_js"]
-                .into_iter()
-                .chain(agents::BROWSER_TOOLS)
-                .collect::<Vec<_>>(),
+            [
+                "read",
+                "grep",
+                "code_symbols",
+                "web_search",
+                "web_fetch",
+                "run_js",
+            ]
+            .into_iter()
+            .chain(agents::BROWSER_TOOLS)
+            .collect::<Vec<_>>(),
         ),
         (
             "Planner",
             vec![
                 "read",
                 "grep",
+                "code_symbols",
                 "git_diff",
                 "skill_load",
                 "web_fetch",
                 "run_js",
             ],
         ),
-        ("Advisor", vec!["read", "grep", "git_diff", "run_js"]),
+        (
+            "Advisor",
+            vec!["read", "grep", "code_symbols", "git_diff", "run_js"],
+        ),
         ("MultimodalLooker", vec!["read"]),
         (
             "Evaluator",
-            ["read", "grep"]
+            ["read", "grep", "code_symbols"]
                 .into_iter()
                 .chain(agents::EVALUATOR_TOOLS)
                 .collect::<Vec<_>>(),

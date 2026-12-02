@@ -652,7 +652,10 @@ pub(crate) fn append_report_in_transaction(
     // immediately after this source commit, before scheduling its outbox.
     let recovery_diagnostic = input.status == event_bus::LaneStatus::Failed
         && input.producer == event_bus::LaneReportProducer::Harness
-        && input.reason_code.as_deref() == Some("restore_failed");
+        && matches!(
+            input.reason_code.as_deref(),
+            Some("restore_failed" | crate::lane_delivery::CHAT_RESUME_REQUIRED)
+        );
     // Repairing a restore source is NOT a wake-guard reset signal. The diagnostic
     // Report must not manufacture terminal work progress for its outgoing guard.
     if !recovery_diagnostic

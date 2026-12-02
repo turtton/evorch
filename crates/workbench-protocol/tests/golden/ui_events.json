@@ -27,8 +27,22 @@
   "conversation/composing_changed": {
     "payload": {
       "payload": {
+        "preview": {
+          "reasoning": {
+            "text": "Checking the plan"
+          },
+          "text": "Working on it…",
+          "tools": [
+            {
+              "arguments_tail": "{\"command\":\"ls",
+              "call_id": "call-1",
+              "index": 1,
+              "name": "shell",
+              "received_bytes": "42"
+            }
+          ]
+        },
         "run": "run-1",
-        "text": "Working on it…",
         "thread": "thr-1"
       },
       "type": "composing_changed"

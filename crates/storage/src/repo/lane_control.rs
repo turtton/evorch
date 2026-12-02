@@ -97,9 +97,14 @@ pub(crate) fn input_progress(
     if progress {
         resolve_episodes(conn, lane_id, at)?;
         let current = lane(conn, lane_id)?;
-        crate::repo::lane_delivery::resolve_recovery_destination(conn, &current.thread_id)?;
+        crate::repo::lane_delivery::resolve_recovery_destination_keeping_chat_resume(
+            conn,
+            &current.thread_id,
+        )?;
         if let Some(lead) = current.lead_thread_id {
-            crate::repo::lane_delivery::resolve_recovery_destination(conn, &lead)?;
+            crate::repo::lane_delivery::resolve_recovery_destination_keeping_chat_resume(
+                conn, &lead,
+            )?;
         }
     }
     Ok(())
@@ -131,7 +136,10 @@ pub(crate) fn report_progress(
     // A recovery failure is a diagnostic, not work progress or a repaired target.
     let recovery_failure = input.status == LaneStatus::Failed
         && input.producer == LaneReportProducer::Harness
-        && input.reason_code.as_deref() == Some("restore_failed");
+        && matches!(
+            input.reason_code.as_deref(),
+            Some("restore_failed" | crate::lane_delivery::CHAT_RESUME_REQUIRED)
+        );
     input_progress(
         conn,
         lane_id,

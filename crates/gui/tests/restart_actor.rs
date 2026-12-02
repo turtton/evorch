@@ -890,16 +890,34 @@ async fn what_is_on_screen_stays_as_it_was_until_the_new_cut_is_complete() {
     let gui = Gui::start(world.launcher());
     gui.until(|s| s.connected && s.cache.threads.contains_key("snap-1-p1-i0"))
         .await;
+    let preview = || workbench_protocol::namespaces::conversation::ComposingPreview {
+        text: Some("half a sentence".into()),
+        reasoning: Some(
+            workbench_protocol::namespaces::conversation::ReasoningPreview {
+                text: "weighing it".into(),
+                truncated: false,
+            },
+        ),
+        tools: vec![
+            workbench_protocol::namespaces::conversation::PreparingTool {
+                index: 0,
+                call_id: Some("call".into()),
+                name: "shell".into(),
+                received_bytes: workbench_protocol::wire::ReceivedBytes(3),
+                arguments_tail: "{\"c".into(),
+            },
+        ],
+    };
     let thread = workbench_protocol::ids::ThreadId::new("t").unwrap();
     let run = workbench_protocol::ids::RunId::new("r").unwrap();
     core.push(workbench_protocol::events::UiEvent::Conversation(
         workbench_protocol::namespaces::ConversationEvent::ComposingChanged {
             thread: thread.clone(),
             run: run.clone(),
-            text: Some("half a sentence".into()),
+            preview: Some(preview()),
         },
     ));
-    gui.until(|s| s.cache.composing_text(&thread, &run).is_some())
+    gui.until(|s| s.cache.composing_preview(&thread, &run).is_some())
         .await;
     let projection = gui.shared.lock().unwrap().projection;
     // The next cut is not complete (its second page is held) when the core ends the stream.
@@ -912,8 +930,8 @@ async fn what_is_on_screen_stays_as_it_was_until_the_new_cut_is_complete() {
         assert!(shared.connected, "the window does not report a lost core");
         assert_eq!(shared.projection, projection, "nothing replaced the cut");
         assert_eq!(
-            shared.cache.composing_text(&thread, &run),
-            Some("half a sentence"),
+            shared.cache.composing_preview(&thread, &run),
+            Some(&preview()),
             "what the model was writing is still shown"
         );
         assert!(shared.cache.threads.contains_key("snap-1-p1-i0"));
@@ -927,10 +945,9 @@ async fn what_is_on_screen_stays_as_it_was_until_the_new_cut_is_complete() {
         let shared = gui.shared.lock().unwrap();
         assert_eq!(shared.projection, projection + 1, "one replacement");
         assert_eq!(shared.status, "Connected to the core");
-        assert_eq!(
-            shared.cache.composing_text(&thread, &run),
-            None,
-            "a preview of the old cut is not carried into the new one"
+        assert!(
+            shared.cache.composing_preview(&thread, &run).is_none(),
+            "a preview of the old cut is not carried into the new one: no text, reasoning or call"
         );
     }
     assert_one_connection(&core, &world, 2);

@@ -52,8 +52,8 @@ pub use shell_handles::{MAX_RESTORED_HANDLE_FLOOR, set_shell_job_handle_dir};
 pub use tool::{BuiltinTool, Permissions, Tool, ToolExecutionMode};
 pub use tools::run_js::{ChildCall, ChildOutcome, RunJsHost};
 pub use tools::{
-    ApplyPatch, BROWSER_TOOL_NAMES, BrowserTool, BrowserToolOptions, Edit, GitDiff, Grep,
-    GuardPolicy, Read, RunJs, Shell, WebFetch, WebSearch, Write, browser_tools,
+    ApplyPatch, BROWSER_TOOL_NAMES, BrowserTool, BrowserToolOptions, CodeSymbols, Edit, GitDiff,
+    Grep, GuardPolicy, Read, RunJs, Shell, WebFetch, WebSearch, Write, browser_tools,
 };
 
 /// Side-effect-free identity of the compiled standard tools; not an effective run catalog.

@@ -199,6 +199,10 @@ pub enum RunRestoreFailure {
     ReplaySecretDetected,
     #[error("lane delivery wake was fenced: {0:?}")]
     LaneDeliveryFenced(storage::lane_delivery::LaneDeliveryNack),
+    /// A delivery wake of a lane root stopped by a saved wait that only the chat's
+    /// Resume continues. `cause` is the ordinary loader's own failure, kept for the log.
+    #[error("the saved wait needs the lane chat's Resume ({cause})")]
+    ChatResumeRequired { cause: Box<RunRestoreFailure> },
     #[error("run storage が設定されていません")]
     StorageNotConfigured,
     #[error("復元用コンテキストの消費を保存できません: {0}")]
@@ -226,4 +230,25 @@ pub enum RunRestoreFailure {
     /// Retention deleted the thread (or the thread of the run); nothing may restore it.
     #[error("{0}")]
     ThreadDeleted(crate::thread_retention::ThreadDeleted),
+}
+
+impl RunRestoreFailure {
+    /// A stable, content-free name of the failure for structured logs.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::ReplaySecretDetected => "replay_secret_detected",
+            Self::LaneDeliveryFenced(_) => "lane_delivery_fenced",
+            Self::ChatResumeRequired { .. } => "chat_resume_required",
+            Self::StorageNotConfigured => "storage_not_configured",
+            Self::SnapshotConsumeFailed(_) => "snapshot_consume_failed",
+            Self::MissingContext => "missing_context",
+            Self::CorruptContext(_) => "corrupt_context",
+            Self::UnsupportedConfig(_) => "unsupported_config",
+            Self::NestedOrchestrator { .. } => "nested_orchestrator",
+            Self::StoppedByOperator => "stopped_by_operator",
+            Self::Cancelled => "cancelled",
+            Self::ThreadDeleted(_) => "thread_deleted",
+        }
+    }
 }

@@ -680,3 +680,143 @@ fn restore_attention_identity_does_not_reuse_revision_across_episodes() {
         "identity is stable within an episode"
     );
 }
+
+/// The destination's active episode, for the lane whose root is `run-1`.
+fn chat_resume_episode(f: &Fixture, req: &LaneClaimRequest, at: i64) -> LaneRecoveryEpisode {
+    let LaneClaimResult::Claimed(c) = f.h().claim_lane_deliveries(req.clone()).unwrap() else {
+        panic!()
+    };
+    let attempt = f.h().prepare_lane_recovery(c.clone(), at).unwrap();
+    let failed = f
+        .h()
+        .record_lane_recovery_failure_of(
+            c.clone(),
+            attempt,
+            at + 1,
+            LaneRecoveryFailureKind::ChatResumeRequired,
+        )
+        .unwrap();
+    assert!(failed.newly_suppressed);
+    f.h()
+        .nack_lane_delivery(c, LaneDeliveryNack::ChatResumeRequired, at + 2)
+        .unwrap();
+    let report = failed.report.expect("the first failure carries the report");
+    assert_eq!(
+        report.report.reason_code.as_deref(),
+        Some(CHAT_RESUME_REQUIRED)
+    );
+    assert!(report.report.needs_human);
+    assert_eq!(report.report.status, LaneStatus::Failed);
+    assert_eq!(report.report.producer, LaneReportProducer::Harness);
+    assert!(
+        report.report.summary.contains("lane's chat") && report.report.summary.contains("Resume"),
+        "{}",
+        report.report.summary
+    );
+    failed.episode
+}
+
+#[test]
+fn one_chat_resume_failure_suppresses_at_once_and_only_a_changed_snapshot_resolves_it() {
+    let (f, req) = answer_fixture();
+    let owner = req.owner.clone();
+    let e = chat_resume_episode(&f, &req, 10);
+    assert_eq!(e.attempts, 1);
+    assert_eq!(e.state, LaneRecoveryState::Suppressed);
+    assert!(e.is_chat_resume_required());
+    assert!(e.failure_report_ref.is_some());
+    let read = || {
+        f.h()
+            .lane_chat_resume_suppression("thread-1".into(), "run-1".into())
+            .unwrap()
+    };
+    assert_eq!(read().unwrap().episode_id, e.episode_id);
+    assert!(
+        f.h()
+            .lane_chat_resume_suppression("thread-1".into(), "other-root".into())
+            .unwrap()
+            .is_none(),
+        "another root is not this episode's"
+    );
+    // A delivery-only Resume and the lane's own terminal progress leave it suppressed.
+    let epoch = f
+        .h()
+        .lane_delivery_destination("thread-1".into())
+        .unwrap()
+        .unwrap()
+        .epoch;
+    f.h()
+        .bind_lane_delivery_destination(
+            "thread-1".into(),
+            epoch,
+            owner.clone(),
+            LaneDestinationAction::ExplicitUserResume,
+        )
+        .unwrap();
+    assert_eq!(read().unwrap().episode_id, e.episode_id);
+    f.h()
+        .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 30)
+        .unwrap();
+    let kept = read().expect("terminal lane progress does not repair the wait");
+    assert_eq!(kept.episode_id, e.episode_id);
+    assert_eq!(kept.attempts, 1);
+    // The next claim is answered from the saved suppression: no new attempt.
+    let again = f
+        .h()
+        .prepare_lane_destination_recovery(
+            "thread-1".into(),
+            f.h()
+                .lane_delivery_destination("thread-1".into())
+                .unwrap()
+                .unwrap()
+                .epoch,
+            owner.clone(),
+            "rescan".into(),
+        )
+        .unwrap();
+    assert_eq!(again.episode.episode_id, e.episode_id);
+    assert!(again.episode.is_chat_resume_required());
+    // A changed snapshot is a different wait: the chat's own Resume replaces it.
+    let mut record = snapshot().record;
+    record.run_id = "run-1".into();
+    record.messages_json =
+        r#"[{"role":"user","content":[{"type":"text","text":"after the human Resume"}]}]"#.into();
+    f.h().upsert_run_context(&record).unwrap();
+    assert!(read().is_none());
+    let epoch = f
+        .h()
+        .lane_delivery_destination("thread-1".into())
+        .unwrap()
+        .unwrap()
+        .epoch;
+    f.h()
+        .bind_lane_delivery_destination(
+            "thread-1".into(),
+            epoch,
+            owner,
+            LaneDestinationAction::ExplicitUserResume,
+        )
+        .unwrap();
+    assert_eq!(
+        f.h()
+            .lane_recovery_episode(e.episode_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        LaneRecoveryState::Resolved
+    );
+}
+
+#[test]
+fn a_generic_failure_class_is_not_a_chat_resume_suppression_and_resume_still_resolves_it() {
+    let f = setup();
+    let e = failure(&f, 10);
+    assert_eq!(e.last_failure_class.as_deref(), Some("restore_failed"));
+    assert!(!e.is_chat_resume_required());
+    assert!(
+        f.h()
+            .lane_chat_resume_suppression("lead".into(), "lead-root".into())
+            .unwrap()
+            .is_none()
+    );
+}

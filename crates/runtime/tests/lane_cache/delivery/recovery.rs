@@ -103,3 +103,50 @@ async fn restore_failure_suppression_and_resume_reuse_the_sent_wire_prefix() {
     f.h.runtime.cancel(f.lead).unwrap();
     f.h.runtime.wait(f.lead).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_chat_resume_required_report_reaches_the_lead_as_append_only_input() {
+    let mut f = Fixture::new().await;
+    f.finish().await;
+    let report = f
+        .store
+        .handle()
+        .append_lane_report_with_delivery(
+            f.lanes[0].clone(),
+            1,
+            event_bus::LaneReportInput {
+                status: event_bus::LaneStatus::Failed,
+                summary: "A human operator must open this lane's chat and choose Resume to continue the saved wait. Resuming notification delivery alone does not continue the chat.".into(),
+                artifact_refs: vec![],
+                artifact_revision: None,
+                failure_episode: Some("lr-chat-resume".into()),
+                needs_human: true,
+                question_refs: vec![],
+                reason_code: Some(storage::lane_delivery::CHAT_RESUME_REQUIRED.into()),
+                producer: event_bus::LaneReportProducer::Harness,
+            },
+            100,
+        )
+        .unwrap()
+        .report;
+    f.h.runtime.record_lane_report_progress(&report).unwrap();
+    f.h.mock
+        .enqueue(vec![text_response("chat resume guidance received")]);
+    assert_eq!(
+        f.h.runtime
+            .drive_lane_deliveries("cache-delivery-lead")
+            .await
+            .unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications: 1 }
+    );
+    f.delivered_request().await;
+    f.followup("ordinary turn after the chat resume guidance")
+        .await;
+    let requests = f.requests();
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    f.verify(0);
+    f.h.runtime.cancel(f.lead).unwrap();
+    f.h.runtime.wait(f.lead).await.unwrap();
+}

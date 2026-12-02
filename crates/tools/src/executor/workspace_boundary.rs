@@ -321,7 +321,7 @@ impl ToolExecutor {
 
 fn file_path_keys(name: &str) -> &'static [&'static str] {
     match name {
-        "read" | "write" | "edit" | "grep" => &["path"],
+        "read" | "write" | "edit" | "grep" | "code_symbols" => &["path"],
         _ => &[],
     }
 }

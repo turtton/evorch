@@ -12,6 +12,7 @@ pub const ORCHESTRATOR_TOOLS: &[&str] = &[
     "answer_subagent_question",
     "read",
     "grep",
+    "code_symbols",
     "git_diff",
     "compact",
     "finish",
@@ -30,6 +31,7 @@ pub const ORCHESTRATOR_TOOLS: &[&str] = &[
 pub const EXPLORER_TOOLS: &[&str] = &[
     "read",
     "grep",
+    "code_symbols",
     "run_js",
     "working_note_write",
     "working_note_read",
@@ -48,6 +50,7 @@ pub const WORKER_TOOLS: &[&str] = &[
     "write",
     "apply_patch",
     "grep",
+    "code_symbols",
     "shell",
     "skill_load",
     "git_diff",
@@ -69,6 +72,7 @@ pub const WORKER_TOOLS: &[&str] = &[
 pub const REVIEWER_TOOLS: &[&str] = &[
     "read",
     "grep",
+    "code_symbols",
     "shell",
     "git_diff",
     "run_js",
@@ -86,6 +90,7 @@ pub const REVIEWER_TOOLS: &[&str] = &[
 pub const LIBRARIAN_TOOLS: &[&str] = &[
     "read",
     "grep",
+    "code_symbols",
     "web_search",
     "web_fetch",
     "run_js",

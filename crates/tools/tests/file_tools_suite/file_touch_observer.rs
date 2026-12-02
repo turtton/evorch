@@ -283,3 +283,19 @@ async fn file_touch_executor_passes_the_observer_and_leaves_results_unchanged() 
         .unwrap();
     assert_eq!(recorder.take(), [entry("written", &root.join("a.txt"))]);
 }
+
+#[tokio::test]
+async fn file_touch_declaration_search_is_not_evidence_that_a_file_was_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, "fn found() {}\n").unwrap();
+    let (recorder, context) = observed();
+
+    let result = tools::CodeSymbols::default()
+        .execute_with_context(&context, json!({"path": source}))
+        .await
+        .unwrap();
+
+    assert!(result.content.contains("found"), "{}", result.content);
+    assert!(recorder.take().is_empty());
+}

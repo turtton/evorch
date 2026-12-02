@@ -138,6 +138,7 @@ impl ExecutionPolicy {
             RunPurpose::ThreadGoalReview { .. } if self.role_name == Role::Reviewer.name() => &[
                 "read",
                 "grep",
+                "code_symbols",
                 "git_diff",
                 "web_search",
                 "web_fetch",
@@ -146,6 +147,7 @@ impl ExecutionPolicy {
             RunPurpose::LaneVerification { .. } if self.role_name == Role::Reviewer.name() => &[
                 "read",
                 "grep",
+                "code_symbols",
                 "git_diff",
                 "web_search",
                 "web_fetch",
@@ -600,6 +602,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn code_symbols_follows_grep_in_review_runs_but_not_in_learning_runs() {
+        let source = crate::RunId::new(1);
+        for (role, purpose, allowed) in [
+            (
+                Role::Reviewer,
+                crate::RunPurpose::ThreadGoalReview {
+                    root_run_id: source,
+                    epoch: 1,
+                },
+                true,
+            ),
+            (
+                Role::Reviewer,
+                crate::RunPurpose::LaneVerification {
+                    verification_id: event_bus::lane::VerificationId([0; 16]),
+                    lead_root: source,
+                },
+                true,
+            ),
+            (
+                Role::Worker,
+                crate::RunPurpose::LessonExtract {
+                    source_run_id: source,
+                },
+                false,
+            ),
+            (
+                Role::Reviewer,
+                crate::RunPurpose::LessonReview {
+                    source_run_id: source,
+                    extraction_run_id: crate::RunId::new(2),
+                },
+                false,
+            ),
+        ] {
+            let config = crate::RunConfig {
+                purpose,
+                learning_internal: true,
+                ..Default::default()
+            };
+            let policy = ExecutionPolicy::for_role(role).for_run_config(&config, true);
+            assert_eq!(
+                policy.authorize("code_symbols").is_ok(),
+                allowed,
+                "{role:?} {purpose:?}"
+            );
+            assert_eq!(policy.authorize("grep").is_ok(), allowed, "{role:?}");
+        }
+    }
     #[test]
     fn present_is_limited_to_conversation_roots() {
         let visual_child = crate::RunConfig {
