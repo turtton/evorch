@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,14 @@ use crate::offline::is_allowed_url;
 use crate::popup::Popup;
 use crate::runtime::{SendCell, on_ui, post_ui};
 
+/// Bounds the wait for CEF's "browser created" notice. CEF can accept a create request and never
+/// send that notice, and neither an event nor a disconnect then ends the wait. It guards creation
+/// only: it is not a page-load or capture deadline, and a card snapshot's success never rests on
+/// it.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bounds the wait for CEF's "browser closed" notice. A close request can go unanswered, and the
+/// notice alone cannot tell that apart from a slow close. Running out is an unconfirmed close
+/// (the caller must not free the place), never a confirmation, and it is no page deadline.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Renderer crashes recovered by reloading before the user has to reload.
 const AUTO_RELOADS: u32 = 3;
@@ -98,6 +106,11 @@ pub(crate) struct Shared {
     changed: Condvar,
     repaint: Mutex<Option<Repaint>>,
     raw_sink: Mutex<Option<RawFrameSink>>,
+    /// The creator stopped waiting for the browser: one that CEF still delivers is closed on
+    /// arrival, so a late browser does not outlive the page that asked for it.
+    abandoned: AtomicBool,
+    /// A close was asked for and CEF did not confirm it in time.
+    close_unconfirmed: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -105,7 +118,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         *lock(&self.changes) += 1;
         self.changed.notify_all();
         if let Some(repaint) = lock(&self.repaint).as_ref() {
@@ -197,6 +210,8 @@ impl OsrBrowser {
             changed: Condvar::new(),
             repaint: Mutex::default(),
             raw_sink: Mutex::default(),
+            abandoned: AtomicBool::new(false),
+            close_unconfirmed: AtomicBool::new(false),
         });
         let window_info = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -221,7 +236,13 @@ impl OsrBrowser {
             return Err("CEF refused to create the browser".into());
         }
         if !shared.wait(Some(CREATE_TIMEOUT), |shared| shared.browser().is_some()) {
-            return Err("CEF did not create the browser in time".into());
+            // Decided under the lock `on_after_created` takes, so a browser that arrives now is
+            // either seen here or closed there.
+            let created = lock(&shared.browser);
+            if created.is_none() {
+                shared.abandoned.store(true, Ordering::Release);
+                return Err("CEF did not create the browser in time".into());
+            }
         }
         Ok(Self {
             shared,
@@ -355,6 +376,30 @@ impl OsrBrowser {
         }) && !self.status().closed
     }
 
+    /// What a card snapshot waits for, without a deadline: the browser's own notices say the
+    /// document has loaded, the browser closed, the page's renderer crashed beyond what a
+    /// reload recovers, or `stop` (checked after every notice; whoever makes it true calls
+    /// [`Shared::notify`]) became true.
+    pub(crate) fn wait_card_loaded(&self, stop: impl Fn() -> bool) -> CardLoad {
+        self.shared.wait(None, |shared| {
+            let status = shared.status();
+            stop()
+                || status.closed
+                || status.renderer_crashes > AUTO_RELOADS
+                || (status.load_end_count > 0 && !status.loading)
+        });
+        let status = self.status();
+        if status.closed {
+            CardLoad::Closed
+        } else if status.renderer_crashes > AUTO_RELOADS {
+            CardLoad::Crashed(status.last_crash.clone().unwrap_or_default())
+        } else if status.load_end_count > 0 && !status.loading {
+            CardLoad::Loaded
+        } else {
+            CardLoad::Stopped
+        }
+    }
+
     /// Hands every painted view frame, unconverted, to `sink` (or stops doing
     /// so). It runs on CEF's UI thread inside the paint callback: copy what you
     /// need and return, never wait. Independent of the egui frame buffer, so
@@ -417,17 +462,41 @@ impl OsrBrowser {
     }
 
     /// Closes the browser and waits for CEF to release it; required before the
-    /// runtime shuts down.
-    pub fn close(&self) {
-        if let Some(host) = self.host() {
-            let host = SendCell(host);
-            on_ui(move || host.0.close_browser(1));
-            self.shared
-                .wait(Some(CLOSE_TIMEOUT), |shared| shared.status().closed);
-            lock(&self.shared.browser).take();
-        }
+    /// runtime shuts down. Whether CEF confirmed the close in time (true also when there was
+    /// no browser to close): a close that is not confirmed may have left the browser alive.
+    pub fn close(&self) -> bool {
+        let confirmed = match self.host() {
+            Some(host) => {
+                let host = SendCell(host);
+                on_ui(move || host.0.close_browser(1));
+                // Only a notice can say the browser is gone; this bound is for the case where
+                // CEF never sends it.
+                let confirmed = self
+                    .shared
+                    .wait(Some(CLOSE_TIMEOUT), |shared| shared.status().closed);
+                lock(&self.shared.browser).take();
+                if !confirmed {
+                    self.shared.close_unconfirmed.store(true, Ordering::Release);
+                }
+                confirmed
+            }
+            None => {
+                !self.shared.close_unconfirmed.load(Ordering::Acquire)
+                    || self.shared.status().closed
+            }
+        };
         lock(&self.artifact).take();
+        confirmed
     }
+}
+
+/// How [`OsrBrowser::wait_card_loaded`] ended.
+pub(crate) enum CardLoad {
+    Loaded,
+    /// The caller's stop condition became true first.
+    Stopped,
+    Closed,
+    Crashed(String),
 }
 
 fn remaining(deadline: Option<Instant>) -> Option<Duration> {
@@ -684,7 +753,15 @@ wrap_life_span_handler! {
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
-                *lock(&self.shared.browser) = Some(SendCell(browser.clone()));
+                let mut created = lock(&self.shared.browser);
+                if self.shared.abandoned.load(Ordering::Acquire) {
+                    drop(created);
+                    if let Some(host) = browser.host() {
+                        host.close_browser(1);
+                    }
+                } else {
+                    *created = Some(SendCell(browser.clone()));
+                }
             }
             self.shared.notify();
         }

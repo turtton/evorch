@@ -568,3 +568,133 @@ fn the_helper_and_the_in_process_cef_of_the_legacy_gui_share_no_profile_port_or_
     );
     drop(legacy);
 }
+
+const STALL_IN_LOAD: &str = "<body style='background:#808080'><script>for(;;){}</script>";
+const CARD_VIEW: Viewport = Viewport {
+    width: 960,
+    height: 540,
+};
+
+/// Opens pane tab `n` (its own session) with the animated page.
+fn open_pane(client: &RendererClient, n: u64) {
+    let (open, body) = OpenArtifact::with_files(
+        SessionId(n),
+        TabId(n),
+        Viewport {
+            width: 320,
+            height: 240,
+        },
+        30,
+        30_000,
+        vec![(
+            "index.html".into(),
+            "text/html".into(),
+            HTML.as_bytes().to_vec(),
+        )],
+    );
+    client.open_artifact(open, &body).unwrap();
+}
+
+/// Sends the card snapshot of tab `n` (its own session) without waiting for its picture.
+fn send_card(client: &RendererClient, n: u64, html: &str) -> PendingSnapshot {
+    let (snapshot, body) = SnapshotArtifact::with_files(
+        SessionId(n),
+        TabId(n),
+        CARD_VIEW,
+        30,
+        vec![(
+            "index.html".into(),
+            "text/html".into(),
+            html.as_bytes().to_vec(),
+        )],
+    );
+    client.snapshot_artifact(snapshot, &body).unwrap()
+}
+
+/// F1 start gate of the card rework: a card whose page never finishes loading holds a place
+/// and is in flight while an explicit Open arrives with three panes open. The test never lets
+/// the card load or capture; the Open is answered after the card's close is confirmed, the panes
+/// stay alive, and the connection (the helper's generation) is not retired.
+#[test]
+#[ignore = "needs the CEF distribution and evorch-cef-helper"]
+fn an_open_arriving_during_a_card_that_never_loads_ends_it_and_is_answered() {
+    let mut spawned = spawn_helper();
+    let client = &spawned.client;
+    for n in 1..=3 {
+        open_pane(client, n);
+    }
+    let card = send_card(client, 4, STALL_IN_LOAD);
+    // What the pane's Open does: the card's session is closed (its close is confirmed before
+    // the answer), and only then is the Open sent, which takes the fourth place.
+    client.close_session(SessionId(4)).unwrap();
+    open_pane(client, 5);
+    // The card ended without a picture, and its request was answered once.
+    match card.wait() {
+        Err(ClientError::Remote(error)) => assert_ne!(error.kind, ErrorKind::Expired, "{error}"),
+        other => panic!("the cancelled card has no picture: {other:?}"),
+    }
+    for n in [1, 2, 3, 5] {
+        let png = client.capture_png(TabId(n), 10_000).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+    assert_eq!(client.closed(), None, "no generation was retired");
+    client.close_session(SessionId(5)).unwrap();
+    assert_eq!(
+        client.shutdown(std::time::Duration::from_secs(60)),
+        CloseReason::ShutdownAcknowledged
+    );
+    let status = spawned.process.wait();
+    assert!(status.success(), "{status:?}");
+    spawned.process.reap_descendants();
+    assert_eq!(spawned.process.live_members(), Vec::<i32>::new());
+}
+
+/// A card that loads is answered with the picture of its page, and its place is free again
+/// before the answer is read.
+#[test]
+#[ignore = "needs the CEF distribution and evorch-cef-helper"]
+fn a_card_that_loads_is_answered_with_its_picture_and_its_place_is_free() {
+    let mut spawned = spawn_helper();
+    let client = &spawned.client;
+    for n in 1..=3 {
+        open_pane(client, n);
+    }
+    let png = send_card(client, 4, "<body style='background:#369'>")
+        .wait()
+        .unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    // Its tab is gone and its place free: a fourth pane opens without a close in between.
+    open_pane(client, 5);
+    client.close_session(SessionId(4)).unwrap();
+    assert_eq!(
+        client.shutdown(std::time::Duration::from_secs(60)),
+        CloseReason::ShutdownAcknowledged
+    );
+    assert!(spawned.process.wait().success());
+    spawned.process.reap_descendants();
+    assert_eq!(spawned.process.live_members(), Vec::<i32>::new());
+}
+
+/// A shutdown that finds a card still loading stops it first: the card's request is answered,
+/// and the answer to `Shutdown` is the last message.
+#[test]
+#[ignore = "needs the CEF distribution and evorch-cef-helper"]
+fn a_shutdown_during_a_card_answers_it_before_the_shutdown() {
+    let mut spawned = spawn_helper();
+    let client = &spawned.client;
+    let card = send_card(client, 1, STALL_IN_LOAD);
+    assert_eq!(
+        client.shutdown(std::time::Duration::from_secs(60)),
+        CloseReason::ShutdownAcknowledged
+    );
+    // Answered by the helper, not by the connection's end.
+    match card.wait() {
+        Err(ClientError::Remote(error)) => {
+            assert_ne!(error.kind, ErrorKind::Expired, "{error}");
+        }
+        other => panic!("the card was answered by the helper: {other:?}"),
+    }
+    assert!(spawned.process.wait().success());
+    spawned.process.reap_descendants();
+    assert_eq!(spawned.process.live_members(), Vec::<i32>::new());
+}

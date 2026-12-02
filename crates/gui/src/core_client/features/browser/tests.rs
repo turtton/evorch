@@ -726,6 +726,8 @@ mod flow {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Asked {
         Open(Vec<u8>),
+        /// A card snapshot was sent, with its page.
+        Snapshot(Vec<u8>),
         Visible(bool),
         Resize(RendererViewport),
         Action(LocalAction),
@@ -752,8 +754,10 @@ mod flow {
         held: Vec<(HtmlReadScope, ArtifactRef)>,
         /// The reader is occupied: a snapshot is refused as busy.
         busy: bool,
+        /// A sent snapshot is left unanswered: the card's page is still loading in the helper.
+        hold_snapshot: bool,
         reads: Vec<(HtmlReadScope, ArtifactRef)>,
-        /// Tabs of the owner whose Capture was asked for.
+        /// Tabs of the owner whose snapshot was sent.
         tabs: Vec<TabId>,
         capture_error: Option<crate::core_client::local_preview::Error>,
         woken: Option<std::sync::mpsc::Receiver<()>>,
@@ -909,8 +913,12 @@ mod flow {
                     Served::Input { input, .. } => {
                         self.asked.push(Asked::Input(input.cdp().0.into()))
                     }
-                    Served::Snapshot { tab } => {
+                    Served::Snapshot { tab, html } => {
+                        self.asked.push(Asked::Snapshot(html));
                         self.snap.tabs.push(tab);
+                        if self.snap.hold_snapshot {
+                            continue;
+                        }
                         let answer = match self.snap.capture_error.take() {
                             Some(error) => Err(error),
                             None => Ok(png(8, 4)),
@@ -1323,7 +1331,7 @@ mod flow {
             comp.snap.reads[0].0.kind,
             HtmlReadKind::CardSnapshot
         ));
-        assert_eq!(comp.asked, [Asked::Open(PAGE.as_bytes().to_vec())]);
+        assert_eq!(comp.asked, [Asked::Snapshot(PAGE.as_bytes().to_vec())]);
         comp.settle_until(|c| c.board().pictures() == 1);
         comp.pump();
         assert_eq!(comp.snapshot_reads(), 1, "a re-render does not ask again");
@@ -1348,6 +1356,35 @@ mod flow {
         assert_eq!(comp.snapshot_reads(), 2, "the card was asked for again");
         assert!(comp.board().known(&artifact(1)));
         comp.settle_until(|c| c.board().pictures() == 1);
+        comp.with(|f| assert!(f.previews[0].is_open(), "the pane page lives on"));
+    }
+
+    // Given: a card whose snapshot was sent and whose page is still loading in the helper
+    // When: an explicit Open comes
+    // Then: the card is not failed; the Open runs without the card's picture; and once the pane
+    //       is open the card is asked for again with a new tab
+    #[test]
+    fn an_open_sets_aside_a_loading_snapshot_and_the_card_restarts_after_it() {
+        let mut comp = Comp::new();
+        comp.snap.hold_snapshot = true;
+        comp.want(&[artifact(1)]);
+        comp.pump();
+        assert_eq!(comp.snap.tabs.len(), 1, "the snapshot was sent");
+        assert_eq!(comp.board().pictures(), 0);
+        comp.snap.hold_snapshot = false;
+        comp.open(2);
+        comp.with(|f| assert!(f.previews[0].is_open()));
+        assert_eq!(
+            comp.board().failures(),
+            0,
+            "a set-aside card shows no failure"
+        );
+        comp.settle_until(|c| c.board().pictures() == 1);
+        assert_eq!(comp.snap.tabs.len(), 2);
+        assert_ne!(
+            comp.snap.tabs[0], comp.snap.tabs[1],
+            "the retake is a new tab"
+        );
         comp.with(|f| assert!(f.previews[0].is_open(), "the pane page lives on"));
     }
 

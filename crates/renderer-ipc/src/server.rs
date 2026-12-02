@@ -30,9 +30,10 @@ use crate::codec::{
 };
 use crate::frames::FrameQueue;
 use crate::protocol::{
-    Ack, ErrorKind, EventFrame, EventKind, FrameMeta, MAX_TABS, Notices, OpenArtifact, Outcome,
-    PROTOCOL_VERSION, RemoteError, RendererGeneration, Reply, Request, RequestFrame, RequestId,
-    ResponseFrame, SessionId, TabGoneReason, TabId, Viewport,
+    Ack, ErrorKind, EventFrame, EventKind, FrameMeta, MAX_TABS, MAX_TIMEOUT_MS, Notices,
+    OpenArtifact, Outcome, PROTOCOL_VERSION, RemoteError, RendererGeneration, Reply, Request,
+    RequestFrame, RequestId, ResponseFrame, SessionId, SnapshotArtifact, TabGoneReason, TabId,
+    Viewport,
 };
 
 /// Requests that may wait for the executor. A fuller queue answers `Busy`.
@@ -70,9 +71,130 @@ pub trait Backend: Send + Sync + 'static {
     fn settle(&self, tab: TabId, timeout: Duration) -> Result<(), RemoteError>;
     fn take_notices(&self, tab: TabId) -> Result<Notices, RemoteError>;
     fn close_tab(&self, tab: TabId);
-    /// Stops everything and wakes any call that is waiting. Called once, from
-    /// the thread that called [`serve`], before the backend is dropped there.
+    /// Starts a card snapshot and returns at once; it is the one call that does not finish its
+    /// work before it returns, so the executor is free for the next request while the page
+    /// loads. The backend loads the page without streaming, takes one PNG when the page has
+    /// loaded and Chromium has rendered it, closes the page, and only then reports
+    /// [`SnapshotOutcome::Png`] to `done`. A failure at any point, including one in this call,
+    /// is reported to `done` as well: `done` is the only way the request is answered.
+    ///
+    /// There is no deadline to pass or to honour: the helper's own safety valve ends a
+    /// snapshot that never finishes by calling [`Backend::cancel_snapshot`].
+    fn snapshot_artifact(
+        &self,
+        _snapshot: &SnapshotArtifact,
+        _files: Vec<(String, String, Vec<u8>)>,
+        done: SnapshotDone,
+    ) {
+        done.complete(SnapshotOutcome::Failed(RemoteError::new(
+            ErrorKind::Unsupported,
+            "this renderer takes no card snapshots",
+        )));
+    }
+    /// Ends the snapshot of `tab` and returns once its page is closed, wherever the snapshot
+    /// is (creating, loading, capturing); `Ok` also when there is no such snapshot any more.
+    /// A snapshot that is ended this way reports a failure to its `done`. Called from the
+    /// executor (a close of the tab) and from the safety valve's thread, possibly at once.
+    /// `Err` means the close could not be confirmed: the tab stays reserved and the close
+    /// request that asked for it fails.
+    fn cancel_snapshot(&self, _tab: TabId) -> Result<(), RemoteError> {
+        Ok(())
+    }
+    /// Stops everything and wakes any call that is waiting, snapshots included: when this
+    /// returns no snapshot is running. Called once, from the thread that called [`serve`],
+    /// before the backend is dropped there.
     fn shutdown(&self);
+}
+
+/// How a card snapshot ended, as its backend tells the server.
+pub enum SnapshotOutcome {
+    /// The picture, taken from a page that has since been closed.
+    Png(Vec<u8>),
+    /// No picture: the page failed to load or to be captured, or the snapshot was cancelled.
+    Failed(RemoteError),
+    /// The page could not be confirmed closed. The request is answered with `error`, but the
+    /// tab stays reserved until a close of it succeeds, so a tab slot is never handed out while
+    /// its browser may still exist.
+    CloseUnconfirmed(RemoteError),
+}
+
+/// What the server knows of one card snapshot in flight, and the one place where it ends:
+/// whoever reports first (the backend, a close request, the safety valve, shutdown) decides the
+/// outcome and later reports change nothing.
+pub struct SnapshotWatch {
+    id: RequestId,
+    tab: TabId,
+    finished: Mutex<bool>,
+    changed: std::sync::Condvar,
+    /// Set before the safety valve cancels the snapshot, so that its failure is told apart.
+    expired: AtomicBool,
+}
+
+impl SnapshotWatch {
+    /// Waits until the snapshot has ended, or at most `timeout`; whether it has ended.
+    pub fn wait_finished(&self, timeout: Option<Duration>) -> bool {
+        let finished = lock(&self.finished);
+        match timeout {
+            None => *self
+                .changed
+                .wait_while(finished, |finished| !*finished)
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(timeout) => {
+                *self
+                    .changed
+                    .wait_timeout_while(finished, timeout, |finished| !*finished)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+        }
+    }
+}
+
+/// The safety valve of a card snapshot: what ends a snapshot whose page never finishes. A page
+/// that loads forever gives the helper no event to wait for, so without it the one snapshot
+/// place would stay taken. The product's valve is [`MAX_TIMEOUT_MS`] for the whole snapshot,
+/// counted once from its start; a test injects one that fires at once.
+#[doc(hidden)]
+pub trait SnapshotValve: Send + Sync + 'static {
+    /// Blocks until the snapshot has ended (`false`) or the valve fires (`true`).
+    fn fires(&self, watch: &SnapshotWatch) -> bool;
+}
+
+struct HelperValve;
+
+impl SnapshotValve for HelperValve {
+    fn fires(&self, watch: &SnapshotWatch) -> bool {
+        !watch.wait_finished(Some(Duration::from_millis(u64::from(MAX_TIMEOUT_MS))))
+    }
+}
+
+/// The backend's handle on the answer of one card snapshot. Completing it answers the request
+/// and frees the tab; dropping it unused answers with an internal error, so a request is never
+/// left without an answer.
+pub struct SnapshotDone {
+    watch: Arc<SnapshotWatch>,
+    shared: Arc<Shared>,
+}
+
+impl SnapshotDone {
+    pub fn tab(&self) -> TabId {
+        self.watch.tab
+    }
+
+    pub fn complete(self, outcome: SnapshotOutcome) {
+        self.shared.finish_snapshot(&self.watch, outcome);
+    }
+}
+
+impl Drop for SnapshotDone {
+    fn drop(&mut self) {
+        self.shared.finish_snapshot(
+            &self.watch,
+            SnapshotOutcome::Failed(RemoteError::internal(
+                "the snapshot ended without an answer from the renderer",
+            )),
+        );
+    }
 }
 
 /// Why [`serve`] returned.
@@ -94,9 +216,11 @@ pub enum ExitReason {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ServeConfig {
-    /// How long the core has to send `Hello`.
+    /// How long the core has to send `Hello`. A core that connects and says nothing neither
+    /// completes nor disconnects.
     pub hello_timeout: Duration,
-    /// Bounds a write, and the remainder of a message once it has begun.
+    /// Bounds a write, and the remainder of a message once it has begun. A stalled peer sends no
+    /// event; a card snapshot's page progress is not measured by this.
     pub io_timeout: Duration,
     /// How long the core may take to acknowledge a frame.
     pub ack_timeout: Duration,
@@ -121,6 +245,11 @@ struct Outgoing {
 struct Shared {
     generation: AtomicU64,
     tabs: Mutex<HashMap<TabId, SessionId>>,
+    /// The card snapshot in flight, by its tab (a snapshot's tab is also in `tabs`). At most
+    /// one: the helper's tab places are the pane tabs' first.
+    snapshots: Mutex<HashMap<TabId, Arc<SnapshotWatch>>>,
+    valve: Arc<dyn SnapshotValve>,
+    valve_threads: Mutex<Vec<JoinHandle<()>>>,
     queue: Arc<FrameQueue>,
     out: Mutex<Option<SyncSender<Outgoing>>>,
     exit: Mutex<Option<ExitReason>>,
@@ -226,6 +355,130 @@ impl Shared {
             Err(RemoteError::not_found(format!("tab {tab} is not open")))
         }
     }
+
+    /// A tab that a pane drives: not a card snapshot, which only a close or its answer ends.
+    fn require_pane(&self, tab: TabId) -> Result<(), RemoteError> {
+        self.require_tab(tab)?;
+        if lock(&self.snapshots).contains_key(&tab) {
+            return Err(RemoteError::invalid(format!(
+                "tab {tab} is a card snapshot and takes no commands"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Registers the snapshot of `tab`, whose place `reserve_tab` has taken. One at a time.
+    fn begin_snapshot(&self, id: RequestId, tab: TabId) -> Result<Arc<SnapshotWatch>, RemoteError> {
+        let mut snapshots = lock(&self.snapshots);
+        if !snapshots.is_empty() {
+            return Err(RemoteError::new(
+                ErrorKind::Busy,
+                "another card snapshot is already in flight",
+            ));
+        }
+        let watch = Arc::new(SnapshotWatch {
+            id,
+            tab,
+            finished: Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+            expired: AtomicBool::new(false),
+        });
+        snapshots.insert(tab, Arc::clone(&watch));
+        Ok(watch)
+    }
+
+    fn snapshot_of(&self, tab: TabId) -> Option<Arc<SnapshotWatch>> {
+        lock(&self.snapshots).get(&tab).cloned()
+    }
+
+    /// The one end of a snapshot. The first report wins; it answers the request and, unless the
+    /// page may still exist, frees the tab before the answer can be read, so the next request
+    /// of the core never meets a place that is about to be free.
+    fn finish_snapshot(&self, watch: &SnapshotWatch, outcome: SnapshotOutcome) {
+        {
+            let mut finished = lock(&watch.finished);
+            if *finished {
+                return;
+            }
+            *finished = true;
+        }
+        watch.changed.notify_all();
+        let result = match outcome {
+            SnapshotOutcome::Png(png) => {
+                self.release_snapshot(watch.tab);
+                Ok((Reply::Png, png))
+            }
+            SnapshotOutcome::Failed(error) => {
+                self.release_snapshot(watch.tab);
+                Err(if watch.expired.load(Ordering::Acquire) {
+                    RemoteError::new(
+                        ErrorKind::Expired,
+                        "the card snapshot did not finish within the helper's safety valve \
+                         and was closed",
+                    )
+                } else {
+                    error
+                })
+            }
+            SnapshotOutcome::CloseUnconfirmed(error) => Err(error),
+        };
+        self.respond(watch.id, result);
+    }
+
+    fn release_snapshot(&self, tab: TabId) {
+        lock(&self.snapshots).remove(&tab);
+        self.release_tab(tab);
+    }
+
+    /// Starts the safety valve of one snapshot. Its thread holds the backend, so it is joined
+    /// before [`serve`] returns (see [`Shared::end_snapshots`]): the backend must be dropped on
+    /// the thread that made it.
+    fn start_valve<B: Backend>(self: &Arc<Self>, backend: &Arc<B>, watch: Arc<SnapshotWatch>) {
+        let shared = Arc::clone(self);
+        let backend = Arc::clone(backend);
+        let thread = std::thread::spawn(move || {
+            if !shared.valve.fires(&watch) {
+                return;
+            }
+            watch.expired.store(true, Ordering::Release);
+            eprintln!(
+                "evorch-renderer: card snapshot of tab {} did not finish within the safety valve; closing it",
+                watch.tab
+            );
+            let outcome = match backend.cancel_snapshot(watch.tab) {
+                Ok(()) => SnapshotOutcome::Failed(RemoteError::internal("the snapshot expired")),
+                Err(error) => SnapshotOutcome::CloseUnconfirmed(error),
+            };
+            shared.finish_snapshot(&watch, outcome);
+        });
+        let mut threads = lock(&self.valve_threads);
+        let (done, running): (Vec<_>, Vec<_>) =
+            threads.drain(..).partition(|thread| thread.is_finished());
+        for thread in done {
+            let _ = thread.join();
+        }
+        *threads = running;
+        threads.push(thread);
+    }
+
+    /// Ends every snapshot that is still unanswered and waits for the valves: after the
+    /// backend has been told to shut down, nothing of a snapshot may outlive it.
+    fn end_snapshots(&self) {
+        let watches: Vec<_> = lock(&self.snapshots).values().cloned().collect();
+        for watch in watches {
+            self.finish_snapshot(
+                &watch,
+                SnapshotOutcome::Failed(RemoteError::new(
+                    ErrorKind::ShuttingDown,
+                    "the renderer is shutting down",
+                )),
+            );
+        }
+        let threads: Vec<_> = lock(&self.valve_threads).drain(..).collect();
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Handed to the backend when it starts: where it publishes frames and
@@ -275,6 +528,19 @@ pub fn serve<B: Backend>(
     config: ServeConfig,
     init: impl FnOnce(BackendContext) -> Result<B, RemoteError>,
 ) -> ExitReason {
+    serve_with_valve(control, frames, config, Arc::new(HelperValve), init)
+}
+
+/// [`serve`] with the safety valve of card snapshots chosen by the caller: a test seam, so
+/// that the valve's effect is checked without waiting for it.
+#[doc(hidden)]
+pub fn serve_with_valve<B: Backend>(
+    control: UnixStream,
+    frames: UnixStream,
+    config: ServeConfig,
+    valve: Arc<dyn SnapshotValve>,
+    init: impl FnOnce(BackendContext) -> Result<B, RemoteError>,
+) -> ExitReason {
     let (writer_stream, control_abort, frames_abort, frames_stream) = match (
         control.try_clone(),
         control.try_clone(),
@@ -288,6 +554,9 @@ pub fn serve<B: Backend>(
     let shared = Arc::new(Shared {
         generation: AtomicU64::new(0),
         tabs: Mutex::new(HashMap::new()),
+        snapshots: Mutex::new(HashMap::new()),
+        valve,
+        valve_threads: Mutex::new(Vec::new()),
         queue: Arc::new(FrameQueue::default()),
         out: Mutex::new(Some(out_tx)),
         exit: Mutex::new(None),
@@ -374,7 +643,7 @@ fn run<B: Backend>(
     let executor = {
         let shared = Arc::clone(shared);
         let backend = Arc::clone(&backend);
-        std::thread::spawn(move || execute_loop(&*backend, &shared, job_rx))
+        std::thread::spawn(move || execute_loop(&backend, &shared, job_rx))
     };
 
     let (reason, shutdown_id) = read_loop(control, shared, config, &job_tx);
@@ -385,6 +654,9 @@ fn run<B: Backend>(
     backend.shutdown();
     drop(job_tx);
     let _ = executor.join();
+    // A snapshot has been stopped by the backend by now; one that was not answered is, and the
+    // valves that hold the backend end, so the backend is dropped on this thread alone.
+    shared.end_snapshots();
     if let Some(id) = shutdown_id {
         // Answered after everything else, so it is the last message the core
         // reads; a response to an earlier request can never follow it.
@@ -481,7 +753,7 @@ fn read_loop(
     }
 }
 
-fn execute_loop<B: Backend>(backend: &B, shared: &Shared, jobs: Receiver<Job>) {
+fn execute_loop<B: Backend>(backend: &Arc<B>, shared: &Arc<Shared>, jobs: Receiver<Job>) {
     for Job { frame, body } in jobs {
         let result = if shared.shutting_down.load(Ordering::Acquire) {
             Err(RemoteError::new(
@@ -489,13 +761,66 @@ fn execute_loop<B: Backend>(backend: &B, shared: &Shared, jobs: Receiver<Job>) {
                 "the renderer is shutting down",
             ))
         } else {
-            execute(backend, shared, frame.request, body)
+            execute(backend, shared, frame.id, frame.request, body)
         };
-        shared.respond(frame.id, result);
+        // A card snapshot is answered later, by whoever ends it.
+        if let Some(result) = result.transpose() {
+            shared.respond(frame.id, result);
+        }
     }
 }
 
+/// Closes one tab, a card snapshot's included, which is cancelled and confirmed closed first.
+fn close_one<B: Backend>(backend: &B, shared: &Shared, tab: TabId) -> Result<(), RemoteError> {
+    if let Some(watch) = shared.snapshot_of(tab) {
+        backend.cancel_snapshot(tab)?;
+        shared.finish_snapshot(
+            &watch,
+            SnapshotOutcome::Failed(RemoteError::not_found(format!(
+                "the snapshot of tab {tab} was closed"
+            ))),
+        );
+        shared.release_snapshot(tab);
+    } else {
+        backend.close_tab(tab);
+        shared.release_tab(tab);
+    }
+    Ok(())
+}
+
+/// `Ok(None)`: the request is answered later (a card snapshot).
 fn execute<B: Backend>(
+    backend: &Arc<B>,
+    shared: &Arc<Shared>,
+    id: RequestId,
+    request: Request,
+    body: Vec<u8>,
+) -> Result<Option<(Reply, Vec<u8>)>, RemoteError> {
+    let Request::SnapshotArtifact(snapshot) = request else {
+        return execute_now(&**backend, shared, request, body).map(Some);
+    };
+    shared.reserve_tab(snapshot.tab, snapshot.session)?;
+    let watch = match shared.begin_snapshot(id, snapshot.tab) {
+        Ok(watch) => watch,
+        Err(error) => {
+            shared.release_tab(snapshot.tab);
+            return Err(error);
+        }
+    };
+    let files = snapshot.split_body(&body);
+    shared.start_valve(backend, Arc::clone(&watch));
+    backend.snapshot_artifact(
+        &snapshot,
+        files,
+        SnapshotDone {
+            watch,
+            shared: Arc::clone(shared),
+        },
+    );
+    Ok(None)
+}
+
+fn execute_now<B: Backend>(
     backend: &B,
     shared: &Shared,
     request: Request,
@@ -522,11 +847,11 @@ fn execute<B: Backend>(
             }
         }
         Request::Resize { tab, viewport } => {
-            shared.require_tab(tab)?;
+            shared.require_pane(tab)?;
             done(backend.resize(tab, viewport))
         }
         Request::SetStreaming { tab, enabled } => {
-            shared.require_tab(tab)?;
+            shared.require_pane(tab)?;
             // Enabled first so the repaint the backend forces is accepted.
             if enabled {
                 shared.queue.set_streaming(tab, true);
@@ -538,11 +863,11 @@ fn execute<B: Backend>(
             done(result)
         }
         Request::SetFrameRate { tab, frame_rate } => {
-            shared.require_tab(tab)?;
+            shared.require_pane(tab)?;
             done(backend.set_frame_rate(tab, frame_rate))
         }
         Request::Capture { tab, timeout_ms } => {
-            shared.require_tab(tab)?;
+            shared.require_pane(tab)?;
             backend
                 .capture(tab, ms(timeout_ms))
                 .map(|png| (Reply::Png, png))
@@ -553,25 +878,24 @@ fn execute<B: Backend>(
             params,
             timeout_ms,
         } => {
-            shared.require_tab(tab)?;
+            shared.require_pane(tab)?;
             backend
                 .cdp(tab, &method, params, ms(timeout_ms))
                 .map(|result| (Reply::Cdp { result }, Vec::new()))
         }
         Request::Settle { tab, timeout_ms } => {
-            shared.require_tab(tab)?;
+            shared.require_pane(tab)?;
             done(backend.settle(tab, ms(timeout_ms)))
         }
         Request::TakeNotices { tab } => {
-            shared.require_tab(tab)?;
+            shared.require_pane(tab)?;
             backend
                 .take_notices(tab)
                 .map(|notices| (Reply::Notices(notices.bounded()), Vec::new()))
         }
         Request::CloseTab { tab } => {
             shared.require_tab(tab)?;
-            backend.close_tab(tab);
-            shared.release_tab(tab);
+            close_one(backend, shared, tab)?;
             Ok((Reply::Done, Vec::new()))
         }
         Request::CloseSession { session } => {
@@ -580,14 +904,21 @@ fn execute<B: Backend>(
                 .filter(|(_, owner)| **owner == session)
                 .map(|(tab, _)| *tab)
                 .collect();
+            // Every tab is tried; the first close that could not be confirmed is the answer.
+            let mut unconfirmed = None;
             for tab in tabs {
-                backend.close_tab(tab);
-                shared.release_tab(tab);
+                if let Err(error) = close_one(backend, shared, tab) {
+                    unconfirmed.get_or_insert(error);
+                }
             }
-            Ok((Reply::Done, Vec::new()))
+            match unconfirmed {
+                Some(error) => Err(error),
+                None => Ok((Reply::Done, Vec::new())),
+            }
         }
-        // Both are answered before a request reaches the executor.
-        Request::Hello { .. } | Request::Shutdown => {
+        // Both are answered before a request reaches the executor; a snapshot is started by
+        // `execute`.
+        Request::Hello { .. } | Request::Shutdown | Request::SnapshotArtifact(_) => {
             Err(RemoteError::internal("request reached the executor twice"))
         }
     }

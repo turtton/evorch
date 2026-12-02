@@ -16,6 +16,8 @@ mod artifact;
 #[cfg(feature = "cef")]
 mod browser;
 #[cfg(feature = "cef")]
+mod card;
+#[cfg(feature = "cef")]
 pub mod devtools;
 #[cfg(feature = "cef")]
 mod host;
@@ -36,6 +38,8 @@ pub use agent::{AgentPage, CefTarget};
 pub use artifact::{ArtifactContext, NetLog};
 #[cfg(feature = "cef")]
 pub use browser::{DialogKind, Dialogs, JsDialog, OsrBrowser, RawFrame, Status};
+#[cfg(feature = "cef")]
+pub use card::{CardEnd, CardJob, CardStage};
 #[cfg(feature = "cef")]
 pub use page::{ArtifactPage, PageSpec};
 #[cfg(feature = "cef")]

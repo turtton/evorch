@@ -39,3 +39,7 @@ required-features = ["cef"]
 [[test]]
 name = "interaction"
 required-features = ["cef"]
+
+[[test]]
+name = "card_snapshot"
+required-features = ["cef"]

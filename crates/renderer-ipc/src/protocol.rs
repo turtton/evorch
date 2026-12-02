@@ -7,7 +7,9 @@ use serde_json::Value;
 
 pub use crate::ids::{RendererGeneration, RequestId, SessionId, TabId};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version 2 adds [`Request::SnapshotArtifact`] and [`ErrorKind::Expired`]. `Hello` refuses a
+/// peer of another version, so a helper that cannot take a card snapshot is never asked to.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Tabs one helper hosts at once. Bounds the pending-frame memory too.
 pub const MAX_TABS: usize = 4;
@@ -78,6 +80,29 @@ pub struct OpenArtifact {
     pub timeout_ms: u32,
 }
 
+/// Asks for one still picture of an offline artifact page: the helper opens the page at
+/// `viewport` without streaming, waits for it to load, captures one PNG once Chromium has
+/// rendered it and closes it. The request body is the bundle's files concatenated in `files`
+/// order, as for [`OpenArtifact`].
+///
+/// It carries no timeout: the picture is ready when the page's own load and Chromium's
+/// screenshot say so, not after a time. A request that is still unanswered is ended by
+/// `CloseTab`/`CloseSession` for its tab (the answer is then an error), by `Shutdown`, by the
+/// connection closing, and, if the page never finishes, by the helper's safety valve
+/// ([`MAX_TIMEOUT_MS`] for the whole snapshot, answered with [`ErrorKind::Expired`]).
+///
+/// A snapshot's tab is not streamed, resized, driven by input or reachable by DevTools
+/// commands: only its answer or a close leaves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotArtifact {
+    pub session: SessionId,
+    pub tab: TabId,
+    pub viewport: Viewport,
+    /// Maximum off-screen frame rate, 1..=[`MAX_FRAME_RATE`].
+    pub frame_rate: u8,
+    pub files: Vec<BundleFile>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
@@ -86,6 +111,10 @@ pub enum Request {
         protocol: u16,
     },
     OpenArtifact(OpenArtifact),
+    /// One card snapshot (see [`SnapshotArtifact`]). The response, once it comes, is
+    /// [`Reply::Png`] with the picture as its body; the helper goes on with other requests
+    /// while the page loads.
+    SnapshotArtifact(SnapshotArtifact),
     Resize {
         tab: TabId,
         viewport: Viewport,
@@ -158,6 +187,9 @@ pub enum ErrorKind {
     Internal,
     /// The helper is shutting down.
     ShuttingDown,
+    /// The helper's safety valve ended a card snapshot whose page never finished. It is not a
+    /// load failure of the page: nothing about the page was learned.
+    Expired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,54 +463,114 @@ fn validate_bundle_path(path: &str) -> Result<(), RemoteError> {
     Ok(())
 }
 
+fn validate_frame_rate(frame_rate: u8) -> Result<(), RemoteError> {
+    if frame_rate == 0 || frame_rate > MAX_FRAME_RATE {
+        return Err(RemoteError::invalid(format!(
+            "frame_rate {frame_rate} is outside 1..={MAX_FRAME_RATE}"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks a bundle's files against the body that carries them.
+fn validate_bundle(files: &[BundleFile], body_len: usize) -> Result<(), RemoteError> {
+    if files.is_empty() || files.len() > MAX_BUNDLE_FILES {
+        return Err(RemoteError::invalid(format!(
+            "a bundle has 1..={MAX_BUNDLE_FILES} files, got {}",
+            files.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut total: u64 = 0;
+    for file in files {
+        validate_bundle_path(&file.path)?;
+        if file.mime.is_empty()
+            || file.mime.len() > MAX_MIME_BYTES
+            || file.mime.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(RemoteError::invalid(format!(
+                "bundle file {:?} has an invalid mime type",
+                file.path
+            )));
+        }
+        if !seen.insert(file.path.as_str()) {
+            return Err(RemoteError::invalid(format!(
+                "bundle file {:?} appears twice",
+                file.path
+            )));
+        }
+        total = total.saturating_add(file.len);
+    }
+    if !seen.contains(INDEX_PATH) {
+        return Err(RemoteError::invalid(format!(
+            "a bundle must contain {INDEX_PATH}"
+        )));
+    }
+    if total != body_len as u64 {
+        return Err(RemoteError::invalid(format!(
+            "bundle files add up to {total} bytes but the body has {body_len}"
+        )));
+    }
+    Ok(())
+}
+
+/// Splits a request body into the files `files` announces; the length was checked by
+/// [`validate_bundle`].
+fn split_bundle(files: &[BundleFile], body: &[u8]) -> Vec<(String, String, Vec<u8>)> {
+    let mut offset = 0usize;
+    files
+        .iter()
+        .map(|file| {
+            let end = offset + file.len as usize;
+            let bytes = body[offset..end].to_vec();
+            offset = end;
+            (file.path.clone(), file.mime.clone(), bytes)
+        })
+        .collect()
+}
+
+impl SnapshotArtifact {
+    fn validate(&self, body_len: usize) -> Result<(), RemoteError> {
+        self.viewport.validate()?;
+        validate_frame_rate(self.frame_rate)?;
+        validate_bundle(&self.files, body_len)
+    }
+
+    /// Builds the request and its body from `(path, mime, bytes)` files.
+    pub fn with_files(
+        session: SessionId,
+        tab: TabId,
+        viewport: Viewport,
+        frame_rate: u8,
+        files: Vec<(String, String, Vec<u8>)>,
+    ) -> (Self, Vec<u8>) {
+        let (open, body) =
+            OpenArtifact::with_files(session, tab, viewport, frame_rate, MAX_TIMEOUT_MS, files);
+        (
+            Self {
+                session,
+                tab,
+                viewport,
+                frame_rate,
+                files: open.files,
+            },
+            body,
+        )
+    }
+
+    /// Splits a request body into the files it announces. The body length was checked by
+    /// [`Request::validate`].
+    pub fn split_body(&self, body: &[u8]) -> Vec<(String, String, Vec<u8>)> {
+        split_bundle(&self.files, body)
+    }
+}
+
 impl OpenArtifact {
     fn validate(&self, body_len: usize) -> Result<(), RemoteError> {
         self.viewport.validate()?;
-        if self.frame_rate == 0 || self.frame_rate > MAX_FRAME_RATE {
-            return Err(RemoteError::invalid(format!(
-                "frame_rate {} is outside 1..={MAX_FRAME_RATE}",
-                self.frame_rate
-            )));
-        }
+        validate_frame_rate(self.frame_rate)?;
         validate_timeout(self.timeout_ms)?;
-        if self.files.is_empty() || self.files.len() > MAX_BUNDLE_FILES {
-            return Err(RemoteError::invalid(format!(
-                "a bundle has 1..={MAX_BUNDLE_FILES} files, got {}",
-                self.files.len()
-            )));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut total: u64 = 0;
-        for file in &self.files {
-            validate_bundle_path(&file.path)?;
-            if file.mime.is_empty()
-                || file.mime.len() > MAX_MIME_BYTES
-                || file.mime.bytes().any(|b| b.is_ascii_control())
-            {
-                return Err(RemoteError::invalid(format!(
-                    "bundle file {:?} has an invalid mime type",
-                    file.path
-                )));
-            }
-            if !seen.insert(file.path.as_str()) {
-                return Err(RemoteError::invalid(format!(
-                    "bundle file {:?} appears twice",
-                    file.path
-                )));
-            }
-            total = total.saturating_add(file.len);
-        }
-        if !seen.contains(INDEX_PATH) {
-            return Err(RemoteError::invalid(format!(
-                "a bundle must contain {INDEX_PATH}"
-            )));
-        }
-        if total != body_len as u64 {
-            return Err(RemoteError::invalid(format!(
-                "bundle files add up to {total} bytes but the body has {body_len}"
-            )));
-        }
-        Ok(())
+        validate_bundle(&self.files, body_len)
     }
 
     /// Builds the request and its body from `(path, mime, bytes)` files.
@@ -516,16 +608,7 @@ impl OpenArtifact {
     /// Splits a request body into the files it announces. The body length was
     /// checked by [`Request::validate`].
     pub fn split_body(&self, body: &[u8]) -> Vec<(String, String, Vec<u8>)> {
-        let mut offset = 0usize;
-        self.files
-            .iter()
-            .map(|file| {
-                let end = offset + file.len as usize;
-                let bytes = body[offset..end].to_vec();
-                offset = end;
-                (file.path.clone(), file.mime.clone(), bytes)
-            })
-            .collect()
+        split_bundle(&self.files, body)
     }
 }
 
@@ -555,6 +638,7 @@ impl Request {
                 Ok(())
             }
             Self::OpenArtifact(open) => open.validate(body_len),
+            Self::SnapshotArtifact(snapshot) => snapshot.validate(body_len),
             Self::Resize { viewport, .. } => {
                 no_body()?;
                 viewport.validate()

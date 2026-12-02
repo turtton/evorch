@@ -25,8 +25,10 @@ pub(in crate::core_client) enum Served {
         input: Input,
     },
     Close,
+    /// The card snapshot was sent to the helper; it is answered by [`LocalPreview::answer_snapshot`].
     Snapshot {
         tab: TabId,
+        html: Vec<u8>,
     },
 }
 
@@ -66,7 +68,15 @@ impl LocalPreview {
             }
             Work::Action(action) => Served::Action { tab, action },
             Work::Input(input) => Served::Input { input },
-            Work::SnapshotCapture => Served::Snapshot { tab },
+            Work::Snapshot(open) => {
+                if let Some(slot) = self.shared.state.lock().unwrap().tabs.get_mut(&tab) {
+                    slot.opened = true;
+                }
+                Served::Snapshot {
+                    tab,
+                    html: open.html,
+                }
+            }
         })
     }
 
@@ -79,7 +89,7 @@ impl LocalPreview {
         self.shared.state.lock().unwrap().helper_lost = true;
     }
 
-    /// The helper answers the Capture of a card snapshot (its tab is closed in the same step).
+    /// The helper answers a card snapshot (its tab is closed in the same step).
     pub(in crate::core_client) fn answer_snapshot(
         &self,
         tab: TabId,
