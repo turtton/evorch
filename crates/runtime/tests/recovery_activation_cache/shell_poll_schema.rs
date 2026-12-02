@@ -97,23 +97,27 @@ pub(super) fn assert_wake_transition(requests: &[Value], boundary: usize) {
     let ends_start = "ends a start or poll wait early";
     assert!(!before_definition.to_string().contains(ends_start));
     assert!(after_definition.to_string().contains(ends_start));
+    // Apart from the tool description and the `yield_ms` description, the whole
+    // definition (every other parameter, bound and default) is as it was sent.
+    let neutral = |definition: &Value| {
+        let mut definition = definition.clone();
+        let holder = if definition["description"].is_null() {
+            &mut definition["function"]
+        } else {
+            &mut definition
+        };
+        holder["description"] = Value::Null;
+        let parameters = if holder["parameters"].is_null() {
+            &mut holder["function"]["parameters"]
+        } else {
+            &mut holder["parameters"]
+        };
+        parameters["properties"]["yield_ms"]["description"] = Value::Null;
+        definition
+    };
+    assert_eq!(neutral(before_definition), neutral(after_definition));
     let (before_parameters, after_parameters) =
         (parameters(before_definition), parameters(after_definition));
-    for key in ["max_wait_ms", "return_on"] {
-        assert_eq!(
-            before_parameters["properties"][key], after_parameters["properties"][key],
-            "{key} is untouched"
-        );
-    }
-    let names = |parameters: &Value| {
-        parameters["properties"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(names(before_parameters), names(after_parameters));
     assert_ne!(
         before_parameters["properties"]["yield_ms"]["description"],
         after_parameters["properties"]["yield_ms"]["description"]

@@ -452,20 +452,10 @@ async fn shell_wake_scenario(wire: Wire, wake: Wake) {
 
     let requests = requests(&harness);
     assert_eq!(requests.len(), 4);
-    let first_result = requests[1].to_string();
-    assert!(first_result.contains(WAKE_NOTICE), "{first_result}");
-    assert!(first_result.contains(&format!("action:poll with job_id:{handle}")));
     for later in &requests[1..] {
-        assert_eq!(later.to_string().matches(WAKE_TEXT).count(), 1);
+        assert_wake_history(wire, later, &handle, false);
     }
-    let last = requests[3].to_string();
-    let position = |needle: &str| last.find(needle).unwrap_or_else(|| panic!("{needle}"));
-    assert_eq!(last.matches(WAKE_NOTICE).count(), 1);
-    assert_eq!(last.matches("status: completed").count(), 1);
-    assert!(position(WAKE_NOTICE) < position(WAKE_TEXT));
-    assert!(position(WAKE_TEXT) < position("poll-call"));
-    assert!(position("poll-call") < position("status: completed"));
-    assert!(last.contains("finished"));
+    assert_wake_history(wire, &requests[3], &handle, true);
     if let Some((_storage, config)) = config {
         assert_eq!(
             receipt(&harness, "wake").status,
@@ -538,4 +528,114 @@ async fn shell_parent_message_wake_is_once_only_and_preserves_the_wire_prefix() 
     ] {
         shell_wake_scenario(wire, Wake::Parent(kind)).await;
     }
+}
+
+/// One history item as the provider received it, whatever the wire shape.
+#[derive(Debug)]
+enum WireItem {
+    Call { id: String, arguments: String },
+    Result { id: String, body: String },
+    User(String),
+}
+
+fn wire_items(wire: Wire, request: &Value) -> Vec<WireItem> {
+    let mut items = Vec::new();
+    if matches!(wire, Wire::ChatCompletions) {
+        for message in request["messages"].as_array().unwrap() {
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                items.push(WireItem::Call {
+                    id: call["id"].as_str().unwrap().into(),
+                    arguments: call["function"]["arguments"].as_str().unwrap().into(),
+                });
+            }
+            match message["role"].as_str() {
+                Some("tool") => items.push(WireItem::Result {
+                    id: message["tool_call_id"].as_str().unwrap().into(),
+                    body: message["content"].to_string(),
+                }),
+                Some("user") => items.push(WireItem::User(message.to_string())),
+                _ => {}
+            }
+        }
+    } else {
+        for item in request["input"].as_array().unwrap() {
+            match item["type"].as_str() {
+                Some("function_call") => items.push(WireItem::Call {
+                    id: item["call_id"].as_str().unwrap().into(),
+                    arguments: item["arguments"].as_str().unwrap().into(),
+                }),
+                Some("function_call_output") => items.push(WireItem::Result {
+                    id: item["call_id"].as_str().unwrap().into(),
+                    body: item["output"].to_string(),
+                }),
+                _ if item["role"] == "user" => items.push(WireItem::User(item.to_string())),
+                _ => {}
+            }
+        }
+    }
+    items
+}
+
+/// The history a wake leaves, read as structure: the start's own call has one
+/// early-return result naming the job, the message follows it once, and once
+/// the model polls that job, that poll's own call has the one terminal result.
+fn assert_wake_history(wire: Wire, request: &Value, handle: &str, polled: bool) {
+    let items = wire_items(wire, request);
+    let only = |matching: &dyn Fn(&WireItem) -> bool, what: &str| {
+        let found: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matching(item))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(found.len(), 1, "{what}: {items:#?}");
+        found[0]
+    };
+    let call = |wanted: &'static str| move |item: &WireItem| matches!(item, WireItem::Call { id, .. } if id == wanted);
+    let result = |wanted: &'static str| move |item: &WireItem| matches!(item, WireItem::Result { id, .. } if id == wanted);
+    let body = |index: usize| match &items[index] {
+        WireItem::Result { body, .. } => body.clone(),
+        other => panic!("{other:?}"),
+    };
+    let start_call = only(&call("shell-start"), "the start call");
+    let start_result = only(&result("shell-start"), "the start's result");
+    let early = body(start_result);
+    assert!(early.contains(WAKE_NOTICE), "{early}");
+    assert!(early.contains("status: running"), "{early}");
+    assert!(early.contains(&format!("action:poll with job_id:{handle}")));
+    assert!(
+        !early.contains(WAKE_TEXT),
+        "the result never carries the body"
+    );
+    let wake = only(
+        &|item| matches!(item, WireItem::User(text) if text.contains(WAKE_TEXT)),
+        "the message body",
+    );
+    assert!(start_call < start_result && start_result < wake);
+    if !polled {
+        return;
+    }
+    let poll_call = only(&call("poll-call"), "the poll call");
+    let poll_result = only(&result("poll-call"), "the poll's result");
+    let WireItem::Call { arguments, .. } = &items[poll_call] else {
+        unreachable!()
+    };
+    let arguments: Value = serde_json::from_str(arguments).unwrap();
+    assert_eq!(arguments["action"], "poll");
+    assert_eq!(arguments["job_id"], handle);
+    assert!(wake < poll_call && poll_call < poll_result);
+    let end = body(poll_result);
+    assert!(
+        end.contains("status: completed") && end.contains("finished"),
+        "{end}"
+    );
+    assert!(!end.contains(WAKE_NOTICE), "{end}");
+    let terminal = items
+        .iter()
+        .filter(|item| matches!(item, WireItem::Result { body, .. } if body.contains("status: completed")))
+        .count();
+    assert_eq!(
+        terminal, 1,
+        "only the poll's call carries the terminal result"
+    );
 }

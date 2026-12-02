@@ -108,7 +108,7 @@ async fn input_ends_an_omitted_yield_start_and_a_poll_collects_the_same_process(
     );
     pending(starting.as_mut()).await;
     wake.send_replace(true);
-    let result = starting.await.unwrap();
+    let result = ready_now(starting.as_mut()).await.unwrap();
     assert_eq!(detail(&result)["status"], "running");
     let handle = detail(&result)["job_id"].as_str().unwrap().to_owned();
     assert!(result.content.contains(NOTICE), "{}", result.content);
@@ -156,7 +156,7 @@ async fn input_ends_an_explicit_yield_start_and_keeps_stdin_open() {
     ));
     pending(starting.as_mut()).await;
     wake.send_replace(true);
-    let result = starting.await.unwrap();
+    let result = ready_now(starting.as_mut()).await.unwrap();
     let handle = detail(&result)["job_id"].as_str().unwrap().to_owned();
     assert_eq!(detail(&result)["status"], "running");
     assert!(result.content.contains(NOTICE), "{}", result.content);
@@ -185,13 +185,11 @@ async fn input_that_arrived_before_the_start_returns_the_handle_at_once() {
     let shell = shell();
     let (wake, _) = tokio::sync::watch::channel(true);
     let ctx = model_context("early", &wake, crate::executor::ShellWaitPolicy::AutoYield);
-    let result = shell
-        .execute_with_context(
-            &ctx,
-            json!({"command":"IFS= read -r _", "yield_ms":600_000}),
-        )
-        .await
-        .unwrap();
+    let mut starting = std::pin::pin!(shell.execute_with_context(
+        &ctx,
+        json!({"command":"IFS= read -r _", "yield_ms":600_000})
+    ));
+    let result = ready_now(starting.as_mut()).await.unwrap();
     assert_eq!(detail(&result)["status"], "running");
     assert!(result.content.contains(NOTICE), "{}", result.content);
     shell.drain_shell_jobs("early").await.unwrap();
@@ -229,4 +227,14 @@ async fn a_zero_yield_and_an_internal_terminal_wait_ignore_input() {
     let result = waiting.await.unwrap();
     assert!(result.content.contains("finished"), "{}", result.content);
     assert!(!result.content.contains(NOTICE));
+}
+
+/// Drives `future` once and requires it to finish: a wake must end a wait by
+/// itself, not by letting the paused clock advance to a deadline.
+async fn ready_now<F: Future>(mut future: std::pin::Pin<&mut F>) -> F::Output {
+    std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+        Poll::Ready(output) => Poll::Ready(output),
+        Poll::Pending => panic!("the wake must end the wait without a timer"),
+    })
+    .await
 }
