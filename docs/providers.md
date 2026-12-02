@@ -328,16 +328,20 @@ Failures are classified for routing as follows:
 | HTTP 402 | quota | whole profile | `Retry-After`, else `quota_secs` |
 | Kimi subscription HTTP 403 whose body reports a usage limit | quota | whole profile | `Retry-After`, else `quota_secs` |
 | Codex non-`off` Daybreak HTTP 403 / stream 400 with exact code `access_program_not_enabled` *(shape is source-derived and unverified)* | auth | that `(profile, model, speed, daybreak)` member only | lifetime of the run's health (not persisted) |
-| Other HTTP 401 / 403 | auth | whole profile | until settings are reloaded |
+| Other HTTP 401 / 403 | auth | whole profile | fixed 60 seconds (not configurable) |
 | HTTP 429 / rate-limit response | rate limited | that `(profile, model)` across all attributes | `Retry-After`, else `rate_limit_secs` |
 | HTTP 5xx, timeout, other | — | none | — |
 
 Cooldown health is kept per run ID, so a failure skips the affected candidate
-only within that run. Cooldowns are not carried to other runs, including new
-and continued runs; a continued run inherits only the root route pin.
-Reconfiguring the model resets health. A `CooldownStarted` event records the
-target, cause, and duration; there is no matching end event. A cooldown is
-never shortened by a later, shorter failure.
+only within that run. General auth failures ignore `Retry-After` and
+`routing.cooldown`; the profile becomes eligible again when the fixed deadline
+passes, but expiration does not trigger an automatic retry. If a later request
+reaches the profile and fails with auth again, a new 60-second deadline is
+recorded from that failure (an existing later deadline is never shortened).
+Cooldowns are not carried to other runs, including new and continued runs; a
+continued run inherits only the root route pin. Reconfiguring the model resets
+health. A `CooldownStarted` event records the target, cause, and duration;
+there is no matching end event.
 
 The default periods can be changed under `[routing]`; a role profile's
 `routing` table accepts the same keys:
