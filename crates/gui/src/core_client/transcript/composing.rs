@@ -11,6 +11,7 @@ use crate::theme::{
 };
 use egui::{Label, RichText, Sense, Ui, UiBuilder};
 use egui_commonmark::TextPiece;
+use std::borrow::Cow;
 use workbench_protocol::ids::RunId;
 use workbench_protocol::namespaces::conversation::{
     ComposingPreview, PreparingTool, ReasoningPreview,
@@ -21,10 +22,13 @@ const CLOSED_LINES: usize = 3;
 /// Bytes of those lines shown at most, so that one very long line cannot fill the screen.
 const CLOSED_BYTES: usize = 1024;
 
+/// The previews to draw in `scope`. A call whose committed row is already known is not drawn: the
+/// row came first (a history page can be read before the commit event), and it is the row
+/// that stands for the call.
 pub(super) fn shown<'a>(
     cache: &'a Cache,
     scope: Scope<'_>,
-) -> Vec<(&'a RunId, &'a ComposingPreview)> {
+) -> Vec<(&'a RunId, Cow<'a, ComposingPreview>)> {
     cache
         .composing
         .iter()
@@ -42,7 +46,27 @@ pub(super) fn shown<'a>(
                     run: selected_run,
                 } => thread == selected && run == selected_run,
             };
-            in_scope.then_some((run, preview))
+            if !in_scope {
+                return None;
+            }
+            let committed = |tool: &PreparingTool| {
+                tool.call_id
+                    .as_deref()
+                    .is_some_and(|id| cache.has_committed_call(thread.as_str(), run.as_str(), id))
+            };
+            if !preview.tools.iter().any(committed) {
+                return Some((run, Cow::Borrowed(preview)));
+            }
+            let mut left = Some(preview.clone());
+            for id in preview
+                .tools
+                .iter()
+                .filter(|tool| committed(tool))
+                .filter_map(|tool| tool.call_id.as_deref())
+            {
+                ComposingPreview::retire_tool(&mut left, id);
+            }
+            left.map(|preview| (run, Cow::Owned(preview)))
         })
         .collect()
 }
@@ -58,7 +82,7 @@ fn key(run: &RunId) -> String {
 /// Only the reply is searched; the reasoning and the calls are not messages yet.
 pub(super) fn rows(
     ui: &mut Ui,
-    previews: &[(&RunId, &ComposingPreview)],
+    previews: &[(&RunId, Cow<'_, ComposingPreview>)],
     find: Option<&FindFrame>,
 ) {
     for (run, preview) in previews {
@@ -149,11 +173,9 @@ fn thinking(ui: &mut Ui, run: &RunId, reasoning: &ReasoningPreview) {
 
 /// The call's name and how much of its arguments has arrived; opened, the end of them.
 fn preparing(ui: &mut Ui, run: &RunId, tool: &PreparingTool) {
-    let call = tool
-        .call_id
-        .clone()
-        .unwrap_or_else(|| format!("#{}", tool.index));
-    let id = egui::Id::new(("composing-tool-open", run.as_str(), call));
+    // Keyed by the call's place in the response, which is known from the first fragment; its
+    // id may arrive later, and an open row must not close when it does.
+    let id = egui::Id::new(("composing-tool-open", run.as_str(), tool.index));
     toggle(ui, id, |ui, open| {
         let title = icons::with_icon(icons::WRENCH, format!("{} を準備中", tool.name));
         ui.add(Label::new(muted(format!("{} {title}", caret(open)))).selectable(false));
@@ -592,5 +614,96 @@ mod tests {
         harness.get_by_label_contains("edit_file を準備中").click();
         harness.run_steps(3);
         harness.get_by_label(&format!("…{{\"token\":\"{secret}\""));
+    }
+
+    // Given: a call being prepared whose id is not known yet, and opened
+    // When: the id arrives with a later fragment
+    // Then: the row stays open
+    #[test]
+    fn an_opened_call_stays_open_when_its_id_arrives() {
+        let thread = ThreadId::new("thread").unwrap();
+        let root = RunId::new("root").unwrap();
+        let cache = cache_with_runs(&thread, &[(&root, None)]);
+        let mut harness = screen(&thread, cache);
+        let prepare = |call_id: Option<&str>, tail: &str| {
+            Some(ComposingPreview {
+                tools: vec![PreparingTool {
+                    call_id: call_id.map(str::to_owned),
+                    ..tool(12, tail)
+                }],
+                ..Default::default()
+            })
+        };
+        apply(
+            &mut harness.state_mut().0,
+            1,
+            change(&thread, &root, prepare(None, "{\"a\"")),
+        );
+        harness.run_steps(3);
+        harness.get_by_label_contains("edit_file を準備中").click();
+        harness.run_steps(3);
+        harness.get_by_label("…{\"a\"");
+        apply(
+            &mut harness.state_mut().0,
+            2,
+            change(&thread, &root, prepare(Some("call-1"), "{\"a\":1")),
+        );
+        harness.run_steps(3);
+        harness.get_by_label("…{\"a\":1");
+    }
+
+    // Given: a call being prepared
+    // When: the page of committed history holding its row is read before the commit event
+    // Then: only the committed row stands for the call, and the reply beside it stays
+    #[test]
+    fn a_call_whose_committed_row_is_already_known_is_not_drawn_twice() {
+        let thread = ThreadId::new("thread").unwrap();
+        let root = RunId::new("root").unwrap();
+        let cache = cache_with_runs(&thread, &[(&root, None)]);
+        let mut harness = screen(&thread, cache);
+        let both = ComposingPreview {
+            text: Some("Editing the file".into()),
+            tools: vec![
+                tool(5, "{"),
+                PreparingTool {
+                    index: 1,
+                    call_id: Some("call-2".into()),
+                    ..tool(5, "{")
+                },
+            ],
+            ..Default::default()
+        };
+        apply(
+            &mut harness.state_mut().0,
+            1,
+            change(&thread, &root, Some(both)),
+        );
+        harness.run_steps(3);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("edit_file を準備中")
+                .count(),
+            2
+        );
+
+        let row = serde_json::json!({
+            "thread": thread, "run": root, "index": "1", "role": "tool",
+            "content": {"type": "inline", "payload": {"text": "done"}},
+            "tool": {"tool_name": "edit_file", "call_id": "call-1", "status": "succeeded"}
+        });
+        let page = workbench_protocol::views::Page {
+            items: vec![serde_json::from_value(row).unwrap()],
+            next_cursor: None,
+            snapshot_revision: workbench_protocol::wire::Revision(1),
+        };
+        harness.state_mut().0.history_page("thread", page, false);
+        harness.run_steps(3);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("edit_file を準備中")
+                .count(),
+            1
+        );
+        harness.get_by_label("Editing the file");
     }
 }

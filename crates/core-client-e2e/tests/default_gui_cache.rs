@@ -295,7 +295,9 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     const PREVIEW: &str = "preview_only_marker_384";
     const THINKING: &str = "thinking_only_marker_517";
     const TOOL: &str = "tool_only_marker_731";
-    const ARGUMENTS: &str = "{\"arguments_only_marker_902\":";
+    // Plain words, so that JSON escaping of a body cannot hide them from a search.
+    const ARGUMENT_MARKER: &str = "arguments_only_marker_902";
+    let arguments = format!("{{\"{ARGUMENT_MARKER}\":");
     let (gate, arrived) = mock_openai::ResponseGate::new();
     let mut core = Core::start(
         vec![
@@ -362,7 +364,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
             index: 0,
             call_id: Some("call_marker".into()),
             tool_name: Some(TOOL.into()),
-            arguments_delta: ARGUMENTS.into(),
+            arguments_delta: arguments.clone(),
         },
     ));
     until(&shared, "the draft, reasoning and prepared call", |s| {
@@ -376,8 +378,8 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
                         .is_some_and(|r| r.text == THINKING)
                     && matches!(&preview.tools[..], [tool] if tool.name == TOOL
                     && tool.call_id.as_deref() == Some("call_marker")
-                    && tool.received_bytes.get() == ARGUMENTS.len() as u64
-                    && tool.arguments_tail == ARGUMENTS)
+                    && tool.received_bytes.get() == arguments.len() as u64
+                    && tool.arguments_tail == arguments)
             })
     })
     .await;
@@ -480,7 +482,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         panic!("expected committed history");
     };
     let history_json = serde_json::to_string(&history).unwrap();
-    for marker in [PREVIEW, THINKING, TOOL, ARGUMENTS] {
+    for marker in [PREVIEW, THINKING, TOOL, ARGUMENT_MARKER] {
         assert!(
             !history_json.contains(marker),
             "{marker} is not committed history"
@@ -511,6 +513,10 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         !contains(TOOL),
         "a call being prepared must not be persisted"
     );
+    assert!(
+        !contains(ARGUMENT_MARKER),
+        "the arguments of a call being prepared must not be persisted"
+    );
 
     let requests: Vec<_> = core
         .mock
@@ -521,7 +527,7 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     assert_eq!(requests.len(), 4, "one provider request per turn");
     assert!(requests.iter().skip(1).all(|r| {
         let body = r.body.to_string();
-        [PREVIEW, THINKING, TOOL, "arguments_only_marker_902"]
+        [PREVIEW, THINKING, TOOL, ARGUMENT_MARKER]
             .iter()
             .all(|marker| !body.contains(marker))
     }));

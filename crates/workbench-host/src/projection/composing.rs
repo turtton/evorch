@@ -204,10 +204,12 @@ impl ToolDraft {
     }
 }
 
-/// An id or name from the first fragment of a call, kept only if it can be shown whole.
+/// An id or name from the first fragment of a call, kept as written and only if it can be
+/// shown whole. A value of nothing but whitespace names nothing, so a later fragment may
+/// still supply the real one.
 fn assign(slot: &mut Option<String>, unshowable: &mut bool, value: Option<&str>) {
     match value {
-        Some(value) if slot.is_none() && !value.is_empty() => {
+        Some(value) if slot.is_none() && !value.trim().is_empty() => {
             if value.len() <= MAX_NAME_BYTES {
                 *slot = Some(value.to_owned());
             } else {
@@ -267,10 +269,17 @@ impl Draft {
                 text: shown.to_owned(),
             }
         });
+        let mut ids = std::collections::BTreeSet::new();
         let tools = self
             .tools
             .iter()
             .filter(|(_, tool)| tool.previewable())
+            // One call id names one call: a repeat could not be taken over on its own.
+            .filter(|(_, tool)| {
+                tool.call_id
+                    .as_ref()
+                    .is_none_or(|id| ids.insert(id.as_str()))
+            })
             .map(|(index, tool)| PreparingTool {
                 index: *index,
                 call_id: tool.call_id.clone(),
@@ -755,6 +764,62 @@ mod tests {
         let second = show(&mut state, "r").unwrap().tools.remove(0);
         assert_eq!(second.arguments_tail, first.arguments_tail);
         assert_eq!(second.received_bytes.get(), first.received_bytes.get() + 2);
+    }
+
+    #[test]
+    fn a_name_of_only_whitespace_names_nothing_and_a_later_real_one_is_taken_as_written() {
+        let mut state = Composing::default();
+        open(&mut state, "r");
+        call(&mut state, "r", 0, Some(" \t"), Some(" \t\n"), "{\"a\":");
+        assert!(state.open["r"].candidate().is_none(), "nothing to name yet");
+        assert!(!state.open["r"].pending);
+        call(
+            &mut state,
+            "r",
+            0,
+            Some("call-0"),
+            Some(" write file "),
+            "1}",
+        );
+        let tool = show(&mut state, "r").unwrap().tools.remove(0);
+        assert_eq!(tool.name, " write file ", "a real name is kept as written");
+        assert_eq!(tool.call_id.as_deref(), Some("call-0"));
+        assert_eq!(
+            tool.received_bytes.get(),
+            7,
+            "bytes counted before the name was known"
+        );
+        assert_eq!(tool.arguments_tail, "{\"a\":1}");
+    }
+
+    #[test]
+    fn calls_sharing_an_id_show_only_the_first() {
+        let mut state = Composing::default();
+        open(&mut state, "r");
+        call(&mut state, "r", 0, Some("same"), Some("shell"), "");
+        call(&mut state, "r", 1, Some("same"), Some("shell"), "");
+        call(&mut state, "r", 2, Some("other"), Some("shell"), "");
+        let tools = show(&mut state, "r").unwrap().tools;
+        let seen: Vec<_> = tools
+            .iter()
+            .map(|t| (t.index, t.call_id.clone().unwrap()))
+            .collect();
+        assert_eq!(seen, [(0, "same".into()), (2, "other".into())]);
+        state.retire_tool("r", "same");
+        assert_eq!(
+            shown(&state, "r")
+                .unwrap()
+                .tools
+                .iter()
+                .map(|t| t.index)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(
+            state.open["r"].candidate(),
+            shown(&state, "r"),
+            "the repeat does not come back"
+        );
     }
 
     #[test]

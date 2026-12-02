@@ -356,7 +356,7 @@ impl Cache {
     }
 
     /// Whether the committed row of this call is kept, in the thread's history or the run's.
-    fn has_committed_call(&self, thread: &str, run: &str, call_id: &str) -> bool {
+    pub(super) fn has_committed_call(&self, thread: &str, run: &str, call_id: &str) -> bool {
         let is_call = |m: &CommittedMessage| {
             m.run.as_str() == run && m.tool.as_ref().is_some_and(|tool| tool.call_id == call_id)
         };
