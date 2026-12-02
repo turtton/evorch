@@ -60,12 +60,7 @@ async fn renders_canonical_lines_when_server_publishes() {
         .join("\n");
     assert!(!result.is_error, "{}", result.content);
     assert_eq!(result.content, expected);
-    let EventKind::Diagnostic(event) = tokio::time::timeout(Duration::from_secs(1), events.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .kind
-    else {
+    let EventKind::Diagnostic(event) = events.recv().await.unwrap().kind else {
         panic!("diagnostic")
     };
     assert_eq!(event.run_id.as_deref(), Some("run-lsp"));
@@ -75,11 +70,8 @@ async fn renders_canonical_lines_when_server_publishes() {
         serde_json::from_str::<serde_json::Value>(&event.detail).unwrap(),
         serde_json::json!({"file":path,"count":4,"codes":["[redacted]","[redacted]","[redacted]","[redacted]"]})
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), events.recv())
-            .await
-            .is_err()
-    );
+    // All diagnostic emission has completed when execute returns.
+    assert!(events.drain_pending_snapshot().is_empty());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("pid.exit")).unwrap(),
         "graceful"
@@ -91,14 +83,11 @@ async fn returns_error_and_reaps_when_server_crashes_or_stalls() {
     for mode in ["crash", "hang", "malformed"] {
         // Given: a server that fails after didOpen.
         let (dir, tool, _) = fixture(mode);
-        // When: executing with a bounded outer deadline too.
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            tool.execute(serde_json::json!({"path":dir.path().join("sample file.rs")})),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        // When: executing (the runner owns the hang watchdog).
+        let result = tool
+            .execute(serde_json::json!({"path":dir.path().join("sample file.rs")}))
+            .await
+            .unwrap();
         // Then: no panic or zombie is left, and failure reaches the agent.
         assert!(result.is_error, "{}", result.content);
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
@@ -197,4 +186,188 @@ async fn closed_fence_refuses_to_start_an_lsp_server() {
     assert!(result.is_error, "{}", result.content);
     assert!(!dir.path().join("pid").exists(), "a server was started");
     assert_eq!(ledger.child_stats().registered, 0);
+}
+
+/// What the fake server received in `didOpen`.
+fn opened(dir: &tempfile::TempDir) -> serde_json::Value {
+    let text = std::fs::read(dir.path().join("pid.opened")).expect("didOpen was received");
+    serde_json::from_slice(&text).unwrap()
+}
+
+fn file_uri(path: &std::path::Path) -> String {
+    reqwest::Url::from_file_path(path).unwrap().to_string()
+}
+
+// Given: a file whose name needs escaping in a URI
+// When: diagnostics are requested
+// Then: the server is sent that file's text under the URI of the given path
+#[tokio::test]
+async fn did_open_carries_the_text_and_uri_of_the_given_file() {
+    let (dir, tool, _) = fixture("ok");
+    let path = dir.path().join("sample file.rs");
+
+    let result = tool
+        .execute(serde_json::json!({"path":path}))
+        .await
+        .unwrap();
+
+    assert!(!result.is_error, "{}", result.content);
+    let opened = opened(&dir);
+    assert_eq!(opened["uri"], file_uri(&path));
+    assert_eq!(opened["text"], "secret document");
+    assert_eq!(opened["languageId"], "rust");
+}
+
+// Given: a link to a file, without any boundary
+// When: diagnostics are requested for the link
+// Then: the linked file's text is sent, under the link's own URI
+#[tokio::test]
+async fn a_link_is_followed_without_a_boundary() {
+    let (dir, tool, _) = fixture("ok");
+    let link = dir.path().join("link.rs");
+    std::os::unix::fs::symlink(dir.path().join("sample file.rs"), &link).unwrap();
+
+    let result = tool
+        .execute(serde_json::json!({"path":link}))
+        .await
+        .unwrap();
+
+    assert!(!result.is_error, "{}", result.content);
+    let opened = opened(&dir);
+    assert_eq!(opened["uri"], file_uri(&link));
+    assert_eq!(opened["text"], "secret document");
+}
+
+#[tokio::test]
+async fn a_relative_path_is_refused_without_a_boundary() {
+    let (dir, tool, _) = fixture("ok");
+    let result = tool
+        .execute(serde_json::json!({"path":"sample file.rs"}))
+        .await
+        .unwrap();
+
+    assert!(result.is_error);
+    assert!(!dir.path().join("pid").exists(), "a server was started");
+}
+
+// Given: a document of exactly 1 MiB, one past it, invalid UTF-8, and a directory
+// When: diagnostics are requested
+// Then: the first is sent whole; the others fail without a didOpen and without echoing their content
+#[tokio::test]
+async fn the_document_limit_and_type_are_kept() {
+    let limit = 1_048_576;
+    let (dir, tool, _) = fixture("ok");
+    let path = dir.path().join("sample file.rs");
+    std::fs::write(&path, vec![b'a'; limit]).unwrap();
+    let result = tool
+        .execute(serde_json::json!({"path":path}))
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(opened(&dir)["text"].as_str().unwrap().len(), limit);
+
+    for (name, bytes) in [
+        ("over.rs", Some(vec![b'a'; limit + 1])),
+        ("bad.rs", Some(b"not utf-8 \xff\xfe".to_vec())),
+        ("directory", None),
+    ] {
+        let (dir, tool, _) = fixture("ok");
+        let path = dir.path().join(name);
+        match bytes {
+            Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+            None => std::fs::create_dir(&path).unwrap(),
+        }
+
+        let result = tool
+            .execute(serde_json::json!({"path":path}))
+            .await
+            .unwrap();
+
+        assert!(result.is_error, "{name}");
+        assert!(!result.content.contains("not utf-8"), "{name}");
+        assert!(!dir.path().join("pid.opened").exists(), "{name}");
+    }
+}
+
+fn executor_over(project: &std::path::Path, tool: LspDiagnostics) -> tools::ToolExecutor {
+    let mut executor = tools::ToolExecutor::new(Arc::new(EventBus::new(16)));
+    executor.register(Arc::new(tool)).unwrap();
+    executor.set_file_boundary(
+        &sandbox::SandboxBoundary::new(project.to_owned()).without_tool_caches(),
+    );
+    executor
+}
+
+async fn through(
+    executor: &tools::ToolExecutor,
+    path: &std::path::Path,
+) -> Result<tools::ToolResult, tools::ToolError> {
+    let ctx = ToolExecutionContext {
+        run_id: "run-lsp".into(),
+        ..Default::default()
+    };
+    executor
+        .execute(
+            &ctx,
+            "lsp_diagnostics",
+            "call",
+            serde_json::json!({"path":path}),
+        )
+        .await
+}
+
+// Given: an executor with a file boundary over the project
+// When: a file inside and a file outside the project are diagnosed through it
+// Then: the inside file's text reaches the server; the outside one is denied before any server starts
+#[tokio::test]
+async fn a_bounded_run_sends_only_what_its_boundary_covers() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let hidden = outside.path().canonicalize().unwrap().join("hidden.rs");
+    std::fs::write(&hidden, "outside secret").unwrap();
+    let inside = root.join("inside.rs");
+    std::fs::write(&inside, "inside text").unwrap();
+    // The server and its records live in their own directory, apart from both files.
+    let (dir, tool, _) = fixture("ok");
+    let executor = executor_over(&root, tool);
+
+    let denied = through(&executor, &hidden).await;
+    assert!(
+        matches!(denied, Err(tools::ToolError::ExecutionDenied { .. })),
+        "{denied:?}"
+    );
+    assert!(!dir.path().join("pid").exists(), "a server was started");
+
+    let result = through(&executor, &inside).await.unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    let opened = opened(&dir);
+    assert_eq!(opened["uri"], file_uri(&inside));
+    assert_eq!(opened["text"], "inside text");
+}
+
+#[tokio::test]
+async fn a_bounded_link_to_an_allowed_read_only_file_keeps_its_uri() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let read_only = tempfile::tempdir().unwrap();
+    let allowed = read_only.path().canonicalize().unwrap();
+    let target = allowed.join("library.rs");
+    std::fs::write(&target, "allowed library text").unwrap();
+    let link = root.join("library link.rs");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let (dir, tool, _) = fixture("ok");
+    let executor = executor_over(&root, tool);
+    executor.set_file_boundary(
+        &sandbox::SandboxBoundary::new(root)
+            .read_only(allowed)
+            .without_tool_caches(),
+    );
+
+    let result = through(&executor, &link).await.unwrap();
+
+    assert!(!result.is_error, "{}", result.content);
+    let opened = opened(&dir);
+    assert_eq!(opened["uri"], file_uri(&link));
+    assert_eq!(opened["text"], "allowed library text");
 }

@@ -42,6 +42,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(read(&mut input)?["method"], "initialized");
     let opened = read(&mut input)?;
     assert_eq!(opened["method"], "textDocument/didOpen");
+    std::fs::write(
+        format!("{pid}.opened"),
+        serde_json::to_vec(&opened["params"]["textDocument"])?,
+    )?;
     match mode.as_str() {
         "crash" => std::process::exit(3),
         "hang" => {

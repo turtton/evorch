@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use sandbox::owned::OwnedSession;
 use sandbox::{CommandSpec, Sandbox, SpawnLedger};
@@ -84,24 +84,14 @@ impl Connection {
         }
     }
 
-    pub async fn open(&mut self, path: &Path, language: &str) -> Result<Batch, LspError> {
-        let uri = reqwest::Url::from_file_path(path).map_err(|_| LspError::Path)?;
-        let path = path.to_owned();
-        let text = tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let file = std::fs::File::open(path)?;
-            if !file.metadata()?.is_file() {
-                return Err(LspError::Path);
-            }
-            let mut text = String::new();
-            file.take(1_048_577).read_to_string(&mut text)?;
-            if text.len() > 1_048_576 {
-                return Err(LspError::Protocol);
-            }
-            Ok(text)
-        })
-        .await
-        .map_err(|_| LspError::Worker)??;
+    /// Opens `text` as the document `uri` and waits for its diagnostics. The
+    /// uri only names the document for the server; nothing here reads it.
+    pub async fn open_document(
+        &mut self,
+        uri: &reqwest::Url,
+        language: &str,
+        text: String,
+    ) -> Result<Batch, LspError> {
         protocol::write(&mut self.stdin, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}})).await?;
         self.response(1).await?;
         protocol::write(

@@ -1290,3 +1290,245 @@ async fn deleting_a_link_and_adding_it_again_replaces_the_entry_only() {
         "patched twice\n"
     );
 }
+
+mod lsp {
+    //! `lsp_diagnostics` hands the core's reading of a file to a language
+    //! server. The sandbox below refuses to start any server and counts the
+    //! attempts, so a call that stops before the start is told apart from one
+    //! that got as far as starting it.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::file_scope::{AuthorizedFileTargets, FileScope};
+    use crate::lsp::LspDiagnostics;
+    use sandbox::{CommandSpec, Sandbox, SandboxError, WrappedCommand};
+
+    struct NoServer(Arc<AtomicUsize>);
+
+    impl Sandbox for NoServer {
+        fn wrap(&self, _: CommandSpec) -> Result<WrappedCommand, SandboxError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(SandboxError::InvalidSpec {
+                detail: "no server in this test".into(),
+            })
+        }
+    }
+
+    fn diagnostics_tool() -> (Arc<LspDiagnostics>, Arc<AtomicUsize>) {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let tool = LspDiagnostics::new(
+            Arc::new(NoServer(starts.clone())),
+            CommandSpec {
+                program: "unused".into(),
+                args: vec![],
+                cwd: None,
+                extra_env: vec![],
+            },
+            "rust".into(),
+        );
+        (Arc::new(tool), starts)
+    }
+
+    fn executor_with(
+        configure: impl FnOnce(&mut ToolExecutor),
+    ) -> (ToolExecutor, Arc<AtomicUsize>) {
+        let (tool, starts) = diagnostics_tool();
+        let mut executor = ToolExecutor::new(Arc::new(EventBus::new(64)));
+        executor.register(tool).unwrap();
+        configure(&mut executor);
+        (executor, starts)
+    }
+
+    fn bounded(project: &Path) -> (ToolExecutor, Arc<AtomicUsize>) {
+        executor_with(|executor| {
+            executor
+                .set_file_boundary(&SandboxBoundary::new(project.to_owned()).without_tool_caches());
+        })
+    }
+
+    /// Replaces `path` by a link when the open reaches it, and says it did.
+    fn swap_seen(
+        path: PathBuf,
+        target: PathBuf,
+    ) -> (impl FnMut(&Path) + 'static, Arc<AtomicUsize>) {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let seen = reached.clone();
+        let mut inner = swap_for_link(path.clone(), target);
+        (
+            move |at: &Path| {
+                if at == path {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                inner(at);
+            },
+            reached,
+        )
+    }
+
+    // Given: a file inside the boundary that was approved for the call
+    // When: a component of its path is replaced by a link out of the project before the open
+    // Then: the open is refused, nothing outside is read and no server is started
+    #[tokio::test]
+    async fn a_component_swapped_after_the_check_is_not_opened() {
+        for target in ["dir", "dir/file.txt", ""] {
+            let fixture = fixture();
+            let (executor, starts) = bounded(&fixture.project);
+            let file = fixture.project.join("dir/file.txt");
+            let (swapped, replacement) = match target {
+                "" => (fixture.project.clone(), fixture.outside.clone()),
+                "dir" => (fixture.project.join("dir"), fixture.outside.join("dir")),
+                _ => (file.clone(), fixture.outside.join("dir/file.txt")),
+            };
+            let (hook, reached) = swap_seen(swapped, replacement);
+            let guard = before_open(hook);
+
+            let result = call(&executor, "lsp_diagnostics", json!({"path": file})).await;
+
+            drop(guard);
+            assert!(reached.load(Ordering::SeqCst) > 0, "{target}: not reached");
+            assert_refused(&result);
+            assert_eq!(starts.load(Ordering::SeqCst), 0, "{target}");
+        }
+    }
+
+    // Given: the same file when nothing changes
+    // When: the call runs
+    // Then: the file is opened and the call goes on to start the server
+    #[tokio::test]
+    async fn an_approved_file_is_opened_and_the_server_started() {
+        let fixture = fixture();
+        let (executor, starts) = bounded(&fixture.project);
+
+        let result = call(
+            &executor,
+            "lsp_diagnostics",
+            json!({"path": fixture.project.join("dir/lib.rs")}),
+        )
+        .await;
+
+        assert!(failed(&result), "the stub server refuses to start");
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    // Given: a boundary of the project plus one read-only directory
+    // When: files outside it, unresolvable paths and non-files are named
+    // Then: only the files it covers reach the server; every refusal names no
+    //       reviewed retry and starts nothing
+    #[tokio::test]
+    async fn only_what_the_boundary_covers_reaches_the_server() {
+        let fixture = fixture();
+        let (executor, starts) = executor_with(|executor| {
+            executor.set_file_boundary(
+                &SandboxBoundary::new(fixture.project.clone())
+                    .read_only(fixture.outside.join("dir"))
+                    .without_tool_caches(),
+            );
+        });
+        let elsewhere = tempfile::tempdir().unwrap();
+        let hidden = elsewhere.path().canonicalize().unwrap().join("hidden.rs");
+        std::fs::write(&hidden, SECRET).unwrap();
+        let fifo = fixture.project.join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let dangling = fixture.project.join("dangling.rs");
+        symlink(fixture.project.join("missing.rs"), &dangling).unwrap();
+
+        for refused in [
+            hidden,
+            PathBuf::from("dir/lib.rs"),
+            fixture.project.join("../outside/dir/lib.rs"),
+            dangling,
+            fifo,
+        ] {
+            let result = call(&executor, "lsp_diagnostics", json!({"path": refused})).await;
+            assert_refused(&result);
+            let Err(ToolError::ExecutionDenied { reason, .. }) = &result else {
+                panic!("expected a pre-execution boundary denial: {result:?}");
+            };
+            assert!(
+                !reason.contains("sandbox_access") && !reason.contains("apply_patch"),
+                "{reason}"
+            );
+        }
+        let directory = call(
+            &executor,
+            "lsp_diagnostics",
+            json!({"path": fixture.project.join("dir")}),
+        )
+        .await;
+        assert_refused(&directory);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+        for allowed in [
+            fixture.project.join("dir/lib.rs"),
+            fixture.outside.join("dir/lib.rs"),
+        ] {
+            let before = starts.load(Ordering::SeqCst);
+            let result = call(&executor, "lsp_diagnostics", json!({"path": allowed})).await;
+            assert!(failed(&result), "the stub server refuses to start");
+            assert_eq!(starts.load(Ordering::SeqCst), before + 1);
+        }
+    }
+
+    // Given: a benchmark executor, where this tool is refused as an unlisted process tool
+    // When: a path inside the recorded workspace is named
+    // Then: it is still refused and no server is started
+    #[tokio::test]
+    async fn a_benchmark_workspace_still_refuses_the_tool() {
+        let fixture = fixture();
+        let (executor, starts) = executor_with(|executor| {
+            executor
+                .set_workspace_boundary(fixture.project.clone())
+                .unwrap();
+        });
+
+        let result = call(
+            &executor,
+            "lsp_diagnostics",
+            json!({"path": fixture.project.join("dir/lib.rs")}),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(ToolError::ExecutionDenied { .. })),
+            "{result:?}"
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+
+    // Given: a call that holds a bounded scope with no approval for its path
+    // When: the tool is run directly
+    // Then: it is refused as unapproved, never read as "no boundary", and no server starts
+    #[tokio::test]
+    async fn a_bounded_call_without_an_approval_is_refused() {
+        let fixture = fixture();
+        let (tool, starts) = diagnostics_tool();
+        let regions = sandbox::pinned::ResolvedRegions::resolve(
+            &SandboxBoundary::new(fixture.project.clone())
+                .without_tool_caches()
+                .regions(),
+        );
+        let ctx = ToolExecutionContext {
+            run_id: "run-1".into(),
+            file_scope: FileScope::Bounded(AuthorizedFileTargets::new(Vec::new(), regions)),
+            ..Default::default()
+        };
+
+        let result = tool
+            .execute_with_context(&ctx, json!({"path": fixture.project.join("dir/lib.rs")}))
+            .await;
+
+        assert!(
+            matches!(result, Err(ToolError::ExecutionDenied { .. })),
+            "{result:?}"
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+}
