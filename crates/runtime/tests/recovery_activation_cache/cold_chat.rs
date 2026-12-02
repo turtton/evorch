@@ -589,7 +589,7 @@ async fn check_cold_investigator(role: Role, wire: Wire, predecessor: Predecesso
     assert_eq!(db.recovery_claims().unwrap().len(), 1);
 }
 
-fn tool_result_sent(wire: Wire, request: &Value) -> bool {
+pub(super) fn tool_result_sent(wire: Wire, request: &Value) -> bool {
     let history = if matches!(wire, Wire::ChatCompletions) {
         "messages"
     } else {
