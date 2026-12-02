@@ -1,6 +1,7 @@
 //! Durable retry policy for actual restore failures. Claims only fence/idempotently
 //! identify an attempt; they are deliberately absent from recovery identity.
 use super::*;
+const CHAT_RESUME_SUMMARY: &str = "A human operator must open this lane's chat and choose Resume to continue the saved wait. Resuming notification delivery alone does not continue the chat.";
 const COLUMNS: &str = "episode_id,destination_thread_id,saved_root_run_id,stable_recovery_target,attempts,last_attempt_at_ns,state,last_failure_class,revision,failure_report_ref";
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LaneRecoveryEpisode> {
     let state: String = r.get(6)?;
@@ -67,9 +68,50 @@ pub(crate) fn resolve_recovery_destination(
 ) -> Result<(), StorageError> {
     let changed = conn.execute("UPDATE lane_recovery_episodes SET state='resolved',revision=revision+1 WHERE destination_thread_id=?1 AND state<>'resolved'", [destination])?;
     if changed > 0 {
-        conn.execute("UPDATE lane_delivery_destinations SET last_nack=NULL WHERE thread_id=?1 AND last_nack='\"restore_failed\"'", [destination])?;
+        conn.execute("UPDATE lane_delivery_destinations SET last_nack=NULL WHERE thread_id=?1 AND last_nack IN ('\"restore_failed\"','\"chat_resume_required\"')", [destination])?;
     }
     Ok(())
+}
+/// A delivery-only Resume and other lane progress do not repair a saved wait that
+/// only the chat's Resume continues: the episode stays suppressed while the owner's
+/// snapshot is the one it failed on. A changed snapshot or owner, an unreadable root
+/// or any other episode resolves exactly as [`resolve_recovery_destination`].
+pub(crate) fn resolve_recovery_destination_keeping_chat_resume(
+    conn: &Connection,
+    destination: &str,
+) -> Result<(), StorageError> {
+    if let Some(episode) = active_recovery(conn, destination)?
+        && episode.is_chat_resume_required()
+        && chat_resume_still_current(conn, &episode)?
+    {
+        return Ok(());
+    }
+    resolve_recovery_destination(conn, destination)
+}
+fn chat_resume_still_current(
+    conn: &Connection,
+    episode: &LaneRecoveryEpisode,
+) -> Result<bool, StorageError> {
+    let owner_is_saved_root = destination(conn, &episode.destination_thread_id)?
+        .and_then(|d| d.owner)
+        .is_some_and(|owner| owner.root_run_id == episode.saved_root_run_id);
+    // A tombstoned or missing root has no comparable snapshot: not current.
+    Ok(owner_is_saved_root
+        && recovery_target(conn, &episode.saved_root_run_id)
+            .is_ok_and(|target| target == episode.stable_recovery_target))
+}
+/// The destination's episode that a single actual failure suppressed because only the
+/// chat's Resume continues its saved wait, while the owner's snapshot is unchanged.
+pub(crate) fn chat_resume_suppression(
+    conn: &Connection,
+    destination: &str,
+    root: &str,
+) -> Result<Option<LaneRecoveryEpisode>, StorageError> {
+    Ok(active_recovery(conn, destination)?.filter(|episode| {
+        episode.is_chat_resume_required()
+            && episode.saved_root_run_id == root
+            && chat_resume_still_current(conn, episode).unwrap_or(false)
+    }))
 }
 fn recovery_target(conn: &Connection, root: &str) -> Result<String, StorageError> {
     let deleted: bool = conn.query_row(
@@ -158,19 +200,21 @@ fn prepare_recovery_source(
         report_target,
     })
 }
-pub(crate) fn fail_recovery(
+pub(crate) fn fail_recovery<N: OutboxNotice>(
     conn: &Connection,
-    claim: &LaneDeliveryClaim,
+    claim: &LaneDeliveryClaim<N>,
     attempt: LaneRecoveryAttempt,
     now: i64,
+    kind: LaneRecoveryFailureKind,
 ) -> Result<LaneRecoveryFailure, StorageError> {
-    fail_recovery_source(conn, Some(claim), attempt, now)
+    fail_recovery_source(conn, Some(claim), attempt, now, kind)
 }
-fn fail_recovery_source(
+fn fail_recovery_source<N: OutboxNotice>(
     conn: &Connection,
-    claim: Option<&LaneDeliveryClaim>,
+    claim: Option<&LaneDeliveryClaim<N>>,
     attempt: LaneRecoveryAttempt,
     now: i64,
+    kind: LaneRecoveryFailureKind,
 ) -> Result<LaneRecoveryFailure, StorageError> {
     let tx = transaction(conn)?;
     let mut e = recovery_episode(&tx, &attempt.episode.episode_id)?
@@ -207,11 +251,18 @@ fn fail_recovery_source(
     {
         return Err(conflict("stale_recovery"));
     }
+    let chat_resume = kind == LaneRecoveryFailureKind::ChatResumeRequired;
+    let class = if chat_resume {
+        CHAT_RESUME_REQUIRED
+    } else {
+        "restore_failed"
+    };
     e.attempts += 1;
     e.last_attempt_at_ns = Some(now);
-    e.last_failure_class = Some("restore_failed".into());
+    e.last_failure_class = Some(class.into());
     e.revision += 1;
-    if e.attempts >= LANE_RESTORE_FAILURE_LIMIT {
+    // One actual failure of a saved wait is final: retrying cannot succeed.
+    if chat_resume || e.attempts >= LANE_RESTORE_FAILURE_LIMIT {
         e.state = LaneRecoveryState::Suppressed;
     }
     let mut report = None;
@@ -228,13 +279,28 @@ fn fail_recovery_source(
             && l.generation == expected.generation
             && l.latest_report_seq == expected.report_seq
         {
-            let appended = append_report_in_transaction(&tx, &l.lane_id, l.management_revision, event_bus::LaneReportInput {
-                status: event_bus::LaneStatus::Failed,
-                summary: "Runtime recovery failed; inspect the recovery episode or explicitly Resume.".into(),
-                artifact_refs: vec![], artifact_revision: None, failure_episode: Some(e.episode_id.clone()),
-                needs_human: false, question_refs: vec![], reason_code: Some("restore_failed".into()),
-                producer: event_bus::LaneReportProducer::Harness,
-            }, now)?;
+            let summary = if chat_resume {
+                CHAT_RESUME_SUMMARY
+            } else {
+                "Runtime recovery failed; inspect the recovery episode or explicitly Resume."
+            };
+            let appended = append_report_in_transaction(
+                &tx,
+                &l.lane_id,
+                l.management_revision,
+                event_bus::LaneReportInput {
+                    status: event_bus::LaneStatus::Failed,
+                    summary: summary.into(),
+                    artifact_refs: vec![],
+                    artifact_revision: None,
+                    failure_episode: Some(e.episode_id.clone()),
+                    needs_human: chat_resume,
+                    question_refs: vec![],
+                    reason_code: Some(class.into()),
+                    producer: event_bus::LaneReportProducer::Harness,
+                },
+                now,
+            )?;
             e.failure_report_ref = Some(format!(
                 "{}:{}",
                 appended.report.lane_id, appended.report.report_seq
@@ -242,7 +308,7 @@ fn fail_recovery_source(
             report = Some(appended);
         }
     }
-    tx.execute("UPDATE lane_recovery_episodes SET attempts=?2,last_attempt_at_ns=?3,state=?4,last_failure_class='restore_failed',revision=?5,failure_report_ref=?6,last_attempt_token=?7 WHERE episode_id=?1", params![e.episode_id, e.attempts, now, if e.state == LaneRecoveryState::Suppressed {"suppressed"} else {"retryable"}, e.revision, e.failure_report_ref, attempt.token])?;
+    tx.execute("UPDATE lane_recovery_episodes SET attempts=?2,last_attempt_at_ns=?3,state=?4,last_failure_class=?8,revision=?5,failure_report_ref=?6,last_attempt_token=?7 WHERE episode_id=?1", params![e.episode_id, e.attempts, now, if e.state == LaneRecoveryState::Suppressed {"suppressed"} else {"retryable"}, e.revision, e.failure_report_ref, attempt.token, class])?;
     tx.commit()?;
     Ok(LaneRecoveryFailure {
         newly_suppressed: e.state == LaneRecoveryState::Suppressed,
@@ -288,6 +354,7 @@ pub(crate) fn fail_destination_recovery(
     conn: &Connection,
     attempt: LaneRecoveryAttempt,
     now: i64,
+    kind: LaneRecoveryFailureKind,
 ) -> Result<LaneRecoveryFailure, StorageError> {
-    fail_recovery_source(conn, None, attempt, now)
+    fail_recovery_source::<LaneNotification>(conn, None, attempt, now, kind)
 }

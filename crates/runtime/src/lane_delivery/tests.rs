@@ -9,6 +9,7 @@ tokio::task_local! {
     pub(super) static AFTER_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
 }
 mod binding;
+mod chat_resume;
 thread_local! {
     pub(super) static BEFORE_STOP_CAS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }

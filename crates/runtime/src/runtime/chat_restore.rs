@@ -4,6 +4,7 @@ use crate::restore::{RestoredState, RunRestoreDescriptor};
 pub(crate) use reservation::SnapshotReservation;
 
 mod deferred_resume;
+mod lane_wait;
 pub use deferred_resume::ChatResumeObservation;
 pub(super) use deferred_resume::ResumeFence;
 mod recovery;
@@ -666,7 +667,19 @@ impl AgentRuntime {
         } else if abort_waits {
             RestoredState::for_human_recovery_bundle(&bundle)?
         } else {
-            RestoredState::for_conversation_bundle(&bundle)?
+            match RestoredState::for_conversation_bundle(&bundle) {
+                Ok(restored) => restored,
+                Err(error) if matches!(continuation, ChatContinuation::Wake) => {
+                    return Err(self.classify_lane_wake_failure(
+                        run_id,
+                        store,
+                        &bundle,
+                        &descriptor,
+                        error,
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
         };
         if let Some(recovery) = &recovery_continue
             && let Some(wake) = &recovery.fence.archived_waiting

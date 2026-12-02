@@ -3,6 +3,7 @@ use super::*;
 use serde_json::json;
 mod clean_stop;
 mod handoff;
+mod lane_wake_graph;
 mod waiting;
 fn metadata(id: &str) -> RestartMetadata {
     RestartMetadata {

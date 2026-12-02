@@ -30,6 +30,38 @@ impl std::fmt::Debug for RecoveryClaimSnapshot {
 }
 
 impl Database {
+    /// Whether graph recovery still owns `run_id`: it may yet activate it, or a claim
+    /// holds it. Read only and independent of any restart's phase. Quarantined and
+    /// discarded components, and manifests of a closed restart, do not own it.
+    ///
+    /// * a `retry_pending` component whose expected member it is (a restart that
+    ///   captured it, whether or not a claim exists yet),
+    /// * a claim that is not released,
+    /// * a committed, non-superseded manifest outside any restart whose resumable
+    ///   member matches the run's current intent incarnation and revision.
+    ///
+    /// # Errors
+    /// SQLite access fails; the caller must not treat an unknown ownership as unowned.
+    pub fn recovery_graph_owns_run(&self, run_id: &str) -> Result<bool, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM restart_expected_members m \
+                 JOIN restart_components c ON c.restart_id=m.restart_id AND c.manifest_id=m.manifest_id \
+                 WHERE m.run_id=?1 AND c.disposition='retry_pending') \
+             OR EXISTS(SELECT 1 FROM recovery_claim_members cm \
+                 JOIN recovery_claims c USING(claim_id) \
+                 WHERE cm.run_id=?1 AND c.state!='released') \
+             OR EXISTS(SELECT 1 FROM recovery_members rm \
+                 JOIN recovery_manifests g USING(manifest_id) \
+                 JOIN resume_intents i ON i.run_id=rm.run_id \
+                      AND i.incarnation=rm.incarnation AND i.revision=rm.intent_revision \
+                 WHERE rm.run_id=?1 AND rm.resume=1 AND g.committed=1 AND g.superseded=0 \
+                 AND NOT EXISTS(SELECT 1 FROM restart_components c WHERE c.manifest_id=g.manifest_id) \
+                 AND NOT EXISTS(SELECT 1 FROM run_tombstones WHERE run_id=?1))",
+            [run_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Raw relational identities owned by graph recovery, independent of payload
     /// decoding. Orphan intents without a manifest are deliberately NOT included.
     /// An unreadable identity fails closed instead of silently dropping a member.

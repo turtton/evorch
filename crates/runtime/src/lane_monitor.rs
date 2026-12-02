@@ -9,6 +9,30 @@ use storage::{
     lane_delivery::{LaneDeliveryClaim, LaneDeliveryNack, LaneDestinationAction},
 };
 
+/// The lane's latest report that is not the runtime's own "only the chat's Resume continues
+/// the saved wait" diagnostic. That report is a hand-off to a human, not the lane's work
+/// state: reading through it keeps a stalled or unrestorable lane observable.
+fn lane_work_report(
+    store: &storage::StorageHandle,
+    lane_id: &str,
+    latest_seq: u64,
+) -> Result<Option<event_bus::LaneReport>, storage::StorageError> {
+    let mut seq = latest_seq;
+    while seq > 0 {
+        let Some(report) = store.lane_reports(lane_id, seq - 1, 1)?.pop() else {
+            return Ok(None);
+        };
+        if report.producer == event_bus::LaneReportProducer::Harness
+            && report.reason_code.as_deref() == Some(storage::lane_delivery::CHAT_RESUME_REQUIRED)
+        {
+            seq -= 1;
+            continue;
+        }
+        return Ok(Some(report));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_FAILURE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -233,10 +257,7 @@ impl AgentRuntime {
                     LaneDestinationAction::Bind,
                 )?;
             }
-            let report = store
-                .handle
-                .lane_reports(&lane.lane_id, lane.latest_report_seq.saturating_sub(1), 1)?
-                .pop();
+            let report = lane_work_report(&store.handle, &lane.lane_id, lane.latest_report_seq)?;
             let anchor = store.handle.lane_progress_anchor(lane.lane_id.clone())?;
             let phase = self.inspect_agent(target.root_run_id).ok().map(|r| r.phase);
             let phase = phase.or_else(|| {
@@ -579,11 +600,8 @@ impl AgentRuntime {
                 .lane(&notice.lane_id)
                 .map_err(|_| LaneDeliveryNack::StorageFailed)?
                 .ok_or(LaneDeliveryNack::UnknownThread)?;
-            let report = store
-                .handle
-                .lane_reports(&lane.lane_id, lane.latest_report_seq.saturating_sub(1), 1)
-                .map_err(|_| LaneDeliveryNack::StorageFailed)?
-                .pop();
+            let report = lane_work_report(&store.handle, &lane.lane_id, lane.latest_report_seq)
+                .map_err(|_| LaneDeliveryNack::StorageFailed)?;
             let phase = self.inspect_agent(target.root_run_id).ok().map(|r| r.phase);
             let failed = phase == Some(AgentRunPhase::Error)
                 || (phase.is_none()

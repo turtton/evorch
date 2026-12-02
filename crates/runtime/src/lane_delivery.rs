@@ -18,7 +18,7 @@ use std::{
 };
 use storage::lane_delivery::{
     LaneClaimRequest, LaneClaimResult, LaneDeliveryClaim, LaneDeliveryNack, LaneDeliveryOwner,
-    LaneDestinationAction, LaneGuardSignal,
+    LaneDestinationAction, LaneGuardSignal, LaneRecoveryFailureKind,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -56,6 +56,90 @@ impl LaneDeliveryTarget {
         }
     }
 }
+/// The destination of the delivery wake running on this thread. `restore_root` is one
+/// synchronous call, so a wake is a delivery's own exactly while this scope is entered:
+/// only such a wake may be classified as needing the chat's Resume.
+#[derive(Clone)]
+pub(crate) struct LaneWakeScope {
+    pub(crate) thread: String,
+    pub(crate) owner: LaneDeliveryOwner,
+}
+thread_local! {
+    static LANE_WAKE: std::cell::RefCell<Option<LaneWakeScope>> =
+        const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn current_lane_wake() -> Option<LaneWakeScope> {
+    LANE_WAKE.with(|scope| scope.borrow().clone())
+}
+struct LaneWakeGuard(Option<LaneWakeScope>);
+impl Drop for LaneWakeGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        LANE_WAKE.with(|scope| *scope.borrow_mut() = previous);
+    }
+}
+fn enter_lane_wake(scope: LaneWakeScope) -> LaneWakeGuard {
+    LaneWakeGuard(LANE_WAKE.with(|current| current.borrow_mut().replace(scope)))
+}
+/// What an actual failed wake counts as; other NACKs are not attempts.
+fn failure_kind(reason: LaneDeliveryNack) -> Option<LaneRecoveryFailureKind> {
+    match reason {
+        LaneDeliveryNack::RestoreFailed => Some(LaneRecoveryFailureKind::RestoreFailed),
+        LaneDeliveryNack::ChatResumeRequired => Some(LaneRecoveryFailureKind::ChatResumeRequired),
+        _ => None,
+    }
+}
+/// The NACK a saved suppression answers with instead of waking again.
+fn suppressed_nack(episode: &storage::lane_delivery::LaneRecoveryEpisode) -> LaneDeliveryNack {
+    if episode.is_chat_resume_required() {
+        LaneDeliveryNack::ChatResumeRequired
+    } else {
+        LaneDeliveryNack::RestoreFailed
+    }
+}
+const WAKE_FAILURE_DETAIL_CHARS: usize = 200;
+/// The typed NACK of a failed wake. The loader's own failure is logged here, before the
+/// NACK discards it: run, failure kind and a bounded detail, never history or tool input.
+pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack {
+    use crate::{RunRestoreFailure, RuntimeError};
+    let (nack, run, cause) = match error {
+        RuntimeError::RunRestoreFailed {
+            reason: RunRestoreFailure::LaneDeliveryFenced(reason),
+            ..
+        } => return *reason,
+        RuntimeError::RunRestoreFailed {
+            run_id,
+            reason: RunRestoreFailure::ChatResumeRequired { cause },
+        } => (
+            LaneDeliveryNack::ChatResumeRequired,
+            run_id.as_str(),
+            Some((**cause).clone()),
+        ),
+        RuntimeError::RunRestoreFailed { run_id, reason } => (
+            LaneDeliveryNack::RestoreFailed,
+            run_id.as_str(),
+            Some(reason.clone()),
+        ),
+        _ => (LaneDeliveryNack::RestoreFailed, "", None),
+    };
+    let (kind, detail) = cause.map_or_else(
+        || ("runtime_error", error.to_string()),
+        |cause| (cause.kind(), cause.to_string()),
+    );
+    let detail: String = detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(WAKE_FAILURE_DETAIL_CHARS)
+        .collect();
+    tracing::warn!(
+        run_id = run,
+        nack = ?nack,
+        reason_kind = kind,
+        detail = %detail,
+        "lane delivery wake failed"
+    );
+    nack
+}
 /// Thin adapter for the core. Unknown or stale bindings return a typed NACK.
 /// Resolve must use the current binding/generation,
 /// not names or a historical run list. Implementations must not retain runtime.
@@ -71,13 +155,7 @@ pub trait LaneDeliveryHost: Send + Sync {
         runtime
             .wake_chat(target.root_run_id, target.authority.clone())
             .map(|_| ())
-            .map_err(|error| match error {
-                crate::RuntimeError::RunRestoreFailed {
-                    reason: crate::RunRestoreFailure::LaneDeliveryFenced(reason),
-                    ..
-                } => reason,
-                _ => LaneDeliveryNack::RestoreFailed,
-            })
+            .map_err(|error| wake_failure_nack(&error))
     }
     fn now_ns(&self) -> i64 {
         crate::run_store::review_time_ns()
@@ -580,18 +658,26 @@ impl AgentRuntime {
                     )?
                 };
                 if prepared.episode.state == storage::lane_delivery::LaneRecoveryState::Suppressed {
-                    return Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed));
+                    return Ok(LaneDeliveryOutcome::Nacked(suppressed_nack(
+                        &prepared.episode,
+                    )));
                 }
-                if let Err(reason) = host.restore_root(self, &current) {
-                    if reason == LaneDeliveryNack::RestoreFailed {
-                        self.persist_restore_failure(&current, host, None, prepared);
+                if let Err(reason) = self.restore_for_delivery(host, thread, &current) {
+                    if let Some(kind) = failure_kind(reason) {
+                        self.persist_restore_failure(&current, host, None, prepared, kind);
                     }
                     return Ok(LaneDeliveryOutcome::Nacked(reason));
                 }
                 tokio::select! {
                     result = self.wait_admission(target.root_run_id) => {
                         if result.is_err() {
-                            self.persist_restore_failure(&current, host, None, prepared);
+                            self.persist_restore_failure(
+                                &current,
+                                host,
+                                None,
+                                prepared,
+                                LaneRecoveryFailureKind::RestoreFailed,
+                            );
                             return Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed));
                         }
                     }
@@ -677,6 +763,7 @@ impl AgentRuntime {
         };
         if claim.completed_root_wake()
             && let Some(lane) = claim.lane()
+            && execute != Err(LaneDeliveryNack::ChatResumeRequired)
         {
             self.announce_paused_wakes(lane);
         }
@@ -770,11 +857,11 @@ impl AgentRuntime {
                             )
                         })
                     });
-                if reason == LaneDeliveryNack::RestoreFailed
-                    && let (Some(attempt), Some(batch)) = (recovery_failure, claim.lane())
+                if let Some(kind) = failure_kind(reason)
+                    && let Some(attempt) = recovery_failure
                 {
                     // Active-loop, ACK/storage and suppressed outcomes are not attempts.
-                    self.persist_restore_failure(&target, host, Some(batch.clone()), attempt);
+                    self.persist_restore_failure(&target, host, Some(&claim), attempt, kind);
                 }
                 // Release the claim and retain the restore diagnostic before making
                 // the failed episode's unreceived outbox entries obsolete.
@@ -797,6 +884,20 @@ impl AgentRuntime {
                 Ok(LaneDeliveryOutcome::Nacked(reason))
             }
         }
+    }
+    /// The host's one synchronous wake of `target`, as the delivery to `thread`'s own wake:
+    /// only inside this call may the wake be classified as needing the chat's Resume.
+    fn restore_for_delivery(
+        &self,
+        host: &dyn LaneDeliveryHost,
+        thread: &str,
+        target: &LaneDeliveryTarget,
+    ) -> Result<(), LaneDeliveryNack> {
+        let _scope = enter_lane_wake(LaneWakeScope {
+            thread: thread.to_owned(),
+            owner: target.owner(),
+        });
+        host.restore_root(self, target)
     }
     fn resolve_restored_recovery(
         &self,
@@ -822,8 +923,9 @@ impl AgentRuntime {
         &self,
         target: &LaneDeliveryTarget,
         host: &dyn LaneDeliveryHost,
-        claim: Option<LaneDeliveryClaim>,
+        claim: Option<&DeliveryClaim>,
         attempt: storage::lane_delivery::LaneRecoveryAttempt,
+        kind: LaneRecoveryFailureKind,
     ) {
         let thread = attempt.episode.destination_thread_id.clone();
         let recorded = (|| {
@@ -835,14 +937,14 @@ impl AgentRuntime {
             let store = self
                 .delivery_store()
                 .map_err(|_| LaneDeliveryNack::StorageFailed)?;
-            let result = if let Some(batch) = claim {
-                store
-                    .handle
-                    .record_lane_recovery_failure(batch, attempt, host.now_ns())
+            let result = if let Some(claim) = claim {
+                claim.record_failure(&store.handle, attempt, host.now_ns(), kind)
             } else {
-                store
-                    .handle
-                    .record_lane_destination_recovery_failure(attempt, host.now_ns())
+                store.handle.record_lane_destination_recovery_failure_of(
+                    attempt,
+                    host.now_ns(),
+                    kind,
+                )
             };
             result.map_err(|error| {
                 self.lane_delivery_diagnostic(
@@ -865,7 +967,7 @@ impl AgentRuntime {
                     self.schedule_lane_deliveries(&lead);
                 }
             }
-            if failure.newly_suppressed {
+            if failure.newly_suppressed && kind == LaneRecoveryFailureKind::RestoreFailed {
                 // Carries the saved root run, not the thread, so it is a visible
                 // diagnostic rather than a lane-view refresh signal.
                 self.shared
@@ -961,15 +1063,65 @@ impl AgentRuntime {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remove(&target.root_run_id);
-                        return Err(LaneDeliveryNack::RestoreFailed);
+                        return Err(suppressed_nack(&prepared.episode));
                     }
                     Some(prepared)
                 } else {
                     None
                 };
-                let restored = host.restore_root(self, &current);
-                if restored == Err(LaneDeliveryNack::RestoreFailed) {
-                    *recovery_failure = prepared;
+                // Sources with no episode of their own (a PR notice, a nudge) share the
+                // destination's: a wait already known to need the chat's Resume is not woken.
+                let observed_report = if prepared.is_none() {
+                    if store
+                        .handle
+                        .lane_chat_resume_suppression(
+                            thread.to_owned(),
+                            current.root_run_id.to_string(),
+                        )
+                        .map_err(|_| LaneDeliveryNack::StorageFailed)?
+                        .is_some()
+                    {
+                        delivery
+                            .pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&target.root_run_id);
+                        return Err(LaneDeliveryNack::ChatResumeRequired);
+                    }
+                    store
+                        .handle
+                        .lane_by_thread(thread)
+                        .map_err(|_| LaneDeliveryNack::StorageFailed)?
+                        .map(|lane| storage::lane_delivery::LaneRecoveryReportTarget {
+                            lane_id: lane.lane_id,
+                            management_revision: lane.management_revision,
+                            generation: lane.generation,
+                            report_seq: lane.latest_report_seq,
+                        })
+                } else {
+                    None
+                };
+                let restored = self.restore_for_delivery(host, thread, &current);
+                if let Some(kind) = restored.err().and_then(failure_kind) {
+                    *recovery_failure = prepared.or_else(|| {
+                        // Only a classified failure of a source without a prepared episode
+                        // is recorded, and only now: ordinary PR and nudge failures are not
+                        // attempts. The report fence is what was observed before the wake.
+                        (kind == LaneRecoveryFailureKind::ChatResumeRequired)
+                            .then(|| {
+                                store.handle.prepare_lane_destination_recovery(
+                                    thread.to_owned(),
+                                    claim.destination_epoch(),
+                                    current.owner(),
+                                    claim.token().to_owned(),
+                                )
+                            })
+                            .and_then(Result::ok)
+                            .map(|mut attempt| {
+                                attempt.report_target = observed_report;
+                                attempt
+                            })
+                    });
                 } else if restored.is_ok() {
                     admission_recovery = prepared;
                 }

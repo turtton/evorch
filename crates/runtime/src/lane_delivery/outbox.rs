@@ -43,6 +43,23 @@ impl DeliveryClaim {
     pub fn token(&self) -> &str {
         field!(self, token)
     }
+    pub fn destination_epoch(&self) -> u64 {
+        *field!(self, destination_epoch)
+    }
+    pub fn record_failure(
+        &self,
+        store: &StorageHandle,
+        attempt: storage::lane_delivery::LaneRecoveryAttempt,
+        now: i64,
+        kind: storage::lane_delivery::LaneRecoveryFailureKind,
+    ) -> Result<storage::lane_delivery::LaneRecoveryFailure, StorageError> {
+        match self {
+            Self::Lane(c) => store.record_lane_recovery_failure_of(c.clone(), attempt, now, kind),
+            Self::PullRequest(c) => {
+                store.record_pr_recovery_failure_of(c.clone(), attempt, now, kind)
+            }
+        }
+    }
     pub fn lease_until_ns(&self) -> i64 {
         *field!(self, lease_until_ns)
     }
