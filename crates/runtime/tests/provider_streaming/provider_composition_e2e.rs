@@ -64,6 +64,7 @@ async fn preferred_unknown_model_preserves_tools_on_the_wire() {
                     speed: Default::default(),
                 }),
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],

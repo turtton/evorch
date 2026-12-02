@@ -232,6 +232,7 @@ async fn complete(model: &RoutedModel, run_id: &str) -> Result<ChatResponse, Run
                 run_id: run_id.to_string(),
                 model_preference: None,
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[Message {

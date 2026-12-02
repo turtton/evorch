@@ -170,6 +170,7 @@ summarizer = "model"
     );
     assert!(events.iter().all(|event| !matches!(&event.kind,
         EventKind::Diagnostic(diagnostic) if diagnostic.code == "CacheRegression")));
+    crate::support::assert_no_unexpected_input(&events);
     let requests = |mock: &StreamingMockOpenAi| -> Vec<Value> {
         mock.recorded_requests()
             .into_iter()

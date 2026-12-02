@@ -681,10 +681,13 @@ impl ExecutionFeature {
                     ui,
                     run,
                     card::shown(run, ctx.cache()),
-                    usage,
-                    wall,
-                    now,
-                    context,
+                    card::CardMetrics {
+                        usage,
+                        wall,
+                        now,
+                        context,
+                        notice: ctx.cache().cache_notices.get(id.as_str()),
+                    },
                 );
                 if in_view {
                     visible.insert(id.clone());
@@ -869,6 +872,7 @@ impl Feature for ExecutionFeature {
             ExecutionEvent::ShellJobChanged { .. } | ExecutionEvent::ShellJobOutput { .. } => None,
             ExecutionEvent::ToolStarted { .. } | ExecutionEvent::ToolFinished { .. } => None,
             ExecutionEvent::BtwChanged { .. } => None,
+            ExecutionEvent::CacheMissChanged { .. } => None,
             ExecutionEvent::RunChanged { run } => Some(&run.thread),
             ExecutionEvent::ThreadExecutionChanged { thread, .. } => Some(thread),
             ExecutionEvent::ConversationPlanChanged { thread, .. } => Some(thread),
@@ -879,6 +883,7 @@ impl Feature for ExecutionFeature {
                 ExecutionEvent::ShellJobChanged { .. } | ExecutionEvent::ShellJobOutput { .. } => {}
                 ExecutionEvent::ToolStarted { .. } | ExecutionEvent::ToolFinished { .. } => (),
                 ExecutionEvent::BtwChanged { .. } => {}
+                ExecutionEvent::CacheMissChanged { .. } => {}
                 ExecutionEvent::RunChanged { run } => {
                     self.runs_stale = true;
                     // The ledger and goal shown belong to the thread's current root:

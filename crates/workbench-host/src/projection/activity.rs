@@ -1,10 +1,47 @@
 //! The bus is the only source of live activity. No commit-scanner reconciliation.
 use super::*;
-use event_bus::{AgentRunPhase, LifecycleEvent as BusLifecycle, ToolEvent};
+use event_bus::{
+    AgentRunPhase, CacheMissNotice, CacheMissReason, LifecycleEvent as BusLifecycle, ProviderEvent,
+    RequestPurpose, ToolEvent,
+};
 use std::time::Duration;
 use storage::history::rows::{duration_ms, wall_clock_ns};
 use workbench_protocol::limits::MAX_NAME_BYTES;
-use workbench_protocol::namespaces::execution::{ToolActivityStatus, ToolActivityView};
+use workbench_protocol::namespaces::execution::{
+    CacheMissComponentView, CacheMissNoticeView, CacheMissReasonView, ToolActivityStatus,
+    ToolActivityView,
+};
+
+/// The latest Agent request of a run and the cache notice it earned. Memory only.
+pub(super) struct CacheNoticeState {
+    request_id: String,
+    notice: Option<CacheMissNoticeView>,
+}
+
+fn notice_view(request_id: &str, notice: &CacheMissNotice) -> CacheMissNoticeView {
+    CacheMissNoticeView {
+        request_id: request_id.to_owned(),
+        reason: match notice.reason {
+            CacheMissReason::UnexplainedInputChange => CacheMissReasonView::UnexplainedInputChange,
+            CacheMissReason::ReuseDropWithoutInputChange => {
+                CacheMissReasonView::ReuseDropWithoutInputChange
+            }
+        },
+        components: notice
+            .components
+            .iter()
+            .map(|component| match component {
+                event_bus::CacheInputComponent::System => CacheMissComponentView::System,
+                event_bus::CacheInputComponent::Tools => CacheMissComponentView::Tools,
+                event_bus::CacheInputComponent::History => CacheMissComponentView::History,
+                event_bus::CacheInputComponent::ModelSettings => {
+                    CacheMissComponentView::ModelSettings
+                }
+                event_bus::CacheInputComponent::AffinityKey => CacheMissComponentView::AffinityKey,
+            })
+            .collect(),
+    }
+}
 
 /// Below 2 MiB even with maximally escaped 16 KiB inline inputs and summaries.
 /// Excess parallel starts are not displayed; durable history is unaffected.
@@ -43,6 +80,15 @@ pub(super) fn relevant(kind: &EventKind) -> bool {
     matches!(
         kind,
         EventKind::Tool(ToolEvent::ToolStarted { .. } | ToolEvent::ToolCompleted { .. })
+            | EventKind::Provider(
+                ProviderEvent::RequestStarted {
+                    purpose: Some(RequestPurpose::Agent),
+                    ..
+                } | ProviderEvent::CacheReuseObserved {
+                    purpose: Some(RequestPurpose::Agent),
+                    ..
+                },
+            )
             | EventKind::Lifecycle(BusLifecycle::AgentRunStateChanged {
                 to: AgentRunPhase::Stopped | AgentRunPhase::Done | AgentRunPhase::Error,
                 ..
@@ -50,6 +96,47 @@ pub(super) fn relevant(kind: &EventKind) -> bool {
     )
 }
 impl Projection {
+    /// Records the run's latest Agent request and publishes the change of its notice.
+    /// `starting` replaces whatever the previous request left; a completion only counts for
+    /// the request the run is on, so a late answer never overwrites a newer request.
+    fn publish_cache_notice(
+        &self,
+        run: &str,
+        request_id: String,
+        notice: Option<CacheMissNoticeView>,
+        starting: bool,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        let Some(summary) = state.models.runs.get(run) else {
+            return;
+        };
+        let (thread, run_id) = (summary.thread.clone(), summary.id.clone());
+        let previous = state.cache_notices.get(run);
+        let current = previous.is_some_and(|entry| entry.request_id == request_id);
+        if !starting && !current {
+            return;
+        }
+        let had_notice = previous.is_some_and(|entry| entry.notice.is_some());
+        let unchanged = current && previous.is_some_and(|entry| entry.notice == notice);
+        state.cache_notices.insert(
+            run.to_owned(),
+            CacheNoticeState {
+                request_id,
+                notice: notice.clone(),
+            },
+        );
+        if unchanged || (notice.is_none() && !had_notice) {
+            return;
+        }
+        let event = ExecutionEvent::CacheMissChanged {
+            thread,
+            run: run_id,
+            notice,
+        };
+        if event.validate().is_ok() {
+            state.publish(UiEvent::Execution(event), self.limits);
+        }
+    }
     pub(super) fn observe_activity(&self, event: event_bus::Event) {
         match event.kind {
             EventKind::Tool(ToolEvent::ToolStarted {
@@ -156,12 +243,47 @@ impl Projection {
                     state.publish(UiEvent::Execution(event), self.limits);
                 }
             }
+            EventKind::Provider(ProviderEvent::RequestStarted {
+                request_id,
+                run_id: Some(run),
+                purpose: Some(RequestPurpose::Agent),
+                cache_input,
+                ..
+            }) => {
+                // The next Agent request replaces the previous notice, whether or not it
+                // carries a diagnosis of its own.
+                let notice = cache_input
+                    .as_ref()
+                    .and_then(event_bus::CacheInputDiagnosis::notice)
+                    .map(|notice| notice_view(&request_id, &notice));
+                self.publish_cache_notice(&run, request_id, notice, true);
+            }
+            EventKind::Provider(ProviderEvent::CacheReuseObserved {
+                request_id,
+                run_id: Some(run),
+                purpose: Some(RequestPurpose::Agent),
+                diagnosis: Some(diagnosis),
+                ..
+            }) => {
+                if let Some(notice) = diagnosis.notice() {
+                    let view = notice_view(&request_id, &notice);
+                    self.publish_cache_notice(&run, request_id, Some(view), false);
+                }
+            }
             EventKind::Lifecycle(BusLifecycle::AgentRunStateChanged {
                 run_id,
                 to: AgentRunPhase::Stopped | AgentRunPhase::Done | AgentRunPhase::Error,
                 ..
             }) => {
                 let mut state = self.state.lock().unwrap();
+                // The last notice stays after the run ends; a silent run needs no entry.
+                if state
+                    .cache_notices
+                    .get(&run_id)
+                    .is_some_and(|entry| entry.notice.is_none())
+                {
+                    state.cache_notices.remove(&run_id);
+                }
                 let keys: Vec<_> = state
                     .activities
                     .keys()

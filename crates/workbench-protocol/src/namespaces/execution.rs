@@ -464,6 +464,47 @@ pub enum ExecutionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goal: Option<GoalView>,
     },
+    /// The run's current prompt-cache notice: present when its latest request changed an input
+    /// no known boundary explains, absent when it was cleared. Memory-only, never restored
+    /// by a snapshot; the next event for the run replaces it.
+    CacheMissChanged {
+        thread: ThreadId,
+        run: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<CacheMissNoticeView>,
+    },
+}
+
+/// Why a request is flagged. Fixed vocabulary; the client never parses diagnostic prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMissReasonView {
+    /// An input component changed that no known boundary explains.
+    UnexplainedInputChange,
+    /// The input did not change but the measured cache reuse dropped.
+    ReuseDropWithoutInputChange,
+}
+
+/// An input component of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMissComponentView {
+    System,
+    Tools,
+    History,
+    ModelSettings,
+    AffinityKey,
+}
+
+/// A cache notice. Carries identities and fixed enums only: no prompt text, tool arguments
+/// or affinity key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheMissNoticeView {
+    pub request_id: String,
+    pub reason: CacheMissReasonView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<CacheMissComponentView>,
 }
 
 /// Memory-only activity: snapshots contain running calls, never completed history.
@@ -540,6 +581,15 @@ impl ExecutionEvent {
             Self::ThreadExecutionChanged { goal, .. } => {
                 goal.as_ref().map_or(Ok(()), GoalView::validate)
             }
+            Self::CacheMissChanged { notice, .. } => notice.as_ref().map_or(Ok(()), |notice| {
+                if notice.components.len() > 5 {
+                    return Err(ValidationError::OutOfRange {
+                        field: "components",
+                        reason: "more components than exist",
+                    });
+                }
+                check_bytes("request_id", &notice.request_id, MAX_NAME_BYTES, false)
+            }),
         }
     }
 }

@@ -198,6 +198,10 @@ pub(crate) struct LoopState {
     pub(crate) last_provider_input: Option<crate::quiesce::ProviderInput>,
     pub(crate) input_selection_transition: Option<crate::restore::InputSelectionTransition>,
     pub(crate) provider_request_started: bool,
+    /// Prompt-cache input diagnosis state of this run (Agent requests only).
+    pub(crate) cache_observation: providers::cache_observation::AgentCacheObservation,
+    /// Candidate observation state saved with a context that is not committed yet.
+    pub(crate) cache_candidate: Option<providers::cache_observation::CacheObservationSnapshot>,
     pub(crate) consumed_intent_inputs: Vec<String>,
     /// Bridge inbox consumption to published execution, including unwinding.
     input_adoptions: Vec<crate::runtime::user_inbox::InputAdoption>,
@@ -331,6 +335,11 @@ impl LoopState {
             last_provider_input: None,
             input_selection_transition: None,
             provider_request_started: false,
+            cache_observation: providers::cache_observation::AgentCacheObservation::new(
+                task.run_id.to_string(),
+                String::new(),
+            ),
+            cache_candidate: None,
             consumed_intent_inputs: Vec::new(),
             input_adoptions: Vec::new(),
             wake_adoption: None,
@@ -553,6 +562,9 @@ pub(crate) async fn run_agent(
         .as_ref()
         .map(|restored| restored.host_inputs.clone())
         .unwrap_or_default();
+    let cache_snapshot = restored
+        .as_ref()
+        .and_then(|restored| restored.cache_observation.clone());
     let context = if let Some(checkpoint) = &benchmark {
         AgentContext::from_restored(
             task.run_id,
@@ -609,6 +621,20 @@ pub(crate) async fn run_agent(
         .runtime()
         .and_then(|runtime| runtime.shared.quiesce.provider_input(state.task.run_id));
     state.provider_request_started = state.last_provider_input.is_some();
+    if let Some(runtime) = state.runtime() {
+        let handoff = runtime
+            .shared
+            .handoff_tool_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&state.task.run_id);
+        state.cache_observation = providers::cache_observation::AgentCacheObservation::restore(
+            cache_snapshot.as_ref(),
+            state.task.run_id.to_string(),
+            runtime.shared.boot_id.clone(),
+            handoff,
+        );
+    }
     if let Some(input) = &state.last_provider_input {
         state.shared.model.restore_checkpoint_provider_state(
             &state.task.run_id.to_string(),
@@ -1405,6 +1431,7 @@ impl LoopState {
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,
                 model_system_destination: self.model_system_destination(),
+                cache_observation: None,
             };
             let preparation_model = self
                 .shared
@@ -1578,6 +1605,7 @@ impl LoopState {
                 btw: self
                     .runtime()
                     .map(|runtime| runtime.btw_publisher(self.task.run_id)),
+                cache_observation: Some(self.cache_observation.clone()),
             };
             match self.publish_budget() {
                 crate::budget_tracker::BudgetDecision::Continue => {}

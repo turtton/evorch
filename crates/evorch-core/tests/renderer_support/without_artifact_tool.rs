@@ -12,7 +12,29 @@ pub struct WithoutArtifactTool(
     pub Arc<std::sync::atomic::AtomicBool>,
 );
 
+/// Runs that were served the hidden catalog in this process.
+static SERVED_HIDDEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 impl WithoutArtifactTool {
+    /// This model stands in for a core takeover, which has no process restart here, so the first
+    /// request after the switch declares the tool-catalog boundary it applies to the run's
+    /// observation, as a restart that restores the run would.
+    fn declare_takeover(&self, invocation: &Invocation) {
+        let hidden = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        let mut served = SERVED_HIDDEN.lock().unwrap();
+        if hidden {
+            served.insert(invocation.run_id.clone());
+        } else if served.remove(&invocation.run_id)
+            && let Some(observation) = &invocation.cache_observation
+        {
+            observation.commit(&providers::cache_observation::CacheMarks {
+                restart: Some(providers::cache_observation::RestartKind::Restart),
+                ..Default::default()
+            });
+        }
+    }
+
     fn visible(&self, tools: &[providers::ToolSpec]) -> Vec<providers::ToolSpec> {
         let hidden = self.1.load(std::sync::atomic::Ordering::SeqCst);
         tools
@@ -152,6 +174,7 @@ impl runtime::AgentModel for WithoutArtifactTool {
         bus: &event_bus::EventBus,
         replay: &runtime::ResponsesReplayState,
     ) -> Rt<providers::ChatResponse> {
+        self.declare_takeover(invocation);
         self.0
             .complete_streaming_with_replay(
                 invocation,
@@ -170,6 +193,7 @@ impl runtime::AgentModel for WithoutArtifactTool {
         messages: &[providers::Message],
         tools: &[providers::ToolSpec],
     ) -> Rt<providers::ChatResponse> {
+        self.declare_takeover(invocation);
         self.0
             .complete(invocation, role, messages, &self.visible(tools))
             .await
@@ -193,6 +217,7 @@ impl runtime::AgentModel for WithoutArtifactTool {
         tools: &[providers::ToolSpec],
         bus: &event_bus::EventBus,
     ) -> Rt<providers::ChatResponse> {
+        self.declare_takeover(invocation);
         self.0
             .complete_streaming(invocation, role, messages, &self.visible(tools), bus)
             .await

@@ -146,6 +146,8 @@ fn fixture_for_runtime(
         foreground_completions: Vec::new(),
         last_provider_input: None,
         provider_request_started: false,
+        cache_observation: providers::cache_observation::AgentCacheObservation::new("run", "boot"),
+        cache_candidate: None,
         consumed_intent_inputs: Vec::new(),
         input_adoptions: Vec::new(),
         wake_adoption: None,

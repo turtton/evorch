@@ -766,6 +766,7 @@ async fn recover_case(
         .unwrap();
     restarted.adopt_restart_handoff(proof).unwrap();
     let mut expected_wire_tools = original["tools"].clone();
+    let mut tools_boundary_applied = false;
     if tools_case {
         let tx = fixture_db
             .restart_transaction("routed-wire")
@@ -812,6 +813,7 @@ async fn recover_case(
             return;
         }
         let evidence = comparison.unwrap();
+        tools_boundary_applied = evidence.boundary;
         assert_eq!(evidence.boundary, changed_tool || schema_change);
         if wait_schema
             || wait_liveness
@@ -1116,6 +1118,33 @@ async fn recover_case(
     for pair in requests[after_index..].windows(2) {
         assert_append_only(h.wire.protocol(), &pair[0], &pair[1]).unwrap();
         assert_eq!(pair[1]["prompt_cache_key"], original["prompt_cache_key"]);
+    }
+    let diagnoses = support::agent_diagnoses(&all_events);
+    support::assert_no_unexpected_input(&all_events);
+    assert_eq!(
+        diagnoses.len(),
+        requests.len() + usize::from(retry_boundary),
+        "every Agent request carries a diagnosis"
+    );
+    for (index, diagnosis) in diagnoses.iter().enumerate().skip(after_index) {
+        let diagnosis = diagnosis.as_ref().expect("diagnosed");
+        let tools_boundary = index == after_index && tools_boundary_applied;
+        assert_eq!(
+            diagnosis.outcome,
+            if tools_boundary {
+                event_bus::CacheInputOutcome::Expected
+            } else {
+                event_bus::CacheInputOutcome::Stable
+            },
+            "request {index}: {diagnosis:?}"
+        );
+        if tools_boundary {
+            assert_eq!(
+                diagnosis.boundaries,
+                [event_bus::CacheBoundary::HandoffTools]
+            );
+            assert_eq!(diagnosis.changed, [event_bus::CacheInputComponent::Tools]);
+        }
     }
     assert!(
         requests.last().unwrap()[history_key]

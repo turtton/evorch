@@ -681,7 +681,7 @@ summarizer = "structural"
 
 /// Runs two turns with already-expired mock tokens, so each request
 /// refreshes first; the auth server answers the second turn for `second_account`.
-async fn refresh_between_turns(second_account: &str) -> (Live, Vec<Exchange>) {
+async fn refresh_between_turns(second_account: &str) -> (Live, Vec<Exchange>, Vec<Event>) {
     let (r1, r2, r3, r4) = (
         reasoning("rs_1"),
         reasoning("rs_2"),
@@ -746,7 +746,7 @@ async fn refresh_between_turns(second_account: &str) -> (Live, Vec<Exchange>) {
     for exchange in &exchanges {
         assert_sealed(&exchange.body, &[&r1, &r2, &r3, &r4]);
     }
-    (live, exchanges)
+    (live, exchanges, events)
 }
 
 // Given: a Codex worker whose access token is refreshed before every request
@@ -755,8 +755,17 @@ async fn refresh_between_turns(second_account: &str) -> (Live, Vec<Exchange>) {
 // request reuses the previous input in the input-derived cache
 #[tokio::test]
 async fn same_account_token_refresh_keeps_replaying_reasoning() {
-    let (_live, exchanges) = refresh_between_turns(ACCOUNT).await;
+    let (_live, exchanges, events) = refresh_between_turns(ACCOUNT).await;
     assert_cache_chain(&exchanges, &[]);
+    let diagnoses = crate::support::agent_diagnoses(&events);
+    assert_eq!(diagnoses.len(), 4);
+    for diagnosis in &diagnoses[1..] {
+        assert_eq!(
+            diagnosis.as_ref().unwrap().outcome,
+            event_bus::CacheInputOutcome::Stable,
+            "a same-account refresh is no boundary: {diagnosis:?}"
+        );
+    }
     let requests = ordinary(&exchanges);
     assert_eq!(reasoning_ids(requests[2]), ["rs_1", "rs_2"]);
     assert_eq!(reasoning_ids(requests[3]), ["rs_1", "rs_2", "rs_3"]);
@@ -768,8 +777,23 @@ async fn same_account_token_refresh_keeps_replaying_reasoning() {
 // of the history is kept, and the other account's R3 is reused afterwards
 #[tokio::test]
 async fn account_change_at_refresh_drops_old_reasoning_then_reuses_the_new_scope() {
-    let (_live, exchanges) = refresh_between_turns("acc-other").await;
+    let (_live, exchanges, events) = refresh_between_turns("acc-other").await;
     assert_cache_chain(&exchanges, &[2]);
+    let diagnoses: Vec<_> = crate::support::agent_diagnoses(&events)
+        .into_iter()
+        .map(|diagnosis| diagnosis.expect("diagnosed"))
+        .collect();
+    assert_eq!(diagnoses.len(), 4);
+    assert_eq!(
+        diagnoses[2].outcome,
+        event_bus::CacheInputOutcome::Incomparable
+    );
+    assert_eq!(
+        diagnoses[2].incomparable,
+        [event_bus::CacheIncomparableReason::ResponsesScopeChanged]
+    );
+    assert!(diagnoses[2].notice().is_none(), "a scope change is silent");
+    assert_eq!(diagnoses[3].outcome, event_bus::CacheInputOutcome::Stable);
     let requests = ordinary(&exchanges);
     assert!(reasoning_ids(requests[2]).is_empty());
     assert!(super::input(requests[2]).iter().any(is_call("call-0")));

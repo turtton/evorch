@@ -201,6 +201,7 @@ summarizer = "structural"
     );
     assert!(events.iter().all(|event| !matches!(&event.kind,
         EventKind::Diagnostic(diagnostic) if diagnostic.code == "CacheRegression")));
+    crate::support::assert_no_unexpected_input(&events);
     assert_eq!(
         std::fs::read_to_string(root.join("notes.txt")).unwrap(),
         "alpha\ngamma\n"

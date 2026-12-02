@@ -913,6 +913,7 @@ mod tests {
                 run_id: None,
                 reasoning_effort: None,
                 purpose: None,
+                cache_input: None,
             }),
             Event::new(UsageEvent::CacheStats {
                 provider: "anthropic".to_owned(),

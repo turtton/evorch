@@ -316,7 +316,7 @@ pub enum FinishReason {
 /// / `RequestCompleted` / `RequestFailed` — `event_bus` crate 参照) へ
 /// `run_id` を相関させるためのもの。
 /// OpenAI wire では run ID を、Codex wire ではその UUIDv5 を `prompt_cache_key` にも使用する。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObservationContext {
     /// 相関先の agent run ID。
     pub run_id: String,
@@ -332,7 +332,24 @@ pub struct ObservationContext {
     /// both carry one are equal regardless of its contents.
     #[serde(skip)]
     pub attempts: Option<AttemptLog>,
+    /// Run-owned input diagnosis state, attached to Agent requests only. Observation only:
+    /// it never reaches a wire request, and two contexts never differ because of it.
+    #[serde(skip)]
+    pub cache_observation: Option<crate::cache_observation::AgentCacheObservation>,
 }
+
+/// The observation handle is a side channel: a live context (with one) and a restored one
+/// (without) are the same context.
+impl PartialEq for ObservationContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.run_id == other.run_id
+            && self.purpose == other.purpose
+            && self.turn == other.turn
+            && self.attempts == other.attempts
+    }
+}
+
+impl Eq for ObservationContext {}
 
 /// One provider attempt made for a call, as its observer saw it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

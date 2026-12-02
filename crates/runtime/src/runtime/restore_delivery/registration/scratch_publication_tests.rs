@@ -62,6 +62,7 @@ async fn restored_publication_invalidates_unused_scratch_observation() {
                         snapshot_revision: crate::restore::revision::SnapshotRevision::fresh(),
                         responses_replay: Default::default(),
                         host_inputs: Vec::new(),
+                        cache_observation: None,
                         admission_reservation: None,
                         turn: None,
                         boundary_pending: false,
