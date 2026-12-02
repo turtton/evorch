@@ -613,7 +613,8 @@ impl TabViewer for Viewer<'_, '_> {
         let start = ui.ctx().output(|output| output.commands.len());
         let link_base = self.link_base(*tab).map(std::path::Path::to_path_buf);
         markdown_render::set_link_base(ui.ctx(), link_base.as_deref());
-        let displayed = self.attention.displayed(*tab);
+        let cache = self.io.cache;
+        let displayed = self.attention.displayed(*tab, |run| cache.run_loaded(run));
         let visible = ui.is_visible() && ui.clip_rect().intersects(ui.max_rect());
         match *tab {
             CoreTab::Projects => self.projects(ui),

@@ -274,20 +274,7 @@ fn the_list_keeps_the_tab_without_a_pane_and_splits_when_one_runs() {
     );
 }
 
-// Given: a band of a done, a failed and a cancelled subagent, all unread, the window focused
-// When: the dropdown is opened and left, then a candidate is picked
-// Then: opening it clears nothing and each candidate's name says how it ended and that it is
-//       unread; reading the picked one's text clears that one's mark alone, and the button
-//       keeps counting the others
-#[test]
-fn only_reading_a_candidates_text_in_the_band_clears_its_mark() {
-    use crate::theme::tokens::{ThreadRunPhase, phase_hint};
-    let kids = [
-        ("run-1-a", "done"),
-        ("run-1-b", "failed"),
-        ("run-1-c", "cancelled"),
-    ];
-    let mut screen = window(vec2(1440.0, 900.0), &kids);
+fn focus_window(screen: &mut Screen) {
     screen
         .harness
         .input_mut()
@@ -296,6 +283,75 @@ fn only_reading_a_candidates_text_in_the_band_clears_its_mark() {
         .or_default()
         .focused = Some(true);
     screen.harness.run_steps(3);
+}
+
+fn candidate_name(id: &str, phase: crate::theme::tokens::ThreadRunPhase, unread: bool) -> String {
+    let unread = if unread { ", unread" } else { "" };
+    format!(
+        "{}, {}{unread}",
+        name_of(id),
+        crate::theme::tokens::phase_hint(phase)
+    )
+}
+
+impl Screen {
+    /// Answers every first page the client asked for with `items`, as the connection does
+    /// once the core has answered; returns how many were asked for.
+    fn answer_first_pages(
+        &mut self,
+        kids: &[(&str, &str)],
+        items: &dyn Fn(&str) -> Vec<CommittedMessage>,
+    ) -> usize {
+        let mut answered = 0;
+        for _ in 0..8 {
+            let sent = self.list_kids(kids);
+            let mut more = false;
+            for action in sent {
+                let Action::History(_, Some((run, generation)), false) = action else {
+                    continue;
+                };
+                more = true;
+                let mut shared = self.shared.lock().unwrap();
+                if shared.cache.run_is_current(run.as_str(), generation) {
+                    let page = Page {
+                        items: items(run.as_str()),
+                        next_cursor: None,
+                        snapshot_revision: Revision(1),
+                    };
+                    shared.cache.run_history_page(run.as_str(), page, false);
+                    answered += 1;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        answered
+    }
+}
+
+fn said(run: &str) -> CommittedMessage {
+    view(json!({
+        "thread": "thr-1", "run": run, "index": "0", "role": "assistant",
+        "content": {"type": "inline", "payload": {"text": "what the subagent said"}},
+    }))
+}
+
+// Given: a band of a done, a failed and a cancelled subagent, all unread, the window focused
+// When: the dropdown is opened and left, then a candidate is picked, and its history is
+//       still on its way
+// Then: opening it clears nothing, each candidate's name says how it ended and that it is
+//       unread, and the picked one stays unread while there is nothing to read
+#[test]
+fn a_candidate_stays_unread_until_its_text_is_there_to_read() {
+    use crate::theme::tokens::ThreadRunPhase;
+    let kids = [
+        ("run-1-a", "done"),
+        ("run-1-b", "failed"),
+        ("run-1-c", "cancelled"),
+    ];
+    let mut screen = window(vec2(1440.0, 900.0), &kids);
+    focus_window(&mut screen);
     screen.harness.get_by_label(&band_label(3, 3)).click();
     screen.harness.run_steps(3);
     for (id, phase) in [
@@ -303,8 +359,9 @@ fn only_reading_a_candidates_text_in_the_band_clears_its_mark() {
         ("run-1-b", ThreadRunPhase::Error),
         ("run-1-c", ThreadRunPhase::Stopped),
     ] {
-        let name = format!("{}, {}, unread", name_of(id), phase_hint(phase));
-        screen.harness.get_by_label(&name);
+        screen
+            .harness
+            .get_by_label(&candidate_name(id, phase, true));
     }
     screen.harness.key_press(egui::Key::Escape);
     screen.harness.run_steps(3);
@@ -312,15 +369,57 @@ fn only_reading_a_candidates_text_in_the_band_clears_its_mark() {
 
     screen.harness.get_by_label(&band_label(3, 3)).click();
     screen.harness.run_steps(3);
-    let failed = format!(
-        "{}, {}, unread",
-        name_of("run-1-b"),
-        phase_hint(ThreadRunPhase::Error)
-    );
+    let failed = candidate_name("run-1-b", ThreadRunPhase::Error, true);
     screen.harness.get_by_label(&failed).click();
     screen.harness.run_steps(4);
     screen.harness.get_by_label(&transcript("run-1-b"));
+    screen.harness.get_by_label(&band_label(3, 3));
+}
+
+// Given: the same band with the failed one picked, its history asked for and not answered
+// When: the history comes back empty, and then another candidate's comes back with a message
+// Then: the empty history, which is all there is, reads the failed one: the button counts one
+//       fewer; the next pick is read once its message is in, and not before; the shared
+//       phase of each stays in its name
+#[test]
+fn reading_in_the_band_clears_the_mark_of_that_run_once_its_history_is_in() {
+    use crate::theme::tokens::ThreadRunPhase;
+    let kids = [
+        ("run-1-a", "done"),
+        ("run-1-b", "failed"),
+        ("run-1-c", "cancelled"),
+    ];
+    let mut screen = window(vec2(1440.0, 900.0), &kids);
+    focus_window(&mut screen);
+    screen.harness.get_by_label(&band_label(3, 3)).click();
+    screen.harness.run_steps(3);
+    let failed = candidate_name("run-1-b", ThreadRunPhase::Error, true);
+    screen.harness.get_by_label(&failed).click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(&band_label(3, 3));
+
+    let asked = screen.answer_first_pages(&kids, &|_| Vec::new());
+    assert_eq!(asked, 1, "only the open run's history is read");
+    screen.harness.run_steps(3);
     screen.harness.get_by_label(&band_label(3, 2));
+
+    screen.harness.get_by_label(&band_label(3, 2)).click();
+    screen.harness.run_steps(3);
+    let cancelled = candidate_name("run-1-c", ThreadRunPhase::Stopped, true);
+    screen.harness.get_by_label(&cancelled).click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(&band_label(3, 2));
+    screen.answer_first_pages(&kids, &|run| vec![said(run)]);
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label(&band_label(3, 1));
+    screen
+        .harness
+        .get_by_label_contains("what the subagent said");
+    screen.harness.get_by_label(&band_label(3, 1)).click();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label(&candidate_name("run-1-b", ThreadRunPhase::Error, false));
 }
 
 fn crowd(count: usize) -> Vec<(String, &'static str)> {
@@ -469,4 +568,143 @@ fn only_the_panes_in_view_ask_for_bodies_and_scrolling_in_reads_no_more_history(
     screen
         .harness
         .get_by_label_contains("the last pane's reply");
+}
+
+fn wheel(screen: &Screen, at: Pos2, by: f32) {
+    screen.harness.hover_at(at);
+    screen.harness.event(Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: vec2(0.0, by),
+        phase: egui::TouchPhase::Move,
+        modifiers: Default::default(),
+    });
+}
+
+// Given: a Subagents tab about 200 points tall, two subagents running and a finished one
+//        whose text is opened from the band
+// When: the part under the band is scrolled down and back up
+// Then: the list and the band do not move, and the scrolling brings the opened text and
+//       each running pane's text in view with its four lines, in that order
+#[test]
+fn a_short_tab_scrolls_to_the_open_text_and_to_every_pane() {
+    use crate::theme::tokens::ThreadRunPhase;
+    let kids = [
+        ("run-1-a", "running"),
+        ("run-1-b", "running"),
+        ("run-1-c", "done"),
+    ];
+    let mut screen = window(vec2(1440.0, 550.0), &kids);
+    let tab = screen.rect(TAB);
+    assert!(
+        (180.0..=230.0).contains(&tab.height()),
+        "the tab is {} tall",
+        tab.height()
+    );
+    screen.harness.get_by_label(&band_label(1, 1)).click();
+    screen.harness.run_steps(3);
+    screen
+        .harness
+        .get_by_label(&candidate_name("run-1-c", ThreadRunPhase::Done, true))
+        .click();
+    screen.answer_first_pages(&kids, &|_| Vec::new());
+    screen.harness.run_steps(3);
+
+    let band = screen.rect(&band_label(1, 1));
+    assert!(band.top() - tab.top() >= LIST_MIN_HEIGHT - 2.0);
+    let lines = MIN_BODY_LINES as f32 * screen.body_font_size();
+    let in_reach = |screen: &Screen, id: &str| {
+        screen
+            .harness
+            .query_by_label(&transcript(id))
+            .is_some_and(|node| node.rect().intersect(tab).height() >= lines)
+    };
+    let at = Pos2::new(tab.center().x, band.bottom() + 12.0);
+    let start = screen.rect(&transcript("run-1-c")).top();
+    for id in ["run-1-c", "run-1-a", "run-1-b"] {
+        for _ in 0..60 {
+            if in_reach(&screen, id) {
+                break;
+            }
+            wheel(&screen, at, -30.0);
+            screen.harness.run_steps(4);
+        }
+        assert!(in_reach(&screen, id), "{id}'s four lines were not reached");
+        assert_eq!(screen.rect(&band_label(1, 1)), band, "the band stayed");
+    }
+    for _ in 0..60 {
+        if screen.rect(&transcript("run-1-c")).top() >= start - 1.0 {
+            break;
+        }
+        wheel(&screen, at, 30.0);
+        screen.harness.run_steps(4);
+    }
+    assert!((screen.rect(&transcript("run-1-c")).top() - start).abs() <= 1.0);
+}
+
+fn card_tops(screen: &Screen) -> Vec<f32> {
+    let mut tops: Vec<f32> = screen
+        .harness
+        .get_all_by_label("Open pane")
+        .map(|node| node.rect().top())
+        .collect();
+    tops.sort_by(f32::total_cmp);
+    tops
+}
+
+// Given: a list of twelve finished subagents scrolled down, the band closed
+// When: a subagent starts (the tab splits), the band's text is opened and closed, and the
+//       subagent ends again
+// Then: the list is read at the same place after each change
+#[test]
+fn the_list_keeps_its_scroll_position_when_the_tab_splits_and_joins() {
+    use crate::theme::tokens::ThreadRunPhase;
+    let mut kids: Vec<(String, &str)> = (0..12)
+        .map(|index| (format!("run-1-{index:03}"), "done"))
+        .collect();
+    let pairs = |kids: &[(String, &'static str)]| -> Vec<(String, &'static str)> { kids.to_vec() };
+    let mut screen = {
+        let borrowed: Vec<(&str, &str)> = kids
+            .iter()
+            .map(|(id, phase)| (id.as_str(), *phase))
+            .collect();
+        window(vec2(1440.0, 900.0), &borrowed)
+    };
+    let tab = screen.rect(TAB);
+    wheel(&screen, Pos2::new(tab.center().x, tab.top() + 40.0), -150.0);
+    screen.harness.run_steps(6);
+    let before = card_tops(&screen);
+    assert!(before[0] < tab.top(), "the list is scrolled: {before:?}");
+
+    let relist = |screen: &mut Screen, kids: &[(String, &str)]| {
+        for (id, phase) in kids {
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .cache
+                .runs
+                .insert(id.as_str().into(), summary(id, phase));
+        }
+        let borrowed: Vec<(&str, &str)> = kids
+            .iter()
+            .map(|(id, phase)| (id.as_str(), *phase))
+            .collect();
+        screen.list_kids(&borrowed);
+        screen.harness.run_steps(4);
+    };
+    kids.push(("run-1-100".to_owned(), "running"));
+    relist(&mut screen, &pairs(&kids));
+    assert_eq!(card_tops(&screen), before, "the tab split");
+
+    screen.harness.get_by_label(&band_label(12, 12)).click();
+    screen.harness.run_steps(3);
+    let newest = candidate_name("run-1-011", ThreadRunPhase::Done, true);
+    screen.harness.get_by_label(&newest).click();
+    screen.harness.run_steps(4);
+    assert_eq!(card_tops(&screen), before, "a text was opened");
+
+    kids.pop();
+    kids.push(("run-1-100".to_owned(), "done"));
+    relist(&mut screen, &pairs(&kids));
+    assert_eq!(card_tops(&screen), before, "the tab joined");
 }

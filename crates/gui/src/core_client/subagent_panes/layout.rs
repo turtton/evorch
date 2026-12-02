@@ -28,9 +28,6 @@ pub const NARROW_PANE: f32 = 340.0;
 /// what is below, the list keeps it and what is below is scrolled to.
 pub const LIST_MIN_HEIGHT: f32 = 96.0;
 
-/// The least a finished run's text opened under the band keeps.
-pub const OPEN_MIN_HEIGHT: f32 = 96.0;
-
 /// A pane is at least this tall, or as tall as its heading, its text and its margins need.
 pub const PANE_MIN_HEIGHT: f32 = 112.0;
 
@@ -128,7 +125,7 @@ pub struct SplitRange {
 /// least: the band's row, the open text's least and, only when a pane is stacked, a pane's.
 pub fn split_range(total: f32, below: Below, metrics: Metrics, pane_min: f32) -> SplitRange {
     let needed = if below.band { metrics.band_row() } else { 0.0 }
-        + if below.open { OPEN_MIN_HEIGHT } else { 0.0 }
+        + if below.open { pane_min } else { 0.0 }
         + if below.running { pane_min } else { 0.0 };
     // A tab too short for both keeps the list usable, and what is below is scrolled to.
     let max = (total - needed).max(LIST_MIN_HEIGHT);
@@ -146,8 +143,9 @@ pub fn open_height(remaining: f32, running: bool, pane_min: f32) -> f32 {
     if !running {
         return remaining;
     }
-    let most = (remaining - pane_min).max(OPEN_MIN_HEIGHT.min(remaining));
-    (remaining * 0.5).clamp(OPEN_MIN_HEIGHT.min(most), most)
+    let open_min = pane_min.min(remaining);
+    let most = (remaining - pane_min).max(open_min);
+    (remaining * 0.5).clamp(open_min.min(most), most)
 }
 
 /// The height of each of `count` stacked panes in a column `viewport` tall: they share it
@@ -222,7 +220,7 @@ mod tests {
         let pane_min = METRICS.pane_min(false, 0);
         let open_only = split_range(400.0, below(true, true, false), METRICS, pane_min);
         let with_pane = split_range(400.0, below(true, true, true), METRICS, pane_min);
-        assert_eq!(open_only.max, 400.0 - METRICS.band_row() - OPEN_MIN_HEIGHT);
+        assert_eq!(open_only.max, 400.0 - METRICS.band_row() - pane_min);
         assert!(with_pane.max < open_only.max);
         assert_eq!(open_only.max - with_pane.max, pane_min);
     }
@@ -283,6 +281,6 @@ mod tests {
         assert_eq!(open_height(300.0, false, 112.0), 300.0);
         assert_eq!(open_height(300.0, true, 112.0), 150.0);
         // Too short for both: the open text keeps its least, the panes are scrolled to.
-        assert_eq!(open_height(200.0, true, 112.0), OPEN_MIN_HEIGHT);
+        assert_eq!(open_height(200.0, true, 112.0), 112.0);
     }
 }

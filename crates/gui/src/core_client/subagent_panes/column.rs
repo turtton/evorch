@@ -147,26 +147,36 @@ pub fn show(ui: &mut Ui, mut column: Column<'_, '_>, metrics: Metrics) {
     ScrollArea::vertical()
         .id_salt(("subagent-column", column.thread))
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let (content, _) = ui.allocate_exact_size(
-                vec2(ui.available_width(), height * count as f32),
-                Sense::hover(),
-            );
-            let clip = ui.clip_rect();
-            let panes = layout::visible_panes(
-                height,
-                count,
-                clip.top() - content.top(),
-                clip.bottom() - content.top(),
-            );
-            let runs = column.runs;
-            for index in panes {
-                let top = content.top() + height * index as f32;
-                let rect = Rect::from_min_size(
-                    egui::pos2(content.left(), top),
-                    vec2(content.width(), height),
-                );
-                pane(ui, rect, &runs[index], &mut column, metrics);
-            }
-        });
+        .show(ui, |ui| place(ui, &mut column, height, metrics));
+}
+
+/// Draws the panes of `column` one under the other, each as tall as it must be, in a `ui`
+/// that scrolls as a whole: the part of them in its view is drawn.
+pub fn flat(ui: &mut Ui, mut column: Column<'_, '_>, metrics: Metrics) {
+    let pane_min = metrics.pane_min(layout::two_row_heading(ui.available_width()), 0);
+    place(ui, &mut column, pane_min, metrics);
+}
+
+fn place(ui: &mut Ui, column: &mut Column<'_, '_>, height: f32, metrics: Metrics) {
+    let count = column.runs.len();
+    let (content, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height * count as f32),
+        Sense::hover(),
+    );
+    let clip = ui.clip_rect();
+    let panes = layout::visible_panes(
+        height,
+        count,
+        clip.top() - content.top(),
+        clip.bottom() - content.top(),
+    );
+    let runs = column.runs;
+    for index in panes {
+        let top = content.top() + height * index as f32;
+        let rect = Rect::from_min_size(
+            egui::pos2(content.left(), top),
+            vec2(content.width(), height),
+        );
+        pane(ui, rect, &runs[index], column, metrics);
+    }
 }

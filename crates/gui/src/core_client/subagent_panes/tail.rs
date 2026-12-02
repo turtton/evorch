@@ -106,8 +106,24 @@ pub fn tail(cache: &Cache, thread: &ThreadId, run: &RunId) -> Tail {
     }
 }
 
-/// Draws the last lines of `run`, one row each and cut at the pane's width, with what is
-/// missing said in their place: nothing yet, still being read, or not readable.
+/// The rows the foot of a pane shows, at most [`BOTTOM_LINES`]: the lines, then what is
+/// missing said in their place (nothing yet, still being read, not readable), which takes
+/// the room of the oldest line when there is none left.
+fn rows(tail: &Tail) -> Vec<String> {
+    let status = match &tail.state {
+        State::Ready if tail.lines.is_empty() => Some("No messages yet"),
+        State::Loading(_) if tail.lines.len() < BOTTOM_LINES => Some("Loading…"),
+        State::Failed => Some("Could not read this run's history"),
+        State::Ready | State::Loading(_) => None,
+    };
+    let room = BOTTOM_LINES - usize::from(status.is_some());
+    let skip = tail.lines.len().saturating_sub(room);
+    let mut rows = tail.lines[skip..].to_vec();
+    rows.extend(status.map(str::to_owned));
+    rows
+}
+
+/// Draws the last lines of `run`, one row each and cut at the pane's width.
 pub fn bottom_lines(
     ui: &mut Ui,
     requested_bodies: &mut BTreeSet<String>,
@@ -117,25 +133,13 @@ pub fn bottom_lines(
     effects: &mut Vec<Effect>,
 ) {
     let tail = tail(cache, thread, run);
-    for line in &tail.lines {
-        ui.add(egui::Label::new(muted(line.as_str())).truncate());
+    for row in rows(&tail) {
+        ui.add(egui::Label::new(muted(row)).truncate());
     }
-    match &tail.state {
-        State::Ready if tail.lines.is_empty() => {
-            ui.add(egui::Label::new(muted("No messages yet")).truncate());
-        }
-        State::Ready => {}
-        State::Loading(body) => {
-            if tail.lines.len() < BOTTOM_LINES {
-                ui.add(egui::Label::new(muted("Loading…")).truncate());
-            }
-            if requested_bodies.insert(body.to_string()) {
-                effects.push(Effect::send(Action::Body(body.clone())));
-            }
-        }
-        State::Failed => {
-            ui.add(egui::Label::new(muted("Could not read this run's history")).truncate());
-        }
+    if let State::Loading(body) = &tail.state
+        && requested_bodies.insert(body.to_string())
+    {
+        effects.push(Effect::send(Action::Body(body.clone())));
     }
 }
 
@@ -258,6 +262,20 @@ mod tests {
         cache.run_failed("run-1a");
         let (thread, run) = ids();
         assert_eq!(tail(&cache, &thread, &run).state, State::Failed);
+    }
+
+    // Given: a reply being composed in two lines, and a history that could not be read
+    // When: the rows of the foot are made
+    // Then: they are two at most: the failure takes the room of the older line
+    #[test]
+    fn a_failure_never_makes_the_foot_three_rows() {
+        let (thread, run) = ids();
+        let mut cache = cache_with(vec![]);
+        cache.replace_composing(thread, run, Some("one\ntwo".to_owned()));
+        cache.run_failed("run-1a");
+        let (thread, run) = ids();
+        let rows = rows(&tail(&cache, &thread, &run));
+        assert_eq!(rows, ["two", "Could not read this run's history"]);
     }
 
     // Given: a turn boundary after the last reply

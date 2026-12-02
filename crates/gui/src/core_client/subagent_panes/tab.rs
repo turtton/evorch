@@ -7,7 +7,9 @@
 //! ever. While there is something below it that uses height (a pane, or an opened text) the
 //! tab splits at a border the person can drag; with nothing but the band's row the list
 //! keeps the rest of the tab.
-use egui::{Frame, Panel, Rect, Sense, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2};
+use egui::{
+    Frame, Id, Panel, Rect, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
+};
 use workbench_protocol::ids::RunId;
 
 use super::band::{self, Band, Candidate};
@@ -62,7 +64,7 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
         running: running > 0,
     };
     if !below.band && !below.running {
-        viewer.execution_list(ui);
+        list(viewer, ui);
         return;
     }
     let two_rows = layout::two_row_heading(layout::pane_width(ui));
@@ -74,13 +76,13 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
             .frame(Frame::NONE)
             .default_size(range.default)
             .size_range(range.min..=range.max)
-            .show(ui, |ui| viewer.execution_list(ui));
+            .show(ui, |ui| list(viewer, ui));
     } else {
-        let list = Rect::from_min_size(
+        let rect = Rect::from_min_size(
             tab.min,
             vec2(tab.width(), (tab.height() - metrics.band_row()).max(0.0)),
         );
-        column::fixed(ui, list, |ui| viewer.execution_list(ui));
+        column::fixed(ui, rect, |ui| list(viewer, ui));
     }
     let lower = ui.available_rect_before_wrap();
     column::fixed(ui, lower, |ui| {
@@ -93,6 +95,15 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
             metrics,
             pane_min,
         );
+    });
+}
+
+/// The list as the feature draws it. Whatever holds it (the tab, a fixed room or the border's
+/// panel), its scroll areas are the same ones, so a change of what is below the list leaves
+/// where it was read as it was.
+fn list(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
+    ui.scope_builder(UiBuilder::new().id(Id::new("subagents-list-body")), |ui| {
+        viewer.execution_list(ui);
     });
 }
 
@@ -130,6 +141,26 @@ fn stack(
         }
         room.min.y = row.max.y;
     }
+    let needed =
+        if below.open { pane_min } else { 0.0 } + if below.running { pane_min } else { 0.0 };
+    if let Some(run) = open.filter(|_| room.height() < needed) {
+        // Too short for the text and a pane: each keeps its least and the part under the
+        // band scrolls, so every one is reached.
+        column::fixed(ui, room, |ui| {
+            ScrollArea::vertical()
+                .id_salt("subagents-lower")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (rect, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width(), pane_min), Sense::hover());
+                    column::fixed(ui, rect, |ui| open_text(viewer, ui, run, metrics));
+                    if below.running {
+                        panes(viewer, ui, metrics, true);
+                    }
+                });
+        });
+        return;
+    }
     if let Some(run) = open {
         let height = layout::open_height(room.height(), below.running, pane_min);
         let rect = Rect::from_min_size(room.min, vec2(room.width(), height));
@@ -137,7 +168,7 @@ fn stack(
         room.min.y = rect.max.y;
     }
     if below.running {
-        column::fixed(ui, room, |ui| panes(viewer, ui, metrics));
+        column::fixed(ui, room, |ui| panes(viewer, ui, metrics, false));
     }
 }
 
@@ -197,7 +228,9 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
         );
     });
     let focused = ui.input(|input| input.viewport().focused);
-    if visible && viewer.attention.acknowledge(displayed, focused) {
+    // Read only once there is text to read: a history still on its way is not read yet.
+    let readable = viewer.io.cache.run_loaded(run.as_str());
+    if visible && readable && viewer.attention.acknowledge(displayed, focused) {
         ui.ctx().request_repaint();
     }
     if close {
@@ -206,7 +239,7 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
 }
 
 /// The stacked panes of the subagents that work or wait.
-fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics) {
+fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics, flat: bool) {
     let Some(thread) = viewer.selection.thread.clone() else {
         return;
     };
@@ -221,19 +254,20 @@ fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics) {
             .map_or(crate::theme::tokens::ThreadRunPhase::Running, run_phase),
     };
     let chips = viewer.pass.pull_requests().and_then(|prs| prs.chips());
-    column::show(
-        ui,
-        Column {
-            thread: &thread,
-            runs: viewer.subagents.running(),
-            cache,
-            info: &info,
-            base: viewer.io.link_base,
-            chips: chips.as_ref(),
-            connected: viewer.io.connected,
-            conversation: viewer.conversation,
-            effects: viewer.effects,
-        },
-        metrics,
-    );
+    let column = Column {
+        thread: &thread,
+        runs: viewer.subagents.running(),
+        cache,
+        info: &info,
+        base: viewer.io.link_base,
+        chips: chips.as_ref(),
+        connected: viewer.io.connected,
+        conversation: viewer.conversation,
+        effects: viewer.effects,
+    };
+    if flat {
+        column::flat(ui, column, metrics);
+    } else {
+        column::show(ui, column, metrics);
+    }
 }
