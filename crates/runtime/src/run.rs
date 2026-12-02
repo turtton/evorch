@@ -274,6 +274,32 @@ pub struct AgentSummary {
     pub model: String,
     /// ワーカーに指定されたカテゴリ。
     pub category: Option<String>,
+    /// 現在 `Waiting` にいる間だけ、その型付き理由が表示対象の二種のときに入る。
+    /// GUI 向けの観測値であり、agent へ返す JSON には含めない。
+    #[serde(skip)]
+    pub waiting: Option<WaitingObservation>,
+}
+
+/// `Waiting` の型付き理由のうち、利用者向けの表示が区別する二種。
+/// それ以外の理由 (`wait` ツール・同期 delegate・入力境界) は観測しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitingObservation {
+    /// interactive ターンを終えて次の入力を待っている。
+    TurnCompleted,
+    /// 回答必須の質問への回答を待っている。
+    BlockingQuestions,
+}
+
+impl WaitingObservation {
+    pub(crate) fn from_cause(cause: &event_bus::WaitingCause) -> Option<Self> {
+        match cause {
+            event_bus::WaitingCause::TurnCompleted => Some(Self::TurnCompleted),
+            event_bus::WaitingCause::BlockingQuestions => Some(Self::BlockingQuestions),
+            event_bus::WaitingCause::WaitTool { .. }
+            | event_bus::WaitingCause::Delegates { .. }
+            | event_bus::WaitingCause::InputBoundary => None,
+        }
+    }
 }
 
 /// 単一 AgentRun の詳細検査 (検査用 DTO)。

@@ -935,7 +935,10 @@ fn the_four_ends_of_a_run_and_history_only_are_told_apart() {
     ];
     let live: std::collections::BTreeSet<_> = ends
         .iter()
-        .map(|(lifecycle, phase)| card::status_text(&detail(lifecycle, phase, "live")))
+        .map(|(lifecycle, phase)| {
+            let run = detail(lifecycle, phase, "live");
+            card::status_text(&run, card::shown(&run, &Cache::default()))
+        })
         .collect();
     assert_eq!(
         live,
@@ -944,9 +947,153 @@ fn the_four_ends_of_a_run_and_history_only_are_told_apart() {
             .into()
     );
     for (lifecycle, phase) in ends {
-        let history = card::status_text(&detail(lifecycle, phase, "history_only"));
+        let run = detail(lifecycle, phase, "history_only");
+        let history = card::status_text(&run, card::shown(&run, &Cache::default()));
         assert!(history.ends_with(" (history only)"), "{history}");
     }
+}
+
+fn cached_run(id: &str, phase: &str, kind: Option<&str>) -> workbench_protocol::views::RunSummary {
+    let mut value = json!({"id": id, "thread": "t1", "role": "worker", "phase": phase,
+        "revision": "1"});
+    if let Some(kind) = kind {
+        value["waiting_kind"] = json!(kind);
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+fn question_of(
+    id: &str,
+    run: &str,
+    target: Value,
+    state: Option<&str>,
+) -> workbench_protocol::views::QuestionView {
+    let mut value = json!({
+        "id": id,
+        "requester": {"run": run, "thread": "t1", "root_run": "root"},
+        "target": target,
+        "management_revision": "1", "routing_revision": "1", "blocking": true,
+        "title": id, "options": [], "revision": "1", "sequence": "1",
+        "raised_by": {"actor": "agent", "agent_run_id": run, "surface": "none"},
+    });
+    match state {
+        Some("answered") => value["answer"] = json!({"text": "ok"}),
+        Some("cancelled") => value["cancelled"] = json!(true),
+        _ => {}
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+// Given: a worker blocked on questions, whose own, a sibling's, a lead-routed, an answered
+//        and a cancelled question are all in the cache
+// When: the card's state is chosen
+// Then: only the run's own pending questions to the user are counted, and only while the
+//       run waits on a blocking question
+#[test]
+fn a_card_counts_only_the_runs_own_open_questions_to_the_user() {
+    let user = json!({"type": "user"});
+    let lead = json!({"type": "lead", "payload": {"lead_thread": "lead", "lead_run": "run-lead"}});
+    let mut cache = Cache::default();
+    cache.runs.insert(
+        "run-a".into(),
+        cached_run("run-a", "waiting_for_user", Some("blocking_questions")),
+    );
+    for question in [
+        question_of("own-1", "run-a", user.clone(), None),
+        question_of("own-2", "run-a", user.clone(), None),
+        question_of("sibling", "run-b", user.clone(), None),
+        question_of("routed", "run-a", lead, None),
+        question_of("answered", "run-a", user.clone(), Some("answered")),
+        question_of("cancelled", "run-a", user, Some("cancelled")),
+    ] {
+        cache.questions.insert(question.id.to_string(), question);
+    }
+    let run = detail("active", "running", "live");
+    let shown = card::shown(&run, &cache);
+    assert_eq!(shown.phase, crate::theme::tokens::ThreadRunPhase::Question);
+    assert_eq!(shown.questions, 2);
+    assert_eq!(card::status_text(&run, shown), "Needs you · 2 questions");
+    cache.runs.insert(
+        "run-a".into(),
+        cached_run("run-a", "waiting_for_user", Some("turn_completed")),
+    );
+    let idle = card::shown(&run, &cache);
+    assert_eq!(idle.questions, 0, "an idle run asks nothing now");
+    assert_eq!(card::status_text(&run, idle), "Idle");
+    cache.runs.remove("run-a");
+    let unread = card::shown(&run, &cache);
+    assert_eq!(
+        unread.phase,
+        crate::theme::tokens::ThreadRunPhase::Running,
+        "the detail's own summary stands in until the projection has the run"
+    );
+    let history = detail("stopped", "running", "history_only");
+    cache.runs.insert(
+        "run-a".into(),
+        cached_run("run-a", "waiting_for_user", Some("turn_completed")),
+    );
+    assert_eq!(
+        card::shown(&history, &cache).phase,
+        crate::theme::tokens::ThreadRunPhase::Running,
+        "a run only history knows is never shown from the live projection"
+    );
+}
+
+// Given: runs that finished a turn, ask a question (one or two), wait on an approval
+//        the run's own detail does not carry, wait for another reason, and finished
+// When: the cards are drawn
+// Then: each reads like the mock: Idle and Done muted, Needs you with the count, the
+//       approval's hover told apart from the question's, and a wait with no reason as before
+#[test]
+fn run_cards_tell_idle_from_needs_you() {
+    use crate::theme::tokens::{APPROVAL_HINT, IDLE_HINT, QUESTION_HINT};
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    let mut recovering = run("run-f", None, "recovering", "live", 0);
+    recovering["summary"]["phase"] = json!("waiting_for_user");
+    answer(
+        &mut screen,
+        runs_tag(&first),
+        runs_reply(
+            vec![
+                run("run-a", None, "active", "live", 0),
+                run("run-b", None, "active", "live", 0),
+                run("run-c", None, "active", "live", 0),
+                run("run-d", None, "active", "live", 0),
+                run("run-e", None, "terminal", "live", 0),
+                recovering,
+            ],
+            false,
+        ),
+    );
+    let cache = &mut screen.state_mut().cache;
+    for (id, phase, kind) in [
+        ("run-a", "waiting_for_user", Some("turn_completed")),
+        ("run-b", "waiting_for_user", Some("blocking_questions")),
+        ("run-c", "waiting_for_approval", None),
+        ("run-d", "waiting_for_user", None),
+        ("run-e", "done", None),
+        ("run-f", "waiting_for_user", Some("turn_completed")),
+    ] {
+        cache.runs.insert(id.into(), cached_run(id, phase, kind));
+    }
+    let question = question_of("q", "run-b", json!({"type": "user"}), None);
+    cache.questions.insert("q".into(), question);
+    screen.run_steps(2);
+    screen.get_by_label("worker · Idle");
+    screen.get_by_label("worker · Needs you · 1 question");
+    screen.get_by_label("worker · Needs you");
+    screen.get_by_label("worker · Waiting for input");
+    screen.get_by_label("worker · Done");
+    screen.get_by_label("worker · Waiting for recovery");
+    for hint in [IDLE_HINT, QUESTION_HINT, APPROVAL_HINT] {
+        assert_eq!(screen.query_all_by_label(hint).count(), 1, "{hint}");
+    }
+    let cache = &mut screen.state_mut().cache;
+    let second = question_of("q2", "run-b", json!({"type": "user"}), None);
+    cache.questions.insert("q2".into(), second);
+    screen.run_steps(2);
+    screen.get_by_label("worker · Needs you · 2 questions");
 }
 
 #[test]

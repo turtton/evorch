@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use super::markdown_render::render_markdown_in_workspace;
+use super::phase_glyph::{Glyph, glyph};
 use crate::theme::icons;
 use crate::theme::text::{muted, semibold};
 use crate::theme::tokens::{SP_2, palette};
@@ -19,15 +20,35 @@ pub struct RunCardHeader<'a> {
     pub name: &'a str,
     /// `Some` draws the name as a link with this hover; `None` as plain text.
     pub drill_hint: Option<&'a str>,
-    pub color: egui::Color32,
-    /// The dot carries a halo while the run is working.
-    pub active: bool,
+    pub mark: RunMark<'a>,
     /// `{role} · {status}`.
     pub status: &'a str,
+    pub status_tone: StatusTone,
     pub status_hover: Option<String>,
     /// `{model} · {provider}`.
     pub model: &'a str,
     pub model_hover: Option<String>,
+}
+
+/// The mark in front of a card's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunMark<'a> {
+    /// A dot, with a halo while the run is working.
+    Dot { color: egui::Color32, active: bool },
+    /// A glyph that tells the state by its shape; `hint` is its hover text and accessible name.
+    Glyph {
+        glyph: Glyph,
+        color: egui::Color32,
+        hint: &'a str,
+    },
+}
+
+/// How the status text of a card is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Muted,
+    /// The run needs the user: warning colour, bold.
+    Attention,
 }
 
 /// A card of the column: its own id scope, a soft surface, the full width.
@@ -48,7 +69,22 @@ pub fn run_card<R>(ui: &mut egui::Ui, run_id: &str, add: impl FnOnce(&mut egui::
 pub fn run_card_header(ui: &mut egui::Ui, header: &RunCardHeader<'_>) -> bool {
     let mut clicked = false;
     ui.horizontal_wrapped(|ui| {
-        halo_dot(ui, header.color, header.active);
+        match &header.mark {
+            RunMark::Dot { color, active } => {
+                halo_dot(ui, *color, *active);
+            }
+            RunMark::Glyph {
+                glyph: shape,
+                color,
+                hint,
+            } => {
+                let response = glyph(ui, *shape, *color);
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, *hint)
+                });
+                response.on_hover_text(*hint);
+            }
+        }
         match header.drill_hint {
             Some(hint) => {
                 clicked = ui
@@ -61,7 +97,11 @@ pub fn run_card_header(ui: &mut egui::Ui, header: &RunCardHeader<'_>) -> bool {
             }
         }
         copy_id_button(ui, "Copy run ID", header.run_id);
-        let status = ui.label(muted(header.status));
+        let status_text = match header.status_tone {
+            StatusTone::Muted => muted(header.status),
+            StatusTone::Attention => semibold(header.status).color(palette().WARNING_FG),
+        };
+        let status = ui.label(status_text);
         if let Some(hover) = &header.status_hover {
             status.on_hover_text(hover);
         }

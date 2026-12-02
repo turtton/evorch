@@ -423,6 +423,9 @@ pub(crate) struct RunEntry {
     completion_notice: Arc<crate::mailbox::CompletionNotice>,
     terminal_reason: Option<String>,
     idle_turn: Option<output::IdleTurn>,
+    /// The observed typed cause of the current `Waiting`. Meaningful only while the phase is
+    /// `Waiting` (`list_agents` gates on it) and never carried over a re-registration.
+    waiting: Option<crate::run::WaitingObservation>,
     phase_tx: watch::Sender<AgentRunPhase>,
     phase_rx: watch::Receiver<AgentRunPhase>,
     message_count_rx: watch::Receiver<usize>,
@@ -2273,6 +2276,7 @@ impl AgentRuntime {
         let entry = RunEntry {
             terminal_reason: None,
             idle_turn: None,
+            waiting: None,
             role,
             name: name.clone(),
             model,
@@ -4154,14 +4158,22 @@ impl AgentRuntime {
         let mut summaries: Vec<AgentSummary> = runs
             .iter()
             .filter(|(id, _)| self.deny_deleted_run(&id.to_string()).is_ok())
-            .map(|(run_id, entry)| AgentSummary {
-                run_id: *run_id,
-                parent_run_id: entry.parent,
-                name: entry.name.clone(),
-                role_name: entry.role.name().to_string(),
-                phase: *entry.phase_rx.borrow(),
-                model: entry.model.clone(),
-                category: entry.config.category.clone(),
+            .map(|(run_id, entry)| {
+                let phase = *entry.phase_rx.borrow();
+                AgentSummary {
+                    run_id: *run_id,
+                    parent_run_id: entry.parent,
+                    name: entry.name.clone(),
+                    role_name: entry.role.name().to_string(),
+                    phase,
+                    model: entry.model.clone(),
+                    category: entry.config.category.clone(),
+                    // Read with the phase under the registry lock, and only while the run is
+                    // still `Waiting`: a value left by an earlier wait is never shown.
+                    waiting: (phase == AgentRunPhase::Waiting)
+                        .then_some(entry.waiting)
+                        .flatten(),
+                }
             })
             .collect();
         summaries.sort_by_key(|summary| summary.run_id);

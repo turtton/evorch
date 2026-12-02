@@ -68,6 +68,15 @@ impl AgentRuntime {
         run.result_rx = tokio::sync::watch::channel(Some(output)).1;
     }
 
+    /// The reason the registry holds for `run`'s current wait, whatever its phase is.
+    #[cfg(test)]
+    pub(crate) fn waiting_observation_for_test(
+        &self,
+        run: RunId,
+    ) -> Option<crate::WaitingObservation> {
+        lock_runs(&self.shared.runs).get(&run)?.waiting
+    }
+
     pub(crate) fn observe_queued_message(&self, queued: &crate::mailbox::QueuedMessage) {
         use crate::mailbox::completion::MessageOrigin;
         match &queued.origin {
@@ -88,15 +97,23 @@ impl AgentRuntime {
         phase_tx: &tokio::sync::watch::Sender<AgentRunPhase>,
         release_adopted: impl FnOnce(),
     ) {
-        let event_bus::LifecycleEvent::AgentRunStateChanged { to, .. } = &event else {
+        let event_bus::LifecycleEvent::AgentRunStateChanged { to, waiting, .. } = &event else {
             return;
         };
+        let observed = waiting
+            .as_ref()
+            .and_then(crate::run::WaitingObservation::from_cause);
         let mut runs = lock_runs(&self.shared.runs);
         // Releasing this turn's adopted inputs and publishing its replacement
         // boundary are one registry operation. New sends use this same lock.
         phase_tx.send_replace(*to);
         release_adopted();
         if let Some(entry) = runs.get_mut(&run) {
+            // Every live transition replaces the observation with the new phase's own cause,
+            // so a later wait or a resumed run never shows an earlier wait's reason.
+            entry.waiting = (*to == AgentRunPhase::Waiting)
+                .then_some(observed)
+                .flatten();
             let input = entry.user_inbox.status();
             let attachable = input.pending == 0
                 && !input.next_turn_requested

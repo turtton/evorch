@@ -136,7 +136,7 @@ pub use prompt::{
 pub use rules::{ProjectTrust, RulesSession, RulesSettings, RulesSource};
 pub use run::{
     AgentInspection, AgentSummary, ParseRunIdError, PromptOrigin, ReviewBasis, RunConfig,
-    RunContextUsage, RunId, RunPurpose, WorkspaceInspection,
+    RunContextUsage, RunId, RunPurpose, WaitingObservation, WorkspaceInspection,
 };
 pub use run_store::RunStore;
 pub use runtime::{

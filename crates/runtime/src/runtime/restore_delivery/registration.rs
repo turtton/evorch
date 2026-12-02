@@ -171,6 +171,7 @@ impl AgentRuntime {
             RunEntry {
                 terminal_reason: None,
                 idle_turn: None,
+                waiting: None,
                 role,
                 name,
                 model,

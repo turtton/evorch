@@ -392,3 +392,85 @@ async fn a_delivery_error_never_leaves_the_run_waiting_and_keeps_the_message_que
     );
     assert_eq!(mailbox.len(), queued);
 }
+
+/// What the registry holds of the run's wait: the phase its loop last published (the fixture's
+/// loop state has a phase channel of its own) and the observed reason.
+fn observed(
+    runtime: &AgentRuntime,
+    run: RunId,
+    phase: &watch::Receiver<AgentRunPhase>,
+) -> (AgentRunPhase, Option<crate::WaitingObservation>) {
+    (*phase.borrow(), runtime.waiting_observation_for_test(run))
+}
+
+// Given: a run that waits for a finished turn, for a blocking question, and for every other
+//        reason, and is resumed in between
+// When: the registry is read during each wait and after each resumption
+// Then: only the two causes the GUI shows apart are observed, each only for as long as that
+//       wait lasts: the next wait never shows an earlier wait's reason
+#[tokio::test]
+async fn the_registry_observes_only_the_two_displayed_causes_for_as_long_as_the_wait_lasts() {
+    use crate::WaitingObservation::{BlockingQuestions, TurnCompleted};
+    let (_cancel, cancel_rx) = watch::channel(RunInterrupt::None);
+    let (runtime, mut state) = fixture(cancel_rx);
+    state.transition(AgentRunPhase::Running, None).unwrap();
+    let run = state.task.run_id;
+    let phase = state.channels.phase_tx.subscribe();
+    let (_inbox, inbox_rx) = mpsc::channel(1);
+    state.channels.inbox_rx = inbox_rx.into();
+    let mailbox = state.task.mailbox.clone();
+
+    for (blocking, cause) in [(false, TurnCompleted), (true, BlockingQuestions)] {
+        let message = wake_message(&state);
+        {
+            let waiting = async {
+                if blocking {
+                    state.wait_for_input().await
+                } else {
+                    state.wait_for_input_boundary(true).await
+                }
+            };
+            tokio::pin!(waiting);
+            assert!(poll!(&mut waiting).is_pending());
+            assert_eq!(
+                observed(&runtime, run, &phase),
+                (AgentRunPhase::Waiting, Some(cause))
+            );
+            mailbox.try_push(message).unwrap();
+            assert!(waiting.await);
+        }
+        assert_eq!(
+            observed(&runtime, run, &phase),
+            (AgentRunPhase::Running, None)
+        );
+    }
+
+    for cause in [
+        WaitingCause::InputBoundary,
+        WaitingCause::Delegates { delegates: vec![] },
+    ] {
+        state.enter_waiting(cause.clone()).unwrap();
+        assert_eq!(
+            observed(&runtime, run, &phase),
+            (AgentRunPhase::Waiting, None),
+            "{cause:?}"
+        );
+        state.transition(AgentRunPhase::Running, None).unwrap();
+    }
+
+    // A turn wait followed straight by another kind of wait keeps nothing of the first.
+    let message = wake_message(&state);
+    {
+        let waiting = state.wait_for_input_boundary(true);
+        tokio::pin!(waiting);
+        assert!(poll!(&mut waiting).is_pending());
+        assert_eq!(observed(&runtime, run, &phase).1, Some(TurnCompleted));
+        mailbox.try_push(message).unwrap();
+        assert!(waiting.await);
+    }
+    state.enter_waiting(WaitingCause::InputBoundary).unwrap();
+    assert_eq!(
+        observed(&runtime, run, &phase),
+        (AgentRunPhase::Waiting, None)
+    );
+}

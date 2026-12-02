@@ -1,21 +1,24 @@
 //! One run of the Execution tab, drawn as a card of the Subagents column.
+use crate::core_client::cache::Cache;
 use crate::core_client::features::diagnostics::{
     cost_hint, cost_text,
     metrics::{RATE_HINT, TTFT_HINT, cache_hint, cache_text, context_metric, rate_text, ttft_text},
 };
+use crate::panes::phase_glyph::Glyph;
 use crate::panes::run_card_widgets::{
-    RunCardHeader, open_pane_button, role_label, run_card as card, run_card_header, stop_run_button,
+    RunCardHeader, RunMark, StatusTone, open_pane_button, role_label, run_card as card,
+    run_card_header, stop_run_button,
 };
 use crate::panes::tab_attention::run_phase;
 use crate::theme::text::muted;
-use crate::theme::tokens::{palette, phase_color, phase_label};
+use crate::theme::tokens::{ThreadRunPhase, palette, phase_color, phase_hint, phase_label};
 use crate::theme::widgets::{ghost, metric_detailed};
 use workbench_protocol::{
     namespaces::{
         diagnostics::RunUsage,
         execution::{RunDetail, RunLifecycle, RunSource},
     },
-    views::{RunContextUsage, RunPhase, RunRole},
+    views::{QuestionTarget, RunContextUsage, RunRole},
 };
 
 const DRILL_HINT: &str = "Show this run's subagents";
@@ -61,6 +64,7 @@ fn metrics(ui: &mut egui::Ui, usage: Option<&RunUsage>, context: Option<RunConte
 pub(super) fn run_card(
     ui: &mut egui::Ui,
     run: &RunDetail,
+    shown: Shown,
     usage: Option<&RunUsage>,
     context: Option<RunContextUsage>,
 ) -> (Option<CardAction>, bool) {
@@ -69,16 +73,20 @@ pub(super) fn run_card(
     let status = format!(
         "{} · {}",
         role_label(role_name(run.summary.role), run.category.as_deref()),
-        status_text(run)
+        status_text(run, shown)
     );
     let model = model_line(run.model.as_deref());
     let header = RunCardHeader {
         run_id: id,
         name: &run.name,
         drill_hint: drillable.then_some(DRILL_HINT),
-        color: status_color(run),
-        active: run.source == RunSource::Live && run.summary.phase == RunPhase::Running,
+        mark: status_mark(run, shown),
         status: &status,
+        status_tone: if shown.phase.needs_user() && run.lifecycle != RunLifecycle::Recovering {
+            StatusTone::Attention
+        } else {
+            StatusTone::Muted
+        },
         status_hover: None,
         model: &model,
         model_hover: None,
@@ -115,23 +123,79 @@ pub(super) fn is_stoppable(run: &RunDetail) -> bool {
     run.source == RunSource::Live && run.lifecycle == RunLifecycle::Active
 }
 
-pub(super) fn status_text(run: &RunDetail) -> String {
-    let status = if run.lifecycle == RunLifecycle::Recovering {
-        "Waiting for recovery"
-    } else {
-        phase_label(run_phase(run.summary.phase))
+/// What a card shows of a run's state: the phase as the GUI tells it apart, and for a run that
+/// asks a question, how many of its own questions to the user are unanswered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Shown {
+    pub phase: ThreadRunPhase,
+    pub questions: usize,
+}
+
+/// A live run is shown as the core's projection holds it now, which also carries an approval
+/// the run's own detail does not; the detail's summary stands in until the projection has the
+/// run, and for a run only history knows.
+pub(super) fn shown(run: &RunDetail, cache: &Cache) -> Shown {
+    let summary = match run.source {
+        RunSource::Live => cache
+            .runs
+            .get(run.summary.id.as_str())
+            .unwrap_or(&run.summary),
+        RunSource::HistoryOnly => &run.summary,
     };
+    let phase = run_phase(summary);
+    let questions = if phase == ThreadRunPhase::Question {
+        cache
+            .questions
+            .values()
+            .filter(|question| {
+                question.requester.run == run.summary.id
+                    && question.is_pending()
+                    && question.target == QuestionTarget::User
+            })
+            .count()
+    } else {
+        0
+    };
+    Shown { phase, questions }
+}
+
+pub(super) fn status_text(run: &RunDetail, shown: Shown) -> String {
+    let mut status = if run.lifecycle == RunLifecycle::Recovering {
+        "Waiting for recovery".to_owned()
+    } else {
+        phase_label(shown.phase).to_owned()
+    };
+    if run.lifecycle != RunLifecycle::Recovering && shown.questions > 0 {
+        let noun = if shown.questions == 1 {
+            "question"
+        } else {
+            "questions"
+        };
+        status = format!("{status} · {} {noun}", shown.questions);
+    }
     match run.source {
-        RunSource::Live => status.to_owned(),
+        RunSource::Live => status,
         RunSource::HistoryOnly => format!("{status} (history only)"),
     }
 }
 
-fn status_color(run: &RunDetail) -> egui::Color32 {
+fn status_mark(run: &RunDetail, shown: Shown) -> RunMark<'static> {
     if run.lifecycle == RunLifecycle::Recovering {
-        palette().WARNING_FG
-    } else {
-        phase_color(run_phase(run.summary.phase))
+        return RunMark::Dot {
+            color: palette().WARNING_FG,
+            active: false,
+        };
+    }
+    match Glyph::of(shown.phase) {
+        Some(glyph) => RunMark::Glyph {
+            glyph,
+            color: phase_color(shown.phase),
+            hint: phase_hint(shown.phase),
+        },
+        None => RunMark::Dot {
+            color: phase_color(shown.phase),
+            active: run.source == RunSource::Live && shown.phase == ThreadRunPhase::Running,
+        },
     }
 }
 

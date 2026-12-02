@@ -330,6 +330,7 @@ fn events_reach_only_the_feature_owning_their_namespace() {
         role: RunRole::Worker,
         context: None,
         phase: RunPhase::Running,
+        waiting_kind: None,
         revision: Revision(1),
     };
     features.event(&UiEvent::Execution(ExecutionEvent::RunChanged { run }));

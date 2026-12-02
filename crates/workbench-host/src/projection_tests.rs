@@ -684,6 +684,201 @@ async fn context_updates_the_projection_and_snapshot_without_invalidating_run_cu
     assert!(cut_run(&reconnected).context.is_none());
 }
 
+fn run_summary(phase: RunPhase, kind: Option<RunWaitingKind>) -> RunSummary {
+    RunSummary {
+        id: RunId::new("run-1").unwrap(),
+        thread: ThreadId::new("thread").unwrap(),
+        parent_run: None,
+        role: RunRole::Worker,
+        phase,
+        waiting_kind: kind,
+        context: None,
+        revision: Revision(7),
+    }
+}
+
+// Given: a run waiting for a finished turn
+// When: its pages are cut and an approval then decides its phase
+// Then: a change of the reason or of the context alone leaves the ListRuns cursor valid, a
+//       change of phase does not, and the approval takes the reason away
+#[test]
+fn only_a_change_of_phase_or_membership_invalidates_run_cursors() {
+    let idle = run_summary(
+        RunPhase::WaitingForUser,
+        Some(RunWaitingKind::TurnCompleted),
+    );
+    let mut asking = idle.clone();
+    asking.waiting_kind = Some(RunWaitingKind::BlockingQuestions);
+    asking.context = Some(RunContextUsage {
+        used_tokens: 1,
+        window_tokens: 2,
+    });
+    asking.revision = Revision(8);
+    assert_eq!(paging_shape(&idle), paging_shape(&asking));
+    let running = run_summary(RunPhase::Running, None);
+    assert_ne!(paging_shape(&idle), paging_shape(&running));
+
+    let mut approving = asking.clone();
+    await_approval(&mut approving);
+    assert_eq!(approving.phase, RunPhase::WaitingForApproval);
+    assert_eq!(approving.waiting_kind, None);
+}
+
+// Given: a chat run that answers at once and then waits for the next message
+// When: the projection is read the three ways a client can (the live event, a query of the
+//       run list, a snapshot) and by the execution area's detail, and then the run is stopped
+// Then: all four carry the same reason (a finished turn) while it waits, and none once it
+//       has stopped
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_turn_reaches_every_view_of_the_run_as_its_wait_reason() {
+    use crate::areas::execution::ExecutionArea;
+    use workbench_protocol::namespaces::execution::{RunDetailsQuery, RunScope};
+    use workbench_protocol::queries::ThreadQuery;
+
+    struct Answers;
+    #[async_trait::async_trait]
+    impl AgentModel for Answers {
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "test-model".into()
+        }
+        async fn complete(
+            &self,
+            _: &AgentInvocationContext,
+            _: Role,
+            _: &[Message],
+            _: &[ToolSpec],
+        ) -> Result<ChatResponse, RuntimeError> {
+            Ok(ChatResponse {
+                message: Message {
+                    role: providers::Role::Assistant,
+                    content: vec![providers::ContentBlock::Text {
+                        text: "done".into(),
+                    }],
+                },
+                usage_reported: true,
+                usage: providers::Usage::default(),
+                finish_reason: providers::FinishReason::Stop,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("wait.db"),
+        ..Default::default()
+    };
+    let store = storage::Storage::open(config.clone()).unwrap();
+    let bus = Arc::new(EventBus::new(256));
+    let runtime = AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(Answers),
+    )
+    .with_sequential_run_ids()
+    .with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+    let projects = vec![(ProjectId::new("project").unwrap(), dir.path().to_path_buf())];
+    store
+        .handle()
+        .upsert_threads_host(&[storage::threads::ThreadUpsert {
+            thread_id: "thread".into(),
+            project_id: Some("project".into()),
+            project_root: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        }])
+        .unwrap();
+    let handle = tokio::runtime::Handle::current();
+    let p = Projection::new(runtime.clone(), &handle, Default::default());
+    p.configure_projects(projects, Default::default()).unwrap();
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let run = runtime
+        .delegate_chat(
+            "thread",
+            Role::Worker,
+            "hello".into(),
+            runtime::RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                project_root: Some(dir.path().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let id = RunId::new(run.to_string()).unwrap();
+    let event = loop {
+        if let UiEvent::Execution(ExecutionEvent::RunChanged { run }) =
+            sub.recv().await.unwrap().event
+            && run.id == id
+            && run.phase == RunPhase::WaitingForUser
+        {
+            break run;
+        }
+    };
+    assert_eq!(event.waiting_kind, Some(RunWaitingKind::TurnCompleted));
+
+    let thread = ThreadId::new("thread").unwrap();
+    let listed = match p
+        .query(&Query::Execution(ExecutionQuery::ListRuns(ThreadQuery {
+            thread: thread.clone(),
+            page: PageRequest {
+                limit: 10,
+                cursor: None,
+            },
+        })))
+        .unwrap()
+    {
+        QueryReply::Execution(ExecutionReply::Runs(page)) => page.items,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0], event);
+    let cut = |p: &Projection| {
+        p.subscribe_with_snapshot(&all(None))
+            .unwrap()
+            .started
+            .initial_page
+            .unwrap()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                SnapshotItem::Run(summary) if summary.id == id => Some(summary),
+                _ => None,
+            })
+            .expect("the run is in the snapshot")
+    };
+    assert_eq!(cut(&p), event);
+    let execution = ExecutionArea::with_runtime(runtime.clone());
+    let detail = || {
+        let q = ExecutionQuery::ListRunDetails(RunDetailsQuery {
+            thread: thread.clone(),
+            scope: RunScope::Roots,
+            page: PageRequest {
+                limit: 10,
+                cursor: None,
+            },
+        });
+        match execution.query(&Query::Execution(q.clone()), &q) {
+            Ok(QueryReply::Execution(ExecutionReply::RunDetails(page))) => page.items,
+            other => panic!("{other:?}"),
+        }
+    };
+    let details = detail();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].summary.phase, RunPhase::WaitingForUser);
+    assert_eq!(
+        details[0].summary.waiting_kind,
+        Some(RunWaitingKind::TurnCompleted)
+    );
+
+    runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+    assert_eq!(
+        runtime.wait(run).await.unwrap(),
+        event_bus::AgentRunPhase::Stopped
+    );
+    assert_eq!(detail()[0].summary.waiting_kind, None);
+    assert_eq!(cut(&p).waiting_kind, None);
+}
+
 /// Diagnostic only: wall time is reported, never a correctness assertion.
 /// 250 threads / 5,000 total runs mirrors the profiling report, without opening
 /// the operator's database. Run with --ignored --nocapture in a release build.
@@ -2288,6 +2483,7 @@ async fn shell_output_timer_delivers_a_terminal_tail_without_another_bus_event()
             parent_run: None,
             role: RunRole::Worker,
             phase: RunPhase::Running,
+            waiting_kind: None,
             context: None,
             revision: Revision(1),
         },
@@ -2419,6 +2615,7 @@ async fn composing_tick_coalesces_text_without_refreshing_and_completion_clears_
                 parent_run: None,
                 role: RunRole::Worker,
                 phase: RunPhase::Running,
+                waiting_kind: None,
                 context: None,
                 revision: Revision(1),
             },

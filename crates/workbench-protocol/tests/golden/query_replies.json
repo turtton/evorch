@@ -128,10 +128,11 @@
             },
             "id": "run-1",
             "parent_run": "run-0",
-            "phase": "waiting_for_approval",
+            "phase": "waiting_for_user",
             "revision": "3",
             "role": "worker",
-            "thread": "thr-1"
+            "thread": "thr-1",
+            "waiting_kind": "blocking_questions"
           }
         ],
         "next_cursor": "cur-2",

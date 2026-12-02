@@ -463,6 +463,7 @@ impl PreparedRelations {
                 .terminal_replay_revoked()
                 .then(|| storage::resume_intent::REPLAY_SECRET_REASON.into()),
             idle_turn: None,
+            waiting: None,
             role,
             name: descriptor
                 .and_then(|d| d.name)

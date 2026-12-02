@@ -828,6 +828,7 @@ mod tests {
             parent_run: None,
             role: RunRole::Worker,
             phase: RunPhase::Running,
+            waiting_kind: None,
             context: None,
             revision: Revision(1),
         };
@@ -861,6 +862,7 @@ mod tests {
         assert!(!deliver(envelope(3, 2, updated.clone()), None));
         let terminal = RunSummary {
             phase: RunPhase::Done,
+            waiting_kind: None,
             context: None,
             ..updated
         };

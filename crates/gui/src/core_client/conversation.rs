@@ -24,7 +24,7 @@ use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
 use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView, lane_body};
 use super::features::pull_requests::{PullRequestBar, PullRequestChips};
-use super::features::workspace::ProjectSkills;
+use super::features::workspace::{ProjectSkills, RunState, run_state_of};
 use super::features::{FeatureId, Navigation, Selection};
 use super::find::{Change, Target};
 use super::run_tabs::RunTab;
@@ -36,6 +36,7 @@ use crate::composer_input::CompletionState;
 use crate::panes::goal_widgets::{GoalBandView, GoalCheckRow, GoalPhaseView, progress_band};
 use crate::panes::phase_indicator::phase_circle;
 use crate::panes::pull_request_widgets;
+use crate::panes::tab_attention::run_phase;
 use crate::panes::transcript_widgets::{
     event_line, full_input, request_card, run_transcript_empty, run_transcript_header,
 };
@@ -320,6 +321,7 @@ pub fn show(
                 io,
                 &project,
                 &thread,
+                root,
                 activity,
                 pane.composer_role,
                 effects,
@@ -469,17 +471,48 @@ pub fn run_tab(
     });
 }
 
-fn thread_phase(cache: &Cache, thread: &ThreadId, activity: Activity) -> Option<ThreadRunPhase> {
+/// What the mark of a thread shows, for the header and the status strip alike. It is the
+/// thread's, not its root run's: a stopped root with subagents still running, an approval or a
+/// question of the user's anywhere in the thread (a subagent's too), and work that goes on
+/// outrank how the root run itself ended or waits, as the thread list ranks them. Only when
+/// none applies does the root run's phase and wait reason show; with no root run there is
+/// nothing to show, and a thread with several roots whose current one is not known shows no
+/// older run's phase.
+fn thread_phase(
+    cache: &Cache,
+    thread: &ThreadId,
+    root: Option<&RunId>,
+    activity: Activity,
+) -> Option<ThreadRunPhase> {
     if activity.stopped {
         return Some(ThreadRunPhase::Stopped);
     }
     let state = cache.threads.get(thread.as_str())?.state;
-    Some(match state {
-        ThreadState::Idle => return None,
-        ThreadState::Running => ThreadRunPhase::Running,
-        ThreadState::WaitingForUser | ThreadState::WaitingForApproval => ThreadRunPhase::Waiting,
-        ThreadState::Failed => ThreadRunPhase::Error,
-    })
+    let approval = state == ThreadState::WaitingForApproval
+        || cache
+            .approvals
+            .values()
+            .any(|a| &a.thread == thread && a.state == ApprovalState::Pending);
+    if approval {
+        return Some(ThreadRunPhase::Approval);
+    }
+    let question = state == ThreadState::WaitingForUser
+        || cache.questions.values().any(|q| {
+            &q.requester.thread == thread && q.is_pending() && q.target == QuestionTarget::User
+        });
+    if question {
+        return Some(ThreadRunPhase::Question);
+    }
+    let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
+    match run_state_of(cache, thread.as_str(), current) {
+        RunState::Running => return Some(ThreadRunPhase::Running),
+        RunState::Failed => return Some(ThreadRunPhase::Error),
+        RunState::Stopped | RunState::Settled => {}
+    }
+    if state == ThreadState::Failed {
+        return Some(ThreadRunPhase::Error);
+    }
+    current.map(run_phase)
 }
 
 /// What the runs of a thread leave the person to stop.
@@ -604,11 +637,13 @@ fn descends_from(cache: &Cache, run: &RunSummary, root: &RunId) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn header(
     ui: &mut Ui,
     io: &ConversationIo<'_>,
     project: &ProjectId,
     thread: &ThreadId,
+    root: Option<&RunId>,
     activity: Activity,
     role: ComposerRole,
     effects: &mut Vec<Effect>,
@@ -623,7 +658,7 @@ fn header(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(ROW_COMPACT - 2.0 * SP_2);
-                phase_circle(ui, thread_phase(io.cache, thread, activity));
+                phase_circle(ui, thread_phase(io.cache, thread, root, activity));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button(icons::DOTS_THREE, |ui| {
                         if ui.button("Deliver queued follow-ups next turn").clicked() {
@@ -1187,17 +1222,9 @@ fn status_strip(
     let main_agent = usage.map(|usage| &usage.conversation);
     ui.horizontal_wrapped(|ui| {
         ui.add_space(SP_2);
-        let phase = thread_phase(cache, thread, activity);
+        let phase = thread_phase(cache, thread, root, activity);
         phase_circle(ui, phase);
-        let state = match cache.threads.get(thread.as_str()).map(|t| t.state) {
-            _ if activity.stopped => "Stopped",
-            None => "New",
-            Some(ThreadState::Idle) => "Idle",
-            Some(ThreadState::Running) => "Running",
-            Some(ThreadState::WaitingForUser) => "Waiting for you",
-            Some(ThreadState::WaitingForApproval) => "Waiting for approval",
-            Some(ThreadState::Failed) => "Failed",
-        };
+        let state = phase.map_or("New", phase_label);
         ui.label(muted(state).size(FONT_SMALL));
         metric_detailed(
             ui,
@@ -1447,19 +1474,297 @@ mod tests {
     }
 
     fn question(id: &str, thread: &str, target: serde_json::Value, answered: bool) -> QuestionView {
+        question_from(id, thread, &format!("run-{thread}"), target, answered)
+    }
+
+    /// A question raised by `run`, a run of `thread` whose conversation root is `run-{thread}`.
+    fn question_from(
+        id: &str,
+        thread: &str,
+        run: &str,
+        target: serde_json::Value,
+        answered: bool,
+    ) -> QuestionView {
         let mut value = serde_json::json!({
             "id": id,
-            "requester": {"run": format!("run-{thread}"), "thread": thread, "root_run": format!("run-{thread}")},
+            "requester": {"run": run, "thread": thread, "root_run": format!("run-{thread}")},
             "target": target,
             "management_revision": "1", "routing_revision": "1", "blocking": true,
             "title": id, "options": [], "revision": "1",
             "sequence": "1",
-            "raised_by": {"actor": "agent", "agent_run_id": format!("run-{thread}"), "surface": "none"},
+            "raised_by": {"actor": "agent", "agent_run_id": run, "surface": "none"},
         });
         if answered {
             value["answer"] = serde_json::json!({"text": "ok"});
         }
         serde_json::from_value(value).unwrap()
+    }
+
+    fn thread_in(cache: &mut Cache, state: ThreadState) {
+        cache.threads.insert(
+            "thr".into(),
+            ThreadSummary {
+                id: ThreadId::new("thr").unwrap(),
+                project: ProjectId::new("p").unwrap(),
+                title: "thr".into(),
+                state,
+                lead_thread: None,
+                branch_origin: None,
+                lane: false,
+                plan_progress: None,
+                revision: workbench_protocol::wire::Revision(1),
+                updated_at: workbench_protocol::wire::UnixMillis(1),
+            },
+        );
+    }
+
+    fn waits(cache: &mut Cache, run: &str, kind: Option<RunWaitingKind>) {
+        let run = cache.runs.get_mut(run).unwrap();
+        run.phase = RunPhase::WaitingForUser;
+        run.waiting_kind = kind;
+    }
+
+    fn mark_of(cache: &Cache, root: Option<&str>) -> Option<ThreadRunPhase> {
+        let thread = ThreadId::new("thr").unwrap();
+        let root = root.map(|id| RunId::new(id).unwrap());
+        let activity = activity(cache, &thread, root.as_ref());
+        thread_phase(cache, &thread, root.as_ref(), activity)
+    }
+
+    // Given: a root that waits for a reason of each kind, or ended, with no other run
+    // When: the thread's mark is chosen (the header and the strip below the composer use it)
+    // Then: it is the root's own phase and reason: a moon for a finished turn, a question for
+    //       a blocking one (whoever answers), a plain wait for any other
+    #[test]
+    fn a_thread_with_nothing_else_going_on_shows_its_roots_phase_and_reason() {
+        let mut cache = cache(&[("root", None, "running")]);
+        thread_in(&mut cache, ThreadState::Running);
+        for (kind, expected) in [
+            (Some(RunWaitingKind::TurnCompleted), ThreadRunPhase::Idle),
+            (
+                Some(RunWaitingKind::BlockingQuestions),
+                ThreadRunPhase::Question,
+            ),
+            (None, ThreadRunPhase::Waiting),
+        ] {
+            waits(&mut cache, "root", kind);
+            assert_eq!(mark_of(&cache, Some("root")), Some(expected), "{kind:?}");
+        }
+        for (phase, expected) in [
+            (RunPhase::Done, ThreadRunPhase::Done),
+            (RunPhase::Cancelled, ThreadRunPhase::Stopped),
+            (RunPhase::Failed, ThreadRunPhase::Error),
+        ] {
+            cache.runs.get_mut("root").unwrap().phase = phase;
+            assert_eq!(mark_of(&cache, Some("root")), Some(expected), "{phase:?}");
+        }
+    }
+
+    // Given: a root that waits on its subagent (a `wait`, which names no reason) or that
+    //        finished its turn while a subagent still works
+    // When: the thread's mark is chosen
+    // Then: the thread is running, as in the thread list, not Idle or a plain wait
+    #[test]
+    fn a_working_subagent_keeps_the_thread_running_whatever_the_root_waits_for() {
+        let mut cache = cache(&[
+            ("root", None, "running"),
+            ("child", Some("root"), "running"),
+        ]);
+        thread_in(&mut cache, ThreadState::Running);
+        for kind in [None, Some(RunWaitingKind::TurnCompleted)] {
+            waits(&mut cache, "root", kind);
+            assert_eq!(
+                mark_of(&cache, Some("root")),
+                Some(ThreadRunPhase::Running),
+                "{kind:?}"
+            );
+        }
+        cache.runs.get_mut("child").unwrap().phase = RunPhase::Done;
+        assert_eq!(mark_of(&cache, Some("root")), Some(ThreadRunPhase::Idle));
+    }
+
+    // A pending approval of `run`, a run of thread `thr`.
+    fn approval_of(run: &str) -> ApprovalView {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("ap-{run}"), "core_epoch": "7", "revision": "1", "thread": "thr",
+            "run": run, "tool_name": "shell", "summary": "cargo test",
+            "summary_truncated": false, "input_bytes": "10", "state": "pending",
+        }))
+        .unwrap()
+    }
+
+    // Given: an idle root whose subagent asks the user a question, then an approval
+    // When: the thread's mark is chosen
+    // Then: the question is a bubble and the approval, which outranks it, a shield; a
+    //       question for a lead, an answered one or one of another thread changes nothing
+    #[test]
+    fn a_question_or_an_approval_anywhere_in_the_thread_outranks_the_root() {
+        let user = serde_json::json!({"type": "user"});
+        let lead = serde_json::json!({"type": "lead", "payload": {"lead_thread": "lead", "lead_run": "run-lead"}});
+        let mut cache = cache(&[("root", None, "running"), ("child", Some("root"), "done")]);
+        thread_in(&mut cache, ThreadState::Idle);
+        waits(&mut cache, "root", Some(RunWaitingKind::TurnCompleted));
+        for other in [
+            question_from("to-lead", "thr", "child", lead, false),
+            question_from("answered", "thr", "child", user.clone(), true),
+            question("elsewhere", "other", user.clone(), false),
+        ] {
+            cache.questions.insert(other.id.to_string(), other);
+        }
+        assert_eq!(mark_of(&cache, Some("root")), Some(ThreadRunPhase::Idle));
+        let ask = question_from("ask", "thr", "child", user, false);
+        cache.questions.insert(ask.id.to_string(), ask);
+        assert_eq!(
+            mark_of(&cache, Some("root")),
+            Some(ThreadRunPhase::Question)
+        );
+        // The child's own pending approval is found from the cache, not from the thread's state.
+        let approval = approval_of("child");
+        cache.approvals.insert(approval.id.to_string(), approval);
+        assert_eq!(
+            mark_of(&cache, Some("root")),
+            Some(ThreadRunPhase::Approval)
+        );
+        cache.approvals.clear();
+        thread_in(&mut cache, ThreadState::WaitingForApproval);
+        assert_eq!(
+            mark_of(&cache, Some("root")),
+            Some(ThreadRunPhase::Approval)
+        );
+        thread_in(&mut cache, ThreadState::Idle);
+        // The thread's own state stands in until the question itself is read.
+        cache.questions.clear();
+        thread_in(&mut cache, ThreadState::WaitingForUser);
+        assert_eq!(
+            mark_of(&cache, Some("root")),
+            Some(ThreadRunPhase::Question)
+        );
+    }
+
+    // Given: the current root was stopped while a subagent runs
+    // Then: Stopped outranks a question, as the strip has always said
+    #[test]
+    fn a_stopped_root_with_running_subagents_shows_stopped_first() {
+        let mut cache = cache(&[
+            ("root", None, "cancelled"),
+            ("child", Some("root"), "running"),
+        ]);
+        thread_in(&mut cache, ThreadState::WaitingForUser);
+        assert_eq!(mark_of(&cache, Some("root")), Some(ThreadRunPhase::Stopped));
+    }
+
+    // Given: no run, an unknown thread, and two roots with no current one named
+    // Then: no mark: a conversation that never ran is not Idle, and an older root's phase is
+    //       not picked for the thread
+    #[test]
+    fn no_run_or_an_unresolved_root_shows_no_mark() {
+        let mut empty = Cache::default();
+        assert_eq!(mark_of(&empty, None), None, "unknown thread");
+        thread_in(&mut empty, ThreadState::Idle);
+        assert_eq!(mark_of(&empty, None), None, "no run");
+        let mut two = cache(&[("old", None, "done"), ("new", None, "running")]);
+        thread_in(&mut two, ThreadState::Idle);
+        waits(&mut two, "new", Some(RunWaitingKind::TurnCompleted));
+        assert_eq!(mark_of(&two, None), None, "two roots, none current");
+        assert_eq!(mark_of(&two, Some("new")), Some(ThreadRunPhase::Idle));
+    }
+
+    // Given: an idle root whose subagent (a real child run of the root) asks the user a
+    //        question, then has an approval pending
+    // When: the header and the strip below the composer are drawn
+    // Then: both show the same mark, named by its own words: a bubble for the question and a
+    //       shield for the approval (which outranks it), and Needs you in the strip
+    #[test]
+    fn the_header_and_the_strip_both_mark_a_childs_question_and_approval() {
+        use crate::theme::tokens::{APPROVAL_HINT, QUESTION_HINT};
+        let thread = ThreadId::new("thr").unwrap();
+        let project = ProjectId::new("p").unwrap();
+        let root = RunId::new("root").unwrap();
+        for (approval, hint, other) in [
+            (false, QUESTION_HINT, APPROVAL_HINT),
+            (true, APPROVAL_HINT, QUESTION_HINT),
+        ] {
+            let mut cache = cache(&[("root", None, "running"), ("child", Some("root"), "done")]);
+            thread_in(&mut cache, ThreadState::Idle);
+            waits(&mut cache, "root", Some(RunWaitingKind::TurnCompleted));
+            let ask = question_from(
+                "ask",
+                "thr",
+                "child",
+                serde_json::json!({"type": "user"}),
+                false,
+            );
+            cache.questions.insert(ask.id.to_string(), ask);
+            if approval {
+                let pending = approval_of("child");
+                cache.approvals.insert(pending.id.to_string(), pending);
+            }
+            let mut drafts = BTreeMap::new();
+            let attachments = BTreeMap::new();
+            let new_conversations = BTreeMap::new();
+            let sending = BTreeSet::new();
+            let loading = BTreeMap::new();
+            let branching = Branching::default();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(520.0, 200.0))
+                .build_ui(|ui| {
+                    let io = ConversationIo {
+                        cache: &cache,
+                        held_transcript: None,
+                        connected: true,
+                        drafts: &mut drafts,
+                        attachment_drafts: &attachments,
+                        new_conversations: &new_conversations,
+                        project_name: "p",
+                        sending: &sending,
+                        loading_attachments: &loading,
+                        link_base: None,
+                        thread_usage: None,
+                        branching: &branching,
+                    };
+                    let activity = activity(&cache, &thread, Some(&root));
+                    let mut effects = Vec::new();
+                    header(
+                        ui,
+                        &io,
+                        &project,
+                        &thread,
+                        Some(&root),
+                        activity,
+                        ComposerRole::Orchestrator,
+                        &mut effects,
+                    );
+                    status_strip(ui, &cache, &thread, Some(&root), activity, None);
+                });
+            harness.run();
+            assert_eq!(harness.query_all_by_label(hint).count(), 2, "{hint}");
+            assert_eq!(harness.query_all_by_label(other).count(), 0, "{hint}");
+            harness.get_by_label("Needs you");
+        }
+    }
+
+    // Given: a root that finished its turn, drawn in the strip below the composer
+    // When: the strip is drawn
+    // Then: it says Idle beside the moon, and a question says Needs you
+    #[test]
+    fn the_strip_names_what_the_mark_shows() {
+        let thread = ThreadId::new("thr").unwrap();
+        for (kind, label) in [
+            (RunWaitingKind::TurnCompleted, "Idle"),
+            (RunWaitingKind::BlockingQuestions, "Needs you"),
+        ] {
+            let mut cache = cache(&[("root", None, "running")]);
+            thread_in(&mut cache, ThreadState::Running);
+            waits(&mut cache, "root", Some(kind));
+            let root = RunId::new("root").unwrap();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(260.0, 160.0))
+                .build_ui(|ui| {
+                    status_strip(ui, &cache, &thread, Some(&root), Activity::default(), None);
+                });
+            harness.run();
+            harness.get_by_label(label);
+        }
     }
 
     // Given: a lane's question routed to its lead, a lane question for the person,
