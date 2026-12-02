@@ -11,6 +11,7 @@ mod child_completion;
 mod code_symbols;
 mod codex_null_wait_resume;
 mod codex_nullable_optionals;
+mod codex_nullable_record;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluator_start_description;
