@@ -927,18 +927,25 @@ async fn request_arrival(n: &mut NudgeFixture, arrived: std::sync::mpsc::Receive
     }
 }
 
-/// Completes the lane root's next `count` provider requests, then its turn.
-async fn through_requests_and_waiting(n: &mut NudgeFixture, count: usize) {
+/// Completes the lane root's next `count` provider requests, then its turn. With
+/// `in_flight_only` the root must not go idle between those requests: the later ones are
+/// then calls of the same turn, not a wake of an idle root.
+async fn through_requests_and_waiting(n: &mut NudgeFixture, count: usize, in_flight_only: bool) {
     for _ in 0..count {
         loop {
             let event = n.f.h.receiver.recv().await.unwrap();
             let done = matches!(&event.kind, EventKind::Provider(ProviderEvent::RequestCompleted { run_id: Some(run), .. }) if run == &n.f.lead.to_string());
             let ended = lead_ended(n, &event);
+            let idle = matches!(&event.kind, EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to: AgentRunPhase::Waiting, .. }) if run_id == &n.f.lead.to_string());
             n.f.events.push(event);
             assert!(
                 !ended,
                 "the lane root ended before its request completed: {:?}",
                 n.f.events.last()
+            );
+            assert!(
+                !(idle && in_flight_only),
+                "the lane root went idle between the requests of one turn"
             );
             if done {
                 break;
@@ -1145,32 +1152,45 @@ async fn resume_saved_wait_lane(hold_delivery: bool) {
             .mock
             .enqueue(vec![text_response("answered after the late delivery")]);
     }
-    let mut late_delivery = None;
+    let runtime = n.f.h.runtime.clone();
+    let thread = n.f.host.thread.clone();
+    let mut driver = std::pin::pin!(runtime.drive_lane_deliveries(&thread));
+    let mut delivered = None;
     if let Some(pause) = held {
         assert!(
             !in_resume_request,
             "the held delivery cannot be on the wire yet"
         );
+        // Only a lease-holding resolution made after this point counts: the NACKed drives
+        // above made such resolutions too. The paused producers keep any other delivery out.
+        let baseline = *claimed.borrow_and_update();
         assert!(producers.resume(pause));
-        // The claim is accepted by the live root's loop only after its response to the held
-        // request, so release the response once the claim is queued for that loop.
-        let runtime = n.f.h.runtime.clone();
-        let thread = n.f.host.thread.clone();
-        let mut delivery =
-            tokio::spawn(async move { runtime.drive_lane_deliveries(&thread).await });
+        // The driver is polled here, not spawned: when it reports the resolution of its new
+        // claim it reaches the claim's queueing for the live root's loop without suspending,
+        // so the held response is still unanswered when the claim is registered. It must not
+        // finish before that, whatever its outcome.
         tokio::select! {
-            result = &mut delivery => {
-                panic!("the delivery ended before its claim reached the root's loop: {result:?}")
+            biased;
+            outcome = &mut driver => {
+                panic!("the delivery ended before its claim reached the root's loop: {outcome:?}")
             }
-            seen = claimed.wait_for(|count| *count >= 1) => { seen.unwrap(); }
+            seen = claimed.wait_for(|count| *count > baseline) => {
+                seen.expect("the host stopped reporting resolutions");
+            }
         }
-        late_delivery = Some(delivery);
+        gate.release();
+        let (outcome, ()) = tokio::join!(
+            &mut driver,
+            through_requests_and_waiting(&mut n, resumed_requests, true)
+        );
+        delivered = Some(outcome);
+    } else {
+        gate.release();
+        through_requests_and_waiting(&mut n, resumed_requests, false).await;
     }
-    gate.release();
-    through_requests_and_waiting(&mut n, resumed_requests).await;
-    if let Some(delivery) = late_delivery {
+    if let Some(outcome) = delivered {
         assert_eq!(
-            delivery.await.unwrap().unwrap(),
+            outcome.unwrap(),
             LaneDeliveryOutcome::Delivered { notifications: 1 }
         );
     }
