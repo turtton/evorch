@@ -412,7 +412,11 @@ async fn new_input_ends_a_poll_of_a_running_job_with_its_latest_output() {
     // The job keeps running; the poll returns the newest output and says why.
     assert!(job.running());
     assert!(result.content.contains("line 999\n"));
-    assert!(result.content.contains("New input arrived"));
+    assert!(
+        result
+            .content
+            .contains("A message arrived, so this wait ended")
+    );
     assert_eq!(result.progress, Some(Progress::Advanced));
     assert_eq!(result.idle_wait_ms, 90_000);
     let detail = &result.detail.as_ref().unwrap()["shell_job"];
@@ -446,8 +450,67 @@ async fn a_finished_job_wins_over_simultaneous_input() {
         error: None,
     });
     let result = ready(waiting.as_mut()).await.unwrap();
-    assert!(!result.content.contains("New input arrived"));
+    assert!(
+        !result
+            .content
+            .contains("A message arrived, so this wait ended")
+    );
     assert_eq!(result.detail.unwrap()["shell_job"]["status"], "completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_returns_on_input_already_pending_and_waits_again_once_it_is_presented() {
+    let (registry, job, _input) = fixture();
+    let (input, _) = watch::channel(true);
+    let owner = ToolExecutionContext {
+        shell_input: Some(Arc::new(TestInput(input.clone()))),
+        ..owner()
+    };
+    let poll = || serde_json::from_value(serde_json::json!({"action":"poll","job_id":"job-0"}));
+    // Unread input is there before the poll starts: it returns without waiting.
+    let result = registry.control(&owner, poll().unwrap()).await.unwrap();
+    assert!(
+        result
+            .content
+            .contains("A message arrived, so this wait ended")
+    );
+    assert!(result.content.contains("action:poll with job_id:job-0"));
+    assert!(job.running());
+    // The run presents the input in its next request; polling again waits.
+    input.send_replace(false);
+    let args = poll().unwrap();
+    let mut waiting = std::pin::pin!(registry.control(&owner, args));
+    pending(waiting.as_mut()).await;
+    // Several arrivals before the next presentation end the wait only once.
+    input.send_replace(true);
+    input.send_replace(true);
+    let result = ready(waiting.as_mut()).await.unwrap();
+    assert!(
+        result
+            .content
+            .contains("A message arrived, so this wait ended")
+    );
+    assert!(job.running());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_of_a_job_that_finished_reports_no_wait_end_even_with_input_pending() {
+    let (registry, job, _input) = fixture();
+    let (input, _) = watch::channel(true);
+    let owner = ToolExecutionContext {
+        shell_input: Some(Arc::new(TestInput(input))),
+        ..owner()
+    };
+    job.complete(Completion {
+        status: "completed",
+        exit_code: Some(0),
+        error: None,
+    });
+    let args =
+        serde_json::from_value(serde_json::json!({"action":"poll","job_id":"job-0"})).unwrap();
+    let result = registry.control(&owner, args).await.unwrap();
+    assert!(!result.content.contains("A message arrived"));
+    assert!(result.content.contains("status: completed"));
 }
 
 #[tokio::test(start_paused = true)]

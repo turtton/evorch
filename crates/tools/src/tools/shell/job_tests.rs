@@ -823,7 +823,11 @@ async fn host_input_yields_without_cancelling_and_contextless_jobs_remain_owned(
     .await;
     wake.send_replace(true);
     let result = starting.await.unwrap();
-    assert!(result.content.contains("User input arrived"));
+    assert!(
+        result
+            .content
+            .contains("A message arrived, so this wait ended")
+    );
     assert_eq!(job(&result)["status"], "running");
     tokio::time::resume();
     let end = shell

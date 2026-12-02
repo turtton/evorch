@@ -150,15 +150,28 @@ impl Drop for JobRegistry {
     }
 }
 
-/// What ended one poll's wait.
+/// What ended one start or poll wait.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PollEnd {
     /// The job finished, or retained output reached the cursor.
     Reached,
-    /// New input arrived for the run.
+    /// Input for the run arrived: a user message or one from its parent.
     Input,
-    /// `max_wait_ms` elapsed first.
+    /// The wait's time limit elapsed first.
     Limit,
+}
+
+/// Tells the model why a wait ended early and how to wait again. A message
+/// never carries its text here; the run delivers it in its next request.
+fn message_arrived_notice(handle: &str, stdin_closed: bool) -> String {
+    let stdin = if stdin_closed {
+        " Stdin is closed."
+    } else {
+        ""
+    };
+    format!(
+        "A message arrived, so this wait ended. The command continues in the background and was not restarted.{stdin} To wait again, use action:poll with job_id:{handle}.\n"
+    )
 }
 
 struct Input {
@@ -258,13 +271,11 @@ impl JobRegistry {
         // ends, so it gets the same default lifetime as an explicit-yield job.
         let timeout_ms = timeout_ms.or((!synchronous || auto_yield).then_some(DEFAULT_TIMEOUT_MS));
         let started = tokio::time::Instant::now();
-        let mut host_input = if synchronous
-            && ctx.shell_wait_policy == crate::executor::ShellWaitPolicy::AutoYield
-        {
-            ctx.shell_input.as_ref().map(|input| input.begin_wait())
-        } else {
-            None
-        };
+        // Created before the job exists and held for the whole wait: creating it
+        // reserves input that is already pending for the next request.
+        let input_wake = (auto_yield && yield_ms != Some(0))
+            .then(|| ctx.shell_input.as_ref().map(|input| input.wait_for_input()))
+            .flatten();
         let (cancel, cancel_rx) = watch::channel(false);
         let (input, input_rx) = mpsc::channel(4);
         let (changed, _) = watch::channel(0);
@@ -389,24 +400,19 @@ impl JobRegistry {
             job: Arc::clone(&job),
             delivered: false,
         };
-        let reason = if let Some(ms) = yield_ms {
-            job.wait(ms, None).await;
-            None
+        let ended = if yield_ms == Some(0) {
+            PollEnd::Reached
+        } else if let Some(ms) = yield_ms {
+            job.wait_for_event(None, input_wake, Duration::from_millis(ms))
+                .await
+                .1
         } else if ctx.shell_wait_policy == crate::executor::ShellWaitPolicy::UntilTerminal {
             job.until_terminal().await;
-            None
+            PollEnd::Reached
         } else {
-            tokio::select! {
-                biased;
-                _ = job.until_terminal() => None,
-                _ = async {
-                    match host_input.as_mut() {
-                        Some(input) => { let _ = input.wait_for(|pending| *pending).await; if !*input.borrow() { std::future::pending::<()>().await; } }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => Some("User input arrived; control returned early while the command continues."),
-                _ = tokio::time::sleep_until(started + Duration::from_millis(AUTO_YIELD_MS)) => Some("Still running after 10000 ms; control returned automatically."),
-            }
+            // The ten seconds run from the start of the call, not from here.
+            let remaining = Duration::from_millis(AUTO_YIELD_MS).saturating_sub(started.elapsed());
+            job.wait_for_event(None, input_wake, remaining).await.1
         };
         // Linearize terminal-vs-handoff under one state lock. Completion that
         // won this lock returns the legacy synchronous result; otherwise the
@@ -425,9 +431,21 @@ impl JobRegistry {
                     .expect("synchronous completion is finalized once")
             } else {
                 state.exposed = true;
+                // Whether the job runs is decided here, under the lock that
+                // snapshots it, so the notice never contradicts the status.
+                let running = state.completion.is_none();
                 let (mut result, _) = job.snapshot_locked(&mut state, 0, false, None, true);
-                if let Some(reason) = reason {
-                    result.content.push_str(&format!("\n{reason} The command was not restarted. Stdin is closed. Continue with shell action:poll, job_id:{} (it waits until the command finishes or new input arrives, at most 30 minutes by default), or action:stop to cancel. The ten-second boundary releases this shell wait; other tools may still delay the next model request.\n", job.handle));
+                match ended {
+                    PollEnd::Limit if synchronous && running => {
+                        result.content.push_str(&format!("\nStill running after 10000 ms; control returned automatically. The command was not restarted. Stdin is closed. Continue with shell action:poll, job_id:{} (it waits until the command finishes, at most 30 minutes by default), or action:stop to cancel. The ten-second boundary releases this shell wait; other tools may still delay the next model request.\n", job.handle));
+                    }
+                    PollEnd::Input if running => {
+                        result.content.push_str(&format!(
+                            "\n{}",
+                            message_arrived_notice(&job.handle, synchronous)
+                        ));
+                    }
+                    _ => {}
                 }
                 // Wake event forwarding only once a continuing handle is
                 // exposed. Short synchronous results must not create GUI jobs.
@@ -558,23 +576,28 @@ impl JobRegistry {
             None => {
                 let limit =
                     Duration::from_millis(args.max_wait_ms.unwrap_or(DEFAULT_POLL_MAX_WAIT_MS));
-                job.wait_for_event(output_cursor, ctx.shell_input.as_deref(), limit)
-                    .await
+                job.wait_for_event(
+                    output_cursor,
+                    ctx.shell_input.as_ref().map(|input| input.wait_for_input()),
+                    limit,
+                )
+                .await
             }
         };
         let interrupted = end == PollEnd::Input;
-        let (mut result, changed, limit_reached) = job.snapshot_after_poll(
+        let (mut result, changed, limit_reached, running) = job.snapshot_after_poll(
             cursor,
             args.action == "poll"
                 && args.cursor.is_none()
                 && args.return_on == ReturnOn::Completion
-                && interrupted
-                && job.running(),
+                && interrupted,
             end == PollEnd::Limit,
         );
         if args.action == "poll" {
-            if interrupted && job.running() {
-                result.content.push_str("\nNew input arrived; control returned while the command continues. Poll again to keep waiting.\n");
+            if interrupted && running {
+                result
+                    .content
+                    .push_str(&format!("\n{}", message_arrived_notice(&job.handle, false)));
             }
             if limit_reached {
                 result.content.push_str(&format!(
@@ -1161,20 +1184,20 @@ impl Job {
             .await;
         started.elapsed()
     }
-    /// Waits at most `limit` for [`Self::reached`] or for pending input. The
+    /// Waits at most `limit` for [`Self::reached`] or for `input` to resolve. The
     /// job wins a tie with input. Returns how long the call blocked and what
-    /// ended it. The limit only ends the wait; the job keeps running.
+    /// ended it. The limit only ends the wait; the job keeps running. `input`
+    /// is created once by the caller and consumes nothing.
     async fn wait_for_event(
         &self,
         output_cursor: Option<u64>,
-        input: Option<&dyn crate::executor::ShellInputControl>,
+        input: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
         limit: Duration,
     ) -> (Duration, PollEnd) {
         let started = tokio::time::Instant::now();
         let waiting = async {
             match input {
                 Some(input) => {
-                    let input = input.wait_for_input();
                     tokio::select! {
                         biased;
                         () = self.until_reached(output_cursor) => PollEnd::Reached,
@@ -1236,26 +1259,29 @@ impl Job {
     /// shows output or a status not shown by previous responses for this job.
     #[cfg(test)]
     fn snapshot(&self, cursor: u64) -> (ToolResult, bool) {
-        let (result, changed, _) = self.snapshot_after_poll(cursor, false, false);
+        let (result, changed, _, _) = self.snapshot_after_poll(cursor, false, false);
         (result, changed)
     }
     /// The snapshot a control call returns after waiting. A poll that ended at
     /// its wait limit while the job still runs shows only the retained log's
     /// last [`LIMIT_TAIL_LINES`] lines, whatever the cursor, and leaves the
     /// delivered cursor alone so ordinary paging still returns everything not
-    /// yet seen. The third value says whether that limit tail was used; it is
-    /// decided under the same lock as the status in the result.
+    /// yet seen. The third value says whether that limit tail was used; the
+    /// fourth whether the job was still running. Both are decided under the same
+    /// lock as the status in the result. With `tail_if_running`, a job that
+    /// still runs shows the bounded tail.
     fn snapshot_after_poll(
         &self,
         cursor: u64,
-        prefer_tail: bool,
+        tail_if_running: bool,
         at_limit: bool,
-    ) -> (ToolResult, bool, bool) {
+    ) -> (ToolResult, bool, bool, bool) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if at_limit && state.completion.is_none() {
+        let running = state.completion.is_none();
+        if at_limit && running {
             let text = &state.output.text;
             let mut start = text.len().saturating_sub(PREVIEW_BYTES / 2);
             while !text.is_char_boundary(start) {
@@ -1271,10 +1297,11 @@ impl Job {
             let tail_start = state.output.offset + start as u64;
             let (result, changed) =
                 self.snapshot_locked(&mut state, cursor, false, Some(tail_start), false);
-            return (result, changed, true);
+            return (result, changed, true, true);
         }
-        let (result, changed) = self.snapshot_locked(&mut state, cursor, prefer_tail, None, true);
-        (result, changed, false)
+        let (result, changed) =
+            self.snapshot_locked(&mut state, cursor, tail_if_running && running, None, true);
+        (result, changed, false, running)
     }
     fn snapshot_locked(
         &self,

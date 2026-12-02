@@ -604,7 +604,10 @@ async fn a_parent_message_ends_a_child_poll_without_stopping_the_job() {
     let (result, error) = call.result("poll");
     assert!(!error, "{result}");
     assert_eq!(field(&result, "status: "), "running");
-    assert!(result.contains("New input arrived"), "{result}");
+    assert!(
+        result.contains("A message arrived, so this wait ended"),
+        "{result}"
+    );
     assert!(executor.has_running_shell_jobs(&child.to_string()));
     let text = serde_json::to_string(&call.messages).unwrap();
     assert!(text.contains("Stop and report what you have"), "{text}");

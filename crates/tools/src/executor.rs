@@ -84,9 +84,10 @@ pub enum ShellWaitPolicy {
 pub trait ShellInputControl: std::fmt::Debug + Send + Sync {
     fn begin_wait(&self) -> tokio::sync::watch::Receiver<bool>;
 
-    /// Resolves once input that should end a blocking `poll` is pending: host
-    /// input by default, plus whatever else the runtime routes to the caller
-    /// (a parent's message). Like [`Self::begin_wait`] it consumes nothing.
+    /// Resolves once input that should end a shell wait (a model start or a
+    /// `poll`) is pending: host input by default, plus whatever else the runtime
+    /// routes to the caller (a parent's message). Creating the future reserves
+    /// pending host input like [`Self::begin_wait`]; like it, this consumes nothing.
     fn wait_for_input(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         let mut input = self.begin_wait();
         Box::pin(async move {

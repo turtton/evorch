@@ -28,6 +28,7 @@ pub(super) struct PredecessorCatalog {
     pub apply_patch_description: bool,
     pub apply_patch_description_override: bool,
     pub shell_poll: bool,
+    pub shell_wake: bool,
     pub evaluator_start_description: bool,
     pub plan_description: bool,
     pub plan_link: bool,
@@ -43,6 +44,9 @@ impl PredecessorCatalog {
         }
         if self.evaluator_start_description {
             return super::evaluator_start_description::old_tools(successor);
+        }
+        if self.shell_wake {
+            return super::shell_poll_schema::old_wake_tools(successor);
         }
         if self.shell_poll {
             return super::shell_poll_schema::old_tools(successor);

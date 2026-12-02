@@ -14,8 +14,9 @@ for its persistence, approval-provenance, cache, and evaluation contracts.
   deserialization are checked together, including roles and structured failures.
 - Every `shell` start is supervised as an owner-scoped job from launch. With
   omitted `yield_ms`, short commands retain the `exit_code` result format.
-  Model tool calls automatically return a continuing job after **10,000 ms** or
-  accepted host input, without restarting or reapproving the command. This
+  Model tool calls automatically return a continuing job after **10,000 ms**,
+  or earlier when host input or a message from the run's parent arrives (the
+  same input that ends a poll), without restarting or reapproving the command. This
   releases the shell wait, not necessarily the next model request: other tools
   in the batch can still be waiting. Direct callers and the benchmark verifier
   use `ShellWaitPolicy::UntilTerminal` and never judge a running job as success.
@@ -25,8 +26,9 @@ for its persistence, approval-provenance, cache, and evaluation contracts.
   `UntilTerminal` callers keep no default timeout. Use an explicit `yield_ms` to
   retain stdin. `timeout_ms` applies to the original process lifetime and has no
   upper limit.
-- Explicit start `yield_ms: 0..1800000` waits for completion or its deadline,
-  ignoring intermediate output, then returns a `job_id` and cursor. `poll`
+- Explicit start `yield_ms: 0..1800000` waits for completion or its deadline
+  (earlier when host input or a parent message arrives; `yield_ms: 0` never
+  waits), ignoring intermediate output, then returns a `job_id` and cursor. `poll`
   **ignores `yield_ms`**: it waits until the job finishes or new input arrives
   for the run (host input, or a message from its parent), and never returns for
   new output alone. One poll waits at most 30 minutes by default; the caller can
@@ -65,8 +67,14 @@ for its persistence, approval-provenance, cache, and evaluation contracts.
   wildcard. Completed starts that never exposed a handle are observed and
   removed from both indexes immediately. Exposed handles retain normal paging
   and outcome-observation semantics.
-- Accepted host input wakes omitted-yield model shell waits without cancelling
-  their jobs. A shared run-incarnation handoff reservation survives the last
+- Accepted host input and parent messages (send, reply, steering) wake model
+  shell waits (omitted-yield and positive-`yield_ms` starts, and polls) without
+  cancelling their jobs. All three share one wait; the result says a message
+  arrived and names the `job_id` to poll again. The wait only observes: the
+  input is presented once at the post-tools boundary, so the next poll of the
+  same job waits again. Child messages, completion and question notices, and
+  lane deliveries never end the wait. For host input, a shared run-incarnation
+  handoff reservation survives the last
   shell receiver. At the post-tools boundary, `seal_for_next_request` fixes a
   sequence cut under the enqueue lock; inputs through the cut enter history
   once via `take_user_input`, while newer input stays pending. This cut does not
