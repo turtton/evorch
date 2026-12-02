@@ -5,7 +5,7 @@ use super::link::{THREAD, World, delegate, done, plan_add};
 use super::*;
 use crate::conversation_plan::reminder::{self, EMPTY_PLAN_REMINDER, STALLED_PLAN_REMINDER};
 use crate::escalation_review::support::tool_response;
-use event_bus::PlanTaskStatus;
+use event_bus::{EventKind, PlanTaskStatus};
 use storage::conversation_plan::{PLAN_MAX_BYTES, PLAN_MAX_NODES, PlanLeafFollow, PlanOpenLeaf};
 
 fn caller<'a>(run: RunId, mailbox: &'a Arc<crate::mailbox::RunMailbox>) -> Caller<'a> {
@@ -464,4 +464,74 @@ async fn two_registered_starts_while_the_plan_is_empty_are_counted_from_the_runt
     child_gate.notify_waiters();
     gate.notify_one();
     let _ = w.runtime.wait(root).await;
+}
+
+fn lane_open(id: &str, objective: &str, policy: &str) -> providers::ChatResponse {
+    tool_response(
+        id,
+        "lane_open",
+        json!({"brief": {
+            "objective": objective,
+            "inputs": [],
+            "deliverables": ["artifact"],
+            "acceptance_criteria": ["reviewed"],
+            "constraints": [],
+            "report_policy": policy,
+        }}),
+    )
+}
+
+/// A detached lane gets no leaf, so the plan stays empty however many are opened; but it is not
+/// an assignment the plan could have held either, so two of them, both registered, are not
+/// the two starts of an empty plan. Opened through the real `lane_open` tool.
+#[tokio::test]
+async fn two_registered_detached_lanes_leave_the_plan_empty_and_the_root_unreminded() {
+    let mut w = World::new();
+    let gate = w.gate("ROOT").await;
+    w.script(
+        "ROOT",
+        [
+            vec![
+                lane_open("l1", "DETACHED one", "detached"),
+                lane_open("l2", "DETACHED two", "detached"),
+            ],
+            plan_reads(1, 3),
+            vec![done()],
+        ]
+        .concat(),
+    )
+    .await;
+    let root = w.start_root();
+    // The lead is held at each request: the lane starts are registered before it goes on.
+    wait_root_requests(&w, 1).await;
+    for sent in 2..=3 {
+        gate.notify_one();
+        wait_root_requests(&w, sent).await;
+    }
+    let mut created = 0;
+    while created < 2 {
+        let event = w.events.recv().await.expect("the bus stays open");
+        if matches!(
+            event.kind,
+            EventKind::Ledger(event_bus::LedgerEvent::LaneCreated { .. })
+        ) {
+            created += 1;
+        }
+    }
+    assert_eq!(w.revision(), 0, "a detached lane has no leaf");
+    let total = 2 + 3 + 1;
+    let mut sent = 3;
+    while sent < total {
+        gate.notify_one();
+        sent += 1;
+        wait_root_requests(&w, sent).await;
+    }
+    gate.notify_one();
+    let _ = w.runtime.wait(root).await;
+    assert_eq!(
+        reminders_seen(&w.requests_of("ROOT").await),
+        0,
+        "no reminder after two detached starts"
+    );
+    assert_eq!(w.revision(), 0);
 }
