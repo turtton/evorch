@@ -168,7 +168,7 @@ impl AgentRuntime {
                     Ok((
                         db.resume_intent(&member.run_id)?,
                         db.snapshot_bundle(&member.run_id)
-                            .map_err(crate::restore::provenance::storage_error)?,
+                            .map_err(storage::StorageError::from)?,
                         db.restart_tool_snapshot(seal.id(), &member.run_id, &member.incarnation)?,
                     ))
                 })

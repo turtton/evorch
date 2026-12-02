@@ -244,20 +244,8 @@ pub(crate) fn save_failure_reason(
             "the saved snapshot was replaced by a newer save after it was read".into()
         }
         E::Storage(error) => error.to_string(),
-        other => {
-            storage::StorageError::Serialization(format!("snapshot bundle: {other:?}")).to_string()
+        rejected @ (E::InvalidSnapshot | E::InvalidProvenance(_) | E::CommitDeclined) => {
+            rejected.to_string()
         }
-    }
-}
-
-pub(crate) fn storage_error(
-    error: storage::thread_index::SnapshotApiError,
-) -> storage::StorageError {
-    match error {
-        storage::thread_index::SnapshotApiError::Storage(error) => error,
-        storage::thread_index::SnapshotApiError::RevisionConflict => {
-            storage::StorageError::StaleMutation
-        }
-        other => storage::StorageError::Serialization(format!("snapshot bundle: {other:?}")),
     }
 }

@@ -141,7 +141,7 @@ pub(crate) fn persist_escalation_seed(
     let saved = store
         .handle
         .save_snapshot_bundle(&write)
-        .map_err(super::provenance::storage_error)?;
+        .map_err(storage::StorageError::from)?;
     // Materialize authentic inputs, not old review decisions or a shared Arc.
     // Keep answer/reference context and ordering, but make every row belong to
     // the target so source retention cannot remove its authority evidence.

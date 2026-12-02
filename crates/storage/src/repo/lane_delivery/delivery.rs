@@ -298,8 +298,8 @@ pub(crate) fn accept_delivery<N: OutboxNotice>(
     if missing.is_empty() {
         return Ok(None);
     }
-    let snapshot = crate::repo::thread_index::stage_snapshot(&tx, &write)
-        .map_err(crate::repo::thread_index::into_storage_error)?;
+    let snapshot =
+        crate::repo::thread_index::stage_snapshot(&tx, &write).map_err(StorageError::from)?;
     let mut wake_sources = std::collections::HashSet::<String>::new();
     for notice in missing {
         let receipt = crate::HostInputReceipt {

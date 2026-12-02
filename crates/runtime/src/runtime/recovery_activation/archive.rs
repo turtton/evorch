@@ -111,7 +111,7 @@ impl AgentRuntime {
                     let row = db.resume_intent(&member.run_id)?;
                     let bundle = db
                         .snapshot_bundle(&member.run_id)
-                        .map_err(crate::restore::provenance::storage_error)?;
+                        .map_err(storage::StorageError::from)?;
                     Ok((row, bundle))
                 })
                 .map_err(error)?;

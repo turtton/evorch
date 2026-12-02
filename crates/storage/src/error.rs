@@ -163,6 +163,11 @@ pub enum StorageError {
     RawUsageEventNotPersisted,
     /// シリアライズまたはデシリアライズが失敗しました。
     Serialization(String),
+    /// A run context snapshot was refused although the database worked: its content is invalid (not JSON,
+    /// its provenance is unusable) or a commit gate declined it. The refusal is the error's `source()`. It has
+    /// the same data-decode and content-rejection meaning as the
+    /// [`Self::Serialization`] it replaces; a storage failure is never wrapped here.
+    SnapshotValidation(crate::thread_index::SnapshotRejection),
     /// Exact replay contains plaintext credentials and cannot be rewritten.
     ReplaySecretDetected {
         findings: Vec<ReplaySecretFinding>,
@@ -296,6 +301,9 @@ impl fmt::Display for StorageError {
                 "raw usage events are not persisted; submit downsampled usage through UsageSink (ADR 0012)"
             ),
             Self::Serialization(message) => write!(formatter, "serialization failed: {message}"),
+            Self::SnapshotValidation(rejection) => {
+                write!(formatter, "snapshot rejected: {rejection}")
+            }
             Self::ReplaySecretDetected { findings } => {
                 write!(
                     formatter,
@@ -423,6 +431,7 @@ impl StorageError {
         matches!(
             self,
             Self::Serialization(_)
+                | Self::SnapshotValidation(_)
                 | Self::OutOfRange(_)
                 | Self::Sqlite(
                     rusqlite::Error::FromSqlConversionFailure(..)
@@ -441,6 +450,7 @@ impl StorageError {
             Self::SecretDetected { .. }
                 | Self::ReplaySecretDetected { .. }
                 | Self::Serialization(_)
+                | Self::SnapshotValidation(_)
                 | Self::LessonFavorite { .. }
         )
     }
@@ -479,6 +489,7 @@ impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(error) => Some(error),
+            Self::SnapshotValidation(rejection) => Some(rejection.cause()),
             Self::Io(_) => Some(&IO_SOURCE),
             Self::QuestionCapacity(_)
             | Self::LaneManagement(_)
