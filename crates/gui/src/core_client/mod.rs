@@ -443,7 +443,7 @@ pub struct CoreClientScreen {
     dock: egui_dock::DockState<shell::CoreTab>,
     notifications: notifications::NotificationLog,
     run_tabs: run_tabs::RunTabs,
-    subagents: subagent_panes::SubagentWatch,
+    subagents: subagent_panes::SubagentPanes,
     attention: attention::TabAttention,
     local: local::LocalPanes,
     keymap: crate::keymap::Keymap,
@@ -482,7 +482,7 @@ impl CoreClientScreen {
             dock: shell::default_dock(),
             notifications: notifications::NotificationLog::default(),
             run_tabs: run_tabs::RunTabs::default(),
-            subagents: subagent_panes::SubagentWatch::default(),
+            subagents: subagent_panes::SubagentPanes::default(),
             attention: attention::TabAttention::default(),
             local: local::LocalPanes::default(),
             keymap: core_keymap(&crate::ui_settings::KeybindSettings::default()),
@@ -602,16 +602,14 @@ impl CoreClientScreen {
         Some(persistence::SavedSelection { project, thread })
     }
 
+    /// Names what the tabs and the panes of the Subagents tab show: the model the core
+    /// reported for each, and what each lacks is asked of it on its own terms, whatever the
+    /// Subagents list shows.
     fn follow_subagents(
-        subagents: &mut subagent_panes::SubagentWatch,
+        subagents: &subagent_panes::SubagentPanes,
         run_tabs: &mut run_tabs::RunTabs,
-        dock: &mut egui_dock::DockState<shell::CoreTab>,
-        selected: Option<&ThreadId>,
         shared: &mut Shared,
     ) {
-        for change in subagents.observe(&shared.cache.runs) {
-            run_tabs.apply(dock, &change, selected);
-        }
         let Some(execution) = shared.features.execution_mut() else {
             return;
         };
@@ -624,8 +622,7 @@ impl CoreClientScreen {
                 run_tabs.set_model(id, model);
             }
         }
-        // What a tab lacks is asked of the core on its own terms, whatever the Subagents
-        // tab shows: a name once, a model once and once more when the run works.
+        // A name once, a model once and once more when the run works.
         let wanted: Vec<_> = run_tabs
             .shown_tabs()
             .filter(|(_, tab)| tab.name.is_none() || tab.model.is_none())
@@ -638,6 +635,17 @@ impl CoreClientScreen {
                 )
             })
             .collect();
+        let live = |cache: &cache::Cache, run: &RunId| {
+            cache.runs.get(run.as_str()).is_some_and(|summary| {
+                matches!(
+                    summary.phase,
+                    RunPhase::Pending
+                        | RunPhase::Running
+                        | RunPhase::WaitingForUser
+                        | RunPhase::WaitingForApproval
+                )
+            })
+        };
         for (id, thread, run, (unnamed, modelless)) in wanted {
             if unnamed {
                 match execution.run_name(&run) {
@@ -646,16 +654,18 @@ impl CoreClientScreen {
                 }
             }
             if modelless {
-                let live = shared.cache.runs.get(run.as_str()).is_some_and(|summary| {
-                    matches!(
-                        summary.phase,
-                        RunPhase::Pending
-                            | RunPhase::Running
-                            | RunPhase::WaitingForUser
-                            | RunPhase::WaitingForApproval
-                    )
-                });
+                let live = live(&shared.cache, &run);
                 execution.want_model(thread, run, live);
+            }
+        }
+        // The runs the Subagents tab stacks or has open, not each finished one it offers.
+        for (thread, run) in subagents.shown_runs() {
+            if execution.run_name(run).is_none() {
+                execution.want_name(thread.clone(), run.clone());
+            }
+            if execution.run_model(run).is_none() {
+                let live = live(&shared.cache, run);
+                execution.want_model(thread.clone(), run.clone(), live);
             }
         }
     }
@@ -1182,14 +1192,9 @@ impl CoreClientScreen {
             self.run_tabs
                 .prune_hidden(|thread| threads.contains_key(thread.as_str()));
         }
+        let released = self.subagents.sync(self.selected.as_ref(), &shared.cache);
         if shared.connected {
-            Self::follow_subagents(
-                &mut self.subagents,
-                &mut self.run_tabs,
-                &mut self.dock,
-                self.selected.as_ref(),
-                &mut shared,
-            );
+            Self::follow_subagents(&self.subagents, &mut self.run_tabs, &mut shared);
         }
         for feature in shared.features.take_focus() {
             shell::focus(&mut self.dock, shell::CoreTab::Feature(feature));
@@ -1374,6 +1379,8 @@ impl CoreClientScreen {
             pass.observe_usage_root(root.as_ref().or_else(|| current.map(|run| &run.id)));
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
+            // Whether the Subagents tab is drawn is found out again by this frame's dock.
+            self.subagents.begin_frame();
             let mut viewer = shell::Viewer {
                 pass: &mut pass,
                 titles: &titles,
@@ -1400,6 +1407,7 @@ impl CoreClientScreen {
                 run_tabs: &self.run_tabs,
                 local: &mut self.local,
                 attention: &mut self.attention,
+                subagents: &mut self.subagents,
                 fronts: &fronts,
             };
             egui_dock::DockArea::new(&mut self.dock)
@@ -1474,6 +1482,7 @@ impl CoreClientScreen {
                 &mut self.dock,
                 &mut self.conversation,
                 &mut self.run_tabs,
+                &self.subagents,
                 &mut shared,
                 effect,
             );
@@ -1550,14 +1559,16 @@ impl CoreClientScreen {
         }
         // Closing a file tab or a reset layout drops its preview.
         self.local.sweep_files(ui.ctx(), &self.dock);
-        // Closing a tab, a reset layout or another thread drops its run's history.
-        let runs = &shared.cache.runs;
-        let phase_of = |run: &RunId| runs.get(run.as_str()).map(|run| run.phase);
-        for run in self
-            .run_tabs
-            .sweep(&mut self.dock, self.selected.as_ref(), phase_of)
-        {
-            shared.cache.forget_run(run.as_str());
+        // Closing a tab, a reset layout or another thread drops its run's history, unless
+        // the Subagents tab or a tab in the dock still keeps it.
+        let mut gone = self.run_tabs.sweep(&mut self.dock, self.selected.as_ref());
+        gone.extend(released);
+        for run in gone {
+            let kept =
+                self.subagents.holds(&run) || self.run_tabs.shown().any(|(_, shown)| shown == &run);
+            if !kept {
+                shared.cache.forget_run(run.as_str());
+            }
         }
         if save_now {
             self.save_with(&shared, true);
@@ -1584,13 +1595,22 @@ impl CoreClientScreen {
             shared.previous_transcript = None;
         }
         if shared.connected {
-            // A tab drawn reads its run's history, and so does one whose history a new
-            // session's projection (a reconnect or resync) lacks. A window opened on
-            // many subagents asks a few per frame, so the client's queue keeps room for
-            // everything else.
+            // A tab drawn reads its run's history, so does each run the Subagents tab
+            // stacks or has open, and so does one whose history a new session's projection
+            // (a reconnect or resync) lacks. A window opened on many subagents asks a few
+            // per frame and only while the client's queue is half empty, so it keeps room
+            // for everything else.
             let mut reads = 0;
-            for (thread, run) in self.run_tabs.drawn(&self.dock) {
-                if reads == RUN_READS_PER_FRAME {
+            let tabs = self.run_tabs.drawn(&self.dock);
+            let panes = self.subagents.wanted();
+            let mut asked = std::collections::BTreeSet::new();
+            for (thread, run) in tabs.into_iter().chain(panes) {
+                if !asked.insert(run) {
+                    continue;
+                }
+                if reads == RUN_READS_PER_FRAME
+                    || self.actions.capacity() * 2 <= self.actions.max_capacity()
+                {
                     ui.ctx().request_repaint();
                     break;
                 }
@@ -1657,6 +1677,7 @@ fn apply_effect(
     dock: &mut egui_dock::DockState<shell::CoreTab>,
     conversation: &mut conversation::ConversationPane,
     run_tabs: &mut run_tabs::RunTabs,
+    subagents: &subagent_panes::SubagentPanes,
     shared: &mut Shared,
     effect: shell::Effect,
 ) {
@@ -1758,7 +1779,10 @@ fn apply_effect(
             shell::Effect::ResetLayout => {
                 *dock = shell::default_dock();
                 for run in run_tabs.clear() {
-                    shared.cache.forget_run(run.as_str());
+                    // The Subagents tab keeps the history of the runs it stacks.
+                    if !subagents.holds(&run) {
+                        shared.cache.forget_run(run.as_str());
+                    }
                 }
             }
             shell::Effect::Status(status) => shared.status = status,
