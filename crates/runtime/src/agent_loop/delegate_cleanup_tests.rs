@@ -149,6 +149,7 @@ fn fixture_for_runtime(
         consumed_intent_inputs: Vec::new(),
         input_adoptions: Vec::new(),
         wake_adoption: None,
+        idle_settled: None,
         lane_failure_episode: "test-execution".into(),
         meta_call_id: None,
         thread_id: None,

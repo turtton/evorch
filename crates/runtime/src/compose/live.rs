@@ -346,6 +346,21 @@ impl AgentModel for SwitchableModel {
             .selected_model_for_invocation(invocation, role)
     }
 
+    async fn idle_connection_unchanged(
+        &self,
+        profile: &str,
+        connection: &crate::idle_compaction::IdleConnection,
+        request: &providers::ChatRequest,
+    ) -> bool {
+        self.current()
+            .idle_connection_unchanged(profile, connection, request)
+            .await
+    }
+
+    fn idle_connection(&self, profile: &str) -> Option<crate::idle_compaction::IdleConnection> {
+        self.current().idle_connection(profile)
+    }
+
     fn selected_attributes_for_invocation(
         &self,
         invocation: &AgentInvocationContext,

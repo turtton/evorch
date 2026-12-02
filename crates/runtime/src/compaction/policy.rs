@@ -503,6 +503,7 @@ mod tests {
             max_compactions_per_run: 7,
             max_summary_bytes: 8_192,
             summarizer: SummarizerKind::Structural,
+            idle: Default::default(),
         };
         let settings = CompactionSettings::from(&config);
         assert_eq!(

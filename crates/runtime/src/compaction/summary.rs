@@ -209,60 +209,79 @@ impl ModelSummarizer {
         // A private bus keeps summary reasoning/text out of the conversation UI.
         // Streaming avoids the non-streaming provider's whole-request timeout.
         let bus = event_bus::EventBus::new(32);
-        let mut progress = bus.subscribe();
         let completion =
             self.model
                 .complete_streaming(&invocation, self.role, &messages, &[], &bus);
-        tokio::pin!(completion);
-        let idle = tokio::time::sleep(self.idle_timeout);
-        let deadline = tokio::time::sleep(self.timeout);
-        tokio::pin!(idle, deadline);
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut lagged = false;
-        let response = loop {
-            tokio::select! {
-                biased;
-                result = &mut completion => break result?,
-                _ = &mut deadline => return Err(SummarizeError::Deadline { seconds: self.timeout.as_secs() }),
-                _ = &mut idle => return Err(SummarizeError::IdleTimeout { seconds: self.idle_timeout.as_secs() }),
-                _ = tick.tick(), if observer.is_some() => {
-                    if let Some(observer) = observer.as_deref_mut() { observer.flush_pending(); }
-                }
-                event = progress.recv() => {
-                    if let Ok(event) = event {
-                        if matches!(event.kind, event_bus::EventKind::Message(_)) {
-                            idle.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
-                        }
-                        if !lagged && let Some(observer) = observer.as_deref_mut() { observer.event(&event); }
-                    } else if matches!(event, Err(event_bus::RecvError::Lagged { .. })) {
-                        lagged = true;
-                        if let Some(observer) = observer.as_deref_mut() { observer.retry(); }
-                    }
-                }
-            }
-        };
-        // Completion can win while the private bus still holds deltas.
-        let (pending, skipped) = progress.drain_pending_snapshot_counting_lag();
-        lagged |= skipped > 0;
-        if !lagged && let Some(observer) = observer.as_deref_mut() {
-            for event in pending {
-                observer.event(&event);
-            }
-        }
-        if let Some(observer) = observer.as_deref_mut() {
-            if lagged {
-                observer.retry();
-                for block in &response.message.content {
-                    if let ContentBlock::Text { text } = block {
-                        observer.text(text);
-                    }
-                }
-            }
-            observer.flush_pending();
-        }
+        let response =
+            drive_summary_stream(&bus, completion, self.idle_timeout, self.timeout, observer)
+                .await?;
         Ok((response, request_tokens))
     }
+}
+
+/// Drives one streaming summary request to its response, reporting progress and
+/// enforcing the stream-silence and overall deadlines. The idle summary shares it
+/// so both keep the same limits.
+pub(super) async fn drive_summary_stream<E>(
+    bus: &event_bus::EventBus,
+    completion: impl std::future::Future<Output = Result<ChatResponse, E>>,
+    idle_timeout: Duration,
+    timeout: Duration,
+    observer: &mut Option<&mut super::progress::SummaryProgress>,
+) -> Result<ChatResponse, SummarizeError>
+where
+    SummarizeError: From<E>,
+{
+    let mut progress = bus.subscribe();
+    tokio::pin!(completion);
+    let idle = tokio::time::sleep(idle_timeout);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(idle, deadline);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lagged = false;
+    let response = loop {
+        tokio::select! {
+            biased;
+            result = &mut completion => break result?,
+            _ = &mut deadline => return Err(SummarizeError::Deadline { seconds: timeout.as_secs() }),
+            _ = &mut idle => return Err(SummarizeError::IdleTimeout { seconds: idle_timeout.as_secs() }),
+            _ = tick.tick(), if observer.is_some() => {
+                if let Some(observer) = observer.as_deref_mut() { observer.flush_pending(); }
+            }
+            event = progress.recv() => {
+                if let Ok(event) = event {
+                    if matches!(event.kind, event_bus::EventKind::Message(_)) {
+                        idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    }
+                    if !lagged && let Some(observer) = observer.as_deref_mut() { observer.event(&event); }
+                } else if matches!(event, Err(event_bus::RecvError::Lagged { .. })) {
+                    lagged = true;
+                    if let Some(observer) = observer.as_deref_mut() { observer.retry(); }
+                }
+            }
+        }
+    };
+    // Completion can win while the private bus still holds deltas.
+    let (pending, skipped) = progress.drain_pending_snapshot_counting_lag();
+    lagged |= skipped > 0;
+    if !lagged && let Some(observer) = observer.as_deref_mut() {
+        for event in pending {
+            observer.event(&event);
+        }
+    }
+    if let Some(observer) = observer.as_deref_mut() {
+        if lagged {
+            observer.retry();
+            for block in &response.message.content {
+                if let ContentBlock::Text { text } = block {
+                    observer.text(text);
+                }
+            }
+        }
+        observer.flush_pending();
+    }
+    Ok(response)
 }
 
 // Model-switch re-summaries advertise no tools, regardless of their chain. Keep
@@ -293,7 +312,7 @@ fn summary_block(block: &ContentBlock) -> Option<ContentBlock> {
     Some(ContentBlock::Text { text })
 }
 
-fn summary_text(response: &ChatResponse) -> Result<String, SummarizeError> {
+pub(super) fn summary_text(response: &ChatResponse) -> Result<String, SummarizeError> {
     let finish_reason = match &response.finish_reason {
         FinishReason::Stop => None,
         FinishReason::Length => Some("length".to_string()),

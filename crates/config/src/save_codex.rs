@@ -165,7 +165,12 @@ pub(crate) fn save_codex_provider_edit_inner(
     }
     insert_profile(&mut doc, &input.name, original_name, profile, quota)?;
     remove_original_profile(&mut doc, original_name, &input.name);
-    crate::save::write_document_in_scope(path, &doc, scope)
+    crate::save::write_provider_edit(
+        path,
+        &doc,
+        scope,
+        original_name.filter(|original| *original != input.name),
+    )
 }
 
 /// Remove only the named profile. The caller owns credential-store cleanup.
@@ -188,5 +193,6 @@ pub(crate) fn delete_provider_in_scope(
             .ok_or_else(|| invalid_field("providers", "providers must be a table"))?;
         table.remove(name);
     }
-    crate::save::write_document_in_scope(path, &doc, scope)
+    crate::save::remove_idle_override(&mut doc, name);
+    crate::save::write_provider_edit(path, &doc, scope, Some(name))
 }

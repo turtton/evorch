@@ -77,6 +77,11 @@
         "cooldown_turns": 1,
         "enabled": true,
         "failure_cooldown_turns": 4,
+        "idle": {
+          "enabled": false,
+          "providers": {},
+          "threshold_percent": 40
+        },
         "keep_recent_tokens": 20000,
         "max_compactions_per_run": 32,
         "max_summary_bytes": 16384,
@@ -889,6 +894,15 @@
           "default": 4,
           "minimum": 0
         },
+        "idle": {
+          "description": "入力待ち (idle) の間に prompt cache が切れる前に先回りして圧縮する設定。",
+          "$ref": "#/$defs/IdleCompactionConfig",
+          "default": {
+            "enabled": false,
+            "providers": {},
+            "threshold_percent": 40
+          }
+        },
         "keep_recent_tokens": {
           "description": "圧縮後に保持する直近トークン数の目標。安全な境界がなければ、これを下回る量しか保持しないことがある。",
           "type": "integer",
@@ -1247,6 +1261,69 @@
             "null"
           ],
           "format": "double"
+        }
+      },
+      "additionalProperties": false
+    },
+    "IdleCompactionConfig": {
+      "description": "入力待ちの間に prompt cache が切れる前に先回りして圧縮する設定。",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "機能全体のスイッチ。既定 Off。`compaction.enabled = false` が常に優先する。",
+          "type": "boolean",
+          "default": false
+        },
+        "providers": {
+          "description": "プロファイル名ごとの時間指定。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/IdleProviderConfig"
+          },
+          "default": {}
+        },
+        "threshold_percent": {
+          "description": "発火するコンテキスト使用率 (%、整数、等号を含む)。",
+          "type": "integer",
+          "format": "uint32",
+          "default": 40,
+          "maximum": 70,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "IdleDelay": {
+      "description": "Minutes from the last successful request, \"off\", or \"inherit\" (omit the key to inherit).",
+      "anyOf": [
+        {
+          "type": "integer",
+          "maximum": 1440,
+          "minimum": 1
+        },
+        {
+          "type": "string",
+          "enum": [
+            "off",
+            "inherit"
+          ]
+        }
+      ]
+    },
+    "IdleProviderConfig": {
+      "description": "一つのプロバイダプロファイル (設定したプロファイル名) の時間指定。",
+      "type": "object",
+      "properties": {
+        "delay": {
+          "description": "プロファイル全体の時間。省略 = 種別の既定を継承。",
+          "$ref": "#/$defs/IdleDelay"
+        },
+        "models": {
+          "description": "実モデル ID ごとの時間。キーなし = 継承。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/IdleDelay"
+          }
         }
       },
       "additionalProperties": false

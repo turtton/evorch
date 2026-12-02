@@ -155,6 +155,7 @@ const COMPACTION_KEYS: &[&str] = &[
     "max_compactions_per_run",
     "max_summary_bytes",
     "summarizer",
+    "idle",
 ];
 const ORCHESTRATION_KEYS: &[&str] = &["max_review_rounds"];
 const BUDGET_KEYS: &[&str] = &[

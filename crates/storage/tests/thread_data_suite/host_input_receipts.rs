@@ -806,3 +806,78 @@ fn attachments_of_the_wrong_shape_are_unreadable_one_by_one() {
         assert!(origin.unreadable.is_some(), "{origin:?}");
     }
 }
+
+struct Gate(
+    std::sync::atomic::AtomicBool,
+    std::sync::atomic::AtomicUsize,
+);
+
+impl storage::thread_index::SnapshotCommitGate for Gate {
+    fn permit_commit(&self) -> bool {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+// Given: a snapshot with a receipt whose gate refuses at the last step
+// When: it is saved / Then: nothing of it is stored, and a permitting gate stores it all
+#[test]
+fn a_declined_commit_gate_rolls_the_whole_snapshot_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use storage::thread_index::*;
+
+    let (_dir, storage, database, _config) = fixture();
+    let handle = storage.handle();
+    let write = SnapshotWrite {
+        record: context("run-gated", r#"["prompt-gated"]"#),
+        expected_snapshot_revision: None,
+        binding: None,
+        status: ProvenanceStatus::Verified {
+            evidence: ProvenanceEvidence::CompletePositionMap,
+        },
+        map: ProvenanceMap {
+            version: PROVENANCE_FORMAT_VERSION,
+            raw_message_count: 1,
+            checkpoint_count: 0,
+            messages: vec![MessageProvenance {
+                raw_index: 0,
+                ordinal: 0,
+                blocks: vec![BlockProvenance {
+                    block_index: 0,
+                    origin: BlockOrigin::Native,
+                    excluded_reason: None,
+                }],
+            }],
+        },
+    };
+    let host_inputs = HostInputWrite {
+        inserts: vec![receipt(
+            "prompt-gated",
+            "run-gated",
+            HostInputStatus::Delivered,
+        )],
+        ..Default::default()
+    };
+    let gate = Arc::new(Gate(AtomicBool::new(false), AtomicUsize::new(0)));
+
+    let declined =
+        handle.save_snapshot_bundle_with_host_inputs_gated(&write, &host_inputs, gate.clone());
+
+    assert!(matches!(declined, Err(SnapshotApiError::CommitDeclined)));
+    assert_eq!(gate.1.load(Ordering::SeqCst), 1);
+    assert!(database.snapshot_bundle("run-gated").unwrap().is_none());
+    assert_eq!(status(&database, "prompt-gated"), None);
+
+    gate.0.store(true, Ordering::SeqCst);
+    handle
+        .save_snapshot_bundle_with_host_inputs_gated(&write, &host_inputs, gate.clone())
+        .unwrap();
+
+    assert_eq!(gate.1.load(Ordering::SeqCst), 2);
+    assert!(database.snapshot_bundle("run-gated").unwrap().is_some());
+    assert_eq!(
+        status(&database, "prompt-gated"),
+        Some(HostInputStatus::Delivered)
+    );
+}

@@ -1,5 +1,6 @@
 //! 終端コンテキストの保存形式と保存境界。
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use event_bus::AgentRunPhase;
@@ -437,6 +438,17 @@ pub(crate) fn persist_prepared_context(
     write_snapshot_with_context(state, context, "Checkpoint", end, &[], None)
 }
 
+/// [`persist_prepared_context`] for an idle compaction: the writer commits only if `gate`
+/// still permits it at the last step.
+pub(crate) fn persist_prepared_context_gated(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    gate: Arc<dyn storage::thread_index::SnapshotCommitGate>,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    let end = safe_context_end(&context.messages);
+    write_snapshot_gated(state, context, "Checkpoint", end, &[], None, Some(gate))
+}
+
 /// Record uncertain tool effects before dispatch. A failed write must prevent dispatch.
 /// Recovery never repeats an incomplete batch. Current-authority chat entrances
 /// retain history and report missing outcomes as errors on the next turn.
@@ -587,6 +599,20 @@ fn write_snapshot_with_context(
     end: usize,
     settled: &[storage::HostInputTransition],
     lane: Option<(&crate::lane_delivery::outbox::DeliveryClaim, i64)>,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    write_snapshot_gated(state, context, terminal_phase, end, settled, lane, None)
+}
+
+/// [`write_snapshot_with_context`] whose writer asks `gate` right before the last durable
+/// step. A refusal leaves the stored snapshot untouched.
+fn write_snapshot_gated(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    terminal_phase: &str,
+    end: usize,
+    settled: &[storage::HostInputTransition],
+    lane: Option<(&crate::lane_delivery::outbox::DeliveryClaim, i64)>,
+    gate: Option<Arc<dyn storage::thread_index::SnapshotCommitGate>>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     context
         .responses_replay
@@ -849,10 +875,17 @@ fn write_snapshot_with_context(
         .ok_or(SnapshotError::RevisionUnknown)?;
         (saved, Vec::new())
     } else {
-        store
-            .handle
-            .save_snapshot_bundle_with_host_inputs(&write, &host_write)
-            .map_err(provenance::storage_error)?
+        match gate {
+            Some(gate) => {
+                store
+                    .handle
+                    .save_snapshot_bundle_with_host_inputs_gated(&write, &host_write, gate)
+            }
+            None => store
+                .handle
+                .save_snapshot_bundle_with_host_inputs(&write, &host_write),
+        }
+        .map_err(provenance::storage_error)?
     };
     // The transaction that committed our revision also computed the receipt
     // from the redacted bytes it wrote; a concurrent replacement would have

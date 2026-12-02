@@ -1,6 +1,7 @@
 pub(crate) mod cut;
 pub(crate) mod diagnostics;
 pub(crate) mod estimator;
+pub(crate) mod idle;
 pub(crate) mod policy;
 pub(crate) mod progress;
 pub(crate) mod summary;
@@ -67,12 +68,14 @@ pub(crate) enum CompactionError {
     SummarizeFailed(String),
     #[error("cannot prepare durable context boundary: {0}")]
     PrepareFailed(String),
+    #[error("idle compaction was cancelled before it committed")]
+    Interrupted,
 }
 
 /// Speed and Daybreak of the next request's member. The identity string of
 /// [`selected_model`] carries neither, so a summary or compaction sent to that member asks
 /// for them: the switch destination first, then an interactive override, then the pin.
-fn selected_attributes(
+pub(crate) fn selected_attributes(
     state: &LoopState,
     member: Option<&routing::MemberKey>,
 ) -> config::ModelAttributes {
@@ -131,6 +134,31 @@ pub(crate) async fn compact_now(
     state: &mut LoopState,
     reason: CompactionReason,
 ) -> Result<CompactionOutcome, CompactionError> {
+    compact_now_with(state, reason, None).await
+}
+
+/// The idle compaction of a conversation waiting for input: the frozen request to
+/// summarize from, and the fence an input uses to win against it.
+pub(crate) struct IdleRun<'a> {
+    pub(crate) snapshot: &'a crate::btw::BtwSnapshot,
+    pub(crate) fence: std::sync::Arc<crate::idle_compaction::IdleFence>,
+}
+
+/// Compacts while the run waits for input. An input cancels the fence and the work is
+/// dropped, up to the moment the commit takes the fence; the previous state is restored.
+pub(crate) async fn compact_idle(
+    state: &mut LoopState,
+    reason: CompactionReason,
+    idle: IdleRun<'_>,
+) -> Result<CompactionOutcome, CompactionError> {
+    compact_now_with(state, reason, Some(idle)).await
+}
+
+async fn compact_now_with(
+    state: &mut LoopState,
+    reason: CompactionReason,
+    idle: Option<IdleRun<'_>>,
+) -> Result<CompactionOutcome, CompactionError> {
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
     let mut candidate = state.context.clone();
@@ -138,10 +166,21 @@ pub(crate) async fn compact_now(
     let mut events = Vec::new();
     let mut cancel = state.channels.cancel_rx.clone();
     cancel.borrow_and_update();
+    let (snapshot, fence) = match idle {
+        Some(IdleRun { snapshot, fence }) => (Some(snapshot), Some(fence)),
+        None => (None, None),
+    };
+    let abort = async {
+        match &fence {
+            Some(fence) => fence.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
     let result = tokio::select! {
         biased;
         _ = preparation_interrupted(&mut cancel) => Err(CompactionError::PrepareFailed("context preparation interrupted".into())),
-        result = compact_candidate(state, &mut candidate, reason, None, &mut events, &mut operation) => result,
+        () = abort => Err(CompactionError::Interrupted),
+        result = compact_candidate(state, &mut candidate, reason, None, snapshot, &mut events, &mut operation) => result,
     };
     state.compaction.in_flight = false;
     state
@@ -151,12 +190,20 @@ pub(crate) async fn compact_now(
     let result = match result {
         Ok(result) => result,
         Err(error) => {
-            if state.interrupted().is_some() || matches!(error, CompactionError::PrepareFailed(_)) {
+            if state.interrupted().is_some()
+                || matches!(
+                    error,
+                    CompactionError::PrepareFailed(_) | CompactionError::Interrupted
+                )
+            {
                 state.compaction = previous_compaction;
             }
-            if error == CompactionError::NothingToCompact {
+            if error == CompactionError::NothingToCompact
+                && !matches!(reason, CompactionReason::Idle { .. })
+            {
                 // Automatic compaction is retried at every boundary while the context
                 // stays above the threshold; report it once until a compaction commits.
+                // An idle attempt is opportunistic and stays silent.
                 if reason != CompactionReason::Automatic {
                     diagnostics::emit_nothing_to_compact(state, reason);
                 } else if !state.compaction.nothing_to_compact_reported {
@@ -167,7 +214,7 @@ pub(crate) async fn compact_now(
             return Err(error);
         }
     };
-    if let Err(error) = install_prepared_context(state, candidate, true) {
+    if let Err(error) = install_prepared_context_with(state, candidate, true, fence.as_ref()) {
         state.compaction = previous_compaction;
         return Err(error);
     }
@@ -182,6 +229,7 @@ pub(crate) async fn compact_candidate(
     context: &mut crate::AgentContext,
     reason: CompactionReason,
     selected: Option<&str>,
+    idle: Option<&crate::btw::BtwSnapshot>,
     events: &mut Vec<Event>,
     operation: &mut progress::Operation,
 ) -> Result<CompactionOutcome, CompactionError> {
@@ -230,7 +278,17 @@ pub(crate) async fn compact_candidate(
 
     // Only model-switch checkpoints replace raw history for future compaction.
     // Ordinary checkpoints keep their existing cut and summary input byte-for-byte.
-    let indexed = context.compaction_view();
+    // An idle compaction instead cuts the history the model was actually sent: the
+    // raw text an ordinary checkpoint hides is neither summarized nor resent.
+    let idle_compaction = matches!(reason, CompactionReason::Idle { .. });
+    let indexed = if idle_compaction {
+        if !idle::checkpoints_are_ordinary_text(context) {
+            return Err(CompactionError::NothingToCompact);
+        }
+        context.visible_indexed()
+    } else {
+        context.compaction_view()
+    };
     let compaction_messages: Vec<_> = indexed.iter().map(|(_, message)| message.clone()).collect();
     let protected_prefix = usize::from(
         compaction_messages
@@ -284,6 +342,8 @@ pub(crate) async fn compact_candidate(
         .filter(|message| message.role != Role::System)
         .cloned()
         .collect();
+    let idle_instruction = (idle_compaction && plan.end < compaction_messages.len())
+        .then(|| idle::instruction(&compaction_messages, plan.end));
     let mapped_start = indexed[plan.start].0;
     let mapped_end = indexed
         .get(plan.end)
@@ -295,7 +355,7 @@ pub(crate) async fn compact_candidate(
         .is_some_and(|checkpoint| checkpoint.protects_history);
     if let Some(checkpoint) = context
         .latest_checkpoint()
-        .filter(|checkpoint| checkpoint.protects_history)
+        .filter(|checkpoint| checkpoint.protects_history || idle_compaction)
     {
         plan.start = plan.start.min(checkpoint.range.0);
         plan.end = plan.end.max(checkpoint.range.1);
@@ -305,7 +365,11 @@ pub(crate) async fn compact_candidate(
 
     // 予算は要約「試行」で消費する (要約失敗のまま同一応答内で compact を
     // 連呼される増幅を stop するため、成功時のみの counting では不十分)。
-    state.compaction.compaction_count = state.compaction.compaction_count.saturating_add(1);
+    // An idle attempt is opportunistic: it must not use up the budget that the
+    // window-limit compaction of the same run needs later.
+    if !idle_compaction {
+        state.compaction.compaction_count = state.compaction.compaction_count.saturating_add(1);
+    }
     state.compaction.in_flight = true;
     state.channels.compaction_busy.store(true, Ordering::SeqCst);
     let model_preference = selected
@@ -339,17 +403,23 @@ pub(crate) async fn compact_candidate(
         model_preference: model_preference.clone(),
         purpose: event_bus::RequestPurpose::Compaction,
     };
-    let official = state
-        .shared
-        .model
-        .compact_context(
-            &invocation,
-            state.run_role(),
-            &compacted,
-            &instructions,
-            &state.tool_specs,
-        )
-        .await;
+    let official = if idle_compaction {
+        // The provider-side compaction would send the cut alone and an opaque result
+        // cannot replace a partial range, so an idle compaction always writes text.
+        Ok(None)
+    } else {
+        state
+            .shared
+            .model
+            .compact_context(
+                &invocation,
+                state.run_role(),
+                &compacted,
+                &instructions,
+                &state.tool_specs,
+            )
+            .await
+    };
     let official = match official {
         Ok(result) => result,
         Err(error) => {
@@ -383,6 +453,44 @@ pub(crate) async fn compact_candidate(
                 )
             }),
         )
+    } else if idle_compaction {
+        let input = SummaryInput {
+            goal,
+            compacted: &compacted,
+        };
+        if settings.summarizer == SummarizerKindSel::Structural {
+            operation.path(event_bus::CompactionMode::Structural);
+            (
+                structural_summary(&input, None, settings.max_summary_bytes).await,
+                None,
+            )
+        } else {
+            let (Some(snapshot), Some(instruction)) = (idle, idle_instruction) else {
+                state.compaction.in_flight = false;
+                state
+                    .channels
+                    .compaction_busy
+                    .store(false, Ordering::SeqCst);
+                return Err(CompactionError::PrepareFailed(
+                    "idle compaction has no settled request to summarize from".into(),
+                ));
+            };
+            match idle::summarize(state, snapshot, instruction, operation).await {
+                (Ok(summary), usage) => (Ok(summary), usage),
+                (Err(error), usage) => {
+                    operation.path(event_bus::CompactionMode::Structural);
+                    failure_diagnostic(
+                        state,
+                        reason,
+                        &format!("idle summary failed; using the structural summary: {error}"),
+                    );
+                    (
+                        structural_summary(&input, None, settings.max_summary_bytes).await,
+                        usage,
+                    )
+                }
+            }
+        }
     } else {
         match context.text_compaction_view() {
             Ok(view) => {
@@ -510,7 +618,12 @@ pub(crate) async fn compact_candidate(
         operation_id: operation.id.clone(),
         run_id: state.caller_run_id().to_string(),
         reason,
-        threshold: settings.threshold,
+        threshold: match reason {
+            CompactionReason::Idle {
+                threshold_percent, ..
+            } => f64::from(threshold_percent) / 100.0,
+            _ => settings.threshold,
+        },
         context_window_tokens: window,
         window_source,
         estimated_tokens_before: estimated_before,
@@ -747,6 +860,7 @@ async fn prepare_candidate(
                 &mut candidate,
                 CompactionReason::ModelSwitch,
                 Some(selected),
+                None,
                 &mut events,
                 &mut fit_operation,
             )
@@ -985,10 +1099,25 @@ fn install_prepared_context(
     prepared: crate::AgentContext,
     replaced_history: bool,
 ) -> Result<(), CompactionError> {
+    install_prepared_context_with(state, prepared, replaced_history, None)
+}
+
+/// [`install_prepared_context`] for an idle compaction when `fence` is given: the commit
+/// takes the fence right before its last durable step (the writer's COMMIT, or the swap
+/// of the live context without a store), and an input that took it first wins.
+fn install_prepared_context_with(
+    state: &mut LoopState,
+    prepared: crate::AgentContext,
+    replaced_history: bool,
+    fence: Option<&std::sync::Arc<crate::idle_compaction::IdleFence>>,
+) -> Result<(), CompactionError> {
     if state.interrupted().is_some() {
         return Err(CompactionError::PrepareFailed(
             "context preparation interrupted".into(),
         ));
+    }
+    if fence.is_some_and(|fence| fence.is_cancelled()) {
+        return Err(CompactionError::Interrupted);
     }
     let old_directories = state.told_directories.clone();
     let old_instructions = state.allowed_instructions.clone();
@@ -1004,13 +1133,31 @@ fn install_prepared_context(
         state.project_rule_injections.forget_history();
     }
     state.boundary_pending = true;
-    if let Err(error) = crate::restore::persist_prepared_context(state, &prepared) {
+    let persisted = match fence {
+        Some(fence) => {
+            crate::restore::persist_prepared_context_gated(state, &prepared, fence.clone())
+        }
+        None => crate::restore::persist_prepared_context(state, &prepared),
+    };
+    let failure = match persisted {
+        Err(error) => Some(if fence.is_some_and(|fence| fence.is_cancelled()) {
+            CompactionError::Interrupted
+        } else {
+            CompactionError::PrepareFailed(error.to_string())
+        }),
+        // Without a store nothing reached the writer, so the fence is taken here.
+        Ok(_) if fence.is_some_and(|fence| !fence.begin_commit()) => {
+            Some(CompactionError::Interrupted)
+        }
+        Ok(_) => None,
+    };
+    if let Some(failure) = failure {
         state.told_directories = old_directories;
         state.allowed_instructions = old_instructions;
         state.project_rule_injections = old_rule_injections;
         state.boundary_pending = old_pending;
         state.input_selection_transition = old_transition;
-        return Err(CompactionError::PrepareFailed(error.to_string()));
+        return Err(failure);
     }
     state.context = prepared;
     Ok(())

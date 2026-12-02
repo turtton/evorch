@@ -251,6 +251,9 @@ pub(crate) fn into_storage_error(error: SnapshotApiError) -> StorageError {
         SnapshotApiError::InvalidProvenance(error) => {
             StorageError::Serialization(format!("invalid snapshot provenance: {error}"))
         }
+        SnapshotApiError::CommitDeclined => {
+            StorageError::Serialization("snapshot commit was declined".into())
+        }
     }
 }
 

@@ -84,8 +84,23 @@ fn snapshot_transaction<T>(
     state: &WriterState,
     operation: impl FnOnce(&Connection) -> Result<T, crate::thread_index::SnapshotApiError>,
 ) -> Result<T, crate::thread_index::SnapshotApiError> {
+    snapshot_transaction_gated(state, None, operation)
+}
+
+/// [`snapshot_transaction`] that asks `gate` after everything is staged and right before
+/// COMMIT. A refusal drops the transaction, which rolls it back.
+fn snapshot_transaction_gated<T>(
+    state: &WriterState,
+    gate: Option<&dyn crate::thread_index::SnapshotCommitGate>,
+    operation: impl FnOnce(&Connection) -> Result<T, crate::thread_index::SnapshotApiError>,
+) -> Result<T, crate::thread_index::SnapshotApiError> {
     let transaction = immediate_transaction(&state.conn)?;
     let value = operation(&transaction)?;
+    if let Some(gate) = gate
+        && !gate.permit_commit()
+    {
+        return Err(crate::thread_index::SnapshotApiError::CommitDeclined);
+    }
     transaction.commit()?;
     Ok(value)
 }
@@ -412,6 +427,7 @@ pub(super) fn run_writer_with_index(
                 reference_id,
                 host_inputs,
                 recovery_fence,
+                commit_gate,
                 reply,
             )) => {
                 let full = recovery_fence.is_some();
@@ -424,7 +440,7 @@ pub(super) fn run_writer_with_index(
                     if full {
                         state.conn.pragma_update(None, "synchronous", "FULL")?;
                     }
-                    snapshot_transaction(&state, |conn| {
+                    snapshot_transaction_gated(&state, commit_gate.as_deref(), |conn| {
                         use crate::thread_index::SnapshotTransaction as _;
                         if let Some(fence) = &recovery_fence
                             && let Some(archive) = &fence.archived_waiting

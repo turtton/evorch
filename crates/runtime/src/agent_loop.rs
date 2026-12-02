@@ -16,6 +16,7 @@ mod host_inputs;
 mod identical_calls;
 #[cfg(test)]
 mod idle_adoption_tests;
+mod idle_compaction;
 mod mcp_setup;
 mod messages;
 mod observability;
@@ -201,6 +202,8 @@ pub(crate) struct LoopState {
     /// Bridge inbox consumption to published execution, including unwinding.
     input_adoptions: Vec<crate::runtime::user_inbox::InputAdoption>,
     wake_adoption: Option<crate::runtime::user_inbox::InputAdoption>,
+    /// The request whose answer ended the last turn, until anything changes the context.
+    idle_settled: Option<idle_compaction::Settled>,
     /// One harness episode per execution incarnation, never per model report.
     lane_failure_episode: String,
     pub(crate) thread_id: Option<String>,
@@ -330,6 +333,7 @@ impl LoopState {
             consumed_intent_inputs: Vec::new(),
             input_adoptions: Vec::new(),
             wake_adoption: None,
+            idle_settled: None,
             lane_failure_episode: providers::RequestTurnContext::unattributed(false).prompt_id,
             thread_id: None,
             file_touch: None,
@@ -1910,12 +1914,14 @@ impl LoopState {
                     _ => None,
                 })
                 .collect::<String>();
-            if !has_tool_uses
+            let settled_generation = if !has_tool_uses
                 && finish_reason == FinishReason::Stop
                 && let Some(btw) = &invocation.btw
             {
-                btw.settle(response.message.clone());
-            }
+                btw.settle(response.message.clone())
+            } else {
+                None
+            };
             // Execution keeps the original arguments extracted above. Only the new
             // history entry gets a valid replay envelope; {} never authorizes a call.
             let mut saved_message = response.message;
@@ -1923,6 +1929,11 @@ impl LoopState {
                 block.normalize_tool_input_for_replay();
             }
             self.context.push_assistant(saved_message);
+            self.idle_settled = settled_generation.map(|generation| idle_compaction::Settled {
+                generation,
+                raw_len: self.context.messages.len(),
+                checkpoints: self.context.checkpoints().len(),
+            });
             self.completed_turn_end = (!has_tool_uses && finish_reason == FinishReason::Stop)
                 .then_some(self.context.messages.len());
             if self.completed_turn_end.is_some()
@@ -2213,6 +2224,7 @@ impl LoopState {
             (InputWait::Turn, true) => WaitingCause::TurnCompleted,
             (InputWait::Turn, false) => WaitingCause::InputBoundary,
         };
+        let turn_completed_wait = cause == WaitingCause::TurnCompleted;
         if self
             .transition_with_turn(AgentRunPhase::Waiting, None, Some(cause), completed_turn)
             .is_err()
@@ -2231,6 +2243,14 @@ impl LoopState {
                 }));
         }
         let mut quiesce = runtime.shared.quiesce.subscribe();
+        // Only a completed turn has a prompt cache worth keeping warm.
+        let mut idle = if turn_completed_wait {
+            let idle = self.begin_idle_wait();
+            runtime.shared.idle_compaction.note_decision();
+            idle
+        } else {
+            None
+        };
         loop {
             if !self
                 .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
@@ -2240,9 +2260,28 @@ impl LoopState {
             }
             use wake_adoption::InputWake;
             match self
-                .next_input_wake(&mut quiesce, &mut deliveries, &mut answers)
+                .next_input_wake_with_idle(&mut quiesce, &mut deliveries, &mut answers, &mut idle)
                 .await
             {
+                InputWake::Idle(event) => {
+                    if let Some(wait) = idle.as_mut() {
+                        match event {
+                            idle_compaction::IdleEvent::Due => {
+                                self.idle_due(wait, &quiesce, &deliveries, &answers).await;
+                                runtime.shared.idle_compaction.note_decision();
+                            }
+                            idle_compaction::IdleEvent::Settings => {
+                                self.idle_evaluate(wait);
+                                runtime.shared.idle_compaction.note_decision();
+                            }
+                            idle_compaction::IdleEvent::Archive => {
+                                self.idle_archive_changed(wait);
+                                runtime.shared.idle_compaction.note_decision();
+                            }
+                        }
+                    }
+                    continue;
+                }
                 InputWake::Quiesce => {
                     continue;
                 }
