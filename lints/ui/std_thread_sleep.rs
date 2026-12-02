@@ -152,3 +152,11 @@ mod wide {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
+
+#[expect(evorch_std_thread_sleep, reason = "a module-wide expect lets every later site through")]
+mod wide_expect {
+    #[test]
+    fn in_expecting_module() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}

@@ -2,8 +2,8 @@
 //!
 //! `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on
 //! the item or statement is the one way to except a site. A bare `allow`, an
-//! `expect` without a reason, a blank reason, and an `allow` on a whole module
-//! or crate all leave the site reported, as `evorch_unjustified_suppression`.
+//! `expect` without a reason, a blank reason, and an `allow` or `expect` on a whole
+//! module or crate all leave the site reported, as `evorch_unjustified_suppression`.
 
 use clippy_utils::diagnostics::span_lint_hir_and_then;
 use rustc_hir::HirId;
@@ -66,9 +66,9 @@ pub fn verdict(cx: &LateContext<'_>, lint: &'static Lint, hir_id: HirId) -> (Ver
     if reason.is_none_or(|reason| reason.as_str().trim().is_empty()) {
         return (Verdict::Unjustified("the exception has no reason"), Some(span));
     }
-    if spec.is_allow() && is_wide(cx, lint, hir_id) {
+    if is_wide(cx, lint, hir_id) {
         return (
-            Verdict::Unjustified("the allow covers a whole module or crate; put it on the item or statement"),
+            Verdict::Unjustified("the exception covers a whole module or crate; put it on the item or statement"),
             Some(span),
         );
     }
@@ -81,7 +81,7 @@ fn is_wide(cx: &LateContext<'_>, lint: &'static Lint, hir_id: HirId) -> bool {
     let module = cx.tcx.parent_module(hir_id);
     let module_id = cx.tcx.local_def_id_to_hir_id(module.to_local_def_id());
     let at_module = cx.tcx.lint_level_spec_at_node(lint, module_id);
-    at_module.is_allow() && matches!(at_module.src, LintLevelSource::Node { .. })
+    (at_module.is_allow() || at_module.is_expect()) && matches!(at_module.src, LintLevelSource::Node { .. })
 }
 
 /// Reports `evorch_unjustified_suppression` at the site, naming the attribute.

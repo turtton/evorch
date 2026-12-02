@@ -1,22 +1,20 @@
 use crate::{site, suppression};
-use clippy_utils::{
-    diagnostics::span_lint_hir_and_then,
-    is_in_cfg_test, is_in_test_function,
-    paths::PathNS,
-    res::MaybeQPath,
-};
-use rustc_hir::{Expr, ExprKind, def_id::DefId};
+use clippy_utils::{diagnostics::span_lint_hir_and_then, is_in_test_function, paths::PathNS, res::MaybeQPath};
+use rustc_hir::{Expr, ExprKind, HirId, attrs::CfgEntry, def_id::DefId, find_attr};
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_session::{declare_lint, impl_lint_pass};
-use rustc_span::Symbol;
+use rustc_middle::ty::TyCtxt;
+use rustc_span::{Symbol, sym};
 
 declare_lint! {
     /// ### What it does
     ///
     /// Reports a call of `std::thread::sleep` in test code: a `#[test]`
-    /// function, anything in a `#[cfg(test)]` item, and every function of an
-    /// integration test target (`tests/*.rs`). Product code that a `--test`
-    /// build compiles again is not test code.
+    /// function, anything in an item that only exists in a test build
+    /// (`#[cfg(test)]`, `#[cfg(all(test, ...))]`), and every function of an
+    /// integration test target (`[[test]]` of Cargo, whatever its path and
+    /// harness). Product code that a `--test` build compiles again is not test
+    /// code.
     ///
     /// ### Why is this bad?
     ///
@@ -101,30 +99,38 @@ impl StdThreadSleep {
 
 /// Whether `expr` is test code (see the lint's documentation).
 fn in_test_code(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
-    is_in_test_function(cx.tcx, expr.hir_id) || is_in_cfg_test(cx.tcx, expr.hir_id) || is_integration_target(cx)
+    is_in_test_function(cx.tcx, expr.hir_id) || is_in_test_only_item(cx.tcx, expr.hir_id) || is_integration_test_target()
 }
 
-/// An integration test target is the crate `cargo` builds from `tests/*.rs`
-/// with `--test`: every function of it is test code, helpers included.
-fn is_integration_target(cx: &LateContext<'_>) -> bool {
-    use rustc_span::FileName;
-    use std::path::Component;
-    if !cx.tcx.sess.is_test_crate() {
-        return false;
+/// An integration test target (`[[test]]` of Cargo, which `tests/*.rs` is by
+/// default): every function of it is test code, helpers included.
+///
+/// rustc does not know the Cargo target, and neither the path (`[[test]]` may
+/// point into `src/`) nor `--test` (a target with `harness = false` is built as
+/// a binary) tells: Cargo sets `CARGO_TARGET_TMPDIR` for exactly the units of
+/// the `test` and `bench` target kinds, and not for the unit-test build of a
+/// library or binary, so a product function that `--test` compiles again stays
+/// product code. (A `bench` target is treated like an integration test.)
+fn is_integration_test_target() -> bool {
+    std::env::var_os("CARGO_TARGET_TMPDIR").is_some()
+}
+
+/// Whether `id` or one of its parents carries a `cfg` that holds only in a
+/// test build.
+fn is_in_test_only_item(tcx: TyCtxt<'_>, id: HirId) -> bool {
+    std::iter::once(id)
+        .chain(tcx.hir_parent_id_iter(id))
+        .any(|node| find_attr!(tcx, node, CfgTrace(cfgs) => cfgs).is_some_and(|cfgs| cfgs.iter().any(|(cfg, _)| requires_test(cfg))))
+}
+
+/// Whether the predicate cannot hold unless `test` is set: `test`, `all(..)`
+/// with such an operand, `any(..)` of which every operand is such. A product
+/// build also compiles `any(test, unix)`, and `not(test)` is its opposite.
+fn requires_test(cfg: &CfgEntry) -> bool {
+    match cfg {
+        CfgEntry::NameValue { name, value: None, .. } => *name == sym::test,
+        CfgEntry::All(operands, _) => operands.iter().any(requires_test),
+        CfgEntry::Any(operands, _) => !operands.is_empty() && operands.iter().all(requires_test),
+        _ => false,
     }
-    let crate_span = cx.tcx.hir_span(rustc_hir::CRATE_HIR_ID);
-    let FileName::Real(real) = cx.tcx.sess.source_map().span_to_filename(crate_span) else {
-        return false;
-    };
-    let Some(root) = real.local_path().map(std::path::Path::to_path_buf) else {
-        return false;
-    };
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR");
-    let relative = manifest_dir
-        .as_deref()
-        .and_then(|dir| root.strip_prefix(dir).ok())
-        .unwrap_or(&root);
-    relative
-        .components()
-        .any(|component| matches!(component, Component::Normal(name) if name == "tests"))
 }

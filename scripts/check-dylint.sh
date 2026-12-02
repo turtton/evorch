@@ -43,7 +43,15 @@ host=$("$EVORCH_DYLINT_TOOLCHAIN_DIR/bin/rustc" -vV | sed -n 's/^host: //p')
 TC="$channel-$host"
 pin_key="$(basename "$EVORCH_DYLINT_TOOLCHAIN_DIR" | cut -c1-12)-dylint$DYLINT_VERSION"
 H="${EVORCH_DYLINT_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/evorch-dylint}/$pin_key"
-OUT="$H/out"
+# What one run writes (JSON, stderr, target list, timings, UI temp files) lives in a
+# directory of its own, so runs in parallel (two worktrees, one pin) never read or
+# truncate each other's. Only the bootstrap assets under $H are shared, and those
+# are built under a lock.
+mkdir -p "$H/runs"
+find "$H/runs" -mindepth 1 -maxdepth 1 -name 'run.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+OUT=$(mktemp -d "$H/runs/run.XXXXXX")
+holding=0
+trap 'if [[ "$holding" == 1 ]]; then rm -rf "$H/bootstrap.lock"; fi; if [[ "${EVORCH_DYLINT_KEEP_OUT:-0}" != 1 ]]; then rm -rf "$OUT"; fi' EXIT
 
 # The rustup proxies of the dev shell, a rustup home that holds the one
 # toolchain, and no download: a missing toolchain is an error, never a
@@ -54,7 +62,7 @@ export PATH="$H/prefix/bin:$PATH"
 export RUSTC_WRAPPER=
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WORKSPACE_WRAPPER CARGO RUSTC RUSTDOC CARGO_BUILD_TARGET_DIR DYLINT_RUSTFLAGS DYLINT_LIBRARY_PATH
 
-mkdir -p "$H/rustup/toolchains" "$H/cargo" "$H/prefix" "$H/drivers" "$OUT"
+mkdir -p "$H/rustup/toolchains" "$H/cargo" "$H/prefix" "$H/drivers"
 ln -sfn "$EVORCH_DYLINT_TOOLCHAIN_DIR" "$H/rustup/toolchains/$TC"
 
 timings="$OUT/timings.tsv"
@@ -126,13 +134,32 @@ check_clippy_symbols() {
   [[ "$sym_pin" == "$sym_chosen" ]] || die "clippy_utils::sym of the lint pin differs from the one the driver is built with: update the rev in lints/Cargo.toml (docs/dylint.md, \"Updating the pin\")"
 }
 
+# The bootstrap assets (cargo-dylint, the rust-clippy clone, the driver) are shared by every
+# run with this pin, so building them is exclusive. A directory is the lock (portable; `flock`
+# is not on every system); it names its owner, and a lock whose owner is gone is taken over.
+lock_dir="$H/bootstrap.lock"
+try_lock() {
+  if mkdir "$lock_dir" 2>/dev/null; then echo $$ > "$lock_dir/pid"; return 0; fi
+  local owner
+  owner=$(cat "$lock_dir/pid" 2>/dev/null || true)
+  if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then
+    rm -rf "$lock_dir"
+    mkdir "$lock_dir" 2>/dev/null && { echo $$ > "$lock_dir/pid"; return 0; }
+  fi
+  return 1
+}
+lock() {
+  until try_lock; do sleep 2; done
+}
+unlock() { rm -rf "$lock_dir"; }
+
 cargo_dylint_installed() {
   [[ -x "$H/prefix/bin/cargo-dylint" && -x "$H/prefix/bin/dylint-link" && -f "$H/prefix/.crates.toml" ]] \
     && grep -q "\"cargo-dylint $DYLINT_VERSION " "$H/prefix/.crates.toml" \
     && grep -q "\"dylint-link $DYLINT_VERSION " "$H/prefix/.crates.toml"
 }
 
-cmd_bootstrap() {
+bootstrap_locked() {
   identity root "$root"
   identity lints "$root/lints"
   echo "[identity:rustup] lints/: $(cd lints && env -u RUSTUP_TOOLCHAIN rustup show active-toolchain | head -1)"
@@ -146,11 +173,26 @@ cmd_bootstrap() {
   local driver="$H/drivers/$TC/dylint-driver"
   [[ -x "$driver" ]] || die "no driver for $TC under $H/drivers"
   echo "[driver] $driver sha256=$(sha256sum "$driver" | cut -c1-16) size=$(stat -c %s "$driver")"
+  touch "$H/bootstrap.ok"
 }
 
+cmd_bootstrap() {
+  local status=0
+  lock
+  holding=1
+  bootstrap_locked || status=$?
+  holding=0
+  unlock
+  return "$status"
+}
+
+# What a run needs: the shared assets exist (built by whoever got there first).
+ensure_bootstrapped() { [[ -f "$H/bootstrap.ok" ]] || cmd_bootstrap; }
+
 cmd_ui() {
-  local bless=0 tmp="$H/tmp-ui" status=0 f rel
+  local bless=0 tmp="$OUT/tmp-ui" status=0 f rel
   [[ "${1:-}" == --bless ]] && bless=1
+  ensure_bootstrapped
   identity lints "$root/lints"
   rm -rf "$tmp"
   mkdir -p "$tmp"
@@ -168,7 +210,7 @@ cmd_ui() {
 }
 
 cmd_baseline_test() {
-  stage baseline-tests scripts/tests/test_dylint_baseline.sh
+  stage baseline-tests bash -c "scripts/tests/test_dylint_baseline.sh && scripts/tests/test_check_dylint_runs.sh"
 }
 
 # The passes mirror the stable Clippy job of CI (default workspace, the handoff fixtures,
@@ -187,7 +229,7 @@ run_check() { # <json out> [-p PKG...]
   : > "$json"
   : > "$OUT/dylint.stderr"
   identity root "$root"
-  grep -qx evorch_lints "$OUT/dylint-list.txt" 2>/dev/null || cmd_bootstrap
+  ensure_bootstrapped
   if [[ $# -gt 0 ]]; then
     stage "check ${*}" bash -c "cargo dylint --path lints $* -- --locked --all-targets --message-format=json >> '$json' 2>> '$OUT/dylint.stderr'" || status=$?
   else
@@ -206,8 +248,11 @@ run_check() { # <json out> [-p PKG...]
 }
 
 workspace_targets() { # <out file>: every target of every member that --all-targets must check
+  # Package, name, kind and source file: a lib and an integration test of the same name,
+  # or two tests of one name, are different targets, and one reported does not stand for the other.
   cargo metadata --no-deps --locked --format-version 1 \
-    | jq -r '.packages[] | .id as $id | .targets[] | select((.kind | index("custom-build")) | not) | [$id, .name] | @tsv' > "$1"
+    | jq -r --arg root "$root/" '.packages[] | .id as $id | .targets[] | select((.kind | index("custom-build")) | not)
+        | [$id, .name, (.kind | join(",")), (.src_path | ltrimstr($root))] | @tsv' > "$1"
   [[ -s "$1" ]] || die "cargo metadata listed no targets"
 }
 
@@ -255,6 +300,15 @@ summary() {
   echo "  home: $H"
 }
 
+# Test hooks of scripts/tests/test_check_dylint_runs.sh: lock-probe try | hold READY RELEASE.
+lock_probe() {
+  case "${1:-}" in
+    try) if try_lock; then unlock; echo acquired; else echo busy; return 1; fi ;;
+    hold) lock; holding=1; echo held > "$2"; read -r _ < "$3"; holding=0; unlock ;;
+    *) die "lock-probe try | hold READY RELEASE" ;;
+  esac
+}
+
 cmds=("$@")
 [[ ${#cmds[@]} -gt 0 ]] || cmds=(all)
 status=0
@@ -274,9 +328,11 @@ while [[ $i -lt ${#cmds[@]} ]]; do
     shrink-baseline) cmd_check --mode shrink || status=$? ;;
     bootstrap-baseline) cmd_check --mode bootstrap "${cmds[$i]:?bootstrap-baseline needs a lint name}" || status=$?; i=$((i + 1)) ;;
     all) cmd_bootstrap && cmd_ui && cmd_baseline_test && cmd_check || status=$? ;;
+    run-dir) echo "$OUT"; quiet=1 ;; # for scripts/tests/test_check_dylint_runs.sh
+    lock-probe) lock_probe "${cmds[@]:$i}" || status=$?; i=${#cmds[@]}; quiet=1 ;;
     *) die "unknown command: $c (see the top of this script)" ;;
   esac
   [[ "$status" -eq 0 ]] || break
 done
-summary
+[[ "${quiet:-0}" == 1 ]] || summary
 exit "$status"

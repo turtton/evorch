@@ -71,11 +71,11 @@ case "$finished" in
   *) echo "dylint-baseline: cargo reported a failed build" >&2; exit 1 ;;
 esac
 if [[ -n "$targets" ]]; then
-  jq -r 'select(.reason == "compiler-artifact") | [.package_id, .target.name] | @tsv' "$json" | LC_ALL=C sort -u > "$work/seen-targets"
+  jq -r --arg root "$root/" 'select(.reason == "compiler-artifact") | [.package_id, .target.name, (.target.kind | join(",")), (.target.src_path | ltrimstr($root))] | @tsv' "$json" | LC_ALL=C sort -u > "$work/seen-targets"
   grep -v '^$' "$targets" | LC_ALL=C sort -u > "$work/want-targets"
   missing=$(LC_ALL=C comm -13 "$work/seen-targets" "$work/want-targets")
   if [[ -n "$missing" ]]; then
-    echo "dylint-baseline: targets of the workspace the run never reported (not checked; <package id> <target>):" >&2
+    echo "dylint-baseline: targets of the workspace the run never reported (not checked; <package id> <name> <kind> <source file>):" >&2
     sed 's/^/  /' <<< "$missing" >&2
     exit 1
   fi

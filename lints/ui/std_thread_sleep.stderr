@@ -47,7 +47,7 @@ LL |         std::thread::sleep(ms(1));
    |
    = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
    = note: evorch-item: in_closure
-   = note: evorch-site: stmt: std::thread::sleep(ms(1))
+   = note: evorch-site: stmt: std::thread::sleep(ms(1)) [in closure]
 
 warning: `std::thread::sleep` in test code waits for a fixed time
   --> $DIR/std_thread_sleep.rs:54:5
@@ -149,7 +149,7 @@ LL | #[expect(evorch_std_thread_sleep)]
    |          ^^^^^^^^^^^^^^^^^^^^^^^
    = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
 
-error: an evorch lint is suppressed here, but the allow covers a whole module or crate; put it on the item or statement
+error: an evorch lint is suppressed here, but the exception covers a whole module or crate; put it on the item or statement
   --> $DIR/std_thread_sleep.rs:152:9
    |
 LL |         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -162,6 +162,19 @@ LL | #[allow(evorch_std_thread_sleep, reason = "a module-wide allow lets every l
    |         ^^^^^^^^^^^^^^^^^^^^^^^
    = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
 
+error: an evorch lint is suppressed here, but the exception covers a whole module or crate; put it on the item or statement
+  --> $DIR/std_thread_sleep.rs:160:9
+   |
+LL |         std::thread::sleep(std::time::Duration::from_millis(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+note: suppressed by this attribute
+  --> $DIR/std_thread_sleep.rs:156:10
+   |
+LL | #[expect(evorch_std_thread_sleep, reason = "a module-wide expect lets every later site through")]
+   |          ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
+
 warning: this lint expectation is unfulfilled
   --> $DIR/std_thread_sleep.rs:143:10
    |
@@ -170,5 +183,13 @@ LL | #[expect(evorch_std_thread_sleep)]
    |
    = note: `#[warn(unfulfilled_lint_expectations)]` on by default
 
-error: aborting due to 4 previous errors; 12 warnings emitted
+warning: this lint expectation is unfulfilled
+  --> $DIR/std_thread_sleep.rs:156:10
+   |
+LL | #[expect(evorch_std_thread_sleep, reason = "a module-wide expect lets every later site through")]
+   |          ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: a module-wide expect lets every later site through
+
+error: aborting due to 5 previous errors; 13 warnings emitted
 

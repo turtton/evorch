@@ -20,7 +20,7 @@ runs take seconds.
 |---|---|
 | `bootstrap` | links the pinned nightly into a private rustup, installs `cargo-dylint` and `dylint-link` 6.4.0, clones rust-clippy, builds the lint library and the driver, and verifies every identity |
 | `ui [--bless]` | the UI tests of `lints/ui/`: each fixture is compiled with the library loaded and its diagnostics must equal its `.stderr`. `--bless` rewrites the `.stderr` files after a deliberate change; review `git diff lints/ui` |
-| `baseline-test` | the tests of the baseline gate (`scripts/tests/test_dylint_baseline.sh`, no compiler) |
+| `baseline-test` | the tests of the baseline gate and of the sharing between runs (`scripts/tests/test_dylint_baseline.sh`, `test_check_dylint_runs.sh`; no compiler) |
 | `check [-p PKG]...` | the lints over the product workspace, then the baseline gate. With `-p` only new sites are checked (no coverage check, no list of gone entries) |
 | `shrink-baseline` | a full check, then deletes the baseline entries whose sites are gone |
 | `bootstrap-baseline LINT` | freezes the sites of a lint that is just introduced (see [Baseline](#baseline)) |
@@ -33,18 +33,24 @@ runs take seconds.
   with their handoff fixtures and `event-bus` with `otel-exporter` (the extra
   `cargo clippy` runs of the `lint` CI job); and `evorch-core` with
   `bootstrap-test-support` and `renderer-test-helper`, whose targets need them.
-  The gate then compares the targets cargo reported with `cargo metadata`: a
-  target that no pass checked (a new `required-features` target, say) fails the
-  run instead of being skipped. If one appears, add a pass to `passes` in
+  The gate then compares the targets cargo reported with `cargo metadata`, by
+  package, name, **kind and source file** (a library and an integration test of
+  one name are two targets): a target that no pass checked (a new
+  `required-features` target, say) fails the run instead of being skipped. If one appears, add a pass to `passes` in
   `scripts/check-dylint.sh`.
 - **Not checked**: doctests, other operating systems (`aarch64-apple-darwin`),
   code under a `cfg` or feature that no pass enables, `vendor/` and
   dependencies. "No violations" means none in this set.
 - **Test code**, for `evorch_std_thread_sleep`: a `#[test]` function (and what
-  it contains, closures and nested items included), anything under a
-  `#[cfg(test)]` item, and every function of an integration test target (a crate
-  built from a `tests/` path with `--test`, helpers no test calls included).
-  Product code that a `--test` build compiles again is **not** test code.
+  it contains, closures and nested items included); anything under an item
+  whose `cfg` holds only in a test build (`#[cfg(test)]`, `#[cfg(all(test,
+  unix))]`; `any(test, ...)` is not, since a product build compiles it too);
+  and every function of an integration test target of Cargo, helpers no test
+  calls included. That target is told by Cargo, not by a path or `--test`:
+  Cargo sets `CARGO_TARGET_TMPDIR` for the units of the `test` (and `bench`)
+  kinds only, so a `[[test]]` in `src/` and one with `harness = false` count and
+  the unit-test build of a library does not. Product code that a `--test` build
+  compiles again is **not** test code.
   Shared helper crates (`test-support`, ...) are product code to the lint: a
   `std::thread::sleep` there is not reported.
 
@@ -73,11 +79,15 @@ has a baseline, `lints/baselines/<lint>.tsv`, that freezes the existing sites:
 
 The key is what the lint itself reports as two notes of the diagnostic
 (`evorch-item:` the definition path of the owning item, `evorch-site:` the
-statement kind and the call's source, whitespace collapsed). It has no line
-number, no absolute path and no message text, so moving code down a file or
-rewording a message keeps a site the same site; a *different* call in the same
-file, a second copy of the same call in the same item, or the same call in a
-moved item is a **new** site and fails.
+statement kind and the call's source, whitespace collapsed, and the branches,
+match arms, loops and closures around it within the item, named by their
+condition, pattern or head: `... [in if ready: else]`). It has no line number,
+no absolute path and no message text, so moving code down a file or rewording
+a message keeps a site the same site; a *different* call in the same file, a
+second copy of the same call in the same item, the same call in a moved item,
+or the same call in **another branch, arm or loop** of its function is a **new**
+site and fails. (Adding code before a site does not change its structure; adding
+an `if` around it does, and that is a re-key.)
 
 - `scripts/dylint-baseline.sh compare` is the gate. It fails when the run did
   not finish (`build-finished` missing or not successful, a truncated message
@@ -128,7 +138,7 @@ a manifest change, so it takes the full Nix build. (No product manifest is
 touched until then, and the workspace's `unexpected_cfgs` is not relaxed.)
 
 `allow` and `expect` need a `reason`; a blank reason, a bare `allow`, an
-`expect` without reason, and an `allow` on a module or the crate are reported
+`expect` without reason, and an `allow` or an `expect` on a module or the crate are reported
 as `evorch_unjustified_suppression`. Whether the reason is good enough is the
 reviewer's judgement; the baseline is for what existed, an exception is for
 what was decided.
@@ -139,7 +149,7 @@ A nightly with `rustc-dev` must not leak into anything else. The design:
 
 | what | how |
 |---|---|
-| The compiler | `lints/rust-toolchain.toml` is the one place the nightly is named. `flake.nix` reads it with fenix (`fromToolchainFile`) and the SHA-256 of that day's `channel-rust-nightly.toml`, so the bytes are pinned. The root `rust-toolchain.toml` (1.99.0), the `default`/`upstream-cargo`/`cef` dev shells and the crane builds are untouched (their derivation paths are unchanged). |
+| The compiler | `lints/rust-toolchain.toml` is the one place the nightly is named. `flake.nix` reads it with fenix (`fromToolchainFile`) and the SHA-256 of that day's `channel-rust-nightly.toml`, so the bytes are pinned. The root `rust-toolchain.toml` (1.99.0), the `default`/`upstream-cargo`/`cef` dev shells and the dev shells and the dependency derivations (`evorch-deps`, `evorch-gui-cef-deps`) are untouched: their derivation paths are unchanged. The product and test derivations (`evorch`, `checks.tests`, ...) do change, because their source is the whole repository and now contains `scripts/`, `docs/` and `.github` files of this change; `lints/` is not in it. |
 | The shell | `devShells.dylint` is its own `mkShell`: no turtton/cargo fork, no sccache, no lefthook hook, no `mold`. `cargo` and `rustc` on its PATH are **rustup's proxies**, because cargo-dylint asks rustup. |
 | rustup | `RUSTUP_HOME` is private, holds one toolchain (a symlink to the fenix store path under the official name `nightly-2026-08-20-<host>`), `RUSTUP_AUTO_INSTALL=0`, and `RUSTUP_TOOLCHAIN` names it. Nothing is downloaded and a missing toolchain is an error, never another compiler. |
 | Cargo and caches | `CARGO_HOME`, the cargo-dylint prefix, `DYLINT_DRIVER_PATH`, the rust-clippy clone (`DYLINT_CLIPPY_REPO`) and `CARGO_TARGET_DIR` all live under `$EVORCH_DYLINT_HOME/<pin>` (default `~/.cache/evorch-dylint/<pin>`), where `<pin>` is the nix hash of the toolchain and the dylint version: a new pin starts a new directory and an old one is deleted by hand. Not the fork's `~/.cargo/targets`, not `target/`. |
@@ -185,8 +195,15 @@ driver 42 MiB, cargo-dylint 12 MiB; plus 1.8 GiB of nix store for the toolchain.
 A warm run still shows every site (cargo replays the diagnostics of an unchanged
 unit), so the baseline gate sees the same result cold and warm.
 
-Delete `~/.cache/evorch-dylint/<pin>` to start cold. Never run it during
-another dylint run.
+Delete `~/.cache/evorch-dylint/<pin>` to start cold, when no dylint run is
+active. Runs in parallel with one pin (two worktrees) are fine: each run writes
+its JSON, stderr, target list, timings and UI temp files into its own
+`<pin>/runs/run.XXXXXX/`, removed when it ends (`EVORCH_DYLINT_KEEP_OUT=1`
+keeps it; one older than a day is swept). Only the bootstrap assets (cargo-dylint, the
+rust-clippy clone, the driver) are shared, and building them takes the lock
+`<pin>/bootstrap.lock` (a directory naming its owner's pid; a lock whose owner
+is gone is taken over); cargo itself serialises the shared target and cargo
+home.
 
 ## Updating the pin
 
@@ -233,7 +250,7 @@ the older cache. The measured keys of the introduction are in the PR description
 | `lints/ui/`, `lints/tests/ui.rs` | UI fixtures and their expected `.stderr` (no baseline: they test the lints' own power) |
 | `lints/baselines/` | the baselines |
 | `scripts/check-dylint.sh` | the entry |
-| `scripts/dylint-baseline.sh`, `scripts/tests/test_dylint_baseline.sh` | the gate and its tests |
+| `scripts/dylint-baseline.sh`, `scripts/tests/test_dylint_baseline.sh`, `scripts/tests/test_check_dylint_runs.sh` | the gate and its tests; the tests of per-run directories and the bootstrap lock |
 | `flake.nix` | `dylintToolchain`, `devShells.dylint`, the `lints/` filter of the crane source |
 | `.github/workflows/ci.yml` | the `dylint` job |
 
@@ -244,6 +261,7 @@ the older cache. The measured keys of the introduction are in the PR description
   not isolated by `CARGO_HOME`.
 - Cargo `[env]` of the root `.cargo/config.toml` (`RUST_TEST_THREADS`) and
   `build.jobs = 4` apply to the nightly runs too.
+- A `bench` target is built like an integration test target (Cargo sets the same variable), so a `std::thread::sleep` in one is reported too; the workspace has none.
 - `evorch_std_thread_sleep` does not follow helper calls: a sleep in a shared
   `test-support` crate, or in a product function that only tests call, is not
   reported.

@@ -1,0 +1,33 @@
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_cfg.rs:13:9
+   |
+LL |         std::thread::sleep(std::time::Duration::from_millis(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: platform_helpers::wait
+   = note: evorch-site: stmt: std::thread::sleep(std::time::Duration::from_millis(1))
+   = note: `#[warn(evorch_std_thread_sleep)]` on by default
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_cfg.rs:19:5
+   |
+LL |     std::thread::sleep(Duration::from_millis(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: test_second
+   = note: evorch-site: stmt: std::thread::sleep(Duration::from_millis(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_cfg.rs:24:5
+   |
+LL |     std::thread::sleep(Duration::from_millis(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: nested_any
+   = note: evorch-site: stmt: std::thread::sleep(Duration::from_millis(1))
+
+warning: 3 warnings emitted
+

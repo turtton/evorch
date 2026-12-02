@@ -1,5 +1,5 @@
 warning: `std::thread::sleep` in test code waits for a fixed time
-  --> $DIR/integration_helper.rs:10:5
+  --> $DIR/integration_test_with_harness.rs:12:5
    |
 LL |     std::thread::sleep(Duration::from_millis(1));
    |     ^^^^^^^^^^^^^^^^^^
@@ -10,7 +10,7 @@ LL |     std::thread::sleep(Duration::from_millis(1));
    = note: `#[warn(evorch_std_thread_sleep)]` on by default
 
 warning: `std::thread::sleep` in test code waits for a fixed time
-  --> $DIR/integration_helper.rs:15:9
+  --> $DIR/integration_test_with_harness.rs:17:9
    |
 LL |         std::thread::sleep(std::time::Duration::from_millis(1));
    |         ^^^^^^^^^^^^^^^^^^
