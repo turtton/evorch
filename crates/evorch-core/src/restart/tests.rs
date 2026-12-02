@@ -12,6 +12,8 @@ mod preparing;
 #[cfg(target_os = "linux")]
 mod public_stop;
 mod shutdown;
+#[cfg(all(target_os = "linux", feature = "bootstrap-test-support"))]
+mod shutdown_deadline;
 use workbench_host::bootstrap::{BootstrapOptions, TestSeams};
 #[cfg(target_os = "linux")]
 #[path = "../../shared-test-support/checked_target.rs"]

@@ -13,18 +13,20 @@ use std::{
         atomic::{AtomicU8, Ordering},
     },
     thread::{self, JoinHandle, Thread},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
 mod state;
 mod sys;
 #[cfg(test)]
 pub(crate) mod test_clock;
-use state::{COMPLETED, DORMANT, Deadline, EXPIRED};
+use state::{COMPLETED, DORMANT, Deadline, EXPIRED, Kind, deadline_of, kind_of};
 
 const CAPTURE: u8 = 1;
 const SIGNAL: u8 = 2;
-const CAPTURE_READY: u8 = 4;
+/// The product's signal source is live: the watcher itself observes (without
+/// consuming) a pending signal, even while lifecycle is stuck.
+const MONITOR: u8 = 4;
 const HOOK: u8 = 1;
 const PUBLISHER: u8 = 2;
 const LIFECYCLE: u8 = 4;
@@ -44,6 +46,7 @@ impl Clock {
             Self::Test(now) => now.load(Ordering::Acquire),
         }
     }
+    /// The one value handed to both `poll` and `park_timeout`; -1 waits for a wake.
     fn timeout(&self, deadline: u64) -> i32 {
         #[cfg(test)]
         if matches!(self, Self::Test(_)) {
@@ -62,17 +65,21 @@ struct Shared {
     clock: Clock,
     wake: UnixStream,
     thread: OnceLock<Thread>,
+    /// Observation only: reports each wait the watcher is about to enter.
+    #[cfg(test)]
+    probe: Option<std::sync::mpsc::Sender<test_clock::WaitProbe>>,
 }
 impl Shared {
-    fn arm_if_eligible(&self, observations: u8) {
-        if observations & (CAPTURE | SIGNAL) == (CAPTURE | SIGNAL) {
-            self.deadline.arm(self.clock.now());
-        }
-    }
     fn signal(&self) {
         // One RMW modification order: the second event observes the first.
         let previous = self.observations.fetch_or(SIGNAL, Ordering::AcqRel);
-        self.arm_if_eligible(previous | SIGNAL);
+        let now = self.clock.now();
+        // Any real signal starts the ordinary budget; the capture that makes
+        // it a planned shutdown can only shorten it. A repeat never extends.
+        self.deadline.arm(now, Kind::Normal);
+        if previous & CAPTURE != 0 {
+            self.deadline.arm(now, Kind::Planned);
+        }
     }
     fn notify(&self) {
         // Both waits, including capture-free ordinary shutdown, are covered.
@@ -85,6 +92,18 @@ impl Shared {
             thread.unpark();
         }
     }
+    /// Test observation of the wait the watcher is about to enter. It neither
+    /// wakes the watcher nor moves a clock.
+    #[cfg(test)]
+    fn report(&self, inbox: bool, deadline: Option<(u64, Kind)>, timeout_ms: i32) {
+        if let Some(probe) = &self.probe {
+            let _ = probe.send(test_clock::WaitProbe {
+                inbox,
+                deadline,
+                timeout_ms,
+            });
+        }
+    }
 }
 
 /// Ephemeral observation, never authority to capture, return to Running or exec.
@@ -93,12 +112,33 @@ pub struct Observer(Arc<Shared>);
 impl Observer {
     pub(crate) fn capture_started(&self) {
         let previous = self.0.observations.fetch_or(CAPTURE, Ordering::AcqRel);
-        self.0.arm_if_eligible(previous | CAPTURE);
-        self.0
-            .observations
-            .fetch_or(CAPTURE_READY, Ordering::Release);
-        // No fd I/O in the capture publication critical section.
+        if previous & SIGNAL != 0 {
+            self.0.deadline.arm(self.0.clock.now(), Kind::Planned);
+        }
+        // No fd I/O in the capture publication critical section. A watcher
+        // that already saw the signal waits with park_timeout, so this unpark
+        // makes it pick up the shortened deadline.
         self.0.unpark();
+    }
+    /// The product's signal source is live. From now on the watcher observes a
+    /// pending signal itself, so the ordinary budget starts even when the
+    /// lifecycle task is blocked and never reads it. Idempotent.
+    ///
+    /// Cold start enables this at entry, so a signal during a long boot also
+    /// starts the clock: the budget left after the stop is accepted is then
+    /// shorter (the 45/75 s clean-stop budgets are unchanged).
+    pub fn watch_signals(&self) {
+        self.0.observations.fetch_or(MONITOR, Ordering::AcqRel);
+        self.0.notify();
+    }
+    /// The product has started tearing down. Starts the ordinary budget if no
+    /// earlier deadline exists; never extends one and never fabricates a
+    /// signal. Idempotent. Call it outside any lock whose holder must not do
+    /// fd I/O.
+    pub fn teardown_started(&self) {
+        if self.0.deadline.arm(self.0.clock.now(), Kind::Normal) {
+            self.0.notify();
+        }
     }
     pub(crate) fn before_read(&self, inbox: RawFd) {
         if sys::pending(inbox) {
@@ -146,7 +186,11 @@ struct Watchdog {
     handle: Option<JoinHandle<()>>,
 }
 impl Watchdog {
-    fn prepare(inbox: &impl AsRawFd, clock: Clock) -> io::Result<Self> {
+    fn prepare(
+        inbox: &impl AsRawFd,
+        clock: Clock,
+        #[cfg(test)] probe: Option<std::sync::mpsc::Sender<test_clock::WaitProbe>>,
+    ) -> io::Result<Self> {
         // Before any new fd could reuse a closed stderr.
         let diagnostic = sys::Diagnostic::prepare();
         let inbox = sys::duplicate(inbox.as_raw_fd())?;
@@ -158,6 +202,8 @@ impl Watchdog {
             clock,
             wake,
             thread: OnceLock::new(),
+            #[cfg(test)]
+            probe,
         });
         let (setup, ready) = std::sync::mpsc::sync_channel(1);
         let worker = shared.clone();
@@ -220,31 +266,53 @@ fn watch(shared: Arc<Shared>, inbox: OwnedFd, control: UnixStream, diagnostic: s
             return;
         }
         if state == EXPIRED {
-            diagnostic.terminate();
-        }
-        if state != DORMANT {
-            if shared.deadline.expire(state, shared.clock.now()) {
-                diagnostic.terminate();
-            }
-            sys::wait(control.as_raw_fd(), None, shared.clock.timeout(state));
-            continue;
+            // Only this thread stores Expired, and it terminates at once.
+            diagnostic.terminate(Kind::Normal);
         }
         let observations = shared.observations.load(Ordering::Acquire);
-        if observations & CAPTURE_READY == 0 {
+        // Once a signal is known the unconsumed signalfd stays readable, so
+        // polling it again would spin. The reader hooks and capture's unpark
+        // wake the later waits instead.
+        let inbox_fd = if observations & MONITOR != 0 && observations & SIGNAL == 0 {
+            monitor
+        } else {
+            None
+        };
+        let armed = state != DORMANT;
+        if armed {
+            if shared.deadline.expire(state, shared.clock.now()) {
+                diagnostic.terminate(kind_of(state));
+            }
+        } else if inbox_fd.is_none() {
             // park's token plus re-reading atomics on wake prevents lost wake.
+            #[cfg(test)]
+            shared.report(false, None, -1);
             thread::park();
             continue;
         }
-        if observations & SIGNAL != 0 {
-            shared.arm_if_eligible(observations);
-            continue;
-        }
-        let (pending, failed) = sys::wait(control.as_raw_fd(), monitor, -1);
-        if pending {
-            shared.signal();
-        }
-        if failed {
-            monitor = None;
+        let timeout = if armed {
+            shared.clock.timeout(deadline_of(state))
+        } else {
+            -1
+        };
+        #[cfg(test)]
+        shared.report(
+            inbox_fd.is_some(),
+            armed.then(|| (deadline_of(state), kind_of(state))),
+            timeout,
+        );
+        if inbox_fd.is_some() {
+            let (pending, failed) = sys::wait(control.as_raw_fd(), inbox_fd, timeout);
+            if pending {
+                shared.signal();
+            }
+            if failed {
+                monitor = None;
+            }
+        } else if let Ok(millis) = u64::try_from(timeout) {
+            thread::park_timeout(Duration::from_millis(millis));
+        } else {
+            thread::park();
         }
     }
 }
@@ -260,7 +328,10 @@ struct Lifetime {
 }
 impl Lifetime {
     fn finish(&mut self) -> io::Result<()> {
-        // Also on unwind: no disarm before runtime Drop completes.
+        // Last line of defence for every exit (return, error, unwind): the
+        // ordinary budget is running before Runtime Drop, which joins
+        // blocking tasks and may never return. No disarm before it completes.
+        self.watchdog.observer.teardown_started();
         drop(self.runtime.take());
         self.watchdog.finish()
     }
@@ -277,15 +348,28 @@ pub fn run_with_runtime<C, T, E: From<io::Error>>(
     inbox: ShutdownInbox,
     entry: impl FnOnce(C, &Runtime, ShutdownInbox, Observer) -> Result<T, E>,
 ) -> Result<Result<T, E>, SetupFailure<C>> {
-    run(context, inbox, Clock::Real(Instant::now()), entry)
+    run(
+        context,
+        inbox,
+        Clock::Real(Instant::now()),
+        #[cfg(test)]
+        None,
+        entry,
+    )
 }
 fn run<I: AsRawFd, C, T, E: From<io::Error>>(
     context: C,
     inbox: I,
     clock: Clock,
+    #[cfg(test)] probe: Option<std::sync::mpsc::Sender<test_clock::WaitProbe>>,
     entry: impl FnOnce(C, &Runtime, I, Observer) -> Result<T, E>,
 ) -> Result<Result<T, E>, SetupFailure<C>> {
-    let mut watchdog = match Watchdog::prepare(&inbox, clock) {
+    let mut watchdog = match Watchdog::prepare(
+        &inbox,
+        clock,
+        #[cfg(test)]
+        probe,
+    ) {
         Ok(watchdog) => watchdog,
         Err(error) => return Err(SetupFailure { error, context }),
     };

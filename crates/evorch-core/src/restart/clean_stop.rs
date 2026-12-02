@@ -255,7 +255,7 @@ impl RestartCoordinator {
             .service()
             .invocations()
             .clone();
-        let (operation, prior) = loop {
+        let (operation, prior, watchdog) = loop {
             let mut state = self.0.state.lock().unwrap();
             if state.capture_started
                 || matches!(
@@ -295,9 +295,17 @@ impl RestartCoordinator {
             // Discard a mark an invalidated owner may have left behind.
             state.owned_cancel = None;
             state.clean_stop = Some(operation.clone());
+            let watchdog = state.shutdown_watchdog.clone();
             self.publish(&mut state, RestartPhase::ShuttingDown);
-            break (operation, prior);
+            break (operation, prior, watchdog);
         };
+        // Exit ownership is settled and the mutex is released (the observer
+        // does fd I/O): the ordinary shutdown budget runs from here, before
+        // any writer acknowledgement can be awaited. Not reached by a refused
+        // stop, so a refusal never starts the clock.
+        if let Some(watchdog) = watchdog {
+            watchdog.teardown_started();
+        }
         operation.stage(CleanStopProgress::NaturalWait);
         let mut exit = host.take_clean_stop_exit(&self.0.gate)?;
         let core = self.clone();
