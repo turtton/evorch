@@ -81,7 +81,7 @@ fn semantic(kind: &LaneNotificationKind) -> Result<(&'static str, String), Stora
             question_id,
             routing_revision,
         } => ("user_answered", json(&(question_id, routing_revision))?),
-        LaneNotificationKind::Ready { revision } => (
+        LaneNotificationKind::Ready { revision, .. } => (
             "ready",
             revision
                 .as_ref()
@@ -148,7 +148,7 @@ pub(super) fn enqueue(
         key = format!("milestone:{}", notice.report_seq.unwrap_or(0));
     }
     if let Some(revision) = match &notice.kind {
-        LaneNotificationKind::Ready { revision }
+        LaneNotificationKind::Ready { revision, .. }
         | LaneNotificationKind::Failed { revision, .. } => revision.as_ref(),
         _ => None,
     } && revision.fingerprint().is_none()
@@ -680,6 +680,8 @@ pub(crate) fn append_report_in_transaction(
         let kind = match input.status {
             event_bus::LaneStatus::Ready => Some(LaneNotificationKind::Ready {
                 revision: input.artifact_revision.clone(),
+                // The report's own bump (`report_progress`) is already applied.
+                request_revision: crate::repo::lane_control::request_revision(tx, lane_id)?,
             }),
             event_bus::LaneStatus::Failed => Some(LaneNotificationKind::Failed {
                 episode: input

@@ -914,6 +914,10 @@ pub enum LaneNotificationKind {
     },
     Ready {
         revision: Option<ArtifactRevision>,
+        /// The lane's `request_revision` once this report was appended: the value
+        /// `lane_close` takes as `expected_request_revision`. A snapshot: later lane
+        /// input or a newer report makes it stale.
+        request_revision: u64,
     },
     Failed {
         episode: String,
