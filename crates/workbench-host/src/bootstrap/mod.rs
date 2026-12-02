@@ -8,6 +8,8 @@
 //! - Project declarations are read-only: saved state cannot manufacture trust.
 #[cfg(any(test, feature = "test-support"))]
 mod agent_observation_seam;
+#[cfg(any(test, feature = "test-support"))]
+mod archive_clock_seam;
 pub mod components;
 pub mod core_startup;
 pub mod evaluation;
@@ -126,6 +128,17 @@ pub struct TestSeams {
 
 type RuntimeObserver = Box<dyn FnOnce(&AgentRuntime) + Send>;
 
+/// The temporary file grace configured for this core start. Every archive
+/// cleanup path of the start gets this grace, so they all read one clock.
+fn archive_grace_of(config: &config::Config) -> crate::archive_grace::ArchiveGrace {
+    let grace = crate::archive_grace::ArchiveGrace::from_config(config);
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(clock) = archive_clock_seam::injected() {
+        return grace.with_clock(move || clock());
+    }
+    grace
+}
+
 /// Keep the bridge, owner and shared maintenance leases alive until the runtime
 /// has checkpointed. Transports must stop accepting requests before shutdown.
 pub struct BootstrappedHost {
@@ -150,6 +163,8 @@ pub struct BootstrappedHost {
     deferred: Option<DeferredStartup>,
     planned_sandbox: Option<Arc<sandbox::bwrap::PlannedBwrap>>,
     area_tasks: AreaTasks,
+    /// The one temporary file grace this core start built from its config.
+    archive_grace: crate::archive_grace::ArchiveGrace,
     pub admin: Arc<crate::admin::AdminService>,
     pub usage_pricing: recorder::pricing::SharedUsagePricing,
     pub evaluator: Arc<evaluation::EvaluatorHost>,
@@ -443,6 +458,7 @@ impl BootstrappedHost {
                 sidebar_path: options.config_dir.join("sidebar.json"),
                 artifacts_dir: Some(options.config_dir.join("artifacts")),
                 policy: runtime::thread_retention::policy_from_config(&config.storage),
+                archive_grace: archive_grace_of(&config),
             };
             let scratch = Arc::new(runtime::scratch::ThreadScratch::for_ownership_root(
                 &options.ownership_root,
@@ -746,9 +762,11 @@ impl BootstrappedHost {
             options.config_dir.join("sidebar.json"),
         );
         // Sidebar reads and fenced archive I/O stay on the dedicated worker.
+        let archive_grace = archive_grace_of(&config);
         crate::scratch_archive::install(
             &scratch_archive,
             Some(options.config_dir.join("sidebar.json")),
+            archive_grace.clone(),
         );
         let _ = evaluator.runtime.set(runtime.downgrade());
         let settings_runtime = runtime.downgrade();
@@ -789,7 +807,10 @@ impl BootstrappedHost {
         let recovery_projects = projects.directory.clone();
         let command_host = CommandHost::new_with_epoch(service, successor_epoch)
             .with_projects(projects.directory)
-            .with_lane_sidebar_path(options.config_dir.join("sidebar.json"));
+            .with_lane_sidebar_path(
+                options.config_dir.join("sidebar.json"),
+                archive_grace.clone(),
+            );
         // The area services get the handles built above, never new ones, and
         // start their background work only through `area_tasks`, which the
         // shutdown below stops and drains.
@@ -825,6 +846,7 @@ impl BootstrappedHost {
             evaluator: evaluator.clone(),
             database: storage_config.db_path.clone(),
             scratch_archive: scratch_archive.clone(),
+            archive_grace: archive_grace.clone(),
             connections: Arc::default(),
             artifacts: artifacts.clone(),
             spawn_ledger: spawn_ledger.clone(),
@@ -891,6 +913,7 @@ impl BootstrappedHost {
             services: services::BackgroundServices::default(),
             admin,
             area_tasks,
+            archive_grace,
             deferred: None,
             planned_sandbox,
             spawn_ledger,
@@ -1082,6 +1105,7 @@ impl BootstrappedHost {
             deferred.options.ownership_root.clone(),
             deferred.writer.clone(),
             self.recovery_diagnostics.clone(),
+            self.archive_grace.clone(),
         );
         self.history_owner = Some(storage::history::background::Owner::start(
             deferred.storage.clone(),

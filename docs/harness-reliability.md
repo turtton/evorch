@@ -515,6 +515,12 @@ exclusive cold-start sweep, an authorized archive, retention or an explicit
 disposal detaches them (`runtime::scratch` module documentation). The sweep
 (`ThreadScratch::sweep`) deletes discarded trees, directories of threads outside
 the live set, and unbound-run directories unless another process may be live.
+With a positive temporary file grace
+(`[storage.thread_retention] archived_temp_file_delete_after_days`, default 1
+day, `0` for none) the live set also holds archived threads still within their
+grace, and close-only archives whose current close the sweep cannot match; a
+start with a committed but unprojected lane close, or with a sidebar it cannot
+read, skips the root-wide sweep instead of guessing what is archived.
 (Until PR 20 (#866) the contents lasted only while the process owned the thread
 under ADR 0024: claiming emptied the directory and releasing or handing off
 deleted it. That owner lifetime and the ownership host that swept at open were
@@ -524,7 +530,9 @@ collector deletes it with throttled, symlink-safe traversal; nothing scans or
 deletes on the UI thread.
 
 A saved family archive also releases its scratch directories while the process
-stays up. Existing archive eligibility checks are unchanged; recovery adds no
+stays up, once the archive's temporary file grace has ended (until then the
+checker below answers "retain", the hint is dropped, and the existing archive
+cleanup scan hints the thread again after the grace). Existing archive eligibility checks are unchanged; recovery adds no
 new rejection and stops no runs. The host's `SetFamilyArchived` command and the native window's
 archive action each send a hint (thread IDs only, for every family member) once
 the archive is saved and the sidebar save lock is released, and before any

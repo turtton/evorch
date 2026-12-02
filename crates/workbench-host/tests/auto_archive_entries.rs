@@ -47,8 +47,8 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
     let rows = &[
         (
             "areas/workspace.rs",
-            "command declare_saved project_entries query register_thread retention_entries sidebar_threads with_mirror with_scratch_hint with_store",
-            "G4/G8: command, register_thread, declare_saved and query register global admission before sidebar save and hold through synchronous mirror writer ACK. Online deletion snapshots canonical sidebar and gate stamps under try_lock, then releases host before preflight, Stop and writer confirmation. Constructors/read-only projections introduce no execution admission.",
+            "command declare_saved project_entries query register_thread retention_entries sidebar_threads with_archive_grace with_mirror with_scratch_hint with_store",
+            "G4/G8: command, register_thread, declare_saved and query register global admission before sidebar save and hold through synchronous mirror writer ACK. Online deletion snapshots canonical sidebar and gate stamps under try_lock, then releases host before preflight, Stop and writer confirmation. Constructors/read-only projections introduce no execution admission; with_archive_grace only sets the temporary file grace that command and cleanup compare before removing files.",
         ),
         (
             "attachments.rs",

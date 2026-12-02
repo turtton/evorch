@@ -584,8 +584,13 @@ run の会話は、`run_contexts`（header: 構成・checkpoint 一覧・各種�
   載って次の起動が続ける。権限などの失敗は `failed`（path 付き）で、`removed` に数えない。失敗するまでに消した
   entry も予算から引く（失敗しても後続の dir が予算を超えて消すことはない）。存在確認も同じ規則で、
   明示的な NotFound だけが「無い」を意味し、それ以外の失敗は `failed` として報告する。
-- **archive 時の scratch 回収（稼働中）。** 削除確定とは別に、family を archive した時点で scratch を
-  解放する。既存の archive 可否判定は変えず、新たな拒否や run の停止は追加しない。host の `SetFamilyArchived`（旧 native GUI の archive は PR A で撤去）は、sidebar の保存成功後・保存ロック解放後・
+- **archive 時の scratch 回収（稼働中）。** 削除確定とは別に、family を archive した後で scratch を
+  解放する。既存の archive 可否判定は変えず、新たな拒否や run の停止は追加しない。
+  回収は `[storage.thread_retention] archived_temp_file_delete_after_days`（既定 1 日、`0` で猶予なし）の
+  猶予が過ぎてからで、checker は猶予中の archive を保持（ヒントは消費）する。猶予後は既存の archive cleanup の
+  巡回が同じヒントを改めて送り、添付も同じ判定で削除する。起点は family の archive 時刻、close だけによる
+  archive では照合した現在の close の時刻（ns）で、時刻のない古い archive は猶予を過ぎたものとして扱う。
+  host の `SetFamilyArchived`（旧 native GUI の archive は PR A で撤去）は、sidebar の保存成功後・保存ロック解放後・
   添付削除の前に、family の全 thread の ID だけをヒントとして archive service（`runtime::scratch::archive`）へ送る（archived=true の再要求でも
   送る。保存失敗・添付 Busy・restore では送らない）。ヒントはメモリに集約するだけで、sidebar の読み・
   現在の authority での再検証と rename は UI スレッドにも host command にも置かず、専用の archive スレッドが行う（以前は ownership write transaction で検証していた。PR 20 で撤去）。
@@ -816,9 +821,11 @@ apply は config の launch／lifetime lock と DB 保守 lease に加え、core
 [storage.thread_retention]
 auto_archive_after_days = 7
 archived_delete_after_days = 7
+archived_temp_file_delete_after_days = 1  # 0 は猶予なし（削除の無効化ではない）
 ```
 
 - それぞれ独立に 0 で新規の archive／削除確定を無効化する。明示した 30 などの値は維持する。確定済み削除の回収や確定済み archive の添付整理は、必要な authority があれば続く。
+- `archived_temp_file_delete_after_days` は archive（手動・自動・lane の close）から scratch と添付を削除するまでの猶予で、`0` だけは他のキーと違い「猶予なし」を意味する。archive 自体は遅らせない。tombstone 後の回収と明示的な破棄は猶予を待たない。
 - **削除の省略時既定値は 7 日。7〜30 日前の既存 archive も、生存中 core のオンライン保守で削除対象になり得る。** 30 日を維持したい場合は明示する。core の readiness 前には新規候補の一括探索・確定をしない。時刻のない旧 archive も、直近活動と保護を省略せず判定する。
 - **通常の単一 core では、自動 archive・添付整理・scratch hint がクライアント接続なしでも動く。** 専用 DB writer lease（`.writer-lock`）は排他必須。競合時は async executor 外で最大 100ms の待機予算（10ms × 10 回、短命 writer の解放待ち）を使い、解放されなければ理由付きで起動を拒否する。maintenance lease の取得も残り予算を使い、core の lease 待機全体を同じ 100ms 予算に収める（既存の起動時排他処理自体の所要時間は別）。通常の前景 handler はこの待機に入らない。OS スケジューリングによる超過はあり得る。
 - root writer lease（`.ownership-writer-lock`）は DB の後に一度だけ試行する。別 config-dir／別 DB の core が同じ ownership root を使う場合、後発も起動するが、自動 archive・オンライン削除確定・自動 root 配下整理を `AuthorityUnavailable` として無効にする。root に触れない既存 DB reclaim は継続する。先発終了後も昇格せず、再起動まで無効のまま。保留 tick は DB・sidebar・添付を開かず、host mutex も sidebar／添付 lock も取らない。起動ログに理由を出す。
@@ -835,7 +842,7 @@ archived_delete_after_days = 7
 - goal は run ごとの最新 snapshot を部分索引 `idx_events_goal_by_run` で 1 件ずつ読み、thread の最新を現在の goal とする。`lane_handoffs` に committed 以降で同じ goal_id の receipt（元 run 起点）があれば、goal は移譲済みで移譲元を保護しない（移譲先での完了・置換には依存しない）。未 commit の receipt では保護する。
 - 1 tick の予算は、family の thread＋run が R=1,024、run あたり末尾 P=16 行、tick あたり末尾 Q=512 行、goal 復号 K=128 件、読込み byte 2,097,152。events を探索する各文は `INDEXED BY` で索引を固定する（例外は、選んだ行の本文・shape を主キー（id／rowid）で 1 件読む文だけ）。超過・復号失敗・family 外の thread を名指す snapshot は保留（`FamilyRunBudget`／`ActivityProbeBudget`／`GoalDecodeBudget`／`GoalUndecodable`／`GoalOutsideFamily`）。
 - 自動処理は専用スレッドで host mutex を try_lock できたときだけ動く。前景の handler、Busy 契約、手動 archive の attachment→sidebar lock と同期削除は維持する。最終再検査から rename までの残る admission 窓は許容する。新しい intent 保留や arbitration は置かない。
-- 1 tick は最大 1 family の判定、1 publish、`remove_thread` 1 呼出し（既存 4096 entry 有界削除）、scratch hint 1 member。sidebar の archived 状態が添付整理の唯一の durable intent で、cursor はメモリ上。restore は従来どおり残存添付の整理を先に完了する。symlink を辿らず root 外を消さない。失敗で archive 時刻を戻さない。
+- 1 tick は最大 1 family の判定、1 publish、`remove_thread` 1 呼出し（既存 4096 entry 有界削除）、scratch hint 1 member。sidebar の archived 状態が添付整理の唯一の durable intent で、cursor はメモリ上。archive から `archived_temp_file_delete_after_days`（既定 1 日、`0` で猶予なし）が過ぎるまで、その member の添付整理と scratch hint を行わず cursor だけ進め（`ArchiveGracePending`）、猶予後の巡回で改めて行う。期限は記録しない。猶予後の restore は従来どおり残存添付の整理を先に完了し、猶予中の restore は添付を残す。symlink を辿らず root 外を消さない。失敗で archive 時刻を戻さない。
 - scratch は手動と同じ既存 hint のみ。hint 再送は許容するが、プロセス内状態・lease の制約により古い thread などを回収できない場合がある。hint 発行は scratch 削除の durable 完了を意味しない。
 - 期限処理は idle の busy 理由ではない。保守だけのために core を常駐させない（`idle_grace_secs` 既定 60 秒）。停止中は別 daemon が処理せず、次回稼働時に再開する。planned exit の準備時は既存 ProducerGate で auto-archive owner を pause／drain し、停止時は新規 tick を止めて storage barrier の前に join する。ReclaimWorker は変更しない。
 - 診断は `thread_retention` target の構造化ログと有界 `RetentionReport`。本文は記録せず、auto archive の行は同じ理由を毎 tick 再出力しない（tool 本文の専用 target は上記のとおり tick ごとに出る）。`AttachmentCleanupPending` は未完了と失敗をまとめた区分。

@@ -77,7 +77,10 @@ impl Fixture {
         let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current());
         service.bind_lane_delivery();
         let host = CommandHost::new(service)
-            .with_lane_sidebar_path(dir.path().join("sidebar.json"))
+            .with_lane_sidebar_path(
+                dir.path().join("sidebar.json"),
+                workbench_host::archive_grace::ArchiveGrace::immediate(),
+            )
             .with_areas(workbench_host::areas::Areas {
                 lanes: workbench_host::areas::lanes::LanesArea::with_runtime(runtime.clone()),
                 ..Default::default()
@@ -219,7 +222,10 @@ async fn wire_roundtrip_replay_stale_revision_and_restart_use_one_delivery_runti
     let restored = common::runtime_on_store(f.dir.path(), &f.storage);
     let service = CommandService::new(restored.clone(), tokio::runtime::Handle::current());
     service.bind_lane_delivery();
-    f.host = CommandHost::new(service).with_lane_sidebar_path(f.dir.path().join("sidebar.json"));
+    f.host = CommandHost::new(service).with_lane_sidebar_path(
+        f.dir.path().join("sidebar.json"),
+        workbench_host::archive_grace::ArchiveGrace::immediate(),
+    );
     let detach = f.command("after-restart", 5, LaneManagementAction::Detach);
     f.host
         .handle_command(detach.clone(), common::web())

@@ -120,7 +120,10 @@ impl Fixture {
         let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current());
         service.bind_lane_delivery();
         let host = CommandHost::new(service)
-            .with_lane_sidebar_path(dir.path().join("sidebar.json"))
+            .with_lane_sidebar_path(
+                dir.path().join("sidebar.json"),
+                workbench_host::archive_grace::ArchiveGrace::immediate(),
+            )
             .with_areas(areas(&runtime));
         Self {
             dir,

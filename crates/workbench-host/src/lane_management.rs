@@ -305,8 +305,16 @@ impl CommandHost {
             ..CommandReply::with_result(CommandResult::Lanes(LanesResult::Closed(result)))
         })
     }
-    pub fn with_lane_sidebar_path(mut self, path: PathBuf) -> Self {
+    /// Uses the shared sidebar at `path` for lanes, then removes at once the
+    /// attachments of tombstoned threads and of family archives whose temporary
+    /// file `grace` already ended (the same grace the rest of the core uses).
+    pub fn with_lane_sidebar_path(
+        mut self,
+        path: PathBuf,
+        grace: crate::archive_grace::ArchiveGrace,
+    ) -> Self {
         self.lane_sidebar_path = Some(path);
+        self.archive_grace = grace;
         if let Err(error) = self.reconcile_attachments() {
             tracing::warn!(code = ?error.code, "attachment startup cleanup incomplete; retry on next startup");
         }

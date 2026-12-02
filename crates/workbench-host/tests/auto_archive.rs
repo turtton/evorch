@@ -68,6 +68,16 @@ impl World {
         .unwrap()
     }
     fn host(&self, handle: StorageHandle) -> Arc<Mutex<CommandHost>> {
+        self.host_with_grace(
+            handle,
+            workbench_host::archive_grace::ArchiveGrace::immediate(),
+        )
+    }
+    fn host_with_grace(
+        &self,
+        handle: StorageHandle,
+        grace: workbench_host::archive_grace::ArchiveGrace,
+    ) -> Arc<Mutex<CommandHost>> {
         let runtime = common::runtime()
             .with_run_store(runtime::RunStore::open(&self.config, handle.clone()).unwrap());
         let attachments =
@@ -84,6 +94,7 @@ impl World {
             |_| false,
         )
         .with_mirror(handle)
+        .with_archive_grace(grace)
         .with_scratch_hint({
             let seen = self.scratch_hints.clone();
             Arc::new(move |id| seen.lock().unwrap().push(id.into()))
@@ -576,6 +587,51 @@ fn partial_attachment_cleanup_resumes_after_restart_with_archiving_disabled_and_
         w.store.read_unlocked().unwrap().sidebar.resolve_states()[&ThreadId::new("thread")].clone();
     assert_eq!(before.archive_revision, after.archive_revision);
     assert_eq!(before.archived_at, after.archived_at);
+}
+
+// Given: a one-day temporary file grace and an inactive family / When: the owner archives it,
+// keeps ticking within the grace, and a restarted owner with automatic archiving disabled ticks
+// after it / Then: the archive is immediate, nothing is removed or hinted within the grace, and
+// the existing scan alone removes the attachments and hints the scratch once it ended
+#[test]
+fn the_cleanup_scan_alone_removes_an_archives_files_after_its_grace() {
+    let w = World::new(1);
+    let root = sandbox::attachments::AttachmentRoot::at(w.dir.path().join("attachments"));
+    let files = root.files("thread").unwrap().path().to_owned();
+    std::fs::write(files.join("kept.txt"), b"attachment").unwrap();
+    let leases = w.leases();
+    let authority = leases.authority().unwrap();
+    let storage = ExclusiveFixtureStorage::open(w.config.clone(), w.dir.path(), &leases).unwrap();
+    let grace = workbench_host::archive_grace::ArchiveGrace::new(1)
+        .with_clock(|| panic!("the tick's own time decides the cleanup"));
+    let host = w.host_with_grace(storage.handle(), grace);
+    let mut first = w.coordinator();
+    let applied = w.drive(&mut first, &host, &authority, 7 * DAY);
+    assert_eq!(applied.published, 1, "the archive itself is not delayed");
+    assert!(w.archived());
+    assert_eq!((applied.attachment_calls, applied.scratch_hints), (0, 0));
+    assert!(
+        applied.holds.contains_key("ArchiveGracePending"),
+        "{applied:?}"
+    );
+    // Several rounds, cursor wraps included, one nanosecond before the end.
+    for _ in 0..4 {
+        let r = first.tick(&host, Some(&authority), 8 * DAY - 1);
+        assert!(r.failures.is_empty(), "{r:?}");
+        assert_eq!((r.attachment_calls, r.scratch_hints), (0, 0));
+    }
+    assert!(files.join("kept.txt").is_file());
+    assert!(w.scratch_hints.lock().unwrap().is_empty());
+
+    let mut restarted = AutoArchiveCoordinator::new(
+        w.config.clone(),
+        w.dir.path().into(),
+        AutoArchivePolicy { after_days: 0 },
+    );
+    let due = restarted.tick(&host, Some(&authority), 8 * DAY);
+    assert_eq!((due.attachment_calls, due.scratch_hints), (1, 1), "{due:?}");
+    assert!(!files.exists());
+    assert_eq!(*w.scratch_hints.lock().unwrap(), ["thread"]);
 }
 
 #[test]

@@ -114,6 +114,7 @@ const THREAD_RETENTION_KEYS: &[&str] = &[
     "auto_archive_after_days",
     "archived_delete_after_days",
     "tool_body_delete_after_days",
+    "archived_temp_file_delete_after_days",
 ];
 const THREAD_INDEX_KEYS: &[&str] = &["enabled", "max_bytes"];
 const SELF_IMPROVEMENT_KEYS: &[&str] = &[

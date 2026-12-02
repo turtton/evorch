@@ -54,11 +54,27 @@ struct World {
 }
 
 async fn world(threads: &[&str]) -> World {
+    // These tests pin the archive-time detachment itself: no temporary file grace.
+    world_with(threads, 0, None).await
+}
+
+async fn world_with(
+    threads: &[&str],
+    grace_days: u32,
+    clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config");
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "[storage.thread_retention]\narchived_temp_file_delete_after_days = {grace_days}\n"
+        ),
+    )
+    .unwrap();
     let store = SidebarStore::new(config.join("sidebar.json"));
     let mut document = SidebarDocument::default();
     document
@@ -78,18 +94,21 @@ async fn world(threads: &[&str]) -> World {
         store.write(&lock, &document).unwrap();
     }
     let owners = test_socket_dir::SocketDir::new();
-    let boot = BootstrappedHost::open_with_test_seams(
-        BootstrapOptions {
-            config_dir: config,
-            project_root: repo,
-            ownership_root: owners.path().into(),
-        },
-        TestSeams {
-            model: Arc::new(NoProviderCalls),
-            sandbox: Arc::new(Direct),
-        },
-    )
-    .await
+    let options = BootstrapOptions {
+        config_dir: config,
+        project_root: repo,
+        ownership_root: owners.path().into(),
+    };
+    let seams = TestSeams {
+        model: Arc::new(NoProviderCalls),
+        sandbox: Arc::new(Direct),
+    };
+    let boot = match clock {
+        Some(clock) => {
+            BootstrappedHost::open_with_archive_clock_for_test(options, seams, clock).await
+        }
+        None => BootstrappedHost::open_with_test_seams(options, seams).await,
+    }
     .unwrap();
     World {
         owners: owners.path().to_path_buf(),
@@ -183,6 +202,81 @@ async fn archiving_through_the_host_collects_the_scratch() {
     w.boot.scratch_archive.barrier().recv().unwrap();
     assert!(!archived.exists());
     assert!(kept.join("keep").exists());
+}
+
+// Given: a one-day temporary file grace over an injected clock
+// When: a family is archived through the host, and the retention owner ticks within the grace
+// and at its end / Then: the archive keeps the scratch and attachments until the end, and the
+// owner's own scan alone collects both then (no second archive request)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_collects_an_archives_files_only_after_its_grace() {
+    const DAY: i64 = 86_400 * 1_000_000_000;
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(
+        i64::try_from(real).unwrap(),
+    ));
+    let mut w = world_with(
+        &["t"],
+        1,
+        Some({
+            let now = now.clone();
+            Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst))
+        }),
+    )
+    .await;
+    let dir = w.scratch("t");
+    let files = w
+        .boot
+        .runtime
+        .attachment_root()
+        .unwrap()
+        .files("t")
+        .unwrap();
+    std::fs::write(files.path().join("old.txt"), b"attachment").unwrap();
+    let files = files.path().to_path_buf();
+    w.archive("t");
+    let archived = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let archived = i64::try_from(archived).unwrap();
+    w.boot.scratch_archive.barrier().recv().unwrap();
+    assert!(dir.join("keep").exists() && files.join("old.txt").exists());
+    // The manual archive saved the real time in whole seconds, between `before` and
+    // `archived`: `within` is short of its grace's end, `after` is past it.
+    let before = now.load(std::sync::atomic::Ordering::SeqCst);
+    let within = before + DAY - 2_000_000_000;
+    let after = archived + DAY;
+    w.boot.enable_retention_producers_for_test().unwrap();
+    for _ in 0..3 {
+        now.store(within, std::sync::atomic::Ordering::SeqCst);
+        let report = w.boot.tick_retention_for_test(within).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(
+            (report.attachment_calls, report.scratch_hints),
+            (0, 0),
+            "{report:?}"
+        );
+    }
+    assert!(dir.join("keep").exists() && files.join("old.txt").exists());
+    now.store(after, std::sync::atomic::Ordering::SeqCst);
+    let mut collected = None;
+    for _ in 0..3 {
+        let report = w.boot.tick_retention_for_test(after).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        if report.scratch_hints == 1 {
+            collected = Some(report);
+            break;
+        }
+    }
+    let report = collected.expect("a tick after the grace hints the scratch");
+    assert_eq!(report.attachment_calls, 1, "{report:?}");
+    w.boot.scratch_archive.barrier().recv().unwrap();
+    assert!(!dir.exists() && !files.exists());
+    w.boot.shutdown().await.unwrap();
 }
 
 #[tokio::test]

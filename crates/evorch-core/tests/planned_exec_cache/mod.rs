@@ -90,6 +90,9 @@ temperature = 0.25
 max_tokens = 321
 [compaction]
 context_window_tokens = 1000000
+# The retained-binding scenarios pin the archive's own attachment removal.
+[storage.thread_retention]
+archived_temp_file_delete_after_days = 0
 "#,
             mock.base_url()
         ),

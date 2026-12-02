@@ -78,6 +78,8 @@ struct Service {
     needs_projection: AtomicBool,
     /// Tells the scratch owner that a family was archived (hint only).
     scratch_hint: Option<ScratchHint>,
+    /// How long an archive keeps its scratch and attachments.
+    grace: crate::archive_grace::ArchiveGrace,
 }
 
 /// What the ledger and the `threads` table already hold of a lane whose thread the sidebar
@@ -304,6 +306,7 @@ impl WorkspaceArea {
                     let archive = handles.scratch_archive.clone();
                     Arc::new(move |thread: &str| archive.hint(thread))
                 }),
+                grace: handles.archive_grace.clone(),
             })),
         })
     }
@@ -314,6 +317,16 @@ impl WorkspaceArea {
     pub fn with_scratch_hint(mut self, hint: ScratchHint) -> Self {
         if let Some(service) = self.inner.as_mut().and_then(Arc::get_mut) {
             service.scratch_hint = Some(hint);
+        }
+        self
+    }
+
+    /// Keeps archived families' scratch and attachments for `grace`. A service
+    /// made by [`Self::with_store`] removes them at once unless this is set.
+    #[must_use]
+    pub fn with_archive_grace(mut self, grace: crate::archive_grace::ArchiveGrace) -> Self {
+        if let Some(service) = self.inner.as_mut().and_then(Arc::get_mut) {
+            service.grace = grace;
         }
         self
     }
@@ -342,6 +355,7 @@ impl WorkspaceArea {
                 tasks: None,
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: None,
+                grace: crate::archive_grace::ArchiveGrace::immediate(),
             })),
         }
     }
@@ -1004,7 +1018,8 @@ impl Service {
             });
         }
         // Attachment locks precede the save lock; deletion never holds that lock.
-        // An unarchive first retries any incomplete archive removal.
+        // An unarchive after the archive's grace first retries any incomplete
+        // archive removal; one within it keeps the files.
         let mut attachment_members = Vec::new();
         // Pinning an archived family restores it first, so it takes the same locks.
         let archive_target = match command {
@@ -1117,7 +1132,17 @@ impl Service {
                 .get(&ThreadId::new(thread.as_str()))
                 .is_some_and(|state| state.archived)
         });
-        if restores && let Some(guard) = &attachment_guard {
+        // A restore within the grace keeps the files the archive kept; one
+        // after it first retries any incomplete removal, as before the grace.
+        let restore_removes = restores
+            && archive_target.is_some_and(|(thread, _)| {
+                document
+                    .sidebar
+                    .resolve_states()
+                    .get(&ThreadId::new(thread.as_str()))
+                    .is_some_and(|state| self.grace.family_due(state, self.grace.now_ns()))
+            });
+        if restore_removes && let Some(guard) = &attachment_guard {
             guard
                 .remove()
                 .map_err(|e| WorkspaceRejection::StorageFailed {
@@ -1177,8 +1202,17 @@ impl Service {
                 hint(&member.to_string());
             }
         }
+        // The archive is saved: its attachments go now only when its grace is
+        // already over (no grace, or a repeated request for an old archive).
+        // Otherwise the archive cleanup scan removes them once it ended.
         if let Some(guard) = attachment_guard
-            && matches!(command, WorkspaceCommand::SetFamilyArchived(c) if c.archived)
+            && let WorkspaceCommand::SetFamilyArchived(c) = command
+            && c.archived
+            && document
+                .sidebar
+                .resolve_states()
+                .get(&ThreadId::new(c.thread.as_str()))
+                .is_some_and(|state| self.grace.family_due(state, self.grace.now_ns()))
         {
             guard
                 .remove()

@@ -28,6 +28,7 @@ version = 2          # スキーマバージョン（現在 2。ADR 0014。大�
 [metrics]
 [self_improvement]           # 既定で無効。候補とローカル下書きのみ
 [storage.thread_index]       # 会話全文索引（既定で有効、論理予算 512 MiB）
+[storage.thread_retention]   # 自動アーカイブ・期限削除・アーカイブ後の一時ファイル削除の猶予
 ```
 
 通常の `Config::load` は未知キー・typo キーだけを無視し、`diagnotics`（ルート直下の typo）、`diagnostics.log_lvl`、`providers.foo.timeout` のような config path を警告ログへ出す。値はログに出さない。有効な provider・routing などの設定はそのまま読み込む。`Config::load_strict` と保存前の検証では未知キーも拒否する。いずれも deep merge と version migration の後のマージ済み値を検証する。
@@ -198,6 +199,32 @@ Phase A は evidence に基づく改善候補とローカルの packet / issue �
 | `max_bytes` | u64 | `536_870_912`（512 MiB） | 索引の論理予算（1_048_576..=10_737_418_240）。物理ファイルサイズではなく、本文・属性・per-block / per-run overhead による論理会計（`ACCOUNTING_VERSION=2`、FTS 係数なし）に対する上限。超過時は作成時刻の古い run から索引を外す |
 
 範囲外・負・型違いの値は無効時も読み込み・保存で拒否し、丸めない（`0` で無効化する書き方は不可。`enabled = false` を使う）。現時点では型・検証・既定値だけで、writer へは未配線。ADR 0041 順序 7 で、GUI 起動時に `Storage::open` へ渡す `StorageConfig.thread_index` へ写して反映し、実行中の変更は writer の `apply_index_settings` で writer コマンド順に取り込む。
+
+## storage.thread_retention（`ThreadRetentionConfig`）
+
+スレッドの自動アーカイブ、アーカイブ済みスレッドの期限削除、アーカイブ後の一時ファイル削除の設定。いずれも `u32` の日数（1 日 = 24 時間）で、core の起動時に反映する。負・型違い・範囲外は拒否する。
+
+| キー | 既定値 | `0` の意味 | 説明 |
+|---|---|---|---|
+| `auto_archive_after_days` | `7` | 新規の自動アーカイブをしない | 最終活動から自動アーカイブするまでの日数 |
+| `archived_delete_after_days` | `7` | 新規の削除確定をしない | アーカイブからスレッドを削除するまでの日数 |
+| `tool_body_delete_after_days` | `7` | 本文除去だけをしない | 最終活動から Tool の長い表示用本文を除去する日数 |
+| `archived_temp_file_delete_after_days` | `1` | **猶予なし**（削除の無効化ではない） | アーカイブから、そのスレッドの scratch ディレクトリと添付ファイルを削除するまでの日数 |
+
+`archived_temp_file_delete_after_days` は、他のキーと違って `0` が「猶予なし（アーカイブ後の最初の機会に削除）」を意味する。アーカイブ自体（手動・自動・lane の close）は即時のままで、猶予はファイルの削除だけを遅らせる。
+
+- **起点**: 通常の family アーカイブは sidebar に保存された family のアーカイブ時刻（秒）。lane の close だけによるアーカイブは、lane 台帳と一致した現在の close の時刻（ns、複数あれば最古）。family がアーカイブ中は family の時刻だけで判定する。時刻を持たない古いアーカイブは猶予を過ぎたものとして扱う。
+- **復元**: 猶予中に復元（unarchive・pin・lane の再開）するとファイルは残る。猶予後の復元は、従来どおり残った添付の削除を先に完了する。再アーカイブは新しい時刻から数える。
+- **再試行**: 期限の記録や専用の worker はなく、既存の archive cleanup の巡回と core 起動時の整理がその都度時刻を比べる。猶予の終了前には削除しないが、終了直後に削除することは保証しない（巡回の順番、使用中の run、core の停止中など）。
+- **cold start**: 猶予が正のとき、起動時の scratch 整理は猶予中のアーカイブ（と、現在の close と照合できない close アーカイブ）を残す。未投影の lane close がある起動や、存在する sidebar を読めない起動では、root 全体の scratch 整理を次の起動へ見送る。起動時の添付整理は猶予を過ぎた family アーカイブだけを対象にする。
+- **猶予と無関係な削除**: スレッドの削除確定（tombstone）後の回収と明示的な破棄は猶予を待たない。
+
+GUI の Features 画面には項目がなく、画面が他の項目を保存してもこのキーはファイルの値のまま残る。
+
+```toml
+[storage.thread_retention]
+archived_temp_file_delete_after_days = 1   # 0 で猶予なし
+```
 
 ## Web ツールのネットワーク設定
 

@@ -281,7 +281,7 @@ impl AutoArchiveCoordinator {
         report.host_lock_ns = report
             .host_lock_ns
             .max(u64::try_from(locked.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        workspace.archive_cleanup_tick(self, &db, &mut report, cleanup_bound);
+        workspace.archive_cleanup_tick(self, &db, now_ns, &mut report, cleanup_bound);
         self.log(&report);
         report
     }

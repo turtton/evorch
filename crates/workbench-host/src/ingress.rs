@@ -47,6 +47,8 @@ pub struct CommandHost {
     admin: Option<std::sync::Arc<crate::admin::AdminService>>,
     attachments: Option<crate::attachments::AttachmentService>,
     pub(crate) lane_sidebar_path: Option<std::path::PathBuf>,
+    /// How long a family archive keeps its attachments at startup cleanup.
+    pub(crate) archive_grace: crate::archive_grace::ArchiveGrace,
     receipts: Receipts,
     projects: Box<dyn ProjectDirectory>,
     projection: std::sync::Arc<crate::projection::Projection>,
@@ -182,12 +184,15 @@ impl CommandHost {
             })?;
             // Close-only cleanup needs the recovery-aware retention owner and
             // its run/shell usage gate, neither of which is ready at startup.
+            // A family archive still in its grace keeps its attachments; the
+            // activated cleanup scan removes them once the grace ended.
+            let now_ns = self.archive_grace.now_ns();
             removed.extend(
                 document
                     .sidebar
                     .resolve_states()
                     .into_iter()
-                    .filter(|(_, state)| state.archived)
+                    .filter(|(_, state)| self.archive_grace.family_due(state, now_ns))
                     .map(|(id, _)| id.to_string()),
             );
         }
@@ -456,6 +461,7 @@ impl CommandHost {
             admin: None,
             attachments: None,
             lane_sidebar_path: None,
+            archive_grace: crate::archive_grace::ArchiveGrace::immediate(),
             projection,
             areas: Default::default(),
             receipts: Receipts::default(),
