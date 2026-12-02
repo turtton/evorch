@@ -6194,6 +6194,7 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
                 json!({"command":"ls", "cwd": tools_dir.join("sub")}),
             ),
             call("load", "skill_load", json!({"name":"deploy"})),
+            call("load-again", "skill_load", json!({"name":"deploy"})),
             text_response("done"),
         ],
         1_000_000,
@@ -6213,10 +6214,11 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
 
     verify_trace(&harness, run, &events, 0);
     let requests = chat_requests(&harness);
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
     let systems = wire_texts(&requests[0], "system");
     for request in &requests {
         assert_eq!(wire_texts(request, "system"), systems);
+        assert_eq!(request["tools"], requests[0]["tools"]);
     }
     assert!(!systems.join("\n").contains("shared-root-rule"));
     let first = assert_instructions_follow(&requests[1], "first-read");
@@ -6245,6 +6247,17 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
     assert_eq!(instruction_messages(last).len(), 2);
     assert!(!last.to_string().contains("untrusted-root-rule"));
     assert!(tool_result_text(last, "load").contains("deploy body"));
+    // The second body request is answered with the short notice; the first result,
+    // already sent, keeps the body.
+    assert!(tool_result_text(&requests[5], "load").contains("deploy body"));
+    assert_eq!(
+        tool_result_text(&requests[5], "load"),
+        tool_result_text(last, "load")
+    );
+    assert!(!tool_result_text(last, "load-again").contains("deploy body"));
+    assert!(tool_result_text(last, "load-again").contains(
+        "Already returned by an earlier skill_load in this conversation (unchanged); the body is not repeated."
+    ));
 }
 
 /// Waits until `run` waits for input after `requests` more of its own model
