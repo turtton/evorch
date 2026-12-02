@@ -1551,7 +1551,7 @@ mod tests {
                     },
                 );
             });
-        harness.run();
+        harness.run_steps(3);
         harness
     }
 
@@ -1888,6 +1888,8 @@ mod tests {
                         loading_attachments: &loading,
                         link_base: None,
                         thread_usage: None,
+                        thread_wall: None,
+                        now: Instant::now(),
                         branching: &branching,
                     };
                     let activity = activity(&cache, &thread, Some(&root));
@@ -1902,7 +1904,12 @@ mod tests {
                         ComposerRole::Orchestrator,
                         &mut effects,
                     );
-                    status_strip(ui, &cache, &thread, Some(&root), activity, None);
+                    let shown = StatusUsage {
+                        usage: None,
+                        wall: None,
+                        now: Instant::now(),
+                    };
+                    status_strip(ui, &cache, &thread, Some(&root), activity, shown);
                 });
             harness.run();
             assert_eq!(harness.query_all_by_label(hint).count(), 2, "{hint}");
@@ -1928,7 +1935,12 @@ mod tests {
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(260.0, 160.0))
                 .build_ui(|ui| {
-                    status_strip(ui, &cache, &thread, Some(&root), Activity::default(), None);
+                    let shown = StatusUsage {
+                        usage: None,
+                        wall: None,
+                        now: Instant::now(),
+                    };
+                    status_strip(ui, &cache, &thread, Some(&root), Activity::default(), shown);
                 });
             harness.run();
             harness.get_by_label(label);
