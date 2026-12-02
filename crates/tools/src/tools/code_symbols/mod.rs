@@ -221,15 +221,20 @@ impl Report {
         document.to_string()
     }
 
-    /// The size of the result as the agent receives it. Redaction can make the
-    /// text longer than `render` (a short secret becomes a longer marker), so
-    /// the byte limit is judged on this, not on `render`.
-    fn delivered_len(&self, redactor: &SecretRedactor) -> usize {
-        ToolResult::success(self.render())
+    /// The size the byte limit is judged on: the larger of the result as
+    /// rendered and as the agent receives it. Redaction can make the text longer
+    /// (a short secret becomes a longer marker) or shorter, and the executor
+    /// applies its own output limit to the rendered text before redacting, so
+    /// both forms must fit.
+    fn measured_len(&self, redactor: &SecretRedactor) -> usize {
+        let rendered = self.render();
+        let rendered_len = rendered.len();
+        let delivered_len = ToolResult::success(rendered)
             .with_structured_content(true)
             .redacted_for_agent_with(redactor)
             .content
-            .len()
+            .len();
+        rendered_len.max(delivered_len)
     }
 
     /// Adds the next matching item unless a limit stops it, and says whether
@@ -237,7 +242,7 @@ impl Report {
     fn accept(&mut self, item: Item, limits: &Limits, redactor: &SecretRedactor) -> bool {
         let count_reached = self.items.len() >= limits.items;
         self.items.push(item);
-        let too_large = self.delivered_len(redactor) > limits.bytes;
+        let too_large = self.measured_len(redactor) > limits.bytes;
         if !count_reached && !too_large {
             return true;
         }
@@ -254,7 +259,7 @@ impl Report {
     /// The limit notes and counts that came after the last item was accepted
     /// can still push the result over its byte limit; drop whole items until it fits.
     fn fit(&mut self, limits: &Limits, redactor: &SecretRedactor) {
-        while self.delivered_len(redactor) > limits.bytes && self.items.pop().is_some() {
+        while self.measured_len(redactor) > limits.bytes && self.items.pop().is_some() {
             self.hits.insert(LimitHit::Bytes);
         }
     }

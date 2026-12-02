@@ -1129,3 +1129,34 @@ async fn code_symbols_never_leaves_the_benchmark_workspace_and_rejects_an_empty_
         "{empty:?}"
     );
 }
+
+#[tokio::test]
+async fn code_symbols_result_stays_json_within_its_limit_when_redaction_shrinks_it() {
+    // Given: many declarations whose long names are redacted to a short marker, so the
+    // text before redaction is far above the limit while the redacted text is not.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let source: String = (0..80)
+        .map(|index| format!("pub fn ghp_{}{index}() {{}}\n", "A".repeat(200)))
+        .collect();
+    std::fs::write(layout.project.join("big.rs"), source).unwrap();
+
+    // When: outlining the file through the executor, which limits output before redacting.
+    let result = executor
+        .execute(
+            &context(),
+            "code_symbols",
+            "c",
+            json!({"path": layout.project.join("big.rs")}),
+        )
+        .await
+        .unwrap();
+
+    // Then: the body is the redacted JSON itself, within 8 KiB, with the byte limit reported.
+    assert!(result.content.len() <= 8 * 1024, "{}", result.content.len());
+    let body: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+    assert!(result.content.contains("[REDACTED:github-token]"));
+    assert!(!result.content.contains("AAAAAAAAAA"));
+    assert!(!body["items"].as_array().unwrap().is_empty());
+    assert_eq!(body["limits_hit"], json!(["bytes"]));
+}
