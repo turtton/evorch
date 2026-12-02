@@ -434,6 +434,44 @@ fn only_one_snapshot_exists_and_none_starts_over_a_waiting_open() {
     owner.shutdown().join().unwrap();
 }
 
+// Given: a snapshot whose page never finishes loading
+// When: the window accepts a pane Open, whose page it has not yet handed over
+// Then: the snapshot is cancelled and its page closed at once, before any Open reaches the
+//       helper; it ends as set aside; no snapshot starts until the Open is over
+#[test]
+fn an_accepted_open_closes_a_loading_snapshot_before_its_page_is_handed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (launcher, helper) = backend(PATIENT);
+    let (owner, events) = local_owner(dir.path(), launcher);
+    let snapshot = owner.open_snapshot(SCOPE, b"hold".to_vec()).unwrap();
+    assert_eq!(helper.loading.recv().unwrap(), snapshot.id);
+
+    owner.set_foreground(SCOPE, true);
+    assert!(matches!(
+        snapshot_result(&snapshot, &events),
+        Err(Error::Superseded)
+    ));
+    next(&events, || (tab_count(&owner) == 0).then_some(()));
+    let calls = helper.calls();
+    assert!(
+        calls.contains(&Call::SnapshotPageClosed(snapshot.id)),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| matches!(call, Call::Open { .. })),
+        "no Open was handed over: {calls:?}"
+    );
+    assert!(matches!(
+        owner.open_snapshot(SCOPE, b"<p>again</p>".to_vec()),
+        Err(Error::Busy)
+    ));
+
+    let pane = owner.open(SCOPE, page(b"pane")).ok().unwrap();
+    owner.set_foreground(SCOPE, false);
+    ready(&pane, &events);
+    owner.shutdown().join().unwrap();
+}
+
 // Given: a snapshot that was cancelled by an Open, whose page reports a picture after all
 // When: the late picture is reported
 // Then: it is discarded: the snapshot stays set aside, no picture reaches the owner's handle,

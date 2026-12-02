@@ -305,11 +305,34 @@ impl LocalPreview {
         let mut state = self.shared.state.lock().unwrap();
         if state.scope != scope {
             state.scope = scope;
+            state.foreground = false;
             for slot in state.tabs.values_mut() {
                 slot.cancel();
             }
             self.shared.changed.notify_one();
         }
+    }
+
+    /// Whether a pane Open has been accepted and its page is still on its way here: the UI says so
+    /// the moment it accepts the Open, and says no once the page is handed over by `open` or the
+    /// Open is given up. A card snapshot in the helper is set aside at once (closed, its late
+    /// picture discarded) and none starts meanwhile. Changes state and wakes the worker; it waits
+    /// for nothing.
+    pub fn set_foreground(&self, scope: Scope, wanted: bool) {
+        let mut state = self.shared.state.lock().unwrap();
+        let wanted = wanted && !state.stopping && state.scope == Some(scope);
+        if state.foreground == wanted {
+            return;
+        }
+        state.foreground = wanted;
+        if wanted {
+            for slot in state.tabs.values_mut() {
+                if slot.kind == SlotKind::Snapshot && !slot.cancelled {
+                    slot.supersede();
+                }
+            }
+        }
+        self.shared.changed.notify_one();
     }
 
     pub fn open(&self, scope: Scope, open: Open) -> Result<Tab, Error> {
@@ -486,6 +509,10 @@ struct State {
     /// The helper ended without being asked to (it crashed, its connection or a close failed):
     /// no card snapshot starts a helper again until an explicit Open has.
     helper_lost: bool,
+    /// The window has accepted a pane Open whose page it has not yet handed to [`LocalPreview::open`]
+    /// (it is being read). Set from the UI thread, as a state change only: it sets a card snapshot
+    /// aside and keeps another from starting, whatever the page read takes.
+    foreground: bool,
 }
 
 /// What [`LocalPreview::snapshot_room`] found.
@@ -570,11 +597,14 @@ impl State {
             .count()
     }
 
-    /// An explicit Open has asked and not been sent yet.
+    /// An explicit Open has asked and not been sent yet, or the window has accepted one and is
+    /// still reading its page.
     fn open_waiting(&self) -> bool {
-        self.tabs
-            .values()
-            .any(|slot| slot.kind == SlotKind::Pane && slot.open.is_some() && !slot.cancelled)
+        self.foreground
+            || self
+                .tabs
+                .values()
+                .any(|slot| slot.kind == SlotKind::Pane && slot.open.is_some() && !slot.cancelled)
     }
 
     /// Places the helper holds or may hold: an Open sent (its answer lost or not), a tab open,

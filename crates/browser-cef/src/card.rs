@@ -20,7 +20,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 
 use crate::artifact::ArtifactContext;
-use crate::browser::{CardLoad, Dialogs, OsrBrowser, Shared};
+use crate::browser::{CREATE_TIMED_OUT, CardLoad, Dialogs, OsrBrowser, Shared};
 use crate::devtools::DevTools;
 use crate::offline::{ArtifactBundle, INDEX};
 use crate::page::PageSpec;
@@ -227,7 +227,13 @@ fn run(control: &Control, bundle: ArtifactBundle, spec: PageSpec) -> (CardEnd, b
     });
     let browser = match created {
         Ok(browser) => browser,
-        // A browser CEF still delivers after this is closed on arrival.
+        // CEF accepted the request but its notice did not come: the browser may still arrive (it
+        // is closed on arrival), so the page is not known to be closed and the place is not
+        // handed out.
+        Err(error) if error == CREATE_TIMED_OUT => {
+            return (CardEnd::CloseUnconfirmed(error), false);
+        }
+        // No browser was made.
         Err(error) => return (CardEnd::Failed(error), true),
     };
     control.reach_browser(Arc::clone(&browser.shared));

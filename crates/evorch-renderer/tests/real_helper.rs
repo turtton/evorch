@@ -140,6 +140,25 @@ struct Spawned {
     client: RendererClient,
     process: HelperProcess,
     dir: tempfile::TempDir,
+    /// The lines the helper wrote to its standard error, in order, as they are written.
+    stderr: std::sync::mpsc::Receiver<String>,
+}
+
+impl Spawned {
+    /// Blocks until the helper says the card of tab `n` has its browser and is waiting for the
+    /// page to load: the order the helper itself announces, not a time.
+    fn wait_card_loading(&self, n: u64) {
+        let wanted = format!("card snapshot of tab {n} is loading");
+        loop {
+            let line = self
+                .stderr
+                .recv()
+                .expect("the helper ended before the card reached its load wait");
+            if line.contains(&wanted) {
+                return;
+            }
+        }
+    }
 }
 
 fn spawn_helper() -> Spawned {
@@ -162,12 +181,26 @@ fn spawn_helper() -> Spawned {
         .current_dir(dir.path())
         .env("TMPDIR", "/proc/self/cwd")
         .env("EVORCH_CEF_HELPER", &cef_helper)
+        .env("EVORCH_RENDERER_REPORT_CARD_STAGES", "1")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("XDG_SESSION_TYPE")
         .stdin(channels.helper_stdin)
-        .stdout(channels.helper_stdout);
-    let process = HelperProcess::spawn(&mut command);
+        .stdout(channels.helper_stdout)
+        .stderr(Stdio::piped());
+    let mut process = HelperProcess::spawn(&mut command);
+    let stderr = {
+        use std::io::BufRead;
+        let pipe = process.child.stderr.take().expect("stderr is piped");
+        let (lines, stderr) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                let _ = lines.send(line);
+            }
+        });
+        stderr
+    };
     // `command` still owns the helper's ends; dropping it closes the core's
     // copies, so the helper's exit reads as a closed channel.
     drop(command);
@@ -182,6 +215,7 @@ fn spawn_helper() -> Spawned {
         client,
         process,
         dir,
+        stderr,
     }
 }
 
@@ -624,13 +658,22 @@ fn an_open_arriving_during_a_card_that_never_loads_ends_it_and_is_answered() {
         open_pane(client, n);
     }
     let card = send_card(client, 4, STALL_IN_LOAD);
+    // The Open comes while the card's browser exists and its page is loading (never finishes).
+    spawned.wait_card_loading(4);
     // What the pane's Open does: the card's session is closed (its close is confirmed before
     // the answer), and only then is the Open sent, which takes the fourth place.
     client.close_session(SessionId(4)).unwrap();
     open_pane(client, 5);
     // The card ended without a picture, and its request was answered once.
     match card.wait() {
-        Err(ClientError::Remote(error)) => assert_ne!(error.kind, ErrorKind::Expired, "{error}"),
+        Err(ClientError::Remote(error)) => {
+            // Ended by the close, not by a creation or load timeout and not by the valve.
+            assert!(
+                !matches!(error.kind, ErrorKind::Expired | ErrorKind::Timeout),
+                "{error}"
+            );
+            assert!(error.message.contains("cancelled"), "{error}");
+        }
         other => panic!("the cancelled card has no picture: {other:?}"),
     }
     for n in [1, 2, 3, 5] {
@@ -683,6 +726,7 @@ fn a_shutdown_during_a_card_answers_it_before_the_shutdown() {
     let mut spawned = spawn_helper();
     let client = &spawned.client;
     let card = send_card(client, 1, STALL_IN_LOAD);
+    spawned.wait_card_loading(1);
     assert_eq!(
         client.shutdown(std::time::Duration::from_secs(60)),
         CloseReason::ShutdownAcknowledged
@@ -690,7 +734,10 @@ fn a_shutdown_during_a_card_answers_it_before_the_shutdown() {
     // Answered by the helper, not by the connection's end.
     match card.wait() {
         Err(ClientError::Remote(error)) => {
-            assert_ne!(error.kind, ErrorKind::Expired, "{error}");
+            assert!(
+                !matches!(error.kind, ErrorKind::Expired | ErrorKind::Timeout),
+                "{error}"
+            );
         }
         other => panic!("the card was answered by the helper: {other:?}"),
     }

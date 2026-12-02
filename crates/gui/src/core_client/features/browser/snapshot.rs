@@ -150,12 +150,15 @@ impl BrowserFeature {
         self.snapshots.reset();
     }
 
+    /// A pane Open is on its way to being shown: its page is waited for, read, or handed to the
+    /// owner, or the owner is opening it (`Opening` ends when the pane is ready). Cards wait for
+    /// all of it, so a card is not read or asked for again while the pane is not yet ready.
     fn pane_wants_the_reader(&self) -> bool {
         self.reading.is_some()
             || self.previews.iter().any(|p| {
                 matches!(
                     p.phase,
-                    Phase::Waiting | Phase::Reading(_) | Phase::Starting
+                    Phase::Waiting | Phase::Reading(_) | Phase::Starting | Phase::Opening
                 )
             })
     }

@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use renderer_ipc::*;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 use serde_json::Value;
 
 const GENERATION: RendererGeneration = RendererGeneration(9);
@@ -19,6 +23,9 @@ struct Cards {
     /// Snapshots that reached the backend and wait for the test to report.
     waiting: Mutex<HashMap<TabId, SnapshotDone>>,
     arrived: SyncSender<TabId>,
+    /// One message when a snapshot is registered with the backend: a valve that fires waits for it,
+    /// so its cancel finds the snapshot there.
+    registered: SyncSender<()>,
     cancelled: SyncSender<TabId>,
     /// Whether `cancel_snapshot` can confirm the page closed.
     cancel_confirms: bool,
@@ -66,6 +73,7 @@ impl Backend for Cards {
         done: SnapshotDone,
     ) {
         self.waiting.lock().unwrap().insert(snapshot.tab, done);
+        let _ = self.registered.try_send(());
         self.arrived.send(snapshot.tab).unwrap();
     }
 
@@ -88,11 +96,17 @@ impl Backend for Cards {
 /// A valve that fires at once, or never: a snapshot is then ended by the valve or by its own end.
 struct TestValve {
     fires: bool,
+    registered: Mutex<Receiver<()>>,
 }
 
 impl SnapshotValve for TestValve {
     fn fires(&self, watch: &SnapshotWatch) -> bool {
-        self.fires || !watch.wait_finished(None)
+        if self.fires {
+            // The snapshot is registered with the backend before the valve fires.
+            let _ = lock(&self.registered).recv();
+            return true;
+        }
+        !watch.wait_finished(None)
     }
 }
 
@@ -113,9 +127,11 @@ fn rig_with_valve(cancel_confirms: bool, fires: bool) -> Rig {
     let (frames_core, frames_helper) = UnixStream::pair().unwrap();
     let (arrived_tx, arrived) = sync_channel(8);
     let (cancelled_tx, cancelled) = sync_channel(8);
+    let (registered_tx, registered_rx) = sync_channel(8);
     let cards = Arc::new(Cards {
         waiting: Mutex::new(HashMap::new()),
         arrived: arrived_tx,
+        registered: registered_tx,
         cancelled: cancelled_tx,
         cancel_confirms,
     });
@@ -125,7 +141,10 @@ fn rig_with_valve(cancel_confirms: bool, fires: bool) -> Rig {
             control_helper,
             frames_helper,
             ServeConfig::default(),
-            Arc::new(TestValve { fires }),
+            Arc::new(TestValve {
+                fires,
+                registered: Mutex::new(registered_rx),
+            }),
             move |_| Ok(Shared(backend)),
         )
     });
@@ -355,6 +374,10 @@ fn the_safety_valve_ends_a_snapshot_with_its_own_error() {
         other => panic!("{other:?}"),
     }
     assert_eq!(rig.cancelled.recv().unwrap(), TabId(5));
+    assert!(
+        rig.cards.waiting.lock().unwrap().is_empty(),
+        "the valve's cancel found the registered snapshot and ended it"
+    );
     rig.client.shutdown(Duration::from_secs(3600));
     rig.helper.join().unwrap();
 }

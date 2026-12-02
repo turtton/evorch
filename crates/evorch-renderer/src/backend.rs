@@ -10,7 +10,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use browser_cef::offline::ArtifactBundle;
-use browser_cef::{ArtifactPage, CardEnd, CardJob, CefRuntime, PageSpec, RawFrame, RuntimeConfig};
+use browser_cef::{
+    ArtifactPage, CardEnd, CardJob, CardStage, CefRuntime, PageSpec, RawFrame, RuntimeConfig,
+};
 use renderer_ipc::{
     Backend, BackendContext, ErrorKind, EventSink, FrameQueue, Notices, OpenArtifact, RemoteError,
     SnapshotArtifact, SnapshotDone, SnapshotOutcome, TabGoneReason, TabId, Viewport,
@@ -27,9 +29,16 @@ struct Tab {
 /// one.
 #[derive(Default)]
 struct Cards {
-    jobs: HashMap<TabId, Arc<CardJob>>,
+    /// By tab, with the number of the job: a job that ends removes itself only if it is still the
+    /// one registered, the tab being free again once its answer is given.
+    jobs: HashMap<TabId, (u64, Arc<CardJob>)>,
+    next_job: u64,
     shut_down: bool,
 }
+
+/// Set by a test that must know when a card's page has reached a stage: the helper then says so
+/// on its standard error, which is not otherwise visible to the process that started it.
+const REPORT_CARD_STAGES: &str = "EVORCH_RENDERER_REPORT_CARD_STAGES";
 
 pub struct CefBackend {
     // Fields drop in order: every page is gone before the runtime shuts CEF
@@ -234,6 +243,8 @@ impl Backend for CefBackend {
             return;
         }
         let registry = Arc::clone(&self.cards);
+        cards.next_job += 1;
+        let number = cards.next_job;
         let started = CardJob::start(bundle, spec, move |end| {
             let outcome = match end {
                 CardEnd::Png(png) => SnapshotOutcome::Png(png),
@@ -243,14 +254,28 @@ impl Backend for CefBackend {
                     SnapshotOutcome::CloseUnconfirmed(RemoteError::internal(error))
                 }
             };
-            if !matches!(outcome, SnapshotOutcome::CloseUnconfirmed(_)) {
-                lock(&registry).jobs.remove(&tab);
-            }
+            let unconfirmed = matches!(outcome, SnapshotOutcome::CloseUnconfirmed(_));
+            // Answered first, removed after: a shutdown that finds the job registered waits for
+            // its thread, so it cannot answer `Shutdown` ahead of this answer.
             done.complete(outcome);
+            if !unconfirmed {
+                let mut cards = lock(&registry);
+                if cards.jobs.get(&tab).is_some_and(|(at, _)| *at == number) {
+                    cards.jobs.remove(&tab);
+                }
+            }
         });
         match started {
             Ok(job) => {
-                cards.jobs.insert(tab, job);
+                if std::env::var_os(REPORT_CARD_STAGES).is_some() {
+                    let watched = Arc::clone(&job);
+                    std::thread::spawn(move || {
+                        if watched.wait_stage(CardStage::Loading) {
+                            eprintln!("evorch-renderer: card snapshot of tab {tab} is loading");
+                        }
+                    });
+                }
+                cards.jobs.insert(tab, (number, job));
             }
             // `done` went with the closure and answers the request with an internal error.
             Err(error) => eprintln!("evorch-renderer: card snapshot thread: {error}"),
@@ -258,7 +283,10 @@ impl Backend for CefBackend {
     }
 
     fn cancel_snapshot(&self, tab: TabId) -> Result<(), RemoteError> {
-        let job = lock(&self.cards).jobs.get(&tab).cloned();
+        let job = lock(&self.cards)
+            .jobs
+            .get(&tab)
+            .map(|(_, job)| Arc::clone(job));
         match job {
             Some(job) => job.cancel().map_err(RemoteError::internal),
             None => Ok(()),
@@ -269,7 +297,11 @@ impl Backend for CefBackend {
         let jobs: Vec<_> = {
             let mut cards = lock(&self.cards);
             cards.shut_down = true;
-            cards.jobs.values().cloned().collect()
+            cards
+                .jobs
+                .values()
+                .map(|(_, job)| Arc::clone(job))
+                .collect()
         };
         // Each job's page is closed (and its request answered) before the tabs go: nothing of a
         // snapshot is left running when the backend is dropped.

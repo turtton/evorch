@@ -23,6 +23,9 @@ const CREATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// notice alone cannot tell that apart from a slow close. Running out is an unconfirmed close
 /// (the caller must not free the place), never a confirmation, and it is no page deadline.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Why [`OsrBrowser::create`] gave up waiting. The browser may still arrive (it is closed when it
+/// does), so a caller that must know the page is closed cannot treat this as such.
+pub(crate) const CREATE_TIMED_OUT: &str = "CEF did not create the browser in time";
 /// Renderer crashes recovered by reloading before the user has to reload.
 const AUTO_RELOADS: u32 = 3;
 
@@ -241,7 +244,7 @@ impl OsrBrowser {
             let created = lock(&shared.browser);
             if created.is_none() {
                 shared.abandoned.store(true, Ordering::Release);
-                return Err("CEF did not create the browser in time".into());
+                return Err(CREATE_TIMED_OUT.into());
             }
         }
         Ok(Self {

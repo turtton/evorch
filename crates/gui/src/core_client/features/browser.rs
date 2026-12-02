@@ -273,6 +273,21 @@ impl BrowserFeature {
         }
     }
 
+    /// Tells the owner, as a state change only, whether a pane Open has been accepted and its
+    /// page has not reached it yet. From that moment a card snapshot in the helper is set aside
+    /// and none starts: the Open does not wait for the page to be read to take precedence.
+    fn sync_foreground(&self) {
+        let wanted = self.previews.iter().any(|p| {
+            matches!(
+                p.phase,
+                Phase::Waiting | Phase::Reading(_) | Phase::Starting
+            )
+        });
+        if let (Local::Running(local), Some(scope)) = (&self.local, self.scope()) {
+            local.set_foreground(scope, wanted);
+        }
+    }
+
     /// The owner, started on first use. A failure to start is the reason the page falls back
     /// to its source; the next page tries again.
     fn local(&mut self) -> Result<&LocalPreview, String> {
@@ -336,6 +351,7 @@ impl BrowserFeature {
                 .push(Preview::new(self.next_preview, artifact));
             self.selected = Some(self.next_preview);
         }
+        self.sync_foreground();
     }
 
     fn remove_preview(&mut self, id: PreviewId, ctx: &mut FeatureContext<'_>) {
@@ -345,6 +361,7 @@ impl BrowserFeature {
         }
         self.previews.retain(|p| p.id != id);
         self.select_default();
+        self.sync_foreground();
     }
 
     // ---- drive ----------------------------------------------------------
@@ -365,6 +382,7 @@ impl BrowserFeature {
         for idx in 0..self.previews.len() {
             self.drive_preview(idx, now);
         }
+        self.sync_foreground();
         self.drive_snapshots(ctx);
     }
 
@@ -744,6 +762,7 @@ impl Feature for BrowserFeature {
             Ok(_) => p.phase = Phase::Lost("Unexpected reply from the core".to_owned()),
             Err(error) => p.phase = Phase::Lost(format!("Could not read the page: {error}")),
         }
+        self.sync_foreground();
     }
 
     fn disconnected(&mut self) {
