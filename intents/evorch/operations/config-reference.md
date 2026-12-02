@@ -29,6 +29,7 @@ version = 2          # スキーマバージョン（現在 2。ADR 0014。大�
 [self_improvement]           # 既定で無効。候補とローカル下書きのみ
 [storage.thread_index]       # 会話全文索引（既定で有効、論理予算 512 MiB）
 [storage.thread_retention]   # 自動アーカイブ・期限削除・アーカイブ後の一時ファイル削除の猶予
+[compaction.idle]            # 待機中の自動 compact（既定で無効）
 ```
 
 通常の `Config::load` は未知キー・typo キーだけを無視し、`diagnotics`（ルート直下の typo）、`diagnostics.log_lvl`、`providers.foo.timeout` のような config path を警告ログへ出す。値はログに出さない。有効な provider・routing などの設定はそのまま読み込む。`Config::load_strict` と保存前の検証では未知キーも拒否する。いずれも deep merge と version migration の後のマージ済み値を検証する。
@@ -188,6 +189,38 @@ Phase A は evidence に基づく改善候補とローカルの packet / issue �
 | `collect_lessons` | bool | `true` | 承認済み lesson からの収集（`enabled = false` なら無効） |
 
 範囲外の値は無効時も読み込み・保存で拒否し、丸めない。スキーマ再生成コマンドは後述の [JSON Schema](#json-schema) を参照。
+
+## compaction.idle（待機中の自動 compact）
+
+会話が完了ターンで入力待ちに入っている間に、prompt cache が切れる直前の cache を使って履歴を要約し、次のリクエストが全文を払い直さないようにする機能。**既定で無効**。有効にしても、通常の `compaction.enabled = false` が常に優先する。通常の自動 compaction（`threshold`、`model_overrides`）の意味は変えない。
+
+```toml
+[compaction.idle]
+enabled = true
+threshold_percent = 40          # 整数 1..=70、既定 40
+
+[compaction.idle.providers."work-claude"]
+delay = 4                       # 分。省略 / "inherit" = 継承
+
+[compaction.idle.providers."work-claude".models]
+"claude-opus-4-7" = 55
+"claude-haiku-4-5" = "off"
+```
+
+| キー | 型 | 既定値 | 説明 |
+|---|---|---|---|
+| `enabled` | bool | `false` | 全体スイッチ。実行中の変更も待機中の run に反映する（Off は未発火の予約を直ちに消す） |
+| `threshold_percent` | 整数 | `40` | context 使用量がこの割合（等号を含む）以上のときだけ対象。1..=70 |
+| `providers.<profile>.delay` | 分 / `"off"` / `"inherit"` | 継承 | provider（設定したプロファイル名）単位の時間 |
+| `providers.<profile>.models.<model-id>` | 分 / `"off"` / `"inherit"` | 継承 | 実モデル ID 単位の時間。`/` や `.` を区切りとして再解釈しない |
+
+- **時間の解決順**はモデル → provider → provider 種別の既定。provider が `"off"` でもモデルの分指定は有効。分は 1..=1440 の整数で、`0` を Off の代わりに使えない。範囲外・型違いは無効時も読み込み・保存で拒否する。
+- **種別の既定値**: Claude サブスクリプション 55 分（cache marker が 1h のため）、Anthropic API・OpenAI・OpenRouter 4 分（通常の 5 分 − 1 分。API のモデル別 1h cache を使う環境は明示指定する）、Codex サブスクリプションと cache 寿命の根拠がない種別は Off。明示の分指定はどの種別にも設定できるが、wire を検証していない protocol では **prefix 再利用は未検証**。cache hit そのものは保証しない。
+- **時間の起点は、その run で最後に成功した通常リクエストの送信時刻**（応答完了時刻でも、待機開始時刻でもない）。発火は適格な待機（非 archive の会話 root の完了ターン待ち）に限る。待機に入ってから**最低 60 秒（内部定数）は送らない**。発火予定は `max(cache 期限, 待機入場 + 60 秒)` で、これが `cache 期限 + 30 秒` を超える場合、またはすでに期限を過ぎている場合はその回を見送る。OS の suspend 後に期限を `delay + 30 秒` 超えて起きた timer も送らず、予約を消す。
+- 要約は、最後の成功リクエストの system・tools・設定・送信先を変えずに、最終 assistant 応答と一時的な要約指示を末尾に足して送る。Codex を明示指定した場合も、同一モデルのテキスト要約を使う（ADR 0030 追補）。tool call を含む応答、空・長さ超過・異常終了は成功扱いにしない。
+- **入力との競合**: 履歴置換が確定する前に入力が届いたら、要約リクエストは待たずに中断・破棄し、旧履歴のまま入力を通常どおり処理する（区切りは出ない）。確定した後に届いた入力は新しい履歴に続く。idle の試行は `max_compactions_per_run` の残数を消費しない。
+- **archive 済みの thread は対象外**。archive の判定は host の `sidebar.json`（family 継承と lane close を含む実効状態）で、SQLite の投影ではない。確認できない場合は予約しない。予約中に archive されたら予約を消し、unarchive しても同じ予約は再生しない。
+- 予約・時刻・取消状態は incarnation ローカルで永続化しない。core の終了・handoff・復旧で予約は失われ、再起動後に追い掛けて送ることはない（復旧後に新しく応答を終えて初めて予約する）。
 
 ## storage.thread_index（`ThreadIndexConfig`）
 

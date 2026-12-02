@@ -1240,6 +1240,43 @@ mod tests {
         assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
     }
 
+    // Given: provider `local` whose idle-compaction override lives in a drop-in
+    // When: it is renamed or deleted through the typed saves
+    // Then: both are refused naming the key, and the file is not changed by a byte
+    #[test]
+    fn a_provider_removal_that_strands_a_dropin_idle_override_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let saved = store
+            .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("config.d")).unwrap();
+        std::fs::write(
+            dir.path().join("config.d/idle.toml"),
+            "[compaction.idle.providers.local]\ndelay = 7\n",
+        )
+        .unwrap();
+        let before = std::fs::read(dir.path().join(CONFIG_FILE)).unwrap();
+
+        let renamed = store
+            .save_provider(&saved.revision, Some("local"), &provider_input("moved"))
+            .map(|_| ());
+        let deleted = store.delete_provider(&saved.revision, "local").map(|_| ());
+
+        for result in [renamed, deleted] {
+            match result {
+                Err(SaveError::Invalid(message)) => {
+                    assert!(
+                        message.contains("compaction.idle.providers.local"),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        assert_eq!(std::fs::read(dir.path().join(CONFIG_FILE)).unwrap(), before);
+    }
+
     #[test]
     fn provider_save_rejects_name_collisions_without_replacing_existing_profiles() {
         let dir = tempfile::tempdir().unwrap();

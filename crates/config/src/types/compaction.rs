@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::idle_compaction::IdleCompactionConfig;
+
 /// コンテキスト圧縮の設定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -33,6 +35,8 @@ pub struct CompactionConfig {
     pub max_summary_bytes: u64,
     /// 要約に使用する方式。
     pub summarizer: SummarizerKind,
+    /// 入力待ち (idle) の間に prompt cache が切れる前に先回りして圧縮する設定。
+    pub idle: IdleCompactionConfig,
 }
 
 impl Default for CompactionConfig {
@@ -50,6 +54,7 @@ impl Default for CompactionConfig {
             max_compactions_per_run: 32,
             max_summary_bytes: 16_384,
             summarizer: SummarizerKind::Model,
+            idle: IdleCompactionConfig::default(),
         }
     }
 }
@@ -69,7 +74,10 @@ pub enum SummarizerKind {
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::{CompactionConfig, Config, SummarizerKind};
+    use crate::{
+        CompactionConfig, Config, IdleCompactionConfig, IdleDelay, IdleProviderConfig,
+        SummarizerKind,
+    };
 
     // Given: 既定の Config / When: compaction 設定を参照する / Then: 仕様どおりの既定値である
     #[test]
@@ -155,6 +163,21 @@ summarizer = "structural"
             max_compactions_per_run: 12,
             max_summary_bytes: 4_096,
             summarizer: SummarizerKind::Structural,
+            idle: IdleCompactionConfig {
+                enabled: true,
+                threshold_percent: 55,
+                providers: BTreeMap::from([(
+                    String::from("work"),
+                    IdleProviderConfig {
+                        delay: IdleDelay::Minutes(7),
+                        models: BTreeMap::from([
+                            (String::from("model-a"), IdleDelay::Off),
+                            (String::from("model-b"), IdleDelay::Minutes(30)),
+                            (String::from("model-c"), IdleDelay::Inherit),
+                        ]),
+                    },
+                )]),
+            },
         };
 
         let serialized = toml::to_string(&config).expect("compaction 設定を直列化できる");

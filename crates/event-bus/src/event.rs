@@ -1989,6 +1989,15 @@ pub enum CompactionReason {
     Agent,
     /// 別のモデルへの切り替えに合わせた要約し直しまたは圧縮です (ADR 0030)。
     ModelSwitch,
+    /// 入力待ちの間に prompt cache が切れる前に先回りした圧縮です。
+    /// `delay_minutes` は発火に使った有効時間 (設定値) で、実測の待機時間ではありません。
+    /// `threshold_percent` は発火に使ったコンテキスト使用率の閾値です。
+    Idle {
+        /// 発火に使った有効時間 (分、設定値)。
+        delay_minutes: u32,
+        /// 発火に使った使用率の閾値 (%)。
+        threshold_percent: u32,
+    },
 }
 
 /// Provenance of the context window used for compaction.
@@ -3874,6 +3883,28 @@ mod tests {
                 serde_json::from_str(&json).expect("deserialize CompactionReason");
             assert_eq!(reason, restored, "round-trip mismatch: {tag}");
         }
+    }
+
+    // Given: an idle compaction reason carrying the configured delay and threshold.
+    // When: it is serialized and restored.
+    // Then: both numbers survive and the other reasons stay plain strings.
+    #[test]
+    fn idle_compaction_reason_carries_configured_delay_and_threshold() {
+        let reason = CompactionReason::Idle {
+            delay_minutes: 55,
+            threshold_percent: 40,
+        };
+
+        let json = serde_json::to_string(&reason).expect("serialize idle reason");
+
+        assert_eq!(
+            json,
+            r#"{"idle":{"delay_minutes":55,"threshold_percent":40}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<CompactionReason>(&json).expect("restore idle reason"),
+            reason
+        );
     }
 
     // Given: every request purpose, including the evaluation ones

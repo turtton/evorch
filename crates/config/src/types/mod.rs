@@ -8,6 +8,7 @@ pub mod core;
 pub mod cursor_model;
 pub mod edit_tool;
 pub mod eval;
+pub mod idle_compaction;
 pub mod misc;
 pub mod model_attributes;
 pub mod model_preset;
@@ -42,6 +43,11 @@ pub use core::{
 };
 pub use edit_tool::{EditToolConfig, EditToolSelection, gpt_generation};
 pub use eval::{EvalBudgetConfig, EvalConfig};
+pub use idle_compaction::{
+    IDLE_DELAY_MAX_MINUTES, IDLE_DELAY_MIN_MINUTES, IDLE_LATE_TOLERANCE_SECS,
+    IDLE_THRESHOLD_PERCENT_DEFAULT, IDLE_THRESHOLD_PERCENT_MAX, IDLE_THRESHOLD_PERCENT_MIN,
+    IdleCompactionConfig, IdleDelay, IdleProviderConfig, idle_default_delay_minutes,
+};
 pub use misc::{
     DiagnosticPersistence, DiagnosticsConfig, MetricsConfig, PermissionConfig,
     SelfImprovementConfig,

@@ -128,6 +128,84 @@ impl SidebarArchiveReader {
     }
 }
 
+/// The runtime's view of the sidebar: whether a thread is archived (family inheritance
+/// and lane closes included) and when that may have changed. It holds no strong
+/// reference to the runtime, which owns it.
+pub(super) struct HostArchive {
+    reader: SidebarArchiveReader,
+    runtime: runtime::WeakAgentRuntime,
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl HostArchive {
+    pub(super) fn new(service: &Service, runtime: &AgentRuntime) -> Self {
+        Self {
+            reader: SidebarArchiveReader(service.store.clone()),
+            runtime: runtime.downgrade(),
+            changes: Arc::clone(&service.archive_changes),
+        }
+    }
+}
+
+impl runtime::idle_compaction::ThreadArchiveAuthority for HostArchive {
+    fn state(&self, thread_id: &str) -> runtime::idle_compaction::ThreadArchive {
+        use runtime::idle_compaction::ThreadArchive;
+        let Some(runtime) = self.runtime.upgrade() else {
+            return ThreadArchive::Unknown;
+        };
+        match runtime.with_storage_reader(|db| Ok(self.reader.effective(db, thread_id))) {
+            Ok(Some(state)) => state,
+            _ => ThreadArchive::Unknown,
+        }
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+}
+
+impl SidebarArchiveReader {
+    /// The effective archive state of one thread: the file as `observe` normalizes it,
+    /// with the lane close overlay applied. Anything that cannot be read or resolved is
+    /// `Unknown`; a missing thread is never reported active.
+    fn effective(
+        &self,
+        db: &storage::Database,
+        thread: &str,
+    ) -> runtime::idle_compaction::ThreadArchive {
+        use runtime::idle_compaction::ThreadArchive;
+        let Ok(mut document) = self.0.read_unlocked() else {
+            return ThreadArchive::Unknown;
+        };
+        let Ok(deleted) = db.tombstones() else {
+            return ThreadArchive::Unknown;
+        };
+        document.prune_threads(&|id| deleted.contains_thread(id));
+        let sidebar = &mut document.sidebar;
+        let Ok(snapshot) = db.sidebar_projection_snapshot(
+            sidebar.threads.iter().map(|t| t.id.to_string()).collect(),
+        ) else {
+            return ThreadArchive::Unknown;
+        };
+        if Service::apply_membership(sidebar, &snapshot).is_err() {
+            return ThreadArchive::Unknown;
+        }
+        let Some(id) = sidebar
+            .threads
+            .iter()
+            .find(|record| record.id.to_string() == thread)
+            .map(|record| record.id.clone())
+        else {
+            return ThreadArchive::Unknown;
+        };
+        match sidebar.resolve_effective_states().get(&id) {
+            Some(state) if state.is_resolved() && state.archived => ThreadArchive::Archived,
+            Some(state) if state.is_resolved() => ThreadArchive::Active,
+            _ => ThreadArchive::Unknown,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +283,90 @@ mod tests {
         );
         assert!(normal.archived);
         assert_eq!(normal.archive_revision, 5);
+    }
+
+    // Given: the file archives a family while the asynchronous projection still says
+    // active, a tombstoned thread, an unresolvable thread and one the file lacks
+    // When: the effective archive state is read for each
+    // Then: the file wins, and only a resolved unarchived thread is Active
+    #[test]
+    fn effective_archive_state_comes_from_the_file_and_never_defaults_to_active() {
+        use runtime::idle_compaction::ThreadArchive;
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let writer = storage.handle();
+        let store = SidebarStore::new(dir.path().join("sidebar.json"));
+        let mut document = SidebarDocument::default();
+        let project = ProjectId::new("p");
+        document
+            .sidebar
+            .add_project(project.clone(), "p", dir.path())
+            .unwrap();
+        let archived = ThreadId::new("archived");
+        let mut orphan = ThreadRecord::new(ThreadId::new("unresolved"), project.clone(), "orphan");
+        orphan.parent_thread_id = Some(ThreadId::new("no-parent"));
+        document.sidebar.threads = vec![
+            ThreadRecord::new(archived.clone(), project.clone(), "archived"),
+            ThreadRecord::new(ThreadId::new("active"), project.clone(), "active"),
+            ThreadRecord::new(ThreadId::new("deleted"), project, "deleted"),
+            orphan,
+        ];
+        document
+            .sidebar
+            .set_family_archived(&archived, true, 7)
+            .unwrap();
+        store.write(&store.lock().unwrap(), &document).unwrap();
+        writer
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "archived".into(),
+                archived: Some(false),
+                archive_revision: 4,
+                ..Default::default()
+            }])
+            .unwrap();
+        rusqlite::Connection::open(&config.db_path).unwrap().execute(
+            "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES('deleted','deleted',1)",
+            [],
+        ).unwrap();
+        let area =
+            WorkspaceArea::with_store(store.clone(), None, vec![], None, |id| id == "deleted")
+                .with_mirror(writer);
+        let db = storage::Database::open(&config).unwrap();
+        let reader = area.archive_reader().unwrap();
+
+        // A holder of the sidebar lock does not delay the read.
+        let lock = store.lock().unwrap();
+        let state = |id: &str| reader.effective(&db, id);
+        assert_eq!(state("archived"), ThreadArchive::Archived);
+        assert_eq!(state("active"), ThreadArchive::Active);
+        assert_eq!(state("deleted"), ThreadArchive::Unknown);
+        assert_eq!(state("unresolved"), ThreadArchive::Unknown);
+        assert_eq!(state("absent"), ThreadArchive::Unknown);
+        drop(lock);
+    }
+
+    // Given: a service that announces its saves / When: one is published
+    // Then: a subscriber made before it sees a change
+    #[test]
+    fn a_published_save_ticks_the_archive_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let area = WorkspaceArea::with_store(
+            SidebarStore::new(dir.path().join("sidebar.json")),
+            None,
+            vec![],
+            None,
+            |_| false,
+        );
+        let service = area.inner.as_ref().unwrap();
+        let changes = service.archive_changes.subscribe();
+        assert!(!changes.has_changed().unwrap());
+
+        service.publish();
+
+        assert!(changes.has_changed().unwrap());
     }
 }

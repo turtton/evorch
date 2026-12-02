@@ -14,6 +14,7 @@ use providers::{
 };
 
 use crate::RunId;
+use crate::idle_compaction::{IdleClock, IdleOrigin, IdleStamp};
 
 const FRAMING: &str = "This is a one-off side question, not part of the conversation above. \
 Answer it briefly from what is already in the conversation. You have no tool access here, so do \
@@ -79,6 +80,12 @@ pub struct BtwSnapshot {
     auth: ProviderAuth,
     context_window: Option<u64>,
     final_assistant: Option<Message>,
+    /// The route this request was sent through and when. Only the idle timer reads it.
+    origin: IdleOrigin,
+    sent: IdleStamp,
+    /// The request carried no forced tool choice and no output schema, which a snapshot
+    /// strips: only then is it the request the provider actually saw.
+    exact: bool,
 }
 
 impl std::fmt::Debug for BtwSnapshot {
@@ -99,6 +106,95 @@ impl BtwSnapshot {
             run_id: self.source_run_id.clone(),
             settled: self.final_assistant.is_some(),
         }
+    }
+
+    /// Which publication this snapshot is; a new request replaces it with a larger one.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn origin(&self) -> &IdleOrigin {
+        &self.origin
+    }
+
+    pub(crate) fn sent(&self) -> IdleStamp {
+        self.sent
+    }
+
+    pub(crate) fn request_messages(&self) -> &[Message] {
+        &self.request.messages
+    }
+
+    /// The run's final answer, once the request this snapshot froze has settled.
+    pub(crate) fn final_assistant(&self) -> Option<&Message> {
+        self.final_assistant.as_ref()
+    }
+
+    /// The one request an idle summary sends: the frozen request unchanged (system,
+    /// tools, `tool_choice` and every setting included), the final answer, then the
+    /// summary instruction. `None` until the request has settled.
+    pub(crate) fn idle_summary_request(&self, instruction: String) -> Option<ChatRequest> {
+        if !self.exact {
+            return None;
+        }
+        let final_assistant = self.final_assistant.clone()?;
+        let mut request = self.request.clone();
+        request.messages.push(final_assistant);
+        request.messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: instruction }],
+        });
+        let turn = self
+            .request
+            .observation
+            .as_ref()
+            .and_then(|observation| observation.turn.clone());
+        request.observation = Some(ObservationContext {
+            attempts: None,
+            turn,
+            run_id: self.source_run_id.clone(),
+            purpose: event_bus::RequestPurpose::Compaction,
+        });
+        Some(request)
+    }
+
+    /// The request the next idle summary is built on, as it was sent.
+    pub(crate) fn frozen_request(&self) -> &ChatRequest {
+        &self.request
+    }
+
+    /// Whether the replay scope (endpoint and account of a Responses request) the client
+    /// resolves now is the one the frozen request carried. A request that names no scope
+    /// has nothing to compare, and a failed resolution proves nothing.
+    pub(crate) async fn scope_unchanged(&self) -> bool {
+        let expected = self
+            .request
+            .responses_replay
+            .as_ref()
+            .and_then(|replay| replay.expected_scope.clone());
+        match self
+            .client
+            .resolve_responses_scope(&self.auth, &self.request)
+            .await
+        {
+            Ok(now) => now == expected,
+            Err(_) => false,
+        }
+    }
+
+    /// Sends an idle summary request through the client the frozen request used.
+    ///
+    /// # Errors
+    /// The provider failure, with the credential scrubbed.
+    pub(crate) async fn send_idle_summary(
+        &self,
+        request: &ChatRequest,
+        bus: &event_bus::EventBus,
+    ) -> Result<providers::ChatResponse, String> {
+        self.client
+            .send_streaming(&self.auth, request, bus)
+            .await
+            .map_err(|error| self.scrub(&error.to_string()))
     }
 
     /// The one request a side question sends. Everything before the new user
@@ -214,6 +310,7 @@ impl BtwSlot {
 pub struct BtwPublisher {
     run_id: String,
     slot: Arc<BtwSlot>,
+    clock: Arc<dyn IdleClock>,
 }
 
 impl std::fmt::Debug for BtwPublisher {
@@ -235,11 +332,16 @@ impl PartialEq for BtwPublisher {
 impl Eq for BtwPublisher {}
 
 impl BtwPublisher {
-    pub(crate) fn new(run_id: String, slot: Arc<BtwSlot>) -> Self {
-        Self { run_id, slot }
+    pub(crate) fn new(run_id: String, slot: Arc<BtwSlot>, clock: Arc<dyn IdleClock>) -> Self {
+        Self {
+            run_id,
+            slot,
+            clock,
+        }
     }
 
-    /// Records the request about to be sent, with the client that sends it.
+    /// Records the request about to be sent, with the client that sends it. A request
+    /// published this way names no route, so it is never idle-compacted from.
     pub fn publish(
         &self,
         request: &ChatRequest,
@@ -247,6 +349,32 @@ impl BtwPublisher {
         auth: ProviderAuth,
         context_window: Option<u64>,
     ) {
+        self.publish_routed(
+            request,
+            client,
+            auth,
+            context_window,
+            IdleOrigin {
+                profile: String::new(),
+                model_id: String::new(),
+                attributes: config::ModelAttributes::default(),
+                connection: None,
+            },
+        );
+    }
+
+    /// Records the request about to be sent, with the client that sends it, the route it
+    /// goes through and the time it is handed over.
+    pub(crate) fn publish_routed(
+        &self,
+        request: &ChatRequest,
+        client: Arc<dyn ProviderClient>,
+        auth: ProviderAuth,
+        context_window: Option<u64>,
+        origin: IdleOrigin,
+    ) {
+        let sent = IdleStamp::take(self.clock.as_ref());
+        let exact = request.tool_choice.is_none() && request.output_schema.is_none();
         let mut request = request.clone();
         request.output_schema = None;
         request.tool_choice = None;
@@ -261,16 +389,19 @@ impl BtwPublisher {
             auth,
             context_window,
             final_assistant: None,
+            origin,
+            sent,
+            exact,
         }));
     }
 
     /// Adds the run's final answer to the newest snapshot, so a question asked
-    /// after the turn sees it. Tool-call turns never reach this.
-    pub fn settle(&self, message: Message) {
+    /// after the turn sees it. Tool-call turns never reach this. Returns the
+    /// publication that was settled.
+    pub fn settle(&self, message: Message) -> Option<u64> {
         let mut state = self.slot.lock();
-        let Some(current) = state.current.take() else {
-            return;
-        };
+        let current = state.current.take()?;
+        let generation = current.generation;
         state.current = Some(Arc::new(BtwSnapshot {
             source_run_id: current.source_run_id.clone(),
             generation: current.generation,
@@ -279,7 +410,11 @@ impl BtwPublisher {
             auth: current.auth.clone(),
             context_window: current.context_window,
             final_assistant: Some(message),
+            origin: current.origin.clone(),
+            sent: current.sent,
+            exact: current.exact,
         }));
+        Some(generation)
     }
 }
 
@@ -303,7 +438,7 @@ impl BtwRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn publisher(&self, run: RunId) -> BtwPublisher {
+    pub(crate) fn publisher(&self, run: RunId, clock: Arc<dyn IdleClock>) -> BtwPublisher {
         let mut guard = self.lock();
         let Slots {
             by_run,
@@ -327,7 +462,7 @@ impl BtwRegistry {
             }
             slot
         };
-        BtwPublisher::new(run.to_string(), slot)
+        BtwPublisher::new(run.to_string(), slot, clock)
     }
 
     pub(crate) fn snapshot(&self, run: RunId) -> Result<Arc<BtwSnapshot>, BtwError> {
@@ -367,7 +502,7 @@ impl crate::AgentRuntime {
     }
 
     pub(crate) fn btw_publisher(&self, run: RunId) -> BtwPublisher {
-        self.shared.btw.publisher(run)
+        self.shared.btw.publisher(run, self.idle_clock())
     }
 }
 
@@ -383,7 +518,7 @@ mod tests {
     fn idle_slots_are_released_oldest_first_beyond_the_cap() {
         let registry = BtwRegistry::default();
         for index in 0..(MAX_SLOTS as u64 + 10) {
-            drop(registry.publisher(RunId::new(index)));
+            drop(registry.publisher(RunId::new(index), crate::idle_compaction::system_clock()));
         }
         assert_eq!(slots(&registry), MAX_SLOTS);
         assert_eq!(
@@ -401,7 +536,9 @@ mod tests {
     fn a_slot_a_live_run_holds_is_never_evicted() {
         let registry = BtwRegistry::default();
         let live: Vec<_> = (0..(MAX_SLOTS as u64 + 10))
-            .map(|index| registry.publisher(RunId::new(index)))
+            .map(|index| {
+                registry.publisher(RunId::new(index), crate::idle_compaction::system_clock())
+            })
             .collect();
         assert_eq!(
             slots(&registry),
@@ -417,8 +554,8 @@ mod tests {
     #[test]
     fn forgetting_a_run_drops_only_that_slot() {
         let registry = BtwRegistry::default();
-        drop(registry.publisher(RunId::new(1)));
-        drop(registry.publisher(RunId::new(2)));
+        drop(registry.publisher(RunId::new(1), crate::idle_compaction::system_clock()));
+        drop(registry.publisher(RunId::new(2), crate::idle_compaction::system_clock()));
         registry.forget(RunId::new(1));
         assert_eq!(
             registry.snapshot(RunId::new(1)).unwrap_err(),
