@@ -44,13 +44,15 @@ async fn a_lead_and_its_lane_read_only_their_own_interrupted_plan_and_reuse_thei
         EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {run_id,to:AgentRunPhase::Waiting,..}) if run_id==&lane.to_string())) {
         events.extend(through_phase(&mut h.receiver,lane,AgentRunPhase::Waiting).await);
     }
-    for (run, title) in [(lead, "Lead coordination"), (lane, "Lane delivery")] {
+    // The lead's plan already holds the leaf that follows its lane (made at lane_open, then
+    // started: revision 2); the lane's own plan is empty.
+    for (run, title, revision) in [(lead, "Lead coordination", 2), (lane, "Lane delivery", 0)] {
         events.extend(
             send_turn(
                 &mut h,
                 run,
                 vec![
-                    update(title, 0, json!([add(title, "in_progress")])),
+                    update(title, revision, json!([add(title, "in_progress")])),
                     text_response("planned"),
                 ],
             )
@@ -78,13 +80,32 @@ async fn a_lead_and_its_lane_read_only_their_own_interrupted_plan_and_reuse_thei
         .conversation_plan_tree(&lane_thread, None, None)
         .unwrap();
     assert_ne!(lead_plan.plan_id, lane_plan.plan_id);
-    for plan in [&lead_plan, &lane_plan] {
-        assert_eq!(plan.revision, 2);
-        assert_eq!(
-            plan.nodes[0].status,
-            Some(event_bus::conversation_plan::PlanTaskStatus::Interrupted)
-        );
-    }
+    use event_bus::conversation_plan::PlanTaskStatus;
+    let status_of = |plan: &storage::conversation_plan::PlanTreePage, title: &str| {
+        plan.nodes
+            .iter()
+            .find(|node| node.title == title)
+            .unwrap_or_else(|| panic!("{title} is not in the plan"))
+            .status
+    };
+    assert_eq!(lane_plan.revision, 2);
+    assert_eq!(
+        lead_plan.revision, 4,
+        "lane leaf, its start, own task, reconcile"
+    );
+    assert_eq!(
+        status_of(&lane_plan, "Lane delivery"),
+        Some(PlanTaskStatus::Interrupted)
+    );
+    assert_eq!(
+        status_of(&lead_plan, "Lead coordination"),
+        Some(PlanTaskStatus::Interrupted)
+    );
+    // The lane the lead still follows is not interrupted by the reconciliation.
+    assert_eq!(
+        status_of(&lead_plan, "Independent lane"),
+        Some(PlanTaskStatus::InProgress)
+    );
     let before = requests.len();
     for run in [lead, lane] {
         events.extend(
