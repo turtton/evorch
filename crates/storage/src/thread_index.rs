@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{RunContextRecord, RunLedgerEntry, threads::ThreadRunRow};
 
 pub const PROVENANCE_FORMAT_VERSION: u32 = 1;
-pub const EXTRACTOR_VERSION: u32 = 2;
+pub const EXTRACTOR_VERSION: u32 = 3;
 pub const GUARDED_REFERENCE_VERSION: u32 = 1;
 pub const DEFAULT_THREAD_INDEX_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub const TOOL_USE_MAX_BYTES: usize = 4096;

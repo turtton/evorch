@@ -155,7 +155,24 @@ async fn non_handoff_plan_description_change_keeps_history_and_reuses_prefix() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Predecessor {
+    Description,
+    PlanLink,
+    LaneOpen,
+}
+
 pub(super) async fn non_handoff(wire: Wire, link: bool) {
+    let predecessor = if link {
+        Predecessor::PlanLink
+    } else {
+        Predecessor::Description
+    };
+    non_handoff_with(wire, predecessor).await;
+}
+
+pub(super) async fn non_handoff_with(wire: Wire, which: Predecessor) {
+    let link = which != Predecessor::Description;
     let h = harness_with_wire(
         wire,
         vec![
@@ -178,8 +195,9 @@ pub(super) async fn non_handoff(wire: Wire, link: bool) {
     };
     let storage = storage::Storage::open(config.clone()).unwrap();
     let predecessor = Arc::new(wait_schema::PredecessorCatalog {
-        plan_description: !link,
-        plan_link: link,
+        plan_description: which == Predecessor::Description,
+        plan_link: which == Predecessor::PlanLink,
+        lane_open_plan_link: which == Predecessor::LaneOpen,
         ..Default::default()
     });
     let (old, _, mut old_receiver) = process_with_catalog(
@@ -228,7 +246,15 @@ pub(super) async fn non_handoff(wire: Wire, link: bool) {
     assert_eq!(requests.len(), 4);
     let boundary = 2;
     let successor = predecessor.successor_tools.lock().unwrap();
-    if link {
+    if which == Predecessor::LaneOpen {
+        super::lane_open_plan_link::assert_transition(
+            wire,
+            &requests,
+            boundary,
+            &super::lane_open_plan_link::old_tools(&successor),
+            &successor,
+        );
+    } else if link {
         super::plan_link_tools::assert_transition(
             wire,
             &requests,

@@ -24,6 +24,77 @@
 
 use event_bus::PlanTaskStatus;
 
+/// The management relation a lane's link follows when the lane is opened: its first.
+/// A detach or a reattach starts the next one, and a link only ever belongs to one.
+pub const LANE_OPENING_RELATION: u64 = 1;
+
+/// The source ID of the link of a lane under its `relation`th management relation. Each
+/// relation has its own key, so the link of an earlier relation, once ended, is never found
+/// again by a later one.
+#[must_use]
+pub fn lane_link_source_id(lane_id: &str, relation: u64) -> String {
+    format!("{lane_id}:{relation}")
+}
+
+/// The lane a lane link's source ID names.
+#[must_use]
+pub fn lane_of_link_source(source_id: &str) -> Option<&str> {
+    source_id
+        .rsplit_once(':')
+        .map(|(lane_id, _)| lane_id)
+        .filter(|lane_id| !lane_id.is_empty())
+}
+
+/// The state a managed lane shows its lead's plan leaf, from the lead's own view of the
+/// ledger and nothing else. Everything the lead cannot see yet is left out: a report of an
+/// older brief or management relation, report and error text, and, under the summary
+/// policy, a report that is not a closing one.
+///
+/// | The lead's view of the lane | Leaf |
+/// |---|---|
+/// | intent made, never started | `pending` |
+/// | intent stopped or cancelled before it started | `interrupted` |
+/// | started, no current report, or `working` | `in_progress` |
+/// | `waiting` / `blocked` (attached) | `blocked` |
+/// | `ready` (waiting to be collected and closed), `failed` | `blocked` |
+/// | closed by the lead or a human | `completed` |
+/// | discarded | `interrupted` |
+#[must_use]
+pub fn lane_plan_status(
+    lane: &crate::lanes::LaneRecord,
+    latest_report: Option<&crate::lanes::LaneReport>,
+    close: Option<event_bus::lane::LaneCloseKind>,
+) -> PlanTaskStatus {
+    use crate::lanes::{LanePolicy, LaneStatus};
+    use event_bus::lane::LaneCloseKind;
+    if lane.start_blocked_reason.is_some() && !lane.is_started() {
+        return PlanTaskStatus::Interrupted;
+    }
+    if !lane.is_started() {
+        return PlanTaskStatus::Pending;
+    }
+    match close {
+        Some(LaneCloseKind::LeadClosed | LaneCloseKind::HumanClosed) => {
+            return PlanTaskStatus::Completed;
+        }
+        Some(LaneCloseKind::Discarded) => return PlanTaskStatus::Interrupted,
+        None => {}
+    }
+    let current = latest_report.filter(|report| {
+        report.management_revision == lane.management_revision
+            && report.brief_revision == lane.brief_revision
+    });
+    match current.map(|report| report.status) {
+        None | Some(LaneStatus::Working) => PlanTaskStatus::InProgress,
+        Some(LaneStatus::Waiting | LaneStatus::Blocked) if lane.policy == LanePolicy::Summary => {
+            PlanTaskStatus::InProgress
+        }
+        Some(
+            LaneStatus::Waiting | LaneStatus::Blocked | LaneStatus::Ready | LaneStatus::Failed,
+        ) => PlanTaskStatus::Blocked,
+    }
+}
+
 /// What kind of source a link follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlanLinkKind {
@@ -92,6 +163,9 @@ pub enum ProjectionGuard {
     /// Only a leaf that is `pending` or `in_progress` (a source that cannot be observed
     /// any more is given up on, but a state it already reported stays).
     OnlyWhileActive,
+    /// The source's tracking ends with this notice: the leaf takes the state unless it is
+    /// `completed` (finished work stays), and the link is released in the same transaction.
+    EndUnlessCompleted,
 }
 
 /// A notice of the state a source is in.

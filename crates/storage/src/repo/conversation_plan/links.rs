@@ -392,6 +392,16 @@ pub(super) fn project(
         SecretGuard::from_env().check_text("conversation_plan", "source_run_id", run)?;
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    project_in(tx, notice, limits, accounting)
+}
+
+/// [`project`] inside a transaction the caller opened; it commits it.
+fn project_in(
+    tx: Transaction<'_>,
+    notice: PlanLinkProjection,
+    limits: &HardLimits,
+    accounting: &mut EventAccounting,
+) -> Result<WriteOutcome, StorageError> {
     let Some(link) = find(&tx, notice.kind, &notice.source_id)? else {
         return Ok(nothing(PlanLinkOutcome::NotLinked));
     };
@@ -422,14 +432,19 @@ pub(super) fn project(
         tx.commit()?;
         return Ok(nothing(PlanLinkOutcome::Released));
     };
+    let ends = notice.guard == ProjectionGuard::EndUnlessCompleted;
     let keeps = node.status == Some(notice.status)
         || (notice.guard == ProjectionGuard::OnlyWhileActive
             && !matches!(
                 node.status,
                 Some(PlanTaskStatus::Pending | PlanTaskStatus::InProgress)
-            ));
+            ))
+        || (ends && node.status == Some(PlanTaskStatus::Completed));
     if keeps {
         raise_stamp(&tx, notice.kind, &notice.source_id, notice.stamp)?;
+        if ends {
+            release_source(&tx, notice.kind, &notice.source_id)?;
+        }
         tx.commit()?;
         let (_, progress) = old.flatten();
         let mut applied = unchanged(existing.as_ref(), row.revision, progress);
@@ -456,8 +471,86 @@ pub(super) fn project(
         accounting,
     )?;
     raise_stamp(&tx, notice.kind, &notice.source_id, notice.stamp)?;
+    if ends {
+        release_source(&tx, notice.kind, &notice.source_id)?;
+    }
     staged.applied.link = Some(PlanLinkOutcome::Projected);
     commit_staged(tx, staged, accounting)
+}
+
+/// Whether `task_id` is a leaf of the plan of `thread_id` that a link could take now:
+/// open, a leaf and followed by no source. Reads only; the bind checks the same again.
+pub(crate) fn check_link_target(
+    conn: &Connection,
+    thread_id: &str,
+    task_id: &str,
+) -> Result<(), StorageError> {
+    ensure_live_thread(conn, thread_id)?;
+    let existing = plan_row(conn, thread_id)?;
+    let old = match &existing {
+        Some(row) => load_tree(conn, row)?,
+        None => PlanTree::empty(plan_id_for_thread(thread_id)),
+    };
+    let taken = active_task_ids(conn, &old.plan_id)?;
+    check_target(&old, existing.as_ref(), task_id, &taken).map_err(reject)
+}
+
+/// Makes the leaf of a lane's link hold the state the lane has now, from the ledger as this
+/// transaction reads it. A link whose lane is no longer managed by the link's owner under
+/// the relation it was made for ends here: its leaf is interrupted (unless completed) and
+/// released. Nothing a caller passes decides the state.
+pub(super) fn sync_lane(
+    conn: &Connection,
+    source_id: &str,
+    limits: &HardLimits,
+    accounting: &mut EventAccounting,
+) -> Result<WriteOutcome, StorageError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some(link) = find(&tx, PlanLinkKind::Lane, source_id)? else {
+        return Ok(nothing(PlanLinkOutcome::NotLinked));
+    };
+    if !link.active {
+        return Ok(nothing(PlanLinkOutcome::Released));
+    }
+    let lane = match crate::conversation_plan::lane_of_link_source(source_id) {
+        Some(lane_id) if ensure_live_thread(&tx, &link.owner_thread_id).is_ok() => {
+            crate::repo::lanes::get(&tx, lane_id)?
+        }
+        _ => None,
+    };
+    let Some(lane) = lane else {
+        release_source(&tx, PlanLinkKind::Lane, source_id)?;
+        tx.commit()?;
+        return Ok(nothing(PlanLinkOutcome::Released));
+    };
+    let relation = crate::repo::lanes::relation_epoch(&tx, &lane.lane_id)?;
+    let ended = !lane.policy.is_managed()
+        || lane.lead_thread_id.as_deref() != Some(link.owner_thread_id.as_str())
+        || relation != link.generation;
+    let (status, guard) = if ended {
+        (
+            PlanTaskStatus::Interrupted,
+            ProjectionGuard::EndUnlessCompleted,
+        )
+    } else {
+        let report = crate::repo::lanes::latest_report(&tx, &lane)?;
+        let close =
+            crate::repo::lane_control::current_close(&tx, &lane.lane_id)?.map(|close| close.kind);
+        (
+            crate::conversation_plan::lane_plan_status(&lane, report.as_ref(), close),
+            ProjectionGuard::Any,
+        )
+    };
+    let notice = PlanLinkProjection {
+        kind: PlanLinkKind::Lane,
+        source_id: source_id.to_owned(),
+        generation: Some(link.generation),
+        stamp: link.stamp,
+        status,
+        guard,
+        source_run_id: lane.root_run_id.clone(),
+    };
+    project_in(tx, notice, limits, accounting)
 }
 
 /// The links of the plan owned by `thread_id`, in creation order.

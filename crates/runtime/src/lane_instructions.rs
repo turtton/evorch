@@ -92,6 +92,9 @@ impl AgentRuntime {
         }
         let destination = lane.map(|lane| lane.thread_id);
         drop(completion);
+        if operation.changed {
+            self.sync_lane_plan(&lane_id);
+        }
         if delivery == Some(LaneInstructionDelivery::Queued)
             && let Some(thread) = destination
         {

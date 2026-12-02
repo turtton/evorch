@@ -151,6 +151,58 @@ child that a message brings back to run is followed again from its state then,
 without a new delegation. A leaf that already shows the child's last state
 (`completed`) is kept until then.
 
+## Leaves that follow a lane
+
+`lane_open` takes the same optional top-level `plan_task_id`, with the same
+rules: named, an open, unfollowed leaf of the caller's own plan; omitted, a
+top-level leaf titled with the brief's `objective` collapsed to one line (at most
+256 bytes; `lane <id>` when that is empty or cannot be stored). A named ID that
+cannot be taken is refused before anything exists: no lane intent, no root run
+and no plan change. An omitted ID never stops a lane: when the leaf cannot be
+added the lane still starts and a `CONVERSATION_PLAN_LINK_FAILED` warning says
+it is untracked. The ID is never part of the brief, the lane's prompt, its
+config or `lane_open`'s result, and a lane's root never sees its lead's plan. A
+detached lane has no lead to follow it: it gets no leaf and no link, and a
+named ID with a detached brief is refused before anything is created.
+
+The leaf follows the lane as its lead sees it in the ledger. The state is
+computed by storage in the transaction that writes the leaf, from the current
+facts only, so a late, repeated or reordered notice cannot leave an older
+state behind. A report counts only while it belongs to the lane's current
+brief and management revision.
+
+| The lane's lead sees | Leaf |
+| --- | --- |
+| created, root not started | `pending` |
+| started, or the current report is `working` (or there is none yet) | `in_progress` |
+| the current report is `waiting` or `blocked` | `blocked` |
+| the current report is `ready`, not yet closed | `blocked`: the lead has to collect and close it |
+| the current report is `failed` | `blocked` |
+| closed by the lead or a human (`LeadClosed`, `HumanClosed`) | `completed` |
+| discarded, or the start was stopped or cancelled by the operator | `interrupted` |
+| detached, or handed to another lead | `interrupted` (`completed` stays), and the tracking ends |
+
+`blocked` therefore covers a lane that waits on something and a lane whose
+work is done but not yet collected; the lead's next step in both is its own.
+A close that already stands is not news (`AlreadyClosed` changes nothing). A
+later input or brief revision that clears the close, or a new report, moves
+the leaf back to what the facts say then (a `ready` of an older brief no
+longer counts). With the `summary` policy the lead never sees `waiting` or
+`blocked` reports, so the leaf stays `in_progress` until the closing report:
+the leaf is no back channel for what the policy keeps out. The text of a report
+or an error is never copied into `result` or `blocker`.
+
+The same ownership rules as for delegations apply: titles and notes are the
+parent's, a status change to a different value, a parent node, removal or
+clear ends the tracking, and an ended link stays so that a late notice or a
+retry of the same `lane_open` creation key cannot bring it back. A retry finds
+the same lane and the same leaf; if the first attempt stopped after the lane's
+intent was stored and before the leaf was, the retry makes the leaf. Detaching
+a lane ends the tracking; reattaching it is a new management relation and
+does not bring the old link back, and no new leaf is made for it. Notifying
+the lead, ACKs, spawn credit, goals, wakes and finish decisions are not
+affected, and nothing changes the system prompt, tools or sent history.
+
 ## History tools do not replay plan input or output
 
 A plan is read only with `plan_read`, by the root that owns it. The four tools
@@ -162,8 +214,8 @@ children, and every way of reaching a record: hits, hit counts, snippets,
 `around` refs and their neighbours, continuation cursors and the existing
 search index. A `ToolResult` whose tool name cannot be determined from its
 call (no matching call, or one call ID used by two different tools) is treated
-the same way, because it may be plan output. A `delegate` call is not hidden: its
-prompt and every other field stay readable at their old refs. Only its top-level
+the same way, because it may be plan output. A `delegate` or `lane_open` call is not hidden: its
+prompt, brief and every other field stay readable at their old refs. Only its top-level
 `plan_task_id`, which is an ID of the caller's plan, is left out, and the refusal
 result of a named ID that the plan could not take is treated as plan output. A
 `plan_task_id` written inside the prompt or another object is the caller's own
@@ -182,10 +234,10 @@ through these tools; it calls `plan_read`.
 - The field is dropped from a copy of the call, never from the stored one:
   `thread_read` and `history_read` do it when they read the saved message, and
   the search index does it before the call's text is cut to its size limit
-  (4096 bytes), so no half-read JSON is ever searched for the key. A `delegate`
+  (4096 bytes), so no half-read JSON is ever searched for the key. A `delegate` or `lane_open`
   call is therefore one ordinary block, with its position, call ID and prompt,
   found by what it says and read in full through its ref. The index rows are a
-  derived copy: raising the extractor version (now 2) makes every row of the
+  derived copy: raising the extractor version (now 3) makes every row of the
   earlier version count as not current, so it adds no hit, count or snippet,
   until the writer extracts the run again from the unchanged saved messages.
   Saved messages, their revisions and provenance, and existing guarded refs are

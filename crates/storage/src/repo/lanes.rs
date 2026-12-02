@@ -423,7 +423,23 @@ pub(crate) fn reports(
         .collect::<Result<_, _>>()?)
 }
 
-fn latest_report(conn: &Connection, lane: &LaneRecord) -> Result<Option<LaneReport>, StorageError> {
+/// Which management relation the lane is in: 1 from its creation, and one more for every
+/// detach and every reattach it went through (each is recorded with its own receipt, in the
+/// transaction that changed the lane).
+pub(crate) fn relation_epoch(conn: &Connection, lane_id: &str) -> Result<u64, StorageError> {
+    let ended: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM lane_management_receipts WHERE lane_id = ?1 \
+         AND json_extract(request_json, '$.action.type') IN ('detach', 'reattach')",
+        [lane_id],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(ended).unwrap_or(0) + 1)
+}
+
+pub(crate) fn latest_report(
+    conn: &Connection,
+    lane: &LaneRecord,
+) -> Result<Option<LaneReport>, StorageError> {
     if lane.latest_report_seq == 0 {
         return Ok(None);
     }

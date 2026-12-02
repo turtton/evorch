@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 #[serde(deny_unknown_fields)]
 struct OpenArgs {
     brief: LaneBrief,
+    /// A leaf of the caller's plan for the lane to follow; see `create_lane_planned`.
+    #[serde(default)]
+    plan_task_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +115,11 @@ pub(super) fn open(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
         }
         return error(state.budget.spawn_credits.uncollected_lane_rejection(limit));
     }
-    let opened = runtime.open_lane(state.caller_run_id(), &key, args.brief);
+    let plan = crate::conversation_plan::lane_link::LanePlanRequest {
+        task_id: args.plan_task_id,
+        mailbox: &state.task.mailbox,
+    };
+    let opened = runtime.open_lane_planned(state.caller_run_id(), &key, args.brief, Some(&plan));
     // Count only an intent that became durable in this attempt. An old snapshot
     // can lack the marker for an existing intent; retrying it is not a new open
     // and must not be used as an implicit repair of lost crash bookkeeping.
@@ -134,6 +141,9 @@ pub(super) fn open(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
             // Pending admission is not progress; the prepared-context
             // registration delivers identified credit through publish_budget.
             serialize(&opened)
+        }
+        Err(e) if e.code == crate::conversation_plan::lane_link::PLAN_LINK_REFUSED => {
+            error(e.message)
         }
         Err(e) => failure(e),
     }
@@ -467,8 +477,8 @@ pub(super) fn brief_schema() -> Value {
 pub(super) fn open_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "Open an independent Orchestrator lane from an agent-authored brief; does not transfer this lead's goal or ownership. Workspace declarations grant no permissions. Returns lane/thread/root IDs. Attached root questions go to the lead only when durable delivery is bound; otherwise questions go to the user. Use lane_list for reports; ready remains unverified.",
-        json!({"brief":brief_schema()}),
+        "Open an independent Orchestrator lane from an agent-authored brief; does not transfer this lead's goal or ownership. Workspace declarations grant no permissions. Returns lane/thread/root IDs. Attached root questions go to the lead only when durable delivery is bound; otherwise questions go to the user. Use lane_list for reports; ready remains unverified. A leaf of this conversation's plan follows the lane's public state; without plan_task_id, a top-level leaf is created for it.",
+        json!({"brief":brief_schema(),"plan_task_id":{"type":"string","description":"A task ID from plan_read: an open leaf that nothing already follows. Omit to create one."}}),
         &["brief"],
     )
 }

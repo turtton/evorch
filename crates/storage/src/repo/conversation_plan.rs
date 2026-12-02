@@ -26,7 +26,7 @@ use crate::repo::event::{EventAccounting, append_event_in_transaction, row_to_ev
 use crate::{HardLimits, StorageError};
 
 mod links;
-pub(crate) use links::{active_links_of_kind, links_of_thread};
+pub(crate) use links::{active_links_of_kind, check_link_target, links_of_thread};
 
 /// What a write asks for.
 pub(crate) enum WriteRequest {
@@ -41,6 +41,8 @@ pub(crate) enum WriteRequest {
     LinkBind(crate::conversation_plan::PlanLinkBind),
     /// A runtime state notice for a bound leaf (see `links`).
     LinkProject(crate::conversation_plan::PlanLinkProjection),
+    /// A lane link made to hold the state of its lane now (see `links::sync_lane`).
+    LaneSync { source_id: String },
 }
 
 /// The result of a write and what it added to the event log (rows, payload bytes).
@@ -275,6 +277,9 @@ pub(crate) fn write(
         WriteRequest::LinkBind(bind) => return links::bind(conn, bind, limits, accounting),
         WriteRequest::LinkProject(projection) => {
             return links::project(conn, projection, limits, accounting);
+        }
+        WriteRequest::LaneSync { source_id } => {
+            return links::sync_lane(conn, &source_id, limits, accounting);
         }
     };
     if thread_id.is_empty() {

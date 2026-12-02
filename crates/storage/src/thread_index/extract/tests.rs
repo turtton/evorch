@@ -532,3 +532,23 @@ fn a_delegate_call_is_indexed_without_the_plan_leaf_it_names_before_the_text_is_
     let other = extract_one(tool_use(json!({"plan_task_id": LEAF})), &redactor());
     assert!(other.text.contains(LEAF));
 }
+
+#[test]
+fn a_lane_open_call_is_indexed_without_the_plan_leaf_but_with_its_brief() {
+    const LEAF: &str = "plan-link-leaf-id-77c1";
+    let open = |extra: Value| {
+        let mut input = json!({"brief": {"objective": "PUBLICOBJECTIVE of the lane"}});
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        extract_one(
+            json!({"type":"tool_use", "id":"call-1", "name":"lane_open", "input":input}),
+            &redactor(),
+        )
+    };
+    let plain = open(json!({}));
+    let linked = open(json!({"plan_task_id": LEAF}));
+    assert_eq!((&linked.text, &linked.hash), (&plain.text, &plain.hash));
+    assert!(linked.text.contains("PUBLICOBJECTIVE"));
+    assert!(!linked.text.contains(LEAF));
+}

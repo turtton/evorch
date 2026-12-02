@@ -33,12 +33,16 @@ pub(super) struct PredecessorCatalog {
     pub evaluator_start_description: bool,
     pub plan_description: bool,
     pub plan_link: bool,
+    pub lane_open_plan_link: bool,
 }
 impl PredecessorCatalog {
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         *self.successor_tools.lock().unwrap() = successor.to_vec();
         if self.code_symbols {
             return super::code_symbols::old_tools(successor);
+        }
+        if self.lane_open_plan_link {
+            return super::lane_open_plan_link::old_tools(successor);
         }
         if self.plan_link {
             return super::plan_link_tools::old_tools(successor);

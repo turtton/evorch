@@ -79,6 +79,40 @@ impl StorageHandle {
         self.request(|reply| Command::ConversationPlan(WriteRequest::LinkProject(notice), reply))
     }
 
+    /// Makes the leaf of a lane's link (`source_id` as [`crate::conversation_plan::lane_link_source_id`]
+    /// names it) hold the state the lane has now. The lane's state, its management relation
+    /// and its lead are read in the same transaction that writes the leaf, so a call that is
+    /// late, repeated or out of order cannot leave an older state: nothing a caller passes
+    /// decides the state. A lane no longer managed by the link's owner under the relation the
+    /// link was made for ends the link (see [`PlanLinkOutcome`]). The same state again changes
+    /// nothing: no revision and no event.
+    ///
+    /// # Errors
+    /// `SecretDetected`, `LimitExceeded` (event size) or a closed writer.
+    pub fn sync_lane_plan_link(&self, source_id: &str) -> Result<PlanApplied, StorageError> {
+        let request = WriteRequest::LaneSync {
+            source_id: source_id.to_owned(),
+        };
+        self.request(|reply| Command::ConversationPlan(request, reply))
+    }
+
+    /// Whether `task_id` is an open leaf of the plan of `thread_id` that no source follows:
+    /// what a bind with that target needs. Reads only.
+    ///
+    /// # Errors
+    /// `ConversationPlan(UnknownTask | ForeignTask | LinkTargetNotLeaf | LinkTargetCompleted |
+    /// LinkTargetTaken)`, `Tombstoned` or a closed writer.
+    pub fn check_conversation_plan_link_target(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<(), StorageError> {
+        let (thread, task) = (thread_id.to_owned(), task_id.to_owned());
+        self.lane_job(false, move |conn| {
+            repo::check_link_target(conn, &thread, &task)
+        })
+    }
+
     /// Every link, ended ones included, of the plan owned by `thread_id`.
     ///
     /// # Errors
