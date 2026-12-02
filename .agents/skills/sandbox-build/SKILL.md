@@ -9,7 +9,7 @@ sandbox の PATH には dev shell のツール (cargo fork, rustc, cmake, gcc, n
 `LIBCLANG_PATH`・`BINDGEN_EXTRA_CLANG_ARGS`・`CEF_PATH`・`LD_LIBRARY_PATH`・`RUSTFLAGS` は引き継がれない。
 `nix` も PATH に無い。`/nix/store` を `ls`/`find` して clang や glibc を推測しない
 (バージョン違いの clang・glibc を掴み、bindgen が不整合で落ちる)。
-環境変数・Cargo 設定の一般説明は AGENTS.md の Development environment 節を参照。
+環境変数・Cargo 設定の一般説明（cargo fork のキャッシュ規約・共有プール・`upstream-cargo` 等）は `docs/development.md` を参照。
 
 ## 手順
 
@@ -81,6 +81,7 @@ store のパスは flake が決めるので、固定ハッシュを書かない�
   `git worktree` で作った作業ツリーでは起きない。Worker は worktree で作業する。
 - dev shell の `RUSTC_WRAPPER` は空 (sccache なし)。fork が依存ビルドを `~/.cargo/targets` で共有する。
   `CARGO_TARGET_DIR` は設定しない (fork は無視する)。
+- 並行ビルド中に引数なしの `cargo clean` を実行しない（ロックなしで共有ビルドディレクトリを削除するため）。パッケージ単位は `cargo clean -p <pkg>` を使う。
 - Chromium / CEF を起動するテストをローカルで動かすときの既知の環境差 (長い `TMPDIR` で SingletonSocket が
   `sun_path` 上限を超える、cargo fork で `EVORCH_CEF_HELPER` が要る、Nix Chromium が引数・環境を書き換える) は
   docs/browser.md の "Local caveats for the Chromium and CEF tests" を参照。テスト側の判定は緩めない。
