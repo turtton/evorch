@@ -55,12 +55,14 @@ pub(in crate::meta) struct WaitArgs {
 }
 
 /// Normalizes a meta call's arguments before schema validation. Every meta op
-/// first has empty strings and arrays for optional properties treated as
+/// first has a `null` for a declared optional property that rejects it read as
+/// omitted, then has empty strings and arrays for optional properties treated as
 /// omitted. For a wait, it combines `run_id` and `run_ids` before schema
 /// validation, removes ignored `timeout_ms`, and normalizes targetless modes
 /// to the implicit Any contract. The recorded tool call keeps the original
 /// input.
 pub(crate) fn drop_ignored_arguments(name: &str, input: &mut Value) -> Result<(), String> {
+    crate::meta::arguments::omit_null_optional_arguments(name, input);
     crate::meta::arguments::omit_empty_optional_arguments(name, input);
     if name == "wait"
         && let Some(object) = input.as_object_mut()

@@ -245,7 +245,7 @@ pub(crate) struct ArchiveCacheDiagnostic {
 
 impl ArchiveCacheDiagnostic {
     pub(crate) fn observe(self, run: crate::RunId, before: &ProviderInput, after: &ProviderInput) {
-        if before.request.tools == after.request.tools {
+        if !crate::runtime::tools_differ_on_the_wire(before, after) {
             return;
         }
         let digest = |tools: &[providers::ToolSpec]| {

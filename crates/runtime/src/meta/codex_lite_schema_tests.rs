@@ -110,6 +110,7 @@ fn every_runtime_owned_tool_is_free_of_codex_lite_unsupported_keywords() {
             .into_iter()
             .map(|spec| ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: spec.name,
                 description: spec.description,
                 input_schema: spec.input_schema,

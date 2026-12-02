@@ -258,3 +258,86 @@ fn reply_deadline_and_answer_set_round_trip_without_rebasing() {
     }
     assert!(validate_wait_messages(crate::RunId::new(1), &messages, &waits).is_err());
 }
+
+// Given: a saved wait whose raw call input carries the nulls Codex answers with
+// When: the unfinished batch is validated, and again after only the payload's copy is changed
+// Then: the raw input is accepted and read as the omitted call, while a payload that differs
+// from the saved tool call (a null rewritten as omitted, or the reverse) is a tampering
+#[test]
+fn null_arguments_are_read_as_omitted_but_the_saved_input_must_match_exactly() {
+    let (_, waits, messages) = fixture();
+    let run = crate::RunId::new(1);
+    let raw = json!({"run_id": "run-2", "run_ids": ["run-3"], "mode": null, "timeout_ms": null});
+    let mut with_nulls = messages.clone();
+    let mut waits_with_nulls = waits.clone();
+    let normalized = json!({"run_ids": ["run-2", "run-3"]});
+    assert_eq!(
+        wait_targets(&raw).unwrap(),
+        wait_targets(&normalized).unwrap()
+    );
+    if let ContentBlock::ToolUse { input, .. } = &mut with_nulls[2].content[1] {
+        *input = raw.clone();
+    }
+    let payload = waits_with_nulls[0].continuation.payload.as_mut().unwrap();
+    payload.input = raw.clone();
+    waits_with_nulls[0].mode = DurableWaitMode::Any;
+    validate_wait_messages(run, &with_nulls, &waits_with_nulls).unwrap();
+
+    let mut rewritten = waits_with_nulls.clone();
+    rewritten[0].continuation.payload.as_mut().unwrap().input = normalized.clone();
+    assert!(validate_wait_messages(run, &with_nulls, &rewritten).is_err());
+    let mut reverse = waits.clone();
+    reverse[0].continuation.payload.as_mut().unwrap().input = raw;
+    assert!(validate_wait_messages(run, &messages, &reverse).is_err());
+}
+
+// Given: an awaited delegate whose saved input has `background: null`
+// When: the delegate wave is validated
+// Then: it is a foreground wait like an input without the key; `true`, a string and a number
+// are not foreground and stay rejected
+#[test]
+fn a_null_background_is_foreground_and_other_values_are_not() {
+    let run = crate::RunId::new(1);
+    let child = crate::RunId::new(2);
+    let make = |background: serde_json::Value| {
+        let mut input = json!({"target": {"role": "worker", "category": null}, "prompt": "p", "review_of": null});
+        input["background"] = background;
+        let wave = vec![crate::quiesce::DelegateWaitCall {
+            tool_call_id: "delegate-1".into(),
+            child,
+        }];
+        let messages = vec![Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "delegate-1".into(),
+                name: "delegate".into(),
+                input: input.clone(),
+            }],
+        }];
+        let waits = vec![DurableWait {
+            requester: run,
+            targets: vec![child],
+            mode: DurableWaitMode::All,
+            tool_call_id: "delegate-1".into(),
+            completions: Vec::new(),
+            questions: Vec::new(),
+            answers: Vec::new(),
+            continuation: WaitContinuation {
+                tool_name: "delegate".into(),
+                legacy_result: false,
+                consume_mailbox: false,
+                payload: Some(WaitPayload {
+                    position: 0,
+                    input,
+                    kind: WaitKind::Delegates { calls: wave },
+                }),
+            },
+        }];
+        validate_wait_messages(run, &messages, &waits)
+    };
+    make(json!(null)).unwrap();
+    make(json!(false)).unwrap();
+    for other in [json!(true), json!("false"), json!(0)] {
+        assert!(make(other.clone()).is_err(), "{other}");
+    }
+}

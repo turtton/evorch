@@ -36,10 +36,18 @@ pub(super) struct PredecessorCatalog {
     pub plan_description: bool,
     pub plan_link: bool,
     pub lane_open_plan_link: bool,
+    pub codex_nullable: bool,
 }
 impl PredecessorCatalog {
+    /// What the build before this change offered: the same catalog without the Codex mark.
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
+        super::nullable_oracle::predecessor(self.catalog_before_the_mark(successor))
+    }
+    fn catalog_before_the_mark(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         *self.successor_tools.lock().unwrap() = successor.to_vec();
+        if self.codex_nullable {
+            return super::codex_nullable_optionals::old_tools(successor);
+        }
         if self.code_symbols {
             return super::code_symbols::old_tools(successor);
         }
@@ -237,7 +245,11 @@ pub(super) fn wire_tools(wire: Wire, tools: &[ToolSpec]) -> Value {
                 Wire::Responses => json!({"type":"function", "name":tool.name,
             "description":tool.description, "parameters":tool.input_schema, "strict":false}),
                 Wire::Codex => json!({"type":"function", "name":tool.name,
-            "description":tool.description, "parameters":tool.input_schema}),
+                "description":tool.description, "parameters":if tool.codex_nullable_closed_v1 {
+                    super::nullable_oracle::project(&tool.input_schema)
+                } else {
+                    tool.input_schema.clone()
+                }}),
             })
             .collect(),
     )
@@ -254,6 +266,8 @@ pub(super) fn assert_transition(
     let after = &requests[boundary];
     assert_eq!(before["tools"], wire_tools(wire, old));
     assert_eq!(after["tools"], wire_tools(wire, new));
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let old_wait = old.iter().find(|tool| tool.name == "wait").unwrap();
     let new_wait = new.iter().find(|tool| tool.name == "wait").unwrap();
     assert_ne!(old_wait.input_schema, new_wait.input_schema);

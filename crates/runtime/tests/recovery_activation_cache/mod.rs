@@ -9,6 +9,9 @@ mod ask_user_schema;
 mod category_schema;
 mod child_completion;
 mod code_symbols;
+mod codex_null_wait_resume;
+mod codex_nullable_optionals;
+mod codex_nullable_record;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluator_start_description;
@@ -16,6 +19,7 @@ mod lane_list_closed_schema;
 mod lane_open_plan_link;
 mod lane_revision_description;
 mod lane_send_schema;
+mod nullable_oracle;
 mod output_attachment_schema;
 mod plan_description;
 mod plan_link_tools;
@@ -70,6 +74,9 @@ enum SchemaCase {
     CodeSymbols,
     CodeSymbolsUnchanged,
     LaneOpenPlanLink,
+    /// The Codex tool schemas of this build are strict compatible; the predecessor's were not.
+    CodexNullable,
+    CodexNullableLite,
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -326,6 +333,11 @@ async fn recover_case(
 ) {
     let wait_schema = matches!(schema_case, SchemaCase::Wait);
     let wait_liveness = matches!(schema_case, SchemaCase::WaitLiveness);
+    let codex_nullable = matches!(
+        schema_case,
+        SchemaCase::CodexNullable | SchemaCase::CodexNullableLite
+    );
+    let lite = matches!(schema_case, SchemaCase::CodexNullableLite);
     let wait_union = matches!(schema_case, SchemaCase::WaitUnion);
     let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
     let code_symbols = matches!(schema_case, SchemaCase::CodeSymbols);
@@ -365,6 +377,7 @@ async fn recover_case(
     // Both plan scenarios need a conversation root with its trusted thread binding.
     let plan_conversation = plan_schema || plan_description;
     let schema_change = child_completion
+        || codex_nullable
         || shell_poll
         || plan_description
         || wait_liveness
@@ -430,7 +443,7 @@ async fn recover_case(
         text_response("attachment read"),
         text_response("reuse after read"),
     ]);
-    if wait_liveness || child_completion || wait_union {
+    if wait_liveness || child_completion || wait_union || codex_nullable {
         script.insert(0, wait_liveness::legacy_call());
     }
     if output_attachments || review_of || plan_review_verdict {
@@ -483,8 +496,10 @@ async fn recover_case(
             );
         }
     }
-    let h = harness_with_wire(
+    let h = harness_with_catalog(
         wire,
+        MODEL,
+        lite.then(lite_capabilities),
         script,
         1_000_000,
         Arc::new(BulkRead),
@@ -529,6 +544,7 @@ async fn recover_case(
             wait_liveness,
             wait_union,
             child_completion,
+            codex_nullable,
             code_symbols,
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
@@ -670,6 +686,28 @@ async fn recover_case(
         .unwrap();
     }
     let committed = old.commit_restart_capture(&mut session).unwrap();
+    if codex_nullable {
+        // The snapshot the handoff will read holds exactly the raw arrays the previous build saved.
+        let member = committed
+            .expected
+            .iter()
+            .find(|member| member.run_id == run.to_string())
+            .unwrap();
+        let captured = storage::Database::open(&config)
+            .unwrap()
+            .restart_tool_snapshot("routed-wire", &member.run_id, &member.incarnation)
+            .unwrap()
+            .unwrap();
+        let (effective, builtins) = codex_nullable_optionals::recorded_snapshot();
+        assert_eq!(captured.effective, effective);
+        assert_eq!(captured.builtins, builtins);
+        assert!(
+            captured
+                .effective
+                .iter()
+                .all(|tool| { tool.get("codex_nullable_closed_v1").is_none() })
+        );
+    }
     if apply_patch_description {
         let member = committed
             .expected
@@ -775,6 +813,10 @@ async fn recover_case(
     restarted.adopt_restart_handoff(proof).unwrap();
     let mut expected_wire_tools = original["tools"].clone();
     let mut tools_boundary_applied = false;
+    // A Codex request built before this change has no strict-compatible tool schemas, so
+    // the handoff to this build is a boundary there even when apply_patch is unchanged.
+    let marks_boundary =
+        apply_patch_description && !apply_patch_description_change && matches!(h.wire, Wire::Codex);
     if tools_case {
         let tx = fixture_db
             .restart_transaction("routed-wire")
@@ -822,11 +864,15 @@ async fn recover_case(
         }
         let evidence = comparison.unwrap();
         tools_boundary_applied = evidence.boundary;
-        assert_eq!(evidence.boundary, changed_tool || schema_change);
+        assert_eq!(
+            evidence.boundary,
+            changed_tool || schema_change || marks_boundary
+        );
         if wait_schema
             || wait_liveness
             || wait_union
             || child_completion
+            || codex_nullable
             || code_symbols
             || question_listing
             || ask_user
@@ -850,6 +896,11 @@ async fn recover_case(
                     evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
                     "effective fingerprint must reflect the custom Responses tool text"
                 );
+            } else if marks_boundary {
+                assert_ne!(
+                    evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
+                    "the strict-compatible Codex schemas are the boundary"
+                );
             } else {
                 assert_eq!(
                     evidence.old_effective_fingerprint, evidence.new_effective_fingerprint,
@@ -857,7 +908,7 @@ async fn recover_case(
                 );
             }
         }
-        if changed_tool || schema_change {
+        if changed_tool || schema_change || marks_boundary {
             assert!(
                 restarted
                     .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
@@ -880,7 +931,7 @@ async fn recover_case(
         let boundary = restarted
             .consume_restart_tool_boundary(evidence.clone(), candidate.clone())
             .unwrap();
-        let permitted = if changed_tool || schema_change {
+        let permitted = if changed_tool || schema_change || marks_boundary {
             let permitted = boundary.unwrap().apply(&old_input).unwrap();
             assert_eq!(permitted, candidate);
             assert!(
@@ -1100,13 +1151,28 @@ async fn recover_case(
         requests.remove(after_index);
     }
     for request in &requests[after_index..] {
+        if lite {
+            // Lite sends its definitions inside `input`; the shape of each is asserted against
+            // the predecessor's by `codex_nullable_optionals::assert_transition`.
+            assert_eq!(
+                wait_liveness::sent_tools(request, true),
+                wait_liveness::sent_tools(&requests[after_index], true),
+                "one definition set after the boundary"
+            );
+            continue;
+        }
         assert_eq!(
             request["tools"], expected_wire_tools,
             "wire tools must exactly match the permitted candidate, including order"
         );
     }
     let after = &requests[after_index];
-    if changed_tool || schema_change {
+    if lite {
+        assert_ne!(
+            wait_liveness::sent_tools(&original, true),
+            wait_liveness::sent_tools(after, true)
+        );
+    } else if changed_tool || schema_change || marks_boundary {
         assert_ne!(original["tools"], after["tools"]);
     } else {
         assert_append_only(h.wire.protocol(), &original, after).unwrap();
@@ -1162,9 +1228,11 @@ async fn recover_case(
             .contains("persistent attachment cache fixture"),
         "the successor must return the contents from the original attachment path"
     );
-    let prefix = original[history_key].as_array().unwrap();
+    // Lite leads `input` with the definitions, which are not conversation history.
+    let skip = usize::from(lite);
+    let prefix = &original[history_key].as_array().unwrap()[skip..];
     assert_eq!(
-        &after[history_key].as_array().unwrap()[..prefix.len()],
+        &after[history_key].as_array().unwrap()[skip..skip + prefix.len()],
         prefix
     );
     // Affinity and already-sent ToolResults are independent wire assertions.
@@ -1236,6 +1304,21 @@ async fn recover_case(
         wait_union::assert_transition(
             h.wire,
             false,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if codex_nullable {
+        codex_nullable_optionals::assert_transition(
+            h.wire,
+            lite,
             &requests,
             after_index,
             &old_input.request.tools,
@@ -1476,7 +1559,7 @@ async fn recover_case(
         if apply_patch_description_change {
             apply_patch_description::assert_transition(&requests, after_index);
         } else {
-            apply_patch_description::assert_unchanged(&requests, after_index);
+            apply_patch_description::assert_unchanged(h.wire, &requests, after_index);
         }
     }
     assert_system_kept(&requests);
@@ -1515,7 +1598,7 @@ async fn recover_case(
         // The input-derived mock has seen the interrupted boundary request,
         // so its identical replay reuses that new-schema prefix in full.
         assert_eq!(usage[after_index].1, usage[after_index].0);
-    } else if changed_tool || schema_change {
+    } else if changed_tool || schema_change || marks_boundary {
         assert!(usage[after_index].1 < usage[after_index - 1].0);
     } else {
         assert_eq!(usage[after_index].1, usage[after_index - 1].0);

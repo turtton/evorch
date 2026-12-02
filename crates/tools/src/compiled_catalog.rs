@@ -67,11 +67,7 @@ impl browser::agent::PageProvider for MetadataOnlyPages {
     fn release(&self, _: &str) {}
 }
 
-/// Metadata of the tools that are registered only when configured: the agent browser
-/// tools (with the coordinate action), `web_search`, `web_fetch` and `lsp_diagnostics`.
-/// Like [`standard_tools`] it opens no browser, network, process or file; it exists so
-/// that a check can cover every model-facing schema, not so that these tools register.
-pub fn optional_tools() -> Vec<crate::executor::ToolSpec> {
+fn optional_tool_objects() -> Vec<Arc<dyn Tool>> {
     let guard = Arc::new(crate::NetworkGuard::with_resolver(Arc::new(
         MetadataOnlyResolver,
     )));
@@ -99,7 +95,26 @@ pub fn optional_tools() -> Vec<crate::executor::ToolSpec> {
         },
         String::new(),
     )));
-    let mut specs = tools
+    tools
+}
+
+/// Registers the optional tools in an executor that is never used to run them, so a check can
+/// observe how each registered tool reads its arguments (`validate_call`) without any
+/// browser, network, process or file.
+pub fn register_optional_tools(executor: &mut crate::ToolExecutor) {
+    for tool in optional_tool_objects() {
+        executor
+            .register(tool)
+            .expect("optional tool names are not reserved");
+    }
+}
+
+/// Metadata of the tools that are registered only when configured: the agent browser
+/// tools (with the coordinate action), `web_search`, `web_fetch` and `lsp_diagnostics`.
+/// Like [`standard_tools`] it opens no browser, network, process or file; it exists so
+/// that a check can cover every model-facing schema, not so that these tools register.
+pub fn optional_tools() -> Vec<crate::executor::ToolSpec> {
+    let mut specs = optional_tool_objects()
         .iter()
         .map(|tool| crate::executor::ToolSpec {
             name: tool.name().into(),

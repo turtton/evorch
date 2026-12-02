@@ -255,6 +255,7 @@ mod tests {
         ];
         let tools = [ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "read".into(),
             description: "Read a file".into(),
             input_schema: serde_json::json!({"type": "object"}),

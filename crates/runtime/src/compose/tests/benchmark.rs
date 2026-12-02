@@ -190,6 +190,7 @@ async fn openai_responses_benchmark_replays_every_generation_field() {
     settings.service_tier = Some(providers::ServiceTier::Priority);
     let tools = vec![ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read".into(),
         description: String::new(),
         input_schema: serde_json::json!({}),
@@ -224,6 +225,7 @@ async fn frozen_benchmark_request_changes_only_model_selection() {
     let invocation = AgentInvocationContext::default();
     let tools = vec![ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read".into(),
         description: "read input".into(),
         input_schema: serde_json::json!({"type":"object"}),
@@ -300,6 +302,7 @@ async fn benchmark_never_silently_strips_tools() {
     let frozen = model.freeze_for_benchmark(settings).unwrap();
     let tools = vec![ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read".into(),
         description: String::new(),
         input_schema: serde_json::json!({}),
@@ -368,6 +371,7 @@ async fn benchmark_freezes_a_speed_exactly_where_the_adapter_sends_that_tier() {
             };
             let tools = vec![ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: "read".into(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),

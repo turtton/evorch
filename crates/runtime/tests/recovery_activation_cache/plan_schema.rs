@@ -92,6 +92,9 @@ pub(super) fn assert_transition(
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
     assert!(old.iter().any(|t| t == &retired_tool()));
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
+
     assert!(!new.iter().any(|t| t.name == retired_tool().name));
     for name in ["plan_read", "plan_update"] {
         assert!(!old.iter().any(|t| t.name == name));
@@ -234,7 +237,9 @@ async fn non_handoff_plan_catalog_restart_keeps_history_and_reuses_the_new_prefi
     old.stop(run, runtime::StopScope::SelfOnly).unwrap();
     events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
     old.wait(run).await.unwrap();
-    let old_catalog = old_tools(&predecessor.successor_tools.lock().unwrap());
+    let old_catalog = super::nullable_oracle::predecessor(old_tools(
+        &predecessor.successor_tools.lock().unwrap(),
+    ));
     super::super::plan_cache::age_record(&config, run);
     let (new, _model, mut receiver) =
         process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));

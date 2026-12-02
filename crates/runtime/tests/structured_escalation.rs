@@ -685,6 +685,7 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
     };
     let tools = [ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read".into(),
         description: "Read a file".into(),
         input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),

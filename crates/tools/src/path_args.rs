@@ -37,6 +37,11 @@ pub(crate) fn canonicalize_path_aliases(
         let Some(value) = object.get(key) else {
             continue;
         };
+        // The schema sent to Codex lists `path` as required and nullable, so a `null` path
+        // is an omitted one; the generic null reading removes it right after.
+        if key == "path" && value.is_null() {
+            continue;
+        }
         let Some(text) = value.as_str() else {
             return Err(ToolError::InvalidArgs {
                 detail: format!("引数 {key} は文字列である必要があります"),
@@ -147,6 +152,20 @@ mod tests {
         let mut args = json!({"path": "/a", "file": "/b"});
         canonicalize_path_aliases("grep", &mut args).unwrap();
         assert_eq!(args, json!({"path": "/a", "file": "/b"}));
+    }
+
+    #[test]
+    fn a_null_path_is_an_omitted_path_but_other_non_strings_stay_rejected() {
+        assert_eq!(
+            canonical(json!({"path": null, "offset": 3})).unwrap(),
+            json!({"path": null, "offset": 3})
+        );
+        assert_eq!(
+            canonical(json!({"path": null, "file": "/a"})).unwrap(),
+            json!({"path": "/a"})
+        );
+        assert!(canonical(json!({"path": 7})).is_err());
+        assert!(canonical(json!({"file": null})).is_err());
     }
 
     #[test]

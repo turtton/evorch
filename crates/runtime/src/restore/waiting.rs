@@ -97,10 +97,15 @@ pub(crate) fn validate_wait_messages(
                 }
             }
             WaitKind::Delegates { calls: wave } => {
+                // A provider may answer `background:null`: the executed call read it as omitted
+                // (foreground), so the saved raw input is read the same way here. Identity above
+                // stays a raw comparison.
+                let mut executable = (*input).clone();
+                crate::meta::drop_ignored_arguments("delegate", &mut executable)?;
                 let targets: Vec<_> = wave.iter().map(|call| call.child).collect();
                 let ids: HashSet<_> = wave.iter().map(|call| &call.tool_call_id).collect();
                 if *name != "delegate"
-                    || input.get("background").is_some_and(|v| v != false)
+                    || executable.get("background").is_some_and(|v| v != false)
                     || wave.is_empty()
                     || ids.len() != wave.len()
                     || targets.iter().collect::<HashSet<_>>().len() != targets.len()

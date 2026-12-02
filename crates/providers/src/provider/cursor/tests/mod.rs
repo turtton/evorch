@@ -62,6 +62,7 @@ fn request() -> ChatRequest {
         ],
         tools: vec![ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "lookup".into(),
             description: "Lookup data".into(),
             input_schema: json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]}),

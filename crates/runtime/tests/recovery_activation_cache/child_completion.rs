@@ -39,7 +39,7 @@ pub(super) fn assert_transition(
     let current = &requests[boundary];
     assert_eq!(previous["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(current["tools"], wait_schema::wire_tools(wire, new));
-    let mut expected = old_tools(new);
+    let mut expected = super::nullable_oracle::predecessor(old_tools(new));
     assert_eq!(old, expected);
     let mut changed = Vec::new();
     for (old, new) in expected.iter_mut().zip(new) {
@@ -50,7 +50,8 @@ pub(super) fn assert_transition(
     }
     changed.sort();
     assert_eq!(changed, ["delegate", "wait"]);
-    assert_eq!(expected, new);
+    // Only the expectation carries the mark the current build gives these tools.
+    assert_eq!(super::nullable_oracle::expected_all(&expected), new);
     let history = if matches!(wire, Wire::ChatCompletions) {
         "messages"
     } else {

@@ -97,6 +97,7 @@ mod tests {
     fn tool(name: &str) -> ToolSpec {
         ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: name.into(),
             description: String::new(),
             input_schema: serde_json::json!({}),

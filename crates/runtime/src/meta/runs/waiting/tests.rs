@@ -217,7 +217,7 @@ fn wait_schema_expresses_the_run_id_run_ids_union() {
 
 #[test]
 fn durable_contract_rejects_schema_invalid_normalized_wait_input() {
-    let input = json!({"run_id":"run-2","run_ids":["run-3"],"mode":null});
+    let input = json!({"run_id":"run-2","run_ids":["run-3"],"mode":"bad"});
     let mut normalized = input.clone();
     drop_ignored_arguments("wait", &mut normalized).unwrap();
     let validator =
@@ -228,7 +228,13 @@ fn durable_contract_rejects_schema_invalid_normalized_wait_input() {
 
 #[test]
 fn targetless_modes_normalize_without_hiding_invalid_arguments() {
-    for input in [json!({}), json!({"mode":"any"}), json!({"mode":"all"})] {
+    for input in [
+        json!({}),
+        json!({"mode":"any"}),
+        json!({"mode":"all"}),
+        json!({"run_id":null,"mode":"all"}),
+        json!({"run_id":null,"run_ids":null,"mode":null}),
+    ] {
         let original = input.clone();
         let request = own_request(input.clone());
         assert!(request.runs.is_empty());
@@ -244,7 +250,7 @@ fn targetless_modes_normalize_without_hiding_invalid_arguments() {
     }
     for input in [
         json!({"mode":"bad"}),
-        json!({"run_id":null,"mode":"all"}),
+        json!({"run_ids":[null]}),
         json!({"unknown":true,"mode":"all"}),
     ] {
         let mut executable = input.clone();

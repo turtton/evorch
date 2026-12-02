@@ -42,7 +42,9 @@ pub(super) fn assert_transition(
     let after = &requests[boundary];
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
     // A -> B: the two recorded `lane_list` fixtures differ in the description only.
@@ -254,10 +256,10 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
     events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
     old.wait(run).await.unwrap();
     let successor = predecessor.successor_tools.lock().unwrap().clone();
-    let old_catalog = match case {
+    let old_catalog = super::nullable_oracle::predecessor(match case {
         Case::Revisions => old_tools(&successor),
         Case::ListClosed => super::lane_list_closed_schema::old_tools(&successor),
-    };
+    });
     let (new, _model, mut receiver) =
         process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
     new.resume_chat(
