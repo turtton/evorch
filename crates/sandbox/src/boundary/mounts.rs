@@ -1,6 +1,6 @@
 //! One per-command snapshot for shell mounts and host file-tool precedence.
 
-use super::{CacheMount, PathAccess, SandboxBoundary};
+use super::{CacheMount, PathAccess, RegionIdentity, SandboxBoundary};
 use std::path::{Path, PathBuf};
 
 pub(crate) const SANDBOX_HOME: &str = "/tmp/home";
@@ -14,6 +14,8 @@ pub(crate) struct BoundaryMount {
     pub host_region: bool,
     pub home_alias: bool,
     pub cache: bool,
+    /// Pinned run-start identity of a thread-only directory.
+    pub identity: Option<RegionIdentity>,
 }
 
 impl BoundaryMount {
@@ -26,6 +28,7 @@ impl BoundaryMount {
             host_region: true,
             home_alias: false,
             cache: false,
+            identity: None,
         }
     }
 
@@ -197,13 +200,25 @@ impl SandboxBoundary {
                 false,
             );
         }
-        for path in self
-            .read_only
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(self.current_thread_read_directories())
-        {
+        for path in &self.read_only {
             append_region(&mut mounts, &projections, &mirrors, path, ReadOnly, true);
+        }
+        for directory in self.current_thread_read_directories() {
+            let first = mounts.len();
+            append_region(
+                &mut mounts,
+                &projections,
+                &mirrors,
+                directory.path(),
+                ReadOnly,
+                true,
+            );
+            #[cfg(unix)]
+            {
+                mounts[first].identity = Some(directory.identity());
+            }
+            #[cfg(not(unix))]
+            let _ = first;
         }
         mounts.extend(late);
         for path in &self.read_write {

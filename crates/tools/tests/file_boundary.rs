@@ -1160,3 +1160,218 @@ async fn code_symbols_result_stays_json_within_its_limit_when_redaction_shrinks_
     assert!(!body["items"].as_array().unwrap().is_empty());
     assert_eq!(body["limits_hit"], json!(["bytes"]));
 }
+
+fn arguments_for_review(tool: &str, path: &Path) -> serde_json::Value {
+    let mut args = json!({
+        "path": path,
+        "sandbox_access": "unsandboxed",
+        "justification": "the user asked for exactly this",
+    });
+    if tool == "write" {
+        args["content"] = "written".into();
+    }
+    args
+}
+
+// Given: paths that cannot be resolved to one safe location, and a gate that would approve anything
+// When: each is requested with sandbox_access: "unsandboxed"
+// Then: the call is refused with the reason and the way forward, before any review is requested
+#[tokio::test]
+async fn unresolvable_paths_are_refused_before_any_review_even_unsandboxed() {
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let gate = with_gate(&executor, true);
+    std::os::unix::fs::symlink(
+        layout.outside.join("missing.txt"),
+        layout.project.join("dangling"),
+    )
+    .unwrap();
+    let parent_dir = layout
+        .project
+        .join("..")
+        .join(layout.outside.file_name().unwrap())
+        .join("secret.txt");
+    let below_a_file = layout.project.join("inside.txt/child.txt");
+
+    for tool in ["read", "write", "code_symbols"] {
+        for path in [&parent_dir, &layout.project.join("dangling"), &below_a_file] {
+            let reason = denial(
+                executor
+                    .execute(&context(), tool, "call", arguments_for_review(tool, path))
+                    .await,
+            );
+            assert!(
+                reason.contains("every symlink already resolved"),
+                "{tool} {}: {reason}",
+                path.display()
+            );
+            assert!(reason.contains(&path.display().to_string()), "{reason}");
+            assert!(!reason.contains(SECRET));
+        }
+    }
+
+    assert!(gate.requests.lock().unwrap().is_empty());
+    assert!(!layout.outside.join("missing.txt").exists());
+    assert!(
+        !layout
+            .outside
+            .join("secret.txt")
+            .metadata()
+            .unwrap()
+            .is_dir()
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.project.join("inside.txt")).unwrap(),
+        "project file"
+    );
+}
+
+// Given: a directory that does not exist yet below an existing one
+// When: a new file is written, inside the project and (reviewed) outside it
+// Then: both succeed; only the outside write is reviewed
+#[tokio::test]
+async fn creating_a_new_file_is_not_an_unresolvable_target() {
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let gate = with_gate(&executor, true);
+
+    let inside = layout.project.join("created.txt");
+    executor
+        .execute(
+            &context(),
+            "write",
+            "inside",
+            json!({"path": inside, "content": "new"}),
+        )
+        .await
+        .unwrap();
+    let outside = layout.outside.join("created.txt");
+    executor
+        .execute(
+            &context(),
+            "write",
+            "outside",
+            arguments_for_review("write", &outside),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read_to_string(inside).unwrap(), "new");
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "written");
+    let requests = gate.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].paths, [layout.outside.join("created.txt")]);
+}
+
+struct SwappingGate {
+    swap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    reviews: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl ShellEscalationGate for SwappingGate {
+    async fn decide(&self, _: &ToolExecutionContext, _: &str, _: &str) -> EscalationDecision {
+        EscalationDecision::Deny {
+            reason: "shell is not under test".into(),
+        }
+    }
+
+    async fn decide_file_access(
+        &self,
+        _: &ToolExecutionContext,
+        _: &FileAccessRequest,
+    ) -> EscalationDecision {
+        *self.reviews.lock().unwrap() += 1;
+        if let Some(swap) = self.swap.lock().unwrap().take() {
+            swap();
+        }
+        EscalationDecision::Approve
+    }
+}
+
+// Given: an outside file a reviewer is asked about
+// When: while the review is pending, a component of that path is replaced by a link to other content
+// Then: the approval covers only what was shown, so the replaced path is refused and nothing is read
+#[tokio::test]
+async fn a_name_replaced_while_a_review_is_pending_is_not_approved_for_other_content() {
+    const SWAPPED: &str = "swapped-in-content";
+    for (tool, file, swapped_component) in [
+        ("read", "secret.txt", "sub"),
+        ("read", "secret.txt", "sub/secret.txt"),
+        ("code_symbols", "lib.rs", "sub"),
+        ("code_symbols", "lib.rs", "sub/lib.rs"),
+    ] {
+        let layout = layout();
+        let (executor, _) = executor(&layout);
+        let sub = layout.outside.join("sub");
+        let elsewhere = layout.outside.join("elsewhere");
+        for directory in [&sub, &elsewhere] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(sub.join("secret.txt"), SECRET).unwrap();
+        std::fs::write(elsewhere.join("secret.txt"), SWAPPED).unwrap();
+        std::fs::write(sub.join("lib.rs"), "pub fn reviewed_item() {}\n").unwrap();
+        std::fs::write(elsewhere.join("lib.rs"), "pub fn swapped_item() {}\n").unwrap();
+        let moved = layout.outside.join(swapped_component);
+        let replacement = elsewhere.join(
+            swapped_component
+                .strip_prefix("sub")
+                .unwrap()
+                .trim_start_matches('/'),
+        );
+        let gate = Arc::new(SwappingGate {
+            swap: Mutex::new(Some(Box::new({
+                let moved = moved.clone();
+                move || {
+                    std::fs::rename(&moved, moved.with_extension("moved")).unwrap();
+                    std::os::unix::fs::symlink(&replacement, &moved).unwrap();
+                }
+            }))),
+            reviews: Mutex::new(0),
+        });
+        executor.set_shell_escalation(gate.clone(), Arc::new(DirectSandbox::new_unchecked()));
+
+        let result = executor
+            .execute(
+                &context(),
+                tool,
+                "call",
+                arguments_for_review(tool, &sub.join(file)),
+            )
+            .await;
+
+        let text = format!("{result:?}");
+        assert_eq!(
+            *gate.reviews.lock().unwrap(),
+            1,
+            "{tool} {swapped_component}"
+        );
+        assert!(
+            result.is_err() || result.as_ref().is_ok_and(|result| result.is_error),
+            "{tool} {swapped_component}: {text}"
+        );
+        for leaked in [SWAPPED, SECRET, "swapped_item", "reviewed_item"] {
+            assert!(!text.contains(leaked), "{tool} {swapped_component}: {text}");
+        }
+    }
+}
+
+// Given: a project directory the user may search but not list (mode 0100)
+// When: a file below it is read, and a directory below it searched
+// Then: the known names open, because a pass-through ancestor needs no read permission
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_search_only_ancestor_does_not_block_a_known_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    let dir = layout.project.join("closed");
+    std::fs::create_dir_all(dir.join("inner")).unwrap();
+    std::fs::write(dir.join("inner/file.txt"), "behind a search-only directory").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o100)).unwrap();
+
+    let result = read(&executor, &dir.join("inner/file.txt")).await;
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.unwrap().content.contains("behind a search-only"));
+}

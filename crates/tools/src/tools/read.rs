@@ -5,8 +5,11 @@ use std::io::{BufRead, BufReader, ErrorKind, Read as IoRead};
 use secret_guard::{SecretRedactor, json_redacted};
 
 use crate::error::ToolError;
+use sandbox::pinned::TargetKind;
+
 use crate::executor::ToolExecutionContext;
 use crate::file_observation::{FileAccess, FileAccessObserver, report};
+use crate::file_scope::{FileScope, open_selected};
 use crate::result::{ProducerRedactions, ToolResult};
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
 
@@ -52,7 +55,7 @@ impl Tool for Read {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
-        self.run(args, None).await
+        self.run(args, &FileScope::Unrestricted, None).await
     }
 
     async fn execute_with_context(
@@ -60,7 +63,8 @@ impl Tool for Read {
         ctx: &ToolExecutionContext,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
-        self.run(args, ctx.file_access_observer.as_deref()).await
+        self.run(args, &ctx.file_scope, ctx.file_access_observer.as_deref())
+            .await
     }
 }
 
@@ -69,6 +73,7 @@ impl Read {
     async fn run(
         &self,
         args: serde_json::Value,
+        scope: &FileScope,
         observer: Option<&dyn FileAccessObserver>,
     ) -> Result<ToolResult, ToolError> {
         // 直接呼び出しでも別名は executor と同じ規則で path に畳む（異なる値は拒否）。
@@ -85,11 +90,21 @@ impl Read {
         let byte_offset = unsigned_arg(&args, "byte_offset", 0, 0)?;
         let path = path.to_owned();
         let read_path = path.clone();
+        // The file is opened here, from what the executor approved, and only then
+        // handed to the blocking task: checking and reading use the same descriptor.
+        let file = open_source(scope, &path)?;
         // 大きなファイルの offset 探索は async executor を塞がない。
         let result = tokio::task::spawn_blocking(move || {
             match crate::image::ImageFormat::from_extension(std::path::Path::new(&read_path)) {
-                Some(format) => read_image(&read_path, format),
-                None => read_range(&read_path, offset, limit, byte_offset),
+                Some(format) => read_image(&read_path, file, format),
+                None => read_range_from(
+                    &read_path,
+                    file,
+                    offset,
+                    limit,
+                    byte_offset,
+                    &SecretRedactor::from_env(),
+                ),
             }
         })
         .await
@@ -120,8 +135,11 @@ fn unsigned_arg(
     }
 }
 
-fn file_metadata(path: &str) -> Result<std::fs::Metadata, ToolError> {
-    let metadata = std::fs::metadata(path).map_err(|error| {
+/// Opens the file to read. Under a file boundary only the target the executor
+/// approved for `path` is opened, without following a link; without one the
+/// path is opened as given. Either way the type is judged on the descriptor.
+fn open_source(scope: &FileScope, path: &str) -> Result<std::fs::File, ToolError> {
+    let not_found = |error: std::io::Error| {
         if error.kind() == ErrorKind::NotFound {
             ToolError::PathNotFound {
                 path: path.to_owned(),
@@ -129,27 +147,58 @@ fn file_metadata(path: &str) -> Result<std::fs::Metadata, ToolError> {
         } else {
             io_error(path, error)
         }
-    })?;
-    if !metadata.is_file() {
-        return Err(ToolError::NotAFile {
-            path: path.to_owned(),
-        });
-    }
-    Ok(metadata)
+    };
+    let file = match scope.referent("read", std::path::Path::new(path))? {
+        Some(selection) => {
+            let opened = open_selected(selection).map_err(not_found)?;
+            if opened.kind() != TargetKind::File {
+                return Err(ToolError::NotAFile {
+                    path: path.to_owned(),
+                });
+            }
+            opened.into_file()
+        }
+        None => {
+            // O_NONBLOCK keeps a FIFO from stalling the open before it is judged.
+            let flags = rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK;
+            let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
+                .map_err(|errno| not_found(std::io::Error::from(errno)))?;
+            let file = std::fs::File::from(fd);
+            if !file
+                .metadata()
+                .map_err(|error| io_error(path, error))?
+                .is_file()
+            {
+                return Err(ToolError::NotAFile {
+                    path: path.to_owned(),
+                });
+            }
+            file
+        }
+    };
+    Ok(file)
 }
 
-fn read_image(path: &str, format: crate::image::ImageFormat) -> Result<ToolResult, ToolError> {
-    let metadata = file_metadata(path)?;
+fn read_image(
+    path: &str,
+    file: std::fs::File,
+    format: crate::image::ImageFormat,
+) -> Result<ToolResult, ToolError> {
     let limit = crate::image::MAX_IMAGE_BYTES;
-    if metadata.len() > limit as u64 {
+    let length = file
+        .metadata()
+        .map_err(|error| io_error(path, error))?
+        .len();
+    if length > limit as u64 {
         return Ok(ToolResult::error(format!(
-            "{path} is {} bytes; images are limited to {limit} bytes. Save a smaller or downscaled copy and read that instead.",
-            metadata.len()
+            "{path} is {length} bytes; images are limited to {limit} bytes. Save a smaller or downscaled copy and read that instead."
         )));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| io_error(path, error))?;
     let checked = match crate::image::check(format, &bytes) {
         Ok(checked) => checked,
@@ -166,24 +215,6 @@ fn read_image(path: &str, format: crate::image::ImageFormat) -> Result<ToolResul
         ToolResult::success(format!("Image {path} ({})", checked.summary()))
             .with_detail(detail)
             .with_image(checked.into_tool_image(Some(path.into()))),
-    )
-}
-
-fn read_range(
-    path: &str,
-    offset: u64,
-    limit: u64,
-    byte_offset: u64,
-) -> Result<ToolResult, ToolError> {
-    file_metadata(path)?;
-    let file = std::fs::File::open(path).map_err(|error| io_error(path, error))?;
-    read_range_from(
-        path,
-        file,
-        offset,
-        limit,
-        byte_offset,
-        &SecretRedactor::from_env(),
     )
 }
 
@@ -463,4 +494,22 @@ fn physical_window_read_middle_line_and_raw_cursors() {
         beyond_eof.content.is_empty() && !beyond_eof.has_agent_redactions(),
         "empty display gained an omission from discarded context"
     );
+}
+
+#[cfg(test)]
+fn read_range(
+    path: &str,
+    offset: u64,
+    limit: u64,
+    byte_offset: u64,
+) -> Result<ToolResult, ToolError> {
+    let file = open_source(&FileScope::Unrestricted, path)?;
+    read_range_from(
+        path,
+        file,
+        offset,
+        limit,
+        byte_offset,
+        &SecretRedactor::from_env(),
+    )
 }
