@@ -874,6 +874,7 @@ fn undoing_v72_then_opening_migrates_again() {
     drop(f.storage.take());
     let sql = f.sql();
     sql.execute_batch(concat!(
+        include_str!("../undo/undo_v93.sql"),
         include_str!("../undo/undo_v92.sql"),
         include_str!("../undo/undo_v91.sql"),
         include_str!("../undo/undo_v89.sql"),
@@ -909,7 +910,7 @@ fn undoing_v72_then_opening_migrates_again() {
         .sql()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 92);
+    assert_eq!(version, 93);
     assert_eq!(
         database
             .issue_cli_continuity(&binding("inv-a", "r1"), &token(1), 1)

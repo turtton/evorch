@@ -11,6 +11,7 @@ use workbench_protocol::{
 };
 
 use super::{
+    metrics::WallSample,
     read::{Phase, Read, retry_usage},
     thread_usage::REASK_GAP,
 };
@@ -20,6 +21,8 @@ const MAX_IN_FLIGHT: usize = 4;
 
 struct Entry {
     data: Option<RunUsage>,
+    /// The wall time of `data` with the moment it was taken.
+    wall: Option<WallSample>,
     dirty: bool,
     blocked: bool,
 }
@@ -28,6 +31,7 @@ impl Default for Entry {
     fn default() -> Self {
         Self {
             data: None,
+            wall: None,
             dirty: true,
             blocked: false,
         }
@@ -69,6 +73,13 @@ impl RunUsageState {
             return None;
         }
         self.entries.get(run)?.data.as_ref()
+    }
+
+    pub(super) fn wall(&self, thread: &ThreadId, run: &RunId) -> Option<WallSample> {
+        if self.thread.as_ref() != Some(thread) {
+            return None;
+        }
+        self.entries.get(run)?.wall
     }
 
     pub(super) fn notice(&mut self, change: &UsageChange) {
@@ -179,6 +190,7 @@ impl RunUsageState {
         &mut self,
         request: &GetRunUsage,
         reply: Result<ReadOutcome<RunUsage>, ErrorCode>,
+        received_at: Instant,
     ) {
         let Some(flight) = self.flights.get_mut(&request.run) else {
             return;
@@ -217,6 +229,9 @@ impl RunUsageState {
         if selection == self.selection
             && let Some(entry) = self.entries.get_mut(&request.run)
         {
+            entry.wall = data
+                .as_ref()
+                .map(|usage| WallSample::new(usage.wall_ms, usage.running, received_at));
             entry.data = data;
             if let Some(code) = failure {
                 entry.dirty |= retry_usage(code);
@@ -244,6 +259,8 @@ mod tests {
                 total: UsageValue::default(),
                 latest: Default::default(),
                 average: Default::default(),
+                wall_ms: 0,
+                running: false,
             }),
         }
     }
@@ -252,6 +269,39 @@ mod tests {
         range
             .map(|n| RunId::new(format!("run-{n:03}")).unwrap())
             .collect()
+    }
+
+    // Given: card reads answered with a running wall time, a failure and a selection change
+    // Then: the sample is kept with the answer it came with and goes with it
+    #[test]
+    fn a_cards_wall_sample_is_taken_with_its_answer_and_dropped_with_it() {
+        let t0 = Instant::now();
+        let thread = ThreadId::new("thread").unwrap();
+        let mut state = RunUsageState::default();
+        state.follow(Some(&thread));
+        let requests = state.start_visible(rows(0..2), t0);
+        let with_wall = |request: &GetRunUsage| {
+            let mut outcome = ready(request);
+            let data = outcome.data.as_mut().unwrap();
+            data.wall_ms = 12_000;
+            data.running = true;
+            outcome
+        };
+        state.reply(&requests[0], Ok(with_wall(&requests[0])), t0);
+        state.reply(&requests[1], Err(ErrorCode::LimitExceeded), t0);
+        let later = t0 + Duration::from_secs(3);
+        let shown = state
+            .wall(&thread, &requests[0].run)
+            .map(|sample| sample.shown(later));
+        assert_eq!(shown, Some(Duration::from_secs(15)));
+        assert!(state.wall(&thread, &requests[1].run).is_none());
+        assert!(
+            state
+                .wall(&ThreadId::new("other").unwrap(), &requests[0].run)
+                .is_none()
+        );
+        state.follow(Some(&ThreadId::new("other").unwrap()));
+        assert!(state.wall(&thread, &requests[0].run).is_none());
     }
 
     #[test]
@@ -273,7 +323,7 @@ mod tests {
             assert!(state.start_visible(visible.clone(), now).is_empty());
             for request in initial {
                 assert!(sent.insert(request.run.clone()));
-                state.reply(&request, Ok(ready(&request)));
+                state.reply(&request, Ok(ready(&request)), Instant::now());
             }
             if from == 0 {
                 // Leave six unsent before the scroll. They are neither read
@@ -285,7 +335,7 @@ mod tests {
                 assert_eq!(batch.len(), count);
                 for request in batch {
                     assert!(visible.contains(&request.run) && sent.insert(request.run.clone()));
-                    state.reply(&request, Ok(ready(&request)));
+                    state.reply(&request, Ok(ready(&request)), Instant::now());
                 }
             }
             assert!(state.start_visible(visible, now).is_empty());
@@ -309,9 +359,9 @@ mod tests {
                 runs: Vec::new(),
             });
         }
-        state.reply(&first[0], Ok(ready(&first[0])));
-        state.reply(&first[1], Err(ErrorCode::LimitExceeded));
-        state.reply(&first[2], Err(ErrorCode::PermissionDenied));
+        state.reply(&first[0], Ok(ready(&first[0])), Instant::now());
+        state.reply(&first[1], Err(ErrorCode::LimitExceeded), Instant::now());
+        state.reply(&first[2], Err(ErrorCode::PermissionDenied), Instant::now());
         assert!(state.usage(&thread, &first[0].run).is_some());
         assert!(state.usage(&thread, &first[1].run).is_none());
         assert!(state.start_visible(visible.clone(), now).is_empty());
@@ -327,7 +377,7 @@ mod tests {
             rows(0..2)
         );
         for request in second {
-            state.reply(&request, Ok(ready(&request)));
+            state.reply(&request, Ok(ready(&request)), Instant::now());
         }
         assert!(state.start_visible(visible, now + REASK_GAP).is_empty());
     }
@@ -340,7 +390,7 @@ mod tests {
         state.follow(Some(&thread));
         let visible = rows(0..4);
         let first = state.start_visible(visible.clone(), now);
-        state.reply(&first[0], Ok(ready(&first[0])));
+        state.reply(&first[0], Ok(ready(&first[0])), Instant::now());
         assert!(state.usage(&thread, &first[0].run).is_some());
         state.follow(Some(&ThreadId::new("other").unwrap()));
         state.follow(Some(&thread));
@@ -348,7 +398,7 @@ mod tests {
         assert!(state.start_visible(visible.clone(), now).is_empty());
 
         for request in &first[1..] {
-            state.reply(request, Ok(ready(request)));
+            state.reply(request, Ok(ready(request)), Instant::now());
             assert!(state.usage(&thread, &request.run).is_none());
         }
         let just_before_gap = now + REASK_GAP - Duration::from_millis(1);
@@ -367,9 +417,9 @@ mod tests {
             .iter()
             .find(|request| request.run == first[0].run)
             .unwrap();
-        state.reply(&first[0], Ok(ready(&first[0])));
+        state.reply(&first[0], Ok(ready(&first[0])), Instant::now());
         assert!(state.usage(&thread, &current.run).is_none());
-        state.reply(current, Ok(ready(current)));
+        state.reply(current, Ok(ready(current)), Instant::now());
         assert!(state.usage(&thread, &current.run).is_some());
     }
 }

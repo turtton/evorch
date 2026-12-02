@@ -6,11 +6,16 @@
 //! started the conversation, continued it or was started by one of those. The
 //! ledger's own run-to-thread attribution is not used (a request carries its
 //! run, and the attribution is written late). Costs are the recorded ones.
+mod wall;
+
+pub(super) use wall::Observation;
+use wall::Wall;
+
 use super::{add_request, merge};
 use crate::queries::{error, storage_error};
 use std::collections::BTreeSet;
 use storage::{
-    Database,
+    Database, RunStateHistory,
     usage::{UsageRequestRecord, UsageRequestRow, UsageStatus},
 };
 use workbench_protocol::{
@@ -114,15 +119,17 @@ fn rate(output: u128, duration_ms: u128) -> Option<u64> {
 
 /// The usage of `thread`. A thread without a row and without runs is unknown; one
 /// that has runs but no row cannot say when it began, so its usage is incomplete
-/// (unless the ledger keeps every request).
+/// (unless the ledger keeps every request). `observe` looks at the live process, and is
+/// called only when a run has an interval with no recorded end.
 pub(super) fn thread_usage(
     database: &Database,
+    observe: &dyn Fn() -> Observation,
     thread: &ThreadId,
     now_ns: i64,
     retention_days: u32,
 ) -> Result<ThreadUsage, WorkbenchError> {
-    let runs = database
-        .runs_of_thread(thread.as_str())
+    let (runs, histories) = database
+        .thread_state_histories(thread.as_str())
         .map_err(storage_error)?;
     let all: BTreeSet<&str> = runs.iter().map(|run| run.run_id.as_str()).collect();
     let roots: BTreeSet<&str> = runs
@@ -169,6 +176,7 @@ pub(super) fn thread_usage(
             latest: timing.latest(),
         }
     });
+    let wall = wall_of_histories(&histories, observe);
     Ok(ThreadUsage {
         thread: thread.clone(),
         total: UsageValue {
@@ -182,6 +190,8 @@ pub(super) fn thread_usage(
         current_root_latest,
         conversation_average: conversation_timing.average(),
         lanes: lane_usage(database, thread, now_ns, retention_days)?,
+        wall_ms: wall.wall_ms,
+        running: wall.running,
     })
 }
 
@@ -228,6 +238,7 @@ fn lane_usage(
 /// is incomplete (unless the ledger keeps every request).
 pub(super) fn run_usage(
     database: &Database,
+    observe: &dyn Fn() -> Observation,
     run: &RunId,
     now_ns: i64,
     retention_days: u32,
@@ -258,6 +269,10 @@ pub(super) fn run_usage(
     for row in &rows {
         timing.add(&row.record);
     }
+    let history = database
+        .run_state_history(run.as_str())
+        .map_err(storage_error)?;
+    let wall = wall_of_histories(history.as_slice(), observe);
     Ok(RunUsage {
         run: run.clone(),
         total: UsageValue {
@@ -266,5 +281,15 @@ pub(super) fn run_usage(
         },
         latest: timing.latest(),
         average: timing.average(),
+        wall_ms: wall.wall_ms,
+        running: wall.running,
     })
+}
+
+/// The wall time of the runs whose state histories are given: the union of their running
+/// intervals. The live process is observed only when some interval has no recorded end.
+fn wall_of_histories(histories: &[RunStateHistory], observe: &dyn Fn() -> Observation) -> Wall {
+    let spans: Vec<wall::RunSpans> = histories.iter().map(wall::fold).collect();
+    let observation = wall::needs_observation(&spans).then(observe);
+    wall::wall_of(&spans, observation.as_ref())
 }

@@ -457,10 +457,15 @@ impl std::fmt::Debug for RequestAdmissions {
 /// written (`None` for a request that belongs to no run).
 pub type UsageCommitObserver = dyn Fn(&[Option<String>]) + Send + Sync;
 
+/// Called after a run's `AgentRunStateChanged` row has committed, with the id of the run. It
+/// carries no phase and no time: the log holds them, and a reader asks it.
+pub type StateChangeObserver = dyn Fn(&str) + Send + Sync;
+
 #[derive(Default)]
 struct CommitObservers {
     events: std::sync::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
     usage: std::sync::Mutex<Vec<std::sync::Weak<UsageCommitObserver>>>,
+    states: std::sync::Mutex<Vec<std::sync::Weak<StateChangeObserver>>>,
     #[cfg(feature = "test-support")]
     resume_intent_sent: std::sync::Mutex<Option<crate::test_support::ResumeIntentSentObserver>>,
 }
@@ -495,6 +500,29 @@ impl CommitObservers {
         };
         for observer in observers {
             observer(runs);
+        }
+    }
+
+    /// Tell the state observers of a committed `AgentRunStateChanged`; any other event is not
+    /// theirs.
+    fn notify_state(&self, event: &Event) {
+        let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            ..
+        }) = &event.kind
+        else {
+            return;
+        };
+        let observers: Vec<_> = {
+            let mut observers = self.states.lock().unwrap();
+            observers.retain(|o| o.strong_count() > 0);
+            observers
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        };
+        for observer in observers {
+            observer(run_id);
         }
     }
 }
@@ -571,6 +599,15 @@ impl StorageHandle {
     /// dropping it unregisters lazily.
     pub fn observe_usage_commits(&self, observer: &Arc<UsageCommitObserver>) {
         self.3.usage.lock().unwrap().push(Arc::downgrade(observer));
+    }
+
+    /// Register a callback for each `AgentRunStateChanged` row that has committed, with the
+    /// run it names. It runs on the thread that asked for the append, after the writer's
+    /// acknowledgement and only when the append succeeded; a failed append and every other
+    /// event are not announced. It must not block or do I/O. Retain the callback to stay
+    /// subscribed; dropping it unregisters lazily.
+    pub fn observe_state_changes(&self, observer: &Arc<StateChangeObserver>) {
+        self.3.states.lock().unwrap().push(Arc::downgrade(observer));
     }
 
     /// Core-local memory-only registration retained through the synchronous writer ACK.
@@ -737,6 +774,7 @@ impl StorageHandle {
         // they do of `append_event`.
         if result.is_ok() {
             self.3.notify();
+            self.3.notify_state(event);
         }
         result
     }
@@ -1429,6 +1467,7 @@ impl StorageHandle {
         });
         if result.is_ok() {
             self.3.notify();
+            self.3.notify_state(&event);
         }
         result
     }

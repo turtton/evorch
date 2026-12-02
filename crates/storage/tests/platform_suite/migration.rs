@@ -12,7 +12,7 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 92;
+const LATEST_SCHEMA: u32 = 93;
 
 const EXPECTED_TABLES: [&str; 136] = [
     "history_control",
@@ -153,7 +153,7 @@ const EXPECTED_TABLES: [&str; 136] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 119] = [
+const EXPECTED_INDICES: [&str; 120] = [
     "pr_auto_fix_destination",
     "lane_recovery_destination",
     "lane_recovery_saved_root",
@@ -161,6 +161,7 @@ const EXPECTED_INDICES: [&str; 119] = [
     "recovery_claim_members_run",
     "idx_retention_questions_root_pending",
     "idx_events_goal_by_run",
+    "idx_events_state_changed_by_run",
     "host_input_receipts_run_accepted",
     "host_chat_submissions_run_accepted",
     "idx_history_discovery",
@@ -1362,6 +1363,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v93.sql"),
                 include_str!("../../undo/undo_v92.sql"),
                 include_str!("../../undo/undo_v91.sql"),
                 include_str!("../../undo/undo_v89.sql"),

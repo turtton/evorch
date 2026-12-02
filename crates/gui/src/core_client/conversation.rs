@@ -3,6 +3,7 @@
 //! person, and the composer at the bottom. It draws only what the core has committed.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Instant;
 
 use crate::theme::tokens::ThreadRunPhase;
 use egui::{RichText, Ui};
@@ -17,9 +18,10 @@ use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
-    RATE_HINT, TTFT_HINT, cache_hint, cache_text, context_metric, rate_text, ttft_text,
+    RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_text, context_metric,
+    rate_text, ttft_text, wall_text,
 };
-use super::features::diagnostics::{cost_hint, cost_text, total_cost};
+use super::features::diagnostics::{WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
 use super::features::execution::{BtwCardView, ExecutionBand};
 use super::features::lanes::{CardChoice, CardPlace, LaneCardAction, LaneCardView, lane_body};
@@ -238,6 +240,10 @@ pub struct ConversationIo<'a> {
     pub link_base: Option<&'a Path>,
     /// What the ledger holds for the selected thread, once the core answered.
     pub thread_usage: Option<&'a ThreadUsage>,
+    /// The wall time of the selected thread, once the core answered for it, and the moment it
+    /// is shown at.
+    pub(crate) thread_wall: Option<WallSample>,
+    pub(crate) now: Instant,
     /// The branches being created from the selected project's conversations.
     pub branching: &'a Branching,
 }
@@ -361,7 +367,18 @@ pub fn show(
                     ui.spacing_mut().item_spacing.y = 0.0;
                     composer::composer(ui, pane, io, &project, &thread, activity, effects);
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
-                    status_strip(ui, io.cache, &thread, root, activity, io.thread_usage);
+                    status_strip(
+                        ui,
+                        io.cache,
+                        &thread,
+                        root,
+                        activity,
+                        StatusUsage {
+                            usage: io.thread_usage,
+                            wall: io.thread_wall,
+                            now: io.now,
+                        },
+                    );
                 });
             let questions = open_questions(io.cache, &thread);
             // Read here: inside its panel the height is the panel's own, from the last frame.
@@ -1204,14 +1221,24 @@ fn queued_receipts<'a>(cache: &'a Cache, thread: &ThreadId) -> Vec<&'a InputRece
         .collect()
 }
 
+/// What the status line shows of the selected thread besides its phase: the usage the core
+/// answered, its wall time, and the moment that time is shown at.
+#[derive(Clone, Copy)]
+struct StatusUsage<'a> {
+    usage: Option<&'a ThreadUsage>,
+    wall: Option<WallSample>,
+    now: Instant,
+}
+
 fn status_strip(
     ui: &mut Ui,
     cache: &Cache,
     thread: &ThreadId,
     root: Option<&RunId>,
     activity: Activity,
-    usage: Option<&ThreadUsage>,
+    shown: StatusUsage<'_>,
 ) {
+    let StatusUsage { usage, wall, now } = shown;
     let current = current_root(cache, thread, root).filter(|run| &run.thread == thread);
     let usage = usage.filter(|usage| &usage.thread == thread);
     let latest = usage
@@ -1255,18 +1282,17 @@ fn status_strip(
         );
         let (label, hint) = context_metric(current.and_then(|run| run.context));
         metric_detailed(ui, &label, &hint, false);
-        let subagents = activity.running_children;
-        if subagents > 0 {
-            ui.label(
-                muted(icons::with_icon(
-                    icons::ROBOT,
-                    format!(
-                        "{subagents} subagent{} running",
-                        if subagents == 1 { "" } else { "s" }
-                    ),
-                ))
-                .size(FONT_SMALL),
-            );
+        // A conversation the core has not seen yet has run for no time; a known one the core
+        // has not answered for shows a dash.
+        let known = cache.threads.contains_key(thread.as_str());
+        let wall_label = if known || wall.is_some() {
+            wall_text(wall.as_ref(), now)
+        } else {
+            "wall 0s".to_owned()
+        };
+        metric_detailed(ui, &wall_label, THREAD_WALL_HINT, false);
+        if wall.is_some_and(|wall| wall.running()) {
+            ui.ctx().request_repaint_after(WALL_REPAINT);
         }
     });
 }
@@ -1274,7 +1300,10 @@ fn status_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
     use workbench_protocol::namespaces::diagnostics::{
         RequestTiming, RootTiming, UsageTotals, UsageValue,
     };
@@ -1306,6 +1335,8 @@ mod tests {
             window_tokens: 12_000,
         });
         let usage = ThreadUsage {
+            wall_ms: 0,
+            running: false,
             thread: thread.clone(),
             total: Default::default(),
             conversation: Default::default(),
@@ -1333,7 +1364,11 @@ mod tests {
                     &thread,
                     Some(&root),
                     Activity::default(),
-                    Some(&usage),
+                    StatusUsage {
+                        usage: Some(&usage),
+                        wall: None,
+                        now: Instant::now(),
+                    },
                 );
             });
         harness.run();
@@ -1354,6 +1389,8 @@ mod tests {
         let thread = ThreadId::new("thr").unwrap();
         let cache = cache(&[("old", None, "done"), ("current", None, "running")]);
         let usage = |latest_run: &str| ThreadUsage {
+            wall_ms: 0,
+            running: false,
             thread: thread.clone(),
             total: Default::default(),
             conversation: UsageValue {
@@ -1388,7 +1425,11 @@ mod tests {
                         &thread,
                         Some(&root),
                         Activity::default(),
-                        Some(&usage),
+                        StatusUsage {
+                            usage: Some(&usage),
+                            wall: None,
+                            now: Instant::now(),
+                        },
                     );
                 });
             harness.run();
@@ -1471,6 +1512,122 @@ mod tests {
         runs.runs.append(&mut own.runs);
         let own = of(&runs, Some("new"));
         assert_eq!((own.stopped, own.running_children), (true, 1));
+    }
+
+    fn strip(
+        cache: &Cache,
+        width: f32,
+        activity: Activity,
+        wall: Option<WallSample>,
+        now: Instant,
+    ) -> Harness<'static> {
+        let thread = ThreadId::new("thr").unwrap();
+        let cache = cache.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(width, 120.0))
+            .build_ui(move |ui| {
+                ui.style_mut().interaction.tooltip_delay = 0.0;
+                status_strip(
+                    ui,
+                    &cache,
+                    &thread,
+                    None,
+                    activity,
+                    StatusUsage {
+                        usage: None,
+                        wall,
+                        now,
+                    },
+                );
+            });
+        harness.run();
+        harness
+    }
+
+    // Given: the status line of a conversation the core has not seen, of one it has seen but
+    //        has not answered usage for, and of one with a running wall time of 5 s taken 2 s ago
+    // Then: the first reads `wall 0s`, the second `wall —`, the third `wall 7s` that stands
+    //       still while the sample says it does not run and moves with the clock when it does
+    #[test]
+    fn status_strip_tells_a_new_conversation_from_an_unanswered_one_and_runs_a_running_wall_time() {
+        let now = Instant::now();
+        let new = cache(&[("current", None, "running")]);
+        strip(&new, 400.0, Activity::default(), None, now).get_by_label("wall 0s");
+
+        let mut known = new.clone();
+        known.threads.insert(
+            "thr".into(),
+            serde_json::from_value(serde_json::json!({
+                "id": "thr", "project": "project", "title": "",
+                "state": "idle", "updated_at": "1", "revision": "1",
+            }))
+            .unwrap(),
+        );
+        strip(&known, 400.0, Activity::default(), None, now).get_by_label("wall —");
+
+        let taken = now;
+        let later = now + std::time::Duration::from_secs(2);
+        let running = WallSample::new(5_000, true, taken);
+        strip(&known, 400.0, Activity::default(), Some(running), later).get_by_label("wall 7s");
+        let stopped = WallSample::new(5_000, false, taken);
+        strip(&known, 400.0, Activity::default(), Some(stopped), later).get_by_label("wall 5s");
+    }
+
+    // Given: a status line whose ctx precedes the wall time, in a window too narrow for the row
+    // Then: the wall time comes right after ctx in reading order, wraps inside the window and
+    //       hovers as Wall time
+    #[test]
+    fn status_strip_puts_wall_time_after_ctx_and_wraps_it_in_a_narrow_window() {
+        let now = Instant::now();
+        let mut cache = cache(&[("current", None, "running")]);
+        cache.runs.get_mut("current").unwrap().context = Some(RunContextUsage {
+            used_tokens: 3_000,
+            window_tokens: 12_000,
+        });
+        let wall = Some(WallSample::new(65_000, false, now));
+        for width in [900.0, 130.0] {
+            let mut harness = strip(&cache, width, Activity::default(), wall, now);
+            let ctx = harness.get_by_label("ctx 25%").rect();
+            let shown = harness.get_by_label("wall 1m 5s").rect();
+            assert!(shown.max.x <= width + 1.0, "{shown:?} fits {width}");
+            let same_row = (ctx.center().y - shown.center().y).abs() < 4.0;
+            assert!(
+                (same_row && ctx.max.x <= shown.min.x) || shown.min.y >= ctx.max.y - 1.0,
+                "{shown:?} follows {ctx:?}"
+            );
+            harness.get_by_label("wall 1m 5s").hover();
+            harness.run();
+            harness.get_by_label_contains("Wall time");
+        }
+    }
+
+    // Given: a thread whose current root was stopped while two subagents still run
+    // Then: the status line no longer counts them, while Stop subagents is still offered and
+    //       enabled, which the same count drives
+    #[test]
+    fn running_subagents_have_no_count_label_but_still_enable_stop() {
+        let now = Instant::now();
+        let cache = cache(&[("current", None, "cancelled")]);
+        for running_children in [1, 2] {
+            let activity = Activity {
+                stopped: true,
+                running_children,
+                ..Activity::default()
+            };
+            let harness = strip(&cache, 600.0, activity, None, now);
+            assert!(harness.query_by_label_contains("subagent").is_none());
+            assert!(harness.query_by_label_contains("running").is_none());
+            let mut stop = Harness::new_ui(move |ui| {
+                crate::panes::transcript_widgets::stop_button(ui, true, running_children);
+            });
+            stop.run();
+            assert!(
+                !stop
+                    .get_by_label("Stop subagents")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+        }
     }
 
     fn question(id: &str, thread: &str, target: serde_json::Value, answered: bool) -> QuestionView {

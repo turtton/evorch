@@ -16,6 +16,7 @@ use workbench_protocol::{
     operation::OperationState,
 };
 
+use super::metrics::WallSample;
 use super::read::{Phase, Read, retry_usage};
 use super::usage::{add, cells, subtract};
 use crate::core_client::cache::Cache;
@@ -44,6 +45,8 @@ pub(super) struct ThreadUsageState {
     read: Read,
     request: Option<GetThreadUsage>,
     data: Option<ThreadUsage>,
+    /// The wall time of `data` with the moment it was taken, replaced with it and gone with it.
+    wall: Option<WallSample>,
     root: Option<RunId>,
     blocked: bool,
     /// The thread was never asked, or something may have changed since.
@@ -77,10 +80,16 @@ impl ThreadUsageState {
         self.data.as_ref().filter(|data| &data.thread == thread)
     }
 
+    /// The wall time of `thread`, when the core answered for it.
+    pub(super) fn wall(&self, thread: &ThreadId) -> Option<WallSample> {
+        self.usage(thread).and(self.wall)
+    }
+
     pub(super) fn forget(&mut self) {
         self.read.forget();
         self.request = None;
         self.data = None;
+        self.wall = None;
         self.root = None;
         self.blocked = false;
         self.asked_at = None;
@@ -191,7 +200,14 @@ impl ThreadUsageState {
             .filter(|wait| !wait.is_zero())
     }
 
-    pub(super) fn reply(&mut self, generation: u64, outcome: ReadOutcome<ThreadUsage>) {
+    /// `received_at` is when the reply reached the client: the wall time of a reply that is
+    /// taken runs on from there.
+    pub(super) fn reply(
+        &mut self,
+        generation: u64,
+        outcome: ReadOutcome<ThreadUsage>,
+        received_at: Instant,
+    ) {
         if *self.read.phase() != Phase::Waiting
             || !self
                 .read
@@ -208,10 +224,12 @@ impl ThreadUsageState {
             .accept(generation, &outcome.operation, outcome.data)
         {
             if Some(&usage.thread) == self.thread.as_ref() {
+                self.wall = Some(WallSample::new(usage.wall_ms, usage.running, received_at));
                 self.data = Some(usage);
             }
         } else if matches!(self.read.phase(), Phase::Failed(_)) {
             self.data = None;
+            self.wall = None;
             if let Some(code) = error {
                 self.failed(code);
             }
@@ -227,6 +245,7 @@ impl ThreadUsageState {
 
     fn failed(&mut self, code: ErrorCode) {
         self.data = None;
+        self.wall = None;
         self.dirty |= retry_usage(code);
         self.blocked = !retry_usage(code) && code != ErrorCode::NotFound;
     }
@@ -328,6 +347,8 @@ mod tests {
                 result: None,
             },
             data: Some(ThreadUsage {
+                wall_ms: 0,
+                running: false,
                 thread: thread.clone(),
                 total: UsageValue::default(),
                 conversation: UsageValue::default(),
@@ -339,18 +360,103 @@ mod tests {
                 lanes: Default::default(),
             }),
         };
-        state.reply(state.generation(), outcome(read));
+        state.reply(state.generation(), outcome(read), now);
         assert!(state.usage(&thread).is_some());
         state.observe_root(Some(&thread), Some(&current));
         let now = now + REASK_GAP;
         let reask = state.due(Some(&thread), &cache, now, true).unwrap();
-        state.reply(state.generation(), outcome(reask));
+        state.reply(state.generation(), outcome(reask), now);
         state.observe_root(Some(&thread), Some(&current));
         assert!(
             state
                 .due(Some(&thread), &cache, now + REASK_GAP, true)
                 .is_none()
         );
+    }
+
+    // Given: a thread read answered with a running wall time, then a stray answer, then a
+    //        later answer saying the thread stopped with less time than the clock had reached
+    // Then: the sample is taken only with the accepted answer, a later answer replaces it
+    //       whatever it says, and a failed read or another selection drops it
+    #[test]
+    fn the_wall_sample_is_taken_with_an_accepted_answer_and_replaced_or_dropped_with_it() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let thread = ThreadId::new("thread").unwrap();
+        let mut cache = Cache::default();
+        cache.threads.insert(
+            thread.to_string(),
+            serde_json::from_value(serde_json::json!({
+                "id": "thread", "project": "project", "title": "",
+                "state": "idle", "updated_at": "1", "revision": "1",
+            }))
+            .unwrap(),
+        );
+        let outcome = |request: &GetThreadUsage, wall_ms, running| ReadOutcome {
+            operation: OperationView {
+                operation_id: request.operation_id.clone(),
+                state: OperationState::Ready,
+                revision: Revision(2),
+                result: None,
+            },
+            data: Some(ThreadUsage {
+                thread: thread.clone(),
+                total: UsageValue::default(),
+                conversation: UsageValue::default(),
+                current_root_latest: None,
+                conversation_average: RequestTiming::default(),
+                lanes: Default::default(),
+                wall_ms,
+                running,
+            }),
+        };
+        let mut state = ThreadUsageState::default();
+        let first = state.due(Some(&thread), &cache, t0, true).unwrap();
+        let stray = GetThreadUsage {
+            operation_id: workbench_protocol::ids::OperationId::new("another-operation").unwrap(),
+            thread: thread.clone(),
+        };
+        state.reply(
+            state.generation(),
+            outcome(&stray, 9_000, true),
+            t0 + Duration::from_secs(1),
+        );
+        assert!(state.wall(&thread).is_none());
+
+        state.reply(
+            state.generation(),
+            outcome(&first, 5_000, true),
+            t0 + Duration::from_secs(1),
+        );
+        let sample = state.wall(&thread).unwrap();
+        assert_eq!(
+            sample.shown(t0 + Duration::from_secs(3)),
+            Duration::from_secs(7)
+        );
+        assert!(state.wall(&ThreadId::new("elsewhere").unwrap()).is_none());
+
+        state.notice(&UsageChange {
+            runs: Vec::new(),
+            all_runs: true,
+        });
+        let at = t0 + REASK_GAP;
+        let second = state.due(Some(&thread), &cache, at, true).unwrap();
+        state.reply(state.generation(), outcome(&second, 4_000, false), at);
+        let sample = state.wall(&thread).unwrap();
+        assert!(!sample.running());
+        assert_eq!(
+            sample.shown(at + Duration::from_secs(60)),
+            Duration::from_secs(4)
+        );
+
+        state.notice(&UsageChange {
+            runs: Vec::new(),
+            all_runs: true,
+        });
+        let at = at + REASK_GAP;
+        state.due(Some(&thread), &cache, at, true).unwrap();
+        state.reject(state.generation(), ErrorCode::LimitExceeded, "busy".into());
+        assert!(state.wall(&thread).is_none());
     }
     fn value(requests: u64, micro: u64, unpriced: u64, incomplete: bool) -> UsageValue {
         UsageValue {
@@ -370,6 +476,8 @@ mod tests {
     #[test]
     fn the_total_adds_the_lanes_and_the_hover_splits_thread_subagents_and_lanes() {
         let usage = |lanes: u32, lane_value: UsageValue| ThreadUsage {
+            wall_ms: 0,
+            running: false,
             thread: ThreadId::new("t").unwrap(),
             total: value(3, 2_000_000, 0, false),
             conversation: value(1, 1_500_000, 0, false),

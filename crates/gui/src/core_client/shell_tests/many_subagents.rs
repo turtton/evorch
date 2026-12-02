@@ -301,6 +301,8 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
                         DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
                             operation: metrics_ready(get.operation_id),
                             data: Some(ThreadUsage {
+                                wall_ms: 0,
+                                running: false,
                                 thread: get.thread,
                                 total: Default::default(),
                                 conversation: Default::default(),
@@ -370,6 +372,8 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
             DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
                 operation: metrics_ready(get.operation_id),
                 data: Some(RunUsage {
+                    wall_ms: 0,
+                    running: false,
                     run: get.run,
                     total: Default::default(),
                     latest: Default::default(),
@@ -424,6 +428,8 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
                     DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
                         operation: metrics_ready(get.operation_id),
                         data: Some(RunUsage {
+                            wall_ms: 0,
+                            running: false,
                             run: get.run,
                             total: Default::default(),
                             latest: RequestTiming {
@@ -581,4 +587,138 @@ fn a_context_delta_buffered_during_snapshot_adds_no_reads_to_session_initializat
     assert_eq!(buffered, baseline);
     screen.harness.get_by_label("ctx 25%");
     screen.harness.get_by_label("ctx 50%");
+}
+
+/// A clock a test moves by hand, in the milliseconds since its start.
+fn hand_clock() -> (
+    crate::core_client::tool_activity::Clock,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let base = std::time::Instant::now();
+    let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let clock = crate::core_client::tool_activity::Clock::from_fn({
+        let offset = offset.clone();
+        move || {
+            base + std::time::Duration::from_millis(
+                offset.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+    });
+    (clock, offset)
+}
+
+// Given: a thread whose usage says 12m 34s of running and a subagent card whose usage says 12s,
+//        both still running, with an unwinding clock moved by hand
+// When: the window is drawn, answered, and the clock moves 3 s with no further answer
+// Then: the status line shows its own wall time after its ctx and the card its own after its
+//       ctx, each moving with the clock; neither says how many subagents run, and moving the
+//       clock sends no usage read
+#[test]
+fn the_status_line_and_a_card_show_their_own_running_wall_time_moving_with_the_clock() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let (clock, offset) = hand_clock();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .diagnostics_mut()
+        .unwrap()
+        .set_clock(clock);
+    let child = subagent(0);
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.cache.at(EventCursor {
+            core_epoch: InstanceEpoch(7),
+            sequence: Sequence(0),
+        });
+        shared
+            .cache
+            .runs
+            .insert(child.id.to_string(), child.clone());
+        shared.cache.runs.get_mut("run-1").unwrap().context = Some(RunContextUsage {
+            used_tokens: 3_000,
+            window_tokens: 12_000,
+        });
+        shared
+            .cache
+            .runs
+            .get_mut(child.id.as_str())
+            .unwrap()
+            .context = Some(RunContextUsage {
+            used_tokens: 6_000,
+            window_tokens: 12_000,
+        });
+    }
+    for _ in 0..4 {
+        for (tag, query) in screen.flush_recording(1).1 {
+            match query {
+                Query::Diagnostics(DiagnosticsQuery::GetThreadUsage(get)) => reply_usage(
+                    &screen,
+                    tag,
+                    DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
+                        operation: metrics_ready(get.operation_id),
+                        data: Some(ThreadUsage {
+                            wall_ms: 754_000,
+                            running: true,
+                            thread: get.thread,
+                            total: Default::default(),
+                            conversation: Default::default(),
+                            current_root_latest: None,
+                            conversation_average: Default::default(),
+                            lanes: Default::default(),
+                        }),
+                    })),
+                ),
+                Query::Diagnostics(DiagnosticsQuery::GetRunUsage(get)) => reply_usage(
+                    &screen,
+                    tag,
+                    DiagnosticsReply::RunUsage(Box::new(ReadOutcome {
+                        operation: metrics_ready(get.operation_id),
+                        data: Some(RunUsage {
+                            wall_ms: 12_000,
+                            running: true,
+                            run: get.run,
+                            total: Default::default(),
+                            latest: Default::default(),
+                            average: Default::default(),
+                        }),
+                    })),
+                ),
+                _ => {}
+            }
+        }
+    }
+    screen.harness.run_steps(2);
+    let after = |screen: &Screen, ctx: &str, wall: &str| {
+        let ctx = screen.harness.get_by_label(ctx).rect();
+        let wall = screen.harness.get_by_label(wall).rect();
+        assert!(
+            ctx.max.x <= wall.min.x && (ctx.center().y - wall.center().y).abs() < 4.0,
+            "{wall:?} follows {ctx:?} on its row"
+        );
+    };
+    after(&screen, "ctx 25%", "wall 12m 34s");
+    after(&screen, "ctx 50%", "wall 12s");
+    assert!(screen.harness.query_by_label_contains("subagent").is_none());
+
+    // The clock moves; nothing is asked of the core.
+    offset.store(3_000, std::sync::atomic::Ordering::SeqCst);
+    let (_, asked) = screen.flush_recording(1);
+    screen.harness.get_by_label("wall 12m 37s");
+    screen.harness.get_by_label("wall 15s");
+    assert!(
+        !asked.iter().any(|(_, query)| matches!(
+            query,
+            Query::Diagnostics(
+                DiagnosticsQuery::GetThreadUsage(_) | DiagnosticsQuery::GetRunUsage(_)
+            )
+        )),
+        "{asked:?}"
+    );
+    screen.harness.get_by_label("wall 12m 37s").hover();
+    screen.harness.run_steps(4);
+    screen
+        .harness
+        .get_by_label_contains("Wall time: how long this thread");
 }

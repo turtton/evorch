@@ -125,6 +125,8 @@ fn the_header_and_status_line_show_the_cost_of_the_selected_thread() {
         DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
             operation: ready(get.operation_id),
             data: Some(ThreadUsage {
+                wall_ms: 0,
+                running: false,
                 thread: get.thread,
                 total: value(14, 2_500_000, true),
                 conversation: value(9, 750_000, false),
@@ -167,6 +169,8 @@ fn the_header_total_adds_the_cost_of_the_lanes_the_thread_opened() {
         DiagnosticsReply::ThreadUsage(Box::new(ReadOutcome {
             operation: ready(get.operation_id),
             data: Some(ThreadUsage {
+                wall_ms: 0,
+                running: false,
                 thread: get.thread,
                 total: value(3, 2_000_000, false),
                 conversation: value(1, 1_500_000, false),

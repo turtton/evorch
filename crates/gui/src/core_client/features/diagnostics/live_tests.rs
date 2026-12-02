@@ -128,6 +128,8 @@ fn thread_reply(
     main: u64,
 ) -> FeatureReply {
     let data = (state == OperationState::Ready).then(|| ThreadUsage {
+        wall_ms: 0,
+        running: false,
         thread: get.thread.clone(),
         total: value(3, total),
         conversation: value(1, main),

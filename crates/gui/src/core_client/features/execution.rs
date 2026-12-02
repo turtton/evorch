@@ -664,6 +664,7 @@ impl ExecutionFeature {
         let mut retry = false;
         let mut end_in_view = false;
         let runs = &self.runs;
+        let now = diagnostics.map_or_else(std::time::Instant::now, DiagnosticsFeature::now);
         let more_to_read = self.next_cursor.is_some();
         let failure = self.runs_failure;
         main_list(ui, "execution-runs", |ui| {
@@ -675,8 +676,16 @@ impl ExecutionFeature {
                     .get(id.as_str())
                     .and_then(|run| run.context);
                 let usage = diagnostics.and_then(|diagnostics| diagnostics.run_usage(thread, id));
-                let (action, in_view) =
-                    card::run_card(ui, run, card::shown(run, ctx.cache()), usage, context);
+                let wall = diagnostics.and_then(|diagnostics| diagnostics.run_wall(thread, id));
+                let (action, in_view) = card::run_card(
+                    ui,
+                    run,
+                    card::shown(run, ctx.cache()),
+                    usage,
+                    wall,
+                    now,
+                    context,
+                );
                 if in_view {
                     visible.insert(id.clone());
                 }

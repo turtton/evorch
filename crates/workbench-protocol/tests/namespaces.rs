@@ -427,10 +427,12 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // instead of losing its connection when it first reads a pull request. Version 10 added the plan change cause `runtime_link`, which a version 9
 // client cannot decode in a plan history entry, so a version 9 client is refused here too.
 // Version 11 added why a run waits (`RunSummary::waiting_kind`), so a version 10 client is refused
-// here as well.
+// here as well. Version 12 added the wall time of `ThreadUsage` and `RunUsage`, which a version 11
+// client does not accept, so a version 11 client is refused here instead of failing at the first
+// usage read.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(11));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(12));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -443,6 +445,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(8),
         ProtocolVersion(9),
         ProtocolVersion(10),
+        ProtocolVersion(11),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
