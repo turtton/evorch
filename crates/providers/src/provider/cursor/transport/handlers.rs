@@ -46,6 +46,7 @@ impl Run {
             }
         }
         // Native read/write/shell/subagents are never run within a provider.
+        let rejection = self.diagnostics.native_received(message);
         // Throw + streamClose is Cursor's documented unsupported-exec response.
         let error = "Native execution is unsupported by evorch. Use the advertised evorch MCP tools; they execute in the external client.";
         self.transport
@@ -62,6 +63,7 @@ impl Run {
                 ),
             )
             .await?;
+        self.diagnostics.native_rejected(rejection);
         self.transport
             .append(Proto::new().message(5, Proto::new().message(1, Proto::new().integer(1, id))))
             .await
@@ -93,6 +95,7 @@ impl Run {
             name
         };
         if !self.request.tools.iter().any(|t| t.name == name) {
+            self.diagnostics.mcp_name_mismatch(&name, args);
             let result = Proto::new().message(5, Proto::new().string(1, &name));
             return self.exec_result(exec, exec_id, 11, result).await;
         }
@@ -111,6 +114,7 @@ impl Run {
                 .await;
         }
         let id = wire::string(args, 3)?;
+        self.diagnostics.mcp_request(&id);
         let id = if id.is_empty() {
             format!("cursor_{exec}")
         } else {

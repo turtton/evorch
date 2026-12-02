@@ -434,6 +434,10 @@ pub mod diagnostic_codes {
     /// reasoning effort was not applied, or the model's route was guessed because
     /// the account catalog did not provide it.
     pub const PROVIDER_MODEL_ROUTE: &str = "ProviderModelRoute";
+    /// Record-only observation of a Cursor tool-call anomaly (an MCP name evorch did not
+    /// advertise, a native exec that was refused, a tool-call notice without an exec request,
+    /// or a serialized call in the text). Nothing is run, retried or changed because of it.
+    pub const CURSOR_TOOL_OBSERVATION: &str = "CursorToolObservation";
     /// Catalog lookup evidence. Failures are warnings; successful fetches are info (not persisted under the default warnings policy).
     pub const PROVIDER_CATALOG_FETCH: &str = "ProviderCatalogFetch";
     /// A provider completed a response without reporting token usage. No usage was
@@ -552,6 +556,7 @@ pub mod diagnostic_codes {
         DELEGATION_RETRACTED,
         PROVIDER_UNAVAILABLE,
         PROVIDER_MODEL_ROUTE,
+        CURSOR_TOOL_OBSERVATION,
         PROVIDER_CATALOG_FETCH,
         PROVIDER_USAGE_MISSING,
         CACHE_REGRESSION,

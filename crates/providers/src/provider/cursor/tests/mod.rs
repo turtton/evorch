@@ -1,6 +1,7 @@
 mod arguments;
 mod auth;
 mod cache;
+mod diagnostics;
 mod models;
 mod models_admin;
 mod quota;

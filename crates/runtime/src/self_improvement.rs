@@ -163,6 +163,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // providers/cursor: the configured effort does not fit the model's fixed
         // variant, or the account catalog was unavailable; config/provider dependent.
         PROVIDER_MODEL_ROUTE => TransientOrExternal,
+        // providers/cursor: a record-only tool-call observation of what Cursor sent or
+        // wrote; the model and the Cursor backend are indistinguishable, so evidence only.
+        CURSOR_TOOL_OBSERVATION => TransientOrExternal,
         // Catalog/version lookups depend on external availability; evidence only.
         PROVIDER_CATALOG_FETCH => TransientOrExternal,
         // providers/stream: the backend omitted terminal usage (Codex allows it); provider dependent.
