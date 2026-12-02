@@ -1,0 +1,249 @@
+# dylint lints
+
+evorch checks its own rules about test code (and, in later PRs, error handling)
+with [Dylint](https://github.com/trailofbits/dylint) lints: Rust lints that see
+types and definitions, which a text search cannot. They live in `lints/`, run on
+a pinned nightly of their own, and are a CI job of their own (`dylint`). Nothing
+in the product build depends on them.
+
+```sh
+scripts/check-dylint.sh            # everything: bootstrap, UI tests, baseline tests, the check
+scripts/check-dylint.sh check -p model    # the lints over one package (investigation)
+```
+
+`scripts/check-dylint.sh` enters the flake's `dylint` dev shell itself when it
+is not inside it (`nix develop .#dylint -c scripts/check-dylint.sh ...` is the
+same). The first run downloads and builds about 6 GiB (see [Cost](#cost)); later
+runs take seconds.
+
+| command | does |
+|---|---|
+| `bootstrap` | links the pinned nightly into a private rustup, installs `cargo-dylint` and `dylint-link` 6.4.0, clones rust-clippy, builds the lint library and the driver, and verifies every identity |
+| `ui [--bless]` | the UI tests of `lints/ui/`: each fixture is compiled with the library loaded and its diagnostics must equal its `.stderr`. `--bless` rewrites the `.stderr` files after a deliberate change; review `git diff lints/ui` |
+| `baseline-test` | the tests of the baseline gate (`scripts/tests/test_dylint_baseline.sh`, no compiler) |
+| `check [-p PKG]...` | the lints over the product workspace, then the baseline gate. With `-p` only new sites are checked (no coverage check, no list of gone entries) |
+| `shrink-baseline` | a full check, then deletes the baseline entries whose sites are gone |
+| `bootstrap-baseline LINT` | freezes the sites of a lint that is just introduced (see [Baseline](#baseline)) |
+
+## What is checked, and what is not
+
+- **Checked**: every member of the root workspace (`crates/*`), `--all-targets`
+  (libraries, binaries, unit-test builds, integration tests, examples, benches),
+  in four passes: the default workspace; `core-instance` and `core-launcher`
+  with their handoff fixtures and `event-bus` with `otel-exporter` (the extra
+  `cargo clippy` runs of the `lint` CI job); and `evorch-core` with
+  `bootstrap-test-support` and `renderer-test-helper`, whose targets need them.
+  The gate then compares the targets cargo reported with `cargo metadata`: a
+  target that no pass checked (a new `required-features` target, say) fails the
+  run instead of being skipped. If one appears, add a pass to `passes` in
+  `scripts/check-dylint.sh`.
+- **Not checked**: doctests, other operating systems (`aarch64-apple-darwin`),
+  code under a `cfg` or feature that no pass enables, `vendor/` and
+  dependencies. "No violations" means none in this set.
+- **Test code**, for `evorch_std_thread_sleep`: a `#[test]` function (and what
+  it contains, closures and nested items included), anything under a
+  `#[cfg(test)]` item, and every function of an integration test target (a crate
+  built from a `tests/` path with `--test`, helpers no test calls included).
+  Product code that a `--test` build compiles again is **not** test code.
+  Shared helper crates (`test-support`, ...) are product code to the lint: a
+  `std::thread::sleep` there is not reported.
+
+## The lints
+
+| lint | level | what |
+|---|---|---|
+| `evorch_std_thread_sleep` | warn | `std::thread::sleep` in test code. The path is resolved to the standard library's function, so `use std::thread::sleep as nap`, `thread::sleep` and `.for_each(std::thread::sleep)` are found, and a function named `sleep` of your own is not. A paused Tokio clock is **no** exception: the call blocks the OS thread in real time either way. |
+| `evorch_unjustified_suppression` | forbid | an exception to an evorch lint without a reason, with a blank reason, or on a whole module or crate (see [Exceptions](#exceptions)). Forbid, so `allow(evorch_unjustified_suppression)` is a compile error. |
+| `evorch_driver_probe` | allow | not a rule: it finds `std::time::Duration` through `clippy_utils::sym::Duration`. Only its UI test turns it on. A driver that lacks the extra symbols of its rust-clippy revision (below) still loads and still finds everything that needs no such symbol, so this probe is what fails when the driver is wrong. |
+
+Why a lint: the test policy (`.agents/skills/test-policy`) forbids waiting for a
+fixed time in a test. A grep cannot tell a test from product code, an alias from
+the real function, or a paused clock from a real one.
+
+## Baseline
+
+The code already has sites that the new lints report. Allow attributes at each
+of them (many files, in conflict with every other lane) or a per-file count (fix
+one site, add another, still green) would both let the rule rot. Instead each lint
+has a baseline, `lints/baselines/<lint>.tsv`, that freezes the existing sites:
+
+```
+<lint> TAB <repo-relative path> TAB <owning item> TAB <site> TAB <count>
+```
+
+The key is what the lint itself reports as two notes of the diagnostic
+(`evorch-item:` the definition path of the owning item, `evorch-site:` the
+statement kind and the call's source, whitespace collapsed). It has no line
+number, no absolute path and no message text, so moving code down a file or
+rewording a message keeps a site the same site; a *different* call in the same
+file, a second copy of the same call in the same item, or the same call in a
+moved item is a **new** site and fails.
+
+- `scripts/dylint-baseline.sh compare` is the gate. It fails when the run did
+  not finish (`build-finished` missing or not successful, a truncated message
+  stream), when a target of the workspace was never reported, when a diagnostic
+  cannot be keyed, and for every site beyond the baseline. It reports the sites
+  with `file:line:column`, and lists baseline entries that now have fewer sites
+  than frozen. A failed or incomplete run is never read as "no violations".
+- A site that is fixed leaves its entry behind as "gone": run
+  `scripts/check-dylint.sh shrink-baseline` in the same PR. It only deletes or
+  lowers entries, never adds or raises one, and refuses a run with violations.
+  Reintroducing the site later is a new site.
+- **CI never writes a baseline.** `bootstrap-baseline LINT` is the one way to
+  create one (for a lint that is being introduced; it refuses to overwrite), and
+  `evorch_unjustified_suppression` can never be frozen.
+- **Moving or renaming an item or file** changes the key: the old entry is gone
+  and the site is new. That is a *re-key*: in the same PR, rename the entry in
+  the baseline (path and item; the count stays), as a separate commit whose
+  message says which entries moved, so that the review sees a rename and not a
+  new freeze. Do not use `bootstrap-baseline` for it.
+- Do not re-collect a baseline because the nightly changed. A rustc update
+  changes how the lints compile, not which sites exist; if the key of a lint
+  changes, the PR that changes the lint re-keys its baseline and says why.
+
+## Exceptions
+
+A site that is right as written gets an exception on the smallest item or
+statement, with a reason a reviewer can judge:
+
+```rust
+#[cfg_attr(
+    dylint_lib = "evorch_lints",
+    allow(evorch_std_thread_sleep, reason = "waits for a file no event announces")
+)]
+fn waits_for_the_pid_file() { /* ... */ }
+```
+
+`cfg_attr(dylint_lib = ...)` keeps the stable build (`cargo clippy -D warnings`)
+from seeing a lint it does not know. The stable compiler does see the `cfg`
+name, so the package that uses it declares it once, in its own `Cargo.toml`:
+
+```toml
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("evorch_lints"))'] }
+```
+
+That edit belongs to the PR that adds the first exception of the package; it is
+a manifest change, so it takes the full Nix build. (No product manifest is
+touched until then, and the workspace's `unexpected_cfgs` is not relaxed.)
+
+`allow` and `expect` need a `reason`; a blank reason, a bare `allow`, an
+`expect` without reason, and an `allow` on a module or the crate are reported
+as `evorch_unjustified_suppression`. Whether the reason is good enough is the
+reviewer's judgement; the baseline is for what existed, an exception is for
+what was decided.
+
+## Why it is isolated
+
+A nightly with `rustc-dev` must not leak into anything else. The design:
+
+| what | how |
+|---|---|
+| The compiler | `lints/rust-toolchain.toml` is the one place the nightly is named. `flake.nix` reads it with fenix (`fromToolchainFile`) and the SHA-256 of that day's `channel-rust-nightly.toml`, so the bytes are pinned. The root `rust-toolchain.toml` (1.99.0), the `default`/`upstream-cargo`/`cef` dev shells and the crane builds are untouched (their derivation paths are unchanged). |
+| The shell | `devShells.dylint` is its own `mkShell`: no turtton/cargo fork, no sccache, no lefthook hook, no `mold`. `cargo` and `rustc` on its PATH are **rustup's proxies**, because cargo-dylint asks rustup. |
+| rustup | `RUSTUP_HOME` is private, holds one toolchain (a symlink to the fenix store path under the official name `nightly-2026-08-20-<host>`), `RUSTUP_AUTO_INSTALL=0`, and `RUSTUP_TOOLCHAIN` names it. Nothing is downloaded and a missing toolchain is an error, never another compiler. |
+| Cargo and caches | `CARGO_HOME`, the cargo-dylint prefix, `DYLINT_DRIVER_PATH`, the rust-clippy clone (`DYLINT_CLIPPY_REPO`) and `CARGO_TARGET_DIR` all live under `$EVORCH_DYLINT_HOME/<pin>` (default `~/.cache/evorch-dylint/<pin>`), where `<pin>` is the nix hash of the toolchain and the dylint version: a new pin starts a new directory and an old one is deleted by hand. Not the fork's `~/.cargo/targets`, not `target/`. |
+| Identity | each entry stage records `rustc -vV`, `cargo -V`, the sysroot and the rustup selection and **fails** unless `cargo` is rustup's proxy, is not the fork, and the sysroot is exactly the pinned store path. |
+| The workspace | `lints/` is an independent workspace (`[workspace]` in its manifest), not a member of `crates/*`, with its own `Cargo.lock`. `flake.nix` filters `lints/` out of the crane source, so neither its git dependency nor its fixtures reach the product's vendoring and a lint change does not rebuild the product. The run asserts that root `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` are unchanged after it. |
+| CI | one `dylint` job, in `ci.needs`. It uses the flake's dev shell through `cachix/install-nix-action`; it needs no Tailscale, attic or secret (the flake's attic substituter is simply unused there). It shares nothing with `target/ci-shared`, the workspace `rust-cache` or sccache, and nothing is cached between runs. |
+
+### The driver and `clippy_utils::sym`
+
+Dylint's driver is a rustc driver built for the library's toolchain. At its
+build it generates `EXTRA_SYMBOLS`, the list of `clippy_utils::sym` names, from
+the rust-clippy commit that introduced the newest channel at or before the
+nightly's **date**, which it reads from the toolchain name in `RUSTUP_TOOLCHAIN`.
+So the name must be the dated official one (`nightly-2026-08-20-<host>`). With
+a custom name, or the undated `nightly`, the build succeeds, the driver loads,
+the DefId-based lints work, and `EXTRA_SYMBOLS` is silently empty: every lint
+that compares with such a symbol (`sym::Duration`, `sym::tokio`, ...) stops
+matching. `scripts/check-dylint.sh bootstrap` therefore also checks that the
+rust-clippy revision the driver will pick has the same `clippy_utils/src/sym.rs`
+as the `clippy_utils` pin of `lints/Cargo.toml`, and `evorch_driver_probe`'s UI
+test proves the built driver resolves them.
+
+### Cost
+
+Measured on the introduction (x86_64-linux, 24 cores, `build.jobs = 4`; a
+GitHub runner has fewer cores):
+
+| stage | cold | warm |
+|---|---|---|
+| `nix develop .#dylint` (fenix nightly, 1.8 GiB closure; CEF distribution 0.5 GiB) | not in the totals (store already warm) | seconds |
+| install `cargo-dylint` + `dylint-link` | 53 s | skipped |
+| clone rust-clippy | 10 s | skipped |
+| lint library + driver (`cargo dylint list`) | 179 s | 2 s |
+| UI tests | 50 s | 2 s |
+| baseline gate tests | 2 s | 3 s |
+| check: default workspace | 294 s | 4 s |
+| check: handoff fixtures / otel / `evorch-core` features | 32 s / 19 s / 180 s | 2 s / 2 s / 3 s |
+| **total** (`scripts/check-dylint.sh all`, empty home) | 825 s (13 min 45 s) | **22 s** |
+
+Disk under `~/.cache/evorch-dylint/<pin>`: cargo home 1.5 GiB, target 4.3 GiB
+(`dylint/` 2.5 GiB, the library and its tests 1.7 GiB), rust-clippy 0.13 GiB,
+driver 42 MiB, cargo-dylint 12 MiB; plus 1.8 GiB of nix store for the toolchain.
+A warm run still shows every site (cargo replays the diagnostics of an unchanged
+unit), so the baseline gate sees the same result cold and warm.
+
+Delete `~/.cache/evorch-dylint/<pin>` to start cold. Never run it during
+another dylint run.
+
+## Updating the pin
+
+One date, one chain. Do these in order and in one PR; each step has a failure
+that the next would hide:
+
+1. **Date.** Choose the nightly (`nightly-YYYY-MM-DD`) and set `channel` in
+   `lints/rust-toolchain.toml`.
+2. **Manifest hash.** `curl -sSf https://static.rust-lang.org/dist/<date>/channel-rust-nightly.toml.sha256`;
+   put the hex digest in `dylintToolchain` in `flake.nix`.
+3. **rust-clippy revision.** Take the `clippy_utils` rev of upstream dylint's
+   `examples/general/Cargo.toml` at the dylint version you use (it pins the
+   revision that matches that day's nightly) and set it in `lints/Cargo.toml`.
+   `scripts/check-dylint.sh bootstrap` fails if its `sym.rs` is not the one the
+   driver is built from.
+4. **Dylint.** If the dylint version moves, change `DYLINT_VERSION` in
+   `scripts/check-dylint.sh` and the `=x.y.z` of `dylint_linting` and
+   `dylint_testing` in `lints/Cargo.toml`; commit `lints/Cargo.lock`.
+5. **rustc API and UI.** Fix what the new nightly breaks in `lints/src`; review
+   every `.stderr` change (`ui --bless`, then read the diff).
+6. **Cold, then warm.** Delete the home of the new pin, run
+   `scripts/check-dylint.sh`, then run it again.
+7. **Review the differences**: site counts per lint (the baseline gate must pass
+   without a baseline change: a nightly alone does not freeze new sites), the
+   times of [Cost](#cost), and the disk.
+
+**Effect on the stable job's cache.** `Swatinem/rust-cache`, which the stable
+jobs use, hashes every `rust-toolchain`, `rust-toolchain.toml` and
+`.cargo/config.toml` under the repository root into its **exact** key. Adding
+`lints/rust-toolchain.toml` and `lints/.cargo/config.toml`, and every later
+change of either (a pin update does one), therefore changes that exact key once:
+the stable jobs miss it and **restore** the previous cache through the restore
+key (the key without the lock hash, which does not change), and the `cache-save`
+job on main writes a new entry. Nothing is shared between the two toolchains;
+the cost is one extra cache entry per pin update and a first run that restores
+the older cache. The measured keys of the introduction are in the PR description.
+
+## Files
+
+| path | what |
+|---|---|
+| `lints/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` | the library package (an independent workspace), its pin and the `dylint-link` linker |
+| `lints/src/` | `lib.rs` registers the lints; `std_thread_sleep.rs`, `suppression.rs` (exceptions), `site.rs` (the baseline key), `driver_probe.rs` |
+| `lints/ui/`, `lints/tests/ui.rs` | UI fixtures and their expected `.stderr` (no baseline: they test the lints' own power) |
+| `lints/baselines/` | the baselines |
+| `scripts/check-dylint.sh` | the entry |
+| `scripts/dylint-baseline.sh`, `scripts/tests/test_dylint_baseline.sh` | the gate and its tests |
+| `flake.nix` | `dylintToolchain`, `devShells.dylint`, the `lints/` filter of the crane source |
+| `.github/workflows/ci.yml` | the `dylint` job |
+
+## Known limits
+
+- The host's cargo configuration of parent directories (for example a
+  `~/.../.cargo/config.toml` above the checkout) is still read by cargo; it is
+  not isolated by `CARGO_HOME`.
+- Cargo `[env]` of the root `.cargo/config.toml` (`RUST_TEST_THREADS`) and
+  `build.jobs = 4` apply to the nightly runs too.
+- `evorch_std_thread_sleep` does not follow helper calls: a sleep in a shared
+  `test-support` crate, or in a product function that only tests call, is not
+  reported.

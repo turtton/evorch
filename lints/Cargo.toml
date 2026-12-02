@@ -1,0 +1,25 @@
+[package]
+name = "evorch_lints"
+version = "0.1.0"
+edition = "2024"
+description = "evorch's dylint lints (docs/dylint.md)"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Same rust-clippy revision as upstream dylint 6.4.0's examples/general, which
+# is the one that matches the nightly of rust-toolchain.toml.
+clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "21baba9c10c5d179915cae82e6247bc2337872fb" }
+dylint_linting = "=6.4.0"
+
+[dev-dependencies]
+dylint_testing = "=6.4.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+# An independent workspace: the product workspace in the repository root
+# (members = ["crates/*"]) does not see this package.
+[workspace]

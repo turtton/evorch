@@ -1,0 +1,13 @@
+# Sites of evorch_std_thread_sleep that existed when the lint was introduced (docs/dylint.md, "Baseline").
+# lint, path, owning item, site, count. Only ever shrunk: scripts/check-dylint.sh shrink-baseline.
+evorch_std_thread_sleep	crates/evorch-offline/src/benchmark/verifier.rs	benchmark::verifier::auto_yield_contract_tests::evaluator_waits_past_ten_seconds_then_rejects_exit_seven	stmt: std::thread::sleep(Duration::from_millis(1))	1
+evorch_std_thread_sleep	crates/evorch-offline/tests/entrance_e2e.rs	RunningCore::stop	stmt: std::thread::sleep(Duration::from_millis(50))	1
+evorch_std_thread_sleep	crates/evorch-offline/tests/entrance_e2e.rs	open_when_read	stmt: std::thread::sleep(Duration::from_millis(20))	1
+evorch_std_thread_sleep	crates/evorch-offline/tests/entrance_e2e.rs	the_real_cli_ends_with_exit_130_on_sigint	stmt: std::thread::sleep(Duration::from_millis(50))	1
+evorch_std_thread_sleep	crates/gui/tests/default_core_client.rs	finish	stmt: std::thread::sleep(Duration::from_millis(20))	1
+evorch_std_thread_sleep	crates/model/src/cache.rs	cache::tests::cache_expired_ttl_returns_none	stmt: std::thread::sleep(Duration::from_millis(10))	1
+evorch_std_thread_sleep	crates/model/src/cache.rs	cache::tests::cache_load_ignoring_ttl_reads_expired_cache	stmt: std::thread::sleep(Duration::from_millis(10))	1
+evorch_std_thread_sleep	crates/model/tests/refresh_history.rs	stale_cache_used_when_fetch_fails	stmt: std::thread::sleep(Duration::from_millis(10))	1
+evorch_std_thread_sleep	crates/tools/src/tools/shell/job_tests.rs	tools::shell::job_tests::auto_yield_process	stmt: std::thread::sleep(Duration::from_millis(1))	1
+evorch_std_thread_sleep	crates/tools/src/tools/shell/job_tests.rs	tools::shell::job_tests::until_terminal_ignores_auto_yield_threshold_and_cleans_unexposed_handle	stmt: std::thread::sleep(Duration::from_millis(1))	1
+evorch_std_thread_sleep	crates/tools/tests/mcp_suite/search_mcp.rs	search_mcp::stalled_post_response_reaches_timeout_fallback_trigger_end_to_end	stmt: std::thread::sleep(Duration::from_secs(1))	1
