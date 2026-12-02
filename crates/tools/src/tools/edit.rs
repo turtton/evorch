@@ -26,10 +26,13 @@ use crate::post_edit::{
 
 use std::path::{Path, PathBuf};
 
+use sandbox::pinned::{TargetSelection, create_temp_file, remove_child_file, rename_child};
+
 use super::file_diff;
 use crate::error::ToolError;
 use crate::executor::ToolExecutionContext;
 use crate::file_observation::{FileAccess, FileAccessObserver, report};
+use crate::file_scope::{FileScope, open_entry_selected};
 use crate::result::ToolResult;
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
 
@@ -129,7 +132,7 @@ impl Tool for Edit {
     /// [`ToolError::EditTargetNotFound`]、`replace_all` なしで複数箇所に一致すれば
     /// [`ToolError::EditTargetNotUnique`]、入出力に失敗すれば [`ToolError::Io`] を返す。
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
-        self.run(args, None).await
+        self.run(args, &FileScope::Unrestricted, None).await
     }
 
     async fn execute_with_context(
@@ -137,7 +140,8 @@ impl Tool for Edit {
         ctx: &ToolExecutionContext,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
-        self.run(args, ctx.file_access_observer.as_deref()).await
+        self.run(args, &ctx.file_scope, ctx.file_access_observer.as_deref())
+            .await
     }
 }
 
@@ -145,6 +149,7 @@ impl Edit {
     async fn run(
         &self,
         args: serde_json::Value,
+        scope: &FileScope,
         observer: Option<&dyn FileAccessObserver>,
     ) -> Result<ToolResult, ToolError> {
         let path_text = required_str(&args, "path")?;
@@ -153,7 +158,7 @@ impl Edit {
             ignored_single,
         } = replacements(&args)?;
         let path = Path::new(path_text);
-        let current = std::fs::read_to_string(path).map_err(|error| {
+        let read_failed = |error: std::io::Error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 ToolError::PathNotFound {
                     path: path_text.to_string(),
@@ -161,7 +166,22 @@ impl Edit {
             } else {
                 io_error("ファイルの読み込みに失敗しました", error)
             }
-        })?;
+        };
+        // Under a file boundary the file is read, and later replaced, through
+        // the directories the executor approved for this path.
+        let (current, mode) = match scope.referent("edit", path)? {
+            Some(selection) => {
+                let referent = file_diff::read_referent(selection, None).map_err(read_failed)?;
+                let text = match referent.previous {
+                    Ok(Some(text)) => text,
+                    Ok(None) => return Err(read_failed(std::io::ErrorKind::NotFound.into())),
+                    Err(file_diff::PreviousError::Io(error)) => return Err(read_failed(error)),
+                    Err(file_diff::PreviousError::TooLarge) => unreachable!("no limit was given"),
+                };
+                (text, referent.mode)
+            }
+            None => (std::fs::read_to_string(path).map_err(read_failed)?, None),
+        };
         let endings = LineEndings::of(&current);
         let targets: Vec<_> = replacements
             .iter()
@@ -204,7 +224,10 @@ impl Edit {
         if next_content == current {
             return Ok(result);
         }
-        write_atomically(path, &next_content)?;
+        match scope.entry("edit", path)? {
+            Some(selection) => write_pinned(selection, &next_content, mode)?,
+            None => write_atomically(path, &next_content)?,
+        }
         // Reported before the checker runs, which may wait: the file is already changed.
         report(observer, FileAccess::Written(path));
         if let Some(hook) = &self.post_edit {
@@ -662,6 +685,43 @@ pub(super) fn write_atomically(path: &Path, content: &str) -> Result<(), ToolErr
     temp.persist(path)
         .map_err(|error| io_error("一時ファイルの確定に失敗しました", error.error))?;
     Ok(())
+}
+
+/// Replaces the entry `selection` approved with `content`, through a temporary
+/// file made in the very directory the entry is opened in.
+///
+/// The directory is opened from the region root without following a link and
+/// held for the whole replacement: the temporary file is created in it
+/// exclusively, written, given `mode` and renamed over the entry by name in the
+/// same descriptor, and removed from it when any step fails. The entry itself
+/// is replaced, so a link there is replaced and not followed.
+pub(super) fn write_pinned(
+    selection: &TargetSelection,
+    content: &str,
+    mode: Option<std::fs::Permissions>,
+) -> Result<(), ToolError> {
+    let held = open_entry_selected(selection)
+        .map_err(|error| io_error("一時ファイルの作成に失敗しました", error))?;
+    let (mut file, temp) = create_temp_file(held.parent())
+        .map_err(|error| io_error("一時ファイルの作成に失敗しました", error))?;
+    let staged = (|| {
+        if let Some(mode) = mode {
+            file.set_permissions(mode)
+                .map_err(|error| io_error("ファイル権限の維持に失敗しました", error))?;
+        }
+        file.write_all(content.as_bytes())
+            .map_err(|error| io_error("一時ファイルへの書き込みに失敗しました", error))?;
+        file.flush()
+            .map_err(|error| io_error("一時ファイルのフラッシュに失敗しました", error))
+    })();
+    let replaced = staged.and_then(|()| {
+        rename_child(held.parent(), &temp, held.name())
+            .map_err(|error| io_error("一時ファイルの確定に失敗しました", error))
+    });
+    if replaced.is_err() {
+        let _ = remove_child_file(held.parent(), &temp);
+    }
+    replaced
 }
 
 /// 入出力の失敗を段階名付きの [`ToolError::Io`] へ変換する。
