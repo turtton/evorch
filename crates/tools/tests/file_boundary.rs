@@ -1356,6 +1356,92 @@ async fn a_name_replaced_while_a_review_is_pending_is_not_approved_for_other_con
     }
 }
 
+// Given: an outside file that write or edit asks a reviewer about
+// When: while the review is pending, its directory or the file is replaced by a link to another file
+// Then: the approval covers only what was shown, so the other file is neither read nor changed and
+//       nothing is created next to it
+#[tokio::test]
+async fn a_name_replaced_while_a_write_review_is_pending_is_not_written_through() {
+    const SWAPPED: &str = "swapped-in-content";
+    for (tool, swapped_component) in [
+        ("write", "sub"),
+        ("write", "sub/target.txt"),
+        ("edit", "sub"),
+        ("edit", "sub/target.txt"),
+    ] {
+        let layout = layout();
+        let (executor, _) = executor(&layout);
+        let sub = layout.outside.join("sub");
+        let elsewhere = layout.outside.join("elsewhere");
+        for directory in [&sub, &elsewhere] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(sub.join("target.txt"), "reviewed text").unwrap();
+        std::fs::write(elsewhere.join("target.txt"), SWAPPED).unwrap();
+        let moved = layout.outside.join(swapped_component);
+        let replacement = elsewhere.join(
+            swapped_component
+                .strip_prefix("sub")
+                .unwrap()
+                .trim_start_matches('/'),
+        );
+        let gate = Arc::new(SwappingGate {
+            swap: Mutex::new(Some(Box::new({
+                let moved = moved.clone();
+                move || {
+                    std::fs::rename(&moved, moved.with_extension("moved")).unwrap();
+                    std::os::unix::fs::symlink(&replacement, &moved).unwrap();
+                }
+            }))),
+            reviews: Mutex::new(0),
+        });
+        executor.set_shell_escalation(gate.clone(), Arc::new(DirectSandbox::new_unchecked()));
+        let mut args = json!({
+            "path": sub.join("target.txt"),
+            "sandbox_access": "unsandboxed",
+            "justification": "the user asked for exactly this",
+        });
+        if tool == "write" {
+            args["content"] = "written".into();
+        } else {
+            args["old_string"] = "reviewed text".into();
+            args["new_string"] = "edited".into();
+        }
+
+        let result = executor.execute(&context(), tool, "call", args).await;
+
+        let text = format!("{result:?}");
+        assert_eq!(
+            *gate.reviews.lock().unwrap(),
+            1,
+            "{tool} {swapped_component}"
+        );
+        assert!(
+            result.is_err() || result.as_ref().is_ok_and(|result| result.is_error),
+            "{tool} {swapped_component}: {text}"
+        );
+        let mut elsewhere_entries: Vec<_> = std::fs::read_dir(&elsewhere)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        elsewhere_entries.sort();
+        assert_eq!(
+            elsewhere_entries,
+            [std::ffi::OsString::from("target.txt")],
+            "{tool} {swapped_component}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join("target.txt")).unwrap(),
+            SWAPPED,
+            "{tool} {swapped_component}"
+        );
+        assert!(
+            !text.contains(SWAPPED),
+            "{tool} {swapped_component}: {text}"
+        );
+    }
+}
+
 // Given: a project directory the user may search but not list (mode 0100)
 // When: a file below it is read, and a directory below it searched
 // Then: the known names open, because a pass-through ancestor needs no read permission

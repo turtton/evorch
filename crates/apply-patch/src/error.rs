@@ -46,6 +46,22 @@ pub enum ApplyPatchError {
     Path(#[from] TargetsError),
     #[error("No files were modified.")]
     NoFilesModified,
+    /// A path followed a symbolic link inside the allowed area and then one
+    /// outside it, so where it leads cannot be judged by what it names.
+    #[error(
+        "{} leads through the symbolic link {}, which lies outside the paths file tools may use, after a symbolic link inside them. The patch was not applied and nothing was changed. Specify the path again with every symbolic link already resolved.",
+        .path.display(),
+        .link.display()
+    )]
+    LinkChain { path: PathBuf, link: PathBuf },
+    /// A path led to a location other than the one fixed for it before
+    /// planning, because a link on its way changed in between.
+    #[error(
+        "{} was not approved by this run's file boundary for {}: a symbolic link on the way to it was changed after the check, so it was not followed. The patch was not applied and nothing was changed. Specify the path again with every symbolic link already resolved.",
+        .location.display(),
+        .path.display()
+    )]
+    TargetChanged { path: PathBuf, location: PathBuf },
 }
 
 /// Coarse classification used by the executor's escalation policy.
@@ -64,7 +80,7 @@ impl ApplyPatchError {
             Self::ComputeReplacements(_) => ErrorClass::Match,
             Self::IoError(_) => ErrorClass::Io,
             Self::Path(TargetsError::Parse(_)) => ErrorClass::Parse,
-            Self::Path(_) => ErrorClass::Path,
+            Self::Path(_) | Self::LinkChain { .. } | Self::TargetChanged { .. } => ErrorClass::Path,
         }
     }
 }

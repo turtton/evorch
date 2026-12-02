@@ -11,9 +11,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sandbox::pinned::{OpenedTarget, TargetSelection};
+use sandbox::pinned::{OpenedTarget, ResolvedRegions, TargetEntry, TargetSelection};
 
 use crate::ToolError;
+
+/// A path of a patch, whether the selection is of its entry, and the selection.
+pub(crate) type PatchSelection = (PathBuf, bool, TargetSelection);
 
 #[derive(Debug)]
 struct Authorized {
@@ -24,13 +27,23 @@ struct Authorized {
 }
 
 /// Targets the executor approved for one call. Only the executor builds it.
+///
+/// Besides the targets it holds the regions of that very call, each resolved
+/// once, for a tool that has to judge more locations than the ones it was
+/// given (the links of a patch). They are never resolved again.
 #[derive(Debug, Clone)]
-pub struct AuthorizedFileTargets(Arc<[Authorized]>);
+pub struct AuthorizedFileTargets {
+    targets: Arc<[Authorized]>,
+    regions: ResolvedRegions,
+}
 
 impl AuthorizedFileTargets {
-    pub(crate) fn new(targets: Vec<(PathBuf, bool, TargetSelection)>) -> Self {
-        Self(
-            targets
+    pub(crate) fn new(
+        targets: Vec<(PathBuf, bool, TargetSelection)>,
+        regions: ResolvedRegions,
+    ) -> Self {
+        Self {
+            targets: targets
                 .into_iter()
                 .map(|(path, entry, selection)| Authorized {
                     path,
@@ -38,7 +51,8 @@ impl AuthorizedFileTargets {
                     selection,
                 })
                 .collect(),
-        )
+            regions,
+        }
     }
 }
 
@@ -63,13 +77,35 @@ impl FileScope {
         tool: &str,
         path: &Path,
     ) -> Result<Option<&TargetSelection>, ToolError> {
+        self.find(tool, path, false)
+    }
+
+    /// The approved entry of `path`, the name a rename or an unlink changes:
+    /// `Ok(None)` without a boundary.
+    ///
+    /// # Errors
+    /// As for [`Self::referent`].
+    pub(crate) fn entry(
+        &self,
+        tool: &str,
+        path: &Path,
+    ) -> Result<Option<&TargetSelection>, ToolError> {
+        self.find(tool, path, true)
+    }
+
+    fn find(
+        &self,
+        tool: &str,
+        path: &Path,
+        entry: bool,
+    ) -> Result<Option<&TargetSelection>, ToolError> {
         let Self::Bounded(targets) = self else {
             return Ok(None);
         };
         targets
-            .0
+            .targets
             .iter()
-            .find(|target| !target.entry && target.path == path)
+            .find(|target| target.entry == entry && target.path == path)
             .map(|target| Some(&target.selection))
             .ok_or_else(|| ToolError::ExecutionDenied {
                 tool_name: tool.into(),
@@ -79,6 +115,23 @@ impl FileScope {
                 ),
                 guidance: None,
             })
+    }
+
+    /// What a patch is bound to: the regions of this call and, for each path
+    /// it names, the entry and referent targets the executor selected before
+    /// the tool ran, as `(path, is entry, selection)`. `None` without a boundary.
+    pub(crate) fn patch_binding(&self) -> Option<(&ResolvedRegions, Vec<PatchSelection>)> {
+        match self {
+            Self::Unrestricted => None,
+            Self::Bounded(targets) => Some((
+                &targets.regions,
+                targets
+                    .targets
+                    .iter()
+                    .map(|target| (target.path.clone(), target.entry, target.selection.clone()))
+                    .collect(),
+            )),
+        }
     }
 }
 
@@ -110,6 +163,51 @@ pub(crate) fn open_selected_with_ancestors(
     }
 }
 
+/// Opens the directory that holds an approved entry, with the same test
+/// observer as [`open_selected`].
+pub(crate) fn open_entry_selected(selection: &TargetSelection) -> std::io::Result<TargetEntry> {
+    #[cfg(test)]
+    {
+        selection.open_entry_observed(&mut |reached| hook::fire(reached))
+    }
+    #[cfg(not(test))]
+    {
+        selection.open_entry()
+    }
+}
+
+/// [`open_entry_selected`], making the directories that are missing below the
+/// region root.
+pub(crate) fn open_entry_creating_selected(
+    selection: &TargetSelection,
+) -> std::io::Result<TargetEntry> {
+    #[cfg(test)]
+    {
+        selection.open_entry_creating_parents_observed(&mut |reached| hook::fire(reached))
+    }
+    #[cfg(not(test))]
+    {
+        selection.open_entry_creating_parents_observed(&mut |_| {})
+    }
+}
+
+/// Marks the point just before the last name of an approved target is looked
+/// at, which [`open_entry_selected`] does not open. It does nothing, except
+/// that a test can change the filesystem here.
+pub(crate) fn before_leaf(reached: &Path) {
+    #[cfg(test)]
+    hook::fire(reached);
+    #[cfg(not(test))]
+    let _ = reached;
+}
+
+/// Marks the point after a patch was planned and before it is committed. It
+/// does nothing, except that a test can change the filesystem here.
+pub(crate) fn before_commit() {
+    #[cfg(test)]
+    hook::fire_commit();
+}
+
 /// Opens an approved directory as a pass-through descriptor, with the same
 /// test observer as [`open_selected`].
 pub(crate) fn open_pass_through_selected(
@@ -134,7 +232,7 @@ pub(crate) fn before_selection() {
 }
 
 #[cfg(test)]
-pub(crate) use hook::{before_open, before_selection_hook};
+pub(crate) use hook::{before_commit_hook, before_open, before_selection_hook};
 
 #[cfg(test)]
 mod hook {
@@ -147,6 +245,7 @@ mod hook {
     thread_local! {
         static BEFORE_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_SELECTION: RefCell<Option<Once>> = const { RefCell::new(None) };
+        static BEFORE_COMMIT: RefCell<Option<Once>> = const { RefCell::new(None) };
     }
 
     pub(super) fn fire(reached: &Path) {
@@ -155,6 +254,12 @@ mod hook {
             BEFORE_OPEN.with(|slot| {
                 slot.borrow_mut().get_or_insert(hook);
             });
+        }
+    }
+
+    pub(super) fn fire_commit() {
+        if let Some(hook) = BEFORE_COMMIT.with(|slot| slot.borrow_mut().take()) {
+            hook();
         }
     }
 
@@ -178,12 +283,19 @@ mod hook {
         Guard
     }
 
+    /// Runs `hook` once, at the next [`super::before_commit`] on this thread.
+    pub(crate) fn before_commit_hook(hook: impl FnOnce() + 'static) -> Guard {
+        BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard
+    }
+
     pub(crate) struct Guard;
 
     impl Drop for Guard {
         fn drop(&mut self) {
             BEFORE_OPEN.with(|slot| slot.borrow_mut().take());
             BEFORE_SELECTION.with(|slot| slot.borrow_mut().take());
+            BEFORE_COMMIT.with(|slot| slot.borrow_mut().take());
         }
     }
 }

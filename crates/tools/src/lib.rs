@@ -19,6 +19,7 @@ pub mod network_guard;
 pub mod origin;
 pub mod output;
 mod output_context;
+mod patch_fs;
 mod path_args;
 #[cfg(test)]
 mod physical_window_tests;

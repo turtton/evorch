@@ -8,10 +8,11 @@ use crate::post_edit::{
 
 use std::path::Path;
 
-use super::edit::{required_str, write_atomically};
-use super::file_diff;
+use super::edit::{required_str, write_atomically, write_pinned};
+use super::file_diff::{self, MAX_DIFF_INPUT_BYTES, PreviousError};
 use crate::executor::ToolExecutionContext;
 use crate::file_observation::{FileAccess, FileAccessObserver, report};
+use crate::file_scope::FileScope;
 use crate::{Permissions, Tool, ToolError, ToolExecutionMode, ToolResult};
 
 /// UTF-8 ファイルを原子的に作成・上書きするツール。
@@ -71,7 +72,7 @@ impl Tool for Write {
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
-        self.run(args, None).await
+        self.run(args, &FileScope::Unrestricted, None).await
     }
 
     async fn execute_with_context(
@@ -79,7 +80,8 @@ impl Tool for Write {
         ctx: &ToolExecutionContext,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
-        self.run(args, ctx.file_access_observer.as_deref()).await
+        self.run(args, &ctx.file_scope, ctx.file_access_observer.as_deref())
+            .await
     }
 }
 
@@ -87,12 +89,40 @@ impl Write {
     async fn run(
         &self,
         args: serde_json::Value,
+        scope: &FileScope,
         observer: Option<&dyn FileAccessObserver>,
     ) -> Result<ToolResult, ToolError> {
         let path = required_str(&args, "path")?;
         let content = required_str(&args, "content")?;
-        let before = file_diff::read_previous(Path::new(path));
-        write_atomically(Path::new(path), content)?;
+        // Under a file boundary the old contents and permissions are read from,
+        // and the new file is put in place by, the directories the executor
+        // approved for this path. A name that changed since is refused, which is
+        // not the same as old contents that could not be read.
+        let (before, mode) = match scope.referent("write", Path::new(path))? {
+            Some(selection) => {
+                let referent =
+                    file_diff::read_referent(selection, Some(MAX_DIFF_INPUT_BYTES as u64))
+                        .map_err(|error| ToolError::Io {
+                            detail: format!(
+                                "対象を安全に確定できないため、何も変更していません: {error}"
+                            ),
+                        })?;
+                let before = referent.previous.map_err(|error| match error {
+                    PreviousError::TooLarge => {
+                        format!("previous file exceeds {MAX_DIFF_INPUT_BYTES} bytes")
+                    }
+                    PreviousError::Io(error) => {
+                        format!("could not read previous contents: {error}")
+                    }
+                });
+                (before, referent.mode)
+            }
+            None => (file_diff::read_previous(Path::new(path)), None),
+        };
+        match scope.entry("write", Path::new(path))? {
+            Some(selection) => write_pinned(selection, content, mode)?,
+            None => write_atomically(Path::new(path), content)?,
+        }
         report(observer, FileAccess::Written(Path::new(path)));
         let output = match &before {
             Ok(previous) => file_diff::changed_file(path, previous.as_deref(), content),
