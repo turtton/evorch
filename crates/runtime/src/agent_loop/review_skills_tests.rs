@@ -377,3 +377,235 @@ async fn an_escalation_seed_keeps_the_skills_its_source_had_read() {
         );
     }
 }
+
+const IN_HISTORY_NOTICE: &str = "Already returned by an earlier skill_load in this conversation (unchanged); the body is not repeated. If that result is no longer in your context, call skill_load again to get the body.";
+const IN_SYSTEM_NOTICE: &str = "The same skill body is already in your system prompt under \"## Skills\"; it is not repeated here.";
+
+fn tool_results(messages: &[providers::Message]) -> std::collections::BTreeMap<String, String> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            providers::ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                content
+                    .iter()
+                    .filter_map(|part| match part {
+                        providers::ToolResultContent::Text { text } => Some(text.as_str()),
+                        providers::ToolResultContent::Image { .. } => None,
+                    })
+                    .collect::<String>(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Tool results the model saw in the last request of the run whose goal starts with `marker`.
+async fn last_results(
+    model: &ScriptedModel,
+    marker: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let request = model
+        .observed()
+        .await
+        .into_iter()
+        .rfind(|messages| {
+            messages
+                .iter()
+                .find(|message| message.role == providers::Role::User)
+                .and_then(|message| match message.content.first() {
+                    Some(providers::ContentBlock::Text { text }) => Some(text.starts_with(marker)),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        })
+        .expect("a request of that run");
+    tool_results(&request)
+}
+
+#[tokio::test]
+async fn a_repeated_body_request_gets_a_short_notice_and_resources_stay_whole() {
+    let fixture = Fixture::new(false);
+    fixture
+        .model
+        .add_keyed(
+            "WORK",
+            [
+                load("1", json!({"name": "demo"})),
+                load("2", json!({"name": "demo"})),
+                load(
+                    "3",
+                    json!({"name": "demo", "resource": "references/note.md"}),
+                ),
+                load(
+                    "4",
+                    json!({"name": "demo", "resource": "references/note.md"}),
+                ),
+                stop("done"),
+            ],
+        )
+        .await;
+    let run =
+        fixture
+            .runtime
+            .delegate_background(Role::Worker, "WORK".into(), RunConfig::default());
+    fixture.done(run).await;
+    let results = last_results(&fixture.model, "WORK").await;
+    assert_eq!(results["1"], "DEMO STEPS\n");
+    assert_eq!(results["2"], IN_HISTORY_NOTICE);
+    assert_eq!(results["3"], "REFERENCE TEXT");
+    assert_eq!(results["4"], "REFERENCE TEXT");
+    // The review evidence keeps the real body even though the model got a notice.
+    assert_eq!(fixture.loaded(run), demo_loaded("DEMO STEPS\n"));
+}
+
+#[tokio::test]
+async fn a_skill_inlined_by_delegate_is_answered_from_the_system_prompt() {
+    let fixture = Fixture::new(false);
+    fixture
+        .model
+        .add_keyed(
+            "ORCH",
+            [
+                Ok(tool_response(
+                    "1",
+                    "delegate",
+                    json!({
+                        "target": {"role": "worker"}, "background": true, "prompt": "CHILD",
+                        "load_skills": ["demo"]
+                    }),
+                )),
+                stop("parent done"),
+            ],
+        )
+        .await;
+    fixture
+        .model
+        .add_keyed(
+            "CHILD",
+            [
+                load("c1", json!({"name": "demo"})),
+                load(
+                    "c2",
+                    json!({"name": "demo", "resource": "references/note.md"}),
+                ),
+                load("c3", json!({"name": "other"})),
+                stop("child done"),
+            ],
+        )
+        .await;
+    let parent = fixture.runtime.delegate_background(
+        Role::Orchestrator,
+        "ORCH".into(),
+        RunConfig::default(),
+    );
+    fixture.done(parent).await;
+    let child = fixture.child_of(parent);
+    fixture.done(child).await;
+    let results = last_results(&fixture.model, "CHILD").await;
+    assert_eq!(results["c1"], IN_SYSTEM_NOTICE);
+    assert_eq!(results["c2"], "REFERENCE TEXT");
+    assert_eq!(results["c3"], "OTHER STEPS\n");
+    // The explicit request replaces the inline record with the real body.
+    assert_eq!(
+        fixture.loaded(child),
+        [
+            (
+                "demo".to_owned(),
+                LoadedBy::SkillLoad,
+                "DEMO STEPS\n".to_owned()
+            ),
+            (
+                "other".to_owned(),
+                LoadedBy::SkillLoad,
+                "OTHER STEPS\n".to_owned()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_parents_review_record_does_not_suppress_the_childs_first_load() {
+    let fixture = Fixture::new(false);
+    fixture
+        .model
+        .add_keyed(
+            "ORCH",
+            [
+                load("1", json!({"name": "demo"})),
+                Ok(tool_response(
+                    "2",
+                    "delegate",
+                    json!({"target": {"role": "worker"}, "background": true, "prompt": "CHILD"}),
+                )),
+                stop("parent done"),
+            ],
+        )
+        .await;
+    fixture
+        .model
+        .add_keyed(
+            "CHILD",
+            [load("c1", json!({"name": "demo"})), stop("child done")],
+        )
+        .await;
+    let parent = fixture.runtime.delegate_background(
+        Role::Orchestrator,
+        "ORCH".into(),
+        RunConfig::default(),
+    );
+    fixture.done(parent).await;
+    let child = fixture.child_of(parent);
+    fixture.done(child).await;
+    assert_eq!(
+        last_results(&fixture.model, "CHILD").await["c1"],
+        "DEMO STEPS\n"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_run_shortens_an_unchanged_body_and_returns_a_changed_one() {
+    for (name, edited, expected) in [
+        ("unchanged", false, IN_HISTORY_NOTICE),
+        ("edited", true, "NEW STEPS\n"),
+    ] {
+        let fixture = Fixture::new(true);
+        fixture
+            .model
+            .add_keyed(
+                "WORK",
+                [
+                    load("1", json!({"name": "demo"})),
+                    stop("done"),
+                    load("2", json!({"name": "demo"})),
+                    stop("again"),
+                ],
+            )
+            .await;
+        let run =
+            fixture
+                .runtime
+                .delegate_background(Role::Worker, "WORK".into(), RunConfig::default());
+        fixture.done(run).await;
+        if edited {
+            std::fs::write(
+                fixture.skill_md("demo"),
+                "---\nname: demo\ndescription: d\n---\nNEW STEPS\n",
+            )
+            .unwrap();
+        }
+        fixture
+            .runtime
+            .continue_goal(run, "AGAIN".into(), RunConfig::default())
+            .unwrap();
+        let request = fixture.model.wait_for_request(3).await;
+        let results = tool_results(&request);
+        assert_eq!(results["1"], "DEMO STEPS\n", "{name}");
+        assert_eq!(results["2"], expected, "{name}");
+    }
+}
