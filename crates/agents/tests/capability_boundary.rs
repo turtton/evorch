@@ -284,6 +284,38 @@ fn web_researcher_allows_exactly_adr_0002_tools() {
 }
 
 #[test]
+fn explorer_and_web_researcher_omit_the_common_tools_that_every_other_role_keeps() {
+    // Given: the tools shared by all roles except the two one-shot investigators
+    // When: each role's capabilities are queried for them
+    // Then: Explorer and WebResearcher are denied; every other role still holds all of them
+    for role in [Role::Explorer, Role::WebResearcher] {
+        let caps = role.capabilities();
+        for &tool in COMMON_TOOLS {
+            assert_denied(caps.check_tool(role.name(), tool), role.name(), tool);
+        }
+    }
+    for role in [
+        Role::Orchestrator,
+        Role::Worker,
+        Role::Reviewer,
+        Role::Planner,
+        Role::Advisor,
+        Role::MultimodalLooker,
+        Role::Evaluator,
+    ] {
+        let caps = role.capabilities();
+        for &tool in COMMON_TOOLS {
+            assert_eq!(
+                caps.check_tool(role.name(), tool),
+                CapabilityDecision::Allowed,
+                "{} {tool}",
+                role.name()
+            );
+        }
+    }
+}
+
+#[test]
 fn web_researcher_denies_mutation_and_delegation_tools() {
     // Given: WebResearcher ロール (read / grep と web_search / web_fetch のみ、
     //        mutation / 委譲 / messaging は拒否)

@@ -28,11 +28,10 @@ pub const ORCHESTRATOR_TOOLS: &[&str] = &[
     "wait",
 ];
 
-pub const EXPLORER_TOOLS: &[&str] = &[
-    "read",
-    "grep",
-    "code_symbols",
-    "run_js",
+pub const EXPLORER_TOOLS: &[&str] = &["read", "grep", "code_symbols", "run_js"];
+
+/// The tools every role receives except Explorer and WebResearcher.
+pub const COMMON_TOOLS: &[&str] = &[
     "working_note_write",
     "working_note_read",
     "history_read",
@@ -113,13 +112,4 @@ pub const LIBRARIAN_TOOLS: &[&str] = &[
     "browser_close_tab",
     "browser_screenshot",
     "browser_close",
-    "working_note_write",
-    "working_note_read",
-    "history_read",
-    "thread_search",
-    "thread_grep",
-    "thread_read",
-    "ask_user",
-    "user_answers",
-    "wait",
 ];

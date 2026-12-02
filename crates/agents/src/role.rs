@@ -65,6 +65,11 @@ pub const EVALUATOR_TOOLS: [&str; 7] = [
 /// - run_js (ADR 0039) は Orchestrator / Evaluator / MultimodalLooker 以外が持つ。
 ///   コードから呼べるツールはそのロールが許可されたものに限られるため、読み取りの
 ///   ロールでは読み取りだけになる。設定 `[tools.run_js]` が有効なときだけモデルに見せる。
+/// - 表のツールに加え、全ロール共通で working_note_* / history_read / thread_* /
+///   ask_user / user_answers / wait を持つ。ただし Explorer と WebResearcher は例外で、
+///   表のツールだけを持つ。委譲先として最終返信で報告するだけの読み取り専用ロールで、
+///   待つ対象 (子 run・shell・lane) も質問の窓口も持たないため、毎リクエストの
+///   ツール定義 (約 13K tokens) を削る。
 ///
 /// # ロール追加時の配線
 ///
@@ -254,20 +259,26 @@ impl Role {
                 false,
             ),
         };
-        capabilities.allowed_tools.extend(
-            [
-                "working_note_write",
-                "working_note_read",
-                "history_read",
-                "thread_search",
-                "thread_grep",
-                "thread_read",
-                "ask_user",
-                "user_answers",
-                "wait",
-            ]
-            .map(String::from),
-        );
+        // Explorer and WebResearcher are one-shot, read-only investigators that report
+        // in their final reply. They own no children, shells or lanes to `wait` on,
+        // keep no notes across context boundaries, and gain nothing from thread
+        // history or questions, so the common set would only add request context.
+        if !matches!(self, Role::Explorer | Role::WebResearcher) {
+            capabilities.allowed_tools.extend(
+                [
+                    "working_note_write",
+                    "working_note_read",
+                    "history_read",
+                    "thread_search",
+                    "thread_grep",
+                    "thread_read",
+                    "ask_user",
+                    "user_answers",
+                    "wait",
+                ]
+                .map(String::from),
+            );
+        }
         capabilities
     }
 }

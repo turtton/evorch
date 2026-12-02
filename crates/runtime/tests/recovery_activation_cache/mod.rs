@@ -12,6 +12,7 @@ mod code_symbols;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluator_start_description;
+mod investigator_catalog;
 mod lane_open_plan_link;
 mod lane_send_schema;
 mod output_attachment_schema;

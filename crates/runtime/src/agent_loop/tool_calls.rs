@@ -2156,6 +2156,49 @@ mod tests {
         }
     }
 
+    // Given: every role's policy over the full standard + meta tool definitions
+    // When: visible_tool_specs builds what the model sees
+    // Then: Explorer and WebResearcher see none of the common tools, while every other role
+    //       still sees all of them
+    #[test]
+    fn visible_tool_specs_omit_common_tools_only_for_explorer_and_web_researcher() {
+        const COMMON: [&str; 9] = [
+            "working_note_write",
+            "working_note_read",
+            "history_read",
+            "thread_search",
+            "thread_grep",
+            "thread_read",
+            "ask_user",
+            "user_answers",
+            "wait",
+        ];
+        for role in [
+            Role::Orchestrator,
+            Role::Explorer,
+            Role::Worker,
+            Role::Reviewer,
+            Role::WebResearcher,
+            Role::Planner,
+            Role::Advisor,
+            Role::MultimodalLooker,
+            Role::Evaluator,
+        ] {
+            let policy = ExecutionPolicy::for_role(role);
+            let specs = visible_tool_specs(standard_tool_specs(), &policy, true, false, true);
+            let tool_names = names(&specs);
+            let investigator = matches!(role, Role::Explorer | Role::WebResearcher);
+            for tool in COMMON {
+                assert_eq!(
+                    tool_names.contains(&tool),
+                    !investigator,
+                    "{} {tool}",
+                    role.name()
+                );
+            }
+        }
+    }
+
     // Given: Explorer のポリシー (skill_load は capability 外) と skills 設定あり
     // When: visible_tool_specs を呼ぶ
     // Then: capability filter により skill_load は除去される

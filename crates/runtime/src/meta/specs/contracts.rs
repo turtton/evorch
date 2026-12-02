@@ -352,14 +352,12 @@ fn thread_tools_follow_history_read_and_reject_unknown_arguments() {
 }
 
 #[test]
-fn every_role_is_offered_the_read_only_thread_tools() {
+fn every_role_but_the_one_shot_investigators_is_offered_the_read_only_thread_tools() {
     let specs: Vec<_> = crate::META_OPS.iter().map(|name| tool_spec(name)).collect();
     for role in [
         agents::Role::Orchestrator,
-        agents::Role::Explorer,
         agents::Role::Worker,
         agents::Role::Reviewer,
-        agents::Role::WebResearcher,
         agents::Role::Planner,
         agents::Role::Advisor,
         agents::Role::MultimodalLooker,
