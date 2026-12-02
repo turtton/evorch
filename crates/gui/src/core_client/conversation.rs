@@ -463,22 +463,18 @@ pub fn run_tab(
             let target = Target::Run(tab.run.clone());
             pane.find.bar(ui, &target);
             let find = pane.find.frame(&target);
-            transcript::transcript(
+            run_body(
                 ui,
-                &mut pane.requested_bodies,
-                TranscriptView {
+                pane,
+                RunBody {
                     cache,
-                    scope: Scope::Run {
-                        thread: &tab.thread,
-                        run: &tab.run,
-                    },
+                    thread: &tab.thread,
+                    run: &tab.run,
+                    name,
                     base,
                     chips: chips.as_ref(),
-                    branch: None,
-                    find: find.as_ref(),
                 },
-                |ui| run_transcript_empty(ui, name),
-                |_, _| {},
+                find.as_ref(),
                 effects,
             );
             if let Some(frame) = find {
@@ -486,6 +482,51 @@ pub fn run_tab(
             }
         });
     });
+}
+
+/// The run whose messages [`run_body`] draws.
+pub struct RunBody<'a> {
+    pub cache: &'a Cache,
+    pub thread: &'a ThreadId,
+    pub run: &'a RunId,
+    pub name: Option<&'a str>,
+    pub base: Option<&'a Path>,
+    pub chips: Option<&'a PullRequestChips<'a>>,
+}
+
+/// The committed messages of a single run, without the header a dock tab puts above them:
+/// the body of a run tab, and of a pane of the Subagents tab. The bodies a message asks
+/// for are the pane's own, so a run shown in two places reads each one once.
+pub(super) fn run_body(
+    ui: &mut Ui,
+    pane: &mut ConversationPane,
+    body: RunBody<'_>,
+    find: Option<&super::find::FindFrame>,
+    effects: &mut Vec<Effect>,
+) {
+    let RunBody {
+        cache,
+        thread,
+        run,
+        name,
+        base,
+        chips,
+    } = body;
+    transcript::transcript(
+        ui,
+        &mut pane.requested_bodies,
+        TranscriptView {
+            cache,
+            scope: Scope::Run { thread, run },
+            base,
+            chips,
+            branch: None,
+            find,
+        },
+        |ui| run_transcript_empty(ui, name),
+        |_, _| {},
+        effects,
+    );
 }
 
 /// What the mark of a thread shows, for the header and the status strip alike. It is the

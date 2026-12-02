@@ -1379,31 +1379,30 @@ mod run_tabs {
     }
 
     /// thr-1's root run-1 has a running subagent run-1a, which committed a message. The
-    /// window opens on it already running, which gives it a split of its own as the
-    /// embedded workbench restores it; the person closed that tab.
+    /// window opens on it already running: its text is stacked in the Subagents tab, and
+    /// no tab of the dock is opened for it.
     fn with_subagent() -> Screen {
+        with_subagent_in("running")
+    }
+
+    /// [`with_subagent`] with run-1a already finished: nothing in the Subagents tab holds
+    /// its history, so a run tab opened for it is the only reader.
+    fn with_finished_subagent() -> Screen {
+        with_subagent_in("done")
+    }
+
+    fn with_subagent_in(phase: &str) -> Screen {
         let local = super::super::local::LocalPanes::new(
             Arc::new(crate::diff::FixtureDiffSource::empty()),
             None,
         );
         let mut screen = screen_from(egui::vec2(1440.0, 900.0), local, |shared| {
-            shared
-                .cache
-                .runs
-                .insert("run-1a".into(), subagent("running"));
+            shared.cache.runs.insert("run-1a".into(), subagent(phase));
             let history = shared.cache.history.get_mut("thr-1").unwrap();
             history.push(child_message());
         });
         screen.settle_runs();
-        let [split] = screen.run_tabs()[..] else {
-            panic!("run-1a's split was expected, got {:?}", screen.run_tabs());
-        };
-        let dock = &mut screen.harness.state_mut().dock;
-        let path = dock.find_tab(&split).unwrap();
-        assert_eq!(dock.leaf(path.node_path()).unwrap().tabs, [split]);
-        dock.remove_tab(path);
-        screen.settle_runs();
-        assert!(screen.run_tabs().is_empty());
+        assert!(screen.run_tabs().is_empty(), "a subagent opens no tab");
         screen
     }
 
@@ -1424,7 +1423,7 @@ mod run_tabs {
     impl Screen {
         /// Settles the workspace and answers the execution feature's run listings of
         /// thr-1 until none is left; returns the other actions.
-        fn settle_runs(&mut self) -> Vec<Action> {
+        pub(super) fn settle_runs(&mut self) -> Vec<Action> {
             self.settle_runs_with(&[run_detail("run-1a", Some("run-1"), "redirect-tester", 0)])
         }
 
@@ -1488,7 +1487,7 @@ mod run_tabs {
             self.settle_runs()
         }
 
-        fn run_tabs(&self) -> Vec<CoreTab> {
+        pub(super) fn run_tabs(&self) -> Vec<CoreTab> {
             self.harness
                 .state()
                 .dock
@@ -1505,7 +1504,7 @@ mod run_tabs {
     //       Execution, asks for run-1a's history alone and shows its message
     #[test]
     fn child_messages_stay_out_of_the_conversation_and_show_in_their_run_tab() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.harness.get_by_label(
             "You: The login page redirects to /home even when `next` is set. Fix it.",
         );
@@ -1586,7 +1585,7 @@ mod run_tabs {
     //       conversation's
     #[test]
     fn find_in_a_run_tab_searches_that_runs_column_only() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         let page = Page {
             items: vec![child_message()],
@@ -1699,7 +1698,7 @@ mod run_tabs {
     //       the thread's history
     #[test]
     fn closing_a_run_tab_forgets_its_history() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         assert!(
             screen
@@ -1768,7 +1767,7 @@ mod run_tabs {
     //       first read cannot be applied to it
     #[test]
     fn a_run_tab_opened_again_reads_its_history_in_a_new_generation() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         let [first] = first_reads_of_run_1a(&screen.open_subagent())[..] else {
             panic!("one first read of run-1a was expected");
         };
@@ -1796,7 +1795,7 @@ mod run_tabs {
     //       once it is brought to the front
     #[test]
     fn another_thread_hides_its_run_tabs_until_it_is_selected_again() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         let [first] = first_reads_of_run_1a(&screen.open_subagent())[..] else {
             panic!("one first read of run-1a was expected");
         };
@@ -1843,7 +1842,7 @@ mod run_tabs {
     // Then: the tab reads run-1a's history again and the message reaches it
     #[test]
     fn a_new_session_reads_the_history_of_open_run_tabs_again() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         {
             let mut shared = screen.shared.lock().unwrap();
@@ -1897,7 +1896,7 @@ mod run_tabs {
     fn a_new_session_asks_for_the_bodies_of_a_run_tab_again() {
         use workbench_protocol::views::{BodyRef, MessageContent};
         use workbench_protocol::{ids::BodyId, wire::ByteOffset};
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         let body = BodyId::new("body-1").unwrap();
         let mut message = child_message();
@@ -1938,7 +1937,7 @@ mod run_tabs {
     // Then: the tab says so and does not ask again by itself; Retry asks once
     #[test]
     fn a_run_tab_whose_history_failed_offers_retry() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         screen.shared.lock().unwrap().cache.run_failed("run-1a");
         assert_eq!(history_of_run_1a(&screen.settle_runs()), 0);
@@ -1980,7 +1979,7 @@ mod run_tabs {
     /// run-1a's tab open with a newest page that has an older page behind it, whose read
     /// failed (the core refuses a cursor whose history changed).
     fn run_tab_with_failed_older_read() -> Screen {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         {
             let mut shared = screen.shared.lock().unwrap();
@@ -2078,7 +2077,7 @@ mod run_tabs {
     //       Retry asks again
     #[test]
     fn a_run_tab_does_not_offer_retry_while_its_first_page_is_read_again() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         screen.shared.lock().unwrap().cache.run_failed("run-1a");
         frames(&mut screen);
@@ -2098,7 +2097,7 @@ mod run_tabs {
     // Then: the tab does not come back into the reset layout
     #[test]
     fn reset_layout_drops_the_run_tabs_of_other_threads() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         screen.open_subagent();
         screen
             .harness
@@ -2124,7 +2123,7 @@ mod run_tabs {
     //       read one at a time until a root's message shows
     #[test]
     fn a_page_of_subagent_messages_reads_back_to_the_roots_message() {
-        let mut screen = with_subagent();
+        let mut screen = with_finished_subagent();
         let page = |message: CommittedMessage, older: Option<&str>| Page {
             items: vec![message],
             next_cursor: older.map(|cursor| PageCursor::new(cursor).unwrap()),
@@ -2837,9 +2836,10 @@ mod run_tabs {
         assert!(screen.harness.query_by_label("Stopped").is_none());
     }
 
-    // Given: run-1a's tab open in front of the Subagents leaf, the window unfocused
-    // When: run-1a fails (its tab is parked behind Subagents) and the root run-1 is done,
-    //       then its tab is brought forward and the window gains focus
+    // Given: run-1a's tab opened with Open pane in front of the Subagents leaf, the window
+    //        unfocused
+    // When: run-1a fails (its tab stays in front, nothing moves it) and the root run-1 is done,
+    //       then the window gains focus
     // Then: the run tab is flagged as an error, the Conversation and Notifications tabs
     //       as info (Execution never), under their unchanged accessible names, until
     //       drawn with focus; the pane shows the Failed badge, filled until read
@@ -2895,11 +2895,7 @@ mod run_tabs {
         ] {
             screen.harness.get_by_label(name);
         }
-        // The failed subagent was parked at the end of the Subagents leaf, behind it; the
-        // person brings its tab forward.
-        assert_eq!(screen.front_of_leaf(tab), execution);
-        shell::focus(&mut screen.harness.state_mut().dock, tab);
-        screen.harness.run_steps(2);
+        // The failed subagent's tab stays where it was opened, in front: nothing moves it.
         assert_eq!(screen.front_of_leaf(tab), tab);
         assert_eq!(
             attention(&screen, tab),
@@ -2928,17 +2924,17 @@ mod run_tabs {
         screen.harness.get_by_label("Failed");
     }
 
-    fn leaf_of(screen: &Screen, tab: CoreTab) -> Vec<CoreTab> {
+    fn dock_shape(screen: &Screen) -> (Vec<Vec<CoreTab>>, Option<Vec<CoreTab>>) {
         let dock = &screen.harness.state().dock;
-        let path = dock.find_tab(&tab).expect("the tab is in the dock");
-        dock.leaf(path.node_path()).unwrap().tabs.clone()
-    }
-
-    fn focused(screen: &Screen) -> Option<Vec<CoreTab>> {
-        let dock = &screen.harness.state().dock;
-        dock.focused_leaf()
+        let leaves = dock
+            .iter_leaves()
+            .map(|(_, leaf)| leaf.tabs.clone())
+            .collect();
+        let focused = dock
+            .focused_leaf()
             .and_then(|path| dock.leaf(path).ok())
-            .map(|leaf| leaf.tabs.clone())
+            .map(|leaf| leaf.tabs.clone());
+        (leaves, focused)
     }
 
     fn set_subagent(screen: &Screen, phase: &str) {
@@ -2956,34 +2952,31 @@ mod run_tabs {
         screen
     }
 
+    const FINISHED_ONE_UNREAD: &str = "Finished subagents: 1, 1 unread";
+
     // Given: thr-1 drawn with the Conversation focused
-    // When: its subagent run-1a starts, then ends
-    // Then: run-1a's tab opens by itself in a split of its own below the Subagents tab,
-    //       reads its history and takes its agent's name, while the Conversation keeps the
-    //       focus; once it ends, the tab is parked behind the Subagents tab in its leaf
+    // When: its subagent run-1a starts, ends and works again
+    // Then: no tab opens, moves or takes the focus whatever it does: the dock is the same
+    //       throughout; while it runs its history is read and the Subagents tab stacks its
+    //       transcript, once it ends the band offers it as finished and unread, and when
+    //       it works again the band is gone
     #[test]
-    fn a_subagent_opens_below_subagents_when_it_starts_and_is_parked_when_it_ends() {
+    fn a_subagent_starting_and_ending_neither_opens_nor_moves_a_tab() {
         let mut screen = before_subagent();
-        let conversation = focused(&screen);
-        assert!(conversation.is_some_and(|tabs| tabs.contains(&CoreTab::Conversation)));
-        let execution = CoreTab::Feature(FeatureId::Execution);
+        let shape = dock_shape(&screen);
+        assert!(
+            shape
+                .1
+                .as_ref()
+                .is_some_and(|tabs| tabs.contains(&CoreTab::Conversation))
+        );
 
         set_subagent(&screen, "running");
         let sent = screen.settle_runs();
-        assert_eq!(history_of_run_1a(&sent), 1);
-        let [tab] = screen.run_tabs()[..] else {
-            panic!("run-1a's tab was expected");
-        };
-        assert_eq!(leaf_of(&screen, tab), [tab], "a split of its own");
-        assert!(!leaf_of(&screen, execution).contains(&tab));
-        assert_eq!(
-            focused(&screen),
-            Some(leaf_of(&screen, CoreTab::Conversation))
-        );
-        screen
-            .harness
-            .get_by_label("Transcript: redirect-tester tab");
+        assert_eq!(history_of_run_1a(&sent), 1, "the stacked pane reads it");
+        assert_eq!(dock_shape(&screen), shape);
         screen.harness.get_by_label("Subagents(1) tab");
+        screen.harness.get_by_label("Transcript of redirect-tester");
         let page = Page {
             items: vec![child_message()],
             next_cursor: None,
@@ -2997,67 +2990,61 @@ mod run_tabs {
             .run_history_page("run-1a", page, false);
         screen.harness.run_steps(2);
         screen.harness.get_by_label(CHILD_TEXT);
-        screen.capture("subagent-started");
+        screen.capture("subagent-stacked");
 
         set_subagent(&screen, "done");
         screen.settle_runs();
-        let leaf = leaf_of(&screen, tab);
-        assert!(
-            leaf.contains(&execution),
-            "parked in the Subagents leaf: {leaf:?}"
-        );
-        assert_eq!(leaf.last(), Some(&tab));
-        assert_eq!(screen.front_of_leaf(tab), execution);
-        assert_eq!(
-            focused(&screen),
-            Some(leaf_of(&screen, CoreTab::Conversation))
-        );
-        screen.harness.get_by_label("Subagents(1) tab");
-        screen.capture("subagent-parked");
+        assert_eq!(dock_shape(&screen), shape);
+        assert!(screen.run_tabs().is_empty());
+        screen.harness.get_by_label(FINISHED_ONE_UNREAD);
+        assert!(screen.harness.query_by_label(CHILD_TEXT).is_none());
+        screen.capture("subagent-finished");
+
+        set_subagent(&screen, "running");
+        screen.settle_runs();
+        assert_eq!(dock_shape(&screen), shape);
+        assert!(screen.harness.query_by_label(FINISHED_ONE_UNREAD).is_none());
     }
 
-    // Given: run-1a's tab opened by itself while it runs
+    // Given: run-1a running and stacked in thr-1's Subagents tab
     // When: another thread is selected, then thr-1 again
-    // Then: the tab leaves the dock and comes back in a split of its own
+    // Then: its history is forgotten with the thread and read again once the tab shows it
+    //       again; no run tab appears
     #[test]
-    fn a_running_subagents_split_comes_back_with_its_thread() {
+    fn a_running_subagents_pane_follows_its_thread() {
         let mut screen = before_subagent();
         set_subagent(&screen, "running");
         screen.settle_runs();
+        assert!(
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .cache
+                .run_history
+                .contains_key("run-1a")
+        );
         screen
             .harness
             .get_by_label("Refactor storage writer")
             .click();
         screen.settle_runs();
-        assert!(screen.run_tabs().is_empty());
+        assert!(screen.shared.lock().unwrap().cache.run_history.is_empty());
         screen.harness.get_by_label("Subagents(0) tab");
 
         screen.harness.get_by_label("Fix login redirect").click();
-        screen.settle_runs();
-        let [tab] = screen.run_tabs()[..] else {
-            panic!("run-1a's tab was expected back");
-        };
-        assert_eq!(leaf_of(&screen, tab), [tab]);
+        let sent = screen.settle_runs();
+        assert_eq!(history_of_run_1a(&sent), 1);
+        assert!(screen.run_tabs().is_empty());
     }
 
-    // Given: thr-1 drawn before run-1a exists, then run-1a's tab opened and closed
-    // When: a new session's projection has run-1a ended (it ran while disconnected), and
-    //       likewise for a run never seen at all
-    // Then: each gets a parked tab behind the Subagents tab, as a closed one does
+    // Given: thr-1 drawn before run-1a exists
+    // When: a new session's projection has run-1a failed and a run never seen done (both
+    //       ended while disconnected)
+    // Then: neither gets a tab; the band offers both as finished and unread
     #[test]
-    fn a_subagent_that_ended_while_disconnected_is_parked() {
+    fn subagents_that_ended_while_disconnected_are_offered_as_finished() {
         let mut screen = before_subagent();
-        set_subagent(&screen, "running");
-        screen.settle_runs();
-        let [tab] = screen.run_tabs()[..] else {
-            panic!("run-1a's tab was expected");
-        };
-        let dock = &mut screen.harness.state_mut().dock;
-        let path = dock.find_tab(&tab).unwrap();
-        dock.remove_tab(path);
-        screen.settle_runs();
-        assert!(screen.run_tabs().is_empty(), "closed");
-
         {
             let mut shared = screen.shared.lock().unwrap();
             let mut cache = populated().cache;
@@ -3068,52 +3055,18 @@ mod run_tabs {
             shared.begin_session(cache, Capability::IMPLEMENTED.to_vec(), &[], Vec::new());
         }
         screen.settle_runs();
-        let execution = CoreTab::Feature(FeatureId::Execution);
-        let tabs = screen.run_tabs();
-        assert_eq!(tabs.len(), 2, "{tabs:?}");
-        let leaf = leaf_of(&screen, execution);
-        assert!(tabs.iter().all(|tab| leaf.contains(tab)), "{leaf:?}");
-        assert_eq!(screen.front_of_leaf(execution), execution);
+        assert!(screen.run_tabs().is_empty());
         screen.harness.get_by_label("Subagents(2) tab");
-    }
-
-    // Given: run-1a's tab opened by itself, then closed by the person while it runs
-    // When: run-1a ends, then starts again
-    // Then: it comes back parked behind the Subagents tab, then in a split of its own
-    #[test]
-    fn a_closed_subagent_tab_comes_back_parked_then_split_again() {
-        let mut screen = before_subagent();
-        set_subagent(&screen, "running");
-        screen.settle_runs();
-        let [tab] = screen.run_tabs()[..] else {
-            panic!("run-1a's tab was expected");
-        };
-        let dock = &mut screen.harness.state_mut().dock;
-        let path = dock.find_tab(&tab).unwrap();
-        dock.remove_tab(path);
-        screen.settle_runs();
-        assert!(screen.run_tabs().is_empty(), "closed");
-
-        set_subagent(&screen, "done");
-        screen.settle_runs();
-        let execution = CoreTab::Feature(FeatureId::Execution);
-        let [tab] = screen.run_tabs()[..] else {
-            panic!("run-1a's tab was expected back");
-        };
-        assert_eq!(leaf_of(&screen, execution).last(), Some(&tab));
-        assert_eq!(screen.front_of_leaf(tab), execution);
-
-        set_subagent(&screen, "running");
-        screen.settle_runs();
-        assert_eq!(leaf_of(&screen, tab), [tab], "unparked into a split");
-        assert!(!leaf_of(&screen, execution).contains(&tab));
+        screen
+            .harness
+            .get_by_label("Finished subagents: 2, 2 unread");
     }
 
     // Given: thr-1 drawn with the Conversation focused
     // When: a subagent of thr-6 starts, then thr-6 is selected
-    // Then: no tab opens on thr-1; on thr-6 the subagent's tab is in a split of its own
+    // Then: nothing of it shows on thr-1; on thr-6 it is stacked and read, with no tab
     #[test]
-    fn another_threads_subagent_opens_only_once_its_thread_is_selected() {
+    fn another_threads_subagent_shows_only_once_its_thread_is_selected() {
         let mut screen = before_subagent();
         {
             let mut shared = screen.shared.lock().unwrap();
@@ -3126,17 +3079,32 @@ mod run_tabs {
         screen.settle_runs();
         assert!(screen.run_tabs().is_empty());
         screen.harness.get_by_label("Subagents(0) tab");
+        assert!(
+            !screen
+                .shared
+                .lock()
+                .unwrap()
+                .cache
+                .run_history
+                .contains_key("run-6a")
+        );
 
         screen
             .harness
             .get_by_label("Rebuild the search index")
             .click();
         screen.settle_runs();
-        let [tab] = screen.run_tabs()[..] else {
-            panic!("run-6a's tab was expected on thr-6");
-        };
-        assert_eq!(leaf_of(&screen, tab), [tab]);
+        assert!(screen.run_tabs().is_empty());
         screen.harness.get_by_label("Subagents(1) tab");
+        assert!(
+            screen
+                .shared
+                .lock()
+                .unwrap()
+                .cache
+                .run_history
+                .contains_key("run-6a")
+        );
     }
 
     // Given: run-1's subagent run-1a has a subagent of its own, run-1x
@@ -3670,6 +3638,7 @@ mod find;
 mod lanes;
 mod sidebar_lanes;
 
+mod band;
 mod branching;
 mod composer;
 mod english_panes;

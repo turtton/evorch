@@ -17,6 +17,7 @@ use super::features::{DockPass, FeatureId, Navigation, Selection};
 use super::local::{self, LocalPanes, files::FileTabId};
 use super::notifications::{self, NotificationLog};
 use super::run_tabs::{RunPane, RunTabId, RunTabs};
+use super::subagent_panes::SubagentPanes;
 use crate::panes::conversation_plan::plan_panel;
 use crate::panes::goal_widgets::GoalAction;
 use crate::panes::markdown_render;
@@ -355,6 +356,7 @@ pub struct Viewer<'v, 'p> {
     pub run_tabs: &'v RunTabs,
     pub local: &'v mut LocalPanes,
     pub attention: &'v mut TabAttention,
+    pub subagents: &'v mut SubagentPanes,
     /// The tab in front of each leaf of the dock, read before it is drawn.
     pub fronts: &'v [CoreTab],
 }
@@ -500,6 +502,20 @@ impl Viewer<'_, '_> {
             "The connected core does not offer this area."
         };
         empty_state(ui, title, hint, None);
+    }
+
+    /// The Subagents tab's list of runs, drawn once a pass. What it was asked to open with
+    /// Open pane becomes the effect that opens that run's tab.
+    pub(super) fn execution_list(&mut self, ui: &mut Ui) {
+        if !self.pass.render_tab(FeatureId::Execution, ui) {
+            self.unavailable(ui, self.title_of(FeatureId::Execution));
+        } else if let Some(pane) = self
+            .pass
+            .execution_mut()
+            .and_then(|execution| execution.take_open_pane())
+        {
+            self.effects.push(Effect::OpenRun(pane));
+        }
     }
 
     /// The plan of the thread the execution feature follows. Selecting a task
@@ -699,16 +715,10 @@ impl TabViewer for Viewer<'_, '_> {
                     self.effects,
                 );
             }
+            CoreTab::Feature(FeatureId::Execution) => super::subagent_panes::show(self, ui),
             CoreTab::Feature(feature) => {
                 if !self.pass.render_tab(feature, ui) {
                     self.unavailable(ui, self.title_of(feature));
-                } else if feature == FeatureId::Execution
-                    && let Some(pane) = self
-                        .pass
-                        .execution_mut()
-                        .and_then(|execution| execution.take_open_pane())
-                {
-                    self.effects.push(Effect::OpenRun(pane));
                 }
             }
         }

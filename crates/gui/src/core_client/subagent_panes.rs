@@ -1,150 +1,149 @@
-//! When a subagent's transcript tab opens, comes back and is parked by itself, as the
-//! embedded workbench does on its run lifecycle events. The core client has no such
-//! events, only each run's phase in the projection, so the phases are compared once per
-//! frame: a run seen starting opens its tab, one seen finishing parks it. The runs of the
-//! first projection are new too, so a window opened on them gives each running subagent
-//! a split and each finished one a parked tab, as the embedded workbench rebuilds its
-//! subagent panes from history at startup.
-use std::collections::BTreeMap;
+//! The Subagents tab's own view of a thread's subagents, in place of docking a tab of
+//! their own for each: the runs that work or wait are stacked as panes under the list of
+//! runs, and the ones that ended are offered in a band to read one at a time. Nothing here
+//! moves a dock tab or takes the focus, whatever a run does; the tabs opened with Open
+//! pane stay as they are (see [`super::run_tabs`]).
+//!
+//! The set comes from the projection ([`Cache::runs`]): every run of the selected thread
+//! that has a parent, however deep and whichever root it hangs from. This holds only
+//! which runs are in which group and which finished one is open: the history, the
+//! pictures and the unread marks stay where they are kept.
+use std::collections::BTreeSet;
 
 use workbench_protocol::ids::{RunId, ThreadId};
-use workbench_protocol::views::{RunPhase, RunSummary};
+use workbench_protocol::views::RunPhase;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChangeKind {
-    /// The run started (or was started again): its tab opens, or leaves its parking.
-    Start,
-    /// The run works again after waiting on the person: a parked tab leaves its parking.
-    Resume,
-    /// The run ended: its tab is parked, and opened parked when it has none.
-    Finish,
-}
+use super::cache::Cache;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Change {
-    pub kind: ChangeKind,
-    pub thread: ThreadId,
-    pub run: RunId,
+mod band;
+mod column;
+pub mod layout;
+mod tab;
+mod tail;
+
+pub use tab::show;
+
+/// Whether `phase` is one of a run that works or waits: it is stacked as a pane. The
+/// others ended, and are offered in the band.
+pub const fn is_running(phase: RunPhase) -> bool {
+    matches!(
+        phase,
+        RunPhase::Pending
+            | RunPhase::Running
+            | RunPhase::WaitingForUser
+            | RunPhase::WaitingForApproval
+    )
 }
 
 #[derive(Default)]
-pub struct SubagentWatch {
-    /// The phase each subagent had when last seen.
-    seen: BTreeMap<String, RunPhase>,
+pub struct SubagentPanes {
+    thread: Option<ThreadId>,
+    /// The subagents that work or wait, in run id order.
+    running: Vec<RunId>,
+    /// The subagents that ended, the newest id first.
+    finished: Vec<RunId>,
+    /// The finished subagent the band shows the text of.
+    open: Option<RunId>,
+    /// The runs whose history this view keeps in the cache: the stacked ones and the open one.
+    held: BTreeSet<RunId>,
+    /// Whether the Subagents tab was drawn this frame.
+    drawn: bool,
 }
 
-fn finished(phase: RunPhase) -> bool {
-    matches!(
-        phase,
-        RunPhase::Done | RunPhase::Failed | RunPhase::Cancelled
-    )
-}
-
-fn waiting(phase: RunPhase) -> bool {
-    matches!(
-        phase,
-        RunPhase::WaitingForUser | RunPhase::WaitingForApproval
-    )
-}
-
-impl SubagentWatch {
-    /// What changed for the subagents (runs with a parent) of `runs` since the last
-    /// call. A subagent not seen before starts, or finishes when it already ended, the
-    /// first call's too: a run with a tab already (one the layout file brought back) keeps
-    /// it. What was seen is kept across new projections, so a run that ended while
-    /// disconnected is parked.
-    pub fn observe(&mut self, runs: &BTreeMap<String, RunSummary>) -> Vec<Change> {
-        let seen = &mut self.seen;
-        let mut changes = Vec::new();
-        for (id, run) in runs.iter().filter(|(_, run)| run.parent_run.is_some()) {
-            let before = seen.insert(id.clone(), run.phase);
-            let kind = match (before, run.phase) {
-                (Some(before), now) if before == now => continue,
-                (None, now) if finished(now) => ChangeKind::Finish,
-                (Some(before), now) if finished(now) && !finished(before) => ChangeKind::Finish,
-                (None, _) => ChangeKind::Start,
-                (Some(before), now) if finished(before) && !finished(now) => ChangeKind::Start,
-                (Some(before), now) if waiting(before) && !waiting(now) => ChangeKind::Resume,
-                _ => continue,
-            };
-            changes.push(Change {
-                kind,
-                thread: run.thread.clone(),
-                run: run.id.clone(),
-            });
+impl SubagentPanes {
+    /// Follows the runs of `thread` in `cache`; call it once a frame before drawing.
+    /// Returns the runs this view no longer keeps the history of (it ends if no tab keeps
+    /// it either): those of another thread, or that ended or went away and were not open.
+    pub fn sync(&mut self, thread: Option<&ThreadId>, cache: &Cache) -> Vec<RunId> {
+        if self.thread.as_ref() != thread {
+            self.thread = thread.cloned();
+            self.open = None;
         }
-        seen.retain(|id, _| runs.contains_key(id));
-        changes
+        self.running.clear();
+        self.finished.clear();
+        if let Some(thread) = thread {
+            for run in cache.runs.values() {
+                if &run.thread != thread || run.parent_run.is_none() {
+                    continue;
+                }
+                if is_running(run.phase) {
+                    self.running.push(run.id.clone());
+                } else {
+                    self.finished.push(run.id.clone());
+                }
+            }
+        }
+        // A run read first (a map is in id order) is also the one that began first.
+        self.finished.reverse();
+        // What was open ends with its run: it works again, or is gone.
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| !self.finished.contains(open))
+        {
+            self.open = None;
+        }
+        let held: BTreeSet<RunId> = self.running.iter().chain(&self.open).cloned().collect();
+        let released = self.held.difference(&held).cloned().collect();
+        self.held = held;
+        released
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.drawn = false;
+    }
+
+    /// The runs whose history the Subagents tab shows this frame and so asks for: each
+    /// one that works or waits, whether or not scrolled into view, and the open one.
+    /// None while the tab is not drawn.
+    pub fn wanted(&self) -> impl Iterator<Item = (&ThreadId, &RunId)> {
+        let thread = self.thread.as_ref().filter(|_| self.drawn);
+        thread
+            .into_iter()
+            .flat_map(|thread| self.held.iter().map(move |run| (thread, run)))
+    }
+
+    /// Whether the history of `run` is kept for this view.
+    pub fn holds(&self, run: &RunId) -> bool {
+        self.held.contains(run)
+    }
+
+    /// The runs this view names, to ask the core for the name and model of: the stacked
+    /// ones and the open one, not every finished one in the band. None while the tab is
+    /// not drawn.
+    pub fn shown_runs(&self) -> impl Iterator<Item = (&ThreadId, &RunId)> {
+        self.wanted()
+    }
+
+    pub fn running(&self) -> &[RunId] {
+        &self.running
+    }
+
+    pub fn finished(&self) -> &[RunId] {
+        &self.finished
+    }
+
+    pub fn open(&self) -> Option<&RunId> {
+        self.open.as_ref().filter(|_| !self.finished.is_empty())
+    }
+
+    /// Opens the finished `run` in the band, or closes it when it is open already.
+    pub fn toggle(&mut self, run: &RunId) {
+        if self.open.as_ref() == Some(run) {
+            self.open = None;
+        } else if self.finished.contains(run) {
+            self.open = Some(run.clone());
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = None;
+    }
+
+    fn mark_drawn(&mut self) {
+        self.drawn = true;
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn runs(list: &[(&str, Option<&str>, &str)]) -> BTreeMap<String, RunSummary> {
-        list.iter()
-            .map(|(id, parent, phase)| {
-                let run: RunSummary = serde_json::from_value(serde_json::json!({
-                    "id": id, "thread": "t1", "parent_run": parent, "role": "worker",
-                    "phase": phase, "revision": "1",
-                }))
-                .unwrap();
-                ((*id).to_owned(), run)
-            })
-            .collect()
-    }
-
-    fn kinds(changes: &[Change]) -> Vec<(&str, ChangeKind)> {
-        changes
-            .iter()
-            .map(|change| (change.run.as_str(), change.kind))
-            .collect()
-    }
-
-    // Given: a root and three subagents already there when the window opens
-    // When: the phases change frame by frame
-    // Then: the first frame starts the running and waiting subagents and finishes the
-    //       ended one, as the embedded workbench restores its panes; then a new subagent
-    //       starts, one that ends is finished, a waiting one that works again resumes, a
-    //       finished one started again starts, a root changes nothing, and one seen first
-    //       finished is finished
-    #[test]
-    fn subagent_phases_turn_into_starts_resumes_and_finishes() {
-        use ChangeKind::*;
-        let mut watch = SubagentWatch::default();
-        let first = runs(&[
-            ("root", None, "running"),
-            ("a", Some("root"), "running"),
-            ("b", Some("root"), "waiting_for_user"),
-            ("e", Some("root"), "done"),
-        ]);
-        assert_eq!(
-            kinds(&watch.observe(&first)),
-            [("a", Start), ("b", Start), ("e", Finish)]
-        );
-        assert!(watch.observe(&first).is_empty(), "nothing changed");
-
-        let next = runs(&[
-            ("root", None, "done"),
-            ("a", Some("root"), "done"),
-            ("b", Some("root"), "running"),
-            ("c", Some("a"), "pending"),
-            ("d", Some("root"), "failed"),
-        ]);
-        assert_eq!(
-            kinds(&watch.observe(&next)),
-            [("a", Finish), ("b", Resume), ("c", Start), ("d", Finish)]
-        );
-
-        let again = runs(&[
-            ("a", Some("root"), "running"),
-            ("b", Some("root"), "waiting_for_approval"),
-            ("c", Some("a"), "running"),
-        ]);
-        assert_eq!(kinds(&watch.observe(&again)), [("a", Start)]);
-        // d left the projection: seen again later, it is a new run.
-        let back = runs(&[("d", Some("root"), "running")]);
-        assert_eq!(kinds(&watch.observe(&back)), [("d", Start)]);
-    }
-}
+mod tests;

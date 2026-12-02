@@ -1,7 +1,5 @@
 //! `egui_dock` のレイアウトと永続化用 Workspace の相互変換。
 
-pub mod subagent_layout;
-
 use egui_dock::{DockState, Node, NodeIndex, NodePath, SurfaceIndex};
 
 /// サイドバーを左側に持つ水平 split の fraction 下限で、既定レイアウトのサイドバー幅でもある。
