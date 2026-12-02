@@ -107,6 +107,8 @@ impl RestoredState {
         restored.project_rule_injections.forget_history();
         // The seed keeps old history that may hold retired todo lists.
         restored.plan_notice = crate::conversation_plan::notice::PlanNotice::Pending;
+        // A fork has a new plan: nothing of the source's count or starts is its own.
+        restored.plan_reminder = Default::default();
         Ok(restored)
     }
 }

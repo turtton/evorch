@@ -240,6 +240,7 @@ pub(crate) struct LoopState {
     initial_prompt_pending: Option<String>,
     pub(crate) goal_wake_pending: bool,
     pub(crate) plan_notice: crate::conversation_plan::notice::PlanNotice,
+    pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     pub(crate) boundary_context_deferred: bool,
     /// Model switches prepared since the last response; bounds a switch that never settles.
     model_switches: u32,
@@ -369,6 +370,7 @@ impl LoopState {
             initial_prompt_pending: None,
             goal_wake_pending: false,
             plan_notice: Default::default(),
+            plan_reminder: Default::default(),
             boundary_context_deferred: false,
             model_switches: 0,
             current_activity: std::sync::Mutex::new(event_bus::RunActivity::Idle),
@@ -511,6 +513,10 @@ pub(crate) async fn run_agent(
     let plan_notice = restored
         .as_ref()
         .map(|restored| restored.plan_notice)
+        .unwrap_or_default();
+    let plan_reminder = restored
+        .as_ref()
+        .map(|restored| restored.plan_reminder.clone().restored())
         .unwrap_or_default();
     let allowed_instructions = restored
         .as_ref()
@@ -672,6 +678,7 @@ pub(crate) async fn run_agent(
     state.allowed_instructions = allowed_instructions;
     state.project_rule_injections = project_rule_injections;
     state.plan_notice = plan_notice;
+    state.plan_reminder = plan_reminder;
     // The run's own host prompt: already in a restored context (and committed
     // there when the same run resumed), or appended by setup below.
     if let Some(prompt_id) = state.task.initial_prompt_id.clone() {
@@ -1624,6 +1631,12 @@ impl LoopState {
                 self.finish_error(reason);
                 return;
             }
+            // The last of the runtime's own additions. It is never added to a request that was
+            // prepared or saved earlier, and it needs room of its own.
+            if self.append_plan_reminder(self.benchmark.is_some(), estimated, window) {
+                visible_messages = self.context.visible_messages();
+                (estimated, _) = self.estimated_context(&visible_messages);
+            }
             if self.boundary_pending || self.host_inputs().unrecorded().next().is_some() {
                 self.boundary_pending = false;
                 if let Err(error) = crate::restore::persist_checkpoint(self) {
@@ -1819,6 +1832,9 @@ impl LoopState {
             };
             self.boundary_context_deferred = false;
             self.plan_notice.response_received();
+            if self.plan_reminder_applies() {
+                self.plan_reminder.response_accepted();
+            }
             // A provider may omit usage (Codex does). The placeholder zero is not a
             // measurement: it must not reach the rules budget, the context baseline or
             // the cumulative budgets as "nothing used". Charge an estimate from the

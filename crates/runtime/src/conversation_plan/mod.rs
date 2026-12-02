@@ -4,6 +4,7 @@
 pub(crate) mod lane_link;
 pub(crate) mod link;
 pub(crate) mod notice;
+pub(crate) mod reminder;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tools;

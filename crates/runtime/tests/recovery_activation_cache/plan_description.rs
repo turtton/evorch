@@ -285,7 +285,7 @@ pub(super) async fn non_handoff_with(wire: Wire, which: Predecessor) {
     assert_eq!(h.mock.remaining_scripts(), 0);
 }
 
-fn chat_requests_on(h: &Harness, wire: Wire) -> Vec<Value> {
+pub(super) fn chat_requests_on(h: &Harness, wire: Wire) -> Vec<Value> {
     h.mock
         .recorded_requests()
         .into_iter()

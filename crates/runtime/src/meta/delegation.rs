@@ -360,6 +360,7 @@ pub(crate) fn spawn_delegate(
         return Err(match started {
             Ok(run_id) => {
                 runtime.follow_delegate(run_id);
+                state.plan_reminder.start_issued(run_id.to_string());
                 state.record_background_delegate(run_id.to_string(), target);
                 success(run_id.to_string())
             }
@@ -393,6 +394,7 @@ pub(crate) fn spawn_delegate(
         }
     };
     runtime.follow_delegate(child);
+    state.plan_reminder.start_issued(child.to_string());
     state.foreground_completions.push((child, completion));
     state.emit_delegated(&state.caller_run_id().to_string(), &child.to_string());
     Ok(child)

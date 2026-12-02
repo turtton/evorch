@@ -18,6 +18,7 @@ mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_description;
 mod plan_link_tools;
+mod plan_reminder_due;
 mod plan_review_verdict_schema;
 mod plan_schema;
 mod question_listing_schema;
@@ -60,6 +61,9 @@ enum SchemaCase {
     ShellPoll,
     ShellWake,
     PlanDescription,
+    /// The plan-description boundary of a root whose plan reminder is already due when it
+    /// is restored.
+    PlanReminderDue,
     PlanLink,
     CodeSymbols,
     CodeSymbolsUnchanged,
@@ -349,8 +353,12 @@ async fn recover_case(
     let shell_poll = shell_wake || matches!(schema_case, SchemaCase::ShellPoll);
     let plan_link = matches!(schema_case, SchemaCase::PlanLink);
     let lane_open_link = matches!(schema_case, SchemaCase::LaneOpenPlanLink);
-    let plan_description =
-        matches!(schema_case, SchemaCase::PlanDescription) || plan_link || lane_open_link;
+    let plan_description = matches!(
+        schema_case,
+        SchemaCase::PlanDescription | SchemaCase::PlanReminderDue
+    ) || plan_link
+        || lane_open_link;
+    let reminder_due = matches!(schema_case, SchemaCase::PlanReminderDue);
     // Both plan scenarios need a conversation root with its trusted thread binding.
     let plan_conversation = plan_schema || plan_description;
     let schema_change = child_completion
@@ -405,6 +413,11 @@ async fn recover_case(
     }
     if plan_description {
         script.insert(0, plan_description::sent_call());
+    }
+    if reminder_due {
+        // 26 responses before the restart, 24 of them after the plan was made: due at the
+        // first request of the successor, which must not carry it.
+        script.splice(1..1, plan_reminder_due::predecessor_responses());
     }
     // Retain all original turns, then read the same path on the successor and
     // check reuse on one more turn after that read.
@@ -712,7 +725,9 @@ async fn recover_case(
         .collect::<Vec<_>>();
     assert_eq!(
         before.len(),
-        if schema_change || apply_patch_description {
+        if reminder_due {
+            plan_reminder_due::PREDECESSOR_REQUESTS
+        } else if schema_change || apply_patch_description {
             3
         } else if tools_case {
             2
@@ -1400,6 +1415,9 @@ async fn recover_case(
                 .lock()
                 .unwrap(),
         );
+    }
+    if reminder_due {
+        plan_reminder_due::assert_due_after_the_boundary(h.wire, &requests, after_index);
     }
     if apply_patch_description {
         if apply_patch_description_change {

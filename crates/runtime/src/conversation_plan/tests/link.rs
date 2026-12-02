@@ -13,20 +13,20 @@ use storage::conversation_plan::{
     PlanLinkBind, PlanLinkKind, PlanLinkSource, PlanLinkTarget, PlanUpdate, plan_id_for_thread,
 };
 
-const THREAD: &str = "link-thread";
+pub(super) const THREAD: &str = "link-thread";
 const CANARY: &str = "LINKCANARY-b71c";
 
-struct World {
+pub(super) struct World {
     _dir: tempfile::TempDir,
-    storage: storage::Storage,
-    config: storage::StorageConfig,
-    runtime: AgentRuntime,
-    model: Arc<ScriptedModel>,
-    events: event_bus::EventReceiver,
+    pub(super) storage: storage::Storage,
+    pub(super) config: storage::StorageConfig,
+    pub(super) runtime: AgentRuntime,
+    pub(super) model: Arc<ScriptedModel>,
+    pub(super) events: event_bus::EventReceiver,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = storage::StorageConfig {
             db_path: dir.path().join("link.db"),
@@ -70,19 +70,19 @@ impl World {
         self.storage.handle()
     }
 
-    async fn script(&self, marker: &str, responses: Vec<ChatResponse>) {
+    pub(super) async fn script(&self, marker: &str, responses: Vec<ChatResponse>) {
         self.model
             .add_keyed(marker, responses.into_iter().map(Ok))
             .await;
     }
 
-    async fn gate(&self, marker: &str) -> Arc<Notify> {
+    pub(super) async fn gate(&self, marker: &str) -> Arc<Notify> {
         let gate = Arc::new(Notify::new());
         self.model.gate_key(marker, gate.clone()).await;
         gate
     }
 
-    fn start_root(&self) -> RunId {
+    pub(super) fn start_root(&self) -> RunId {
         self.runtime
             .delegate_chat(
                 THREAD,
@@ -96,11 +96,11 @@ impl World {
             .unwrap()
     }
 
-    fn task_id(n: u32) -> String {
+    pub(super) fn task_id(n: u32) -> String {
         format!("{}:{n}", plan_id_for_thread(THREAD))
     }
 
-    fn status(&self, task: &str) -> Option<PlanTaskStatus> {
+    pub(super) fn status(&self, task: &str) -> Option<PlanTaskStatus> {
         self.runtime
             .conversation_plan_task(THREAD, task)
             .unwrap()
@@ -108,7 +108,7 @@ impl World {
             .status
     }
 
-    fn revision(&self) -> u64 {
+    pub(super) fn revision(&self) -> u64 {
         self.runtime
             .conversation_plan_summary(THREAD)
             .unwrap()
@@ -117,7 +117,7 @@ impl World {
 
     /// Waits until `task` holds `want`: the state is read first, and then after each plan
     /// change event, so a change committed at any point is seen.
-    async fn leaf_is(&mut self, task: &str, want: PlanTaskStatus) {
+    pub(super) async fn leaf_is(&mut self, task: &str, want: PlanTaskStatus) {
         loop {
             if self
                 .runtime
@@ -149,7 +149,7 @@ impl World {
     }
 
     /// The requests of the run whose first user text starts with `marker`.
-    async fn requests_of(&self, marker: &str) -> Vec<Vec<Message>> {
+    pub(super) async fn requests_of(&self, marker: &str) -> Vec<Vec<Message>> {
         self.model
             .observed()
             .await
@@ -195,7 +195,7 @@ fn result_of(messages: &[Message], call_id: &str) -> Option<(String, bool)> {
         })
 }
 
-fn delegate(id: &str, prompt: &str, extra: Value) -> ChatResponse {
+pub(super) fn delegate(id: &str, prompt: &str, extra: Value) -> ChatResponse {
     let mut input = json!({"target":{"role":"worker"},"prompt":prompt});
     for (key, value) in extra.as_object().unwrap() {
         input[key] = value.clone();
@@ -203,7 +203,7 @@ fn delegate(id: &str, prompt: &str, extra: Value) -> ChatResponse {
     tool_response(id, "delegate", input)
 }
 
-fn plan_add(id: &str, revision: u64, operations: Value) -> ChatResponse {
+pub(super) fn plan_add(id: &str, revision: u64, operations: Value) -> ChatResponse {
     tool_response(
         id,
         "plan_update",
@@ -211,7 +211,7 @@ fn plan_add(id: &str, revision: u64, operations: Value) -> ChatResponse {
     )
 }
 
-fn done() -> ChatResponse {
+pub(super) fn done() -> ChatResponse {
     text_response("done", FinishReason::Stop)
 }
 
