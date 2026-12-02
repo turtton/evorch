@@ -1474,14 +1474,25 @@ mod tests {
     }
 
     fn question(id: &str, thread: &str, target: serde_json::Value, answered: bool) -> QuestionView {
+        question_from(id, thread, &format!("run-{thread}"), target, answered)
+    }
+
+    /// A question raised by `run`, a run of `thread` whose conversation root is `run-{thread}`.
+    fn question_from(
+        id: &str,
+        thread: &str,
+        run: &str,
+        target: serde_json::Value,
+        answered: bool,
+    ) -> QuestionView {
         let mut value = serde_json::json!({
             "id": id,
-            "requester": {"run": format!("run-{thread}"), "thread": thread, "root_run": format!("run-{thread}")},
+            "requester": {"run": run, "thread": thread, "root_run": format!("run-{thread}")},
             "target": target,
             "management_revision": "1", "routing_revision": "1", "blocking": true,
             "title": id, "options": [], "revision": "1",
             "sequence": "1",
-            "raised_by": {"actor": "agent", "agent_run_id": format!("run-{thread}"), "surface": "none"},
+            "raised_by": {"actor": "agent", "agent_run_id": run, "surface": "none"},
         });
         if answered {
             value["answer"] = serde_json::json!({"text": "ok"});
@@ -1572,6 +1583,16 @@ mod tests {
         assert_eq!(mark_of(&cache, Some("root")), Some(ThreadRunPhase::Idle));
     }
 
+    // A pending approval of `run`, a run of thread `thr`.
+    fn approval_of(run: &str) -> ApprovalView {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("ap-{run}"), "core_epoch": "7", "revision": "1", "thread": "thr",
+            "run": run, "tool_name": "shell", "summary": "cargo test",
+            "summary_truncated": false, "input_bytes": "10", "state": "pending",
+        }))
+        .unwrap()
+    }
+
     // Given: an idle root whose subagent asks the user a question, then an approval
     // When: the thread's mark is chosen
     // Then: the question is a bubble and the approval, which outranks it, a shield; a
@@ -1584,24 +1605,33 @@ mod tests {
         thread_in(&mut cache, ThreadState::Idle);
         waits(&mut cache, "root", Some(RunWaitingKind::TurnCompleted));
         for other in [
-            question("to-lead", "thr", lead, false),
-            question("answered", "thr", user.clone(), true),
+            question_from("to-lead", "thr", "child", lead, false),
+            question_from("answered", "thr", "child", user.clone(), true),
             question("elsewhere", "other", user.clone(), false),
         ] {
             cache.questions.insert(other.id.to_string(), other);
         }
         assert_eq!(mark_of(&cache, Some("root")), Some(ThreadRunPhase::Idle));
-        let ask = question("ask", "thr", user, false);
+        let ask = question_from("ask", "thr", "child", user, false);
         cache.questions.insert(ask.id.to_string(), ask);
         assert_eq!(
             mark_of(&cache, Some("root")),
             Some(ThreadRunPhase::Question)
         );
+        // The child's own pending approval is found from the cache, not from the thread's state.
+        let approval = approval_of("child");
+        cache.approvals.insert(approval.id.to_string(), approval);
+        assert_eq!(
+            mark_of(&cache, Some("root")),
+            Some(ThreadRunPhase::Approval)
+        );
+        cache.approvals.clear();
         thread_in(&mut cache, ThreadState::WaitingForApproval);
         assert_eq!(
             mark_of(&cache, Some("root")),
             Some(ThreadRunPhase::Approval)
         );
+        thread_in(&mut cache, ThreadState::Idle);
         // The thread's own state stands in until the question itself is read.
         cache.questions.clear();
         thread_in(&mut cache, ThreadState::WaitingForUser);
@@ -1637,6 +1667,80 @@ mod tests {
         waits(&mut two, "new", Some(RunWaitingKind::TurnCompleted));
         assert_eq!(mark_of(&two, None), None, "two roots, none current");
         assert_eq!(mark_of(&two, Some("new")), Some(ThreadRunPhase::Idle));
+    }
+
+    // Given: an idle root whose subagent (a real child run of the root) asks the user a
+    //        question, then has an approval pending
+    // When: the header and the strip below the composer are drawn
+    // Then: both show the same mark, named by its own words: a bubble for the question and a
+    //       shield for the approval (which outranks it), and Needs you in the strip
+    #[test]
+    fn the_header_and_the_strip_both_mark_a_childs_question_and_approval() {
+        use crate::theme::tokens::{APPROVAL_HINT, QUESTION_HINT};
+        let thread = ThreadId::new("thr").unwrap();
+        let project = ProjectId::new("p").unwrap();
+        let root = RunId::new("root").unwrap();
+        for (approval, hint, other) in [
+            (false, QUESTION_HINT, APPROVAL_HINT),
+            (true, APPROVAL_HINT, QUESTION_HINT),
+        ] {
+            let mut cache = cache(&[("root", None, "running"), ("child", Some("root"), "done")]);
+            thread_in(&mut cache, ThreadState::Idle);
+            waits(&mut cache, "root", Some(RunWaitingKind::TurnCompleted));
+            let ask = question_from(
+                "ask",
+                "thr",
+                "child",
+                serde_json::json!({"type": "user"}),
+                false,
+            );
+            cache.questions.insert(ask.id.to_string(), ask);
+            if approval {
+                let pending = approval_of("child");
+                cache.approvals.insert(pending.id.to_string(), pending);
+            }
+            let mut drafts = BTreeMap::new();
+            let attachments = BTreeMap::new();
+            let new_conversations = BTreeMap::new();
+            let sending = BTreeSet::new();
+            let loading = BTreeMap::new();
+            let branching = Branching::default();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(520.0, 200.0))
+                .build_ui(|ui| {
+                    let io = ConversationIo {
+                        cache: &cache,
+                        held_transcript: None,
+                        connected: true,
+                        drafts: &mut drafts,
+                        attachment_drafts: &attachments,
+                        new_conversations: &new_conversations,
+                        project_name: "p",
+                        sending: &sending,
+                        loading_attachments: &loading,
+                        link_base: None,
+                        thread_usage: None,
+                        branching: &branching,
+                    };
+                    let activity = activity(&cache, &thread, Some(&root));
+                    let mut effects = Vec::new();
+                    header(
+                        ui,
+                        &io,
+                        &project,
+                        &thread,
+                        Some(&root),
+                        activity,
+                        ComposerRole::Orchestrator,
+                        &mut effects,
+                    );
+                    status_strip(ui, &cache, &thread, Some(&root), activity, None);
+                });
+            harness.run();
+            assert_eq!(harness.query_all_by_label(hint).count(), 2, "{hint}");
+            assert_eq!(harness.query_all_by_label(other).count(), 0, "{hint}");
+            harness.get_by_label("Needs you");
+        }
     }
 
     // Given: a root that finished its turn, drawn in the strip below the composer

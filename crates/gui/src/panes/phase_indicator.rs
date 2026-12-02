@@ -1,7 +1,7 @@
 use crate::theme::tokens::ThreadRunPhase;
 use egui::Ui;
 
-use super::phase_glyph::{self, Glyph};
+use super::phase_glyph;
 use crate::theme::tokens::{
     FONT_BADGE, FONT_SMALL, R_SM, SP_1, STATUS_STROKE, palette, phase_color, phase_hint,
     phase_label,
@@ -45,8 +45,13 @@ pub fn phase_indicator_with_ack(ui: &mut Ui, phase: ThreadRunPhase, unread: bool
         | ThreadRunPhase::Error => {
             let accent = phase_color(phase);
             // Reading the tab does not answer the question or the approval, so a run that
-            // needs the user keeps its filled badge whatever was acknowledged.
-            let filled = unread || phase.needs_user();
+            // needs the user keeps its filled badge whatever was acknowledged. Idle, Done and
+            // Stopped are outlines read or not: the dock's unread dot carries that.
+            let outline_only = matches!(
+                phase,
+                ThreadRunPhase::Idle | ThreadRunPhase::Done | ThreadRunPhase::Stopped
+            );
+            let filled = phase.needs_user() || (unread && !outline_only);
             let ink = if filled { palette().CANVAS } else { accent };
             egui::Frame::new()
                 .fill(if filled {
@@ -61,9 +66,7 @@ pub fn phase_indicator_with_ack(ui: &mut Ui, phase: ThreadRunPhase, unread: bool
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SP_1;
                         let hint = phase_hint(phase);
-                        if let Some(glyph) = Glyph::of(phase) {
-                            phase_glyph::glyph(ui, glyph, ink).on_hover_text(hint);
-                        }
+                        phase_glyph::phase_glyph_in(ui, phase, ink, Some(label));
                         ui.label(egui::RichText::new(label).size(FONT_BADGE).color(ink))
                             .on_hover_text(hint);
                     });
@@ -201,7 +204,8 @@ mod tests {
     // Given: each phase in both palettes, unread
     // When: its tab badge is drawn
     // Then: it carries its label, its colour and the figure of its glyph (a spinner for
-    //       Running, none for Pending and a plain Waiting), over a fill of the phase's colour
+    //       Running, none for Pending and a plain Waiting); Needs you, Waiting and Failed are
+    //       a fill of the phase's colour, Idle, Done and Stopped an outline
     #[test]
     fn badges_draw_their_label_colour_and_glyph() {
         for preset in PRESETS {
@@ -210,16 +214,23 @@ mod tests {
                 let tag = format!("{preset:?} {phase:?}");
                 harness.get_by_label(phase_label(phase));
                 assert_eq!(spinner_count(&harness), 0, "{tag} shows no spinner");
-                let fill = if phase == ThreadRunPhase::Pending {
-                    palette().SURFACE_RAISED
-                } else {
-                    phase_color(phase)
-                };
-                assert!(filled(&harness, fill), "{tag} badge fill");
-                // Unread, the badge is a fill and its glyph is drawn in the canvas colour.
                 let expected = Glyph::of(phase).map_or(0, |glyph| phase_glyph::parts(glyph).len());
-                if phase != ThreadRunPhase::Pending {
-                    assert_eq!(inked(&harness, palette().CANVAS), expected, "{tag} glyph");
+                match phase {
+                    ThreadRunPhase::Pending => {
+                        assert!(filled(&harness, palette().SURFACE_RAISED), "{tag} fill");
+                    }
+                    // Idle, Done and Stopped are outlines even unread: the dock's dot says so.
+                    ThreadRunPhase::Idle | ThreadRunPhase::Done | ThreadRunPhase::Stopped => {
+                        assert!(
+                            !filled(&harness, phase_color(phase)),
+                            "{tag} stays an outline"
+                        );
+                        assert_eq!(inked(&harness, phase_color(phase)), expected, "{tag} glyph");
+                    }
+                    _ => {
+                        assert!(filled(&harness, phase_color(phase)), "{tag} badge fill");
+                        assert_eq!(inked(&harness, palette().CANVAS), expected, "{tag} glyph");
+                    }
                 }
             }
         }
@@ -342,6 +353,26 @@ mod tests {
     // Given: a stopped run / When: its badge is hovered
     // Then: the hover says how to resume, since no banner does; a question and an approval
     //       say what they wait for, and the other phases keep their plain label
+    // Given: the badges of a question and of an approval, both labelled "Needs you"
+    // When: nothing is hovered
+    // Then: each figure is named by its own words, so the two differ for a screen reader
+    #[test]
+    fn the_question_and_the_approval_badge_are_named_apart_without_a_hover() {
+        for preset in PRESETS {
+            for (phase, own, other) in [
+                (ThreadRunPhase::Question, QUESTION_HINT, APPROVAL_HINT),
+                (ThreadRunPhase::Approval, APPROVAL_HINT, QUESTION_HINT),
+            ] {
+                for unread in [false, true] {
+                    let harness = badge_harness(preset, phase, unread);
+                    harness.get_by_label("Needs you");
+                    assert_eq!(harness.query_all_by_label(own).count(), 1, "{phase:?}");
+                    assert_eq!(harness.query_all_by_label(other).count(), 0, "{phase:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn badge_hover_explains_the_state() {
         for (phase, hint) in [
@@ -353,7 +384,8 @@ mod tests {
             let mut badge = badge_harness(ThemePreset::Graphite, phase, true);
             badge.get_by_label(phase_label(phase)).hover();
             badge.run_steps(5);
-            badge.get_by_label(hint);
+            // The figure carries the name, and the hover tooltip repeats it.
+            assert_eq!(badge.query_all_by_label(hint).count(), 2, "{phase:?}");
         }
         for phase in [
             ThreadRunPhase::Pending,

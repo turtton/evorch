@@ -613,12 +613,15 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
     } else {
         None
     };
-    // How the root run ended or waits shows only where nothing else does: not over a failure
-    // or an unread report, and the wait for an answer not beside the bubble of a question.
-    let settled = status.settled_phase().filter(|phase| {
-        !(attention.unread || hidden.unread)
-            && !(*phase == ThreadRunPhase::Question && question.is_some())
-    });
+    // How the root run ended or waits shows only where nothing else does: a failure, an unread
+    // report, a question or an approval (the row's own or a collapsed child's) takes the place.
+    let asks = attention.question
+        || attention.approval
+        || hidden.question
+        || hidden.approval
+        || attention.unread
+        || hidden.unread;
+    let settled = status.settled_phase().filter(|_| !asks);
     if let Some(phase) = settled {
         let label = format!("Thread status: {}", phase_hint(phase));
         if let Some(shape) = Glyph::of(phase) {
@@ -1436,7 +1439,7 @@ mod tests {
     fn marks(harness: &Harness<'_>) -> Vec<String> {
         [
             "Thread status: Idle — the turn is done; send a message to continue",
-            "Thread status: Needs you — a question is waiting for your answer",
+            "Thread status: Needs you — a question is waiting for an answer",
             "Thread status: Done",
             "Thread status: Stopped — send a message or /continue to resume",
             "Thread status: Failed",
@@ -1467,7 +1470,7 @@ mod tests {
             ),
             (
                 RowStatus::Asking,
-                "Thread status: Needs you — a question is waiting for your answer",
+                "Thread status: Needs you — a question is waiting for an answer",
             ),
             (RowStatus::Done, "Thread status: Done"),
             (
@@ -1548,6 +1551,49 @@ mod tests {
             marks(&trailing(RowStatus::Failed, Attention::default(), approval)),
             ["Thread status: Failed", super::APPROVAL_HIDDEN_NOTE]
         );
+    }
+
+    // Given: settled rows (moon, check, square) that also have a question or an approval, their
+    //        own or a collapsed child's
+    // When: the trailing edge is drawn
+    // Then: only the attention marks draw (both when both); the settled glyph adds nothing
+    #[test]
+    fn a_settled_glyph_never_joins_a_question_or_an_approval_mark() {
+        let question = Attention {
+            question: true,
+            ..Attention::default()
+        };
+        let approval = Attention {
+            approval: true,
+            ..Attention::default()
+        };
+        for status in [RowStatus::Idle, RowStatus::Done, RowStatus::Stopped] {
+            for (own, hidden, expected) in [
+                (question, Attention::default(), vec![super::QUESTION_NOTE]),
+                (approval, Attention::default(), vec![super::APPROVAL_NOTE]),
+                (
+                    question.merge(approval),
+                    Attention::default(),
+                    vec![super::QUESTION_NOTE, super::APPROVAL_NOTE],
+                ),
+                (
+                    Attention::default(),
+                    question,
+                    vec![super::QUESTION_HIDDEN_NOTE],
+                ),
+                (
+                    Attention::default(),
+                    approval,
+                    vec![super::APPROVAL_HIDDEN_NOTE],
+                ),
+            ] {
+                assert_eq!(
+                    marks(&trailing(status, own, hidden)),
+                    expected,
+                    "{status:?} {own:?} {hidden:?}"
+                );
+            }
+        }
     }
 
     #[test]

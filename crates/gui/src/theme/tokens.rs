@@ -267,7 +267,7 @@ pub fn phase_hint(phase: ThreadRunPhase) -> &'static str {
 pub const IDLE_HINT: &str = "Idle — the turn is done; send a message to continue";
 
 /// A blocking question holds the run until it is answered.
-pub const QUESTION_HINT: &str = "Needs you — a question is waiting for your answer";
+pub const QUESTION_HINT: &str = "Needs you — a question is waiting for an answer";
 
 /// A tool call holds the run until it is approved or denied.
 pub const APPROVAL_HINT: &str = "Needs you — a tool call is waiting for your approval";

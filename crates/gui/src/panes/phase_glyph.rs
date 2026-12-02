@@ -255,10 +255,24 @@ pub fn glyph(ui: &mut Ui, glyph: Glyph, color: Color32) -> Response {
 /// The mark of a phase that has a glyph, named and explained by its hover text. `None`
 /// when the phase keeps the surface's own mark.
 pub fn phase_glyph(ui: &mut Ui, phase: ThreadRunPhase) -> Option<Response> {
+    phase_glyph_in(ui, phase, phase_color(phase), None)
+}
+
+/// [`phase_glyph`] drawn in `color`, for a mark on a filled surface. The name is registered on
+/// the figure itself, so a question and an approval differ without a hover. `beside` is the
+/// visible text next to the figure: a hint that only repeats it is not named a second time.
+pub fn phase_glyph_in(
+    ui: &mut Ui,
+    phase: ThreadRunPhase,
+    color: Color32,
+    beside: Option<&str>,
+) -> Option<Response> {
     let shape = Glyph::of(phase)?;
-    let response = glyph(ui, shape, phase_color(phase));
+    let response = glyph(ui, shape, color);
     let hint = phase_hint(phase);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, hint));
+    if beside != Some(hint) {
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, hint));
+    }
     Some(response.on_hover_text(hint))
 }
 
