@@ -57,8 +57,9 @@ fn totals_of<'a>(rows: impl IntoIterator<Item = &'a UsageRequestRow>) -> UsageTo
 #[derive(Default)]
 struct Timing<'a> {
     latest: Option<&'a UsageRequestRecord>,
+    /// Output tokens and the time after the first output of the rows that have both.
     output: u128,
-    duration_ms: u128,
+    generation_ms: u128,
     ttft_ms: u128,
     ttft_count: u128,
 }
@@ -75,9 +76,9 @@ impl<'a> Timing<'a> {
         {
             self.latest = Some(row);
         }
-        if row.usage_reported && row.duration_ms > 0 {
+        if let Some(generation_ms) = generation_ms(row) {
             self.output += u128::from(row.output_tokens);
-            self.duration_ms += u128::from(row.duration_ms);
+            self.generation_ms += u128::from(generation_ms);
         }
         if let Some(ttft) = row.ttft_ms {
             self.ttft_ms += u128::from(ttft);
@@ -88,11 +89,8 @@ impl<'a> Timing<'a> {
     fn latest(&self) -> RequestTiming {
         self.latest
             .map_or_else(RequestTiming::default, |row| RequestTiming {
-                tokens_per_second_x10: if row.usage_reported {
-                    rate(u128::from(row.output_tokens), u128::from(row.duration_ms))
-                } else {
-                    None
-                },
+                tokens_per_second_x10: generation_ms(row)
+                    .and_then(|ms| rate(u128::from(row.output_tokens), u128::from(ms))),
                 ttft_ms: row.ttft_ms,
                 input_tokens: row.usage_reported.then_some(row.input_tokens),
                 cache_read_tokens: row.usage_reported.then_some(row.cache_read_tokens),
@@ -101,11 +99,23 @@ impl<'a> Timing<'a> {
 
     fn average(&self) -> RequestTiming {
         RequestTiming {
-            tokens_per_second_x10: rate(self.output, self.duration_ms),
+            tokens_per_second_x10: rate(self.output, self.generation_ms),
             ttft_ms: rounded_ratio(self.ttft_ms, self.ttft_count),
             ..RequestTiming::default()
         }
     }
+}
+
+/// The time of `row` after its first output (text or tool call), the span its output tokens
+/// are divided by. `None` when the provider reported no usage, no first output was observed,
+/// or the request ended no later than it (nothing to divide by).
+fn generation_ms(row: &UsageRequestRecord) -> Option<u64> {
+    if !row.usage_reported {
+        return None;
+    }
+    row.duration_ms
+        .checked_sub(row.ttft_ms?)
+        .filter(|ms| *ms > 0)
 }
 
 fn rounded_ratio(numerator: u128, denominator: u128) -> Option<u64> {

@@ -215,7 +215,7 @@ fn metric_parts(label: &str) -> (&'static str, &str, &'static str) {
     } else if let Some(value) = rest.strip_prefix("Δ ") {
         (icons::HOURGLASS_MEDIUM, value, "Current request elapsed")
     } else if rest.contains("tok/s") {
-        (icons::LIGHTNING, rest, "Output throughput")
+        (icons::LIGHTNING, rest, "Generation speed")
     } else if rest.ends_with(" tok") {
         (icons::COINS, rest, "Tokens")
     } else {
@@ -224,7 +224,7 @@ fn metric_parts(label: &str) -> (&'static str, &str, &'static str) {
     let hint = match (average, hint) {
         (true, "Prompt cache retention") => "Average prompt cache retention",
         (true, "Time to first token") => "Average time to first token",
-        (true, "Output throughput") => "Average output throughput",
+        (true, "Generation speed") => "Average generation speed",
         (_, hint) => hint,
     };
     (icon, value, hint)
@@ -510,8 +510,8 @@ mod tests {
             (icons::CURRENCY_DOLLAR, "0.414", "Cost")
         );
         assert_eq!(
-            metric_parts("— tok/s"),
-            (icons::LIGHTNING, "— tok/s", "Output throughput")
+            metric_parts("gen — tok/s"),
+            (icons::LIGHTNING, "gen — tok/s", "Generation speed")
         );
         assert_eq!(metric_parts("wall 12s"), (icons::CLOCK, "12s", "Wall time"));
     }
