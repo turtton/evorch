@@ -21,7 +21,7 @@ impl Listener for tokio::net::UnixListener {
         self.accept()
     }
 }
-pub(super) enum LoopHost<'a> {
+pub(crate) enum LoopHost<'a> {
     Shared(&'a BootstrappedHost),
     #[cfg(target_os = "linux")]
     Owned {

@@ -364,3 +364,55 @@ async fn bootstrap_reports_the_final_bridge_drain_failure() {
     assert!(boot.shutdown().await.is_err());
     assert!(boot.bridge.is_none());
 }
+
+/// Fails activation and records, when the host announces its cleanup, whether
+/// that cleanup had already closed the producers.
+struct FailingStartup {
+    gate: std::sync::Mutex<Option<runtime::producer::ProducerGate>>,
+    open_at_teardown: std::sync::Mutex<Vec<bool>>,
+}
+impl core_startup::CoreStartupHook for FailingStartup {
+    fn start<'a>(
+        &'a self,
+        inputs: core_startup::CoreStartupInputs,
+        _: &'a mut services::BackgroundServices,
+    ) -> core_startup::CoreStartupFuture<'a> {
+        *self.gate.lock().unwrap() = Some(inputs.runtime.producer_gate());
+        Box::pin(async { Err("injected activation failure".into()) })
+    }
+    fn teardown_started(&self) {
+        let open = self.gate.lock().unwrap().as_ref().unwrap().is_open();
+        self.open_at_teardown.lock().unwrap().push(open);
+    }
+}
+
+#[tokio::test]
+async fn failed_activation_announces_teardown_before_its_cleanup_begins() {
+    let dir = tempfile::tempdir().unwrap();
+    let owners = test_socket_dir::SocketDir::new();
+    let hook = FailingStartup {
+        gate: Default::default(),
+        open_at_teardown: Default::default(),
+    };
+    let error = BootstrappedHost::open_for_core_with_test_seams(
+        BootstrapOptions {
+            config_dir: dir.path().into(),
+            project_root: dir.path().into(),
+            ownership_root: owners.path().into(),
+        },
+        TestSeams {
+            model: Arc::new(NoProviderCalls),
+            sandbox: Arc::new(Direct),
+        },
+        &hook,
+    )
+    .await
+    .err()
+    .expect("activation failed");
+    assert!(error.to_string().contains("injected activation failure"));
+    assert_eq!(*hook.open_at_teardown.lock().unwrap(), [true]);
+    assert!(
+        hook.gate.lock().unwrap().as_ref().unwrap().is_closed(),
+        "the cleanup ran after the announcement"
+    );
+}

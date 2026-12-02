@@ -3,11 +3,19 @@ use std::collections::BTreeMap;
 use storage::recovery::restart::{RestartDisposition, RestartMutation};
 use workbench_host::bootstrap::BootstrapError;
 
-struct ProductColdRecovery(Arc<core_instance::Instance>);
+struct ProductColdRecovery(
+    Arc<core_instance::Instance>,
+    crate::lifecycle::shutdown_watchdog::Observer,
+);
 
 impl CoreGraphRecovery {
-    pub fn for_cold_product(instance: Arc<core_instance::Instance>) -> impl CoreStartupHook {
-        ProductColdRecovery(instance)
+    /// `teardown` starts the shutdown budget when a failed activation begins
+    /// its internal cleanup.
+    pub fn for_cold_product(
+        instance: Arc<core_instance::Instance>,
+        teardown: crate::lifecycle::shutdown_watchdog::Observer,
+    ) -> impl CoreStartupHook {
+        ProductColdRecovery(instance, teardown)
     }
 }
 
@@ -23,6 +31,9 @@ impl CoreStartupHook for ProductColdRecovery {
             Arc::new(UnsupportedRecoveryAdmin),
             Some(self.0.clone()),
         )
+    }
+    fn teardown_started(&self) {
+        self.1.teardown_started();
     }
 }
 
@@ -220,5 +231,57 @@ fn adopt(
         Ok(()) => Ok(Some(id)),
         Err(failure) if failure.failure == Rejected => Ok(None),
         Err(failure) => Err(failure),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::shutdown_watchdog::test_clock::{self, TestClock};
+    use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost};
+
+    /// The production cold hook announces the teardown to its watchdog before
+    /// the failed activation's cleanup is awaited. A service that stops only
+    /// when released holds that cleanup open while the deadline is read.
+    #[tokio::test]
+    async fn failed_cold_activation_starts_the_ordinary_budget_before_its_cleanup_finishes() {
+        let dir = test_socket_dir::SplitDir::new();
+        let config = core_instance::ConfigIdentity::new(dir.path()).unwrap();
+        let launch = core_instance::LaunchGuard::acquire(&config).unwrap();
+        let instance = Arc::new(core_instance::Instance::acquire(&launch, dir.sockets()).unwrap());
+        drop(launch);
+        let mut host = BootstrappedHost::open_cold_product(
+            BootstrapOptions {
+                config_dir: dir.path().into(),
+                project_root: dir.path().into(),
+                ownership_root: dir.sockets().join("owners"),
+            },
+            &instance.identity,
+        )
+        .await
+        .unwrap();
+        // Recovery reads the configuration again and cannot parse this one.
+        std::fs::write(dir.path().join("config.toml"), "not = [valid").unwrap();
+        let (cleanup_started, started) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        host.services.start("hold-cleanup", |stop| async move {
+            let _ = stop.await;
+            let _ = cleanup_started.send(());
+            let _ = released.await;
+            Ok(())
+        });
+        let observer = TestClock::default().observer();
+        let hook = CoreGraphRecovery::for_cold_product(instance, observer.clone());
+        let (activation, armed) = tokio::join!(host.activate_cold_product(&hook), async {
+            started.await.unwrap();
+            let armed = test_clock::deadline(&observer);
+            release.send(()).unwrap();
+            armed
+        });
+        assert!(activation.is_err(), "the activation must fail");
+        assert_eq!(
+            test_clock::parts(armed),
+            (test_clock::NORMAL_NS, test_clock::Kind::Normal)
+        );
     }
 }

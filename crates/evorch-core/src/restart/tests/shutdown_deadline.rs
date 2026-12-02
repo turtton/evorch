@@ -318,3 +318,89 @@ async fn control(case: String, parts: ControlParts) {
     hold.push(Box::new(probes));
     std::future::pending::<()>().await;
 }
+
+/// A signal reader that failed delivered no real signal, so the watcher cannot
+/// start the budget itself. The clean stop then waits for the cancellation
+/// owner that holds its writer ACK; the budget must already be running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_signal_reader_starts_the_ordinary_budget_before_waiting_for_a_cancel_owner() {
+    if masked_child().await {
+        return;
+    }
+    let (dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let sockets = tempfile::tempdir_in("/tmp").unwrap();
+    let config = ConfigIdentity::new(dir.path()).unwrap();
+    let launch = LaunchGuard::acquire(&config).unwrap();
+    let instance = Arc::new(Instance::acquire(&launch, sockets.path()).unwrap());
+    drop(launch);
+    let mask = crate::signal_test_entry::mask().clone();
+    let signals = OperatorSignals::new(&mask).unwrap();
+    let driver = LifecycleDriver::new(&host);
+    let exit = ProductExitContext::new(
+        instance,
+        mask,
+        signals,
+        driver.control_drain(),
+        ProductOptions::new(dir.path().to_path_buf(), false),
+    );
+    let observer = TestClock::default().observer();
+    let core = driver.restart.clone();
+    let producer = core.0.runtime.producer_gate().try_enter().unwrap();
+    let (id, queued) = request_with_queued_run(&core).await;
+    let (saved, release) = hold_save(host.storage_writer(), queued);
+    let owner = core.clone();
+    let cancel = caller(move || owner.cancel(id));
+    tokio::task::spawn_blocking(move || saved.recv().unwrap())
+        .await
+        .unwrap();
+    let waits = clean_stop_wait_events(&core);
+    let runtime = tokio::runtime::Handle::current();
+    let armed = tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                let _entered = runtime.enter();
+                let mut loop_host = crate::lifecycle::loop_host::LoopHost::Owned {
+                    host: &mut host,
+                    context: &exit,
+                    inbox: None,
+                };
+                crate::lifecycle::start_signal_stop(&mut loop_host, &core, 0, Some(&observer))
+            });
+            // The clean stop reached its wait for the owner that holds the ACK.
+            waits.recv().unwrap();
+            let armed = test_clock::deadline(&observer);
+            drop(release);
+            cancel.join().unwrap().ok();
+            stop.join().unwrap();
+            armed
+        })
+    });
+    assert_eq!(
+        test_clock::parts(armed),
+        (test_clock::NORMAL_NS, NORMAL_KIND)
+    );
+    drop(producer);
+}
+
+/// Re-runs the calling test in a child that masks SIGINT/SIGTERM at process
+/// entry, the policy `OperatorSignals` requires. True in the parent.
+async fn masked_child() -> bool {
+    if std::env::var_os("EVORCH_MASKED_TEST_CHILD").is_some() {
+        return false;
+    }
+    let name = std::thread::current().name().unwrap().to_owned();
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env("EVORCH_MASKED_TEST_CHILD", "1")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
