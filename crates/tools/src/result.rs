@@ -234,6 +234,13 @@ impl ToolResult {
         Some((content, replacements, omitted))
     }
 
+    /// This result with `redactor` applied the way delivery to the agent does,
+    /// for a tool that must judge its own size after redaction.
+    pub(crate) fn redacted_for_agent_with(mut self, redactor: &SecretRedactor) -> Self {
+        self.redact_with(redactor, false);
+        self
+    }
+
     /// Prepare a new result for the agent after publishing its live event.
     /// The history ingress repeats this without adding further replacements.
     pub fn redact_for_agent(&mut self) {
