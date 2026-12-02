@@ -34,7 +34,7 @@ Migrated to the guard-owned API (guard-owned on Linux, with or without a ledger)
   PTY migrated in B3-03). Both job stop capabilities are typed `OwnedGroup`s.
   Cancellation signals them outside the job's state lock.
 - MCP stdio (`ChildKind::McpStdio`; `ChildLease` keeps its Drop fallback on an
-  `OwnedChild`), grep (`rg`), git diff, the codex quota RPC, runtime
+  `OwnedChild`), git diff, the codex quota RPC, runtime
   `GitReader` and snapshot git, and eval's host git (no ledger: unmanaged
   `OwnedSession`).
 - `OwnedChild::spawn_blocking(ledger, kind, label, command)` is the async entry:
@@ -150,7 +150,6 @@ no caller relies on that.
 | MCP stdio, comment-checker | piped | piped | piped |
 | minimal listing, bwrap probe | `/dev/null` | piped | piped |
 | shell pipe job | `/dev/null` (synchronous) or piped | piped | piped |
-| grep (`rg`) | `/dev/null` | piped | `/dev/null` |
 | git diff, git read, eval git | `/dev/null` | piped | piped |
 | snapshot git | piped | piped | piped |
 | codex quota RPC | piped | piped | `/dev/null` |

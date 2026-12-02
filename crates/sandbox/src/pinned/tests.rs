@@ -461,3 +461,58 @@ fn a_pass_through_directory_needs_no_read_permission() {
     assert!(layout.workspace.join("dir/made.log").exists());
     assert!(listed.is_err(), "a read-mode open needs read permission");
 }
+
+#[test]
+fn the_directories_passed_inside_the_region_come_with_the_target() {
+    // Given: a region and a file two levels below its root.
+    let layout = layout();
+    let regions = [region(&layout.workspace, PathAccess::ReadWrite)];
+    let file = layout.workspace.join("dir/file.txt");
+    let selection = select(&regions, &file);
+
+    // When: it is opened with its ancestors.
+    let (opened, ancestors) = selection.open_with_ancestors().unwrap();
+
+    // Then: the file is read, and the region root and `dir` are returned in order,
+    // each as the very directory that holds the next name.
+    assert_eq!(read_text(opened), "inside");
+    let paths: Vec<&Path> = ancestors.iter().map(Ancestor::path).collect();
+    assert_eq!(
+        paths,
+        [layout.workspace.as_path(), &layout.workspace.join("dir")]
+    );
+    let inner = open_child_file(ancestors[1].fd(), OsStr::new("file.txt")).unwrap();
+    assert_eq!(read_text_of(inner), "inside");
+}
+
+#[test]
+fn a_target_that_is_the_region_root_has_no_ancestors() {
+    let layout = layout();
+    let regions = [region(&layout.workspace, PathAccess::ReadWrite)];
+
+    let (opened, ancestors) = select(&regions, &layout.workspace)
+        .open_with_ancestors()
+        .unwrap();
+
+    assert_eq!(opened.kind(), TargetKind::Directory);
+    assert!(ancestors.is_empty());
+}
+
+#[test]
+fn an_ancestor_swapped_for_a_link_fails_the_open_with_ancestors() {
+    let layout = layout();
+    let regions = [region(&layout.workspace, PathAccess::ReadWrite)];
+    let dir = layout.workspace.join("dir");
+    let selection = select(&regions, &dir.join("file.txt"));
+
+    let result = selection
+        .open_with_ancestors_observed(&mut swap_for_link(&dir, &layout.outside.join("dir")));
+
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+fn read_text_of(mut file: File) -> String {
+    let mut text = String::new();
+    file.read_to_string(&mut text).unwrap();
+    text
+}

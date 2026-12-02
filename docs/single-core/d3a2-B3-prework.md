@@ -136,7 +136,7 @@
 |---|---|---|---|---|---|---|---|---|
 | R01 | shell の pipe job | `tools/src/tools/shell/jobs/process.rs:40` | ShellJob（#4） | A1 | あり（`job.ledger`） | null か pipe / pipe / pipe | `sh -c` と同 PGID の子 | `owner_death.rs` の `shell-job`（合成）のみ |
 | R02 | shell の PTY job | 同 `:137–149`（`ProcessGroup::spawn_pty`、`register_pty_group`） | ShellJob の raw 登録（#10） | R1、R2（raw） | あり（raw group） | PTY | `sh -c` と同 PGID。interactive の job control で別 PGID に出た子は保証外 | 合成なし。既存の PTY 試験のみ（`process_tests.rs` 等） |
-| R03 | grep（`rg`） | `tools/src/tools/grep.rs:115` | Other（#8） | A1 | あり（`self.ledger()`） | null / pipe / null | `rg` | 合成のみ |
+| R03 | grep（廃止） | — | — | — | — | — | — | #1257 PR3 で `rg` の起動を廃止。grep は FD 経由でプロセス内検索し、子を作らない |
 | R04 | git diff tool | `tools/src/tools/git_diff.rs:139` | Other（#8） | A1 | あり | null / pipe / pipe | git と helper | 合成のみ |
 | R05 | comment-checker（post-edit） | `tools/src/post_edit.rs:368` | SandboxSession（#2） | A1 | あり | pipe ×3 | checker | 合成のみ |
 | R07 | MCP stdio | `tools/src/mcp/transport/stdio.rs:668` | McpStdio（#1） | A2 | あり | pipe ×3 | server | `mcp_stdio`（ledger stop、README） |
@@ -185,7 +185,7 @@
 |---|---|---|---|---|---|---|---|---|
 | L01 | shell pipe（R01） | core | ShellJob／あり | A1 | `sh -c` と同 PGID の孫。通常は `kill_and_wait`（`process.rs:99`）。core の死は guard が KILL | P\* | agent の `shell` tool（agent run）。agent run は protocol で開始し、provider は config の `base_url`（`config/types/provider.rs:838`）で mock に向けられる | provider の設定と鍵、実 sandbox の bwrap（`bootstrap/components.rs:54`）。**DirectSandbox は `TestSeams` 経由＝T** |
 | L02 | shell PTY（R02） | core | ShellJob（raw group）／あり | R1、R2 | root と同 PGID まで。別 PGID は保証外 | P\* ・**raw** | L01 と同じ tool の PTY 指定 | L01 と同じ。**未移行（B3-02、03）** |
-| L03 | grep（R03） | core | Other／あり | A1 | `rg` | P\* | agent の `grep` tool | provider、`rg` |
+| L03 | grep（R03 廃止） | — | — | — | — | — | #1257 PR3 で廃止。grep は子を作らないため対象外 | — |
 | L04 | git diff tool（R04） | core | Other／あり | A1 | git | P\* | agent の git diff tool | provider、git |
 | L05 | comment-checker（R05） | core | SandboxSession／あり | A1 | checker | P\* | edit、write、apply_patch の post-edit hook（`tools/src/tools/edit.rs:22` 等） | hook の構成と checker の実行ファイル。**構成の有無は未確認** |
 | L06 | LSP（R06、`LspDiagnostics`） | core（試験時のみ） | SandboxSession／あり | A8 | server | T | 試験で明示登録した場合だけ到達。製品の標準ツール一覧（`tools/src/executor.rs:327`）にない。定義は `tools/src/lsp/mod.rs:34`、constructor の呼出しは試験だけ | provider、LSP server、bwrap。製品 caller ではない |

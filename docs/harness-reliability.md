@@ -65,18 +65,22 @@ resolved); otherwise the deepest existing ancestor is canonicalized,
 so a link inside the project that points out is outside, and a link outside
 that resolves into the project counts as inside. A new file below an existing
 directory is not unresolvable. Sockets, FIFOs and devices are
-refused even inside. `grep` runs `rg` without `--follow`, so a search started
+refused even inside. `grep` does not follow links it finds while walking, so a search started
 inside never returns content through links that leave the boundary.
 
-`read` (including images), `code_symbols` and the benchmark artifact copy open
+`read` (including images), `code_symbols`, `grep` and the benchmark artifact copy open
 what the check chose, not the path again: the check keeps the canonical root of
 the region it selected and the plain names below it, and the tool walks them one
 `openat` at a time without following a link (`sandbox::pinned`). A name
 replaced by a link between the check and the open fails the open instead of
-leading outside. On Linux the ancestors passed through are `O_PATH`, so a
+leading outside. `grep` searches in the evorch process the same way: it lists and
+opens each directory and file from the descriptor of its parent without following
+links, and reads `.gitignore`, `.ignore`, `.rgignore` and `.git/info/exclude`
+through those descriptors, so rules outside the selected region (global git
+ignore files, directories above the region) are never read. On Linux the ancestors passed through are `O_PATH`, so a
 directory with search permission only still lets a known name through; macOS
 has no equivalent and refuses an ancestor it cannot open for reading. `write`,
-`edit`, `apply_patch` and `grep` still assume, as with the benchmark guard, that
+`edit` and `apply_patch` still assume, as with the benchmark guard, that
 no concurrent untrusted process swaps links between the check and the open.
 
 A call outside the boundary is denied before the tool runs, so no file content
