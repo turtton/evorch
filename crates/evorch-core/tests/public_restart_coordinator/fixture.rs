@@ -481,6 +481,17 @@ impl Fixture {
         )
         .unwrap();
     }
+    /// Make the described target claim another snapshot format than the
+    /// running core's. It stays a valid description.
+    pub fn describe_target_snapshot_format(&self, format: u32) {
+        let path = self.root().join("target.sh");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        let key = "\"snapshot_format\":";
+        let start = text.find(key).unwrap() + key.len();
+        let digits = text[start..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        text.replace_range(start..start + digits, &format.to_string());
+        std::fs::write(path, text).unwrap();
+    }
     pub fn root(&self) -> &std::path::Path {
         self.dir.path()
     }
@@ -529,20 +540,27 @@ impl Fixture {
             operation_id: id(op),
         }))
     }
+    pub async fn status(&self) -> Box<RestartManagementStatus> {
+        self.status_of(RestartQuery::Status).await
+    }
     pub async fn status_for(&self, operation_id: &str) -> Box<RestartManagementStatus> {
+        self.status_of(RestartQuery::StatusFor {
+            operation_id: id(operation_id),
+        })
+        .await
+    }
+    async fn status_of(&self, restart_query: RestartQuery) -> Box<RestartManagementStatus> {
         let query = self
             .service
             .authorize_query(
                 self.connection.context.clone(),
-                LifecycleQuery::Restart(RestartQuery::StatusFor {
-                    operation_id: id(operation_id),
-                }),
+                LifecycleQuery::Restart(restart_query),
             )
             .unwrap();
         let response = self.service.query(query).unwrap().await.unwrap().unwrap();
         match response {
             LifecycleReply::Restart(RestartReply::Status(status)) => status,
-            other => panic!("expected status for {operation_id}, got {other:?}"),
+            other => panic!("expected a restart status, got {other:?}"),
         }
     }
     pub async fn event(&mut self, stage: usize, operation: &str) {

@@ -1361,15 +1361,11 @@ async fn reconcile_uncertain(
 }
 
 pub(crate) fn feature_error(error: &ClientError) -> FeatureError {
-    use workbench_protocol::{
-        errors::ErrorCode, namespaces::lifecycle::restart::PROTOCOL_MISMATCH_PREFIX,
-    };
     match error {
         // The core's own sentence says what to do; the client's
         // "core refused the request: InvalidRequest:" framing would bury it.
         ClientError::Server(server)
-            if server.code == ErrorCode::InvalidRequest
-                && server.message.starts_with(PROTOCOL_MISMATCH_PREFIX) =>
+            if workbench_client::restart::view::protocol_mismatch_notice(error).is_some() =>
         {
             FeatureError::new(server.message.clone())
                 .with_code(server.code)
@@ -2014,7 +2010,7 @@ pub(super) mod tests {
     #[test]
     fn only_the_protocol_mismatch_refusal_is_shown_without_the_clients_framing() {
         use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
-        const NOTICE: &str = "Workbench protocol mismatch: running core v2, restart target v3. A cold restart is required to use this target.";
+        const NOTICE: &str = "Workbench protocol mismatch: running core v2, restart target v3. A cold restart is required. Cleanly stop the running core, wait for it to exit, then cold-start the target build.";
         let mismatch = ClientError::Server(WorkbenchError::new(
             ErrorCode::InvalidRequest,
             NOTICE,
@@ -2024,6 +2020,10 @@ pub(super) mod tests {
         assert_eq!(shown.message, NOTICE);
         assert_eq!(shown.code, Some(ErrorCode::InvalidRequest));
         assert_eq!(shown.retry, Some(RetryAdvice::Never));
+        assert_eq!(
+            shown.restart_refusal, None,
+            "no generic advice is added to the confirmed sentence"
+        );
         let other = ClientError::Server(WorkbenchError::new(
             ErrorCode::InvalidRequest,
             "restart target executable or handoff format is incompatible",

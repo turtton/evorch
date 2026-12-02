@@ -13,9 +13,10 @@ use workbench_protocol::{
         AdminOperationState, AdminOutcome, AdminReceipt, RestartBlockerKind, RestartCancelReason,
         RestartPhase, RestartStatus,
         restart::{
-            NotInterruptibleReason, RestartCause, RestartCauseReason, RestartDiagnostic,
-            RestartFailureReason, RestartManagementStatus, RestartPreAttemptRefusal,
-            RestartRefusalReason, RestartResolution, RestartStage, RestartTargets, ShellBlockers,
+            NotInterruptibleReason, PROTOCOL_MISMATCH_PREFIX, RestartCause, RestartCauseReason,
+            RestartDiagnostic, RestartFailureReason, RestartManagementStatus,
+            RestartPreAttemptRefusal, RestartRefusalReason, RestartResolution, RestartStage,
+            RestartTargets, ShellBlockers,
         },
     },
 };
@@ -67,6 +68,21 @@ pub fn refusal_reason(error: &ClientError) -> Option<RestartRefusalReason> {
     }
 }
 
+/// The core's own, complete sentence for a Workbench protocol mismatch of a
+/// fixed restart target. It already names both versions and the cold-restart
+/// steps, so nothing is put in front of it and no generic advice follows it.
+pub fn protocol_mismatch_notice(error: &ClientError) -> Option<&str> {
+    match error {
+        ClientError::Server(e)
+            if e.code == ErrorCode::InvalidRequest
+                && e.message.starts_with(PROTOCOL_MISMATCH_PREFIX) =>
+        {
+            Some(&e.message)
+        }
+        _ => None,
+    }
+}
+
 pub fn stop_unconfirmed_notice(error: &ClientError) -> Option<&'static str> {
     (refusal_reason(error) == Some(RestartRefusalReason::StopUnconfirmed)).then_some(
         "Stop could not be confirmed while a restart is being prepared. Any Stop already applied remains in effect. Check the target run and the restart status.",
@@ -94,7 +110,7 @@ pub fn refusal_advice(reason: RestartRefusalReason) -> &'static str {
             "Read the targets and the status again, then decide again."
         }
         RestartRefusalReason::TargetExecutableChanged => {
-            "The target executable changed or is not compatible. Fix or rebuild it, then ask again."
+            "The target executable changed or is incompatible. Check that you selected the intended build. If the Workbench protocol version or the handoff, restart, or snapshot format version differs, cleanly stop the running core, wait for it to exit, then cold-start the target build. Otherwise, fix or rebuild the target, then ask again."
         }
         RestartRefusalReason::ArchivedChildWithoutAuthority => {
             "Unarchive the thread, or wait for its unfinished child to finish, then ask again."
@@ -124,6 +140,9 @@ pub fn refusal_advice(reason: RestartRefusalReason) -> &'static str {
 
 pub fn describe_failure(error: &ClientError) -> String {
     let text = describe_failure_text(error);
+    if protocol_mismatch_notice(error).is_some() {
+        return text;
+    }
     match refusal_reason(error) {
         Some(reason) => format!("{text}. {}", refusal_advice(reason)),
         None => text,

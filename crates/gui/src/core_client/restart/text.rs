@@ -5,7 +5,7 @@ use workbench_client::{
     ClientError,
     restart::{
         reconnect::Stage,
-        view::{FailureKind, classify, refusal_advice, refusal_reason},
+        view::{FailureKind, classify, protocol_mismatch_notice, refusal_advice, refusal_reason},
     },
 };
 use workbench_protocol::{
@@ -33,6 +33,9 @@ pub fn phase(phase: RestartPhase) -> &'static str {
 
 pub fn failure(error: &ClientError) -> String {
     let text = failure_text(error);
+    if protocol_mismatch_notice(error).is_some() {
+        return text;
+    }
     match refusal_reason(error) {
         Some(reason) => format!("{text} {}", refusal_advice(reason)),
         None => text,

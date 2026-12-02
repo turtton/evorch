@@ -200,3 +200,72 @@ fn the_status_names_each_blocker_and_why_the_last_restart_was_cancelled() {
     assert!(reason.contains("approve or deny"), "{reason}");
     assert!(reason.contains("stop the run"), "{reason}");
 }
+
+#[test]
+fn cold_restart_advice_is_only_for_an_incompatible_target() {
+    use workbench_protocol::namespaces::lifecycle::restart::RestartRefusalReason::{self, *};
+    let cold = |reason: RestartRefusalReason| refusal_advice(reason).contains("cold-start");
+    assert!(cold(TargetExecutableChanged));
+    for reason in [
+        TargetChanged,
+        ResolutionFailed,
+        ResolutionOutputInvalid,
+        ResolutionDeadline,
+        InvocationsRunning,
+        StorageUnavailable,
+    ] {
+        assert!(!cold(reason), "{reason:?}");
+    }
+    // A person is first told to check the build and told what to do when the
+    // versions do not differ.
+    let advice = refusal_advice(TargetExecutableChanged);
+    let order = [
+        "intended build",
+        "cleanly stop",
+        "Otherwise, fix or rebuild",
+    ]
+    .map(|step| {
+        advice
+            .find(step)
+            .unwrap_or_else(|| panic!("{step}: {advice}"))
+    });
+    assert!(order.is_sorted(), "{advice}");
+}
+
+#[test]
+fn a_confirmed_protocol_mismatch_is_not_followed_by_generic_advice() {
+    use workbench_protocol::{
+        errors::ErrorDetails,
+        namespaces::lifecycle::restart::{PROTOCOL_MISMATCH_PREFIX, RestartRefusalReason},
+    };
+    let refused = |code, message: String| {
+        ClientError::Server(
+            WorkbenchError::new(code, message, RetryAdvice::Never).with_details(
+                ErrorDetails::RestartRefusal {
+                    reason: RestartRefusalReason::TargetExecutableChanged,
+                },
+            ),
+        )
+    };
+    let sentence = format!("{PROTOCOL_MISMATCH_PREFIX} running core v1, restart target v3. Stop.");
+    let confirmed = refused(ErrorCode::InvalidRequest, sentence.clone());
+    assert_eq!(
+        protocol_mismatch_notice(&confirmed),
+        Some(sentence.as_str())
+    );
+    assert_eq!(describe_failure(&confirmed), sentence);
+
+    // The words of a free-form message decide nothing: a generic refusal that
+    // mentions a version keeps the conditional advice.
+    let generic = refused(
+        ErrorCode::InvalidRequest,
+        "restart target executable or handoff format is incompatible (version differs)".into(),
+    );
+    assert_eq!(protocol_mismatch_notice(&generic), None);
+    let text = describe_failure(&generic);
+    assert!(text.contains(refusal_advice(
+        RestartRefusalReason::TargetExecutableChanged
+    )));
+    let other_code = refused(ErrorCode::Conflict, sentence);
+    assert_eq!(protocol_mismatch_notice(&other_code), None);
+}
