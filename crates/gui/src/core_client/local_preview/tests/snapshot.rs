@@ -57,8 +57,12 @@ struct Recorder {
     /// The `done` of a `Late` snapshot, handed to the test when it is cancelled.
     late: SyncSender<SnapshotDone>,
     input_seen: SyncSender<()>,
+    /// An Open whose page says `gate` is announced here once it reaches the backend and is then
+    /// held until the test releases it: the helper is busy with it, which nothing else can end.
+    gate: Mutex<(SyncSender<TabId>, Receiver<()>)>,
 }
 
+const GATE: &[u8] = b"gate";
 const HOLD: &[u8] = b"hold";
 const LATE: &[u8] = b"late";
 const STUCK: &[u8] = b"stuck";
@@ -71,7 +75,7 @@ impl Backend for Recorder {
     fn open_artifact(
         &self,
         open: &renderer_ipc::OpenArtifact,
-        _files: Vec<(String, String, Vec<u8>)>,
+        files: Vec<(String, String, Vec<u8>)>,
     ) -> Result<Viewport, RemoteError> {
         self.calls.lock().unwrap().push(Call::Open {
             tab: open.tab,
@@ -79,6 +83,11 @@ impl Backend for Recorder {
             frame_rate: open.frame_rate,
         });
         self.open.lock().unwrap().insert(open.tab);
+        if says(&files[0].2, GATE) {
+            let gate = self.gate.lock().unwrap();
+            gate.0.send(open.tab).unwrap();
+            gate.1.recv().unwrap();
+        }
         Ok(open.viewport)
     }
 
@@ -188,6 +197,10 @@ struct Handles {
     late: Receiver<SnapshotDone>,
     /// One message per request of pane input that reached the backend.
     input_seen: Receiver<()>,
+    /// The tab of each gated Open that reached the backend.
+    entered: Receiver<TabId>,
+    /// Lets the gated Open go.
+    release: SyncSender<()>,
 }
 
 impl Handles {
@@ -206,12 +219,16 @@ fn backend(grace: Duration) -> (Launcher, Handles) {
     let (loading_tx, loading) = sync_channel(16);
     let (late_tx, late) = sync_channel(16);
     let (input_tx, input_seen) = sync_channel(64);
+    let (entered_tx, entered) = sync_channel(16);
+    let (release, release_rx) = sync_channel(16);
     let handles = Handles {
         calls: Arc::clone(&calls),
         open: Arc::clone(&open),
         loading,
         late,
         input_seen,
+        entered,
+        release,
     };
     let init = Mutex::new(Some(Recorder {
         calls,
@@ -220,6 +237,7 @@ fn backend(grace: Duration) -> (Launcher, Handles) {
         loading: Mutex::new(BTreeMap::new()),
         late: late_tx,
         input_seen: input_tx,
+        gate: Mutex::new((entered_tx, release_rx)),
     }));
     let launcher = Launcher::PeerGrace(
         Box::new(move |control, frames| {
@@ -406,29 +424,51 @@ fn with_four_pane_tabs_no_snapshot_is_opened() {
     owner.shutdown().join().unwrap();
 }
 
-// Given: a snapshot exists, and a pane Open waits
-// When: another snapshot is asked for
-// Then: neither is allowed: there is at most one snapshot, and none is started over a waiting
-//       Open
+// Given: a loading snapshot, and a pane Open that the helper is busy with (held by the test)
+// When: a second pane Open and another snapshot are asked for
+// Then: the snapshot was closed before the first Open reached the helper; the second Open is
+//       not sent while the first is held, and no snapshot starts over a waiting Open; once the
+//       first is released both panes are ready and the card ended as set aside
 #[test]
 fn only_one_snapshot_exists_and_none_starts_over_a_waiting_open() {
     let dir = tempfile::tempdir().unwrap();
     let (launcher, helper) = backend(PATIENT);
     let (owner, events) = local_owner(dir.path(), launcher);
-    let first = owner.open_snapshot(SCOPE, b"hold".to_vec()).unwrap();
+    let snapshot = owner.open_snapshot(SCOPE, b"hold".to_vec()).unwrap();
     helper.loading.recv().unwrap();
     assert!(matches!(
         owner.open_snapshot(SCOPE, b"<p>two</p>".to_vec()),
         Err(Error::Busy)
     ));
-    let waiting = owner.open(SCOPE, page(b"pane")).ok().unwrap();
+
+    let first = owner.open(SCOPE, page(b"gate")).ok().unwrap();
+    assert_eq!(helper.entered.recv().unwrap(), first.id);
+    let closed = helper
+        .position(|call| matches!(call, Call::SnapshotPageClosed(tab) if *tab == snapshot.id))
+        .expect("the card's page was closed before the first Open reached the helper");
+    let opened = helper
+        .position(|call| matches!(call, Call::Open { tab, .. } if *tab == first.id))
+        .unwrap();
+    assert!(closed < opened);
+
+    let second = owner.open(SCOPE, page(b"another")).ok().unwrap();
+    assert!(
+        !helper
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Open { tab, .. } if *tab == second.id)),
+        "the second Open waits behind the first, which the helper still holds"
+    );
     assert!(matches!(
         owner.open_snapshot(SCOPE, b"<p>three</p>".to_vec()),
         Err(Error::Busy)
     ));
-    ready(&waiting, &events);
+
+    helper.release.send(()).unwrap();
+    ready(&first, &events);
+    ready(&second, &events);
     assert!(matches!(
-        snapshot_result(&first, &events),
+        snapshot_result(&snapshot, &events),
         Err(Error::Superseded)
     ));
     owner.shutdown().join().unwrap();
