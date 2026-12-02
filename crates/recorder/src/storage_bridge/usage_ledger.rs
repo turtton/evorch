@@ -163,6 +163,11 @@ impl UsageRecorder {
             }
             _ => {}
         }
+        // SQLite INTEGER cannot hold every checkpoint u64. Discard only an
+        // unrepresentable occupancy, not the request's otherwise valid usage.
+        record.context_tokens = record
+            .context_tokens
+            .filter(|&tokens| i64::try_from(tokens).is_ok());
         Some(record)
     }
 }

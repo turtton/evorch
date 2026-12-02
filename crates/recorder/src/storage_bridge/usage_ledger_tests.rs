@@ -369,6 +369,41 @@ fn cursor_context_occupancy_is_recorded_beside_ttft_and_not_replaced_by_input() 
 }
 
 #[test]
+fn out_of_range_cursor_occupancy_does_not_discard_reported_usage() {
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let max = i64::MAX as u64;
+
+    // The boundary still fits SQLite; larger checkpoints must not prevent a
+    // request with ordinary billed token counts from being inserted.
+    for (id, occupancy, expected) in [
+        ("boundary", max, Some(max)),
+        ("overflow", max + 1, None),
+        ("u64-max", u64::MAX, None),
+    ] {
+        bridge
+            .handle_event(&cursor_completed(id, Some(occupancy)))
+            .unwrap();
+        let rows = db.usage_requests_between(0, i64::MAX).unwrap();
+        let record = &rows
+            .iter()
+            .find(|row| row.record.request_id == id)
+            .expect("an unrepresentable checkpoint must not discard the usage row")
+            .record;
+        assert_eq!(record.context_tokens, expected);
+        assert_eq!(record.input_tokens, 100);
+        assert_eq!(record.output_tokens, 20);
+        assert_eq!(record.cache_read_tokens, 75);
+        assert_eq!(record.cache_write_tokens, 5);
+        assert_eq!(record.status, UsageStatus::Ok);
+        assert_eq!(record.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(record.duration_ms, 900);
+        assert!(record.usage_reported);
+    }
+    assert_eq!(db.usage_requests_between(0, i64::MAX).unwrap().len(), 3);
+}
+
+#[test]
 fn failed_cursor_attempt_keeps_the_occupancy_it_had_observed() {
     // Given: a Cursor attempt that failed after a checkpoint, and a non-Cursor one.
     let (_dir, storage, db) = fixture();
@@ -390,11 +425,17 @@ fn failed_cursor_attempt_keeps_the_occupancy_it_had_observed() {
         })
     };
 
-    // When: both fail.
+    // When: they fail, including one with occupancy too large for SQLite.
     bridge
         .handle_event(&failed("cursor", Some(cursor_observation(Some(31)))))
         .unwrap();
     bridge.handle_event(&failed("other", None)).unwrap();
+    bridge
+        .handle_event(&failed(
+            "overflow",
+            Some(cursor_observation(Some(u64::MAX))),
+        ))
+        .unwrap();
 
     // Then: only the Cursor row has an occupancy.
     let rows = db.usage_requests_between(0, i64::MAX).unwrap();
@@ -408,4 +449,9 @@ fn failed_cursor_attempt_keeps_the_occupancy_it_had_observed() {
     assert_eq!(row("cursor").status, UsageStatus::Failed);
     assert_eq!(row("cursor").context_tokens, Some(31));
     assert_eq!(row("other").context_tokens, None);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(row("overflow").context_tokens, None);
+    assert_eq!(row("overflow").status, UsageStatus::Failed);
+    assert_eq!(row("overflow").failure.as_deref(), Some("Transport"));
+    assert_eq!(row("overflow").duration_ms, 50);
 }
