@@ -35,7 +35,7 @@ B は現状を維持する。A も、新しい子への委譲または独立し�
 
 ### 再起動時の boundary を MCP 更新には使わない
 
-`AGENTS.md:171-211` の Cache correctness gate が守るものは、実 provider の課金上の hit 率ではなく、**evorch が再利用可能な入力を壊さないこと**である。通常ターンでは既送の会話・ToolResult、system/instructions、model/settings、tool の定義・順序、affinity key を保つ。検索結果も初回返却時にサイズを制限し、必要なら artifact を参照させる。後から古い結果を現在の一覧で作り直さない。
+`AGENTS.md` の「Cache correctness gate」が守るものは、実 provider の課金上の hit 率ではなく、**evorch が再利用可能な入力を壊さないこと**である。通常ターンでは既送の会話・ToolResult、system/instructions、model/settings、tool の定義・順序、affinity key を保つ。検索結果も初回返却時にサイズを制限し、必要なら artifact を参照させる。後から古い結果を現在の一覧で作り直さない。
 
 - **Planned handoff:** 異なる build による effective tool 定義・順序の変化が根拠となる。旧新 build と catalog/effective fingerprint を記録し、検証した一回だけを消費する。比較器は外部 tool の定義・配置の差、既存 builtin の設定起因の可視性変更、非 tool context の差を拒否する。同 build または effective 列不変なら boundary はない（`crates/storage/src/recovery/restart/tools.rs:53-134`、`crates/runtime/src/runtime/restart_handoff.rs:700-790`）。
 - **Non-handoff restart:** build 更新後は復元を拒まず、**現 build の effective catalog で続行する**。前回送った catalog と異なれば、次の一回が tools-only boundary になる。`crates/evorch-core/tests/startup_recovery.rs:1035-1091` は、旧 request → `inspect_artifact` が一つ増えた復元 request → 新 prefix を保つ次ターンを wire で検証している。archive wake の fingerprint ログは診断であって boundary の認可・消費処理ではない（`crates/runtime/src/quiesce/recovery.rs:228-255`）。
@@ -144,16 +144,16 @@ native を選ぶ場合、現 restart fingerprint が記録するのは **adapter
 
 | ID | 範囲 | 制約 | 根拠 | 検証 |
 |---|---|---|---|---|
-| C1 | 全 provider の通常ターン | 既送の tools 配列、instructions、settings、affinity key、ToolResult を変えない。後追加の定義は会話末尾の新しい項目としてだけ渡す。 | `AGENTS.md:177-180`、§1・§4 | 入力由来 mock と `assert_append_only` |
-| C2 | 再起動 | tools-only boundary は build 由来の builtin 差分だけに使う。MCP の再 discovery、権限変更、provider mode 切替を載せない。compaction と model switch を tool 一覧の差し替えに使わない。build 由来でない boundary を新設しない。 | `AGENTS.md:188-206`、§1 | §6「出荷時と B」と負の対照 |
+| C1 | 全 provider の通常ターン | 既送の tools 配列、instructions、settings、affinity key、ToolResult を変えない。後追加の定義は会話末尾の新しい項目としてだけ渡す。 | `AGENTS.md`「Cache correctness gate」、§1・§4 | 入力由来 mock と `assert_append_only` |
+| C2 | 再起動 | tools-only boundary は build 由来の builtin 差分だけに使う。MCP の再 discovery、権限変更、provider mode 切替を載せない。compaction と model switch を tool 一覧の差し替えに使わない。build 由来でない boundary を新設しない。 | `AGENTS.md`「Cache correctness gate」、§1 | §6「出荷時と B」と負の対照 |
 | C3 | B | 現行の復元動作と契約を変えない。 | §3 保留理由 4、案 0 | `startup_recovery`・`planned_exec_cache` の既存テストを維持 |
-| C4 | 履歴 | 失効しても過去の検索結果を書き換えず、新しい error ToolResult を足す。eager に戻しての自動 retry はしない。 | `AGENTS.md:179-180`、§4-6 | §6 の取消しシナリオ |
+| C4 | 履歴 | 失効しても過去の検索結果を書き換えず、新しい error ToolResult を足す。eager に戻しての自動 retry はしない。 | `AGENTS.md`「Cache correctness gate」、§4-6 | §6 の取消しシナリオ |
 | C5 | native | 未確認の経路に native の field を送らない。モデル名や「互換」だけで有効化しない。提示方式は run に保存し、通常ターンで切り替えない。 | §2・§5 | 該当 wire に native field がない |
-| C6 | テスト | 入力由来 mock と独立した wire 検査を併用する。固定の cached-token 数や hash だけで合格にしない。 | `AGENTS.md:196-198,207-209` | `scripts/check-cache-contracts.sh` |
+| C6 | テスト | 入力由来 mock と独立した wire 検査を併用する。固定の cached-token 数や hash だけで合格にしない。 | `AGENTS.md`「Cache correctness gate」 | `scripts/check-cache-contracts.sh` |
 | C7 | 案 2 の入口定義 | 定義は固定とし、server 名や現在の一覧を説明・enum・system prompt に入れない。MCP 専用とし、汎用 dispatcher にしない。`run_js` の allowlist を広げない。 | §4、ADR 0039:94 | 全 request で tools が同一 |
 | C8 | 案 2 の呼び出し | 検索は権限を与えない。呼び出しは直接 call と同じ per-call 検査・承認・監査・出力制限を通す。副作用が不明な call は再送しない。 | §4-4・§4-5、`service.rs:630-672`、`registry.rs:262-305` | 取消し・role 除外・定義変更の後、古い `ref` で実行されない |
-| C9 | 案 2 の入口可視性 | 可変の project 設定、承認、接続状態、MCP の有無で出し入れしない。 | §4、`AGENTS.md:194-195`、`tools.rs:118-121` | MCP ゼロの project でも対象 role の tools が同一。同 build の再起動は append-only |
-| C10 | 案 2 の出荷 | 入口の導入は既存の build 由来 boundary（planned / non-handoff）だけを通る。旧 build の会話へ通常ターンで挿入しない。旧会話だけ boundary を避ける仕組みは範囲外。 | §4、`AGENTS.md:188-206` | §6「出荷時と B」 |
+| C9 | 案 2 の入口可視性 | 可変の project 設定、承認、接続状態、MCP の有無で出し入れしない。 | §4、`AGENTS.md`「Cache correctness gate」、`tools.rs:118-121` | MCP ゼロの project でも対象 role の tools が同一。同 build の再起動は append-only |
+| C10 | 案 2 の出荷 | 入口の導入は既存の build 由来 boundary（planned / non-handoff）だけを通る。旧 build の会話へ通常ターンで挿入しない。旧会話だけ boundary を避ける仕組みは範囲外。 | §4、`AGENTS.md`「Cache correctness gate」 | §6「出荷時と B」 |
 | C11 | 末尾の `additional_tools` | 対象の認証・モデル・dialect で実 API を確認するまで、adapter と保存形式を変えない。B の代替にしない。Codex Lite の先頭項目の位置・内容・ID を変えない。 | §2・§3 | 該当 wire に末尾項目がない。`codex_responses_lite` の既存テスト |
 | C12 | 案 2 の追加記録 | 記録の保存後のターンから公開し、失敗時は半登録しない。復元は接続しない。記録は保存 MCP snapshot と同じ継続経路で渡し、独立した fresh run や子 run に伝播しない。 | §4-1〜§4-3 | §6「A：失効・失敗・継続」 |
 | C13 | 進行順 | 2a/2b は、手順 0 で「新しい子への委譲では足りない」と確認し、§7-1・2・5 の回答を得た後に始める。許容範囲は測定前に記録する。 | §5 手順 0、§7 | 記録された測定結果と事前の基準 |
