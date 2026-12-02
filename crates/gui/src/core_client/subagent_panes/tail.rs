@@ -146,6 +146,7 @@ pub fn bottom_lines(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use workbench_protocol::namespaces::conversation::ComposingPreview;
 
     use super::*;
 
@@ -180,6 +181,13 @@ mod tests {
     fn lines(cache: &Cache) -> Vec<String> {
         let (thread, run) = ids();
         tail(cache, &thread, &run).lines
+    }
+
+    fn preview(text: &str) -> ComposingPreview {
+        ComposingPreview {
+            text: Some(text.to_owned()),
+            ..ComposingPreview::default()
+        }
     }
 
     fn cache_with(history: Vec<CommittedMessage>) -> Cache {
@@ -241,7 +249,7 @@ mod tests {
     fn a_composing_preview_comes_last_and_is_not_doubled_by_its_commit() {
         let (thread, run) = ids();
         let mut cache = cache_with(vec![inline(0, "committed")]);
-        cache.replace_composing(thread.clone(), run.clone(), Some("typing".to_owned()));
+        cache.replace_composing(thread.clone(), run.clone(), Some(preview("typing")));
         assert_eq!(lines(&cache), ["committed", "typing"]);
 
         cache
@@ -271,7 +279,7 @@ mod tests {
     fn a_failure_never_makes_the_foot_three_rows() {
         let (thread, run) = ids();
         let mut cache = cache_with(vec![]);
-        cache.replace_composing(thread, run, Some("one\ntwo".to_owned()));
+        cache.replace_composing(thread, run, Some(preview("one\ntwo")));
         cache.run_failed("run-1a");
         let (thread, run) = ids();
         let rows = rows(&tail(&cache, &thread, &run));
