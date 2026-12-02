@@ -54,6 +54,7 @@ async fn streaming_falls_back_after_provider_retries_are_exhausted() {
         model_system_destination: None,
         review_basis: None,
         btw: None,
+        cache_observation: None,
         attempts: None,
         turn: Some(providers::RequestTurnContext {
             origin: Some("human".into()),

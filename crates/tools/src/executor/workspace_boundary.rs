@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use sandbox::pinned::TargetSelection;
+use sandbox::pinned::{ResolvedRegions, TargetSelection};
 use sandbox::{BoundaryRegion, PathAccess, SandboxBoundary};
 
 use super::ToolExecutor;
@@ -206,7 +206,10 @@ impl ToolExecutor {
                         })?;
                 bound.push((path, entry, selection));
             }
-            return Ok(FileScope::Bounded(AuthorizedFileTargets::new(bound)));
+            return Ok(FileScope::Bounded(AuthorizedFileTargets::new(
+                bound,
+                ResolvedRegions::single(&root, PathAccess::ReadWrite),
+            )));
         }
         let Some(regions) = self
             .file_boundary
@@ -222,11 +225,15 @@ impl ToolExecutor {
         // An unresolvable path never reaches a reviewer: the approval could not
         // be bound to a location that does not exist yet as one.
         let resolved = resolve_targets(targets).map_err(|path| deny(unresolvable_denial(&path)))?;
+        // Each region is resolved once for this call: every target below, and
+        // any location a tool judges later, is selected from the same roots.
+        let regions = ResolvedRegions::resolve(&regions);
         let mut outside = Vec::new();
         let mut violation = None;
         let mut bound = Vec::with_capacity(resolved.len());
         for (path, write, entry, location) in resolved {
-            let selection = TargetSelection::select(&regions, &location)
+            let selection = regions
+                .select(&location)
                 .ok_or_else(|| deny(unresolvable_denial(&path)))?;
             let placement = selection.access();
             bound.push((path, entry, selection));
@@ -248,7 +255,9 @@ impl ToolExecutor {
         // unsandboxed only lifts the path boundary, so a call that stays
         // inside it has nothing to review and runs as if isolated.
         let Some((path, read_only)) = violation else {
-            return Ok(FileScope::Bounded(AuthorizedFileTargets::new(bound)));
+            return Ok(FileScope::Bounded(AuthorizedFileTargets::new(
+                bound, regions,
+            )));
         };
         if !unsandboxed {
             return Err(deny(boundary_denial(
@@ -286,9 +295,9 @@ impl ToolExecutor {
         let decision = gate.decide_file_access(ctx, &request).await;
         use crate::tools::shell_escalation::EscalationDecision;
         match decision {
-            EscalationDecision::Approve => {
-                Ok(FileScope::Bounded(AuthorizedFileTargets::new(bound)))
-            }
+            EscalationDecision::Approve => Ok(FileScope::Bounded(AuthorizedFileTargets::new(
+                bound, regions,
+            ))),
             EscalationDecision::Shutdown(shutdown) => Err(shutdown.into()),
             decision @ (EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. }) => {
                 let (reason, guidance) = decision.denial().expect("denial");

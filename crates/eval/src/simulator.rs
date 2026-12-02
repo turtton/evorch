@@ -104,6 +104,7 @@ impl UserSimulator {
             category: None,
             purpose: event_bus::RequestPurpose::UserSimulation,
             turn: None,
+            cache_observation: None,
         };
         let mut last = SimulatorError::Invalid("no attempt was made".into());
         for attempt in 1..=ATTEMPTS {

@@ -1,9 +1,46 @@
 use std::time::{Duration, Instant};
 
 use workbench_protocol::{
-    namespaces::diagnostics::{RequestTiming, UsageValue},
+    namespaces::{
+        diagnostics::{RequestTiming, UsageValue},
+        execution::{CacheMissComponentView, CacheMissNoticeView, CacheMissReasonView},
+    },
     views::RunContextUsage,
 };
+
+/// The small mark beside the cache rate when a request changed an input no known boundary
+/// (compaction, role switch, restart) explains, or lost reuse with the input unchanged.
+/// Wording is fixed here from the typed notice; the core sends no prose.
+pub(crate) fn cache_notice(notice: &CacheMissNoticeView) -> (String, String) {
+    let parts: Vec<&str> = notice
+        .components
+        .iter()
+        .map(|component| match component {
+            CacheMissComponentView::System => "system prompt",
+            CacheMissComponentView::Tools => "tools",
+            CacheMissComponentView::History => "history",
+            CacheMissComponentView::ModelSettings => "model or settings",
+            CacheMissComponentView::AffinityKey => "cache key",
+        })
+        .collect();
+    match notice.reason {
+        CacheMissReasonView::UnexplainedInputChange => (
+            "cache changed".into(),
+            format!(
+                "The latest request changed its {} without a known reason (compaction, model switch, restart), so the prompt cache may have restarted.",
+                if parts.is_empty() {
+                    "input".to_owned()
+                } else {
+                    parts.join(", ")
+                },
+            ),
+        ),
+        CacheMissReasonView::ReuseDropWithoutInputChange => (
+            "cache dropped".into(),
+            "The latest request reused much less of the prompt cache than the one before it, although its input did not change.".into(),
+        ),
+    }
+}
 
 pub(crate) const CACHE_HINT: &str =
     "Cache hit rate of the latest request: its cached input tokens / all its input tokens.";

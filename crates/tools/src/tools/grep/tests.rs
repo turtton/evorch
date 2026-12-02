@@ -93,11 +93,10 @@ fn approved(project: &Path, target: &Path) -> FileScope {
         .without_tool_caches()
         .regions();
     let selection = sandbox::pinned::TargetSelection::select(&regions, target).unwrap();
-    FileScope::Bounded(AuthorizedFileTargets::new(vec![(
-        target.to_owned(),
-        false,
-        selection,
-    )]))
+    FileScope::Bounded(AuthorizedFileTargets::new(
+        vec![(target.to_owned(), false, selection)],
+        sandbox::pinned::ResolvedRegions::default(),
+    ))
 }
 
 async fn run(
@@ -299,7 +298,10 @@ async fn the_opened_directory_is_searched_even_after_its_name_changes() {
 #[tokio::test]
 async fn a_bounded_call_without_an_approval_is_denied() {
     let fixture = fixture();
-    let scope = FileScope::Bounded(AuthorizedFileTargets::new(Vec::new()));
+    let scope = FileScope::Bounded(AuthorizedFileTargets::new(
+        Vec::new(),
+        sandbox::pinned::ResolvedRegions::default(),
+    ));
 
     let result = run(
         &Grep::default(),

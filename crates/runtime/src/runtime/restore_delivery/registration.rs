@@ -304,6 +304,7 @@ mod review_tests {
                         snapshot_revision: crate::restore::revision::SnapshotRevision::fresh(),
                         responses_replay: Default::default(),
                         host_inputs: Vec::new(),
+                        cache_observation: None,
                         admission_reservation: None,
                         turn: None,
                         boundary_pending: false,

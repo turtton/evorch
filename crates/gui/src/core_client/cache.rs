@@ -1,6 +1,7 @@
 //! A disposable projection. Drafts and pending commands intentionally live
 //! outside this cache so replacing an epoch cannot erase unsent human input.
 use std::collections::BTreeMap;
+use workbench_protocol::namespaces::execution::CacheMissNoticeView;
 use workbench_protocol::namespaces::{
     ApprovalsEvent, ConversationEvent, ExecutionEvent, LifecycleEvent, ProjectionEvent,
     QuestionsEvent, WorkspaceEvent,
@@ -26,6 +27,8 @@ pub struct Cache {
     pub projects: BTreeMap<String, ProjectSummary>,
     pub threads: BTreeMap<String, ThreadSummary>,
     pub runs: BTreeMap<String, RunSummary>,
+    /// The run's current prompt-cache notice (memory only; a new projection starts empty).
+    pub cache_notices: BTreeMap<String, CacheMissNoticeView>,
     pub shell_jobs: super::shell_jobs::JobCatalog,
     /// The output of the jobs the conversation's cards asked for.
     pub shell_tails: super::transcript_shell_output::ShellTails,
@@ -286,6 +289,12 @@ impl Cache {
                 .append(&(thread, run, job_uid), offset, &chunk),
             UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
                 self.runs.insert(run.id.to_string(), run);
+            }
+            UiEvent::Execution(ExecutionEvent::CacheMissChanged { run, notice, .. }) => {
+                match notice {
+                    Some(notice) => self.cache_notices.insert(run.to_string(), notice),
+                    None => self.cache_notices.remove(run.as_str()),
+                };
             }
             UiEvent::Execution(ExecutionEvent::ToolStarted { tool }) => {
                 self.composing
@@ -672,6 +681,41 @@ mod tests {
             .iter()
             .map(|m| (m.run.to_string(), m.index.get()))
             .collect()
+    }
+
+    // Given: a run's cache notice
+    // When: another notice replaces it, then a clearing event arrives
+    // Then: the cache holds the latest one per run, and none after the clear
+    #[test]
+    fn a_cache_notice_is_the_latest_per_run_and_cleared_by_its_own_event() {
+        use workbench_protocol::namespaces::execution::{
+            CacheMissComponentView, CacheMissNoticeView, CacheMissReasonView,
+        };
+        let mut cache = Cache::default();
+        cache.at(EventCursor {
+            core_epoch: InstanceEpoch(1),
+            sequence: Sequence(0),
+        });
+        let notice = |request: &str| CacheMissNoticeView {
+            request_id: request.into(),
+            reason: CacheMissReasonView::UnexplainedInputChange,
+            components: vec![CacheMissComponentView::System],
+        };
+        let change = |notice| {
+            UiEvent::Execution(ExecutionEvent::CacheMissChanged {
+                thread: ThreadId::new("thr").unwrap(),
+                run: RunId::new("run-a").unwrap(),
+                notice,
+            })
+        };
+        deliver(&mut cache, 1, change(Some(notice("first"))));
+        deliver(&mut cache, 2, change(Some(notice("second"))));
+        assert_eq!(cache.cache_notices["run-a"].request_id, "second");
+        assert_eq!(cache.cache_notices.len(), 1);
+        deliver(&mut cache, 3, change(None));
+        assert!(cache.cache_notices.is_empty());
+        deliver(&mut cache, 4, change(Some(notice("third"))));
+        assert_eq!(cache.cache_notices.len(), 1);
     }
 
     // Given: a thread's history, and no tab that wants run-b

@@ -675,22 +675,24 @@ impl ExecutionFeature {
                     .runs
                     .get(id.as_str())
                     .and_then(|run| run.context);
-                let idle_due = ctx
-                    .cache()
-                    .runs
-                    .get(id.as_str())
-                    .and_then(|run| run.idle_compact_due_at);
                 let usage = diagnostics.and_then(|diagnostics| diagnostics.run_usage(thread, id));
                 let wall = diagnostics.and_then(|diagnostics| diagnostics.run_wall(thread, id));
                 let (action, in_view) = card::run_card(
                     ui,
                     run,
                     card::shown(run, ctx.cache()),
-                    usage,
-                    wall,
-                    now,
-                    context,
-                    idle_due,
+                    card::CardMetrics {
+                        usage,
+                        wall,
+                        now,
+                        context,
+                        notice: ctx.cache().cache_notices.get(id.as_str()),
+                        idle_compact_due_at: ctx
+                            .cache()
+                            .runs
+                            .get(id.as_str())
+                            .and_then(|run| run.idle_compact_due_at),
+                    },
                 );
                 if in_view {
                     visible.insert(id.clone());
@@ -875,6 +877,7 @@ impl Feature for ExecutionFeature {
             ExecutionEvent::ShellJobChanged { .. } | ExecutionEvent::ShellJobOutput { .. } => None,
             ExecutionEvent::ToolStarted { .. } | ExecutionEvent::ToolFinished { .. } => None,
             ExecutionEvent::BtwChanged { .. } => None,
+            ExecutionEvent::CacheMissChanged { .. } => None,
             ExecutionEvent::RunChanged { run } => Some(&run.thread),
             ExecutionEvent::ThreadExecutionChanged { thread, .. } => Some(thread),
             ExecutionEvent::ConversationPlanChanged { thread, .. } => Some(thread),
@@ -885,6 +888,7 @@ impl Feature for ExecutionFeature {
                 ExecutionEvent::ShellJobChanged { .. } | ExecutionEvent::ShellJobOutput { .. } => {}
                 ExecutionEvent::ToolStarted { .. } | ExecutionEvent::ToolFinished { .. } => (),
                 ExecutionEvent::BtwChanged { .. } => {}
+                ExecutionEvent::CacheMissChanged { .. } => {}
                 ExecutionEvent::RunChanged { run } => {
                     self.runs_stale = true;
                     // The ledger and goal shown belong to the thread's current root:

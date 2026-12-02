@@ -510,6 +510,7 @@ async fn waiting_question_pause_summary_and_reported_terminal_do_not_gain_nudges
                         run_id: Some(lane.root_run_id.to_string()),
                         reasoning_effort: None,
                         purpose: None,
+                        cache_input: None,
                     }));
             }
             _ => {}

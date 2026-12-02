@@ -21,6 +21,8 @@ use serde_json::json;
 use super::edit::required_str;
 use crate::executor::ToolExecutionContext;
 use crate::file_observation::{FileAccess, FileAccessObserver, report};
+use crate::file_scope::FileScope;
+use crate::patch_fs::PinnedPatchFs;
 use crate::post_edit::{PostEditHook, PostEditInput, WarningPlacement, apply_post_edit_many};
 use crate::tool::BuiltinTool;
 use crate::{Permissions, Tool, ToolError, ToolExecutionMode, ToolResult};
@@ -121,7 +123,7 @@ impl Tool for ApplyPatch {
     /// # Errors
     /// [`ToolError::InvalidArgs`] when `input` is not a string.
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
-        self.run(args, None).await
+        self.run(args, &FileScope::Unrestricted, None).await
     }
 
     async fn execute_with_context(
@@ -129,7 +131,8 @@ impl Tool for ApplyPatch {
         ctx: &ToolExecutionContext,
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
-        self.run(args, ctx.file_access_observer.as_deref()).await
+        self.run(args, &ctx.file_scope, ctx.file_access_observer.as_deref())
+            .await
     }
 }
 
@@ -137,6 +140,7 @@ impl ApplyPatch {
     async fn run(
         &self,
         args: serde_json::Value,
+        scope: &FileScope,
         observer: Option<&dyn FileAccessObserver>,
     ) -> Result<ToolResult, ToolError> {
         let patch = required_str(&args, "input")?;
@@ -156,10 +160,21 @@ impl ApplyPatch {
                 return Ok(failure(format!("{VERIFICATION_FAILED}{error}"), class));
             }
         };
-        let plan = match apply_patch::plan(patch, root.as_deref()) {
+        // Under a file boundary every request of the patch is made through the
+        // call's regions; without one the engine uses the paths as given.
+        let planned = match scope.patch_binding() {
+            Some((regions, approved)) => apply_patch::plan_with(
+                patch,
+                root.as_deref(),
+                Box::new(PinnedPatchFs::new(regions.clone(), approved)),
+            ),
+            None => apply_patch::plan(patch, root.as_deref()),
+        };
+        let plan = match planned {
             Ok(plan) => plan,
             Err(error) => return Ok(failure(plan_failure_message(&error), error.class())),
         };
+        crate::file_scope::before_commit();
         let applied = match plan.commit() {
             Ok(applied) => applied,
             Err(error) => {

@@ -516,3 +516,184 @@ fn read_text_of(mut file: File) -> String {
     file.read_to_string(&mut text).unwrap();
     text
 }
+
+// Given: an entry below directories that do not exist yet
+// When: its parent is opened with creation
+// Then: the directories are made one by one below the region root, and the entry is not
+#[test]
+fn missing_parents_are_created_below_the_region_root() {
+    let layout = layout();
+    let regions = [region(&layout.workspace, PathAccess::ReadWrite)];
+    let selection = select(&regions, &layout.workspace.join("a/b/new.txt"));
+
+    let entry = selection
+        .open_entry_creating_parents_observed(&mut |_| {})
+        .unwrap();
+
+    assert_eq!(entry.name(), "new.txt");
+    assert!(layout.workspace.join("a/b").is_dir());
+    assert!(!layout.workspace.join("a/b/new.txt").exists());
+    let permissions = std::fs::Permissions::from_mode(0o600);
+    create_child_file(entry.parent(), entry.name(), &permissions).unwrap();
+    assert!(layout.workspace.join("a/b/new.txt").exists());
+}
+
+// Given: a parent that has to be created
+// When: a link is put in its place before the walk opens it, or the name is a link already
+// Then: the link is not followed, nothing is made through it, and the refusal is a changed path
+#[test]
+fn creating_parents_never_goes_through_a_link() {
+    let layout = layout();
+    let regions = [region(&layout.workspace, PathAccess::ReadWrite)];
+    let selection = select(&regions, &layout.workspace.join("a/b/new.txt"));
+    let outside_dir = layout.outside.join("dir");
+    let appearing = layout.workspace.join("a");
+    let mut done = false;
+
+    let error = selection
+        .open_entry_creating_parents_observed(&mut |reached| {
+            if !done && reached == layout.workspace {
+                done = true;
+                symlink(&outside_dir, &appearing).unwrap();
+            }
+        })
+        .unwrap_err();
+
+    assert!(is_path_changed(&error), "{error}");
+    assert!(!outside_dir.join("b").exists());
+
+    let error = selection
+        .open_entry_creating_parents_observed(&mut |_| {})
+        .unwrap_err();
+    assert!(is_path_changed(&error), "{error}");
+    assert!(!outside_dir.join("b").exists());
+}
+
+// Given: a selection whose root is a directory that does not exist
+// When: parents are to be created
+// Then: the root and what is above it are not created
+#[test]
+fn creation_does_not_make_the_region_root_or_its_ancestors() {
+    let layout = layout();
+    let missing = layout.workspace.join("absent-root");
+    let regions = ResolvedRegions::single(&missing, PathAccess::ReadWrite);
+    let selection = regions.select(&missing.join("sub/new.txt")).unwrap();
+
+    let error = selection
+        .open_entry_creating_parents_observed(&mut |_| {})
+        .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(!missing.exists());
+}
+
+// Given: a permission the file system denies, and a path that changed since the check
+// When: each fails
+// Then: only the second is reported as a changed path
+#[test]
+fn a_denied_permission_is_not_a_changed_path() {
+    let layout = layout();
+    let regions = [region(&layout.workspace, PathAccess::ReadWrite)];
+    let file = layout.workspace.join("dir/file.txt");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+    let selection = select(&regions, &file);
+
+    let denied = selection.open();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let changed = selection.open_observed(&mut swap_for_link(
+        &layout.workspace.join("dir"),
+        &layout.outside.join("dir"),
+    ));
+
+    if let Err(error) = denied {
+        assert!(!is_path_changed(&error), "{error}");
+    }
+    assert!(is_path_changed(&changed.unwrap_err()));
+}
+
+// Given: a directory entry of each kind
+// When: it is looked at below its parent
+// Then: the kind, the whole mode and the size are reported without following a link or reading
+#[test]
+fn an_entry_is_described_without_following_or_reading_it() {
+    let layout = layout();
+    let parent = rustix::fs::open(&layout.workspace, DIRECTORY, Mode::empty()).unwrap();
+    symlink(
+        layout.outside.join("dir/file.txt"),
+        layout.workspace.join("link"),
+    )
+    .unwrap();
+    let file = layout.workspace.join("dir/file.txt");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let dir = open_child_directory(&parent, OsStr::new("dir")).unwrap();
+
+    let stat = stat_child(&dir, OsStr::new("file.txt")).unwrap();
+    let link = stat_child(&parent, OsStr::new("link")).unwrap();
+    let directory = stat_child(&parent, OsStr::new("dir")).unwrap();
+    let absent = stat_child(&parent, OsStr::new("absent")).unwrap_err();
+
+    assert_eq!(stat.kind, ChildKind::File);
+    assert_eq!(stat.mode & 0o7777, 0o000);
+    assert_eq!(stat.size, "inside".len() as u64);
+    assert_eq!(link.kind, ChildKind::Symlink);
+    assert_eq!(
+        read_child_link(&parent, OsStr::new("link")).unwrap(),
+        layout.outside.join("dir/file.txt")
+    );
+    assert_eq!(directory.kind, ChildKind::Directory);
+    assert_eq!(absent.kind(), io::ErrorKind::NotFound);
+}
+
+// Given: a directory
+// When: a temporary file is made in it and renamed over a link and over a file
+// Then: the names are unique and exclusive, the link itself is replaced, and its target is untouched
+#[test]
+fn a_temporary_file_replaces_the_name_and_never_follows_it() {
+    use std::io::Write as _;
+    let layout = layout();
+    let parent = rustix::fs::open(&layout.workspace, DIRECTORY, Mode::empty()).unwrap();
+    symlink(
+        layout.outside.join("dir/file.txt"),
+        layout.workspace.join("link"),
+    )
+    .unwrap();
+
+    let (mut first, first_name) = create_temp_file(&parent).unwrap();
+    let (_second, second_name) = create_temp_file(&parent).unwrap();
+    first.write_all(b"replacement").unwrap();
+    rename_child(&parent, &first_name, OsStr::new("link")).unwrap();
+
+    assert_ne!(first_name, second_name);
+    assert_eq!(
+        std::fs::read_to_string(layout.workspace.join("link")).unwrap(),
+        "replacement"
+    );
+    assert!(
+        !std::fs::symlink_metadata(layout.workspace.join("link"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(layout.outside.join("dir/file.txt")).unwrap(),
+        SECRET
+    );
+    remove_child_file(&parent, &second_name).unwrap();
+}
+
+// Given: a location that is exactly a region root, and one below it
+// When: they are selected as entries
+// Then: the root has a parent to be an entry of and keeps the region's access
+#[test]
+fn a_region_root_is_selected_as_an_entry_from_above() {
+    let layout = layout();
+    let regions = ResolvedRegions::resolve(&[region(&layout.workspace, PathAccess::ReadWrite)]);
+
+    let root = regions.select_entry(&layout.workspace).unwrap();
+    let below = regions.select_entry(&layout.workspace.join("dir")).unwrap();
+
+    assert_eq!(root.access(), Some(PathAccess::ReadWrite));
+    let held = root.open_entry().unwrap();
+    assert_eq!(held.name(), "workspace");
+    assert_eq!(below.access(), Some(PathAccess::ReadWrite));
+    assert_eq!(below.open_entry().unwrap().name(), "dir");
+}

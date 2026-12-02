@@ -3,6 +3,11 @@
 pub mod artifact;
 pub use artifact::{ArtifactPresentation, PresentedArtifact};
 pub mod bus;
+pub mod cache_diagnosis;
+pub use cache_diagnosis::{
+    CacheBoundary, CacheIncomparableReason, CacheInputComponent, CacheInputDiagnosis,
+    CacheInputOutcome, CacheMissDiagnosis, CacheMissNotice, CacheMissReason,
+};
 mod persistence;
 pub use persistence::{PersistenceNotifications, PersistenceObserver, PersistenceStage};
 mod message_parts;

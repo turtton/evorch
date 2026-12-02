@@ -432,9 +432,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // usage read.
 // Version 13 replaced the composing preview text with a structured preview (`ComposingChanged::preview`),
 // which a version 12 client cannot decode, so a version 12 client is refused here too.
+// Version 14 added the run's prompt-cache notice event, which a version 13 client cannot decode, so
+// a version 13 client is refused here as well.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(14));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(15));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -449,6 +451,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(10),
         ProtocolVersion(11),
         ProtocolVersion(12),
+        ProtocolVersion(13),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
@@ -622,4 +625,54 @@ fn a_close_preview_is_bounded_like_every_other_reply() {
         .validate()
         .is_err()
     );
+}
+
+// The cache notice carries ids and fixed vocabulary only: it round-trips through the wire form
+// and a notice that names more components than exist is refused.
+#[test]
+fn the_cache_notice_event_round_trips_with_fixed_vocabulary_only() {
+    use workbench_protocol::ids::{RunId, ThreadId};
+    use workbench_protocol::namespaces::execution::{
+        CacheMissComponentView, CacheMissNoticeView, CacheMissReasonView, ExecutionEvent,
+    };
+    let notice = CacheMissNoticeView {
+        request_id: "req-1".into(),
+        reason: CacheMissReasonView::UnexplainedInputChange,
+        components: vec![
+            CacheMissComponentView::Tools,
+            CacheMissComponentView::History,
+        ],
+    };
+    let event = ExecutionEvent::CacheMissChanged {
+        thread: ThreadId::new("thread").unwrap(),
+        run: RunId::new("run").unwrap(),
+        notice: Some(notice.clone()),
+    };
+    event.validate().unwrap();
+    let text = serde_json::to_string(&event).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ExecutionEvent>(&text).unwrap(),
+        event
+    );
+    assert!(text.contains("unexplained_input_change") && text.contains("\"tools\""));
+    let cleared = ExecutionEvent::CacheMissChanged {
+        thread: ThreadId::new("thread").unwrap(),
+        run: RunId::new("run").unwrap(),
+        notice: None,
+    };
+    let text = serde_json::to_string(&cleared).unwrap();
+    assert!(!text.contains("notice"));
+    assert_eq!(
+        serde_json::from_str::<ExecutionEvent>(&text).unwrap(),
+        cleared
+    );
+    let too_many = ExecutionEvent::CacheMissChanged {
+        thread: ThreadId::new("thread").unwrap(),
+        run: RunId::new("run").unwrap(),
+        notice: Some(CacheMissNoticeView {
+            components: vec![CacheMissComponentView::System; 6],
+            ..notice
+        }),
+    };
+    assert!(too_many.validate().is_err());
 }

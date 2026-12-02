@@ -294,6 +294,11 @@ pub(crate) struct Shared {
     #[cfg(any(test, feature = "recovery-test-support"))]
     restart_builtin_catalog_fixture: OnceLock<Vec<providers::ToolSpec>>,
     recovery_message_ids_safe: AtomicBool,
+    /// Identity of this runtime instance (one process). A saved cache observation written under
+    /// another identity proves the run was restored by a different process.
+    pub(crate) boot_id: String,
+    /// Runs whose planned-handoff tool evidence was consumed in this process.
+    pub(crate) handoff_tool_runs: Mutex<std::collections::BTreeSet<RunId>>,
     #[cfg(feature = "recovery-test-support")]
     recovery_probe: OnceLock<recovery_activation::RecoveryActivationProbe>,
     #[cfg(feature = "recovery-test-support")]
@@ -967,6 +972,8 @@ impl AgentRuntime {
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
+                boot_id: crate::cache_boot::new_boot_id(),
+                handoff_tool_runs: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
@@ -1423,6 +1430,8 @@ impl AgentRuntime {
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
+                boot_id: crate::cache_boot::new_boot_id(),
+                handoff_tool_runs: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
@@ -2506,6 +2515,7 @@ impl AgentRuntime {
                         category: task.config.category.clone(),
                         review_basis: task.config.review_basis.clone(),
                         purpose: event_bus::RequestPurpose::Agent,
+                        cache_observation: None,
                     };
                     let mut cancellation = channels.cancel_rx.clone();
                     let admission = crate::panic_capture::catch_panic(async {

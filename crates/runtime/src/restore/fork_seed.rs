@@ -103,6 +103,7 @@ impl RestoredState {
         }
         // A fork runs under a new run ID: its first snapshot is revision 1.
         restored.snapshot_revision = super::revision::SnapshotRevision::fresh();
+        restored.cache_observation = None;
         restored.allowed_directories.rewrite_pending = true;
         restored.allowed_instructions.forget_history();
         restored.project_rule_injections.forget_history();

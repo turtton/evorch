@@ -109,6 +109,29 @@ Differences in applying a patch:
   or non-UTF-8 existing files are planning errors rather than permitting an
   inexact content delta. The executor-specific upstream `exact` flag has no
   local counterpart.
+- D6. Planning and commit make every file system request through the narrow
+  `PatchFs` trait (`probe`, `read_file`, `create_parent_dirs`, `write_file`,
+  `remove_file`, plus `within_allowed_area`); `plan` uses `StdFs`, which acts on
+  the paths as given, and `plan_with` takes any other implementation. The
+  planner follows links itself, one name at a time, instead of canonicalizing:
+  a path that follows a link inside the implementation's allowed area and
+  afterwards a link outside it is refused with
+  `ApplyPatchError::LinkChain`, judged per resolved path and before anything is
+  read through the second link. `StdFs` allows every location, so `plan` never
+  raises it. The crate depends on no sandbox or tool code.
+- D7. `PatchFs::confirms(input, role, location)` lets a caller that fixed the
+  targets of each path of the patch before planning (the entry that is
+  unlinked or replaced, and the file the contents are read from and written
+  to) check where the planner arrived. It is asked right after a path is
+  resolved, per path and role, and before the planner reads a file, reuses
+  contents it already holds for the location, or plans a write or a removal,
+  including of a file that does not exist yet; a no is
+  `ApplyPatchError::TargetChanged` from planning, so nothing was created,
+  written or removed. A link this patch removed makes the file written at its
+  entry an `Entry` of the path. Later reads, writes and removals of the
+  location belong to the target of the last yes. `StdFs` answers yes, so `plan`
+  never raises it. A path that leads through a link another hunk of the same
+  patch removed is refused when its file differs from the one fixed for it.
 
 The matching implementation follows the pinned code, including EOF searches
 restricted to the final position. Upstream's comment describes an earlier-line

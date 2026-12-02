@@ -1634,6 +1634,10 @@ pub enum ProviderEvent {
         /// ペイロードでは `None`。
         #[serde(default)]
         purpose: Option<RequestPurpose>,
+        /// Agent 要求だけ: 直前に送信を開始した Agent attempt との入力比較。
+        /// 観測 handle を持たない要求と旧形式ペイロードでは `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_input: Option<crate::cache_diagnosis::CacheInputDiagnosis>,
     },
     /// ストリーミング attempt で最初の user-visible delta を観測した (TTFT)。
     ///
@@ -1747,6 +1751,12 @@ pub enum ProviderEvent {
         /// 観測相関用の実行 ID。
         #[serde(default)]
         run_id: Option<String>,
+        /// 呼び出しの目的。新しい診断は Agent 要求だけに付く。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        purpose: Option<RequestPurpose>,
+        /// 送信時の入力診断と実測 retention を合わせた最終診断。Agent 要求だけ。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnosis: Option<crate::cache_diagnosis::CacheMissDiagnosis>,
     },
     /// リクエスト attempt が失敗して終了した。
     ///
@@ -3086,6 +3096,7 @@ mod tests {
                     run_id: None,
                     reasoning_effort: None,
                     purpose: None,
+                    cache_input: None,
                 },
             ),
             (
@@ -3526,6 +3537,7 @@ mod tests {
                 run_id: None,
                 reasoning_effort: None,
                 purpose: None,
+                cache_input: None,
             })
         );
     }

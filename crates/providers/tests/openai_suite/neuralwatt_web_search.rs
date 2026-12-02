@@ -59,6 +59,7 @@ fn request(usage: Option<Arc<Mutex<Vec<Usage>>>>) -> HostedWebSearchRequest {
             turn: None,
             run_id: "search-run".into(),
             purpose: event_bus::RequestPurpose::WebSearch,
+            cache_observation: None,
         }),
         usage_sink: usage.map(|calls| {
             Arc::new(move |usage| calls.lock().unwrap().push(usage))

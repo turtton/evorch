@@ -346,6 +346,7 @@ async fn fallback_emits_from_to_on_streaming_and_nonstreaming_paths() {
             model_system_destination: None,
             review_basis: None,
             btw: None,
+            cache_observation: None,
             attempts: None,
             turn: Some(providers::RequestTurnContext {
                 origin: Some("human".into()),
@@ -479,6 +480,7 @@ async fn explicit_preference_never_falls_back_on_timeout() {
             speed: Default::default(),
         }),
         purpose: Default::default(),
+        cache_observation: None,
     };
     // When
     let result = model.complete(&invocation, Role::Worker, &[], &[]).await;
@@ -512,6 +514,7 @@ async fn explicit_preference_never_falls_back_on_http_400() {
             speed: Default::default(),
         }),
         purpose: Default::default(),
+        cache_observation: None,
     };
     let result = model.complete(&invocation, Role::Worker, &[], &[]).await;
     assert!(result.is_err());
