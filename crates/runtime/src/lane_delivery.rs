@@ -97,9 +97,12 @@ fn suppressed_nack(episode: &storage::lane_delivery::LaneRecoveryEpisode) -> Lan
         LaneDeliveryNack::RestoreFailed
     }
 }
-const WAKE_FAILURE_DETAIL_CHARS: usize = 200;
+/// The saved log target of a failed delivery wake (`evorch-core`'s `saved_targets` keeps it).
+/// Its lines carry only ids and fixed names, never the loader's free text.
+pub const WAKE_FAILURE_LOG_TARGET: &str = "runtime::lane_delivery::wake_failure";
 /// The typed NACK of a failed wake. The loader's own failure is logged here, before the
-/// NACK discards it: run, failure kind and a bounded detail, never history or tool input.
+/// NACK discards it: the run, the NACK and the failure's fixed kind. The failure's message
+/// is not logged (it can carry paths or saved content); the kind names the original cause.
 pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack {
     use crate::{RunRestoreFailure, RuntimeError};
     let (nack, run, cause) = match error {
@@ -113,29 +116,25 @@ pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack
         } => (
             LaneDeliveryNack::ChatResumeRequired,
             run_id.as_str(),
-            Some((**cause).clone()),
+            Some(cause.kind()),
         ),
         RuntimeError::RunRestoreFailed { run_id, reason } => (
             LaneDeliveryNack::RestoreFailed,
             run_id.as_str(),
-            Some(reason.clone()),
+            Some(reason.kind()),
         ),
         _ => (LaneDeliveryNack::RestoreFailed, "", None),
     };
-    let (kind, detail) = cause.map_or_else(
-        || ("runtime_error", error.to_string()),
-        |cause| (cause.kind(), cause.to_string()),
-    );
-    let detail: String = detail
+    let run: String = run
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(WAKE_FAILURE_DETAIL_CHARS)
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
         .collect();
     tracing::warn!(
-        run_id = run,
+        target: WAKE_FAILURE_LOG_TARGET,
+        run_id = %run,
         nack = ?nack,
-        reason_kind = kind,
-        detail = %detail,
+        reason_kind = cause.unwrap_or("runtime_error"),
         "lane delivery wake failed"
     );
     nack
@@ -1103,25 +1102,27 @@ impl AgentRuntime {
                 };
                 let restored = self.restore_for_delivery(host, thread, &current);
                 if let Some(kind) = restored.err().and_then(failure_kind) {
-                    *recovery_failure = prepared.or_else(|| {
-                        // Only a classified failure of a source without a prepared episode
-                        // is recorded, and only now: ordinary PR and nudge failures are not
-                        // attempts. The report fence is what was observed before the wake.
-                        (kind == LaneRecoveryFailureKind::ChatResumeRequired)
-                            .then(|| {
-                                store.handle.prepare_lane_destination_recovery(
+                    // Only a classified failure of a source without a prepared episode
+                    // is recorded, and only now: ordinary PR and nudge failures are not
+                    // attempts. The report fence is what was observed before the wake. A
+                    // storage failure is reported as one, not taken for a recorded suppression.
+                    *recovery_failure = match prepared {
+                        Some(prepared) => Some(prepared),
+                        None if kind == LaneRecoveryFailureKind::ChatResumeRequired => {
+                            let mut attempt = store
+                                .handle
+                                .prepare_lane_destination_recovery(
                                     thread.to_owned(),
                                     claim.destination_epoch(),
                                     current.owner(),
                                     claim.token().to_owned(),
                                 )
-                            })
-                            .and_then(Result::ok)
-                            .map(|mut attempt| {
-                                attempt.report_target = observed_report;
-                                attempt
-                            })
-                    });
+                                .map_err(|_| LaneDeliveryNack::StorageFailed)?;
+                            attempt.report_target = observed_report;
+                            Some(attempt)
+                        }
+                        None => None,
+                    };
                 } else if restored.is_ok() {
                     admission_recovery = prepared;
                 }

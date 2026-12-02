@@ -36,7 +36,10 @@ impl Database {
     ///
     /// * a `retry_pending` component whose expected member it is (a restart that
     ///   captured it, whether or not a claim exists yet),
-    /// * a claim that is not released,
+    /// * a claim of the run's current intent incarnation, matched as
+    ///   `prepare_recovery_continue` does: a prepared claim by its old incarnation, an
+    ///   activated one by its new incarnation (an activated claim is kept as evidence after
+    ///   a later incarnation began, and then owns nothing),
     /// * a committed, non-superseded manifest outside any restart whose resumable
     ///   member matches the run's current intent incarnation and revision.
     ///
@@ -49,7 +52,10 @@ impl Database {
                  WHERE m.run_id=?1 AND c.disposition='retry_pending') \
              OR EXISTS(SELECT 1 FROM recovery_claim_members cm \
                  JOIN recovery_claims c USING(claim_id) \
-                 WHERE cm.run_id=?1 AND c.state!='released') \
+                 JOIN resume_intents ci ON ci.run_id=cm.run_id \
+                 WHERE cm.run_id=?1 \
+                 AND ((c.state='prepared' AND cm.old_incarnation=ci.incarnation) \
+                   OR (c.state='activated' AND cm.new_incarnation=ci.incarnation))) \
              OR EXISTS(SELECT 1 FROM recovery_members rm \
                  JOIN recovery_manifests g USING(manifest_id) \
                  JOIN resume_intents i ON i.run_id=rm.run_id \

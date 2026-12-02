@@ -62,9 +62,20 @@ fn a_manifest_outside_any_restart_owns_only_its_current_resumable_members() {
 }
 
 #[test]
-fn an_unreleased_claim_owns_its_members_and_a_released_one_does_not() {
+fn a_claim_owns_its_member_only_while_it_matches_the_current_incarnation() {
     let db = Database::open_in_memory().unwrap();
-    for (claim, state, run) in [("c1", "prepared", "p"), ("c2", "released", "r")] {
+    // (claim, state, old incarnation, new incarnation, run): the run's intent is `old`.
+    let cases = [
+        ("prepared-current", "prepared", "old", "new", true),
+        ("prepared-stale", "prepared", "older", "new", false),
+        // The activation produced this very incarnation, so it is the live claim.
+        ("activated-current", "activated", "older", "old", true),
+        // A later incarnation began: the activated claim is only evidence now.
+        ("activated-past", "activated", "old", "newer", false),
+        ("released", "released", "old", "new", false),
+    ];
+    for (claim, state, old, new, _) in cases {
+        seed(&db, claim);
         db.conn
             .execute(
                 "INSERT INTO recovery_manifests VALUES(?1,2,1,0,1,0,'[]')",
@@ -79,11 +90,13 @@ fn an_unreleased_claim_owns_its_members_and_a_released_one_does_not() {
             .unwrap();
         db.conn
             .execute(
-                "INSERT INTO recovery_claim_members VALUES(?1,?2,'old',0,'new')",
-                params![claim, run],
+                "INSERT INTO recovery_claim_members VALUES(?1,?1,?2,0,?3)",
+                params![claim, old, new],
             )
             .unwrap();
     }
-    assert!(owns(&db, "p"));
-    assert!(!owns(&db, "r"));
+    for (claim, _, _, _, owned) in cases {
+        assert_eq!(owns(&db, claim), owned, "{claim}");
+    }
+    assert!(!owns(&db, "no-intent-at-all"));
 }

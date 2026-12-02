@@ -306,7 +306,8 @@ async fn a_saved_wait_is_nacked_once_with_the_chat_resume_guidance_and_the_origi
             assert!(
                 failures[0].contains(s.lane.root_run_id.to_string().as_str())
                     && failures[0].contains("corrupt_context")
-                    && failures[0].contains("context range"),
+                    && failures[0].contains(super::super::WAKE_FAILURE_LOG_TARGET)
+                    && !failures[0].contains("context range"),
                 "{failures:?}"
             );
             // Nothing was aborted, replayed or sent: the saved wait is exactly as saved.
@@ -855,7 +856,10 @@ async fn a_non_lane_root_keeps_three_attempts_and_the_suppression_event_and_logs
             let failures = logs.wake_failures();
             assert_eq!(failures.len(), 3, "{failures:?}");
             assert!(
-                failures.iter().all(|l| l.contains("RestoreFailed") && l.contains("context range")),
+                failures.iter().all(|l| l.contains("RestoreFailed")
+                    && l.contains("corrupt_context")
+                    && l.contains(super::super::WAKE_FAILURE_LOG_TARGET)
+                    && !l.contains("context range")),
                 "{failures:?}"
             );
             let restored = f
@@ -946,6 +950,32 @@ async fn the_monitor_still_sees_a_stalled_lane_after_the_chat_resume_report() {
                     .unwrap(),
                 guard
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_past_activated_claim_of_another_incarnation_does_not_hide_the_saved_wait() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let s = Scenario::new().await;
+            let run = s.lane.root_run_id.to_string();
+            // An earlier activation left its claim as evidence; the run has since begun
+            // another incarnation, which no claim names.
+            s.f.sql(&format!(
+                "INSERT INTO recovery_manifests VALUES('past',2,1,0,1,0,'[]'); INSERT INTO recovery_claims(claim_id,manifest_id,state) VALUES('past-claim','past','activated'); INSERT INTO recovery_claim_members VALUES('past-claim','{run}','earlier-old',0,'earlier-new');"
+            ));
+            let db = storage::Database::open(&s.f.config).unwrap();
+            assert!(!db.recovery_graph_owns_run(&run).unwrap());
+            assert_eq!(
+                s.drive().await,
+                LaneDeliveryOutcome::Nacked(LaneDeliveryNack::ChatResumeRequired)
+            );
+            let episode = s.episode().unwrap();
+            assert_eq!(episode.attempts, 1);
+            assert_eq!(episode.state, LaneRecoveryState::Suppressed);
+            assert_eq!(s.chat_resume_reports().len(), 1);
+            assert_eq!(s.record(), s.saved);
         })
         .await;
 }
