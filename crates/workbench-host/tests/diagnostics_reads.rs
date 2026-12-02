@@ -547,9 +547,9 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     let run = w.read(|| ask_run_usage(&w, "r", "root-2")).data.unwrap();
     assert_eq!(
         run.latest,
-        with_tokens(timing(Some(333), Some(840)), 100, 60)
+        with_tokens(timing(Some(463), Some(840)), 100, 60)
     );
-    assert_eq!(run.average, timing(Some(500), Some(1_200)));
+    assert_eq!(run.average, timing(Some(463), Some(1_200)));
     let read_thread = |id| w.read(|| ask_thread_usage(&w, id, "t")).data.unwrap();
     let thread = read_thread("before-child");
     let root = thread.current_root_latest.unwrap();
@@ -568,7 +568,7 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     assert_eq!(with_past.current_root_latest.as_ref(), Some(&root));
     assert_eq!(
         with_past.conversation_average,
-        timing(Some(600), Some(1_200))
+        timing(Some(463), Some(1_200))
     );
 
     write(vec![UsageRequestRecord {
@@ -585,7 +585,7 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     );
     assert_eq!(
         unreported.conversation_average,
-        timing(Some(600), Some(900))
+        timing(Some(463), Some(900))
     );
 
     write(vec![request("zero-duration", "root-2", 8, 0, None)]);
@@ -597,6 +597,32 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     assert_eq!(
         zero_duration.conversation_average,
         unreported.conversation_average
+    );
+
+    // A long TTFT does not slow the generation speed: 100 tokens in the 1 s after a 4 s TTFT.
+    write(vec![request("slow-start", "root-2", 9, 5_000, Some(4_000))]);
+    let slow_start = read_thread("slow-start");
+    assert_eq!(
+        slow_start.current_root_latest.unwrap().latest,
+        with_tokens(timing(Some(1_000), Some(4_000)), 100, 0)
+    );
+    assert_eq!(
+        slow_start.conversation_average,
+        timing(Some(633), Some(1_675)),
+        "200 tokens over the 2.16 s + 1 s generation time of the two requests that have both"
+    );
+
+    // A request that ends with its first output has no generation time to divide by.
+    write(vec![request("ends-at-ttft", "root-2", 10, 700, Some(700))]);
+    let ends_at_ttft = read_thread("ends-at-ttft");
+    assert_eq!(
+        ends_at_ttft.current_root_latest.unwrap().latest,
+        with_tokens(timing(None, Some(700)), 100, 0)
+    );
+    assert_eq!(
+        ends_at_ttft.conversation_average,
+        timing(Some(633), Some(1_480)),
+        "the rate ignores it, the TTFT average keeps it"
     );
 }
 

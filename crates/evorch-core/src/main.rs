@@ -234,7 +234,10 @@ async fn serve(
     }
     #[cfg(target_os = "linux")]
     if let Err(error) = host
-        .activate_cold_product(&CoreGraphRecovery::for_cold_product(instance.clone()))
+        .activate_cold_product(&CoreGraphRecovery::for_cold_product(
+            instance.clone(),
+            teardown.clone(),
+        ))
         .await
     {
         #[cfg(target_os = "linux")]

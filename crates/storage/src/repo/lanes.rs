@@ -1065,7 +1065,11 @@ fn preview(objective: &str) -> String {
     preview
 }
 
-fn item(conn: &Connection, lane: LaneRecord) -> Result<LaneListItem, StorageError> {
+fn item(
+    conn: &Connection,
+    lane: LaneRecord,
+    request_revision: u64,
+) -> Result<LaneListItem, StorageError> {
     let latest_report = latest_report(conn, &lane)?;
     Ok(LaneListItem {
         objective_preview: preview(&lane.brief.objective),
@@ -1075,6 +1079,7 @@ fn item(conn: &Connection, lane: LaneRecord) -> Result<LaneListItem, StorageErro
         policy: lane.policy,
         management_revision: lane.management_revision,
         brief_revision: lane.brief_revision,
+        request_revision,
         root_run_id: lane.root_run_id,
         generation: lane.generation,
         created_at_ns: lane.created_at_ns,
@@ -1128,19 +1133,19 @@ fn worst_cursor() -> String {
 /// stored lane that breaks them.
 fn fill_page(
     conn: &Connection,
-    rows: Vec<(i64, LaneRecord)>,
+    rows: Vec<(i64, LaneRecord, u64)>,
     limit: usize,
     snapshot_revision: u64,
 ) -> Result<(Vec<LaneListItem>, Option<i64>), StorageError> {
     let worst = worst_cursor();
     let mut items: Vec<LaneListItem> = Vec::new();
     let mut next = None;
-    for (position, lane) in rows {
+    for (position, lane, request_revision) in rows {
         if items.len() >= limit {
             next = Some(position);
             break;
         }
-        let entry = item(conn, lane)?;
+        let entry = item(conn, lane, request_revision)?;
         let mut candidate = items.clone();
         candidate.push(entry);
         let page = LaneListPage {
@@ -1208,6 +1213,7 @@ pub(crate) fn list(
                 COLUMNS
                     .split(", ")
                     .map(|column| format!("l.{column}"))
+                    .chain(["l.request_revision".to_owned()])
                     .collect::<Vec<_>>()
                     .join(", ")
             ))?;
@@ -1217,7 +1223,8 @@ pub(crate) fn list(
                     |row| {
                         let position: i64 = row.get(0)?;
                         let lane = record_at(row, 1)?;
-                        Ok((position, lane))
+                        let request_revision = row.get(1 + COLUMNS.split(", ").count())?;
+                        Ok((position, lane, request_revision))
                     },
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1253,17 +1260,28 @@ fn first_page(
 ) -> Result<LaneListPage, StorageError> {
     let as_of = ledger_revision(tx)?;
     let mut statement = tx.prepare(&format!(
-        "SELECT {COLUMNS} FROM lanes WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) \
+        "SELECT {COLUMNS}, request_revision FROM lanes WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) \
          AND {LIVE} ORDER BY last_activity_at_ns DESC, lane_id LIMIT ?3"
     ))?;
     let lanes = statement
-        .query_map(params![request.lead_thread_id, policy, fetch], from_row)?
+        .query_map(params![request.lead_thread_id, policy, fetch], |row| {
+            Ok((
+                from_row(row)?,
+                row.get::<_, u64>(COLUMNS.split(", ").count())?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let positioned = lanes
         .into_iter()
         .enumerate()
-        .map(|(index, lane)| (i64::try_from(index).unwrap_or(i64::MAX), lane))
+        .map(|(index, (lane, request_revision))| {
+            (
+                i64::try_from(index).unwrap_or(i64::MAX),
+                lane,
+                request_revision,
+            )
+        })
         .collect();
     let (items, next) = fill_page(tx, positioned, limit, as_of)?;
     let Some(next) = next else {
@@ -1369,7 +1387,7 @@ mod tests {
     #[test]
     fn a_single_entry_larger_than_a_page_is_an_error_never_returned_anyway() {
         let conn = crate::Database::open_in_memory().unwrap();
-        let rows = vec![(0, record(1, LANE_LIST_PAGE_MAX_BYTES + 1))];
+        let rows = vec![(0, record(1, LANE_LIST_PAGE_MAX_BYTES + 1), 0)];
         let error = fill_page(&conn.conn, rows, 20, 1).unwrap_err();
         assert!(matches!(
             error,
@@ -1382,7 +1400,9 @@ mod tests {
         let conn = crate::Database::open_in_memory().unwrap();
         // Three entries of about 6 KiB each: two fit under 16 KiB with the page's own
         // structure and cursor, the third does not.
-        let rows = (0..3).map(|n| (i64::from(n), record(n, 6_000))).collect();
+        let rows = (0..3)
+            .map(|n| (i64::from(n), record(n, 6_000), 0))
+            .collect();
         let (items, next) = fill_page(&conn.conn, rows, 20, 1).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(next, Some(2));

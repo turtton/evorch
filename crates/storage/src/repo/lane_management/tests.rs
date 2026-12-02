@@ -192,7 +192,13 @@ impl Fixture {
 fn rollback(step: u8) {
     let f = Fixture::new(LanePolicy::Attached);
     f.question();
-    f.notice(LaneNotificationKind::Ready { revision: None }, "lead");
+    f.notice(
+        LaneNotificationKind::Ready {
+            revision: None,
+            request_revision: 0,
+        },
+        "lead",
+    );
     f.control_state();
     let before = f.dump();
     let r = f.request("detach", 1, LaneManagementAction::Detach);
@@ -582,7 +588,10 @@ fn policy_restamps_important_notices_detach_keeps_only_accepted_answer() {
     let f = Fixture::new(LanePolicy::Attached);
     f.question();
     let kinds = vec![
-        LaneNotificationKind::Ready { revision: None },
+        LaneNotificationKind::Ready {
+            revision: None,
+            request_revision: 0,
+        },
         LaneNotificationKind::Failed {
             episode: "failure".into(),
             revision: None,
