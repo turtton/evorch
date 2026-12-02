@@ -685,6 +685,28 @@ async fn recover_case(
         .unwrap();
     }
     let committed = old.commit_restart_capture(&mut session).unwrap();
+    if codex_nullable {
+        // The snapshot the handoff will read holds exactly the raw arrays the previous build saved.
+        let member = committed
+            .expected
+            .iter()
+            .find(|member| member.run_id == run.to_string())
+            .unwrap();
+        let captured = storage::Database::open(&config)
+            .unwrap()
+            .restart_tool_snapshot("routed-wire", &member.run_id, &member.incarnation)
+            .unwrap()
+            .unwrap();
+        let (effective, builtins) = codex_nullable_optionals::recorded_snapshot();
+        assert_eq!(captured.effective, effective);
+        assert_eq!(captured.builtins, builtins);
+        assert!(
+            captured
+                .effective
+                .iter()
+                .all(|tool| { tool.get("codex_nullable_closed_v1").is_none() })
+        );
+    }
     if apply_patch_description {
         let member = committed
             .expected

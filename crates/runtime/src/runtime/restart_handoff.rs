@@ -1081,6 +1081,84 @@ mod tests {
         assert!(changed > 20, "{changed} tools change");
     }
 
+    // Given: the record the build before this change saved for a planned restart (its
+    // ProviderInput and ToolSnapshot, tests/recovery_activation_cache/predecessor-codex-nullable-record.json)
+    // When: this build reads it as the predecessor and compares it with its own catalog
+    // Then: its raw snapshot is the one its tools serialize to, the absent mark reads as the old
+    // wire, the stable context it hashed is the one this build hashes, and the catalog this
+    // build marks is a tools-only boundary while an unmarked one is none
+    #[test]
+    fn a_record_the_previous_build_saved_is_read_as_the_old_wire() {
+        use storage::recovery::restart::tools::{RestartToolsEvidence, ToolSnapshot};
+        let record: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/recovery_activation_cache/predecessor-codex-nullable-record.json"
+        ))
+        .unwrap();
+        let input: crate::quiesce::ProviderInput =
+            serde_json::from_value(record["provider_input"].clone()).unwrap();
+        let saved: ToolSnapshot = serde_json::from_value(record["snapshot"].clone()).unwrap();
+        assert!(
+            input
+                .request
+                .tools
+                .iter()
+                .all(|t| !t.codex_nullable_closed_v1)
+        );
+        assert!(
+            saved
+                .effective
+                .iter()
+                .all(|t| t.get("codex_nullable_closed_v1").is_none())
+        );
+        assert_eq!(
+            tool_snapshot(&input, &input.request.tools, "fixture-permissions").unwrap(),
+            saved,
+            "this build computes what the previous build saved"
+        );
+        let old_wire = predecessor_wire_snapshot(saved.clone(), &input).unwrap();
+
+        let mut current = crate::compiled_standard_tool_catalog();
+        current.extend(
+            crate::META_OPS
+                .iter()
+                .map(|name| crate::meta::tool_spec(name)),
+        );
+        let successor_tools = |marked: bool| -> Vec<ToolSpec> {
+            input
+                .request
+                .tools
+                .iter()
+                .map(|old| {
+                    let new = current.iter().find(|tool| tool.name == old.name).unwrap();
+                    let mut tool = old.clone();
+                    tool.codex_nullable_closed_v1 = marked && new.codex_nullable_closed_v1;
+                    tool
+                })
+                .collect()
+        };
+        let evidence = |marked: bool| {
+            let mut new_input = input.clone();
+            new_input.request.tools = successor_tools(marked);
+            let new =
+                wire_tool_snapshot(&new_input, &new_input.request.tools, "fixture-permissions")
+                    .unwrap();
+            RestartToolsEvidence::compare_with_old_wire(
+                "run-1".into(),
+                "incarnation".into(),
+                "old-build".into(),
+                "new-build".into(),
+                saved.clone(),
+                old_wire.clone(),
+                new,
+            )
+            .unwrap()
+        };
+        let boundary = evidence(true);
+        assert!(boundary.boundary);
+        assert_eq!(boundary.old.stable_context, boundary.new.stable_context);
+        assert!(!evidence(false).boundary);
+    }
+
     fn snapshot(
         tools: &[ToolSpec],
         builtin_names: &[&str],

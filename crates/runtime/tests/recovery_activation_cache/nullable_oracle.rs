@@ -218,6 +218,88 @@ fn nullable(property: Value) -> Value {
     Value::Object(wrapped)
 }
 
+/// What Responses Lite does not take in a schema: `uniqueItems`, `if`/`then`/`else` and `not`
+/// are removed wherever a schema stands; a `oneOf`/`anyOf` one of whose branches lost a `not`
+/// is removed whole, since the branch would otherwise be wider than what was written.
+/// Returns whether a `not` was removed anywhere below.
+fn lite_strip(schema: &Value) -> (Value, bool) {
+    let Value::Object(map) = schema else {
+        return (schema.clone(), false);
+    };
+    let mut lost_not = map.contains_key("not");
+    let mut out = Map::new();
+    for (key, value) in map {
+        if ["uniqueItems", "if", "then", "else", "not"].contains(&key.as_str()) {
+            continue;
+        }
+        let value = match (key.as_str(), value) {
+            ("properties", Value::Object(properties)) => Value::Object(
+                properties
+                    .iter()
+                    .map(|(name, property)| {
+                        let (stripped, lost) = lite_strip(property);
+                        lost_not |= lost;
+                        (name.clone(), stripped)
+                    })
+                    .collect(),
+            ),
+            ("items" | "additionalProperties", child @ Value::Object(_)) => {
+                let (stripped, lost) = lite_strip(child);
+                lost_not |= lost;
+                stripped
+            }
+            ("allOf", Value::Array(branches)) => Value::Array(
+                branches
+                    .iter()
+                    .map(|branch| {
+                        let (stripped, lost) = lite_strip(branch);
+                        lost_not |= lost;
+                        stripped
+                    })
+                    .collect(),
+            ),
+            ("anyOf" | "oneOf", Value::Array(branches)) => {
+                let stripped: Vec<(Value, bool)> = branches.iter().map(lite_strip).collect();
+                if stripped.iter().any(|(_, lost)| *lost) {
+                    lost_not = true;
+                    continue;
+                }
+                Value::Array(stripped.into_iter().map(|(branch, _)| branch).collect())
+            }
+            _ => value.clone(),
+        };
+        out.insert(key.clone(), value);
+    }
+    (Value::Object(out), lost_not)
+}
+
+/// The `additional_tools` item's `tools` as Responses Lite carries a catalog: one `functions`
+/// namespace with every function sorted by name. The parameters are the schema with Lite's
+/// removals; a marked tool then takes the strict-compatible form of what is left.
+pub(super) fn lite_namespace(tools: &[ToolSpec]) -> Value {
+    let mut sorted: Vec<&ToolSpec> = tools.iter().collect();
+    sorted.sort_by(|left, right| left.name.cmp(&right.name));
+    json!([{
+        "type": "namespace",
+        "name": "functions",
+        "description": "",
+        "tools": sorted.into_iter().map(|tool| {
+            let (stripped, _) = lite_strip(&tool.input_schema);
+            let parameters = if tool.codex_nullable_closed_v1 {
+                project(&stripped)
+            } else {
+                stripped
+            };
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": parameters,
+            })
+        }).collect::<Vec<_>>(),
+    }])
+}
+
 /// One tool definition as a request built before this change carried it, as the current
 /// build sends it. Only Codex function definitions (no `function` wrapper, no `strict`)
 /// change: their parameters take the form of a marked tool, and only if that differs.

@@ -1,23 +1,50 @@
 //! A build that sends Codex tool schemas whose optional properties are required and
 //! nullable replaces one that did not: a tools-only, one-request cache boundary.
 //!
-//! The predecessor catalog is the successor's, without the Codex mark, except for the
-//! `delegate`, `thread_read` and `wait` ToolSpecs recorded from the build before the mark
-//! existed (predecessor-codex-nullable-tools.json). Planned handoff and non-handoff restart
-//! both run the production capture, evidence, activation and request paths; the expected
-//! wire shapes come from the independent `nullable_oracle`.
+//! The predecessor is a record the build before the mark existed wrote
+//! (predecessor-codex-nullable-record.json): its `ProviderInput` and `ToolSnapshot`, not a
+//! catalog derived from the current build. The predecessor's tools are that record's, read
+//! through the current types; the scenarios store them and check the stored raw snapshot is the
+//! record's. Planned handoff and non-handoff restart both run the production capture, evidence,
+//! activation and request paths; the expected wire shapes come from the independent
+//! `nullable_oracle`, for the top-level form and for the whole Lite `additional_tools` item.
 use super::*;
 use providers::ToolSpec;
 
-pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
+/// The record the previous build saved.
+pub(super) fn old_record() -> Value {
     let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
-        .join("tests/recovery_activation_cache/predecessor-codex-nullable-tools.json");
-    let old: Vec<ToolSpec> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        .join("tests/recovery_activation_cache/predecessor-codex-nullable-record.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The `ProviderInput.request.tools` of the previous build's record, read with the current types.
+fn recorded_tools() -> Vec<ToolSpec> {
+    let input: runtime::quiesce::ProviderInput =
+        serde_json::from_value(old_record()["provider_input"].clone()).unwrap();
+    input.request.tools
+}
+
+/// What the previous build offered: its recorded tool for every tool the successor offers.
+pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
+    let recorded = recorded_tools();
     successor
         .iter()
-        .map(|tool| old.iter().find(|old| old.name == tool.name).unwrap_or(tool))
+        .map(|tool| {
+            recorded
+                .iter()
+                .find(|old| old.name == tool.name)
+                .unwrap_or(tool)
+        })
         .cloned()
         .collect()
+}
+
+/// The previous build's raw snapshot arrays, as it saved them.
+pub(super) fn recorded_snapshot() -> (Vec<Value>, Vec<Value>) {
+    let snapshot = &old_record()["snapshot"];
+    let list = |key: &str| snapshot[key].as_array().unwrap().clone();
+    (list("effective"), list("builtins"))
 }
 
 /// Every property of every closed record in a sent `parameters`, with whether the record
@@ -87,15 +114,21 @@ pub(super) fn assert_transition(
 ) {
     assert!(matches!(wire, Wire::Codex));
     let (before, after) = (&requests[boundary - 1], &requests[boundary]);
-    // The recorded predecessor really is the unmarked build: none of its tools is marked and
-    // the three recorded definitions are the ones the successor shows, as their JSON.
+    // The recorded predecessor really is the unmarked build: none of its tools is marked.
     assert!(old.iter().all(|tool| !tool.codex_nullable_closed_v1));
-    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    assert_eq!(
+        old,
+        recorded_tools(),
+        "the predecessor is the record the previous build saved, whole"
+    );
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new), "tool names and their order");
     // Nothing but the mark and the schema of the marked tools is different: the successor's
     // catalog is the predecessor's with the expectation's marks.
     let expected_new = super::nullable_oracle::expected_all(old);
+    for (want, got) in expected_new.iter().zip(new) {
+        assert_eq!(want, got, "{}: only the Codex mark may differ", want.name);
+    }
     assert_eq!(expected_new, new, "only the Codex mark differs");
     let marked: Vec<&str> = expected_new
         .iter()
@@ -186,10 +219,16 @@ pub(super) fn assert_transition(
             .contains("\"type\":\"null\"")
     );
     if lite {
-        assert_ne!(
-            wait_liveness::sent_tools(before, true),
-            wait_liveness::sent_tools(after, true)
+        // The whole item: the namespace and its name, and every definition in it.
+        assert_eq!(
+            before["input"][0]["tools"],
+            super::nullable_oracle::lite_namespace(old)
         );
+        assert_eq!(
+            after["input"][0]["tools"],
+            super::nullable_oracle::lite_namespace(new)
+        );
+        assert_ne!(before["input"][0]["tools"], after["input"][0]["tools"]);
     } else {
         assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
         assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));

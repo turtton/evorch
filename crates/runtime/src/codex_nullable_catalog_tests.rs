@@ -376,7 +376,8 @@ impl Reader<'_> {
     /// What the receiving side makes of `input` before the handler: the arguments it
     /// executes with, or why they are refused. Meta tools go through
     /// `drop_ignored_arguments` and the published schema, the others through the
-    /// executor's `validate_call` (its null reading included).
+    /// executor's `validate_call` (its null reading included). Both give the arguments that
+    /// reach the handler, so a null and an omission are compared by what they become.
     fn read(&self, input: &Value) -> Result<Option<Value>, String> {
         let name = self.spec.name.as_str();
         if is_meta(name) {
@@ -395,7 +396,7 @@ impl Reader<'_> {
                 "call".into(),
                 input.clone(),
             )
-            .map(|_| None)
+            .map(|call| Some(call.scope_approved().normalized_args().clone()))
             .map_err(|error| error.to_string())
     }
 }

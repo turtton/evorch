@@ -1,3 +1,0 @@
-# Pre-strict-compatible Codex tool fixture
-
-`predecessor-codex-nullable-tools.json` holds the `delegate`, `thread_read` and `wait` ToolSpecs exactly as `agent_loop::tool_catalog::raw_specs` returned them at `origin/main` 8b5ddf5f, the commit this change branched from: before a ToolSpec could carry the Codex strict-compatible mark. It was dumped from that code in a detached worktree, not written by hand or derived from the current build. These three tools are the ones the scenarios offer the model with a closed record, an optional property in a union branch (`delegate.target`) and the union `wait`; every other tool of the old catalog is the successor's, without the mark.
