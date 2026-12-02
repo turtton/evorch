@@ -27,13 +27,16 @@
 //! Nothing here waits for time; every wait is for a message the core sends.
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use core_launcher::{CoreBinary, LaunchError, LaunchStage, Launcher};
+use core_instance::InstanceError;
+use core_launcher::{BudgetError, CoreBinary, LaunchError, LaunchStage, Launcher};
 use workbench_client::{
     ClientConfig, ClientError, ConnectionState, Subscription, TransportError, WorkbenchClient,
 };
@@ -65,18 +68,202 @@ pub mod exit {
     }
 }
 
+/// The step of building the launcher that failed. Each step returns an
+/// [`io::Error`]; the step says which of them it was, the `io::Error` says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherStep {
+    /// Resolving and checking the configuration directory.
+    ConfigIdentity,
+    /// Finding the `evorch-core` binary next to this one.
+    SiblingBinary,
+    /// Building the launcher from the two (the core's socket path).
+    LauncherInit,
+}
+
+/// An [`io::Error`] that a [`CliError`] can be cloned and compared with:
+/// two are equal when they are the same [`io::ErrorKind`], never by their text.
+#[derive(Debug, Clone)]
+pub struct IoFailure(Arc<io::Error>);
+
+impl IoFailure {
+    pub fn new(error: io::Error) -> Self {
+        Self(Arc::new(error))
+    }
+
+    pub fn error(&self) -> &io::Error {
+        &self.0
+    }
+
+    pub fn kind(&self) -> io::ErrorKind {
+        self.0.kind()
+    }
+}
+
+impl PartialEq for IoFailure {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind() == other.kind()
+    }
+}
+
+impl Eq for IoFailure {}
+
+/// A [`LaunchError`] that a [`CliError`] can be cloned and compared with. It is
+/// equal to another when it is the same kind of failure with the same
+/// structured values (an [`io::ErrorKind`], a path, a count), never by text.
+#[derive(Debug, Clone)]
+pub struct LaunchFailure(Arc<LaunchError>);
+
+impl LaunchFailure {
+    pub fn new(error: LaunchError) -> Self {
+        Self(Arc::new(error))
+    }
+
+    pub fn error(&self) -> &LaunchError {
+        &self.0
+    }
+}
+
+impl PartialEq for LaunchFailure {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.error(), other.error()) {
+            (LaunchError::Io(a), LaunchError::Io(b)) => a.kind() == b.kind(),
+            (LaunchError::Instance(a), LaunchError::Instance(b)) => match (a, b) {
+                (InstanceError::AlreadyRunning, InstanceError::AlreadyRunning) => true,
+                (InstanceError::Io(a), InstanceError::Io(b)) => a.kind() == b.kind(),
+                _ => false,
+            },
+            (LaunchError::Budget(a), LaunchError::Budget(b)) => match (a, b) {
+                (
+                    BudgetError::Exhausted {
+                        used,
+                        limit,
+                        window,
+                        retry_after,
+                        ledger,
+                    },
+                    BudgetError::Exhausted {
+                        used: other_used,
+                        limit: other_limit,
+                        window: other_window,
+                        retry_after: other_retry_after,
+                        ledger: other_ledger,
+                    },
+                ) => {
+                    (used, limit, window, retry_after, ledger)
+                        == (
+                            other_used,
+                            other_limit,
+                            other_window,
+                            other_retry_after,
+                            other_ledger,
+                        )
+                }
+                (
+                    BudgetError::Ledger { path, reason },
+                    BudgetError::Ledger {
+                        path: other_path,
+                        reason: other_reason,
+                    },
+                ) => (path, reason) == (other_path, other_reason),
+                _ => false,
+            },
+            (
+                LaunchError::Incompatible { detail, advice },
+                LaunchError::Incompatible {
+                    detail: other_detail,
+                    advice: other_advice,
+                },
+            ) => (detail, advice) == (other_detail, other_advice),
+            (LaunchError::Readiness(a), LaunchError::Readiness(b)) => a == b,
+            (LaunchError::Exited(a), LaunchError::Exited(b)) => a == b,
+            (LaunchError::NotReady, LaunchError::NotReady) => true,
+            // Two failures of different kinds are different; a kind added to
+            // `LaunchError` compares unequal until it is listed above.
+            _ => false,
+        }
+    }
+}
+
+impl Eq for LaunchFailure {}
+
+/// Why no core could be reached or started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The launcher could not be built: `error` is what `step` returned.
+    Launcher {
+        step: LauncherStep,
+        error: IoFailure,
+    },
+    /// The launcher was built and gave up connecting or starting.
+    Connect(LaunchFailure),
+}
+
+impl Unavailable {
+    fn cause(&self) -> &(dyn std::error::Error + 'static) {
+        match self {
+            Self::Launcher { error, .. } => error.error(),
+            Self::Connect(launch) => launch.error(),
+        }
+    }
+}
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.cause(), f)
+    }
+}
+
+/// What a [`CliError`] is, without its text: a fixed classification for logs and
+/// tests. It is never a control decision of its own; callers act on the
+/// [`CliError`] variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliErrorKind {
+    UnavailableConfigIdentity,
+    UnavailableSiblingBinary,
+    UnavailableLauncherInit,
+    UnavailableConnect,
+    StartRefused,
+    Incompatible,
+    Refused,
+    OutcomeUnknown,
+    Disconnected,
+    Failed,
+}
+
+impl CliErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnavailableConfigIdentity => "unavailable_config_identity",
+            Self::UnavailableSiblingBinary => "unavailable_sibling_binary",
+            Self::UnavailableLauncherInit => "unavailable_launcher_init",
+            Self::UnavailableConnect => "unavailable_connect",
+            Self::StartRefused => "start_refused",
+            Self::Incompatible => "incompatible",
+            Self::Refused => "refused",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Disconnected => "disconnected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Why a CLI command could not finish. Every kind is a failure of the command
 /// (exit 1); the kinds differ in what the caller may tell the person to do next.
+///
+/// The launcher kinds keep their cause: [`std::error::Error::source`] returns the
+/// [`io::Error`] or [`LaunchError`] that ended the attempt. Only
+/// [`fmt::Display`] shows it to a person; [`CliError::kind`] is the
+/// classification to log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
     /// No core could be reached or started. There is no embedded fallback.
-    Unavailable(String),
+    Unavailable(Unavailable),
     /// The crash budget (or its record) forbids starting a core. Nothing was
     /// started and nothing is retried; the text says how a person recovers.
-    StartRefused(String),
+    StartRefused(LaunchFailure),
     /// A running core of another version, identity or capability set. It was
     /// not stopped.
-    Incompatible(String),
+    Incompatible(LaunchFailure),
     /// The core understood the request and refused it.
     Refused(String),
     /// The connection ended before the answer: the request may or may not have
@@ -98,6 +285,46 @@ impl CliError {
         exit::code(exit::FAILURE)
     }
 
+    pub fn kind(&self) -> CliErrorKind {
+        match self {
+            Self::Unavailable(Unavailable::Launcher { step, .. }) => match step {
+                LauncherStep::ConfigIdentity => CliErrorKind::UnavailableConfigIdentity,
+                LauncherStep::SiblingBinary => CliErrorKind::UnavailableSiblingBinary,
+                LauncherStep::LauncherInit => CliErrorKind::UnavailableLauncherInit,
+            },
+            Self::Unavailable(Unavailable::Connect(_)) => CliErrorKind::UnavailableConnect,
+            Self::StartRefused(_) => CliErrorKind::StartRefused,
+            Self::Incompatible(_) => CliErrorKind::Incompatible,
+            Self::Refused(_) => CliErrorKind::Refused,
+            Self::OutcomeUnknown { .. } => CliErrorKind::OutcomeUnknown,
+            Self::Disconnected => CliErrorKind::Disconnected,
+            Self::Failed(_) => CliErrorKind::Failed,
+        }
+    }
+
+    /// The launcher could not be built: `step` returned `error`.
+    fn launcher_step(step: LauncherStep, error: io::Error) -> Self {
+        Self::Unavailable(Unavailable::Launcher {
+            step,
+            error: IoFailure::new(error),
+        })
+    }
+
+    /// The launcher failed to connect or start a core: the budget refused, the
+    /// running core is of another build, or no core could be reached.
+    fn from_launch(error: LaunchError) -> Self {
+        let budget_blocked = error.is_budget_blocked();
+        let incompatible = error.is_incompatible();
+        let launch = LaunchFailure::new(error);
+        if budget_blocked {
+            Self::StartRefused(launch)
+        } else if incompatible {
+            Self::Incompatible(launch)
+        } else {
+            Self::Unavailable(Unavailable::Connect(launch))
+        }
+    }
+
     fn unknown(detail: impl Into<String>) -> Self {
         Self::OutcomeUnknown {
             request: None,
@@ -109,12 +336,12 @@ impl CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable(detail) => write!(
+            Self::Unavailable(cause) => write!(
                 f,
-                "cannot reach the evorch core ({detail}); evorch never works without it"
+                "cannot reach the evorch core ({cause}); evorch never works without it"
             ),
-            Self::StartRefused(detail) => write!(f, "no core was started: {detail}"),
-            Self::Incompatible(detail) => f.write_str(detail),
+            Self::StartRefused(launch) => write!(f, "no core was started: {}", launch.error()),
+            Self::Incompatible(launch) => fmt::Display::fmt(launch.error(), f),
             Self::Refused(detail) => write!(f, "the core refused the request: {detail}"),
             Self::OutcomeUnknown { request, detail } => {
                 write!(f, "outcome unknown: {detail}")?;
@@ -129,7 +356,18 @@ impl fmt::Display for CliError {
     }
 }
 
-impl std::error::Error for CliError {}
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unavailable(cause) => Some(cause.cause()),
+            Self::StartRefused(launch) | Self::Incompatible(launch) => Some(launch.error()),
+            Self::Refused(_)
+            | Self::OutcomeUnknown { .. }
+            | Self::Disconnected
+            | Self::Failed(_) => None,
+        }
+    }
+}
 
 impl From<ClientError> for CliError {
     fn from(error: ClientError) -> Self {
@@ -205,15 +443,7 @@ pub async fn connect_core<C: CoreConnector + ?Sized>(connector: &C) -> Result<Co
             LaunchStage::BeforeSpawn => {}
         })
         .await
-        .map_err(|error| {
-            if error.is_budget_blocked() {
-                CliError::StartRefused(error.to_string())
-            } else if error.is_incompatible() {
-                CliError::Incompatible(error.to_string())
-            } else {
-                CliError::Unavailable(error.to_string())
-            }
-        })?;
+        .map_err(CliError::from_launch)?;
     let attach = if met_other.load(Ordering::Relaxed) {
         Attach::Joined
     } else if spawned.load(Ordering::Relaxed) {
@@ -266,11 +496,27 @@ pub fn launcher_with(
                 "cannot resolve the user config directory; pass --user-config <dir>".into(),
             )
         })?;
-    let identity = core_instance::ConfigIdentity::new(&dir)
-        .map_err(|error| CliError::Unavailable(error.to_string()))?;
-    let binary = CoreBinary::sibling().map_err(|error| CliError::Unavailable(error.to_string()))?;
-    Launcher::new(identity, binary, client)
-        .map_err(|error| CliError::Unavailable(error.to_string()))
+    build_launcher(
+        || core_instance::ConfigIdentity::new(&dir),
+        CoreBinary::sibling,
+        |identity, binary| Launcher::new(identity, binary, client),
+    )
+}
+
+/// The three steps of building a launcher, each tagged with its own
+/// [`LauncherStep`] when it fails. A step runs only after the ones before it
+/// succeeded.
+fn build_launcher<I, B, L>(
+    identity: impl FnOnce() -> io::Result<I>,
+    binary: impl FnOnce() -> io::Result<B>,
+    launcher: impl FnOnce(I, B) -> io::Result<L>,
+) -> Result<L, CliError> {
+    let identity =
+        identity().map_err(|error| CliError::launcher_step(LauncherStep::ConfigIdentity, error))?;
+    let binary =
+        binary().map_err(|error| CliError::launcher_step(LauncherStep::SiblingBinary, error))?;
+    launcher(identity, binary)
+        .map_err(|error| CliError::launcher_step(LauncherStep::LauncherInit, error))
 }
 
 /// Connect-or-start for `config_dir`; see [`launcher`] and [`connect_core`].
@@ -486,6 +732,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as _;
     use std::sync::Mutex;
     use workbench_client::fake::{FakeServer, FakeTransport};
     use workbench_protocol::{
@@ -676,6 +923,36 @@ mod tests {
         };
         assert!(matches!(error, CliError::Unavailable(_)), "{error:?}");
         assert!(error.to_string().contains("never works without it"));
+        assert_eq!(error.kind(), CliErrorKind::UnavailableConnect);
+        assert_eq!(error.exit_code(), ExitCode::from(1));
+        let source = error.source().expect("the launcher failure is the source");
+        assert!(matches!(
+            source.downcast_ref::<LaunchError>(),
+            Some(LaunchError::NotReady)
+        ));
+        assert!(error.to_string().contains(&source.to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_io_failure_of_the_launcher_keeps_its_kind_behind_the_launch_error() {
+        let connector = Scripted {
+            stages: vec![LaunchStage::BeforeSpawn],
+            outcome: Mutex::new(Some(Err(LaunchError::Io(io::Error::from(
+                io::ErrorKind::NotFound,
+            ))))),
+        };
+        let Err(error) = connect_core(&connector).await else {
+            panic!("a failed launch must not connect");
+        };
+        assert_eq!(error.kind(), CliErrorKind::UnavailableConnect);
+        let Some(LaunchError::Io(io)) = error
+            .source()
+            .and_then(|source| source.downcast_ref::<LaunchError>())
+        else {
+            panic!("the source is the launch error: {error:?}");
+        };
+        assert_eq!(io.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.clone(), error);
     }
 
     #[tokio::test]
@@ -688,9 +965,9 @@ mod tests {
             detail: "UnsupportedVersion".into(),
             advice: "Update this client.",
         };
-        for (launch, expected) in [
-            (budget, "no core was started"),
-            (incompatible, "NOT stopped"),
+        for (launch, expected, kind) in [
+            (budget, "no core was started", CliErrorKind::StartRefused),
+            (incompatible, "NOT stopped", CliErrorKind::Incompatible),
         ] {
             let connector = Scripted {
                 stages: vec![LaunchStage::BeforeSpawn],
@@ -702,7 +979,118 @@ mod tests {
             assert!(!matches!(error, CliError::Unavailable(_)), "{error:?}");
             assert!(error.to_string().contains(expected), "{error}");
             assert_eq!(error.exit_code(), ExitCode::from(1));
+            assert_eq!(error.kind(), kind);
+            let source = error.source().expect("the launcher failure is the source");
+            let launch = source
+                .downcast_ref::<LaunchError>()
+                .expect("the source is the launch error");
+            match kind {
+                CliErrorKind::StartRefused => assert!(launch.is_budget_blocked()),
+                _ => assert!(launch.is_incompatible()),
+            }
         }
+    }
+
+    #[test]
+    fn each_launcher_step_keeps_its_io_error_and_the_steps_after_a_failure_do_not_run() {
+        use std::cell::Cell;
+        let fail = |kind| Err::<(), _>(io::Error::from(kind));
+        let ran = Cell::new(0_u8);
+        let result = build_launcher(
+            || fail(io::ErrorKind::PermissionDenied),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(())
+            },
+            |(), ()| {
+                ran.set(ran.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(ran.get(), 0);
+        let steps = [
+            (
+                result,
+                CliErrorKind::UnavailableConfigIdentity,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                build_launcher(|| Ok(()), || fail(io::ErrorKind::NotFound), |(), ()| Ok(())),
+                CliErrorKind::UnavailableSiblingBinary,
+                io::ErrorKind::NotFound,
+            ),
+            (
+                build_launcher(
+                    || Ok(()),
+                    || Ok(()),
+                    |(), ()| fail(io::ErrorKind::InvalidInput),
+                ),
+                CliErrorKind::UnavailableLauncherInit,
+                io::ErrorKind::InvalidInput,
+            ),
+        ];
+        for (result, kind, io_kind) in steps {
+            let Err(error) = result else {
+                panic!("a failing step must fail the launcher");
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.exit_code(), ExitCode::from(1));
+            let io = error
+                .source()
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .expect("the source is the io error of the step");
+            assert_eq!(io.kind(), io_kind);
+            assert!(error.to_string().contains("never works without it"));
+            assert!(error.to_string().contains(&io.to_string()));
+            assert_eq!(error.clone(), error);
+        }
+    }
+
+    #[test]
+    fn a_config_directory_that_cannot_exist_fails_the_first_step_whatever_binary_is_installed() {
+        let parent = tempfile::NamedTempFile::new().unwrap();
+        let dir = parent.path().join("config");
+        let expected = core_instance::ConfigIdentity::new(&dir)
+            .expect_err("a directory below a file cannot be created")
+            .kind();
+        let Err(error) = launcher_with(Some(dir), client_config(&[])) else {
+            panic!("no launcher without a configuration directory");
+        };
+        assert_eq!(error.kind(), CliErrorKind::UnavailableConfigIdentity);
+        let io = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the source is the io error of the step");
+        assert_eq!(io.kind(), expected);
+    }
+
+    #[test]
+    fn errors_are_equal_by_step_and_io_kind_not_by_text() {
+        let error = |step, kind| CliError::launcher_step(step, io::Error::new(kind, "text"));
+        let a = error(LauncherStep::SiblingBinary, io::ErrorKind::NotFound);
+        assert_eq!(
+            a,
+            CliError::launcher_step(
+                LauncherStep::SiblingBinary,
+                io::Error::new(io::ErrorKind::NotFound, "another text")
+            )
+        );
+        assert_ne!(
+            a,
+            error(LauncherStep::LauncherInit, io::ErrorKind::NotFound)
+        );
+        assert_ne!(
+            a,
+            error(LauncherStep::SiblingBinary, io::ErrorKind::PermissionDenied)
+        );
+        let refused = |reason: String| {
+            CliError::from_launch(LaunchError::Budget(BudgetError::Ledger {
+                path: "/c/ledger".into(),
+                reason,
+            }))
+        };
+        assert_eq!(refused("a".into()), refused("a".into()));
+        assert_ne!(refused("a".into()), refused("b".into()));
     }
 
     #[test]
@@ -727,9 +1115,16 @@ mod tests {
     #[test]
     fn every_failure_is_exit_one() {
         for error in [
-            CliError::Unavailable(String::new()),
-            CliError::StartRefused(String::new()),
-            CliError::Incompatible(String::new()),
+            CliError::launcher_step(LauncherStep::SiblingBinary, io::Error::other("")),
+            CliError::from_launch(LaunchError::NotReady),
+            CliError::from_launch(LaunchError::Budget(BudgetError::Ledger {
+                path: PathBuf::new(),
+                reason: String::new(),
+            })),
+            CliError::from_launch(LaunchError::Incompatible {
+                detail: String::new(),
+                advice: "",
+            }),
             CliError::Refused(String::new()),
             CliError::unknown(""),
             CliError::Disconnected,
