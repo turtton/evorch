@@ -72,6 +72,13 @@ impl fmt::Display for RunId {
 #[error("invalid run ID: {0}")]
 pub struct ParseRunIdError(String);
 
+impl ParseRunIdError {
+    /// The text that was not a run ID.
+    pub(crate) fn input(&self) -> &str {
+        &self.0
+    }
+}
+
 impl std::str::FromStr for RunId {
     type Err = ParseRunIdError;
 
