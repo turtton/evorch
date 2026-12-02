@@ -49,8 +49,8 @@ wrapper は `nix print-dev-env --offline` で flake の default dev shell 環境
 `$TMPDIR` にキャッシュ (flake.nix / flake.lock / rust-toolchain.toml のハッシュ単位) し、読み込んで `exec` する。
 store のパスは flake が決めるので、固定ハッシュを書かない。
 初回は約 15 秒かかる。シェル呼び出しごとに環境は消えるので、毎回 wrapper を付ける。
-実行コマンドは可能な場合 `nice -n 10` と `ionice -c 3` で低優先度にします。
-ツール不在や ionice の権限不足時は通常実行に戻り、`EVORCH_BUILD_NICE=0` で無効化できます。
+実行コマンドには `nice -n 10` を適用し、利用可能かつ許可される場合は `ionice -c 3` も適用します。
+`EVORCH_BUILD_NICE=0` で両方を無効化でき、ionice 不在や権限不足時も nice は維持します。
 
 - `EVORCH_PROCESS_GUARD_BUNDLE` (process-guard の helper bundle。CI と flake.nix が設定する変数) が未設定なら、
   wrapper が `scripts/guard-artifact.sh prepare --profile release` で `$TMPDIR/evorch-guard-<key>/` に一度だけ用意して設定する。

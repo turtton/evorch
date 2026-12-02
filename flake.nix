@@ -663,6 +663,7 @@
             # worktree ごとの target/ をまたいで依存 crate のコンパイル結果を再利用する
             pkgs.sccache
           ] ++ devShellGuiLibraries ++ runtimeLibraries ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.util-linux
             # mold は ELF リンカのため Linux のみ(Darwin の Mach-O ビルドを壊さない)
             pkgs.mold
             # process-guard の lifecycle 試験が system call の順序を観測する(Linux のみ)
