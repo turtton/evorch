@@ -341,6 +341,18 @@ pub(crate) fn plan_status(
     })
 }
 
+/// Whether the child ended without finishing its work: the states `plan_status` shows as
+/// `interrupted`, and a failure, which it shows as `blocked` like a question the user has to
+/// answer. The plan reminder reads this next to `plan_status` so that the two cannot drift.
+pub(crate) fn plan_ended(entry: &super::RunEntry) -> bool {
+    with_output(entry, |_, status, _| {
+        matches!(
+            status,
+            OutputStatus::Cancelled | OutputStatus::Stopped | OutputStatus::Failed
+        )
+    })
+}
+
 fn attachment_kind(entry: &super::RunEntry, status: OutputStatus) -> Option<OutputKind> {
     match status {
         OutputStatus::Completed => Some(OutputKind::Completed),

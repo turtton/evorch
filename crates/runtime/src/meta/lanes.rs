@@ -126,6 +126,9 @@ pub(super) fn open(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
     if let Ok(opened) = &opened {
         if opened.created {
             state.budget.spawn_credits.record_lane_open(&opened.lane_id);
+            state
+                .plan_reminder
+                .start_issued(format!("lane:{}", opened.lane_id));
         }
     } else if existing.is_none() {
         // Admission/start can fail after the first durable insert. Record that

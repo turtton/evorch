@@ -34,11 +34,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod links;
+pub mod reminder;
 pub use links::{
     LANE_OPENING_RELATION, LaneLinkRequest, LaneLinked, PlanLinkBind, PlanLinkKind,
     PlanLinkOutcome, PlanLinkProjection, PlanLinkSource, PlanLinkTarget, PlanLinkView,
     ProjectionGuard, lane_link_source_id, lane_of_link_source, lane_plan_status,
+    lane_plan_terminal,
 };
+pub use reminder::{PlanLeafFollow, PlanOpenLeaf, PlanReminderRead};
 
 /// Most tasks (parents included) in one plan.
 pub const PLAN_MAX_NODES: usize = 128;

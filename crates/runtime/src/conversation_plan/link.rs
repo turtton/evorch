@@ -330,6 +330,23 @@ impl AgentRuntime {
         }
     }
 
+    /// Whether the parent can confirm that `child` ended without finishing: the states
+    /// [`Self::observe_delegate`] shows as `interrupted`, and a failure or an admission the
+    /// provider refused, which it shows as `blocked`. A child that cannot be observed, or that
+    /// is only waiting for an answer or for its parent, is not confirmed as ended.
+    pub(crate) fn delegate_ended(&self, child: RunId) -> bool {
+        let admission = self.admission_snapshot(child);
+        let runs = crate::runtime::lock_runs(&self.shared.runs);
+        if let Some(entry) = runs.get(&child) {
+            return crate::runtime::plan_ended(entry);
+        }
+        drop(runs);
+        matches!(
+            admission.and_then(|admission| admission.result),
+            Some(Err(_))
+        )
+    }
+
     /// Makes the leaf of `child` hold what the parent observes of it now. Safe to call from
     /// anywhere, any number of times, in any order: the state is read under the gate and a
     /// state storage already holds is not sent again.

@@ -59,6 +59,7 @@ pub(crate) struct RestoredState {
     pub(crate) allowed_instructions: Box<crate::allowed_instructions::AllowedInstructions>,
     pub(crate) project_rule_injections: crate::rules::ProjectRuleInjections,
     pub(crate) plan_notice: crate::conversation_plan::notice::PlanNotice,
+    pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     /// Skills the run had handed its escalation reviewer; read again on restore.
     pub(crate) loaded_skills: Vec<crate::escalation_review::LoadedSkillRef>,
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
@@ -166,6 +167,7 @@ impl RestoredState {
             allowed_instructions: Box::new(descriptor.allowed_instructions),
             project_rule_injections: descriptor.project_rule_injections,
             plan_notice: descriptor.plan_notice,
+            plan_reminder: descriptor.plan_reminder,
             loaded_skills: descriptor.loaded_skills,
             host_inputs: serde_json::from_str(&record.host_inputs_json).unwrap_or_default(),
         })
@@ -314,6 +316,12 @@ pub struct RunRestoreDescriptor {
     /// plan tools replaced the retired todo tool lacks it and owes the notice.
     #[serde(default = "crate::conversation_plan::notice::PlanNotice::pending")]
     pub plan_notice: crate::conversation_plan::notice::PlanNotice,
+    /// The plan reminder's counters. A record without them starts measuring when restored.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::conversation_plan::reminder::PlanReminderState::is_unused"
+    )]
+    pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     /// Skills handed to the escalation reviewer; restore reads them again by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loaded_skills: Vec<crate::escalation_review::LoadedSkillRef>,
@@ -804,6 +812,7 @@ fn write_snapshot_gated(
         allowed_instructions: state.allowed_instructions.clone(),
         project_rule_injections: state.project_rule_injections.clone(),
         plan_notice: state.plan_notice,
+        plan_reminder: state.plan_reminder.clone(),
         loaded_skills: state.review_skill_refs(),
     };
     let host_inputs = state.host_inputs().snapshot(end);

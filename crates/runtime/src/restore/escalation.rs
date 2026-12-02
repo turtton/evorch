@@ -92,6 +92,7 @@ pub(crate) fn persist_escalation_seed(
         allowed_instructions: Default::default(),
         project_rule_injections: Default::default(),
         plan_notice: Default::default(),
+        plan_reminder: Default::default(),
         loaded_skills: runtime.review_skill_refs_of(source_run_id),
     };
     let mut messages = vec![providers::Message {

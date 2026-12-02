@@ -4,7 +4,7 @@ use super::{Command, StorageHandle};
 use crate::StorageError;
 use crate::conversation_plan::{
     PlanApplied, PlanHistoryPage, PlanLinkBind, PlanLinkKind, PlanLinkProjection, PlanLinkView,
-    PlanSummary, PlanTaskRead, PlanTreePage, PlanUpdate,
+    PlanReminderRead, PlanSummary, PlanTaskRead, PlanTreePage, PlanUpdate,
 };
 use crate::repo::conversation_plan::{self as repo, WriteRequest};
 
@@ -200,6 +200,22 @@ impl StorageHandle {
     pub fn conversation_plan_summary(&self, thread_id: &str) -> Result<PlanSummary, StorageError> {
         let thread = thread_id.to_owned();
         self.lane_job(false, move |conn| repo::summary(conn, &thread))
+    }
+
+    /// The marker of the plan the runtime's reminder compares from one request to the next, with its
+    /// open leaves and what follows them when `detail` is set. One read, no plan text.
+    ///
+    /// # Errors
+    /// `Tombstoned` or a closed writer.
+    pub fn conversation_plan_reminder_read(
+        &self,
+        thread_id: &str,
+        detail: bool,
+    ) -> Result<PlanReminderRead, StorageError> {
+        let thread = thread_id.to_owned();
+        self.lane_job(false, move |conn| {
+            repo::reminder_read(conn, &thread, detail)
+        })
     }
 
     /// One page of the tree in display order. A cursor belongs to the revision that issued

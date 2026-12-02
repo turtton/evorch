@@ -43,6 +43,8 @@ impl LoopState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.task.run_id)
                 .unwrap_or_default();
+            self.plan_reminder
+                .starts_registered(started.iter().cloned());
             for lane in started {
                 self.budget.mark_spawned(&lane);
             }
