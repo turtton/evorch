@@ -337,6 +337,7 @@ impl AgentRuntime {
             if let Some(notice) = question_notice {
                 notice.observe();
             }
+            self.follow_restored_delegate(recipient);
             return Ok(Some((
                 queued.message.message_id.clone(),
                 queued.message,

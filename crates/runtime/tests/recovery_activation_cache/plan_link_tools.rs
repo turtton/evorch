@@ -155,7 +155,7 @@ async fn non_handoff_plan_link_tool_change_keeps_history_and_reuses_prefix() {
 
 /// The sentence `delegate` gained after the earlier predecessors the other catalog scenarios
 /// record, so that they can still tell their own change from this one.
-pub(super) const DELEGATE_PLAN_SENTENCE: &str = " A leaf of this conversation's plan follows the child's public state: plan_task_id names an open untracked leaf, and omitted, a top-level leaf is created.";
+pub(super) const DELEGATE_PLAN_SENTENCE: &str = " A leaf of this conversation's plan follows the child's public state; without plan_task_id, a top-level leaf is created for it.";
 
 /// `delegate`'s schema as it was before `plan_task_id`.
 pub(super) fn without_plan_link(schema: &Value) -> Value {

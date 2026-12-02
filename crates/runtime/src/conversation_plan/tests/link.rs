@@ -966,3 +966,160 @@ fn a_title_is_the_parents_name_cut_at_a_character_boundary_or_a_short_fallback()
         "tidy"
     );
 }
+
+#[tokio::test]
+async fn a_saved_child_restored_by_a_message_is_followed_again_without_a_new_delegation() {
+    let mut w = World::new();
+    w.script(
+        "ROOT",
+        vec![
+            delegate(
+                "d1",
+                "CHILD-R work",
+                json!({"background":true,"name":"saved"}),
+            ),
+            done(),
+        ],
+    )
+    .await;
+    w.script("CHILD-R", vec![text_response("first", FinishReason::Stop)])
+        .await;
+    let root = w.start_root();
+    w.runtime.wait(root).await.unwrap();
+    let leaf = World::task_id(1);
+    let child = RunId::new(2);
+    w.runtime.wait(child).await.unwrap();
+    w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
+
+    // A new runtime on the same storage has delegated nothing: only the saved link says that
+    // the child has a leaf.
+    let (runtime, model, events) = World::runtime(&w.config, &w.storage, true);
+    w.runtime = runtime;
+    w.model = model;
+    w.events = events;
+    w.script("ROOT", vec![done()]).await;
+    w.runtime
+        .resume_chat(
+            root,
+            RunConfig {
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(w.status(&leaf), Some(PlanTaskStatus::Completed));
+    let sender = w.runtime.clone();
+    let again = |text: &str| {
+        sender
+            .send_agent_message(root, child, event_bus::AgentMessageKind::Send, text, None)
+            .unwrap()
+    };
+    let second = w.gate("CHILD-R").await;
+    w.script("CHILD-R", vec![text_response("second", FinishReason::Stop)])
+        .await;
+    again("again one");
+    w.leaf_is(&leaf, PlanTaskStatus::InProgress).await;
+    second.notify_one();
+    w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
+    w.runtime.wait(child).await.unwrap();
+
+    // The next turn of the same saved child ends badly.
+    let third = w.gate("CHILD-R").await;
+    w.model
+        .add_keyed(
+            "CHILD-R",
+            [Err(RuntimeError::Model {
+                reason: "ERRORCANARY-91".into(),
+            })],
+        )
+        .await;
+    again("again two");
+    w.leaf_is(&leaf, PlanTaskStatus::InProgress).await;
+    third.notify_one();
+    w.leaf_is(&leaf, PlanTaskStatus::Blocked).await;
+    assert!(
+        w.causes()
+            .iter()
+            .all(|cause| *cause == PlanChangeCause::ModelUpdate
+                || *cause == PlanChangeCause::RuntimeLink),
+        "{:?}",
+        w.causes()
+    );
+}
+
+#[tokio::test]
+async fn a_child_waiting_for_an_answer_is_blocked_only_while_a_blocking_question_is_open() {
+    let mut w = World::new();
+    let gate = w.gate("CHILD-Q").await;
+    w.script(
+        "ROOT",
+        vec![
+            delegate(
+                "d1",
+                "CHILD-Q work",
+                json!({"background":true,"name":"asks"}),
+            ),
+            done(),
+        ],
+    )
+    .await;
+    w.script(
+        "CHILD-Q",
+        vec![
+            text_response("answered", FinishReason::Stop),
+            text_response("answered again", FinishReason::Stop),
+            text_response("answered once more", FinishReason::Stop),
+        ],
+    )
+    .await;
+    let root = w.start_root();
+    w.runtime.wait(root).await.unwrap();
+    let leaf = World::task_id(1);
+    let child = RunId::new(2);
+    w.leaf_is(&leaf, PlanTaskStatus::InProgress).await;
+
+    // A question that does not need an answer changes nothing for the leaf.
+    let optional = w
+        .runtime
+        .request_user_question(child, "QUESTIONCANARY optional".into(), vec![], false)
+        .unwrap();
+    let before = w.revision();
+    assert_eq!(w.status(&leaf), Some(PlanTaskStatus::InProgress));
+    assert_eq!(w.revision(), before);
+    w.runtime.answer_user_question(&optional.id, "ok").unwrap();
+
+    let required = w
+        .runtime
+        .request_user_question(
+            child,
+            "QUESTIONCANARY required".into(),
+            vec!["A".into(), "B".into()],
+            true,
+        )
+        .unwrap();
+    w.leaf_is(&leaf, PlanTaskStatus::Blocked).await;
+    w.runtime.answer_user_question(&required.id, "A").unwrap();
+    w.leaf_is(&leaf, PlanTaskStatus::InProgress).await;
+    // Every model call of the child waits at the gate; the answers may add a call.
+    let release = tokio::spawn(async move {
+        loop {
+            gate.notify_one();
+            tokio::task::yield_now().await;
+        }
+    });
+    w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
+    release.abort();
+
+    let node = w
+        .runtime
+        .conversation_plan_task(THREAD, &leaf)
+        .unwrap()
+        .node;
+    let shown = format!(
+        "{node:?} {:?}",
+        w.runtime
+            .conversation_plan_history(THREAD, None, None)
+            .unwrap()
+    );
+    assert!(!shown.contains("QUESTIONCANARY"), "{shown}");
+}

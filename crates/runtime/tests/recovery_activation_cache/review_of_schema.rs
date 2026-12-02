@@ -28,7 +28,12 @@ pub(super) fn assert_transition(
     assert_eq!(old, old_tools(new));
     let delegate = new.iter().find(|tool| tool.name == "delegate").unwrap();
     let old_delegate = old.iter().find(|tool| tool.name == "delegate").unwrap();
-    assert_ne!(old_delegate.description, delegate.description);
+    // Without the plan sentence, so only the review_of guidance can make the texts differ.
+    let without_plan = delegate
+        .description
+        .strip_suffix(plan_link_tools::DELEGATE_PLAN_SENTENCE)
+        .expect("the plan link sentence is the last change");
+    assert_ne!(old_delegate.description, without_plan);
     let mut expected = plan_link_tools::without_plan_link(&delegate.input_schema);
     assert!(
         expected["properties"]

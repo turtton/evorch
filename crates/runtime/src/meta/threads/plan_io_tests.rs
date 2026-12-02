@@ -378,3 +378,130 @@ fn hidden_plan_blocks_are_paid_for_by_the_scan_budget_and_no_public_hit_is_lost(
         assert_eq!(refs, expected, "{sweep:?}");
     }
 }
+
+const LINK_ID: &str = "PLANLINKCANARY-t9";
+
+/// A root that delegated twice: once naming a leaf of its plan (refused, which says what the
+/// plan could not take) and once without. The oversized name pushes the key past the point where
+/// the index cuts a saved call.
+fn delegator() -> Vec<Message> {
+    let long_name = "N".repeat(5000);
+    vec![
+        user(vec![text("ORDINARYTEXT kickoff delegator")]),
+        assistant(vec![
+            call_use(
+                "d1",
+                "delegate",
+                json!({"role":"explorer","prompt":"NAMEDPROMPT","plan_task_id":LINK_ID}),
+            ),
+            call_use(
+                "d2",
+                "delegate",
+                json!({"role":"explorer","prompt":"PLAINPROMPT"}),
+            ),
+            call_use(
+                "d3",
+                "delegate",
+                json!({"role":"explorer","prompt":"LONGNAMEPROMPT","name":long_name,"plan_task_id":LINK_ID}),
+            ),
+        ]),
+        user(vec![
+            call_result(
+                "d1",
+                &format!(
+                    "{} cannot be used: PLANLINKREFUSAL {LINK_ID}",
+                    crate::conversation_plan::link::PLAN_LINK_REFUSAL
+                ),
+                true,
+            ),
+            call_result("d2", "PLAINANSWER", false),
+            call_result(
+                "d3",
+                &format!(
+                    "{} cannot be used: LONGNAMEANSWER",
+                    crate::conversation_plan::link::PLAN_LINK_REFUSAL
+                ),
+                true,
+            ),
+        ]),
+    ]
+}
+
+#[test]
+fn a_delegate_naming_a_plan_leaf_and_its_refusal_are_hidden_from_every_history_tool() {
+    let f = Fixture::new();
+    f.thread("lead", Some(f.project.path()), "run-400", |_| {});
+    f.native_run("run-400", Some("lead"), None, delegator());
+    f.native_run(
+        "run-401",
+        None,
+        Some("run-400"),
+        vec![user(vec![text("BRIEFTEXT child")])],
+    );
+    f.index("run-400");
+    f.index("run-401");
+    let child = ("run-401", Some("lead"), Some(f.project.path()));
+    let gone = [
+        LINK_ID,
+        "PLANLINKREFUSAL",
+        "plan_task_id",
+        "NAMEDPROMPT",
+        "LONGNAMEPROMPT",
+    ];
+    let read = f
+        .call(
+            child,
+            "thread_read",
+            json!({"thread":"lead","view":"messages"}),
+        )
+        .unwrap()
+        .to_string();
+    for text in gone {
+        assert!(!read.contains(text), "{text}: {read}");
+    }
+    for kept in ["PLAINPROMPT", "PLAINANSWER", r#""ref":"run-400#1.1""#] {
+        assert!(read.contains(kept), "{kept}: {read}");
+    }
+    // The call and result slots stay where they were.
+    assert!(!read.contains(r#""ref":"run-400#1.0""#), "{read}");
+    for pattern in [
+        "PLANLINK",
+        "plan_task_id",
+        "NAMEDPROMPT|LONGNAMEPROMPT",
+        "LONGNAMEANSWER",
+    ] {
+        let grep = f
+            .call(
+                child,
+                "thread_grep",
+                json!({"thread":"lead","pattern":pattern,"regex":true}),
+            )
+            .unwrap();
+        assert_eq!(grep["total_hits"], 0, "{pattern}: {grep}");
+    }
+    for query in [
+        "PLANLINKCANARY",
+        "PLANLINKREFUSAL",
+        "NAMEDPROMPT",
+        "LONGNAMEPROMPT",
+        "plan_task_id",
+        "NNNNNNNNNN",
+    ] {
+        let search = f
+            .call(
+                child,
+                "thread_search",
+                json!({"query":query,"kinds":["conversation","tool_use","tool_result"]}),
+            )
+            .unwrap();
+        assert_eq!(count(&search), 0, "{query}: {search}");
+    }
+    let plain = f
+        .call(
+            child,
+            "thread_search",
+            json!({"query":"PLAINPROMPT","kinds":["tool_use"]}),
+        )
+        .unwrap();
+    assert_eq!(count(&plain), 1, "{plain}");
+}

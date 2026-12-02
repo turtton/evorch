@@ -101,6 +101,21 @@ pub(crate) fn is_plan_io(result: bool, tool_name: Option<&str>) -> bool {
     tool_name.map_or(result, |name| PLAN_TOOLS.contains(&name))
 }
 
+/// Whether a saved `delegate` call names a leaf of the caller's plan. The input is the call's
+/// JSON as saved (keys sorted, compact), so a text cut before `prompt` may have cut the key
+/// off as well, and is treated as naming one. A call without the key keeps its place in history.
+pub(crate) fn names_plan_task(tool_name: Option<&str>, input: &str, truncated: bool) -> bool {
+    tool_name == Some("delegate")
+        && (input.contains("\"plan_task_id\":") || (truncated && !input.contains("\"prompt\":")))
+}
+
+/// Whether a saved `delegate` result is the refusal of a `plan_task_id`, which says what the
+/// plan could not take.
+pub(crate) fn is_plan_refusal(tool_name: Option<&str>, text: &str) -> bool {
+    tool_name == Some("delegate")
+        && text.starts_with(crate::conversation_plan::link::PLAN_LINK_REFUSAL)
+}
+
 /// Decode only canonical messages. System, reasoning, all Anthropic replay data
 /// and Compaction are excluded; image bytes are replaced before redaction.
 /// Plan tool input and output are excluded too, keeping every other block's
@@ -112,8 +127,14 @@ pub(crate) fn normalize(
     let mut run = decode(record, redactor)?;
     for message in &mut run.messages {
         message.blocks.retain(|block| match block.kind {
-            BlockKind::ToolUse => !is_plan_io(false, block.tool_name.as_deref()),
-            BlockKind::ToolResult => !is_plan_io(true, block.tool_name.as_deref()),
+            BlockKind::ToolUse => {
+                !is_plan_io(false, block.tool_name.as_deref())
+                    && !names_plan_task(block.tool_name.as_deref(), &block.text, false)
+            }
+            BlockKind::ToolResult => {
+                !is_plan_io(true, block.tool_name.as_deref())
+                    && !is_plan_refusal(block.tool_name.as_deref(), &block.text)
+            }
             BlockKind::Text | BlockKind::ImageNote => true,
         });
     }

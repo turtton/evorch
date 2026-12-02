@@ -107,7 +107,7 @@ leaf of the caller's own plan that no run already follows; omitted, the runtime
 adds a top-level leaf (titled with the caller's `name`, at most 256 bytes, never
 with the prompt or the child's output). A named ID that is not a task of the
 caller's plan, has subtasks, is completed, or is taken is refused before any
-child starts, with a message that names no plan text. An omitted ID never stops
+child starts, with one message for all of those reasons that names no plan text. An omitted ID never stops
 a delegation: when the leaf cannot be added (the plan is full, or storage cannot
 be reached) the child still starts and a `CONVERSATION_PLAN_LINK_FAILED` warning
 says it is untracked. Only a conversation's root has a plan to follow; any other
@@ -125,6 +125,7 @@ before any notification:
 | --- | --- |
 | admission pending | `pending` |
 | child running, or waiting on a tool or input | `in_progress` |
+| the child's blocking question is unanswered (the parent's `wait` shows `needs_user_input`) | `blocked`, back to `in_progress` once answered |
 | child completed, or an interactive child finished a turn (`turn_completed`) | `completed` |
 | child failed, or its admission was refused | `blocked` |
 | child stopped, cancelled, or its admission cancelled | `interrupted` |
@@ -145,7 +146,10 @@ ended link is kept so a late notice or a retried delegation cannot bring it
 back. A plan that moves to another thread (a handoff) takes no link along. A
 notice that sets the state a leaf already has adds no revision and no event.
 If the process restarts while a child was running and the child is not
-restored, the leaf is interrupted at the end of the root's next turn.
+restored, the leaf is interrupted at the end of the root's next turn. A saved
+child that a message brings back to run is followed again from its state then,
+without a new delegation. A leaf that already shows the child's last state
+(`completed`) is kept until then.
 
 ## History tools do not replay plan input or output
 
@@ -158,7 +162,9 @@ children, and every way of reaching a record: hits, hit counts, snippets,
 `around` refs and their neighbours, continuation cursors and the existing
 search index. A `ToolResult` whose tool name cannot be determined from its
 call (no matching call, or one call ID used by two different tools) is treated
-the same way, because it may be plan output. The check is made when history is
+the same way, because it may be plan output. So is a `delegate` call that names a
+`plan_task_id` (the ID is the plan's), and the refusal result of such a call; a
+`delegate` call without one reads as before. The check is made when history is
 read, not by who owns the plan, so an owning root also cannot get its plan back
 through these tools; it calls `plan_read`.
 

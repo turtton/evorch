@@ -117,31 +117,29 @@ fn fallback_title(role: crate::Role, child: RunId) -> String {
     format!("{} {child}", format!("{role:?}").to_lowercase())
 }
 
-/// Why an explicit `plan_task_id` was refused. No text of any plan, the caller's included,
-/// and an ID of another plan is the same answer as an ID that does not exist.
+/// Every refusal of an explicit `plan_task_id` starts with this, so the history tools can hide
+/// a refused call's result as they hide the plan's own tools: what it was refused for is a
+/// fact of the plan.
+pub(crate) const PLAN_LINK_REFUSAL: &str = "invalid_request: plan_task_id";
+
+/// Why an explicit `plan_task_id` was refused. One answer for every plan-derived reason: an
+/// unknown ID, another plan's ID, a parent, a completed leaf and a taken leaf are not told
+/// apart, so the refusal carries nothing of the plan.
 fn refusal(error: &StorageError) -> String {
-    let reason = match error {
+    match error {
         StorageError::ConversationPlan(
-            PlanRejection::UnknownTask(_) | PlanRejection::ForeignTask(_),
-        ) => "is not a task of this conversation's plan",
-        StorageError::ConversationPlan(PlanRejection::LinkTargetNotLeaf(_)) => {
-            "has subtasks; name one of its leaves"
-        }
-        StorageError::ConversationPlan(PlanRejection::LinkTargetCompleted(_)) => {
-            "is completed already"
-        }
-        StorageError::ConversationPlan(PlanRejection::LinkTargetTaken(_)) => {
-            "already follows another run"
-        }
-        StorageError::Tombstoned { .. } => {
-            return "thread_deleted: this conversation was deleted".into();
-        }
-        _ => {
-            return "storage_unavailable: the plan could not be checked; nothing was started"
-                .into();
-        }
-    };
-    format!("invalid_request: plan_task_id {reason}; nothing was started")
+            PlanRejection::UnknownTask(_)
+            | PlanRejection::ForeignTask(_)
+            | PlanRejection::LinkTargetNotLeaf(_)
+            | PlanRejection::LinkTargetCompleted(_)
+            | PlanRejection::LinkTargetTaken(_),
+        ) => format!(
+            "{PLAN_LINK_REFUSAL} cannot be used: it must name an open leaf of this \
+             conversation's plan that no run follows (see plan_read); nothing was started"
+        ),
+        StorageError::Tombstoned { .. } => "thread_deleted: this conversation was deleted".into(),
+        _ => "storage_unavailable: the plan could not be checked; nothing was started".into(),
+    }
 }
 
 impl AgentRuntime {
@@ -251,9 +249,15 @@ impl AgentRuntime {
     pub(crate) fn observe_delegate(&self, child: RunId) -> Option<PlanTaskStatus> {
         // The admissions registry is never taken while the runs registry is held.
         let admission = self.admission_snapshot(child);
+        // Read as the parent's wait reads `needs_user_input`: a pending blocking question.
+        // Taken before the runs registry; nothing of the question is read.
+        let needs_user_input = self
+            .wait_questions(child)
+            .iter()
+            .any(|question| question.blocking && question.is_pending());
         let runs = crate::runtime::lock_runs(&self.shared.runs);
         if let Some(entry) = runs.get(&child) {
-            return Some(crate::runtime::plan_status(entry));
+            return Some(crate::runtime::plan_status(entry, needs_user_input));
         }
         drop(runs);
         match admission?.result {
@@ -375,6 +379,36 @@ impl AgentRuntime {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        self.start_delegate_projector(&handle);
+        let weak = self.downgrade();
+        handle.spawn(async move {
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            let _ = runtime.wait_admission(child).await;
+            let _ = tokio::task::spawn_blocking(move || runtime.project_delegate_link(child)).await;
+        });
+    }
+
+    /// A saved child came back to run (a message restored it): its leaf, if it has one, follows
+    /// it again from its state now. Nothing is read here, since the restore holds the runs
+    /// registry; the projector task and the first projection run on their own.
+    pub(crate) fn follow_restored_delegate(&self, child: RunId) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.start_delegate_projector(&handle);
+        let weak = self.downgrade();
+        handle.spawn(async move {
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || runtime.project_delegate_link(child)).await;
+        });
+    }
+
+    /// Starts, once per runtime, the task that follows every phase change.
+    fn start_delegate_projector(&self, handle: &tokio::runtime::Handle) {
         if !self
             .shared
             .plan_links
@@ -396,14 +430,6 @@ impl AgentRuntime {
                 }
             });
         }
-        let weak = self.downgrade();
-        handle.spawn(async move {
-            let Some(runtime) = weak.upgrade() else {
-                return;
-            };
-            let _ = runtime.wait_admission(child).await;
-            let _ = tokio::task::spawn_blocking(move || runtime.project_delegate_link(child)).await;
-        });
     }
 
     /// At the end of a root's turn, a tracked leaf whose child cannot be observed any more

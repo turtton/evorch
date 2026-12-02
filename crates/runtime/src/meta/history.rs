@@ -1,4 +1,4 @@
-use super::threads::normalize::is_plan_io;
+use super::threads::normalize::{is_plan_io, is_plan_refusal, names_plan_task};
 use super::{DispatchResult, error, parse, serialize};
 use crate::RunId;
 use crate::agent_loop::LoopState;
@@ -85,13 +85,17 @@ fn hide_plan_io(records: &mut [Value]) {
     for record in records {
         let content = &record["content"];
         let hidden = match content["type"].as_str() {
-            Some("tool_use") => is_plan_io(false, content["name"].as_str()),
+            Some("tool_use") => {
+                let name = content["name"].as_str();
+                is_plan_io(false, name)
+                    || names_plan_task(name, &content["input"].to_string(), false)
+            }
             Some("tool_result") => {
                 let name = content["tool_call_id"]
                     .as_str()
                     .and_then(|id| tools.get(id))
                     .and_then(Option::as_deref);
-                is_plan_io(true, name)
+                is_plan_io(true, name) || is_plan_refusal(name, &result_text(content))
             }
             _ => false,
         };
@@ -99,6 +103,17 @@ fn hide_plan_io(records: &mut [Value]) {
             record["content"] = json!({"type":"omitted","reason":"conversation_plan_io"});
         }
     }
+}
+
+/// The text parts of a saved tool result, as the other history tools join them.
+fn result_text(content: &Value) -> String {
+    content["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Builds the denial guidance; `history_source_denied` stays first for callers
@@ -415,6 +430,60 @@ mod tests {
             assert_eq!(records[3]["content"]["name"], "shell");
             assert_eq!(records[3]["block_index"], 2);
         }
+    }
+
+    #[test]
+    fn a_delegate_naming_a_plan_leaf_and_its_refusal_are_replaced_in_place() {
+        use providers::{ContentBlock, Message, Role, ToolResultContent};
+        let refusal = format!(
+            "{} cannot be used: PLANLINK-REFUSAL",
+            crate::conversation_plan::link::PLAN_LINK_REFUSAL
+        );
+        let history = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: "n".into(),
+                        name: "delegate".into(),
+                        input: json!({"plan_task_id":"PLANLINK-ID","prompt":"p","role":"explorer"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "o".into(),
+                        name: "delegate".into(),
+                        input: json!({"prompt":"ORDINARYPROMPT","role":"explorer"}),
+                    },
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_call_id: "n".into(),
+                        content: vec![ToolResultContent::Text { text: refusal }],
+                        is_error: true,
+                    },
+                    ContentBlock::ToolResult {
+                        tool_call_id: "o".into(),
+                        content: vec![ToolResultContent::Text {
+                            text: "ORDINARYANSWER".into(),
+                        }],
+                        is_error: false,
+                    },
+                ],
+            },
+        ];
+        let mut records = crate::continuity::evidence_records(&history);
+        let before = records.len();
+        hide_plan_io(&mut records);
+        assert_eq!(records.len(), before);
+        let shown = page("self", "run-1", &records, 0, 4, 0).unwrap()["records"].to_string();
+        assert!(!shown.contains("PLANLINK"), "{shown}");
+        assert!(!shown.contains("plan_task_id"), "{shown}");
+        for kept in ["ORDINARYPROMPT", "ORDINARYANSWER"] {
+            assert!(shown.contains(kept), "{kept}: {shown}");
+        }
+        assert_eq!(shown.matches("conversation_plan_io").count(), 2, "{shown}");
     }
 
     #[test]
