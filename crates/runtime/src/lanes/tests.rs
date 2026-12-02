@@ -1,4 +1,6 @@
 use super::*;
+#[path = "plan_tests.rs"]
+mod plan;
 #[path = "recovery_tests.rs"]
 mod recovery;
 use event_bus::{AgentRunPhase, EventBus, EventKind, LifecycleEvent};
@@ -42,6 +44,27 @@ impl crate::AgentModel for Model {
             && self.switched.lock().unwrap().insert(ctx.run_id.clone())
         {
             return Err(crate::RuntimeError::ModelSwitch { member: None, selected: "alternate/test".into(), resummarize: false });
+        }
+        if let Some(call) = messages.last().and_then(|m| {
+            m.content.iter().find_map(|b| match b {
+                ContentBlock::Text { text } => text.strip_prefix("tool "),
+                _ => None,
+            })
+        }) && let Some((name, input)) = call.split_once(' ')
+        {
+            return Ok(providers::ChatResponse {
+                message: Message {
+                    role: providers::Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: format!("scripted-{}", messages.len()),
+                        name: name.into(),
+                        input: serde_json::from_str(input).unwrap(),
+                    }],
+                },
+                finish_reason: providers::FinishReason::ToolUse,
+                usage: Default::default(),
+                usage_reported: true,
+            });
         }
         if messages.last().is_some_and(|m| {
             m.content

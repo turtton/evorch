@@ -9,6 +9,8 @@ mod forward_return;
 mod inspect_lanes;
 #[path = "management.rs"]
 mod management;
+#[path = "plan_link.rs"]
+mod plan_link;
 use storage::lane_control::*;
 fn rejected<T: std::fmt::Debug>(r: Result<T, StorageError>, reason: LaneOperationError) {
     assert!(

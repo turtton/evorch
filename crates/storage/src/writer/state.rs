@@ -276,6 +276,36 @@ pub(super) fn run_writer_with_index(
                 record_event_failure(&mut state, &result);
                 let _ = reply.send(result);
             }
+            Ok(Command::LaneLinked(request, reply)) => {
+                let started = Instant::now();
+                let (new, link) = *request;
+                let result = ledger_clock.write(|| {
+                    crate::repo::conversation_plan::create_lane_linked(
+                        &state.conn,
+                        &new,
+                        &link,
+                        &state.config.hard_limits,
+                        &mut state.accounting,
+                    )
+                });
+                let result = result.map(|(linked, count, bytes)| {
+                    if count > 0 {
+                        let elapsed =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        state.statistics.append_total_micros =
+                            state.statistics.append_total_micros.saturating_add(elapsed);
+                        state.statistics.max_append_micros =
+                            state.statistics.max_append_micros.max(elapsed);
+                    }
+                    state.statistics.events_written =
+                        state.statistics.events_written.saturating_add(count);
+                    state.statistics.event_payload_bytes =
+                        state.statistics.event_payload_bytes.saturating_add(bytes);
+                    linked
+                });
+                record_event_failure(&mut state, &result);
+                let _ = reply.send(result);
+            }
             Ok(Command::AdvanceHandoff(change, reply)) => {
                 let started = Instant::now();
                 let result = crate::handoffs::advance(

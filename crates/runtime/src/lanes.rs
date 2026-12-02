@@ -168,6 +168,7 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&run_id);
+        self.sync_lane_plan(&lane.lane_id);
         Ok(())
     }
 
@@ -255,6 +256,19 @@ impl AgentRuntime {
         creation_key: &str,
         brief: LaneBrief,
     ) -> Result<LaneOpened, LaneError> {
+        self.open_lane_planned(caller, creation_key, brief, None)
+    }
+
+    /// [`Self::open_lane`] with what the call asked of the lead's plan. The creation intent
+    /// and its plan leaf come before the start; what happens to the plan after the intent is
+    /// durable never fails the open.
+    pub(crate) fn open_lane_planned(
+        &self,
+        caller: RunId,
+        creation_key: &str,
+        brief: LaneBrief,
+        plan: Option<&crate::conversation_plan::lane_link::LanePlanRequest<'_>>,
+    ) -> Result<LaneOpened, LaneError> {
         let _manual = self
             .shared
             .quiesce
@@ -267,7 +281,7 @@ impl AgentRuntime {
             .validate()
             .map_err(|e| LaneError::new("invalid_brief", e))?;
         let (origin, config) = self.lane_lead(caller)?;
-        let store = self.shared.run_store.get().ok_or_else(|| {
+        self.shared.run_store.get().ok_or_else(|| {
             LaneError::new("storage_unavailable", "lane ledger is not configured")
         })?;
         let run_id = self.shared.run_ids.next();
@@ -278,25 +292,30 @@ impl AgentRuntime {
         // Only a new lane stores this; a creation-key retry returns the stored lane
         // and its title (a user rename included) unchanged.
         let title = crate::thread_title::fallback_title(&brief.objective);
-        let creation = store.handle.create_lane(NewLane {
-            lane_id: format!("lane-{run_id}"),
-            thread_id: format!("lane-thread-{run_id}"),
-            origin_thread_id: origin,
-            origin_run_id: caller.to_string(),
-            creation_key: creation_key.into(),
-            brief,
-            start_seed: serde_json::to_string(&seed)
-                .map_err(|e| LaneError::new("invalid_brief", e))?,
-            project_id: None,
-            project_root: seed
-                .project_root
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            title: Some(title),
-            at_ns: self.lane_activity_time(),
-        })?;
+        let creation = self.create_lane_planned(
+            caller,
+            NewLane {
+                lane_id: format!("lane-{run_id}"),
+                thread_id: format!("lane-thread-{run_id}"),
+                origin_thread_id: origin,
+                origin_run_id: caller.to_string(),
+                creation_key: creation_key.into(),
+                brief,
+                start_seed: serde_json::to_string(&seed)
+                    .map_err(|e| LaneError::new("invalid_brief", e))?,
+                project_id: None,
+                project_root: seed
+                    .project_root
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                title: Some(title),
+                at_ns: self.lane_activity_time(),
+            },
+            plan,
+        )?;
         let (run_id, scheduled) = self.start_lane_intent(&creation.lane)?;
         let started = scheduled && self.inspect_agent(run_id).is_ok();
+        self.sync_lane_plan(&creation.lane.lane_id);
         Ok(LaneOpened {
             lane_id: creation.lane.lane_id,
             thread_id: creation.lane.thread_id,
@@ -452,6 +471,7 @@ impl AgentRuntime {
             .handle
             .resume_lane_start(&lane.lane_id, self.lane_activity_time())?
             .lane;
+        self.sync_lane_plan(&lane.lane_id);
         match self.start_recovered(&resumed, &seed) {
             Ok(started) => Ok(started),
             Err(error) => {
@@ -461,6 +481,7 @@ impl AgentRuntime {
                     storage::lanes::LANE_START_OPERATOR_STOP,
                     self.lane_activity_time(),
                 );
+                self.sync_lane_plan(&lane.lane_id);
                 if let Err(stop_error) = stopped {
                     self.lane_delivery_diagnostic(
                         None,
@@ -510,6 +531,7 @@ impl AgentRuntime {
             store
                 .handle
                 .block_lane_start(&lane.lane_id, &reason, self.lane_activity_time())?;
+            self.sync_lane_plan(&lane.lane_id);
             tracing::warn!(lane_id = %lane.lane_id, %reason, "lane startup held after local terminal failure");
             return Ok(None);
         }

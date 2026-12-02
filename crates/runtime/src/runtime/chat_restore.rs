@@ -1077,6 +1077,9 @@ impl AgentRuntime {
             review_seed,
             recovery_continue.map(|recovery| recovery.execution),
         )?;
+        // A root that was cancelled has a new execution and a new intent now: the leaf of its
+        // lane goes back to what the lane's current facts say.
+        self.sync_lane_plan_of_root(run_id);
         #[cfg(test)]
         if let Some(execution) = source_execution {
             self.execution_hook(super::cancellation::HookPoint::ResumeRegistered, &execution);

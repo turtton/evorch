@@ -119,6 +119,7 @@ impl AgentRuntime {
                 with_current_revisions(store, &lane_id, error)
             })?;
         self.announce_lane_closed(store, &result);
+        self.sync_lane_plan(&result.lane_id);
         LaneQuestionBindingSource::schedule_lane_question_delivery(self, &lead);
         Ok(result)
     }
@@ -160,6 +161,7 @@ impl AgentRuntime {
             })
             .map_err(storage_error)?;
         self.announce_lane_closed(store, &result);
+        self.sync_lane_plan(&result.lane_id);
         if let Ok(Some(lane)) = store.handle.lane(&request.lane_id)
             && let Some(lead) = lane.lead_thread_id
         {

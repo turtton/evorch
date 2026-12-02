@@ -19,6 +19,7 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::UpsertRunContextWithReceipts(..)
         | Command::AdvanceHandoff(..)
         | Command::ConversationPlan(..)
+        | Command::LaneLinked(..)
         | Command::Recovery(..)
         | Command::CompareAndSwapRunContextRestoreState(..)
         | Command::InvalidateRunContext(..)

@@ -120,6 +120,7 @@ impl LoopState {
                 self.task.run_id,
                 &self.lane_failure_episode,
                 "runtime_failed",
+                self.interrupted() != Some(crate::InterruptKind::Cancel),
             )
         {
             runtime.lane_delivery_diagnostic(

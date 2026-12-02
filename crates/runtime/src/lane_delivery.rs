@@ -1195,7 +1195,9 @@ impl AgentRuntime {
     /// The source report/outbox transaction already applied terminal progress.
     /// Keep B's port hook inert: a delayed older report must not rewind the
     /// current artifact fingerprint or reset a newer wake batch.
-    pub fn record_lane_report_progress(&self, _report: &LaneReport) -> Result<(), LaneError> {
+    pub fn record_lane_report_progress(&self, report: &LaneReport) -> Result<(), LaneError> {
+        // A committed report changes what the lead's plan leaf shows; nothing else moves.
+        self.sync_lane_plan(&report.lane_id);
         Ok(())
     }
     pub(crate) fn lane_guard_signal(
@@ -1374,6 +1376,7 @@ impl AgentRuntime {
                 self.schedule_lane_deliveries(&lead);
             }
             // The receipt cleared the lane's current close without any ledger event.
+            self.sync_lane_plan(&lane.lane_id);
             self.lane_state_changed(
                 &lane.thread_id,
                 event_bus::DiagnosticSeverity::Info,
@@ -1515,6 +1518,7 @@ impl AgentRuntime {
             "lane_delivery_stopped",
             "operator stop",
         );
+        self.sync_lane_plan_of_thread(&thread);
         self.announce_pr_delivery_state(&thread);
         Ok(())
     }
@@ -1676,16 +1680,22 @@ impl AgentRuntime {
             "lane_delivery_resumed",
             "explicit user resume",
         );
+        self.sync_lane_plan_of_thread(&thread);
         self.announce_pr_delivery_state(&thread);
         Ok(())
     }
     /// Harness failures use one stable episode per execution/recovery attempt,
     /// independent from the number or wording of model-authored reports.
+    /// `follow_plan` is whether the lead's plan leaf is
+    /// to follow the report now. A root that ended by cancellation sets it off, because the
+    /// terminal retirement that follows is what shows the cancel, and the leaf should not pass
+    /// through the failure on the way.
     pub(crate) fn record_lane_harness_failure(
         &self,
         run: RunId,
         episode: &str,
         reason: &str,
+        follow_plan: bool,
     ) -> Result<(), LaneError> {
         let Some(store) = self.shared.run_store.get() else {
             return Ok(());
@@ -1731,7 +1741,9 @@ impl AgentRuntime {
             },
             crate::run_store::review_time_ns(),
         )?;
-        self.record_lane_report_progress(&appended.report)?;
+        if follow_plan {
+            self.record_lane_report_progress(&appended.report)?;
+        }
         self.shared.bus.emit(event_bus::Event::new(
             appended
                 .lane

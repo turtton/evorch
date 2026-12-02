@@ -101,10 +101,10 @@ pub(crate) fn is_plan_io(result: bool, tool_name: Option<&str>) -> bool {
     tool_name.map_or(result, |name| PLAN_TOOLS.contains(&name))
 }
 
-/// Whether a saved `delegate` result is the refusal of a `plan_task_id`, which says what the
-/// plan could not take.
+/// Whether a saved `delegate` or `lane_open` result is the refusal of a `plan_task_id`, which
+/// says what the plan could not take.
 pub(crate) fn is_plan_refusal(tool_name: Option<&str>, text: &str) -> bool {
-    tool_name == Some("delegate")
+    matches!(tool_name, Some("delegate" | "lane_open"))
         && text.starts_with(crate::conversation_plan::link::PLAN_LINK_REFUSAL)
 }
 

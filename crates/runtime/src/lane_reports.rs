@@ -62,6 +62,7 @@ impl AgentRuntime {
                 report,
                 crate::run_store::review_time_ns(),
             )
-            .map_err(Into::into)
+            .map_err(LaneError::from)
+            .inspect(|appended| self.sync_lane_plan(&appended.lane.lane_id))
     }
 }

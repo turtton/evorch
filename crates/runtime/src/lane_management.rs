@@ -209,6 +209,7 @@ impl AgentRuntime {
             .question_version
             .send_modify(|v| *v = v.wrapping_add(1));
         drop(completion);
+        self.sync_lane_plan(&operation.lane.lane_id);
         // UI re-query hint only: no mailbox, conversation input, delivery scheduling,
         // progress signal, Stop reset, admission, or automatic wake.
         self.lane_state_changed(

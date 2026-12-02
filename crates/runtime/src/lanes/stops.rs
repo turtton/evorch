@@ -26,6 +26,7 @@ impl AgentRuntime {
         store
             .handle
             .block_lane_start(&lane, reason, self.lane_activity_time())?;
+        self.sync_lane_plan(&lane);
         Ok(())
     }
 }
