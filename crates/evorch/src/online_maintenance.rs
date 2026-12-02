@@ -465,9 +465,37 @@ pub fn failure_of(error: &CliError) -> ReindexFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::core_client::{LaunchFailure, Unavailable};
+    use core_launcher::{BudgetError, LaunchError};
     use workbench_protocol::namespaces::maintenance::{
         ReindexGap, ReindexGapReason, ReindexSummary,
     };
+
+    #[test]
+    fn a_core_that_cannot_be_reached_started_or_used_is_an_unavailable_database() {
+        let launch = |error| LaunchFailure::new(error);
+        for error in [
+            CliError::Unavailable(Unavailable::Connect(launch(LaunchError::NotReady))),
+            CliError::StartRefused(launch(LaunchError::Budget(BudgetError::Ledger {
+                path: "/c/ledger".into(),
+                reason: "untrusted".into(),
+            }))),
+            CliError::Incompatible(launch(LaunchError::Incompatible {
+                detail: "UnsupportedVersion".into(),
+                advice: "",
+            })),
+            CliError::Disconnected,
+        ] {
+            assert!(
+                matches!(failure_of(&error), ReindexFailure::DatabaseUnavailable),
+                "{error:?}"
+            );
+        }
+        assert!(matches!(
+            failure_of(&CliError::Failed(String::new())),
+            ReindexFailure::UnrecoverableControlFailure
+        ));
+    }
 
     fn at(batches: u64) -> Totals {
         Totals {
