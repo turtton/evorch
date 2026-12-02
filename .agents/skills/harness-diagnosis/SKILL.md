@@ -117,5 +117,5 @@ cargo run -q -p evorch -- inspect events --around <unix-ns> [--window-ms 5000]
 - **storage の書き込み停止は self-improvement が有効なときだけ残る。** `StorageWriterHalted` は crash spool 経由なので、無効なら `tracing` のログ（stderr）にしか出ない。停止している間のイベントそのものは、どちらでも残らない。
 - **`events` テーブルの `session_id` は GUI では固定値。** run の絞り込みには `--run` を使う。
 - **`events.payload` は JSON の TEXT とは限らず、zstd 圧縮 BLOB（先頭 `28 B5 2F FD`）の場合がある。** 生 SQL の JSON 関数で `malformed JSON` や `json_valid=0` が出ても、破損とは判断しない。
-- 種類・run・件数の集計には `kind`、`subkind`、`run_id` 列を使う。`body_format=1` の本文は長い文字列が参照トークン化されるため、本文は `evorch inspect events --bodies resolved` で読む。
-- 生 SQL を使うときは SQLite を `mode=ro` で開く。
+- 種類・run・件数の集計には `kind`、`subkind`、`run_id` 列を使う。`body_format=1` の本文は長い文字列が参照トークン化されるため、本文は `evorch inspect events --run <run-id> --bodies resolved` で読む。
+- 生 SQL は `sqlite3 -readonly <db>` または `sqlite3 'file:<db>?mode=ro'` で開く。
