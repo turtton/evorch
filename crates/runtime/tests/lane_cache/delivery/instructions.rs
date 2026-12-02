@@ -866,3 +866,223 @@ async fn an_instruction_held_by_suppressed_recovery_is_delivered_once_after_resu
     assert_eq!(report_revisions(&n), [1, 2]);
     n.cancel().await;
 }
+
+/// The fixture's target resolution with the product's own `restore_root` (the trait default),
+/// which is where a failed wake's cause is classified.
+struct ProductRestoreHost(Arc<Host>);
+impl LaneDeliveryHost for ProductRestoreHost {
+    fn resolve(
+        &self,
+        thread: &str,
+    ) -> Result<LaneDeliveryTarget, storage::lane_delivery::LaneDeliveryNack> {
+        self.0.resolve(thread)
+    }
+    fn now_ns(&self) -> i64 {
+        self.0.now_ns()
+    }
+}
+
+/// A lane root stopped on a saved `wait` (what a cold restart leaves behind) is answered
+/// once with the chat-Resume NACK without a provider request. The human's chat Resume then
+/// continues it, and the queued instruction arrives once, in the append-only prefix.
+#[tokio::test]
+async fn a_saved_wait_lane_is_nacked_once_then_a_chat_resume_delivers_the_instruction_on_the_same_prefix()
+ {
+    use providers::{ContentBlock, Message};
+    use runtime::quiesce::{DurableWait, DurableWaitMode, WaitContinuation, WaitKind, WaitPayload};
+    let mut n = NudgeFixture::new_with_wire(Wire::Responses).await;
+    let root = n.f.lead;
+    let lead = lead_run(&n);
+    let lane_id = n.observation.lane_id.clone();
+    input(
+        &mut n.f.h,
+        root,
+        "work before the saved wait",
+        vec![text_response("lane ready")],
+        &mut n.f.events,
+    )
+    .await;
+    let before_requests = n.f.requests();
+    let before = before_requests.last().unwrap().clone();
+    assert_eq!(before["prompt_cache_key"], root.to_string());
+    n.f.host.denied.store(true, Ordering::SeqCst);
+    lead_says(
+        &mut n,
+        lead,
+        vec![
+            send(
+                "cold-send",
+                &lane_id,
+                1,
+                1,
+                "continue after the human resume",
+            ),
+            text_response("queued for the lane"),
+        ],
+    )
+    .await;
+    n.f.host.checked.notified().await;
+    for run in n.f.h.runtime.list_agents() {
+        n.f.h.runtime.cancel(run.run_id).unwrap();
+        n.f.h.runtime.wait(run.run_id).await.unwrap();
+    }
+    // The snapshot a cold restart leaves: a validated ToolsWaiting boundary on one `wait`.
+    let mut record = storage::Database::open(&n.f.config)
+        .unwrap()
+        .run_context(&root.to_string())
+        .unwrap()
+        .unwrap();
+    let mut descriptor: runtime::restore::RunRestoreDescriptor =
+        serde_json::from_str(&record.config_json).unwrap();
+    let mut messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    while messages
+        .last()
+        .is_some_and(|m| m.role != providers::Role::User)
+    {
+        messages.pop();
+    }
+    let position = messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        .count();
+    let wait_input = json!({});
+    messages.push(Message {
+        role: providers::Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "saved-wait".into(),
+            name: "wait".into(),
+            input: wait_input.clone(),
+        }],
+    });
+    descriptor.recovery_waits = vec![DurableWait {
+        requester: root,
+        targets: vec![],
+        mode: DurableWaitMode::Any,
+        tool_call_id: "saved-wait".into(),
+        completions: vec![],
+        questions: vec![],
+        answers: vec![],
+        continuation: WaitContinuation {
+            tool_name: "wait".into(),
+            legacy_result: false,
+            consume_mailbox: true,
+            payload: Some(WaitPayload {
+                position,
+                input: wait_input,
+                kind: WaitKind::Events,
+            }),
+        },
+    }];
+    descriptor.recovery_boundary = Some(runtime::checkpoint::CheckpointBoundary::ToolsWaiting);
+    descriptor.restorable = true;
+    descriptor.non_restorable_reason = None;
+    record.restorable = true;
+    record.terminal_phase = "Checkpoint".into();
+    record.messages_json = serde_json::to_string(&messages).unwrap();
+    record.config_json = serde_json::to_string(&descriptor).unwrap();
+    n.f.store.handle().upsert_run_context(&record).unwrap();
+    let saved = storage::Database::open(&n.f.config)
+        .unwrap()
+        .run_context(&root.to_string())
+        .unwrap()
+        .unwrap();
+    restart_runtime(&mut n.f.h, &n.f.config, &n.f.store);
+    assert!(n.f.h.runtime.inspect_agent(root).is_err());
+    if let Some(task) =
+        n.f.h
+            .runtime
+            .bind_lane_delivery_host(Arc::new(ProductRestoreHost(n.f.host.clone())))
+    {
+        task.abort();
+    }
+    n.f.host.denied.store(false, Ordering::SeqCst);
+    let db_path = n.f.config.db_path.clone();
+    let db = || rusqlite::Connection::open(&db_path).unwrap();
+    let notification: String = db()
+        .query_row(
+            "SELECT notification_id FROM lane_notifications WHERE destination_thread_id=?1 AND state!='obsolete'",
+            [&n.f.host.thread],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let requests_before_nack = n.f.h.mock.recorded_requests().len();
+    // The automatic wake is refused once, and every rescan only repeats the NACK.
+    for _ in 0..3 {
+        assert_eq!(
+            n.drive().await.unwrap(),
+            LaneDeliveryOutcome::Nacked(
+                storage::lane_delivery::LaneDeliveryNack::ChatResumeRequired
+            )
+        );
+    }
+    let episode =
+        n.f.store
+            .handle()
+            .active_lane_recovery(n.f.host.thread.clone())
+            .unwrap()
+            .unwrap();
+    assert_eq!(episode.attempts, 1);
+    assert_eq!(
+        episode.last_failure_class.as_deref(),
+        Some(storage::lane_delivery::CHAT_RESUME_REQUIRED)
+    );
+    assert_eq!(n.f.h.mock.recorded_requests().len(), requests_before_nack);
+    assert_eq!(n.receipts(), 0);
+    let unchanged = storage::Database::open(&n.f.config)
+        .unwrap()
+        .run_context(&root.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.messages_json, saved.messages_json);
+    assert_eq!(unchanged.config_json, saved.config_json);
+    // The human's chat Resume ends the wait and continues the same history.
+    n.f.h
+        .mock
+        .enqueue(vec![text_response("resumed after the saved wait")]);
+    let resumed_from = n.f.events.len();
+    n.f.h.runtime.resume_chat(root, chat_authority()).unwrap();
+    n.f.events
+        .extend(through_phase(&mut n.f.h.receiver, root, AgentRunPhase::Waiting).await);
+    // The Resume's own continuation received the queued instruction: one provider request
+    // carries it, and nothing is left to deliver.
+    assert!(n.f.events.len() > resumed_from);
+    assert_eq!(n.receipts(), 1);
+    // The original notification is the one received, once, and then acknowledged.
+    let received: i64 = db()
+        .query_row(
+            "SELECT count(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.notification_id')=?1",
+            [&notification],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(received, 1);
+    let state: String = db()
+        .query_row(
+            "SELECT state FROM lane_notifications WHERE notification_id=?1",
+            [&notification],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "acked");
+    assert_eq!(n.drive().await.unwrap(), LaneDeliveryOutcome::Empty);
+    n.f.followup("ordinary turn after the chat resume").await;
+    let requests = n.f.requests();
+    assert_eq!(requests.len(), before_requests.len() + 2);
+    // Every request after the resume extends the one sent before the restart: the sent
+    // history, instructions, tools, settings and affinity key are unchanged.
+    for request in &requests[before_requests.len()..] {
+        assert_append_only(Wire::Responses.protocol(), &before, request).unwrap();
+        for key in ["instructions", "tools", "model", "prompt_cache_key"] {
+            assert_eq!(request[key], before[key], "{key}");
+        }
+    }
+    for pair in requests[before_requests.len()..].windows(2) {
+        assert_append_only(Wire::Responses.protocol(), &pair[0], &pair[1]).unwrap();
+    }
+    let last = requests.last().unwrap().to_string();
+    assert_eq!(last.matches("continue after the human resume").count(), 1);
+    assert_eq!(n.f.h.mock.remaining_scripts(), 0);
+    n.f.verify(0);
+    n.cancel().await;
+}

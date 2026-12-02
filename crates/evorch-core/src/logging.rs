@@ -51,6 +51,8 @@ pub fn saved_targets() -> Targets {
         .with_target("evorch_core::backend::endpoint", Level::WARN)
         .with_target("sandbox::cpu_budget", Level::DEBUG)
         .with_target(RESTART_DIAGNOSTIC_TARGET, Level::WARN)
+        // Why a delivery wake of a lane root failed: ids and fixed kinds only.
+        .with_target(runtime::lane_delivery::WAKE_FAILURE_LOG_TARGET, Level::WARN)
         .with_target(TOOL_BODY_RETENTION_TARGET, Level::INFO)
 }
 
@@ -125,5 +127,49 @@ pub fn flush_unbounded() {
 pub fn flush() {
     if let Some(logger) = LOGGER.get() {
         logger.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The product filter keeps the wake failure's line (ids and fixed kinds) and still
+    /// drops the rest of the delivery module's output.
+    #[test]
+    fn the_saved_log_keeps_the_lane_wake_failure_and_not_other_delivery_lines() {
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(super::file_layer(move || writer.clone())),
+        );
+        tracing::warn!(
+            target: runtime::lane_delivery::WAKE_FAILURE_LOG_TARGET,
+            run_id = "run-1",
+            reason_kind = "corrupt_context",
+            "lane delivery wake failed"
+        );
+        tracing::warn!(target: "runtime::lane_delivery", "free text of another line");
+        let saved = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            saved.contains("lane delivery wake failed")
+                && saved.contains("run-1")
+                && saved.contains("corrupt_context"),
+            "{saved}"
+        );
+        assert!(!saved.contains("free text of another line"), "{saved}");
     }
 }

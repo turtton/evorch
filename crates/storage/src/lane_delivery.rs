@@ -87,6 +87,10 @@ pub enum LaneDeliveryNack {
     BindingConflict,
     Stopped,
     RestoreFailed,
+    /// The destination's saved ToolsWaiting wait can only be continued from the
+    /// lane's chat (a human Resume); an automatic wake neither aborts the wait nor
+    /// restores the history. Never retried: one actual failure suppresses it.
+    ChatResumeRequired,
     StorageFailed,
     /// The referenced PR body is absent or cannot fit the immutable input batch.
     PayloadUnavailable,
@@ -220,6 +224,17 @@ impl crate::Database {
 
 /// Maximum number of actual failed restores of one unchanged source.
 pub const LANE_RESTORE_FAILURE_LIMIT: u32 = 3;
+/// Failure class and report `reason_code` of a wake that needs the lane chat's Resume.
+pub const CHAT_RESUME_REQUIRED: &str = "chat_resume_required";
+/// What an actual failed restore of one unchanged source turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneRecoveryFailureKind {
+    /// An ordinary restore failure: retried until [`LANE_RESTORE_FAILURE_LIMIT`].
+    RestoreFailed,
+    /// Only a human Resume of the lane's chat continues the saved wait: this single
+    /// failure suppresses the episode.
+    ChatResumeRequired,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaneRecoveryState {
@@ -239,6 +254,14 @@ pub struct LaneRecoveryEpisode {
     pub last_failure_class: Option<String>,
     pub revision: u64,
     pub failure_report_ref: Option<String>,
+}
+impl LaneRecoveryEpisode {
+    /// Suppressed by a single [`LaneRecoveryFailureKind::ChatResumeRequired`] failure.
+    #[must_use]
+    pub fn is_chat_resume_required(&self) -> bool {
+        self.state == LaneRecoveryState::Suppressed
+            && self.last_failure_class.as_deref() == Some(CHAT_RESUME_REQUIRED)
+    }
 }
 /// Report CAS captured BEFORE an external restore, separate from episode identity.
 #[derive(Debug, Clone, PartialEq, Eq)]

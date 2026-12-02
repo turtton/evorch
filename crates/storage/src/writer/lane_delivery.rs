@@ -278,8 +278,36 @@ impl StorageHandle {
         attempt: LaneRecoveryAttempt,
         now_ns: i64,
     ) -> Result<LaneRecoveryFailure, StorageError> {
+        self.record_lane_recovery_failure_of(
+            claim,
+            attempt,
+            now_ns,
+            LaneRecoveryFailureKind::RestoreFailed,
+        )
+    }
+    /// [`Self::record_lane_recovery_failure`] with the failure's class: a
+    /// `ChatResumeRequired` failure suppresses the episode at once.
+    pub fn record_lane_recovery_failure_of(
+        &self,
+        claim: LaneDeliveryClaim,
+        attempt: LaneRecoveryAttempt,
+        now_ns: i64,
+        kind: LaneRecoveryFailureKind,
+    ) -> Result<LaneRecoveryFailure, StorageError> {
         self.close_archive_job(move |conn| {
-            crate::repo::lane_delivery::fail_recovery(conn, &claim, attempt, now_ns)
+            crate::repo::lane_delivery::fail_recovery(conn, &claim, attempt, now_ns, kind)
+        })
+    }
+    /// The same for a pull request claim, whose episode is the destination's.
+    pub fn record_pr_recovery_failure_of(
+        &self,
+        claim: crate::pull_request_auto_fix::PrDeliveryClaim,
+        attempt: LaneRecoveryAttempt,
+        now_ns: i64,
+        kind: LaneRecoveryFailureKind,
+    ) -> Result<LaneRecoveryFailure, StorageError> {
+        self.close_archive_job(move |conn| {
+            crate::repo::lane_delivery::fail_recovery(conn, &claim, attempt, now_ns, kind)
         })
     }
     pub fn resolve_lane_recovery(&self, attempt: LaneRecoveryAttempt) -> Result<(), StorageError> {
@@ -320,8 +348,31 @@ impl StorageHandle {
         attempt: LaneRecoveryAttempt,
         now_ns: i64,
     ) -> Result<LaneRecoveryFailure, StorageError> {
+        self.record_lane_destination_recovery_failure_of(
+            attempt,
+            now_ns,
+            LaneRecoveryFailureKind::RestoreFailed,
+        )
+    }
+    pub fn record_lane_destination_recovery_failure_of(
+        &self,
+        attempt: LaneRecoveryAttempt,
+        now_ns: i64,
+        kind: LaneRecoveryFailureKind,
+    ) -> Result<LaneRecoveryFailure, StorageError> {
         self.close_archive_job(move |conn| {
-            crate::repo::lane_delivery::fail_destination_recovery(conn, attempt, now_ns)
+            crate::repo::lane_delivery::fail_destination_recovery(conn, attempt, now_ns, kind)
+        })
+    }
+    /// The destination's episode suppressed by a single `ChatResumeRequired` failure of
+    /// `root`'s unchanged snapshot, if any. Read only: it creates no episode.
+    pub fn lane_chat_resume_suppression(
+        &self,
+        thread: String,
+        root: String,
+    ) -> Result<Option<LaneRecoveryEpisode>, StorageError> {
+        self.lane_job(false, move |conn| {
+            crate::repo::lane_delivery::chat_resume_suppression(conn, &thread, &root)
         })
     }
 }
