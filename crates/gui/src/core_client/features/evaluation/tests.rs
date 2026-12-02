@@ -18,7 +18,7 @@ use workbench_protocol::{
     wire::Revision,
 };
 
-fn view(id: &OperationId, state: OperationState) -> OperationView {
+pub(super) fn view(id: &OperationId, state: OperationState) -> OperationView {
     OperationView {
         operation_id: id.clone(),
         state,
@@ -27,11 +27,11 @@ fn view(id: &OperationId, state: OperationState) -> OperationView {
     }
 }
 
-fn group_id(id: &str) -> EvaluationGroupId {
+pub(super) fn group_id(id: &str) -> EvaluationGroupId {
     EvaluationGroupId::new(id).unwrap()
 }
 
-fn row(id: &str, presence: ArtifactPresence) -> EvaluationGroupSummary {
+pub(super) fn row(id: &str, presence: ArtifactPresence) -> EvaluationGroupSummary {
     let present = presence == ArtifactPresence::Present;
     EvaluationGroupSummary {
         group: group_id(id),
@@ -46,7 +46,7 @@ fn row(id: &str, presence: ArtifactPresence) -> EvaluationGroupSummary {
     }
 }
 
-fn artifact(
+pub(super) fn artifact(
     group: &str,
     member: &str,
     kind: EvaluationArtifactKind,
@@ -60,7 +60,7 @@ fn artifact(
     }
 }
 
-fn member(group: &str, name: &str, report: ArtifactPresence) -> EvaluationMemberSummary {
+pub(super) fn member(group: &str, name: &str, report: ArtifactPresence) -> EvaluationMemberSummary {
     EvaluationMemberSummary {
         member: EvaluationMemberId::new(name).unwrap(),
         index: 0,
@@ -88,7 +88,7 @@ fn member(group: &str, name: &str, report: ArtifactPresence) -> EvaluationMember
     }
 }
 
-fn list_answer(id: &OperationId, items: Vec<EvaluationGroupSummary>) -> FeatureReply {
+pub(super) fn list_answer(id: &OperationId, items: Vec<EvaluationGroupSummary>) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::List(Box::new(
         ReadOutcome {
             operation: view(id, OperationState::Ready),
@@ -106,7 +106,7 @@ fn list_answer(id: &OperationId, items: Vec<EvaluationGroupSummary>) -> FeatureR
     )))))
 }
 
-fn group_answer(id: &OperationId, detail: EvaluationGroupDetail) -> FeatureReply {
+pub(super) fn group_answer(id: &OperationId, detail: EvaluationGroupDetail) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::Group(
         Box::new(ReadOutcome {
             operation: view(id, OperationState::Ready),
@@ -115,7 +115,7 @@ fn group_answer(id: &OperationId, detail: EvaluationGroupDetail) -> FeatureReply
     ))))
 }
 
-fn detail(
+pub(super) fn detail(
     phase: EvaluationGroupPhase,
     members: Vec<EvaluationMemberSummary>,
 ) -> EvaluationGroupDetail {
@@ -437,7 +437,7 @@ fn an_unverified_group_says_what_unverified_means_and_its_candidate_folds() {
     screen.get_by_label("Threads");
 }
 
-fn report_answer(id: &OperationId, text: &str) -> FeatureReply {
+pub(super) fn report_answer(id: &OperationId, text: &str) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Evaluation(EvaluationReply::Report(
         Box::new(ReadOutcome {
             operation: view(id, OperationState::Ready),

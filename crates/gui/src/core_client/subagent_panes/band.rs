@@ -1,15 +1,18 @@
-//! The band of finished subagents: one row under the list, where a run that ended is
-//! picked to read its text. Narrow, the runs are one dropdown; wide, they are a row to
-//! scroll sideways. Either way they are the same candidates, each with how it ended and
-//! whether that was read.
-use egui::{ComboBox, RichText, ScrollArea, Ui, WidgetInfo, WidgetType};
+//! The band under the list of the Subagents tab: one row where a finished subagent, or an
+//! evaluation of the thread, is picked to be read. Narrow, they are one dropdown; wide, they
+//! are a row to scroll sideways. Either way they are the same candidates: each run with how
+//! it ended and whether that was read, each evaluation with how far it came.
+use egui::{ComboBox, Label, RichText, ScrollArea, Ui, WidgetInfo, WidgetType};
 use workbench_protocol::ids::RunId;
 
 use super::layout;
+use crate::core_client::features::evaluation::related::EvalKey;
+use crate::panes::evaluation_widgets::member_phase_label;
 use crate::panes::phase_glyph::phase_glyph;
 use crate::panes::tab_attention::{PaneAttention, tab_title, thread_phase_attention};
-use crate::theme::text::section;
+use crate::theme::text::{muted, section};
 use crate::theme::tokens::{ThreadRunPhase, phase_hint};
+use crate::theme::widgets::ghost;
 
 /// How many characters of a name a chip of the wide row shows; the whole name is its hover
 /// text and its accessible name.
@@ -43,6 +46,44 @@ impl Candidate {
     }
 }
 
+/// An evaluation member of the thread the band offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalCandidate {
+    pub key: EvalKey,
+    /// The group and the member, as the chip says them.
+    pub label: String,
+    /// How far the member came, in the words of the Evaluations tab.
+    pub phase: &'static str,
+}
+
+impl EvalCandidate {
+    pub fn new(
+        key: EvalKey,
+        phase: workbench_protocol::namespaces::evaluation::EvaluationMemberPhase,
+    ) -> Self {
+        Self {
+            label: format!("{} · {}", key.group.as_str(), key.member.as_str()),
+            phase: member_phase_label(phase),
+            key,
+        }
+    }
+
+    /// What names the candidate to a screen reader: the evaluation and how far it came.
+    pub fn accessible_name(&self) -> String {
+        format!("Evaluation {}, {}", self.label, self.phase)
+    }
+}
+
+/// What the band says of the evaluations: what was confirmed, and what was not looked at.
+pub struct EvalSection<'a> {
+    pub candidates: &'a [EvalCandidate],
+    pub open: Option<&'a EvalKey>,
+    /// The few words that tell how far the reading came, beside the candidates.
+    pub summary: &'a str,
+    /// The whole account of what was and was not looked at.
+    pub note: &'a str,
+}
+
 /// What the band is drawn from.
 pub struct Band<'a> {
     pub candidates: &'a [Candidate],
@@ -50,6 +91,19 @@ pub struct Band<'a> {
     /// The strongest of what is unread among all the candidates, which the closed dropdown
     /// shows whichever one is selected.
     pub unread: PaneAttention,
+    /// The evaluations of the thread, while they can be read at all.
+    pub evals: Option<EvalSection<'a>>,
+}
+
+/// What the person picked in the band.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    /// A finished run, to open or to close.
+    Run(RunId),
+    /// An evaluation member, to open or to close.
+    Eval(EvalKey),
+    /// Read the evaluations of the thread again.
+    Refresh,
 }
 
 impl Band<'_> {
@@ -61,6 +115,57 @@ impl Band<'_> {
         self.candidates
             .iter()
             .find(|candidate| Some(&candidate.run) == self.open)
+    }
+
+    fn selected_eval(&self) -> Option<&EvalCandidate> {
+        let section = self.evals.as_ref()?;
+        section
+            .candidates
+            .iter()
+            .find(|candidate| Some(&candidate.key) == section.open)
+    }
+
+    fn eval_count(&self) -> usize {
+        self.evals
+            .as_ref()
+            .map_or(0, |evals| evals.candidates.len())
+    }
+
+    /// What the closed dropdown says when nothing is selected.
+    fn title(&self) -> String {
+        let runs = self.candidates.len();
+        let evals = self.eval_count();
+        match (runs, evals) {
+            (0, 0) => match self.evals.as_ref().map_or("", |evals| evals.summary) {
+                "" => "Evaluations (0)".to_owned(),
+                summary => format!("Evaluations (0) · {summary}"),
+            },
+            (0, evals) => format!("Evaluations ({evals})"),
+            (runs, 0) => format!("Finished subagents ({runs})"),
+            (runs, evals) => format!("Finished subagents ({runs}) · Evaluations ({evals})"),
+        }
+    }
+
+    /// The dropdown's accessible name: how many of each, and how many runs are unread.
+    fn name(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.candidates.is_empty() {
+            let unread = self.unread_count();
+            parts.push(format!(
+                "Finished subagents: {}{}",
+                self.candidates.len(),
+                if unread == 0 {
+                    String::new()
+                } else {
+                    format!(", {unread} unread")
+                }
+            ));
+        }
+        // With no run to name, the evaluations are the whole band, whatever their count.
+        if self.eval_count() > 0 || (self.candidates.is_empty() && self.evals.is_some()) {
+            parts.push(format!("Evaluations: {}", self.eval_count()));
+        }
+        parts.join("; ")
     }
 }
 
@@ -97,34 +202,58 @@ fn candidate(ui: &mut Ui, candidate: &Candidate, selected: bool, shorten_name: b
     clicked
 }
 
-/// The band's row; returns the run the person picked, to open or to close.
-pub fn row(ui: &mut Ui, band: &Band<'_>) -> Option<RunId> {
+/// One evaluation member.
+fn eval_candidate(ui: &mut Ui, item: &EvalCandidate, selected: bool, shorten_name: bool) -> bool {
+    let text = if shorten_name {
+        shorten(&item.label)
+    } else {
+        item.label.clone()
+    };
+    let response = ui.selectable_label(selected, text);
+    let label = item.accessible_name();
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label.clone())
+    });
+    response.on_hover_text(label).clicked()
+}
+
+/// The band's row; returns what the person picked.
+pub fn row(ui: &mut Ui, band: &Band<'_>) -> Option<Pick> {
     let mut picked = None;
     if layout::dropdown(ui.available_width()) {
-        let count = band.candidates.len();
-        let title = band.selected().map_or_else(
-            || format!("Finished subagents ({count})"),
-            |selected| selected.name.clone(),
-        );
-        let unread = band.unread_count();
-        let name = format!(
-            "Finished subagents: {count}{}",
-            if unread == 0 {
-                String::new()
-            } else {
-                format!(", {unread} unread")
-            }
-        );
+        let title = band
+            .selected()
+            .map(|selected| selected.name.clone())
+            .or_else(|| band.selected_eval().map(|selected| selected.label.clone()))
+            .unwrap_or_else(|| band.title());
+        let name = band.name();
         let response = ComboBox::from_id_salt("subagent-finished-band")
             .width(ui.available_width())
             .selected_text(tab_title(title, band.unread))
             .show_ui(ui, |ui| {
-                ui.label(section("Finished subagents"));
+                if !band.candidates.is_empty() {
+                    ui.label(section("Finished subagents"));
+                }
                 for item in band.candidates {
                     if candidate(ui, item, Some(&item.run) == band.open, false) {
-                        picked = Some(item.run.clone());
+                        picked = Some(Pick::Run(item.run.clone()));
                         ui.close();
                     }
+                }
+                let Some(evals) = &band.evals else {
+                    return;
+                };
+                ui.label(section("Evaluations of this thread"));
+                for item in evals.candidates {
+                    if eval_candidate(ui, item, Some(&item.key) == evals.open, false) {
+                        picked = Some(Pick::Eval(item.key.clone()));
+                        ui.close();
+                    }
+                }
+                ui.add(Label::new(muted(evals.note)).wrap());
+                if ui.add(ghost("Check evaluations again")).clicked() {
+                    picked = Some(Pick::Refresh);
+                    ui.close();
                 }
             });
         accessible_combo(&response.response, &name);
@@ -134,11 +263,33 @@ pub fn row(ui: &mut Ui, band: &Band<'_>) -> Option<RunId> {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(section("Finished"));
+                    if !band.candidates.is_empty() {
+                        ui.label(section("Finished"));
+                    }
                     for item in band.candidates {
                         if candidate(ui, item, Some(&item.run) == band.open, true) {
-                            picked = Some(item.run.clone());
+                            picked = Some(Pick::Run(item.run.clone()));
                         }
+                    }
+                    let Some(evals) = &band.evals else {
+                        return;
+                    };
+                    if !band.candidates.is_empty() {
+                        ui.separator();
+                    }
+                    ui.label(section("Evaluations"));
+                    for item in evals.candidates {
+                        if eval_candidate(ui, item, Some(&item.key) == evals.open, true) {
+                            picked = Some(Pick::Eval(item.key.clone()));
+                        }
+                    }
+                    ui.label(muted(evals.summary)).on_hover_text(evals.note);
+                    if ui
+                        .add(ghost("Check again"))
+                        .on_hover_text("Read the evaluations of this thread again")
+                        .clicked()
+                    {
+                        picked = Some(Pick::Refresh);
                     }
                 });
             });
@@ -194,6 +345,7 @@ mod tests {
                             candidates: &candidates,
                             open: None,
                             unread: PaneAttention::Error,
+                            evals: None,
                         },
                     );
                 });

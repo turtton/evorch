@@ -88,6 +88,13 @@ impl Read {
         }
     }
 
+    /// Whether the data of the ask made at `generation` was already taken: a second answer
+    /// of the same operation (the one asked again after its event, or a repeated one) is
+    /// then not applied a second time.
+    pub fn is_applied(&self, generation: u64) -> bool {
+        generation == self.generation && self.phase == Phase::Ready
+    }
+
     /// Whether the same request is to be asked again now (once per settling).
     pub fn take_ask_again(&mut self) -> bool {
         std::mem::take(&mut self.ask_again)

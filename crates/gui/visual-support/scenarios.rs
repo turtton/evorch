@@ -936,7 +936,12 @@ impl Built {
                         )),
                     ) => QueryReply::Diagnostics(DiagnosticsReply::ProviderQuotas(quotas())),
                     // Features of panes these screens do not show; their first reads stay open too.
-                    (_, FeatureRequest::Query(Query::Diagnostics(_) | Query::PullRequests(_))) => {
+                    (
+                        _,
+                        FeatureRequest::Query(
+                            Query::Diagnostics(_) | Query::PullRequests(_) | Query::Evaluation(_),
+                        ),
+                    ) => {
                         self.held_queries += 1;
                         continue;
                     }

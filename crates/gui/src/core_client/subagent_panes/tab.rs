@@ -12,12 +12,16 @@ use egui::{
 };
 use workbench_protocol::ids::RunId;
 
-use super::band::{self, Band, Candidate};
+use super::band::{self, Band, Candidate, EvalCandidate, EvalSection, Pick};
 use super::column::{self, Column, Info, Outcome};
 use super::layout::{self, Below, Metrics};
 use crate::core_client::conversation::{self, RunBody};
+use crate::core_client::features::diagnostics::read::phase_label;
+use crate::core_client::features::evaluation::related::{EvalKey, Related};
+use crate::core_client::features::evaluation::{MemberView, member_view};
 use crate::core_client::shell::Viewer;
 use crate::panes::tab_attention::run_phase;
+use crate::theme::text::{medium, muted};
 use crate::theme::tokens::{SP_1, SP_2};
 use crate::theme::widgets::ghost;
 
@@ -48,19 +52,49 @@ fn candidates(viewer: &Viewer<'_, '_>) -> Vec<Candidate> {
         .collect()
 }
 
+/// What the band offers of the evaluations: the members of the selected thread that were
+/// found, and what the reading of them confirmed. None while the evaluations cannot be read.
+struct Evals {
+    candidates: Vec<EvalCandidate>,
+    summary: String,
+    note: String,
+}
+
+fn evals(viewer: &Viewer<'_, '_>) -> Option<Evals> {
+    let related = viewer.pass.related_evaluations()?;
+    let thread = viewer.selection.thread.as_ref()?;
+    if related.subject() != Some(thread) {
+        return None;
+    }
+    Some(Evals {
+        candidates: related
+            .found()
+            .iter()
+            .map(|found| EvalCandidate::new(found.key.clone(), found.member.phase))
+            .collect(),
+        summary: related.summary(),
+        note: related.note(),
+    })
+}
+
 pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
     viewer.subagents.mark_drawn();
+    if let Some(thread) = viewer.selection.thread.clone() {
+        viewer.pass.related_observe(&thread);
+    }
     let metrics = Metrics::of(ui);
     let tab = ui.available_rect_before_wrap();
     ui.interact(tab, ui.id().with("subagents-tab"), Sense::hover())
         .widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, "Subagents tab content"));
 
     let candidates = candidates(viewer);
+    let evals = evals(viewer);
     let running = viewer.subagents.running().len();
-    let open = viewer.subagents.open().cloned();
     let below = Below {
-        band: !candidates.is_empty(),
-        open: open.is_some(),
+        // The band is also there with no candidate at all while the evaluations can be read:
+        // what the reading confirmed, and the button to read again, are in it.
+        band: !candidates.is_empty() || evals.is_some(),
+        open: viewer.subagents.is_open(),
         running: running > 0,
     };
     if !below.band && !below.running {
@@ -90,7 +124,7 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
             viewer,
             ui,
             &candidates,
-            open.as_ref(),
+            evals.as_ref(),
             below,
             metrics,
             pane_min,
@@ -113,11 +147,17 @@ fn stack(
     viewer: &mut Viewer<'_, '_>,
     ui: &mut Ui,
     candidates: &[Candidate],
-    open: Option<&RunId>,
+    evals: Option<&Evals>,
     below: Below,
     metrics: Metrics,
     pane_min: f32,
 ) {
+    let opened = viewer
+        .subagents
+        .open()
+        .cloned()
+        .map(Opened::Run)
+        .or_else(|| viewer.subagents.open_eval().cloned().map(Opened::Eval));
     let mut room = ui.max_rect();
     if below.band {
         let row = Rect::from_min_size(room.min, vec2(room.width(), metrics.band_row()));
@@ -130,20 +170,32 @@ fn stack(
                 ui,
                 &Band {
                     candidates,
-                    open,
+                    open: match &opened {
+                        Some(Opened::Run(run)) => Some(run),
+                        _ => None,
+                    },
                     unread,
+                    evals: evals.map(|evals| EvalSection {
+                        candidates: &evals.candidates,
+                        open: match &opened {
+                            Some(Opened::Eval(key)) => Some(key),
+                            _ => None,
+                        },
+                        summary: &evals.summary,
+                        note: &evals.note,
+                    }),
                 },
             )
         });
-        if let Some(run) = picked {
-            viewer.subagents.toggle(&run);
+        if let Some(pick) = picked {
+            apply(viewer, pick);
             ui.ctx().request_repaint();
         }
         room.min.y = row.max.y;
     }
     let needed =
         if below.open { pane_min } else { 0.0 } + if below.running { pane_min } else { 0.0 };
-    if let Some(run) = open.filter(|_| room.height() < needed) {
+    if let Some(opened) = opened.as_ref().filter(|_| room.height() < needed) {
         // Too short for the text and a pane: each keeps its least and the part under the
         // band scrolls, so every one is reached.
         column::fixed(ui, room, |ui| {
@@ -155,7 +207,7 @@ fn stack(
                         .allocate_exact_size(vec2(ui.available_width(), pane_min), Sense::hover());
                     // Out of the view, the text keeps its room and is not laid out.
                     if ui.clip_rect().intersects(rect) {
-                        column::fixed(ui, rect, |ui| open_text(viewer, ui, run, metrics));
+                        column::fixed(ui, rect, |ui| open_content(viewer, ui, opened, metrics));
                     }
                     if below.running {
                         panes(viewer, ui, metrics, true);
@@ -164,15 +216,129 @@ fn stack(
         });
         return;
     }
-    if let Some(run) = open {
+    if let Some(opened) = &opened {
         let height = layout::open_height(room.height(), below.running, pane_min);
         let rect = Rect::from_min_size(room.min, vec2(room.width(), height));
-        column::fixed(ui, rect, |ui| open_text(viewer, ui, run, metrics));
+        column::fixed(ui, rect, |ui| open_content(viewer, ui, opened, metrics));
         room.min.y = rect.max.y;
     }
     if below.running {
         column::fixed(ui, room, |ui| panes(viewer, ui, metrics, false));
     }
+}
+
+/// What the band has open under it.
+enum Opened {
+    Run(RunId),
+    Eval(EvalKey),
+}
+
+/// What the person picked in the band. An evaluation's report is read when it is opened, and
+/// the one of an evaluation that is closed or left is forgotten.
+fn apply(viewer: &mut Viewer<'_, '_>, pick: Pick) {
+    match pick {
+        Pick::Run(run) => {
+            let left_eval = viewer.subagents.open_eval().is_some();
+            viewer.subagents.toggle(&run);
+            if left_eval && viewer.subagents.open_eval().is_none() {
+                viewer.pass.related_select(None);
+            }
+        }
+        Pick::Eval(key) => {
+            let open = viewer.subagents.toggle_eval(&key);
+            viewer.pass.related_select(open.then_some(key));
+        }
+        Pick::Refresh => viewer.pass.related_refresh(),
+    }
+}
+
+fn open_content(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, opened: &Opened, metrics: Metrics) {
+    match opened {
+        Opened::Run(run) => open_text(viewer, ui, run, metrics),
+        Opened::Eval(key) => open_eval(viewer, ui, key, metrics),
+    }
+}
+
+/// The page of the evaluation member `key` under the band, with a button to close it: its
+/// progress and report as the Evaluations tab shows them, what the reading of the thread's
+/// evaluations did and did not confirm, and where to find the rest.
+fn open_eval(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, key: &EvalKey, metrics: Metrics) {
+    let rect = ui.max_rect().shrink2(vec2(SP_2, SP_1));
+    let head = Rect::from_min_size(rect.min, vec2(rect.width(), metrics.heading(false)));
+    let text = Rect::from_min_max(pos2(rect.min.x, head.max.y), rect.max);
+    let mut close = false;
+    column::fixed(ui, head, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.add(ghost("Close")).clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let label = format!(
+                        "Evaluation {} · {}",
+                        key.group.as_str(),
+                        key.member.as_str()
+                    );
+                    ui.add(egui::Label::new(medium(&label)).truncate())
+                        .on_hover_text(label);
+                });
+            });
+        });
+    });
+    let label = format!(
+        "Page of evaluation {} · {}",
+        key.group.as_str(),
+        key.member.as_str()
+    );
+    column::fixed(ui, text, |ui| {
+        ui.interact(text, ui.id().with("eval-region"), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(WidgetType::Panel, true, &label));
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt(("subagent-eval", key.group.as_str(), key.member.as_str()))
+                .max_rect(text),
+            |ui| {
+                ScrollArea::vertical()
+                    .id_salt("subagent-eval-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(related) = viewer.pass.related_evaluations() {
+                            eval_page(ui, related, key);
+                        }
+                    });
+            },
+        );
+    });
+    if close {
+        viewer.subagents.close();
+        viewer.pass.related_select(None);
+    }
+}
+
+fn eval_page(ui: &mut Ui, related: &Related, key: &EvalKey) {
+    let own = related.selected() == Some(key);
+    let shown = related.member(key);
+    member_view(
+        ui,
+        &MemberView {
+            group: &key.group,
+            member: &key.member,
+            shown,
+            report: related.report().filter(|_| own),
+            id_prefix: "subagent-band-evaluation-report",
+        },
+    );
+    if own {
+        phase_label(ui, related.report_phase());
+    }
+    if shown.is_none() && !related.reading() {
+        ui.label(muted(
+            "Not among the members the latest reading confirmed for this thread.",
+        ));
+    }
+    ui.separator();
+    ui.label(muted(related.note()));
+    ui.label(muted(
+        "Every evaluation, of any thread, is in the Evaluations tab.",
+    ));
 }
 
 /// The text of the finished subagent `run` under the band, with a button to close it.
