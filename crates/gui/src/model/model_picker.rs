@@ -159,11 +159,11 @@ impl ModelPickerState {
     }
 
     /// Apply or Enter in the options step: the draft is the selection, once each of its values
-    /// that was not already chosen for this model is offered by `profiles` (what the picker
-    /// shows now): one picked here, or carried over from another model. A value that is not
-    /// (the model list changed while the picker was open) is put back to what this model had
-    /// (or the default), nothing is chosen and [`Self::refused`] asks to choose again. A value
-    /// already chosen for this model (saved, perhaps unconfirmed) is not judged.
+    /// that was not already chosen for this model is offered by `profiles` now (or is `None`).
+    /// A value that is not (the model list changed while the picker was open) is put back to
+    /// what this model had (or the default), nothing is chosen and [`Self::refused`] asks to
+    /// choose again. A value already chosen for this model (saved, perhaps unconfirmed) is not
+    /// judged.
     pub fn apply(&mut self, profiles: &[ProfileSummary]) -> Option<Option<ModelPreference>> {
         let PickerStage::Options {
             draft,
@@ -174,12 +174,16 @@ impl ModelPickerState {
         else {
             return None;
         };
-        let efforts = effort_rows(initial, profiles);
+        let efforts = effort_choices(initial, profiles);
+        let effort_is_offered = draft
+            .reasoning_effort
+            .as_ref()
+            .is_none_or(|effort| efforts.contains(effort));
         let options = attribute_options(initial, profiles);
         let saved = saved.as_deref();
         let mut stale = false;
         if saved.map(|saved| &saved.reasoning_effort) != Some(&draft.reasoning_effort)
-            && !efforts.contains(&draft.reasoning_effort)
+            && !effort_is_offered
         {
             draft.reasoning_effort = saved.and_then(|saved| saved.reasoning_effort.clone());
             stale = true;
@@ -975,6 +979,63 @@ mod tests {
             state.open(Some(&saved), &unread);
             assert_eq!(state.choose_row(&row("two"), Some(&saved), &unread), None);
             assert_eq!(state.apply(&unread), Some(Some(saved)));
+        }
+
+        // Given: an effort carried from another model, and an effort saved for this model
+        // When: the profile list changes while the picker is open and Apply is pressed
+        // Then: the carried, now-unoffered effort is refused, but this model's saved value stays
+        #[test]
+        fn apply_checks_offered_efforts_but_keeps_this_models_saved_effort() {
+            let row = |model: &str| {
+                PickerRow::Model(ModelOption {
+                    preference: preference("p", model),
+                    provider: "",
+                    display_name: None,
+                })
+            };
+            let offered = [profile(
+                "p",
+                ProviderKind::OpenaiCompatible,
+                &["source", "target"],
+                &[("target", &["high"])],
+            )];
+            let changed = [profile(
+                "p",
+                ProviderKind::OpenaiCompatible,
+                &["source", "target"],
+                &[("target", &["low"])],
+            )];
+
+            let carried = ModelPreference {
+                reasoning_effort: Some("high".into()),
+                ..preference("p", "source")
+            };
+            let mut state = ModelPickerState::default();
+            state.open(Some(&carried), &offered);
+            assert_eq!(
+                state.choose_row(&row("target"), Some(&carried), &offered),
+                None
+            );
+            assert_eq!(
+                state.draft_mut().unwrap().reasoning_effort.as_deref(),
+                Some("high")
+            );
+            assert_eq!(state.apply(&changed), None);
+            assert!(state.refused);
+            assert_eq!(state.draft_mut().unwrap().reasoning_effort, None);
+            assert_eq!(state.apply(&changed), Some(Some(preference("p", "target"))));
+
+            let saved = ModelPreference {
+                reasoning_effort: Some("high".into()),
+                ..preference("p", "target")
+            };
+            state.open(Some(&saved), &offered);
+            assert_eq!(
+                state.choose_row(&row("target"), Some(&saved), &offered),
+                None
+            );
+            assert_eq!(state.apply(&changed), Some(Some(saved.clone())));
+            assert_eq!(state.stage, PickerStage::Models);
         }
 
         // Given: `two` at Blue chosen, and `three`, which offers Blue too
