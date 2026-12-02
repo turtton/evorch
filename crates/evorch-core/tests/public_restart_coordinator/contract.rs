@@ -523,19 +523,19 @@ async fn listing_neither_probes_targets_nor_exposes_local_paths() {
 
 #[tokio::test]
 async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
-    for (target, expected) in [
-        (
-            3,
-            "Workbench protocol mismatch: running core v1, restart target v3. A cold restart is required to use this target.",
-        ),
-        (
-            0,
-            "restart target executable or handoff format is incompatible",
-        ),
-    ] {
+    use workbench_protocol::namespaces::lifecycle::restart::PROTOCOL_MISMATCH_PREFIX;
+    // Only a real protocol difference is a confirmed mismatch. protocol 0 is a
+    // broken description and another snapshot format is a format difference
+    // that is not told apart here: both keep the generic reason.
+    for case in ["protocol 3", "protocol 0", "snapshot format"] {
         let f = Fixture::new().await;
-        // protocol 0 is a broken description, not a version difference.
-        f.describe_target_protocol(target);
+        match case {
+            "protocol 3" => f.describe_target_protocol(3),
+            "protocol 0" => f.describe_target_protocol(0),
+            _ => {
+                f.describe_target_snapshot_format(evorch_core::restart::SNAPSHOT_FORMAT_VERSION + 1)
+            }
+        }
         let failure = result(&f, f.request("protocol-mismatch").await)
             .await
             .unwrap_err();
@@ -547,10 +547,38 @@ async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
                 reason: RestartRefusalReason::TargetExecutableChanged,
             })
         );
-        if target == 3 {
-            assert_eq!(failure.message, expected);
+        if case == "protocol 3" {
+            let message = &failure.message;
+            assert!(
+                message.starts_with(&format!(
+                    "{PROTOCOL_MISMATCH_PREFIX} running core v1, restart target v3."
+                )),
+                "{message}"
+            );
+            let steps = [
+                "Cleanly stop the running core",
+                "wait for it to exit",
+                "cold-start the target build",
+            ]
+            .map(|step| {
+                message
+                    .find(step)
+                    .unwrap_or_else(|| panic!("{step}: {message}"))
+            });
+            assert!(steps.is_sorted(), "{message}");
         } else {
-            assert!(failure.message.starts_with(expected), "{}", failure.message);
+            assert!(
+                failure
+                    .message
+                    .starts_with("restart target executable or handoff format is incompatible"),
+                "{}",
+                failure.message
+            );
+            assert!(
+                !failure.message.starts_with(PROTOCOL_MISMATCH_PREFIX),
+                "{}",
+                failure.message
+            );
         }
         for leaked in [f.root().to_str().unwrap(), "target.sh", "/bin/sh"] {
             assert!(!failure.message.contains(leaked), "{}", failure.message);

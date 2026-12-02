@@ -778,6 +778,7 @@ implementation:
   - CLI: `evorch core restart targets` / `status` / `request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] [--user-config DIR]` / `cancel` / `interrupt (--blocker N | --run ID) [--yes]`。
   - GUI: 「Restart core」から登録済み target ID を選択して実行する（`--interrupt-on-timeout` は GUI では有効化しない）。
   - 待ちが終わらないとき・取消時は、`RestartDiagnostic`（stage・reason・最大 16 件の blocker 一覧）と事前拒否理由（`InvocationsRunning`、`ApprovalsPending`、`ArchivedChildWithoutAuthority`、`ChildReapUnconfirmed` 等）が表示される。実行中の shell で止まっている場合は、通常の操作で対象 run の shell job を終了させてから再要求する（待機中なら完了次第そのまま進む）。`evorch core restart interrupt`（GUI「Interrupt this shell…」）で listed な shell を個別中断でき、capture 前なら `evorch core restart cancel`（GUI「Cancel restart」）で取り消せる。なお、再起動準備中（`RestartBusy`）に個別の Stop を行うと `StopUnconfirmed` となり、既に入っていた Stop は有効のまま残るため対象 run と `restart status` を確認する。
+  - **`HANDOFF_FORMAT_VERSION`、`RESTART_FORMAT_VERSION`、`SNAPSHOT_FORMAT_VERSION`、または Workbench の `ProtocolVersion::CURRENT` を上げる PR は、PR 本文に「cold 再起動が必要（稼働中の core を clean stop し、完全終了後に対象ビルドを cold 起動する）」と明記する。**
 - **`--interrupt-on-timeout`（planned force）の効く範囲**:
   - 既定は off（`--yes` は確認省略のみでこのフラグを有効化しない）。自然待ち期限に **+30 秒**（`ForcedSafePoints`）を追加する。
   - **未送信（not dispatched）と証明できた tool call（承認ゲート待ち等）を元の call ID で 1 回だけ中断決済するに留まり、実行中の shell / PTY / MCP / `run_js` を止めるフラグではない。**承認待ちも自然期限で取り消される。

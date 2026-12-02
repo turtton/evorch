@@ -349,7 +349,7 @@ async fn resolver_target_replacement_does_not_fall_back_or_reexecute() {
 }
 
 #[tokio::test]
-async fn resolved_target_with_another_protocol_fails_once_and_logs_both_versions() {
+async fn resolved_target_with_another_version_fails_once_and_reports_the_refusal() {
     #[derive(Clone, Default)]
     struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl io::Write for Captured {
@@ -369,35 +369,58 @@ async fn resolved_target_with_another_protocol_fails_once_and_logs_both_versions
             .with_writer(move || writer.clone())
             .finish(),
     );
-    let f = Fixture::new().await;
-    let mut build = Build::install(&f, &format!("printf '%s\\n' '{}'", f.root().display()));
-    f.describe_target_protocol(3);
-    let request = f.request("resolved-protocol").await;
-    result(&f, request.clone()).await.unwrap();
-    build.started().await;
-    build.finish().await;
-    f.service.wait_operation_inactive("resolved-protocol").await;
-    let receipt = result(&f, request).await.unwrap().into_receipt();
-    assert_eq!(receipt.outcome, AdminOutcome::Failed);
-    assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
-    assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
-    f.assert_running_untouched();
-    assert_eq!(build.count(), 1, "no fallback or second resolver run");
-    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-    let line = log
-        .lines()
-        .find(|line| line.contains("restart resolver did not reach preparation"))
-        .unwrap_or_else(|| panic!("no diagnostic in {log}"));
-    assert!(
-        line.contains(
-            "reason=Workbench protocol mismatch: running core v1, restart target v3. A cold restart is required to use this target."
-        ),
-        "{line}"
-    );
-    for leaked in [f.root().to_str().unwrap(), "target.sh", "literal ;"] {
-        assert!(!line.contains(leaked), "{line}");
+    for protocol in [true, false] {
+        captured.0.lock().unwrap().clear();
+        let f = Fixture::new().await;
+        let mut build = Build::install(&f, &format!("printf '%s\\n' '{}'", f.root().display()));
+        if protocol {
+            f.describe_target_protocol(3);
+        } else {
+            f.describe_target_snapshot_format(evorch_core::restart::SNAPSHOT_FORMAT_VERSION + 1);
+        }
+        let request = f.request("resolved-version").await;
+        result(&f, request.clone()).await.unwrap();
+        build.started().await;
+        build.finish().await;
+        f.service.wait_operation_inactive("resolved-version").await;
+        let receipt = result(&f, request).await.unwrap().into_receipt();
+        assert_eq!(receipt.outcome, AdminOutcome::Failed);
+        // What the desktop asks for: a status without an operation id. The
+        // refusal is the only place the person is told about it.
+        let status = f.status().await;
+        assert_eq!(
+            status.refusal,
+            Some(RestartPreAttemptRefusal {
+                operation_id: id("resolved-version"),
+                reason: RestartRefusalReason::TargetExecutableChanged,
+            })
+        );
+        assert_eq!(f.core.snapshot().phase, RestartPhase::Running);
+        assert_eq!(f.finalizer.calls.load(Ordering::SeqCst), 0);
+        f.assert_running_untouched();
+        assert_eq!(build.count(), 1, "no fallback or second resolver run");
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("restart resolver did not reach preparation"))
+            .unwrap_or_else(|| panic!("no diagnostic in {log}"));
+        if protocol {
+            assert!(
+                line.contains("reason=Workbench protocol mismatch: running core v1, restart target v3. A cold restart is required."),
+                "{line}"
+            );
+        } else {
+            assert!(
+                line.contains("reason=target executable or handoff format incompatible"),
+                "{line}"
+            );
+            assert!(!line.contains("cold"), "{line}");
+        }
+        for leaked in [f.root().to_str().unwrap(), "target.sh", "literal ;"] {
+            assert!(!line.contains(leaked), "{line}");
+        }
+        f.shutdown().await;
     }
-    f.shutdown().await;
 }
 
 #[tokio::test]

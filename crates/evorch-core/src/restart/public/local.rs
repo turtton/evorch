@@ -224,7 +224,7 @@ impl LocalTargets {
 /// describe a path or probe output, never is.
 pub(super) fn protocol_mismatch_text(mismatch: ProtocolMismatch) -> String {
     format!(
-        "{} running core v{}, restart target v{}. A cold restart is required to use this target.",
+        "{} running core v{}, restart target v{}. A cold restart is required. Cleanly stop the running core, wait for it to exit, then cold-start the target build.",
         workbench_protocol::namespaces::lifecycle::restart::PROTOCOL_MISMATCH_PREFIX,
         mismatch.required,
         mismatch.target

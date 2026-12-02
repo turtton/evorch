@@ -4,13 +4,14 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
+use workbench_client::restart::view::refusal_advice;
 use workbench_protocol::namespaces::lifecycle::restart::RestartRequest;
 use workbench_protocol::{
     namespaces::lifecycle::{
         LifecycleReply, RestartPhase,
         restart::{
-            AdminAuditDiagnostics, RestartManagementStatus, RestartReply, RestartStatus,
-            RestartTarget, RestartTargets,
+            AdminAuditDiagnostics, RestartManagementStatus, RestartPreAttemptRefusal,
+            RestartRefusalReason, RestartReply, RestartStatus, RestartTarget, RestartTargets,
         },
     },
     wire::Revision,
@@ -73,6 +74,10 @@ fn targets() -> FeatureReply {
 }
 
 fn status() -> FeatureReply {
+    status_with(None)
+}
+
+fn status_with(refusal: Option<RestartPreAttemptRefusal>) -> FeatureReply {
     lifecycle(RestartReply::Status(Box::new(RestartManagementStatus {
         audit: AdminAuditDiagnostics::default(),
         core_epoch: InstanceEpoch(7),
@@ -88,7 +93,7 @@ fn status() -> FeatureReply {
         },
         diagnostic: None,
         resolving: None,
-        refusal: None,
+        refusal,
     })))
 }
 
@@ -215,12 +220,26 @@ fn confirmed_restart_sends_the_selected_registered_id_only() {
     }
 }
 
-#[test]
-fn a_protocol_mismatch_refusal_is_shown_as_the_notice_and_not_sent_again() {
+fn restart_command_sent(action: &crate::core_client::features::FeatureAction) -> bool {
     use crate::core_client::features::FeatureRequest;
+    matches!(
+        action.request,
+        FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
+            RestartCommand::Request(RestartRequest::Planned(_,))
+        )))
+    )
+}
+
+/// Confirm a restart, answer it with `refused` and show the result. The
+/// refusal arrives the way the connection hands it over, and nothing is sent
+/// again by itself.
+fn refused_restart(
+    code: workbench_protocol::errors::ErrorCode,
+    message: &str,
+    reason: RestartRefusalReason,
+) -> Harness<'static, Window> {
     use workbench_client::ClientError;
-    use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
-    const NOTICE: &str = "Workbench protocol mismatch: running core v2, restart target v3. A cold restart is required to use this target.";
+    use workbench_protocol::errors::{ErrorDetails, RetryAdvice, WorkbenchError};
     let mut feature = RestartFeature::default();
     feature.reply(1, targets());
     feature.reply(2, status());
@@ -235,41 +254,96 @@ fn a_protocol_mismatch_refusal_is_shown_as_the_notice_and_not_sent_again() {
         .frame
         .actions
         .iter()
-        .filter(|action| {
-            matches!(
-                action.request,
-                FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
-                    RestartCommand::Request(RestartRequest::Planned(_,))
-                )))
-            )
-        })
+        .filter(|action| restart_command_sent(action))
         .map(|action| action.tag)
         .collect();
     assert_eq!(sent.len(), 1, "the confirmed restart is sent once");
 
     window.state_mut().frame.actions.clear();
-    let refused = ClientError::Server(WorkbenchError::new(
-        ErrorCode::InvalidRequest,
-        NOTICE,
-        RetryAdvice::Never,
-    ));
+    let refused = ClientError::Server(
+        WorkbenchError::new(code, message, RetryAdvice::Never)
+            .with_details(ErrorDetails::RestartRefusal { reason }),
+    );
     window.state_mut().feature.reply(
         sent[0],
         FeatureReply::Command(Err(crate::core_client::connection::feature_error(&refused))),
     );
     window.run_steps(3);
-
-    assert!(window.query_by_label(NOTICE).is_some());
     assert_english(&window);
     assert!(!window.state().feature.panel.restart_in_flight());
     assert!(
         window.state().frame.actions.iter().all(|action| !matches!(
             action.request,
-            FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
-                RestartCommand::Request(RestartRequest::Planned(_,))
-            )))
+            crate::core_client::features::FeatureRequest::Command(_)
         )),
-        "a refused restart is not sent again by itself"
+        "a refused restart is not sent again, and nothing is stopped, by itself"
     );
     assert!(window.query_by_label("Restart core…").is_some());
+    window
+}
+
+#[test]
+fn a_protocol_mismatch_refusal_is_shown_as_the_notice_alone() {
+    const NOTICE: &str = "Workbench protocol mismatch: running core v2, restart target v3. A cold restart is required. Cleanly stop the running core, wait for it to exit, then cold-start the target build.";
+    let window = refused_restart(
+        workbench_protocol::errors::ErrorCode::InvalidRequest,
+        NOTICE,
+        RestartRefusalReason::TargetExecutableChanged,
+    );
+    assert!(window.query_by_label(NOTICE).is_some());
+    let generic = refusal_advice(RestartRefusalReason::TargetExecutableChanged);
+    assert!(
+        window.query_by_label_contains(generic).is_none(),
+        "the confirmed sentence is not followed by the conditional advice"
+    );
+}
+
+#[test]
+fn an_incompatible_target_is_told_to_cold_restart_only_if_the_versions_differ() {
+    let window = refused_restart(
+        workbench_protocol::errors::ErrorCode::InvalidRequest,
+        "restart target executable or handoff format is incompatible",
+        RestartRefusalReason::TargetExecutableChanged,
+    );
+    let advice = refusal_advice(RestartRefusalReason::TargetExecutableChanged);
+    assert!(window.query_by_label_contains(advice).is_some());
+}
+
+#[test]
+fn other_refusals_are_not_told_to_cold_restart() {
+    let window = refused_restart(
+        workbench_protocol::errors::ErrorCode::InvalidRequest,
+        "the resolver printed nothing usable",
+        RestartRefusalReason::ResolutionOutputInvalid,
+    );
+    let advice = refusal_advice(RestartRefusalReason::ResolutionOutputInvalid);
+    assert!(window.query_by_label_contains(advice).is_some());
+    assert!(window.query_by_label_contains("cold-start").is_none());
+}
+
+#[test]
+fn a_resolver_refusal_in_the_status_is_shown_with_its_operation_and_advice() {
+    let refusal = RestartPreAttemptRefusal {
+        operation_id: AdminId::new("resolved-op").unwrap(),
+        reason: RestartRefusalReason::TargetExecutableChanged,
+    };
+    let mut feature = RestartFeature::default();
+    feature.reply(1, targets());
+    feature.reply(2, status_with(Some(refusal.clone())));
+    let mut window = window(feature);
+    window.run_steps(2);
+    assert!(
+        window
+            .query_by_label(&describe_pre_attempt_refusal(&refusal))
+            .is_some()
+    );
+    assert!(window.query_by_label_contains("resolved-op").is_some());
+    assert_english(&window);
+    assert!(
+        window.state().frame.actions.iter().all(|action| !matches!(
+            action.request,
+            crate::core_client::features::FeatureRequest::Command(_)
+        )),
+        "showing the refusal sends no command"
+    );
 }
