@@ -850,6 +850,8 @@ fn retention_preview_matches_apply_and_disabled_retention_preserves_observations
                 reason: CacheBaselineMissing::NoPreviousRequest,
             },
             run_id: Some("a".into()),
+            purpose: None,
+            diagnosis: None,
         }),
     ];
     insert(&db, delta("a", "before observation"), false);
@@ -869,6 +871,7 @@ fn retention_preview_matches_apply_and_disabled_retention_preserves_observations
             run_id: Some("a".into()),
             reasoning_effort: None,
             purpose: None,
+            cache_input: None,
         }),
         true,
     );

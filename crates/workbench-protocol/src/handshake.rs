@@ -34,10 +34,14 @@ impl ProtocolVersion {
     /// why a run waits (`RunSummary::waiting_kind`); version 12 adds the wall time of a thread and
     /// of a run to `ThreadUsage` and `RunUsage` (`wall_ms`, `running`). Version 13 replaces the
     /// composing preview text with a structured preview (`ComposingChanged::preview`: text,
-    /// reasoning, prepared tool calls). Each is an unknown field to a peer one version behind, so
-    /// earlier versions are not spoken at all and a mismatched core and client fail the handshake
-    /// instead of the first decode.
-    pub const CURRENT: Self = Self(13);
+    /// reasoning, prepared tool calls); version 14 adds the run's prompt-cache notice
+    /// (`ExecutionEvent::CacheMissChanged`). Version 15 adds the idle compaction: the reservation
+    /// of a waiting run (`RunSummary::idle_compact_due_at`), the divider row of a manual or idle
+    /// compaction (`MessageRole::Compaction`, `CommittedMessage::compaction`) and its settings
+    /// (`FeatureValues::idle_compaction`, `FeatureSettingsPatch::idle_compaction`). Each is an
+    /// unknown field to a peer one version behind, so earlier versions are not spoken at all and a
+    /// mismatched core and client fail the handshake instead of the first decode.
+    pub const CURRENT: Self = Self(15);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

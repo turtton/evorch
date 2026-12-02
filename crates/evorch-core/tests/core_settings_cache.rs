@@ -656,6 +656,7 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
                     agent_web_tools: Some(!web_tools_before),
                     browser: Some(browser),
                     thread_cleanup: Some(cleanup),
+                    idle_compaction: None,
                 },
             }),
         )

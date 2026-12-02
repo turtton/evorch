@@ -25,7 +25,10 @@ pub(super) fn assert_transition(
     old: &[ToolSpec],
     new: &[ToolSpec],
 ) {
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    let recorded = old;
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let delegate = new.iter().find(|tool| tool.name == "delegate").unwrap();
     let old_delegate = old.iter().find(|tool| tool.name == "delegate").unwrap();
     // Without the plan sentence, so only the review_of guidance can make the texts differ.
@@ -51,7 +54,7 @@ pub(super) fn assert_transition(
         delegate.input_schema["properties"]["review_of"]["type"],
         "string"
     );
-    output_attachment_schema::assert_tools_only(wire, requests, boundary, old, new);
+    output_attachment_schema::assert_tools_only(wire, requests, boundary, recorded, new);
 }
 
 #[tokio::test]

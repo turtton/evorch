@@ -353,6 +353,11 @@ summarizer = "structural"
         )),
         "compatible selections must not replace history"
     );
+    let diagnoses: Vec<_> = support::agent_diagnoses(&observed)
+        .into_iter()
+        .map(|diagnosis| diagnosis.expect("every Agent request is diagnosed"))
+        .collect();
+    assert_eq!(diagnoses.len(), requests.len());
     for (i, pair) in requests.as_chunks::<2>().0.iter().enumerate() {
         assert_eq!(pair[0]["model"], choices[i].1);
         assert_eq!(pair[0]["max_tokens"], 321, "turn {i}");
@@ -363,6 +368,44 @@ summarizer = "structural"
         assert_eq!(pair[1]["service_tier"].as_str(), tier, "turn {i}");
         assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
         assert_eq!(pair[0]["tools"], requests[0]["tools"]);
+        // The diagnosis follows what was applied, not what was asked: a turn whose wire settings
+        // changed carries the user-selection reason (never a warning); every other request,
+        // including the second of a turn, is an ordinary append.
+        let settings_changed = i > 0
+            && ["model", "reasoning_effort", "service_tier"]
+                .iter()
+                .any(|key| requests[i * 2 - 1].get(key) != pair[0].get(key));
+        let first = &diagnoses[i * 2];
+        if i == 0 {
+            assert_eq!(
+                first.incomparable,
+                [event_bus::CacheIncomparableReason::NoPreviousRequest]
+            );
+        } else if settings_changed {
+            assert_eq!(
+                first.outcome,
+                event_bus::CacheInputOutcome::Incomparable,
+                "turn {i}"
+            );
+            assert_eq!(
+                first.incomparable,
+                [event_bus::CacheIncomparableReason::UserSelectionChanged],
+                "turn {i}"
+            );
+        } else {
+            // An applied selection that left the wire alone is still withheld, never warned.
+            let withheld =
+                first.incomparable == [event_bus::CacheIncomparableReason::UserSelectionChanged];
+            assert!(
+                withheld || first.outcome == event_bus::CacheInputOutcome::Stable,
+                "turn {i}: {first:?}"
+            );
+        }
+        assert!(first.notice().is_none(), "turn {i}");
+        assert_eq!(
+            diagnoses[i * 2 + 1].outcome,
+            event_bus::CacheInputOutcome::Stable
+        );
         assert_eq!(pair[0]["messages"][0], requests[0]["messages"][0]);
         if i > 0 {
             let mut previous = requests[i * 2 - 1].clone();

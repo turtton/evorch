@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use crate::error::ModelError;
+use crate::error::{CatalogFetchCause, CatalogParseCause, CatalogShapeProblem, ModelError};
 use crate::types::{
     Availability, CatalogCapabilities, CatalogEntry, CatalogSource, ModelPrice, ProviderType,
 };
@@ -20,8 +20,9 @@ pub trait CatalogFetcher: Send + Sync {
     /// 外部カタログを取得してカタログ項目の列を返す。
     ///
     /// # Errors
-    /// リクエスト送信や HTTP ステータス失敗は [`ModelError::Fetch`]、
-    /// 応答 JSON の解析失敗は [`ModelError::Parse`] を返します。
+    /// リクエスト送信・本文読み取りや HTTP ステータス失敗は [`ModelError::Fetch`]、
+    /// 応答 JSON の解析失敗・形状違反は [`ModelError::Parse`] を返します。
+    /// 下位エラーの実体は `source()` でたどれます。
     /// 未知のプロバイダ slug は警告付きでスキップされ、エラーにはなりません。
     async fn fetch(&self) -> Result<Vec<CatalogEntry>, ModelError>;
 }
@@ -111,19 +112,17 @@ impl CatalogFetcher for ReqwestModelsDevFetcher {
             .get(&self.base_url)
             .send()
             .await
-            .map_err(|err| ModelError::Fetch(err.to_string()))?;
+            .map_err(|err| ModelError::Fetch(CatalogFetchCause::request(err)))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(ModelError::Fetch(format!(
-                "HTTP {status}: カタログの取得に失敗しました"
-            )));
+            return Err(ModelError::Fetch(CatalogFetchCause::HttpStatus(status)));
         }
         let body = response
             .text()
             .await
-            .map_err(|err| ModelError::Fetch(err.to_string()))?;
-        let document: serde_json::Value =
-            serde_json::from_str(&body).map_err(|err| ModelError::Parse(err.to_string()))?;
+            .map_err(|err| ModelError::Fetch(CatalogFetchCause::body(err)))?;
+        let document: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|err| ModelError::Parse(CatalogParseCause::document_json(err)))?;
         parse_models_dev_document(&document)
     }
 }
@@ -136,26 +135,30 @@ impl CatalogFetcher for ReqwestModelsDevFetcher {
 fn parse_models_dev_document(
     document: &serde_json::Value,
 ) -> Result<Vec<CatalogEntry>, ModelError> {
-    let root = document.as_object().ok_or_else(|| {
-        ModelError::Parse("トップレベルが JSON オブジェクトではありません".to_string())
-    })?;
+    let root = document
+        .as_object()
+        .ok_or(ModelError::Parse(CatalogParseCause::Shape(
+            CatalogShapeProblem::RootNotObject,
+        )))?;
     let mut entries = Vec::new();
     for (slug, provider_value) in root {
         let slug_value = serde_json::Value::String(slug.clone());
         let provider = match serde_json::from_value::<ProviderType>(slug_value) {
             Ok(provider) => provider,
-            Err(err) => {
+            Err(_) => {
                 tracing::warn!(
                     provider = %slug,
-                    error = %err,
+                    reason = "unknown_provider_slug",
                     "未知のプロバイダ slug をスキップします"
                 );
                 continue;
             }
         };
         let provider_object = provider_value.as_object().ok_or_else(|| {
-            ModelError::Parse(format!(
-                "プロバイダ `{slug}` の値がオブジェクトではありません"
+            ModelError::Parse(CatalogParseCause::Shape(
+                CatalogShapeProblem::ProviderNotObject {
+                    provider: slug.clone(),
+                },
             ))
         })?;
         let Some(models) = provider_object
@@ -166,13 +169,15 @@ fn parse_models_dev_document(
             continue;
         };
         let model_objects = models.as_object().ok_or_else(|| {
-            ModelError::Parse(format!(
-                "プロバイダ `{slug}` の `models` がオブジェクトではありません"
+            ModelError::Parse(CatalogParseCause::Shape(
+                CatalogShapeProblem::ModelsNotObject {
+                    provider: slug.clone(),
+                },
             ))
         })?;
         for (model_id, model_value) in model_objects {
             let doc = ModelsDevModelDoc::deserialize(model_value).map_err(|err| {
-                ModelError::Parse(format!("モデル `{model_id}` の解析に失敗しました: {err}"))
+                ModelError::Parse(CatalogParseCause::model_json(model_id.clone(), err))
             })?;
             entries.push(catalog_entry_from_doc(model_id, provider, doc));
         }
@@ -227,6 +232,7 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ModelErrorKind;
     use crate::types::{
         Availability, CatalogCapabilities, CatalogSource, ModelPrice, ProviderType,
     };
@@ -359,9 +365,24 @@ mod tests {
         );
     }
 
+    /// `source()` を反復し、型 `T` の原因を探す。
+    fn find_source<'a, T: std::error::Error + 'static>(
+        err: &'a (dyn std::error::Error + 'static),
+    ) -> Option<&'a T> {
+        let mut current = Some(err);
+        while let Some(error) = current {
+            if let Some(found) = error.downcast_ref::<T>() {
+                return Some(found);
+            }
+            current = error.source();
+        }
+        None
+    }
+
     // Given: HTTP 500 を返すモックサーバ
     // When: fetch を実行する
-    // Then: ModelError::Fetch に変換される
+    // Then: ステータスを構造化値として持つ Fetch(HttpStatus) になり、
+    //       下位エラーを偽造せず、kind は fetch_http_status
     #[tokio::test(flavor = "multi_thread")]
     async fn models_dev_fetch_http_error_maps_to_model_error() {
         let server = MockServer::start().await;
@@ -374,15 +395,33 @@ mod tests {
 
         let err = fetcher.fetch().await.expect_err("HTTP 500 はエラーになる");
 
+        assert_eq!(
+            err,
+            ModelError::Fetch(CatalogFetchCause::HttpStatus(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            )),
+            "ステータスで区別される"
+        );
+        assert_ne!(
+            err,
+            ModelError::Fetch(CatalogFetchCause::HttpStatus(
+                reqwest::StatusCode::BAD_GATEWAY
+            )),
+            "別のステータスとは等しくない"
+        );
+        assert_eq!(err.kind(), ModelErrorKind::FetchHttpStatus);
+        assert_eq!(err.kind().as_str(), "fetch_http_status");
+        let cause = std::error::Error::source(&err).expect("Fetch は原因を持つ");
         assert!(
-            matches!(err, ModelError::Fetch(_)),
-            "Fetch へ変換される: {err:?}"
+            cause.source().is_none(),
+            "ステータスから偽の下位エラーを作らない"
         );
     }
 
     // Given: 200 だが JSON でない本文を返すモックサーバ
     // When: fetch を実行する
-    // Then: ModelError::Parse に変換される
+    // Then: Parse(DocumentJson) になり、source から serde_json::Error (構文エラー) に
+    //       届く。clone 後も同じ
     #[tokio::test(flavor = "multi_thread")]
     async fn models_dev_fetch_invalid_json_maps_to_parse_error() {
         let server = MockServer::start().await;
@@ -398,9 +437,95 @@ mod tests {
             .await
             .expect_err("不正な JSON はエラーになる");
 
-        assert!(
-            matches!(err, ModelError::Parse(_)),
-            "Parse へ変換される: {err:?}"
+        assert_eq!(err.kind(), ModelErrorKind::ParseDocumentJson);
+        for candidate in [&err, &err.clone()] {
+            let json_error = find_source::<serde_json::Error>(candidate)
+                .expect("source をたどると serde_json::Error に届く");
+            assert_eq!(json_error.classify(), serde_json::error::Category::Syntax);
+        }
+        assert_eq!(err, err.clone(), "clone は元と等しい");
+    }
+
+    // Given: URL として不正な取得先
+    // When: fetch を実行する
+    // Then: Fetch(Request) になり、source から reqwest::Error (builder 起因) に届く
+    #[tokio::test(flavor = "multi_thread")]
+    async fn models_dev_fetch_invalid_url_maps_to_request_error() {
+        let fetcher = ReqwestModelsDevFetcher::new("not a url");
+
+        let err = fetcher
+            .fetch()
+            .await
+            .expect_err("不正な URL はエラーになる");
+
+        assert_eq!(err.kind(), ModelErrorKind::FetchRequest);
+        assert_eq!(err.kind().as_str(), "fetch_request");
+        for candidate in [&err, &err.clone()] {
+            let request_error = find_source::<reqwest::Error>(candidate)
+                .expect("source をたどると reqwest::Error に届く");
+            assert!(request_error.is_builder(), "URL の不正は builder 起因");
+        }
+        assert_eq!(err, err.clone(), "clone は元と等しい");
+    }
+
+    // Given: トップレベル・プロバイダ値・models がオブジェクトでない文書
+    // When: 解析する
+    // Then: 問題の種類ごとに区別された Parse(Shape) になり、下位エラーは持たない
+    #[test]
+    fn shape_violations_are_distinguished_without_source() {
+        let cases = [
+            (json!([1, 2]), CatalogShapeProblem::RootNotObject),
+            (
+                json!({"openai": 1}),
+                CatalogShapeProblem::ProviderNotObject {
+                    provider: "openai".to_string(),
+                },
+            ),
+            (
+                json!({"openai": {"models": [1]}}),
+                CatalogShapeProblem::ModelsNotObject {
+                    provider: "openai".to_string(),
+                },
+            ),
+        ];
+
+        for (document, problem) in cases {
+            let err = parse_models_dev_document(&document).expect_err("形状違反はエラー");
+
+            assert_eq!(
+                err,
+                ModelError::Parse(CatalogParseCause::Shape(problem)),
+                "形状違反の種類で区別される"
+            );
+            assert_eq!(err.kind(), ModelErrorKind::ParseShape);
+            let cause = std::error::Error::source(&err).expect("Parse は原因を持つ");
+            assert!(cause.source().is_none(), "形状違反は下位エラーを持たない");
+        }
+    }
+
+    // Given: 必須フィールドが欠けたモデルを含む文書
+    // When: 解析する
+    // Then: 形状違反とは別の Parse(ModelJson) になり、対象モデル ID と
+    //       serde_json::Error (データ不整合) に source からたどれる
+    #[test]
+    fn model_deserialization_failure_is_distinct_from_shape_violation() {
+        let document = json!({"openai": {"models": {"broken-model": {"context_window": 1}}}});
+
+        let err = parse_models_dev_document(&document).expect_err("モデル解析失敗はエラー");
+
+        assert_eq!(err.kind(), ModelErrorKind::ParseModelJson);
+        assert_eq!(err.kind().as_str(), "parse_model_json");
+        let ModelError::Parse(CatalogParseCause::ModelJson { model_id, .. }) = &err else {
+            panic!("ModelJson になる: {err:?}");
+        };
+        assert_eq!(model_id, "broken-model");
+        let json_error = find_source::<serde_json::Error>(&err)
+            .expect("source をたどると serde_json::Error に届く");
+        assert_eq!(json_error.classify(), serde_json::error::Category::Data);
+        assert_ne!(
+            err,
+            ModelError::Parse(CatalogParseCause::Shape(CatalogShapeProblem::RootNotObject)),
+            "形状違反とは区別される"
         );
     }
 }

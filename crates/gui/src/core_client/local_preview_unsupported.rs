@@ -105,6 +105,8 @@ impl LocalPreview {
 
     pub fn set_scope(&self, _scope: Option<Scope>) {}
 
+    pub fn set_foreground(&self, _scope: Scope, _wanted: bool) {}
+
     pub fn open(&self, _scope: Scope, _open: Open) -> Result<Tab, Error> {
         Err(Error::Start(
             "the offline renderer is only available on Linux".into(),

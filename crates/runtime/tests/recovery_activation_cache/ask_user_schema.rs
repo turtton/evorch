@@ -44,7 +44,9 @@ pub(super) fn assert_transition(
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
     assert_eq!(old.len(), new.len());
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     assert!(new.iter().any(|tool| tool.name == "ask_user"));
     for (old, new) in old.iter().zip(new) {
         assert_eq!(old.name, new.name, "tool order");
@@ -221,7 +223,7 @@ async fn non_handoff_ask_user_catalog_restart_keeps_history_and_reuses_prefix() 
                 wire,
                 &requests,
                 3,
-                &old_tools(&successor_tools),
+                &super::nullable_oracle::predecessor(old_tools(&successor_tools)),
                 &successor_tools,
             );
         } else {

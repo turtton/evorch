@@ -144,7 +144,7 @@ async fn cooldown_is_isolated_between_runs() {
             },
             event_bus::ProviderFailureKind::Auth,
             None,
-            None,
+            Some(60_000),
         ),
         (
             ProviderError::RateLimited { retry_after: None },
@@ -192,6 +192,81 @@ async fn cooldown_is_isolated_between_runs() {
             ))
         );
     }
+}
+
+fn auth_error(status: u16) -> ProviderError {
+    ProviderError::Http {
+        status,
+        body: "unauthorized".into(),
+    }
+}
+
+// Given: a single candidate whose first request is rejected with 401/403, then recovers
+// When: the same run asks again before, just before, and exactly at the 60 s deadline
+// Then: nothing is sent while paused, and the same run succeeds once the pause expires
+#[tokio::test(start_paused = true)]
+async fn a_recovered_auth_failure_is_selected_again_after_the_pause() {
+    for status in [401, 403] {
+        let (mut model, _) = fixture(vec![None]);
+        let requests = switch::QueueClient::install(
+            &mut model,
+            "profile-0",
+            vec![Err(auth_error(status)), Ok(response())],
+            false,
+        );
+
+        assert!(complete(&model, "run-1").await.is_err());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        assert!(complete(&model, "run-1").await.is_err());
+        tokio::time::advance(std::time::Duration::from_secs(59)).await;
+        assert!(complete(&model, "run-1").await.is_err());
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "{status}: no request while paused"
+        );
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(complete(&model, "run-1").await, Ok(response()));
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "{status}: exactly one retry"
+        );
+    }
+}
+
+// Given: a candidate that keeps rejecting with 401
+// When: the same run asks every 30 s of virtual time for five minutes
+// Then: one request leaves per 60 s window, never more
+#[tokio::test(start_paused = true)]
+async fn a_persistent_auth_failure_is_sent_at_most_once_per_pause() {
+    let (model, requests) = fixture(vec![Some(auth_error(401))]);
+
+    let mut sent = Vec::new();
+    for _ in 0..10 {
+        assert!(complete(&model, "run-1").await.is_err());
+        sent.push(requests[0].lock().unwrap().len());
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    }
+
+    assert_eq!(sent, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+}
+
+// Given: a primary that was paused by 401 and a fallback that took over
+// When: the pause expires and the run asks again
+// Then: the run stays on the fallback (primary expiry alone does not move the pin back)
+#[tokio::test(start_paused = true)]
+async fn an_expired_auth_pause_keeps_the_fallback_pin() {
+    let (model, requests) = fixture(vec![Some(auth_error(401)), None]);
+    assert_eq!(complete(&model, "run-1").await, Ok(response()));
+
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert_eq!(complete(&model, "run-1").await, Ok(response()));
+
+    assert_eq!(requests[0].lock().unwrap().len(), 1);
+    assert_eq!(requests[1].lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -346,6 +421,7 @@ async fn fallback_emits_from_to_on_streaming_and_nonstreaming_paths() {
             model_system_destination: None,
             review_basis: None,
             btw: None,
+            cache_observation: None,
             attempts: None,
             turn: Some(providers::RequestTurnContext {
                 origin: Some("human".into()),
@@ -479,6 +555,7 @@ async fn explicit_preference_never_falls_back_on_timeout() {
             speed: Default::default(),
         }),
         purpose: Default::default(),
+        cache_observation: None,
     };
     // When
     let result = model.complete(&invocation, Role::Worker, &[], &[]).await;
@@ -512,6 +589,7 @@ async fn explicit_preference_never_falls_back_on_http_400() {
             speed: Default::default(),
         }),
         purpose: Default::default(),
+        cache_observation: None,
     };
     let result = model.complete(&invocation, Role::Worker, &[], &[]).await;
     assert!(result.is_err());

@@ -313,6 +313,7 @@ impl Judge {
             category: None,
             purpose: RequestPurpose::Judging,
             turn: None,
+            cache_observation: None,
         };
         let mut requests = self.bus.subscribe();
         let mut last = JudgeError::Invalid("no attempt was made".into());

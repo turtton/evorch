@@ -4,6 +4,7 @@ use crate::ModelPreference;
 fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read".into(),
         description: String::new(),
         input_schema: serde_json::json!({"type": "object"}),
@@ -46,6 +47,7 @@ async fn tools_follow_declaration_when_preferred_model_support_is_unknown_or_uns
                         speed: Default::default(),
                     }),
                     purpose: Default::default(),
+                    cache_observation: None,
                 },
                 Role::Worker,
                 &[],
@@ -78,6 +80,7 @@ async fn automatic_tool_flow_proceeds_when_model_support_is_unknown() {
                 run_id: "run".into(),
                 model_preference: None,
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],
@@ -135,6 +138,7 @@ async fn tool_specs_are_unchanged_when_canonical_support_is_supported() {
                 run_id: "run".into(),
                 model_preference: None,
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],

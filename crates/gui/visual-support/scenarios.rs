@@ -845,6 +845,14 @@ impl Built {
                     }
                     (
                         _,
+                        FeatureRequest::Query(Query::Settings(
+                            SettingsQuery::GetFeatureSettings {},
+                        )),
+                    ) => QueryReply::Settings(SettingsReply::FeatureSettings(Box::new(
+                        feature_settings(),
+                    ))),
+                    (
+                        _,
                         FeatureRequest::Query(Query::Auth(
                             workbench_protocol::namespaces::auth::AuthQuery::GetCredentialStatus {},
                         )),
@@ -1083,4 +1091,49 @@ fn set_composing_fixture(shared: &mut Shared) {
             }],
         }),
     );
+}
+
+/// The Features the fixture core runs: everything at its default, idle compaction off, so
+/// Model Settings shows its usual sections.
+fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettingsView {
+    use workbench_protocol::namespaces::settings::{
+        BrowserFeature, FeatureSettingsView, FeatureValues, IdleCompactionFeature,
+        PullRequestFeature, SettingsRevision, ThreadCleanupFeature,
+    };
+    let values = FeatureValues {
+        pull_requests: PullRequestFeature {
+            enabled: false,
+            auto_fix_enabled: false,
+            include_in_review: true,
+            pending_poll_seconds: 30,
+            stable_poll_seconds: 300,
+            timeout_seconds: 30,
+        },
+        agent_web_tools: true,
+        browser: BrowserFeature {
+            enabled: false,
+            executable: None,
+            max_pages: 8,
+            max_tabs: 4,
+            coordinate_actions: false,
+        },
+        thread_cleanup: ThreadCleanupFeature {
+            auto_archive_after_days: 0,
+            archived_delete_after_days: 0,
+        },
+        idle_compaction: IdleCompactionFeature {
+            enabled: false,
+            threshold_percent: 40,
+            compaction_enabled: true,
+            providers: Vec::new(),
+        },
+    };
+    FeatureSettingsView {
+        revision: SettingsRevision::new("a".repeat(64)).expect("a fixture revision"),
+        saved: values.clone(),
+        running: values,
+        restart_pending: Vec::new(),
+        idle_defaults: Vec::new(),
+        problem: None,
+    }
 }

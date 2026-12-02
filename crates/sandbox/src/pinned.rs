@@ -82,6 +82,26 @@ impl OpenedTarget {
     }
 }
 
+/// A directory the walk to a target passed through inside the selected region,
+/// held as a pass-through descriptor: it can be the base of `openat` and
+/// `fstatat` but is not listed.
+#[derive(Debug)]
+pub struct Ancestor {
+    path: PathBuf,
+    fd: OwnedFd,
+}
+
+impl Ancestor {
+    /// The canonical location of this directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+}
+
 /// The directory entry a change is made to: an open parent and one plain name.
 /// The parent grants no access to any other entry of that directory.
 #[derive(Debug)]
@@ -113,35 +133,101 @@ pub struct TargetSelection {
     identity: Option<RegionIdentity>,
 }
 
-impl TargetSelection {
-    /// Chooses the region of `regions` that covers the canonical `location`.
-    /// As in the shell's mount order, the last covering region wins, and a
-    /// region whose path does not resolve covers nothing. `None` for a
+/// The regions of one call, each resolved to its canonical root once.
+///
+/// A selection made through it names a canonical root that stays fixed for the
+/// whole call, so a root swapped for a link midway cannot make a later
+/// selection of the same call land elsewhere. As in the shell's mount order the
+/// last covering region wins, and a region whose path does not resolve covers
+/// nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedRegions(Vec<ResolvedRegion>);
+
+#[derive(Debug, Clone)]
+struct ResolvedRegion {
+    root: PathBuf,
+    access: PathAccess,
+    identity: Option<RegionIdentity>,
+}
+
+impl ResolvedRegions {
+    /// Resolves each region path once.
+    pub fn resolve(regions: &[BoundaryRegion]) -> Self {
+        Self(
+            regions
+                .iter()
+                .filter_map(|region| {
+                    Some(ResolvedRegion {
+                        root: region.path.canonicalize().ok()?,
+                        access: region.access,
+                        identity: region.identity,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// A single region at a root the caller already holds as canonical (a
+    /// benchmark's recorded workspace); it is not resolved again.
+    pub fn single(root: &Path, access: PathAccess) -> Self {
+        Self(vec![ResolvedRegion {
+            root: root.to_owned(),
+            access,
+            identity: None,
+        }])
+    }
+
+    /// The selection of the canonical `location`: below the last region that
+    /// covers it, or below `/` with no access when none does. `None` for a
     /// location that is not absolute.
-    pub fn select(regions: &[BoundaryRegion], location: &Path) -> Option<Self> {
+    pub fn select(&self, location: &Path) -> Option<TargetSelection> {
         if !location.is_absolute() {
             return None;
         }
-        for region in regions.iter().rev() {
-            let Ok(root) = region.path.canonicalize() else {
-                continue;
-            };
-            if let Ok(relative) = location.strip_prefix(&root) {
-                return Some(Self {
+        for region in self.0.iter().rev() {
+            if let Ok(relative) = location.strip_prefix(&region.root) {
+                return Some(TargetSelection {
                     relative: relative.to_owned(),
-                    root,
+                    root: region.root.clone(),
                     access: Some(region.access),
                     identity: region.identity,
                 });
             }
         }
         let relative = location.strip_prefix("/").ok()?.to_owned();
-        Some(Self {
+        Some(TargetSelection {
             root: PathBuf::from("/"),
             relative,
             access: None,
             identity: None,
         })
+    }
+
+    /// [`Self::select`] for a location whose own directory entry is looked at
+    /// or changed. A location that is exactly a region root is selected from
+    /// `/`, so that it has a parent directory to be an entry of; the access is
+    /// still the region's.
+    pub fn select_entry(&self, location: &Path) -> Option<TargetSelection> {
+        let selection = self.select(location)?;
+        if selection.relative.as_os_str().is_empty() && selection.root != Path::new("/") {
+            return Some(TargetSelection {
+                root: PathBuf::from("/"),
+                relative: location.strip_prefix("/").ok()?.to_owned(),
+                access: selection.access,
+                identity: None,
+            });
+        }
+        Some(selection)
+    }
+}
+
+impl TargetSelection {
+    /// Chooses the region of `regions` that covers the canonical `location`.
+    /// As in the shell's mount order, the last covering region wins, and a
+    /// region whose path does not resolve covers nothing. `None` for a
+    /// location that is not absolute.
+    pub fn select(regions: &[BoundaryRegion], location: &Path) -> Option<Self> {
+        ResolvedRegions::resolve(regions).select(location)
     }
 
     /// Selects `location` below `root` without resolving `root` again.
@@ -188,7 +274,37 @@ impl TargetSelection {
     /// before it is opened. This is how a test changes the filesystem between
     /// the selection and one specific open; production passes nothing.
     pub fn open_observed(&self, before: &mut dyn FnMut(&Path)) -> io::Result<OpenedTarget> {
-        let (parent, name, mut seen) = self.walk_to_parent(before)?;
+        self.open_collecting(before, None)
+    }
+
+    /// [`Self::open`], also returning the directories the walk passed through
+    /// from the region root down to the parent of the target, in that order.
+    /// They are the very descriptors the walk used, so what is read through
+    /// them belongs to the same path as the target. Empty when the target is
+    /// the region root itself.
+    ///
+    /// # Errors
+    /// As for [`Self::open`].
+    pub fn open_with_ancestors(&self) -> io::Result<(OpenedTarget, Vec<Ancestor>)> {
+        self.open_with_ancestors_observed(&mut |_| {})
+    }
+
+    /// [`Self::open_with_ancestors`] with the observer of [`Self::open_observed`].
+    pub fn open_with_ancestors_observed(
+        &self,
+        before: &mut dyn FnMut(&Path),
+    ) -> io::Result<(OpenedTarget, Vec<Ancestor>)> {
+        let mut ancestors = Vec::new();
+        let opened = self.open_collecting(before, Some(&mut ancestors))?;
+        Ok((opened, ancestors))
+    }
+
+    fn open_collecting(
+        &self,
+        before: &mut dyn FnMut(&Path),
+        collect: Option<&mut Vec<Ancestor>>,
+    ) -> io::Result<OpenedTarget> {
+        let (parent, name, mut seen) = self.walk_collecting(before, collect, false)?;
         let Some((parent, name)) = parent.zip(name) else {
             before(Path::new("/"));
             let fd = rustix::fs::open("/", LEAF, Mode::empty())
@@ -217,7 +333,7 @@ impl TargetSelection {
 
     /// [`Self::open_pass_through`] with the observer of [`Self::open_observed`].
     pub fn open_pass_through_observed(&self, before: &mut dyn FnMut(&Path)) -> io::Result<OwnedFd> {
-        let (parent, name, mut seen) = self.walk_to_parent(before)?;
+        let (parent, name, mut seen) = self.walk_to_parent(before, false)?;
         let Some((parent, name)) = parent.zip(name) else {
             before(Path::new("/"));
             return rustix::fs::open("/", TRAVERSE, Mode::empty())
@@ -251,7 +367,35 @@ impl TargetSelection {
                 "the region root has no parent entry to change",
             ));
         }
-        let (parent, name, _) = self.walk_to_parent(before)?;
+        let (parent, name, _) = self.walk_to_parent(before, false)?;
+        match parent.zip(name) {
+            Some((parent, name)) => Ok(TargetEntry { parent, name }),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the filesystem root has no parent entry to change",
+            )),
+        }
+    }
+
+    /// [`Self::open_entry`], creating the directories that are missing between
+    /// the region root and the entry. Each is made with `mkdirat` in the
+    /// directory already held and opened again without following a link, so a
+    /// name that is a link, or becomes one, is refused rather than followed.
+    /// The region root and anything above it must exist.
+    ///
+    /// # Errors
+    /// As for [`Self::open_entry`], and the error of a failed creation.
+    pub fn open_entry_creating_parents_observed(
+        &self,
+        before: &mut dyn FnMut(&Path),
+    ) -> io::Result<TargetEntry> {
+        if self.relative.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the region root has no parent entry to change",
+            ));
+        }
+        let (parent, name, _) = self.walk_to_parent(before, true)?;
         match parent.zip(name) {
             Some((parent, name)) => Ok(TargetEntry { parent, name }),
             None => Err(io::Error::new(
@@ -264,9 +408,22 @@ impl TargetSelection {
     /// Opens every component but the last as a traversal-only directory,
     /// checking the pinned identity where the region root ends. Returns the
     /// parent of the last component, that name, and the path walked so far.
+    /// With `create`, a missing directory below the region root is made.
     fn walk_to_parent(
         &self,
         before: &mut dyn FnMut(&Path),
+        create: bool,
+    ) -> io::Result<(Option<OwnedFd>, Option<OsString>, PathBuf)> {
+        self.walk_collecting(before, None, create)
+    }
+
+    /// [`Self::walk_to_parent`], keeping a duplicate of every directory it passes
+    /// from the region root on when `collect` is given.
+    fn walk_collecting(
+        &self,
+        before: &mut dyn FnMut(&Path),
+        mut collect: Option<&mut Vec<Ancestor>>,
+        create: bool,
     ) -> io::Result<(Option<OwnedFd>, Option<OsString>, PathBuf)> {
         let root = plain_names(&self.root)?;
         let relative = plain_names(&self.relative)?;
@@ -278,13 +435,38 @@ impl TargetSelection {
         before(&seen);
         let mut current = rustix::fs::open("/", TRAVERSE, Mode::empty())
             .map_err(|error| refusal(error, &seen))?;
+        let mut keep = |path: &Path, fd: &OwnedFd| -> io::Result<()> {
+            if let Some(list) = collect.as_deref_mut() {
+                list.push(Ancestor {
+                    path: path.to_owned(),
+                    fd: fd.try_clone()?,
+                });
+            }
+            Ok(())
+        };
+        if root.is_empty() {
+            keep(&seen, &current)?;
+        }
         for (index, name) in ancestors.iter().enumerate() {
             seen.push(name);
             before(&seen);
-            current = rustix::fs::openat(&current, *name, TRAVERSE, Mode::empty())
-                .map_err(|error| refusal(error, &seen))?;
+            let opened = match rustix::fs::openat(&current, *name, TRAVERSE, Mode::empty()) {
+                Err(Errno::NOENT) if create && index >= root.len() => {
+                    // 0o777 under the umask, as `create_dir_all` makes directories.
+                    match rustix::fs::mkdirat(&current, *name, Mode::from_raw_mode(0o777)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(error) => return Err(io::Error::from(error)),
+                    }
+                    rustix::fs::openat(&current, *name, TRAVERSE, Mode::empty())
+                }
+                other => other,
+            };
+            current = opened.map_err(|error| refusal(error, &seen))?;
             if index + 1 == root.len() {
                 self.check_identity(&current)?;
+            }
+            if index + 1 >= root.len() {
+                keep(&seen, &current)?;
             }
         }
         Ok((Some(current), Some((*last).to_owned()), seen))
@@ -297,13 +479,10 @@ impl TargetSelection {
         if identity.matches(&metadata_of(fd)?) {
             Ok(())
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} is not the directory this thread was given; refusing to open it",
-                    self.root.display()
-                ),
-            ))
+            Err(path_changed(format!(
+                "{} is not the directory this thread was given; refusing to open it",
+                self.root.display()
+            )))
         }
     }
 }
@@ -366,13 +545,36 @@ fn refusal(error: Errno, at: &Path) -> io::Error {
 }
 
 fn changed(at: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "{} is a symbolic link or not a directory where the checked path needs one; the path changed after it was checked, so it was not followed",
-            at.display()
-        ),
-    )
+    path_changed(format!(
+        "{} is a symbolic link or not a directory where the checked path needs one; the path changed after it was checked, so it was not followed",
+        at.display()
+    ))
+}
+
+/// The error of an open refused because the path no longer is what was
+/// checked. It is `PermissionDenied`, and [`is_path_changed`] tells it from a
+/// permission the file system itself denied.
+#[derive(Debug)]
+struct PathChanged(String);
+
+impl std::fmt::Display for PathChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PathChanged {}
+
+fn path_changed(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, PathChanged(message))
+}
+
+/// Whether `error` refused to follow a link or a changed name, as opposed to
+/// any other failure of the open (a missing name, a denied permission).
+pub fn is_path_changed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<PathChanged>())
 }
 
 /// Opens the directory `name` below `parent`, refusing a link.
@@ -436,6 +638,95 @@ pub fn create_child_file(
 /// The I/O error of the removal.
 pub fn remove_child_file(parent: &impl AsFd, name: &OsStr) -> io::Result<()> {
     rustix::fs::unlinkat(parent, name, AtFlags::empty()).map_err(io::Error::from)
+}
+
+/// What `name` is, judged without following it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildKind {
+    File,
+    Directory,
+    Symlink,
+    /// A FIFO, socket or device.
+    Other,
+}
+
+/// The type, permission bits and size of one directory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildStat {
+    pub kind: ChildKind,
+    /// The whole `st_mode`, which is what `std::fs::Permissions` holds.
+    pub mode: u32,
+    pub size: u64,
+}
+
+/// Looks at the entry `name` below `parent` without following it and without
+/// needing any permission on the entry itself.
+///
+/// # Errors
+/// The I/O error of the lookup; `NotFound` for an absent name.
+pub fn stat_child(parent: &impl AsFd, name: &OsStr) -> io::Result<ChildStat> {
+    let stat =
+        rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    let kind = match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+        rustix::fs::FileType::RegularFile => ChildKind::File,
+        rustix::fs::FileType::Directory => ChildKind::Directory,
+        rustix::fs::FileType::Symlink => ChildKind::Symlink,
+        _ => ChildKind::Other,
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let mode = stat.st_mode as u32;
+    Ok(ChildStat {
+        kind,
+        mode,
+        size: u64::try_from(stat.st_size).unwrap_or_default(),
+    })
+}
+
+/// The target a link `name` below `parent` holds, as written.
+///
+/// # Errors
+/// The I/O error of the read; `InvalidInput` when `name` is not a link.
+pub fn read_child_link(parent: &impl AsFd, name: &OsStr) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    rustix::fs::readlinkat(parent, name, Vec::new())
+        .map(|target| PathBuf::from(OsString::from_vec(target.into_bytes())))
+        .map_err(io::Error::from)
+}
+
+/// Creates a new temporary file in `parent`, with owner-only permissions and a
+/// name nothing else holds. The name is returned for [`rename_child`] and
+/// [`remove_child_file`] in the same directory.
+///
+/// # Errors
+/// The I/O error of the creation.
+pub fn create_temp_file(parent: &impl AsFd) -> io::Result<(File, OsString)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut last = Errno::EXIST;
+    for _ in 0..64 {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let name = OsString::from(format!(
+            ".tmp{}{:x}",
+            &token[..8],
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match rustix::fs::openat(parent, &name, flags, Mode::from_raw_mode(0o600)) {
+            Ok(fd) => return Ok((File::from(fd), name)),
+            Err(Errno::EXIST) => last = Errno::EXIST,
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+    Err(io::Error::from(last))
+}
+
+/// Renames `from` to `to`, both entries of `parent`, replacing `to` itself (a
+/// link is replaced, not followed).
+///
+/// # Errors
+/// The I/O error of the rename.
+pub fn rename_child(parent: &impl AsFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    rustix::fs::renameat(parent, from, parent, to).map_err(io::Error::from)
 }
 
 #[cfg(test)]

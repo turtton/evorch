@@ -448,12 +448,14 @@ async fn tools_waiting_cache_prefix_and_batch_order_survive_persist_load_and_res
         tools: vec![
             providers::ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: "wait".into(),
                 description: "observe existing runs".into(),
                 input_schema: json!({"type":"object"}),
             },
             providers::ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: "read".into(),
                 description: "read only".into(),
                 input_schema: json!({"type":"object"}),
@@ -793,4 +795,41 @@ fn legacy_reply_wait(
             }),
         },
     }
+}
+
+// Given: a `wait` the model answered with every optional property null, and a live child
+// When: the unfinished batch is captured
+// Then: the saved payload holds the received arguments exactly, the batch validates, the wait
+// is the own-event wait over the child, and a payload rewritten to the omitted form is refused
+#[tokio::test]
+async fn an_all_null_wait_is_captured_with_the_received_arguments() {
+    let (_dir, _storage, runtime, mut state) =
+        crate::agent_loop::continuity_tests::stored_fixture_in("null-wait.db", false).await;
+    let parent = state.task.run_id;
+    state.task.publication = runtime.execution_snapshot(parent).unwrap().publication();
+    let child = runtime
+        .delegate_background_as_child(parent, Role::Worker, "child", RunConfig::default())
+        .unwrap();
+    let raw = json!({"run_id": null, "run_ids": null, "mode": null});
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![call("null-wait", "wait", raw.clone())],
+    });
+    let waits = state.pending_waits().unwrap();
+    assert_eq!(waits.len(), 1);
+    let payload = waits[0].continuation.payload.as_ref().unwrap();
+    assert_eq!(payload.input, raw);
+    assert!(matches!(payload.kind, WaitKind::Events));
+    assert_eq!(waits[0].targets, vec![child]);
+    assert_eq!(waits[0].mode, DurableWaitMode::Any);
+    let mut rewritten = waits.clone();
+    rewritten[0].continuation.payload.as_mut().unwrap().input = json!({});
+    assert!(
+        crate::restore::waiting::validate_wait_messages(
+            parent,
+            &state.context.messages,
+            &rewritten
+        )
+        .is_err()
+    );
 }

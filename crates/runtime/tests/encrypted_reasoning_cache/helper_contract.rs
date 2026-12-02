@@ -20,6 +20,7 @@ fn started(id: &str) -> Event {
         run_id: Some(RUN.to_string()),
         reasoning_effort: None,
         purpose: Some(RequestPurpose::Agent),
+        cache_input: None,
     }))
 }
 

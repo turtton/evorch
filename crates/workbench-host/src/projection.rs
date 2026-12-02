@@ -167,6 +167,8 @@ struct State {
     project_names: std::collections::BTreeMap<String, String>,
     models: Models,
     activities: BTreeMap<(String, String), activity::LiveTool>,
+    /// Per run: the latest Agent request and the cache notice it earned, if any. Memory only.
+    cache_notices: BTreeMap<String, activity::CacheNoticeState>,
     composing: composing::Composing,
     shell_jobs: shell_jobs::ShellJobs,
     replay: VecDeque<Replay>,
@@ -305,6 +307,7 @@ impl State {
         self.epoch_tx.send_replace(self.epoch);
         self.sequence = 0;
         self.activities.clear();
+        self.cache_notices.clear();
         self.composing
             .invalidate(event_bus::EventMeta::now().monotonic);
         self.shell_jobs.clear();
@@ -554,6 +557,7 @@ impl Projection {
                 project_names: Default::default(),
                 models: Models::default(),
                 activities: BTreeMap::new(),
+                cache_notices: BTreeMap::new(),
                 composing: Default::default(),
                 shell_jobs: Default::default(),
                 replay: VecDeque::new(),
@@ -1668,6 +1672,7 @@ fn paging_shape(run: &RunSummary) -> RunSummary {
     RunSummary {
         context: None,
         waiting_kind: None,
+        idle_compact_due_at: None,
         revision: Revision(0),
         ..run.clone()
     }
@@ -1762,6 +1767,7 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
         UiEvent::Execution(ExecutionEvent::RunChanged { run }) => Some(&run.thread),
         UiEvent::Execution(
             ExecutionEvent::ThreadExecutionChanged { thread, .. }
+            | ExecutionEvent::CacheMissChanged { thread, .. }
             | ExecutionEvent::ConversationPlanChanged { thread, .. },
         ) => Some(thread),
         UiEvent::Teams(workbench_protocol::namespaces::teams::TeamsEvent::TeamChanged { team }) => {

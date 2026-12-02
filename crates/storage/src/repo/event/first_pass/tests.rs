@@ -154,6 +154,7 @@ fn request(run: &str) -> Event {
         run_id: Some(run.into()),
         reasoning_effort: None,
         purpose: None,
+        cache_input: None,
     })
 }
 

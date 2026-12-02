@@ -51,6 +51,7 @@ async fn cache_breakpoints_cover_system_last_tool_and_last_conversation_block() 
     input.tools = ["zeta", "alpha"]
         .map(|name| providers::ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: name.into(),
             description: name.into(),
             input_schema: json!({"type":"object"}),
@@ -86,6 +87,7 @@ async fn cache_tools_are_byte_stable_when_registration_order_changes() {
     input.tools = ["zeta", "alpha"]
         .map(|name| providers::ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: name.into(),
             description: name.into(),
             input_schema: json!({"type":"object"}),

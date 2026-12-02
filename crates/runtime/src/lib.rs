@@ -52,6 +52,7 @@ pub use runtime::{
     ActivatedReservation, ActivationFailure, ActivationReservation, ActivationReservationProblem,
     AutomaticActivationReservation, ManualActivationReservation,
 };
+mod cache_boot;
 mod conversation_plan;
 pub mod mailbox;
 pub mod mcp;
@@ -114,7 +115,9 @@ pub use entry_routing::{
     COORDINATION_KEYWORDS, DIRECT_KEYWORDS, EntryRouter, LocalVerdict, RoutingDecision,
     UncertainReason, classify_local,
 };
-pub use error::{RunRestoreFailure, RuntimeError};
+pub use error::{
+    CorruptContextError, CorruptContextKind, RunRestoreFailure, RunRestoreFailureKind, RuntimeError,
+};
 pub use escalation::{EscalationMemo, EscalationSettings};
 pub use event_bus::{AgentRunPhase, RoutingSource};
 pub use restore::ChatForkSeed;
@@ -171,13 +174,20 @@ pub use runtime::{RecoveryActivationBoundary, TerminalTailLease};
 pub fn compiled_standard_tool_catalog() -> Vec<providers::ToolSpec> {
     tools::compiled_catalog::standard_tools()
         .into_iter()
-        .map(|s| providers::ToolSpec {
-            description_overridden: false,
-            name: s.name,
-            description: s.description,
-            input_schema: s.input_schema,
+        .map(|s| {
+            providers::ToolSpec {
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                name: s.name,
+                description: s.description,
+                input_schema: s.input_schema,
+            }
+            .with_codex_nullable_closed_mark()
         })
         .collect()
 }
 #[doc(hidden)]
 pub use prompt::model_preset::{FrozenModelSystem, InitialPromptSelection, ModelPresetSource};
+
+#[cfg(test)]
+mod codex_nullable_catalog_tests;

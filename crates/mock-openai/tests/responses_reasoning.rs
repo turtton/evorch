@@ -195,6 +195,7 @@ fn request(messages: Vec<Message>, replay: Option<ResponsesReplayContext>) -> Ch
         messages,
         tools: vec![providers::ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "read".into(),
             description: "Read".into(),
             input_schema: json!({"type": "object"}),
@@ -209,6 +210,7 @@ fn request(messages: Vec<Message>, replay: Option<ResponsesReplayContext>) -> Ch
             turn: None,
             run_id: "run-1".into(),
             purpose: Default::default(),
+            cache_observation: None,
         }),
         access_program: None,
     }

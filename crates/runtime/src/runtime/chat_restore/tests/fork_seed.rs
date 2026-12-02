@@ -178,13 +178,73 @@ async fn fork_seed_rejects_a_boundary_outside_saved_history() {
         }),
     );
     // Then: the fork fails closed instead of starting from a guessed history.
-    assert!(matches!(
-        result,
-        Err(RuntimeError::RunRestoreFailed {
-            reason: RunRestoreFailure::CorruptContext(_),
+    let Err(RuntimeError::RunRestoreFailed {
+        reason: RunRestoreFailure::CorruptContext(cause),
+        ..
+    }) = result
+    else {
+        panic!("expected a corrupt context, got {result:?}");
+    };
+    assert_eq!(cause.kind(), crate::CorruptContextKind::ForkBoundary);
+    assert_eq!(
+        cause.to_string(),
+        "fork seed boundary is outside the saved history"
+    );
+    assert!(std::error::Error::source(&cause).is_none());
+}
+
+#[tokio::test]
+async fn fork_seed_of_an_unreadable_descriptor_keeps_the_json_error_as_its_cause() {
+    // Given: a source chat whose saved descriptor is not a descriptor.
+    let fixture = Fixture::with_model(Arc::new(EchoModel::default()));
+    let (source, first, _) = two_turns(&fixture).await;
+    // Corruption bypasses the writer, which refuses an invalid descriptor.
+    rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE run_contexts SET config_json = '\"MARKER_SAVED_BODY\"', config_len = 19 WHERE run_id = ?1",
+            [source.to_string()],
+        )
+        .unwrap();
+    // When: a fork is seeded from it.
+    let result = fixture.runtime.delegate_chat_seeded(
+        "fork",
+        Role::Worker,
+        "branch".into(),
+        chat_config(),
+        Some(ChatForkSeed {
+            source_run_id: source.to_string(),
+            context_len: first,
+        }),
+    );
+    // Then: the typed error is reachable from the top, before and after a clone.
+    let error = result.unwrap_err();
+    for error in [error.clone(), error] {
+        let RuntimeError::RunRestoreFailed {
+            reason: RunRestoreFailure::CorruptContext(cause),
             ..
-        })
-    ));
+        } = &error
+        else {
+            panic!("expected a corrupt context, got {error:?}");
+        };
+        assert_eq!(cause.kind(), crate::CorruptContextKind::DescriptorJson);
+        let mut chain = Vec::new();
+        let mut next = std::error::Error::source(&error);
+        while let Some(link) = next {
+            chain.push(link);
+            next = link.source();
+        }
+        assert!(chain[0].downcast_ref::<RunRestoreFailure>().is_some());
+        assert!(
+            chain[1]
+                .downcast_ref::<crate::CorruptContextError>()
+                .is_some()
+        );
+        let json = chain[2].downcast_ref::<serde_json::Error>().unwrap();
+        // The error's own text is the detail the run has always shown.
+        assert!(error.to_string().ends_with(&json.to_string()));
+        assert_eq!(chain.len(), 3);
+    }
 }
 
 #[tokio::test]

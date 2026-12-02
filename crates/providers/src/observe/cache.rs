@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use event_bus::event::diagnostic_codes;
 use event_bus::{
-    CACHE_RETENTION_WARNING_THRESHOLD, CacheBaselineMissing, CacheComparison, DiagnosticEvent,
-    DiagnosticSeverity, Event, EventBus, ProviderEvent,
+    CACHE_RETENTION_WARNING_THRESHOLD, CacheBaselineMissing, CacheComparison, CacheMissDiagnosis,
+    DiagnosticEvent, DiagnosticSeverity, Event, EventBus, ProviderEvent,
 };
 use tokio::time::Instant;
 
@@ -90,10 +90,14 @@ impl AttemptObserver {
                 expired = recent
                     .iter()
                     .any(|entry| in_scope(entry) && entry.started_at.elapsed() >= MAX_BASELINE_AGE);
-                recent.retain(|entry| {
-                    entry.bus.strong_count() > 0 && entry.started_at.elapsed() < MAX_BASELINE_AGE
-                });
-                recent.iter().find(|entry| in_scope(entry)).cloned()
+                // An expired entry is the only evidence that a scope's window ran out, so it
+                // stays until that scope's next completed request replaces it (or the bounded
+                // list evicts it): another scope's send must not erase it. It is never a baseline.
+                recent.retain(|entry| entry.bus.strong_count() > 0);
+                recent
+                    .iter()
+                    .find(|entry| in_scope(entry) && entry.started_at.elapsed() < MAX_BASELINE_AGE)
+                    .cloned()
             });
         let baseline = match previous {
             None if expired => Err(CacheBaselineMissing::Expired),
@@ -155,11 +159,24 @@ impl AttemptObserver {
             },
             (Some(_), Err(reason)) => CacheComparison::NoBaseline { reason: *reason },
         };
+        let diagnosis = self
+            .cache_input_diagnosis
+            .clone()
+            .map(|input| CacheMissDiagnosis {
+                input,
+                retention_drop: baseline.is_some()
+                    && hit_ratio.is_some()
+                    && retention_ratio
+                        .is_some_and(|retention| retention < CACHE_RETENTION_WARNING_THRESHOLD),
+                window_expired: matches!(cache.baseline, Err(CacheBaselineMissing::Expired)),
+            });
         self.emit(ProviderEvent::CacheReuseObserved {
             request_id: self.request_id.clone(),
             cache_read_tokens: usage.cache_read_tokens,
             comparison,
             run_id: Some(scope.run.clone()),
+            purpose: self.observation_purpose(),
+            diagnosis,
         });
         if let (Some(baseline), Some(retention), Some(hit)) = (baseline, retention_ratio, hit_ratio)
             && retention < CACHE_RETENTION_WARNING_THRESHOLD

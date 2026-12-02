@@ -868,7 +868,7 @@ impl RoutedModel {
             &route.model_id,
             failure,
             retry_after,
-            std::time::Instant::now(),
+            tokio::time::Instant::now().into_std(),
         ) else {
             return;
         };
@@ -1170,6 +1170,13 @@ impl RoutedModel {
                     turn: invocation.turn.clone(),
                     run_id: invocation.run_id.clone(),
                     purpose: invocation.purpose,
+                    cache_observation: (invocation.purpose == event_bus::RequestPurpose::Agent)
+                        .then_some(invocation.cache_observation.as_ref())
+                        .flatten()
+                        .map(|handle| {
+                            handle
+                                .for_member(crate::cache_boot::member_identity(&route.member_key()))
+                        }),
                 }),
             };
             let scope = provider
@@ -1724,6 +1731,7 @@ impl AgentModel for RoutedModel {
                 turn: invocation.turn.clone(),
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::Compaction,
+                cache_observation: None,
             }),
         };
         let scope = provider

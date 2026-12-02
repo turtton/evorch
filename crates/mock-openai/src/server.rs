@@ -125,6 +125,7 @@ pub struct StreamingMockOpenAi {
     /// Entries of the Codex catalog (`GET {codex base}/models`), by model slug.
     codex_models: Arc<Mutex<Vec<Value>>>,
     shutdown: Arc<AtomicBool>,
+    prompt_cache: Option<Arc<Mutex<PromptCache>>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -203,6 +204,7 @@ impl StreamingMockOpenAi {
     ) -> Self {
         let prompt_cache =
             simulate_prompt_cache.then(|| Arc::new(Mutex::new(PromptCache::default())));
+        let evictable_cache = prompt_cache.clone();
         let models: Vec<_> = models
             .into_iter()
             .map(|id| {
@@ -375,6 +377,7 @@ impl StreamingMockOpenAi {
             codex_models,
             shutdown,
             accept_thread: Some(accept_thread),
+            prompt_cache: evictable_cache,
         }
     }
 
@@ -405,6 +408,17 @@ impl StreamingMockOpenAi {
                 entry.extend(fields.clone());
             }
         }
+    }
+
+    /// Forgets every prompt the simulated cache holds, as a provider's cache expiring would.
+    ///
+    /// Only entries built from requests this fixture actually received are removed; no token
+    /// count is injected, so the next request's cached tokens still derive from its own input
+    /// and from requests that followed the eviction. Returns how many entries were removed.
+    pub fn evict_prompt_cache(&self) -> usize {
+        self.prompt_cache.as_ref().map_or(0, |cache| {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).evict()
+        })
     }
 
     /// Returns the API base URL, including `/v1`.

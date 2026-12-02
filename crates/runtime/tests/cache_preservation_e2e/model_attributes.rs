@@ -702,6 +702,29 @@ async fn moving_to_another_attribute_crosses_the_cache_boundary_once() {
         })
         .count();
     assert_eq!(fallbacks, 1);
+    // Provider, profile and model are the same on both sides of the move, so only the full
+    // member identity (speed, Daybreak) can tell the first Blue request is the role-chain
+    // boundary: it is explained with the program that changed, the next one is ordinary.
+    let diagnoses: Vec<_> = support::agent_diagnoses(&events)
+        .into_iter()
+        .map(|diagnosis| diagnosis.expect("every Agent request is diagnosed"))
+        .collect();
+    assert_eq!(diagnoses.len(), 6, "{diagnoses:?}");
+    for retried in &diagnoses[1..4] {
+        assert_eq!(retried.outcome, event_bus::CacheInputOutcome::Stable);
+    }
+    let moved = &diagnoses[4];
+    assert_eq!(
+        moved.outcome,
+        event_bus::CacheInputOutcome::Expected,
+        "{moved:?}"
+    );
+    assert_eq!(moved.boundaries, [event_bus::CacheBoundary::RoleChain]);
+    assert_eq!(
+        moved.changed,
+        [event_bus::CacheInputComponent::ModelSettings]
+    );
+    assert_eq!(diagnoses[5].outcome, event_bus::CacheInputOutcome::Stable);
     finish(&harness, run).await;
 }
 

@@ -693,6 +693,7 @@ fn run_summary(phase: RunPhase, kind: Option<RunWaitingKind>) -> RunSummary {
         role: RunRole::Worker,
         phase,
         waiting_kind: kind,
+        idle_compact_due_at: None,
         context: None,
         revision: Revision(7),
     }
@@ -700,7 +701,7 @@ fn run_summary(phase: RunPhase, kind: Option<RunWaitingKind>) -> RunSummary {
 
 // Given: a run waiting for a finished turn
 // When: its pages are cut and an approval then decides its phase
-// Then: a change of the reason or of the context alone leaves the ListRuns cursor valid, a
+// Then: a change of the reason, of the context or of the planned compaction time alone leaves the ListRuns cursor valid, a
 //       change of phase does not, and the approval takes the reason away
 #[test]
 fn only_a_change_of_phase_or_membership_invalidates_run_cursors() {
@@ -715,6 +716,7 @@ fn only_a_change_of_phase_or_membership_invalidates_run_cursors() {
         window_tokens: 2,
     });
     asking.revision = Revision(8);
+    asking.idle_compact_due_at = Some(workbench_protocol::wire::UnixMillis(1_800_000_240_000));
     assert_eq!(paging_shape(&idle), paging_shape(&asking));
     let running = run_summary(RunPhase::Running, None);
     assert_ne!(paging_shape(&idle), paging_shape(&running));
@@ -2485,6 +2487,7 @@ async fn shell_output_timer_delivers_a_terminal_tail_without_another_bus_event()
             role: RunRole::Worker,
             phase: RunPhase::Running,
             waiting_kind: None,
+            idle_compact_due_at: None,
             context: None,
             revision: Revision(1),
         },
@@ -2628,6 +2631,7 @@ async fn composing_tick_coalesces_text_without_refreshing_and_completion_clears_
                 role: RunRole::Worker,
                 phase: RunPhase::Running,
                 waiting_kind: None,
+                idle_compact_due_at: None,
                 context: None,
                 revision: Revision(1),
             },
@@ -3643,6 +3647,7 @@ async fn mixed_fragment_bursts_become_one_replacement_per_tick_without_refreshin
             role: RunRole::Worker,
             phase: RunPhase::Running,
             waiting_kind: None,
+            idle_compact_due_at: None,
             context: None,
             revision: Revision(1),
         },
@@ -3687,4 +3692,235 @@ async fn mixed_fragment_bursts_become_one_replacement_per_tick_without_refreshin
     assert_eq!(Instant::now() - started, shell_jobs::OUTPUT_INTERVAL * 2);
     assert_eq!(*refreshes.borrow(), 0);
     assert_eq!(composing_events(&p).len(), 3);
+}
+
+mod cache_notice {
+    use super::*;
+    use event_bus::{
+        CacheInputComponent, CacheInputDiagnosis, CacheInputOutcome, CacheMissDiagnosis,
+        ProviderEvent, RequestPurpose,
+    };
+    use workbench_protocol::namespaces::execution::CacheMissReasonView;
+
+    fn diagnosis(outcome: CacheInputOutcome) -> CacheInputDiagnosis {
+        let unexpected = outcome == CacheInputOutcome::Unexpected;
+        CacheInputDiagnosis {
+            previous_request_id: Some("before".into()),
+            outcome,
+            changed: if unexpected {
+                vec![CacheInputComponent::Tools]
+            } else {
+                Vec::new()
+            },
+            boundaries: Vec::new(),
+            incomparable: Vec::new(),
+            unexplained: if unexpected {
+                vec![CacheInputComponent::Tools]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn started(
+        request: &str,
+        run: &str,
+        purpose: RequestPurpose,
+        input: Option<CacheInputDiagnosis>,
+    ) -> Event {
+        activity_at(
+            ProviderEvent::RequestStarted {
+                request_id: request.into(),
+                provider: "p".into(),
+                profile: None,
+                protocol: "openai-chat-completions".into(),
+                model: "m".into(),
+                streaming: true,
+                run_id: Some(run.into()),
+                reasoning_effort: None,
+                purpose: Some(purpose),
+                cache_input: input,
+            },
+            1000,
+        )
+    }
+
+    fn reused(
+        request: &str,
+        run: &str,
+        purpose: RequestPurpose,
+        input: CacheInputDiagnosis,
+        drop: bool,
+    ) -> Event {
+        activity_at(
+            ProviderEvent::CacheReuseObserved {
+                request_id: request.into(),
+                cache_read_tokens: 0,
+                comparison: event_bus::CacheComparison::NoBaseline {
+                    reason: event_bus::CacheBaselineMissing::NoPreviousRequest,
+                },
+                run_id: Some(run.into()),
+                purpose: Some(purpose),
+                diagnosis: Some(CacheMissDiagnosis {
+                    input,
+                    retention_drop: drop,
+                    window_expired: false,
+                }),
+            },
+            1100,
+        )
+    }
+
+    fn ended(run: &str) -> Event {
+        activity_at(
+            event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id: run.into(),
+                from: event_bus::AgentRunPhase::Running,
+                to: event_bus::AgentRunPhase::Done,
+                reason: None,
+                waiting: None,
+            },
+            1200,
+        )
+    }
+
+    fn drain(
+        sub: &mut crate::subscriptions::Subscription,
+    ) -> Vec<Option<workbench_protocol::namespaces::execution::CacheMissNoticeView>> {
+        let mut seen = Vec::new();
+        // Publication is synchronous, so what an observation published is already queued.
+        while let Some(Some(envelope)) = futures_util::FutureExt::now_or_never(sub.recv()) {
+            if let UiEvent::Execution(ExecutionEvent::CacheMissChanged { notice, .. }) =
+                envelope.event
+            {
+                seen.push(notice);
+            }
+        }
+        seen
+    }
+
+    // Given: Agent requests of one run
+    // When: one changes an input nothing explains, then the next is ordinary, then a late
+    //       completion of the flagged one arrives
+    // Then: one notice appears (completion repeats it without a second event), the next
+    //       request clears it, the late completion does not bring it back, and
+    //       Expected / Incomparable / Stable requests and auxiliary purposes stay silent
+    #[test]
+    fn only_an_unexplained_agent_request_shows_one_notice_that_the_next_request_replaces() {
+        let (_rt, _dir, _store, p, _now, _bus) = activity_fixture();
+        let mut sub = p
+            .subscribe_with_snapshot(&Subscribe {
+                scope: SubscriptionScope::Thread {
+                    thread: ThreadId::new("thread").unwrap(),
+                },
+                after: None,
+            })
+            .unwrap();
+        let mut other = p
+            .subscribe_with_snapshot(&Subscribe {
+                scope: SubscriptionScope::Thread {
+                    thread: ThreadId::new("other-thread").unwrap(),
+                },
+                after: None,
+            })
+            .unwrap();
+        let agent = RequestPurpose::Agent;
+        for quiet in [
+            CacheInputOutcome::Stable,
+            CacheInputOutcome::Expected,
+            CacheInputOutcome::Incomparable,
+        ] {
+            p.observe_activity(started("quiet", "run", agent, Some(diagnosis(quiet))));
+            p.observe_activity(reused("quiet", "run", agent, diagnosis(quiet), false));
+        }
+        p.observe_activity(started(
+            "aux",
+            "run",
+            RequestPurpose::Compaction,
+            Some(diagnosis(CacheInputOutcome::Unexpected)),
+        ));
+        p.observe_activity(started("no-handle", "run", agent, None));
+        assert!(drain(&mut sub).is_empty(), "nothing quiet is shown");
+
+        p.observe_activity(started(
+            "bad",
+            "run",
+            agent,
+            Some(diagnosis(CacheInputOutcome::Unexpected)),
+        ));
+        let shown = drain(&mut sub);
+        assert_eq!(shown.len(), 1);
+        let notice = shown[0].as_ref().unwrap();
+        assert_eq!(notice.request_id, "bad");
+        assert_eq!(notice.reason, CacheMissReasonView::UnexplainedInputChange);
+        let text = serde_json::to_string(notice).unwrap();
+        assert!(
+            !text.contains("before"),
+            "no diagnostic prose or ids beyond its own request"
+        );
+        p.observe_activity(reused(
+            "bad",
+            "run",
+            agent,
+            diagnosis(CacheInputOutcome::Unexpected),
+            false,
+        ));
+        assert!(
+            drain(&mut sub).is_empty(),
+            "the same request is not announced twice"
+        );
+
+        p.observe_activity(started(
+            "next",
+            "run",
+            agent,
+            Some(diagnosis(CacheInputOutcome::Stable)),
+        ));
+        assert_eq!(drain(&mut sub), [None], "the next request clears it");
+        p.observe_activity(reused(
+            "bad",
+            "run",
+            agent,
+            diagnosis(CacheInputOutcome::Unexpected),
+            false,
+        ));
+        assert!(
+            drain(&mut sub).is_empty(),
+            "a late answer never overwrites a newer request"
+        );
+
+        p.observe_activity(started(
+            "drop",
+            "run",
+            agent,
+            Some(diagnosis(CacheInputOutcome::Stable)),
+        ));
+        p.observe_activity(reused(
+            "drop",
+            "run",
+            agent,
+            diagnosis(CacheInputOutcome::Stable),
+            true,
+        ));
+        let shown = drain(&mut sub);
+        assert_eq!(
+            shown[0].as_ref().unwrap().reason,
+            CacheMissReasonView::ReuseDropWithoutInputChange
+        );
+        p.observe_activity(ended("run"));
+        let kept = p.subscribe_with_snapshot(&all(None)).unwrap();
+        drop(kept);
+        assert!(
+            drain(&mut sub).is_empty(),
+            "the last notice stays after the run ends"
+        );
+        p.observe_activity(started(
+            "after",
+            "run",
+            agent,
+            Some(diagnosis(CacheInputOutcome::Stable)),
+        ));
+        assert_eq!(drain(&mut sub), [None]);
+        assert!(drain(&mut other).is_empty(), "another thread sees nothing");
+    }
 }

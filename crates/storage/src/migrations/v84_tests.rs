@@ -18,7 +18,7 @@ fn upgrade_and_undo_watch_the_new_boundary_without_modifying_events() {
     insert();
     db.execute_batch("INSERT INTO history_run_state(run_id,phase,source,applied,generation,checkpoint) VALUES ('r',2,1,1,1,1);").unwrap();
     apply_up_to(&db, 84).unwrap();
-    assert_eq!(version(), crate::history::index::REDUCER_VERSION);
+    assert_eq!(version(), 6);
     assert_eq!(phase(), 0);
     assert_eq!(
         int("SELECT COUNT(*) FROM events WHERE id=1 AND payload='{}'"),

@@ -1,49 +1,36 @@
 //! grep ツールの実装。
 //!
-//! rg の結果をファイル順の `path:行番号:行` で返す。
-//! 注記を含めて最大 200 行 / 8 KiB。検索は 60 秒で打ち切る。
+//! 一致を `path:行番号:行` で path 順に返す。注記を含めて最大 200 行 / 8 KiB。
+//! 検索は 60 秒で打ち切る。
+//!
+//! 検索対象は executor が境界確認で選んだ対象（`FileScope`）から開く。単一
+//! ファイルは開いた FD から、ディレクトリはその FD を起点に一成分ずつ
+//! シンボリックリンクを辿らずに開いて走査する。ignore 規則も同じ FD から読む。
+
+mod search;
+mod walk;
 
 use std::io::ErrorKind;
-use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use regex::Regex;
-use sandbox::owned::{OwnedChild, OwnedCommand};
-use sandbox::{ChildKind, SpawnLedger};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use sandbox::pinned::{TargetKind, TargetSelection};
 
+use self::search::{Flow, Hit, Mode, ScanError, Scanner};
 use crate::error::ToolError;
+use crate::executor::ToolExecutionContext;
+use crate::file_scope::{FileScope, open_selected_with_ancestors};
 use crate::result::ToolResult;
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
 
 /// 正規表現でファイル内容を検索するツール。
 #[derive(Debug, Clone, Default)]
 pub struct Grep {
-    ledger: Arc<RwLock<Option<SpawnLedger>>>,
-}
-
-impl Grep {
-    /// Registers every `rg` this tool starts in the core's ledger.
-    #[must_use]
-    pub fn with_spawn_ledger(self, ledger: SpawnLedger) -> Self {
-        self.set_ledger(ledger);
-        self
-    }
-
-    fn set_ledger(&self, ledger: SpawnLedger) {
-        *self
-            .ledger
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ledger);
-    }
-
-    fn ledger(&self) -> Option<SpawnLedger> {
-        self.ledger
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
+    #[cfg(test)]
+    probe: Option<tests::Probe>,
 }
 
 const MAX_LINES: usize = 200;
@@ -76,15 +63,47 @@ impl Tool for Grep {
         Permissions::read_only()
     }
 
-    fn set_spawn_ledger(&self, ledger: SpawnLedger) {
-        self.set_ledger(ledger);
-    }
-
     fn execution_mode(&self) -> ToolExecutionMode {
         ToolExecutionMode::Shared
     }
 
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult, ToolError> {
+        self.run(args, &FileScope::Unrestricted).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        ctx: &ToolExecutionContext,
+        args: serde_json::Value,
+    ) -> Result<ToolResult, ToolError> {
+        self.run(args, &ctx.file_scope).await
+    }
+}
+
+/// Stops the blocking search when the call ends in any way: a result, the 60
+/// second limit, a cancellation or the future being dropped.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What the approved path turned out to be, with the directories of its region
+/// above it when there are any whose ignore files apply.
+struct Opened {
+    target: sandbox::pinned::OpenedTarget,
+    ancestors: Vec<sandbox::pinned::Ancestor>,
+    location: std::path::PathBuf,
+}
+
+impl Grep {
+    async fn run(
+        &self,
+        args: serde_json::Value,
+        scope: &FileScope,
+    ) -> Result<ToolResult, ToolError> {
         // スキーマ検証は ToolExecutor（wave 3）が担うため、ここでは生の引数から
         // 必要フィールドを取り出す。欠落時の InvalidArgs は直接呼び出しの防御。
         let pattern = string_arg(&args, "pattern")?;
@@ -94,64 +113,139 @@ impl Tool for Grep {
             detail: error.to_string(),
         })?;
 
-        let metadata = tokio::fs::metadata(path).await.map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                let shown = if path.chars().nth(512).is_some() {
-                    secret_guard::redact_text_to_fixed_point(
-                        &secret_guard::SecretRedactor::from_env(),
-                        path,
-                    )
-                    .text
-                } else {
-                    path.to_owned()
+        let opened = open_path(scope, path)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _stop = StopOnDrop(Arc::clone(&cancel));
+        let shown = path.to_owned();
+        #[cfg(test)]
+        let probe = self.probe.clone();
+        let search = tokio::task::spawn_blocking(move || match opened.target.kind() {
+            TargetKind::File => search_file(opened, &shown, &regex, &cancel),
+            TargetKind::Directory => {
+                let walk = walk::Walk {
+                    regex: &regex,
+                    cancel: &cancel,
+                    #[cfg(test)]
+                    probe: probe.as_ref().map(|probe| probe.0.as_ref()),
                 };
-                ToolError::PathNotFound {
-                    path: shown.chars().take(512).collect(),
-                }
-            } else {
-                ToolError::Io {
-                    detail: error.to_string(),
-                }
+                search_directory(&walk, opened, &shown)
             }
-        })?;
+            TargetKind::Other => Err(ToolError::NotAFile { path: shown }),
+        });
+        let finished = tokio::time::timeout(Duration::from_secs(60), search)
+            .await
+            .map_err(|_| ToolError::Timeout { timeout_ms: 60_000 })?;
+        finished
+            .map_err(|error| ToolError::Io {
+                detail: format!("grep task failed: {error}"),
+            })?
+            .map(ToolResult::success)
+    }
+}
 
-        let search = async {
-            if metadata.is_file() {
-                return search_file(path, &regex).await.map(ToolResult::success);
+/// Opens the target the executor approved for `path`, without following a link.
+/// Without a boundary the path is resolved once here and then opened the same
+/// way, so the search itself never differs.
+fn open_path(scope: &FileScope, path: &str) -> Result<Opened, ToolError> {
+    let io = |error: std::io::Error| {
+        if error.kind() == ErrorKind::NotFound {
+            ToolError::PathNotFound {
+                path: shown_path(path),
             }
-            let ledger = self.ledger();
-            let command = grep_command(pattern, path);
-            let mut child = OwnedChild::spawn_blocking(
-                ledger,
-                ChildKind::Other,
-                Some("grep".to_owned()),
-                command,
-            )
-            .await
-            .map_err(|error| ToolError::SpawnFailed {
-                command: "rg (install ripgrep and make it available on PATH)".to_string(),
-                detail: error.to_string(),
-            })?;
-            let stdout = child.take_stdout().ok_or_else(|| ToolError::Io {
-                detail: "rg stdout is unavailable".to_string(),
-            })?;
-            let (output, capped) = collect_output(stdout).await.map_err(io_error)?;
-            if capped {
-                child.kill_and_wait().await.map_err(io_error)?;
-                return Ok(ToolResult::success(output));
+        } else {
+            io_error(error)
+        }
+    };
+    let (target, ancestors, location) = match scope.referent("grep", Path::new(path))? {
+        Some(selection) => {
+            let (target, ancestors) = open_selected_with_ancestors(selection).map_err(io)?;
+            // Only directories of the region that covers the target hold rules
+            // that may be read; a target outside every region gets none.
+            let ancestors = if selection.access().is_some() {
+                ancestors
+            } else {
+                Vec::new()
+            };
+            (target, ancestors, selection.location())
+        }
+        None => {
+            let resolved = Path::new(path).canonicalize().map_err(io)?;
+            let selection =
+                TargetSelection::select(&[], &resolved).ok_or_else(|| ToolError::InvalidArgs {
+                    detail: "path must resolve to an absolute location".into(),
+                })?;
+            let target = selection.open().map_err(io)?;
+            (target, Vec::new(), resolved)
+        }
+    };
+    Ok(Opened {
+        target,
+        ancestors,
+        location,
+    })
+}
+
+fn shown_path(path: &str) -> String {
+    let shown = if path.chars().nth(512).is_some() {
+        secret_guard::redact_text_to_fixed_point(&secret_guard::SecretRedactor::from_env(), path)
+            .text
+    } else {
+        path.to_owned()
+    };
+    shown.chars().take(512).collect()
+}
+
+fn search_file(
+    opened: Opened,
+    shown: &str,
+    regex: &Regex,
+    cancel: &AtomicBool,
+) -> Result<String, ToolError> {
+    let mut file = opened.target.into_file();
+    let mut matches = Matches::default();
+    let mut scanner = Scanner::new();
+    scanner
+        .scan(&mut file, regex, Mode::Whole, cancel, &mut |number, hit| {
+            matches.add(shown, number, &hit);
+            Flow::Continue
+        })
+        .map_err(scan_error)?;
+    Ok(matches.finish(false))
+}
+
+fn search_directory(
+    walk: &walk::Walk<'_>,
+    opened: Opened,
+    shown: &str,
+) -> Result<String, ToolError> {
+    let mut matches = Matches::default();
+    let mut capped = false;
+    walk.run(
+        opened.target.into_fd(),
+        &opened.location,
+        &opened.ancestors,
+        shown,
+        &mut |path, number, hit| {
+            if matches.add(path, number, &hit) {
+                Flow::Continue
+            } else {
+                capped = true;
+                Flow::Stop
             }
-            let status = child.wait().await.map_err(io_error)?;
-            match status.code() {
-                Some(0 | 1) => Ok(ToolResult::success(output)),
-                Some(2) if metadata.is_dir() => Ok(ToolResult::success(output)),
-                _ => Ok(ToolResult::error(
-                    "rg search failed (check path and permissions)",
-                )),
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(60), search)
-            .await
-            .map_err(|_| ToolError::Timeout { timeout_ms: 60_000 })?
+        },
+    )
+    .map_err(scan_error)?;
+    Ok(matches.finish(capped))
+}
+
+fn scan_error(error: ScanError) -> ToolError {
+    match error {
+        ScanError::Cancelled => ToolError::Timeout { timeout_ms: 60_000 },
+        ScanError::InvalidUtf8 => io_error(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+        ScanError::Io(error) => io_error(error),
     }
 }
 
@@ -167,84 +261,6 @@ fn string_arg<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, Too
         })
 }
 
-fn grep_command(pattern: &str, path: &str) -> OwnedCommand {
-    let mut command = OwnedCommand::new("rg");
-    command
-        .args([
-            "--no-config",
-            "--hidden",
-            "--glob",
-            "!.git",
-            "--null",
-            "--color",
-            "never",
-            "--no-heading",
-            "--with-filename",
-            "--line-number",
-            "--no-messages",
-            "--encoding",
-            "none",
-            "--regexp",
-            pattern,
-            "--",
-            path,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // rg runs outside the sandbox but still must not inherit evorch's
-    // terminal or descriptors; the guard gives it its own session and group.
-    command
-}
-
-async fn collect_output(mut reader: impl AsyncRead + Unpin) -> std::io::Result<(String, bool)> {
-    let mut output = Matches::default();
-    let mut line = Vec::with_capacity(MAX_BYTES);
-    let mut buffer = [0; MAX_BYTES];
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        for &byte in &buffer[..count] {
-            if byte == b'\n' {
-                if let Ok(text) = std::str::from_utf8(&line)
-                    && let Some((path, hit)) = text.split_once('\0')
-                    && !output.push(path, hit.trim_end_matches('\r'))
-                {
-                    return Ok((output.finish(true), true));
-                }
-                line.clear();
-            } else if line.len() < MAX_BYTES {
-                line.push(byte);
-            } else {
-                output.omitted += 1;
-                return Ok((output.finish(true), true));
-            }
-        }
-    }
-    Ok((output.finish(false), false))
-}
-
-async fn search_file(path: &str, regex: &Regex) -> Result<String, ToolError> {
-    let file = tokio::fs::File::open(path).await.map_err(io_error)?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let mut number = 0;
-    let mut output = Matches::default();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await.map_err(io_error)? == 0 {
-            return Ok(output.finish(false));
-        }
-        number += 1;
-        let text = line.strip_suffix('\n').unwrap_or(&line);
-        if regex.is_match(text) {
-            output.push(path, &format!("{number}:{}", text.trim_end_matches('\r')));
-        }
-    }
-}
-
 #[derive(Default)]
 struct Matches {
     lines: Vec<(String, String)>,
@@ -253,6 +269,19 @@ struct Matches {
 }
 
 impl Matches {
+    /// Records a hit; `false` when it did not fit and was only counted.
+    fn add(&mut self, path: &str, number: u64, hit: &Hit<'_>) -> bool {
+        match hit {
+            Hit::Line(text) => {
+                self.push(path, &format!("{number}:{}", text.trim_end_matches('\r')))
+            }
+            Hit::TooLong => {
+                self.omitted += 1;
+                false
+            }
+        }
+    }
+
     fn push(&mut self, path: &str, hit: &str) -> bool {
         let bytes = path.len() + 1 + hit.len() + 1;
         if self.omitted > 0
@@ -300,88 +329,4 @@ fn io_error(error: std::io::Error) -> ToolError {
 }
 
 #[cfg(test)]
-mod tests {
-    // Given: enough hits and no EOF / When: collecting / Then: no further read is needed.
-    #[tokio::test]
-    async fn collection_stops_before_reading_to_eof() {
-        struct FailAfterHits(std::io::Cursor<Vec<u8>>);
-        impl tokio::io::AsyncRead for FailAfterHits {
-            fn poll_read(
-                mut self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-                buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                let mut bytes = [0; 8192];
-                let count =
-                    std::io::Read::read(&mut self.0, &mut bytes[..buf.remaining().min(8192)])?;
-                assert!(count > 0, "collector read beyond its cap");
-                buf.put_slice(&bytes[..count]);
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-        let reader = FailAfterHits(std::io::Cursor::new(b"a\x001:hit\n".repeat(1000)));
-        super::collect_output(reader)
-            .await
-            .expect("bounded collection");
-    }
-
-    // Given: evorch holds a descriptor without O_CLOEXEC, and `rg` resolves to a
-    // stand-in that reports how it was started / When: the search command
-    // starts / Then: it leads a session of its own and the descriptor did not
-    // reach it.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn rg_starts_in_its_own_session_without_evorch_descriptors() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let held = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        let fd = rustix::io::fcntl_dupfd_cloexec(&held, 100).unwrap();
-        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty()).unwrap();
-        // The Nix build sandbox has no /bin/sh.
-        let sh = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|dir| dir.join("sh"))
-            .find(|sh| sh.is_file())
-            .expect("sh on PATH");
-        let report = dir.path().join("report");
-        let rg = dir.path().join("rg");
-        std::fs::write(
-            &rg,
-            format!(
-                "#!{}\n{{ echo $$; cut -d' ' -f6 /proc/$$/stat; readlink /proc/$$/fd/{} || echo descriptor-closed; }} > '{}' 2>/dev/null\n",
-                sh.display(),
-                fd.as_raw_fd(),
-                report.display(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&rg, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = std::env::join_paths(
-            std::iter::once(dir.path().to_path_buf())
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-
-        let mut command = super::grep_command("pattern", ".");
-        command.env("PATH", path);
-        let mut child = sandbox::owned::OwnedChild::spawn_blocking(
-            None,
-            sandbox::ChildKind::Other,
-            None,
-            command,
-        )
-        .await
-        .unwrap();
-        let status = child.wait().await.unwrap();
-
-        assert!(status.success());
-        let report = std::fs::read_to_string(report).unwrap();
-        let lines: Vec<&str> = report.lines().collect();
-        let [pid, session, descriptor] = lines[..] else {
-            panic!("{report}");
-        };
-        assert!(pid.parse::<u32>().is_ok(), "{report}");
-        assert_eq!(session, pid, "{report}");
-        assert_eq!(descriptor, "descriptor-closed", "{report}");
-    }
-}
+mod tests;

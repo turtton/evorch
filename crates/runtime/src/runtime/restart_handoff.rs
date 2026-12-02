@@ -805,6 +805,12 @@ impl AgentRuntime {
             .handle
             .mutate_restart(id, Some(tx.revision), mutation)
             .map_err(error)?;
+        // The restored run's first request is the one tool-schema boundary this evidence allows.
+        self.shared
+            .handoff_tool_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run);
         Ok(Some(PlannedToolSchemaBoundary { old, new }))
     }
 }
@@ -863,28 +869,59 @@ fn raw_tool_values(tools: &[providers::ToolSpec]) -> Result<Vec<serde_json::Valu
         .map_err(error)
 }
 
+/// The definition compared across a restart. The Codex mark and the description
+/// provenance are internal and never part of it. A marked Codex function tool is compared
+/// as its top-level wire form, so the schema change a build makes is what differs; every
+/// other tool keeps the value it always had.
+fn comparison_definition(
+    protocol: model::ApiProtocol,
+    tool: &providers::ToolSpec,
+) -> Result<serde_json::Value, RuntimeError> {
+    if matches!(
+        protocol,
+        model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
+    ) && let Some(definition) =
+        providers::wire::responses::apply_patch_wire_definition(tool).map_err(error)?
+    {
+        return Ok(definition);
+    }
+    let mut value = serde_json::to_value(tool).map_err(error)?;
+    let object = value
+        .as_object_mut()
+        .expect("ToolSpec serializes as an object");
+    object.remove("description_overridden");
+    object.remove("codex_nullable_closed_v1");
+    if protocol == model::ApiProtocol::OpenAiCodexResponses && tool.codex_nullable_closed_v1 {
+        object.insert(
+            "input_schema".into(),
+            providers::wire::responses::project_closed_optionals(&tool.input_schema),
+        );
+    }
+    Ok(value)
+}
+
+/// Whether two provider inputs would show the model different tools. Compared as restart
+/// evidence is: an internal mark alone is no difference.
+pub(crate) fn tools_differ_on_the_wire(
+    before: &crate::quiesce::ProviderInput,
+    after: &crate::quiesce::ProviderInput,
+) -> bool {
+    let values = |input: &crate::quiesce::ProviderInput| {
+        snapshot_tool_values(input.protocol, &input.request.tools)
+    };
+    match (values(before), values(after)) {
+        (Ok(before), Ok(after)) => before != after,
+        _ => true,
+    }
+}
+
 fn snapshot_tool_values(
     protocol: model::ApiProtocol,
     tools: &[providers::ToolSpec],
 ) -> Result<Vec<serde_json::Value>, RuntimeError> {
     tools
         .iter()
-        .map(|tool| {
-            if matches!(
-                protocol,
-                model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
-            ) && let Some(definition) =
-                providers::wire::responses::apply_patch_wire_definition(tool).map_err(error)?
-            {
-                return Ok(definition);
-            }
-            let mut value = serde_json::to_value(tool).map_err(error)?;
-            value
-                .as_object_mut()
-                .expect("ToolSpec serializes as an object")
-                .remove("description_overridden");
-            Ok(value)
-        })
+        .map(|tool| comparison_definition(protocol, tool))
         .collect()
 }
 
@@ -894,37 +931,24 @@ fn normalize_snapshot_tool_values(
 ) -> Result<Vec<serde_json::Value>, RuntimeError> {
     values
         .into_iter()
-        .map(|value| {
-            let mut value = value;
-            if let Some(object) = value.as_object_mut() {
-                object.remove("description_overridden");
-            }
-            if !matches!(
+        .map(|mut value| {
+            let responses = matches!(
                 protocol,
                 model::ApiProtocol::OpenAiResponses | model::ApiProtocol::OpenAiCodexResponses
-            ) {
-                return Ok(value);
-            }
+            );
             // Before override provenance was stored, Responses always
             // substituted FREEFORM_DESCRIPTION for the canonical apply_patch
             // schema, even if the saved ToolSpec carried an override string.
-            if value.get("input_schema").is_some() {
+            if responses && value.get("input_schema").is_some() {
                 let mut tool: providers::ToolSpec = serde_json::from_value(value).map_err(error)?;
                 tool.description_overridden = false;
-                if let Some(definition) =
-                    providers::wire::responses::apply_patch_wire_definition(&tool).map_err(error)?
-                {
-                    return Ok(definition);
-                }
-                let mut value = serde_json::to_value(tool).map_err(error)?;
-                value
-                    .as_object_mut()
-                    .expect("ToolSpec serializes as an object")
-                    .remove("description_overridden");
-                Ok(value)
-            } else {
-                Ok(value)
+                return comparison_definition(protocol, &tool);
             }
+            if let Some(object) = value.as_object_mut() {
+                object.remove("description_overridden");
+                object.remove("codex_nullable_closed_v1");
+            }
+            Ok(value)
         })
         .collect()
 }
@@ -972,4 +996,266 @@ pub(super) fn policy_fingerprint(p: &crate::ExecutionPolicy) -> Result<String, R
         p.escalate_to_user_on_deny,
     ))
     .map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use providers::wire::responses::{ResponsesRequestOptions, to_wire_request};
+    use providers::{ChatRequest, CodexModelCapabilities, ResponsesDialect, ToolSpec};
+
+    fn sent(tool: &ToolSpec, lite: bool) -> serde_json::Value {
+        let mut request: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-6-astra",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        }))
+        .unwrap();
+        request.tools = vec![tool.clone()];
+        let wire = serde_json::to_value(to_wire_request(
+            &request,
+            &ResponsesRequestOptions {
+                dialect: ResponsesDialect::Codex,
+                prompt_cache_key: None,
+                codex_model: Some(CodexModelCapabilities {
+                    use_responses_lite: lite,
+                    ..CodexModelCapabilities::default()
+                }),
+            },
+        ))
+        .unwrap();
+        if lite {
+            wire["input"][0]["tools"][0]["tools"][0].clone()
+        } else {
+            wire["tools"][0].clone()
+        }
+    }
+
+    // Given: every tool of the current catalog, as the build before this change saved it
+    // (no mark) and as this build saves it
+    // When: the restart comparison, the top-level wire and the Lite wire are compared
+    // Then: all three differ for exactly the same tools, so a restart sees a tool-schema
+    // change exactly where the model would see one; other protocols never see the mark
+    #[test]
+    fn the_comparison_differs_exactly_where_both_codex_wires_differ() {
+        let mut tools = crate::compiled_standard_tool_catalog();
+        tools.extend(
+            crate::META_OPS
+                .iter()
+                .map(|name| crate::meta::tool_spec(name)),
+        );
+        let codex = model::ApiProtocol::OpenAiCodexResponses;
+        let mut changed = 0;
+        for new in tools {
+            let old = ToolSpec {
+                codex_nullable_closed_v1: false,
+                ..new.clone()
+            };
+            let compared = snapshot_tool_values(codex, std::slice::from_ref(&old)).unwrap()
+                != snapshot_tool_values(codex, std::slice::from_ref(&new)).unwrap();
+            let top_level = sent(&old, false) != sent(&new, false);
+            let lite = sent(&old, true) != sent(&new, true);
+            assert_eq!(compared, top_level, "{} top-level", new.name);
+            assert_eq!(compared, lite, "{} lite", new.name);
+            assert_eq!(compared, new.codex_nullable_closed_v1, "{}", new.name);
+            changed += usize::from(compared);
+            let saved = serde_json::to_value(&old).unwrap();
+            assert_eq!(
+                normalize_snapshot_tool_values(codex, vec![saved]).unwrap(),
+                snapshot_tool_values(codex, std::slice::from_ref(&old)).unwrap(),
+                "{} predecessor value",
+                new.name
+            );
+            for protocol in [
+                model::ApiProtocol::OpenAiResponses,
+                model::ApiProtocol::AnthropicMessages,
+                model::ApiProtocol::OpenAiCompletions,
+            ] {
+                assert_eq!(
+                    snapshot_tool_values(protocol, std::slice::from_ref(&old)).unwrap(),
+                    snapshot_tool_values(protocol, std::slice::from_ref(&new)).unwrap(),
+                    "{} {protocol:?}",
+                    new.name
+                );
+            }
+        }
+        assert!(changed > 20, "{changed} tools change");
+    }
+
+    // Given: the record the build before this change saved for a planned restart (its
+    // ProviderInput and ToolSnapshot, tests/recovery_activation_cache/predecessor-codex-nullable-record.json)
+    // When: this build reads it as the predecessor and compares it with its own catalog
+    // Then: its raw snapshot is the one its tools serialize to, the absent mark reads as the old
+    // wire, the stable context it hashed is the one this build hashes, and the catalog this
+    // build marks is a tools-only boundary while an unmarked one is none
+    #[test]
+    fn a_record_the_previous_build_saved_is_read_as_the_old_wire() {
+        use storage::recovery::restart::tools::{RestartToolsEvidence, ToolSnapshot};
+        let record: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/recovery_activation_cache/predecessor-codex-nullable-record.json"
+        ))
+        .unwrap();
+        let input: crate::quiesce::ProviderInput =
+            serde_json::from_value(record["provider_input"].clone()).unwrap();
+        let saved: ToolSnapshot = serde_json::from_value(record["snapshot"].clone()).unwrap();
+        assert!(
+            input
+                .request
+                .tools
+                .iter()
+                .all(|t| !t.codex_nullable_closed_v1)
+        );
+        assert!(
+            saved
+                .effective
+                .iter()
+                .all(|t| t.get("codex_nullable_closed_v1").is_none())
+        );
+        assert_eq!(
+            tool_snapshot(&input, &input.request.tools, "fixture-permissions").unwrap(),
+            saved,
+            "this build computes what the previous build saved"
+        );
+        let old_wire = predecessor_wire_snapshot(saved.clone(), &input).unwrap();
+
+        let mut current = crate::compiled_standard_tool_catalog();
+        current.extend(
+            crate::META_OPS
+                .iter()
+                .map(|name| crate::meta::tool_spec(name)),
+        );
+        let successor_tools = |marked: bool| -> Vec<ToolSpec> {
+            input
+                .request
+                .tools
+                .iter()
+                .map(|old| {
+                    let new = current.iter().find(|tool| tool.name == old.name).unwrap();
+                    let mut tool = old.clone();
+                    tool.codex_nullable_closed_v1 = marked && new.codex_nullable_closed_v1;
+                    tool
+                })
+                .collect()
+        };
+        let evidence = |marked: bool| {
+            let mut new_input = input.clone();
+            new_input.request.tools = successor_tools(marked);
+            let new =
+                wire_tool_snapshot(&new_input, &new_input.request.tools, "fixture-permissions")
+                    .unwrap();
+            RestartToolsEvidence::compare_with_old_wire(
+                "run-1".into(),
+                "incarnation".into(),
+                "old-build".into(),
+                "new-build".into(),
+                saved.clone(),
+                old_wire.clone(),
+                new,
+            )
+            .unwrap()
+        };
+        let boundary = evidence(true);
+        assert!(boundary.boundary);
+        assert_eq!(boundary.old.stable_context, boundary.new.stable_context);
+        assert!(!evidence(false).boundary);
+    }
+
+    fn snapshot(
+        tools: &[ToolSpec],
+        builtin_names: &[&str],
+    ) -> storage::recovery::restart::tools::ToolSnapshot {
+        let codex = model::ApiProtocol::OpenAiCodexResponses;
+        let builtins: Vec<ToolSpec> = tools
+            .iter()
+            .filter(|tool| builtin_names.contains(&tool.name.as_str()))
+            .cloned()
+            .collect();
+        storage::recovery::restart::tools::ToolSnapshot {
+            effective: snapshot_tool_values(codex, tools).unwrap(),
+            builtins: snapshot_tool_values(codex, &builtins).unwrap(),
+            stable_context: "context".into(),
+        }
+    }
+
+    fn spec(name: &str, schema: serde_json::Value) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: format!("{name} tool"),
+            description_overridden: false,
+            codex_nullable_closed_v1: false,
+            input_schema: schema,
+        }
+    }
+
+    // Given: a verified planned handoff whose effective tools hold a frozen external tool between
+    // two build-owned ones, the predecessor unmarked and the successor marked
+    // When: the tools are compared
+    // Then: a build that changes no visible built-in schema is no boundary; one whose `delegate` is
+    // now sent strict compatible is a built-in-only boundary, and the external tool keeps its
+    // definition, order and place
+    #[test]
+    fn a_frozen_external_tool_never_takes_part_in_the_marked_schema_boundary() {
+        use storage::recovery::restart::tools::RestartToolsEvidence;
+        let external_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query"],
+            "additionalProperties": false
+        });
+        let read = spec(
+            "read",
+            serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": false}),
+        );
+        let delegate = spec(
+            "delegate",
+            serde_json::json!({"type": "object", "properties": {"prompt": {"type": "string"}, "review_of": {"type": "string"}}, "required": ["prompt"], "additionalProperties": false}),
+        );
+        let external = spec("mcp__docs__search", external_schema);
+        let compare = |old: &[ToolSpec], new: &[ToolSpec]| {
+            let builtin = ["delegate", "read"];
+            let (old, new) = (snapshot(old, &builtin), snapshot(new, &builtin));
+            RestartToolsEvidence::compare_with_old_wire(
+                "run-1".into(),
+                "incarnation".into(),
+                "old-build".into(),
+                "new-build".into(),
+                old.clone(),
+                old,
+                new,
+            )
+        };
+        let marked = |tool: &ToolSpec| ToolSpec {
+            codex_nullable_closed_v1: true,
+            ..tool.clone()
+        };
+        // 1. Nothing visible changes: `delegate` has no property to promote in this catalog.
+        let plain = spec(
+            "delegate",
+            serde_json::json!({"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"], "additionalProperties": false}),
+        );
+        let old = [plain.clone(), external.clone(), read.clone()];
+        let new = [plain.clone(), external.clone(), read.clone()];
+        assert!(!compare(&old, &new).unwrap().boundary);
+        // 2. `delegate` takes the marked form; the external tool is exactly where it was.
+        let old = [delegate.clone(), external.clone(), read.clone()];
+        let new = [marked(&delegate), external.clone(), read.clone()];
+        let evidence = compare(&old, &new).unwrap();
+        assert!(evidence.boundary);
+        assert_eq!(evidence.old_wire.effective[1], evidence.new.effective[1]);
+        assert_eq!(evidence.new.effective[1]["name"], "mcp__docs__search");
+        assert_eq!(
+            evidence.new.effective[1]["input_schema"], external.input_schema,
+            "an external tool is never projected"
+        );
+        assert_ne!(evidence.old_wire.effective[0], evidence.new.effective[0]);
+        assert_eq!(evidence.old_wire.effective[2], evidence.new.effective[2]);
+        // 3. The external tool moves or changes: that is refused, not explained by the mark.
+        let moved = [external.clone(), marked(&delegate), read.clone()];
+        assert!(compare(&old, &moved).is_err());
+        let changed = ToolSpec {
+            description: "changed".into(),
+            ..external
+        };
+        let new = [marked(&delegate), changed, read];
+        assert!(compare(&old, &new).is_err());
+    }
 }

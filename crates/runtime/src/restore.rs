@@ -59,12 +59,15 @@ pub(crate) struct RestoredState {
     pub(crate) allowed_instructions: Box<crate::allowed_instructions::AllowedInstructions>,
     pub(crate) project_rule_injections: crate::rules::ProjectRuleInjections,
     pub(crate) plan_notice: crate::conversation_plan::notice::PlanNotice,
+    pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     /// Skills the run had handed its escalation reviewer; read again on restore.
     pub(crate) loaded_skills: Vec<crate::escalation_review::LoadedSkillRef>,
     pub(crate) tool_descriptions: Option<crate::tool_descriptions::FrozenToolDescriptions>,
     /// Prompt IDs of host inputs the saved messages hold. Unreadable lists
     /// restore as empty: they only drive delivery receipts.
     pub(crate) host_inputs: Vec<String>,
+    /// The saved prompt-cache observation of this same run; none for a fork or a new run.
+    pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
 }
 
 impl RestoredState {
@@ -84,44 +87,42 @@ impl RestoredState {
         record: &RunContextRecord,
         tools_waiting: bool,
     ) -> Result<Self, crate::RuntimeError> {
-        let fail = |reason| crate::RuntimeError::RunRestoreFailed {
+        let fail = |cause: crate::CorruptContextError| crate::RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
-            reason: crate::RunRestoreFailure::CorruptContext(reason),
+            reason: crate::RunRestoreFailure::CorruptContext(cause),
         };
-        let messages: Vec<providers::Message> =
-            serde_json::from_str(&record.messages_json).map_err(|error| fail(error.to_string()))?;
+        let messages: Vec<providers::Message> = serde_json::from_str(&record.messages_json)
+            .map_err(|error| fail(crate::CorruptContextError::messages_json(error)))?;
         let checkpoints: Vec<crate::CompactionCheckpoint> =
             serde_json::from_str(&record.checkpoints_json)
-                .map_err(|error| fail(error.to_string()))?;
+                .map_err(|error| fail(crate::CorruptContextError::checkpoints_json(error)))?;
         if messages.is_empty()
             || (!tools_waiting && safe_context_end(&messages) != messages.len())
             || checkpoints.iter().any(|checkpoint| {
                 checkpoint.range.0 >= checkpoint.range.1 || checkpoint.range.1 > messages.len()
             })
         {
-            return Err(fail("context range".into()));
+            return Err(fail(crate::CorruptContextError::context_range()));
         }
-        let descriptor: RunRestoreDescriptor =
-            serde_json::from_str(&record.config_json).map_err(|error| fail(error.to_string()))?;
+        let descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
+            .map_err(|error| fail(crate::CorruptContextError::descriptor_json(error)))?;
         if let Some(snapshot) = &descriptor.model_system {
             snapshot
                 .validate(&messages)
-                .map_err(|error| fail(error.into()))?;
+                .map_err(|reason| fail(crate::CorruptContextError::model_system(reason)))?;
         }
         if let Some(snapshot) = &descriptor.tool_descriptions {
             snapshot
                 .validate()
-                .map_err(|_| fail("invalid tool description snapshot".into()))?;
+                .map_err(|_| fail(crate::CorruptContextError::tool_descriptions()))?;
         }
         if !tools_waiting && !descriptor.recovery_waits.is_empty() {
-            return Err(fail(
-                "ToolsWaiting requires the dedicated recovery loader".into(),
-            ));
+            return Err(fail(crate::CorruptContextError::wait_loader_required()));
         }
         let responses_replay = descriptor.responses_replay.clone().unwrap_or_default();
         responses_replay
             .validate(&messages, &checkpoints)
-            .map_err(fail)?;
+            .map_err(|reason| fail(crate::CorruptContextError::responses_replay(reason)))?;
         if descriptor.has_uncertain_effects() {
             return Err(crate::RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),
@@ -166,8 +167,10 @@ impl RestoredState {
             allowed_instructions: Box::new(descriptor.allowed_instructions),
             project_rule_injections: descriptor.project_rule_injections,
             plan_notice: descriptor.plan_notice,
+            plan_reminder: descriptor.plan_reminder,
             loaded_skills: descriptor.loaded_skills,
             host_inputs: serde_json::from_str(&record.host_inputs_json).unwrap_or_default(),
+            cache_observation: descriptor.cache_observation,
         })
     }
 }
@@ -241,6 +244,14 @@ pub struct RunRestoreDescriptor {
     /// Explicit input provenance, never reconstructed by counting canonical history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<providers::RequestTurnContext>,
+    /// Fixed-size prompt-cache observation (fingerprints and pending boundary evidence) saved
+    /// with the context it describes. A damaged value restores as unusable, never as an error.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "providers::cache_observation::deserialize_lenient"
+    )]
+    pub cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
     #[serde(default)]
     pub boundary_pending: bool,
     #[serde(default)]
@@ -314,6 +325,12 @@ pub struct RunRestoreDescriptor {
     /// plan tools replaced the retired todo tool lacks it and owes the notice.
     #[serde(default = "crate::conversation_plan::notice::PlanNotice::pending")]
     pub plan_notice: crate::conversation_plan::notice::PlanNotice,
+    /// The plan reminder's counters. A record without them starts measuring when restored.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::conversation_plan::reminder::PlanReminderState::is_unused"
+    )]
+    pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     /// Skills handed to the escalation reviewer; restore reads them again by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loaded_skills: Vec<crate::escalation_review::LoadedSkillRef>,
@@ -804,7 +821,16 @@ fn write_snapshot_gated(
         allowed_instructions: state.allowed_instructions.clone(),
         project_rule_injections: state.project_rule_injections.clone(),
         plan_notice: state.plan_notice,
+        plan_reminder: state.plan_reminder.clone(),
         loaded_skills: state.review_skill_refs(),
+        cache_observation: Some(if end == context.messages.len() {
+            state
+                .cache_candidate
+                .clone()
+                .unwrap_or_else(|| state.cache_observation.snapshot())
+        } else {
+            providers::cache_observation::CacheObservationSnapshot::unusable()
+        }),
     };
     let host_inputs = state.host_inputs().snapshot(end);
     let record = RunContextRecord {

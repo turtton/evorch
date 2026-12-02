@@ -161,6 +161,17 @@ impl AgentRuntime {
         descriptor.allowed_directories.rewrite_pending = true;
         descriptor.allowed_instructions.forget_history();
         descriptor.project_rule_injections.forget_history();
+        // The evidence of this replacement is saved in the same snapshot that replaces the
+        // history, so a continuation (or a restart before it) still knows the boundary.
+        descriptor.cache_observation = Some(
+            providers::cache_observation::AgentCacheObservation::restore(
+                descriptor.cache_observation.as_ref(),
+                run.to_string(),
+                self.shared.boot_id.clone(),
+                false,
+            )
+            .snapshot_with(&providers::cache_observation::CacheMarks::compaction()),
+        );
         record.checkpoints_json = serde_json::to_string(context.checkpoints())
             .map_err(|error| fail(error.to_string()))?;
         record.config_json =

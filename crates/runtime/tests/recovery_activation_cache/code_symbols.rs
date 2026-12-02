@@ -44,13 +44,13 @@ fn expected_definition(wire: Wire) -> Value {
         Wire::Responses => json!({"type":"function", "name":NAME,
             "description":description, "parameters":schema, "strict":false}),
         Wire::Codex => json!({"type":"function", "name":NAME,
-            "description":description, "parameters":schema}),
+            "description":description, "parameters":super::nullable_oracle::project(&schema)}),
     }
 }
 
 /// The sent tool list gains exactly one entry, `code_symbols`, at its place in name order,
 /// and every other entry keeps its definition and relative order.
-fn assert_added_once(wire: Wire, lite: bool, before: &Value, after: &Value) {
+fn assert_added_once(wire: Wire, lite: bool, before: &Value, after: &Value, kept: Option<&Value>) {
     let (before, after) = (
         wait_liveness::sent_tools(before, lite).as_array().unwrap(),
         wait_liveness::sent_tools(after, lite).as_array().unwrap(),
@@ -69,7 +69,10 @@ fn assert_added_once(wire: Wire, lite: bool, before: &Value, after: &Value) {
     );
     let mut without = after.clone();
     let added = without.remove(position);
-    assert_eq!(&without, before, "no other definition or order changes");
+    // Across a build change the other definitions are those of the old catalog as the current
+    // build sends them; within one build they are exactly what was sent before.
+    let kept = kept.map_or(before, |kept| kept.as_array().unwrap());
+    assert_eq!(&without, kept, "no other definition or order changes");
     assert!(
         position == 0 || definition_name(&after[position - 1]) < NAME,
         "wire order is by name"
@@ -117,11 +120,19 @@ pub(super) fn assert_transition(
 ) {
     let before = &requests[boundary - 1];
     let after = &requests[boundary];
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
     assert_eq!(new.iter().filter(|tool| tool.name == NAME).count(), 1);
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
-    assert_added_once(wire, false, before, after);
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
+    assert_added_once(
+        wire,
+        false,
+        before,
+        after,
+        Some(&wait_schema::wire_tools(wire, old)),
+    );
     assert!(tool_output(wire, after, "old-read").contains("result-3: 日本語とASCII"));
     wait_liveness::assert_tools_only_boundary(wire, false, requests, boundary);
 }
@@ -341,7 +352,13 @@ async fn non_handoff(wire: Wire, lite: bool) {
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 5);
     let boundary = 2;
-    assert_added_once(wire, lite, &requests[boundary - 1], &requests[boundary]);
+    assert_added_once(
+        wire,
+        lite,
+        &requests[boundary - 1],
+        &requests[boundary],
+        None,
+    );
     wait_liveness::assert_tools_only_boundary(wire, lite, &requests, boundary);
     assert!(tool_output(wire, &requests[boundary], "call-0").contains("result-0: 日本語とASCII"));
 

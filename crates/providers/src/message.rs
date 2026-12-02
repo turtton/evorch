@@ -255,12 +255,31 @@ pub struct ToolSpec {
     /// an explicit override may equal the canonical JSON description.
     #[serde(default, skip_serializing_if = "description_not_overridden")]
     pub description_overridden: bool,
+    /// Internal mark, never sent: this build owns the tool, reads a `null` in a
+    /// closed record's optional field as omitted, and the Codex projection of
+    /// `input_schema` ([`crate::wire::responses::project_closed_optionals`]) differs
+    /// from it. Only a marked tool is projected for Codex; an absent mark is false.
+    #[serde(default, skip_serializing_if = "description_not_overridden")]
+    pub codex_nullable_closed_v1: bool,
     /// 入力の JSON Schema。
     pub input_schema: serde_json::Value,
 }
 
 fn description_not_overridden(value: &bool) -> bool {
     !value
+}
+
+impl ToolSpec {
+    /// Sets the Codex mark for a build-owned tool whose `null`s the receiving side reads
+    /// as omitted: set exactly when the Codex projection differs from the canonical schema,
+    /// so a tool the projection leaves alone stays unmarked and serializes as before.
+    #[must_use]
+    pub fn with_codex_nullable_closed_mark(mut self) -> Self {
+        self.codex_nullable_closed_v1 =
+            crate::wire::responses::project_closed_optionals(&self.input_schema)
+                != self.input_schema;
+        self
+    }
 }
 
 /// トークン使用量。
@@ -316,7 +335,7 @@ pub enum FinishReason {
 /// / `RequestCompleted` / `RequestFailed` — `event_bus` crate 参照) へ
 /// `run_id` を相関させるためのもの。
 /// OpenAI wire では run ID を、Codex wire ではその UUIDv5 を `prompt_cache_key` にも使用する。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObservationContext {
     /// 相関先の agent run ID。
     pub run_id: String,
@@ -332,7 +351,24 @@ pub struct ObservationContext {
     /// both carry one are equal regardless of its contents.
     #[serde(skip)]
     pub attempts: Option<AttemptLog>,
+    /// Run-owned input diagnosis state, attached to Agent requests only. Observation only:
+    /// it never reaches a wire request, and two contexts never differ because of it.
+    #[serde(skip)]
+    pub cache_observation: Option<crate::cache_observation::AgentCacheObservation>,
 }
+
+/// The observation handle is a side channel: a live context (with one) and a restored one
+/// (without) are the same context.
+impl PartialEq for ObservationContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.run_id == other.run_id
+            && self.purpose == other.purpose
+            && self.turn == other.turn
+            && self.attempts == other.attempts
+    }
+}
+
+impl Eq for ObservationContext {}
 
 /// One provider attempt made for a call, as its observer saw it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,6 +688,7 @@ mod tests {
             }],
             tools: vec![ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: "get_weather".to_string(),
                 description: "天気を取得する".to_string(),
                 input_schema: json!({ "type": "object" }),

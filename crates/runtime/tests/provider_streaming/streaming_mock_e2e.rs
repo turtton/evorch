@@ -65,6 +65,7 @@ async fn streaming_deltas_reach_bus_before_completion() {
         run_id: "stream-run".into(),
         model_preference: None,
         purpose: Default::default(),
+        cache_observation: None,
     };
     // When: drive the real model while independently receiving bus events.
     let completion = model.complete_streaming(&invocation, Role::Worker, &[], &[], &bus);

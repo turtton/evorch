@@ -12,7 +12,7 @@ use storage::improvement::{ImprovementCandidate, ImprovementStatus};
 mod lanes;
 use storage::inspect::{
     BlobOptions, BodyCheckScope, DEFAULT_TOP_THREADS, EventScope, InspectBodies,
-    InspectEventsOptions, StorageSummaryOptions, event_json,
+    InspectEventsOptions, StatsAxis, StatsFilters, StorageSummaryOptions, event_json,
 };
 
 pub const USAGE: &str = "usage: evorch inspect [--db <path>] <command>
@@ -24,10 +24,14 @@ pub const USAGE: &str = "usage: evorch inspect [--db <path>] <command>
   storage [--physical] [--top <n>]
   blob <hash-prefix, 12+ hex digits> [--content] [--ref-offset <n>] [--ref-limit <n>]
   check-bodies [--run <run-id> | --thread <thread-id>] [--verify]
+  stats <tools|requests|events> [--since <unix-ns>] [--until <unix-ns>] [--project <id>]
+        [--role <role>] [--model <model>] [--format json|table]
+                  (window [since, until), default the 24 hours before now; one axis per call)
 The default database is <user-config-dir>/evorch-events.db, the GUI's store.";
 
 const DEFAULT_WINDOW_MS: i64 = 5_000;
 const DEFAULT_LIMIT: usize = 200;
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InspectCommand {
@@ -64,6 +68,16 @@ pub enum InspectCommand {
         scope: BodyCheckScope,
         verify: bool,
     },
+    /// Counts and provider metrics across runs for one axis; `None` bounds are the defaults
+    /// of [`resolve_window`].
+    Stats {
+        axis: StatsAxis,
+        since_ns: Option<i64>,
+        until_ns: Option<i64>,
+        project: Option<String>,
+        role: Option<String>,
+        model: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,10 +86,20 @@ pub enum Scope {
     Around { at_ns: i64, window_ms: i64 },
 }
 
+/// How a finished document is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    #[default]
+    Json,
+    /// A text table; `stats` only.
+    Table,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InspectArgs {
     pub db: Option<PathBuf>,
     pub command: InspectCommand,
+    pub format: OutputFormat,
 }
 
 /// Parses everything after `evorch`, starting with `inspect`.
@@ -96,6 +120,7 @@ pub fn parse_args(argv: impl Iterator<Item = String>) -> Result<InspectArgs, Str
     let mut physical = false;
     let mut content = false;
     let mut verify = false;
+    let mut format = OutputFormat::Json;
     while let Some(arg) = argv.next() {
         if arg == "--full" {
             full = true;
@@ -231,12 +256,73 @@ pub fn parse_args(argv: impl Iterator<Item = String>) -> Result<InspectArgs, Str
             },
             verify,
         },
+        ("stats", [axis], false) => {
+            let axis = StatsAxis::parse(axis)
+                .ok_or_else(|| format!("stats axis must be tools, requests or events\n{USAGE}"))?;
+            let bound = |flag: &str, value: Option<String>| -> Result<Option<i64>, String> {
+                value
+                    .map(|value| {
+                        value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|ns| *ns >= 0)
+                            .ok_or_else(|| {
+                                format!("{flag} must be non-negative Unix nanoseconds\n{USAGE}")
+                            })
+                    })
+                    .transpose()
+            };
+            format = match take("--format").as_deref() {
+                None | Some("json") => OutputFormat::Json,
+                Some("table") => OutputFormat::Table,
+                Some(_) => return Err(format!("--format must be json or table\n{USAGE}")),
+            };
+            InspectCommand::Stats {
+                axis,
+                since_ns: bound("--since", take("--since"))?,
+                until_ns: bound("--until", take("--until"))?,
+                project: take("--project"),
+                role: take("--role"),
+                model: take("--model"),
+            }
+        }
         _ => return Err(USAGE.into()),
     };
     if !flags.is_empty() {
         return Err(USAGE.into());
     }
-    Ok(InspectArgs { db, command })
+    Ok(InspectArgs {
+        db,
+        command,
+        format,
+    })
+}
+
+/// The window `[since, until)` of `stats`: `until` defaults to `now_ns` and `since` to a day
+/// before `until`.
+///
+/// # Errors
+/// An empty or reversed window.
+pub fn resolve_window(
+    since_ns: Option<i64>,
+    until_ns: Option<i64>,
+    now_ns: i64,
+) -> Result<(i64, i64), String> {
+    let until = until_ns.unwrap_or(now_ns);
+    let since = since_ns.unwrap_or_else(|| until.saturating_sub(NANOS_PER_DAY).max(0));
+    if since >= until {
+        return Err(format!(
+            "the window is empty or reversed: --since {since} must be before --until {until}"
+        ));
+    }
+    Ok((since, until))
+}
+
+fn now_ns() -> Result<i64, String> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "the system clock is before 1970".to_owned())?;
+    i64::try_from(elapsed.as_nanos()).map_err(|_| "the system clock is out of range".to_owned())
 }
 
 /// Runs a parsed command and returns the JSON document to print.
@@ -340,6 +426,27 @@ pub fn run(args: InspectArgs) -> Result<Value, String> {
         InspectCommand::CheckBodies { scope, verify } => db
             .inspect_check_bodies(&scope, verify)
             .map_err(|error| error.to_string())?,
+        InspectCommand::Stats {
+            axis,
+            since_ns,
+            until_ns,
+            project,
+            role,
+            model,
+        } => {
+            let (since_ns, until_ns) = resolve_window(since_ns, until_ns, now_ns()?)?;
+            db.inspect_stats(
+                axis,
+                &StatsFilters {
+                    since_ns,
+                    until_ns,
+                    project,
+                    role,
+                    model,
+                },
+            )
+            .map_err(|error| error.to_string())?
+        }
     };
     Ok(json!({ "db": path.display().to_string(), "result": result }))
 }
@@ -390,4 +497,74 @@ fn next_steps(candidate: &ImprovementCandidate) -> Vec<String> {
         steps.push(format!("evorch inspect events --around {at}"));
     }
     steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<InspectArgs, String> {
+        parse_args(
+            ["inspect"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(String::from),
+        )
+    }
+
+    #[test]
+    fn the_default_window_is_the_day_before_now_and_bounds_are_checked() {
+        let day = NANOS_PER_DAY;
+        assert_eq!(resolve_window(None, None, 3 * day), Ok((2 * day, 3 * day)));
+        assert_eq!(
+            resolve_window(None, Some(day + 5), 9 * day),
+            Ok((5, day + 5))
+        );
+        // Before the epoch there is nothing to read, so the default stops at 0.
+        assert_eq!(resolve_window(None, Some(10), 9 * day), Ok((0, 10)));
+        assert_eq!(resolve_window(Some(7), Some(9), 0), Ok((7, 9)));
+        for (since, until) in [(Some(9), Some(9)), (Some(10), Some(9)), (None, Some(0))] {
+            assert!(
+                resolve_window(since, until, day).is_err(),
+                "{since:?}..{until:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_takes_one_axis_and_its_own_flags_only() {
+        let args = parse(&[
+            "stats", "requests", "--since", "5", "--role", "worker", "--model", "m", "--format",
+            "table",
+        ])
+        .unwrap();
+        assert_eq!(args.format, OutputFormat::Table);
+        assert_eq!(
+            args.command,
+            InspectCommand::Stats {
+                axis: StatsAxis::Requests,
+                since_ns: Some(5),
+                until_ns: None,
+                project: None,
+                role: Some("worker".into()),
+                model: Some("m".into()),
+            }
+        );
+        assert_eq!(
+            parse(&["stats", "tools"]).unwrap().format,
+            OutputFormat::Json
+        );
+        for bad in [
+            &["stats"][..],
+            &["stats", "runs"],
+            &["stats", "tools", "events"],
+            &["stats", "tools", "--since", "-1"],
+            &["stats", "tools", "--until", "soon"],
+            &["stats", "tools", "--format", "yaml"],
+            &["stats", "tools", "--limit", "5"],
+            &["events", "--run", "r", "--format", "table"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
 }

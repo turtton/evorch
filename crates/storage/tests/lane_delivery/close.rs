@@ -1221,6 +1221,7 @@ fn listed(f: &Fixture) -> Observed {
             policy: None,
             cursor: None,
             limit: 20,
+            include_closed: false,
         })
         .unwrap();
     let entry = &page.items[0];
@@ -1287,4 +1288,99 @@ fn lane_input_after_the_ready_makes_the_notified_request_revision_stale() {
     // Reading the lane again gives a value that closes.
     let closed = f.h().close_lane(close_from(&after)).unwrap();
     assert_eq!(closed.outcome, LaneCloseOutcome::Closed);
+}
+
+fn list_lane_1(f: &Fixture, include_closed: bool) -> Vec<LaneListItem> {
+    f.h()
+        .lane_list(LaneListRequest {
+            lead_thread_id: "lead".into(),
+            policy: None,
+            cursor: None,
+            limit: 20,
+            include_closed,
+        })
+        .unwrap()
+        .items
+}
+
+#[test]
+fn a_standing_close_of_any_kind_hides_the_lane_from_the_default_list_only() {
+    for kind in [
+        LaneCloseKind::LeadClosed,
+        LaneCloseKind::HumanClosed,
+        LaneCloseKind::Discarded,
+    ] {
+        let f = Fixture::new();
+        started(&f);
+        ready_without_artifact(&f);
+        // A Ready that nobody closed is not a close: the lane stays in the default list.
+        let open = list_lane_1(&f, false);
+        assert_eq!(open.len(), 1, "{kind:?}");
+        assert!(!open[0].closed, "{kind:?}");
+        assert_eq!(serde_json::to_value(&open[0]).unwrap()["closed"], false);
+
+        let request = if kind == LaneCloseKind::LeadClosed {
+            close_now(&f)
+        } else {
+            human_close(&f, kind)
+        };
+        f.h().close_lane(request).unwrap();
+
+        assert!(list_lane_1(&f, false).is_empty(), "{kind:?}");
+        let all = list_lane_1(&f, true);
+        assert_eq!(all.len(), 1, "{kind:?}");
+        assert!(all[0].closed, "{kind:?}");
+        assert_eq!(serde_json::to_value(&all[0]).unwrap()["closed"], true);
+        // What the lead needs to read the lane is still on the entry.
+        assert_eq!(
+            all[0].latest_report.as_ref().unwrap().status,
+            LaneStatus::Ready
+        );
+    }
+}
+
+#[test]
+fn new_lane_input_after_a_close_lists_the_lane_again_and_keeps_the_close_history() {
+    let f = Fixture::new();
+    started(&f);
+    ready_without_artifact(&f);
+    let before = list_lane_1(&f, false)[0].request_revision;
+    f.h().close_lane(close_now(&f)).unwrap();
+    assert!(list_lane_1(&f, false).is_empty());
+
+    f.h()
+        .accept_lane_user_input("lane-1".into(), user_receipt())
+        .unwrap();
+
+    assert_eq!(f.h().current_lane_close("lane-1".into()).unwrap(), None);
+    assert_eq!(f.count("lane_closes"), 1, "the history stays");
+    let listed = list_lane_1(&f, false);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].lane_id, "lane-1");
+    assert!(!listed[0].closed);
+    assert!(listed[0].request_revision > before);
+    assert_eq!(list_lane_1(&f, true).len(), 1);
+}
+
+#[test]
+fn a_new_report_after_a_close_lists_the_lane_again_and_keeps_the_close_history() {
+    let f = Fixture::new();
+    started(&f);
+    ready_without_artifact(&f);
+    f.h().close_lane(close_now(&f)).unwrap();
+    assert!(list_lane_1(&f, false).is_empty());
+
+    f.h()
+        .append_lane_report("lane-1", 1, report(LaneStatus::Working), 40)
+        .unwrap();
+
+    assert_eq!(f.h().current_lane_close("lane-1".into()).unwrap(), None);
+    assert_eq!(f.count("lane_closes"), 1, "the history stays");
+    let listed = list_lane_1(&f, false);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].lane_id, "lane-1");
+    assert!(!listed[0].closed);
+    let latest = listed[0].latest_report.as_ref().unwrap();
+    assert_eq!((latest.status, latest.report_seq), (LaneStatus::Working, 2));
+    assert_eq!(list_lane_1(&f, true).len(), 1);
 }

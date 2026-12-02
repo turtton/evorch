@@ -51,13 +51,14 @@ pub use recovery_activation::{
     RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels,
 };
 pub use restart_handoff::PlannedToolSchemaBoundary;
+pub(crate) use restart_handoff::tools_differ_on_the_wire;
 pub use restart_transaction::{
     RestartAdoptionError, RestartAdoptionFailure, RestartCaptureSession, RestartPreflight,
     RestartRecipeDiagnosticMember, RestartRecipeMember, RestartRecipeObservation,
 };
 mod nested_orchestrator;
 mod output;
-pub(crate) use output::plan_status;
+pub(crate) use output::{plan_ended, plan_status};
 mod project;
 pub(crate) mod questions;
 mod saved_compaction;
@@ -294,6 +295,11 @@ pub(crate) struct Shared {
     #[cfg(any(test, feature = "recovery-test-support"))]
     restart_builtin_catalog_fixture: OnceLock<Vec<providers::ToolSpec>>,
     recovery_message_ids_safe: AtomicBool,
+    /// Identity of this runtime instance (one process). A saved cache observation written under
+    /// another identity proves the run was restored by a different process.
+    pub(crate) boot_id: String,
+    /// Runs whose planned-handoff tool evidence was consumed in this process.
+    pub(crate) handoff_tool_runs: Mutex<std::collections::BTreeSet<RunId>>,
     #[cfg(feature = "recovery-test-support")]
     recovery_probe: OnceLock<recovery_activation::RecoveryActivationProbe>,
     #[cfg(feature = "recovery-test-support")]
@@ -967,6 +973,8 @@ impl AgentRuntime {
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
+                boot_id: crate::cache_boot::new_boot_id(),
+                handoff_tool_runs: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
@@ -1423,6 +1431,8 @@ impl AgentRuntime {
                 #[cfg(any(test, feature = "recovery-test-support"))]
                 restart_builtin_catalog_fixture: OnceLock::new(),
                 recovery_message_ids_safe: AtomicBool::new(true),
+                boot_id: crate::cache_boot::new_boot_id(),
+                handoff_tool_runs: Mutex::new(Default::default()),
                 #[cfg(feature = "recovery-test-support")]
                 recovery_probe: OnceLock::new(),
                 #[cfg(feature = "recovery-test-support")]
@@ -2506,6 +2516,7 @@ impl AgentRuntime {
                         category: task.config.category.clone(),
                         review_basis: task.config.review_basis.clone(),
                         purpose: event_bus::RequestPurpose::Agent,
+                        cache_observation: None,
                     };
                     let mut cancellation = channels.cancel_rx.clone();
                     let admission = crate::panic_capture::catch_panic(async {
@@ -3022,11 +3033,12 @@ impl AgentRuntime {
             if let Some((objective, criteria)) = initial_goal {
                 let created = self
                     .goal_thread(run_id)
-                    .ok_or_else(|| "missing thread binding".to_string())
+                    .ok_or_else(crate::CorruptContextError::missing_thread_binding)
                     .and_then(|thread| {
                         self.create_thread_goal(&thread, run_id, objective, criteria)
+                            .map_err(crate::CorruptContextError::goal_rejected)
                     });
-                if let Err(reason) = created {
+                if let Err(cause) = created {
                     // The receipt is already accepted but the input never queues.
                     if let Some(prompt_id) = &prompt_id {
                         self.settle_host_inputs(
@@ -3040,7 +3052,7 @@ impl AgentRuntime {
                     }
                     return Err(RuntimeError::RunRestoreFailed {
                         run_id: run_id.to_string(),
-                        reason: crate::RunRestoreFailure::CorruptContext(reason),
+                        reason: crate::RunRestoreFailure::CorruptContext(cause),
                     });
                 }
             }
@@ -4184,6 +4196,17 @@ impl AgentRuntime {
             .execution
             .publication()
             .context_usage()
+    }
+
+    /// When the current execution's idle compaction is reserved to start, as Unix
+    /// milliseconds. `None` when nothing is reserved. Display only; a client never decides
+    /// from it whether a compaction runs.
+    pub fn run_idle_compact_due(&self, run_id: RunId) -> Option<u64> {
+        self.entry(run_id)
+            .ok()?
+            .execution
+            .publication()
+            .idle_compact_due()
     }
 
     /// 登録済み run の要約を ID 順で返す。

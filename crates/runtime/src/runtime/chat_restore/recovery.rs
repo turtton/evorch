@@ -27,24 +27,24 @@ impl AgentRuntime {
             })
             .map_err(|_| {
                 fail(RunRestoreFailure::CorruptContext(
-                    "cannot inspect resume intent".into(),
+                    CorruptContextError::resume_intent_inspect(),
                 ))
             })?;
         if let Some(row) = row
             && !storage::resume_intent::validate_replay(&row).map_err(|_| {
                 fail(RunRestoreFailure::CorruptContext(
-                    "invalid resume intent".into(),
+                    CorruptContextError::resume_intent_validation(),
                 ))
             })?
         {
             let value: serde_json::Value = serde_json::from_str(&row.payload).map_err(|_| {
                 fail(RunRestoreFailure::CorruptContext(
-                    "invalid resume intent".into(),
+                    CorruptContextError::resume_intent_payload(),
                 ))
             })?;
             if !storage::resume_intent::replay_secret_detected(&value).map_err(|_| {
                 fail(RunRestoreFailure::CorruptContext(
-                    "invalid resume intent".into(),
+                    CorruptContextError::resume_intent_secret(),
                 ))
             })? {
                 let retained = lock_runs(&self.shared.runs)

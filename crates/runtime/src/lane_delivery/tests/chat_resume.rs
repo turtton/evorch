@@ -35,6 +35,17 @@ impl Logs {
             .collect()
     }
 }
+/// The value of the `reason_kind` field of one wake-failure log line, quotes removed.
+fn reason_kind(line: &str) -> &str {
+    let (_, rest) = line
+        .split_once("reason_kind=")
+        .expect("a wake-failure line has a reason_kind field");
+    rest.split_whitespace()
+        .next()
+        .expect("the field has a value")
+        .trim_matches('"')
+}
+
 fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
     let logs = Logs::default();
     let subscriber = tracing_subscriber::fmt()
@@ -303,9 +314,9 @@ async fn a_saved_wait_is_nacked_once_with_the_chat_resume_guidance_and_the_origi
             let failures = s.logs.wake_failures();
             assert_eq!(failures.len(), 1, "{failures:?}");
             assert!(failures[0].contains("ChatResumeRequired"), "{failures:?}");
+            assert_eq!(reason_kind(&failures[0]), "corrupt_context_range");
             assert!(
                 failures[0].contains(s.lane.root_run_id.to_string().as_str())
-                    && failures[0].contains("corrupt_context")
                     && failures[0].contains(super::super::WAKE_FAILURE_LOG_TARGET)
                     && !failures[0].contains("context range"),
                 "{failures:?}"
@@ -857,7 +868,7 @@ async fn a_non_lane_root_keeps_three_attempts_and_the_suppression_event_and_logs
             assert_eq!(failures.len(), 3, "{failures:?}");
             assert!(
                 failures.iter().all(|l| l.contains("RestoreFailed")
-                    && l.contains("corrupt_context")
+                    && reason_kind(l) == "corrupt_context_range"
                     && l.contains(super::super::WAKE_FAILURE_LOG_TARGET)
                     && !l.contains("context range")),
                 "{failures:?}"
@@ -976,6 +987,102 @@ async fn a_past_activated_claim_of_another_incarnation_does_not_hide_the_saved_w
             assert_eq!(episode.state, LaneRecoveryState::Suppressed);
             assert_eq!(s.chat_resume_reports().len(), 1);
             assert_eq!(s.record(), s.saved);
+        })
+        .await;
+}
+
+/// Two causes with the same NACK are told apart by the fixed kind alone, whether or not the
+/// chat's Resume wraps them, and nothing of their detail (a path, a saved text) is logged.
+#[test]
+fn causes_with_one_nack_have_distinct_kinds_and_the_log_carries_no_detail() {
+    use crate::{CorruptContextError as Cause, RunRestoreFailure as Failure, RuntimeError};
+    let (logs, _guard) = capture_logs();
+    let path = "/home/marker-path/runs.db";
+    let body = "MARKER_SAVED_BODY";
+    let json = serde_json::from_str::<u8>(&format!("\"{body}\"")).unwrap_err();
+    let storage = storage::StorageError::Io(format!("cannot open {path}"));
+    assert!(json.to_string().contains(body) && storage.to_string().contains(path));
+    let run = crate::RunId::new(7).to_string();
+    let fail = |reason| RuntimeError::RunRestoreFailed {
+        run_id: run.clone(),
+        reason,
+    };
+    let causes = [
+        (Cause::descriptor_json(json), "corrupt_descriptor_json"),
+        (
+            Cause::snapshot_bundle_read(storage),
+            "corrupt_snapshot_bundle_read",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (cause, kind) in causes {
+        let plain = fail(Failure::CorruptContext(cause.clone()));
+        assert_eq!(
+            super::super::wake_failure_nack(&plain),
+            LaneDeliveryNack::RestoreFailed
+        );
+        let resume = fail(Failure::ChatResumeRequired {
+            cause: Box::new(Failure::CorruptContext(cause)),
+        });
+        assert_eq!(
+            super::super::wake_failure_nack(&resume),
+            LaneDeliveryNack::ChatResumeRequired
+        );
+        expected.extend([kind, kind]);
+    }
+    // Not a restore failure at all, and a fenced wake that logs nothing.
+    assert_eq!(
+        super::super::wake_failure_nack(&RuntimeError::RestartBusy),
+        LaneDeliveryNack::RestoreFailed
+    );
+    expected.push("runtime_error");
+    assert_eq!(
+        super::super::wake_failure_nack(&fail(Failure::LaneDeliveryFenced(
+            LaneDeliveryNack::Stopped
+        ))),
+        LaneDeliveryNack::Stopped
+    );
+    let failures = logs.wake_failures();
+    assert_eq!(
+        failures.iter().map(|l| reason_kind(l)).collect::<Vec<_>>(),
+        expected
+    );
+    for line in &failures[..4] {
+        assert!(line.contains(&run), "{line}");
+        assert!(!line.contains(body) && !line.contains(path), "{line}");
+    }
+}
+
+/// The real restore path: unreadable checkpoints are logged by their own kind, not as the
+/// saved wait's, and the saved snapshot stays as it was.
+#[tokio::test]
+async fn a_saved_snapshot_with_unreadable_checkpoints_is_logged_by_its_kind_only() {
+    MANUAL_SOURCES
+        .scope((), async {
+            let s = Scenario::new().await;
+            let marker = "MARKER_SAVED_BODY";
+            // Corruption bypasses the writer, which refuses checkpoints that are not valid.
+            s.f.sql(&format!(
+                "UPDATE run_contexts SET checkpoints_json = '\"{marker}\"', checkpoints_len = {} WHERE run_id = '{}'",
+                marker.len() + 2,
+                s.lane.root_run_id
+            ));
+            let record = s.record();
+            assert_eq!(
+                s.drive().await,
+                LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed)
+            );
+            let failures = s.logs.wake_failures();
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert_eq!(reason_kind(&failures[0]), "corrupt_checkpoints_json");
+            let db_path = s.f.config.db_path.display().to_string();
+            assert!(
+                failures[0].contains(s.lane.root_run_id.to_string().as_str())
+                    && !failures[0].contains(marker)
+                    && !failures[0].contains(&db_path),
+                "{failures:?}"
+            );
+            assert_eq!(s.record(), record);
         })
         .await;
 }

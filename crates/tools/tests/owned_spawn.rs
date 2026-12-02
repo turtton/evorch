@@ -7,7 +7,7 @@ use sandbox::{
     ChildKind, CommandSpec, Sandbox, SandboxError, SpawnLedger, WrappedCommand,
     ledger::ChildActivity,
 };
-use tools::{GitDiff, Grep, Tool, ToolError};
+use tools::{GitDiff, Tool, ToolError};
 
 /// Wraps every command into a shell that stops itself, so the child stays
 /// alive until the ledger kills it.
@@ -60,56 +60,77 @@ async fn a_git_diff_child_is_in_the_ledger_until_the_ledger_stops_and_reaps_it()
 }
 
 #[tokio::test]
-async fn a_closed_fence_starts_no_git_and_no_rg() {
+async fn a_closed_fence_starts_no_git() {
     // Given: a ledger whose spawn fence is closed.
     let ledger = SpawnLedger::new();
     ledger.close_fence();
-    let directory = tempfile::tempdir().unwrap();
 
-    // When: the tools try to start their processes.
+    // When: git_diff tries to start its process.
     let diff = GitDiff::new(Arc::new(StopsItself))
         .with_spawn_ledger(ledger.clone())
         .execute(serde_json::json!({}))
         .await;
-    let grep = Grep::default()
-        .with_spawn_ledger(ledger.clone())
-        .execute(serde_json::json!({"pattern": "x", "path": directory.path()}))
-        .await;
 
-    // Then: both fail to spawn and nothing was registered.
+    // Then: it fails to spawn and nothing was registered.
     assert!(
         matches!(diff, Err(ToolError::SpawnFailed { .. })),
         "{diff:?}"
-    );
-    assert!(
-        matches!(grep, Err(ToolError::SpawnFailed { .. })),
-        "{grep:?}"
     );
     assert_eq!(ledger.child_stats().registered, 0);
 }
 
 #[tokio::test]
-async fn a_finished_rg_is_reaped_by_its_owner() {
-    // Given: grep registered in a ledger and a directory to search.
+async fn grep_searches_in_process_and_starts_no_child() {
+    // Given: an executor whose ledger fence is already closed, so any child
+    // would be refused, and a directory to search.
     let ledger = SpawnLedger::new();
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("a.txt"), "needle\n").unwrap();
-    let grep = Grep::default().with_spawn_ledger(ledger.clone());
+    let executor = tools::ToolExecutor::with_standard_tools_in(
+        Arc::new(event_bus::EventBus::new(32)),
+        Arc::new(StopsItself),
+        Some(directory.path().to_path_buf()),
+    )
+    .with_spawn_ledger(ledger.clone());
+    ledger.close_fence();
+    let ctx = tools::ToolExecutionContext {
+        run_id: "run-test".into(),
+        ..Default::default()
+    };
 
-    // When: the search runs to its end.
-    let result = grep
-        .execute(serde_json::json!({"pattern": "needle", "path": directory.path()}))
+    // When: grep searches the directory and a single file.
+    let directory_hit = executor
+        .execute(
+            &ctx,
+            "grep",
+            "dir",
+            serde_json::json!({"pattern": "needle", "path": directory.path()}),
+        )
+        .await
+        .unwrap();
+    let file_hit = executor
+        .execute(
+            &ctx,
+            "grep",
+            "file",
+            serde_json::json!({"pattern": "needle", "path": directory.path().join("a.txt")}),
+        )
         .await
         .unwrap();
 
-    // Then: it found the line and the ledger saw the leader reaped.
-    assert!(result.content.contains("needle"), "{}", result.content);
-    ledger.reap_all_children().await.unwrap();
-    let stats = ledger.child_stats();
-    assert_eq!(
-        (stats.registered, stats.reaped, stats.unconfirmed),
-        (1, 1, 0)
+    // Then: both find the line although no child could start, and the ledger
+    // saw no child at all.
+    assert!(
+        directory_hit.content.contains("a.txt:1:needle"),
+        "{}",
+        directory_hit.content
     );
+    assert!(
+        file_hit.content.contains("a.txt:1:needle"),
+        "{}",
+        file_hit.content
+    );
+    assert_eq!(ledger.child_stats().registered, 0);
 }
 
 #[tokio::test]
@@ -131,14 +152,10 @@ async fn an_executor_ledger_reaches_the_standard_tools_and_its_forks() {
         ..Default::default()
     };
 
-    // When: git_diff, grep and shell try to start a process.
+    // When: git_diff and shell try to start a process.
     for executor in [&executor, &fork] {
         let calls = [
             ("git_diff", serde_json::json!({})),
-            (
-                "grep",
-                serde_json::json!({"pattern": "x", "path": directory.path()}),
-            ),
             ("shell", serde_json::json!({"command": "true"})),
         ];
         for (name, args) in calls {

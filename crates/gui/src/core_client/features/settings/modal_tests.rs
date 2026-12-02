@@ -1483,6 +1483,13 @@ fn losing_the_operation_on_reconnect_keeps_its_draft_unconfirmed() {
                     )),
                 );
             }
+            Query::Settings(SettingsQuery::GetFeatureSettings {}) => {
+                answer(
+                    &mut screen,
+                    action.tag,
+                    super::tests::feature_view('a', true),
+                );
+            }
             other => panic!("unexpected query {other:?}"),
         }
     }
@@ -1938,6 +1945,13 @@ fn a_reread_after_losing_the_operation_on_reconnect_does_not_allow_deleting_the_
                         )),
                     );
                 }
+                Query::Settings(SettingsQuery::GetFeatureSettings {}) => {
+                    answer(
+                        &mut screen,
+                        action.tag,
+                        super::tests::feature_view('a', true),
+                    );
+                }
                 other => panic!("unexpected query {other:?}"),
             }
         }
@@ -2068,6 +2082,13 @@ fn a_reread_whose_operation_cannot_be_asked_about_shows_the_core_error() {
                     FeatureReply::Query(Err(
                         FeatureError::new("the core is stopping").with_code(ErrorCode::Busy)
                     )),
+                );
+            }
+            Query::Settings(SettingsQuery::GetFeatureSettings {}) => {
+                answer(
+                    &mut screen,
+                    action.tag,
+                    super::tests::feature_view('a', true),
                 );
             }
             other => panic!("unexpected query {other:?}"),

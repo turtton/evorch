@@ -1,13 +1,35 @@
 //! 選択済みルールの予算内レンダリング。
 
-use super::types::ResolvedRule;
+use super::types::{ResolvedRule, RuleScope};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RenderCoverage {
     Full,
     Truncated,
+    /// Only a short pointer to the identical body already present in the history.
+    Reference,
     Omitted,
+}
+
+/// What to render for one selected rule.
+pub(super) enum RenderItem {
+    Rule(ResolvedRule),
+    /// The rule's body is identical to the section headed `target_rel_path` that is
+    /// (or, in the same message, will be) present in the history: this location
+    /// keeps its own heading but not a second copy of the body.
+    Reference {
+        rule: ResolvedRule,
+        target_rel_path: String,
+    },
+}
+
+impl RenderItem {
+    fn rule(&self) -> &ResolvedRule {
+        match self {
+            Self::Rule(rule) | Self::Reference { rule, .. } => rule,
+        }
+    }
 }
 
 pub(super) struct RenderedRule {
@@ -78,29 +100,47 @@ pub(super) fn render_sections(
     rules: Vec<ResolvedRule>,
     budget_bytes: u64,
 ) -> RenderedRules {
-    if rules.is_empty() {
+    render_items(
+        header,
+        rules.into_iter().map(RenderItem::Rule).collect(),
+        budget_bytes,
+    )
+}
+
+/// A reference is only kept when the section it points to is kept in the same
+/// message or already in the history. In-message targets come later than their
+/// references and the kept sections are a suffix, so a kept reference never points
+/// at an omitted or truncated section.
+pub(super) fn render_items(
+    header: &str,
+    items: Vec<RenderItem>,
+    budget_bytes: u64,
+) -> RenderedRules {
+    if items.is_empty() {
         return RenderedRules {
             header: None,
             sections: Vec::new(),
         };
     }
-    let omitted = |rule: &ResolvedRule| RenderedRule {
-        canonical_path: rule.source.canonical_path.clone(),
+    let omitted = |item: &RenderItem| RenderedRule {
+        canonical_path: item.rule().source.canonical_path.clone(),
         coverage: RenderCoverage::Omitted,
-        text: omitted_marker(rule),
+        text: omitted_marker(item.rule()),
     };
     if budget_bytes == 0 {
         return RenderedRules {
             header: None,
-            sections: rules.iter().map(omitted).collect(),
+            sections: items.iter().map(omitted).collect(),
         };
     }
     let budget = usize::try_from(budget_bytes).unwrap_or(usize::MAX);
-    let escaped: Vec<_> = rules
+    let escaped: Vec<_> = items
         .into_iter()
-        .map(|mut rule| {
-            rule.body = tools::escape_control_markers(&rule.body);
-            rule
+        .map(|mut item| {
+            if let RenderItem::Rule(rule) = &mut item {
+                rule.body = tools::escape_control_markers(&rule.body);
+            }
+            item
         })
         .collect();
     let mut best = None;
@@ -113,17 +153,29 @@ pub(super) fn render_sections(
     }
     if let Some(keep_from) = best {
         let mut sections = escaped[..keep_from].iter().map(omitted).collect::<Vec<_>>();
-        sections.extend(escaped[keep_from..].iter().map(|rule| RenderedRule {
-            canonical_path: rule.source.canonical_path.clone(),
-            coverage: RenderCoverage::Full,
-            text: section(rule),
+        sections.extend(escaped[keep_from..].iter().map(|item| RenderedRule {
+            canonical_path: item.rule().source.canonical_path.clone(),
+            coverage: match item {
+                RenderItem::Rule(_) => RenderCoverage::Full,
+                RenderItem::Reference { .. } => RenderCoverage::Reference,
+            },
+            text: section(item),
         }));
         return RenderedRules {
             header: Some(header.to_owned()),
             sections,
         };
     }
-    let deepest = escaped.last().unwrap();
+    let deepest = match escaped.last().unwrap() {
+        RenderItem::Rule(rule) => rule,
+        // Not even the short pointer fits: nothing but markers can be said.
+        RenderItem::Reference { .. } => {
+            return RenderedRules {
+                header: None,
+                sections: escaped.iter().map(omitted).collect(),
+            };
+        }
+    };
     let mut sections = escaped[..escaped.len() - 1]
         .iter()
         .map(omitted)
@@ -134,11 +186,11 @@ pub(super) fn render_sections(
         .collect::<Vec<_>>()
         .join("\n");
     let rel_path = tools::escape_control_markers(&deepest.source.rel_path);
-    let heading = format!("## rules: {rel_path}\n");
+    let heading_line = format!("{}\n", heading(deepest.source.scope, &rel_path));
     let prefix = if omitted_text.is_empty() {
-        format!("{header}\n{heading}")
+        format!("{header}\n{heading_line}")
     } else {
-        format!("{header}\n{omitted_text}\n\n{heading}")
+        format!("{header}\n{omitted_text}\n\n{heading_line}")
     };
     let suffix = format!("\n[rules truncated: {rel_path}]");
     let available = budget.saturating_sub(prefix.len().saturating_add(suffix.len()));
@@ -146,7 +198,7 @@ pub(super) fn render_sections(
     sections.push(RenderedRule {
         canonical_path: deepest.source.canonical_path.clone(),
         coverage: RenderCoverage::Truncated,
-        text: format!("{heading}{}{suffix}", &deepest.body[..end]),
+        text: format!("{heading_line}{}{suffix}", &deepest.body[..end]),
     });
     RenderedRules {
         header: Some(header.to_owned()),
@@ -154,13 +206,13 @@ pub(super) fn render_sections(
     }
 }
 
-fn assemble(header: &str, omitted: &[ResolvedRule], kept: &[ResolvedRule]) -> String {
+fn assemble(header: &str, omitted: &[RenderItem], kept: &[RenderItem]) -> String {
     let mut sections = Vec::new();
     if !omitted.is_empty() {
         sections.push(
             omitted
                 .iter()
-                .map(omitted_marker)
+                .map(|item| omitted_marker(item.rule()))
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
@@ -168,9 +220,35 @@ fn assemble(header: &str, omitted: &[ResolvedRule], kept: &[ResolvedRule]) -> St
     sections.extend(kept.iter().map(section));
     format!("{header}\n{}", sections.join("\n\n"))
 }
-fn section(rule: &ResolvedRule) -> String {
-    let rel_path = tools::escape_control_markers(&rule.source.rel_path);
-    format!("## rules: {rel_path}\n{}", rule.body)
+fn section(item: &RenderItem) -> String {
+    let rel_path = tools::escape_control_markers(&item.rule().source.rel_path);
+    match item {
+        RenderItem::Rule(rule) => {
+            format!("{}\n{}", heading(rule.source.scope, &rel_path), rule.body)
+        }
+        RenderItem::Reference {
+            rule,
+            target_rel_path,
+        } => {
+            // The target may come from the run's restored evidence rather than this
+            // message, so it is escaped here like every other path in the text.
+            let target = tools::escape_control_markers(target_rel_path);
+            format!(
+                "{}\n[identical to the section \"{}\" in this conversation; apply it to this location too]",
+                heading(rule.source.scope, &rel_path),
+                heading(rule.source.scope, &target),
+            )
+        }
+    }
+}
+/// The heading shared by a rule's section and the pointers to it. User-level rules
+/// are marked, so a user and a project file of the same name stay distinguishable
+/// in the text the model reads.
+fn heading(scope: RuleScope, escaped_rel_path: &str) -> String {
+    match scope {
+        RuleScope::Project => format!("## rules: {escaped_rel_path}"),
+        RuleScope::User => format!("## rules (user): {escaped_rel_path}"),
+    }
 }
 fn omitted_marker(rule: &ResolvedRule) -> String {
     let rel_path = tools::escape_control_markers(&rule.source.rel_path);

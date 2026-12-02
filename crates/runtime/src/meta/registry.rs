@@ -29,7 +29,7 @@ macro_rules! define_meta_ops {
 
             pub(crate) fn spec(self) -> ToolSpec {
                 match self {
-                    $( Self::$variant => $spec($name), )+
+                    $( Self::$variant => $spec($name).with_codex_nullable_closed_mark(), )+
                 }
             }
 

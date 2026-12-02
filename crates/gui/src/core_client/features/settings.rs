@@ -43,6 +43,7 @@ use workbench_protocol::{
 };
 
 mod account_capabilities;
+mod compaction;
 mod config_file;
 mod feature_options;
 mod modal;
@@ -164,6 +165,8 @@ pub struct SettingsFeature {
     capabilities_wanted: BTreeSet<String>,
     /// What the controller of the `auth` area holds: the credential of every provider.
     auth: AuthFeature,
+    /// The Compaction section of Model Settings.
+    compaction: compaction::CompactionSection,
     modal: Option<Modal>,
     modal_saves: BTreeMap<OperationId, (u64, ModalSave)>,
     /// Counts the modals closed, to tell the saves of the one open from an earlier one's.
@@ -204,6 +207,7 @@ impl Default for SettingsFeature {
             capabilities_wanted: BTreeSet::new(),
             read_models: Vec::new(),
             auth: AuthFeature::default(),
+            compaction: compaction::CompactionSection::default(),
             modal: None,
             modal_saves: BTreeMap::new(),
             modal_epoch: 0,
@@ -326,6 +330,7 @@ impl SettingsFeature {
             Some(modal) => modal.select(tab),
             None => self.modal = Some(Modal::new(tab)),
         }
+        self.features.changed_elsewhere();
         if tab == SettingsTab::Providers {
             self.auth.distrust();
         }
@@ -359,12 +364,16 @@ impl SettingsFeature {
         self.auth.cancel_confirm();
         self.confirm_delete = None;
         self.confirm_close = false;
+        // Typed and not saved in Compaction is dropped with the modal: the next one is made from
+        // the saved values. A save still running keeps the draft its answer is for.
+        self.compaction_close();
     }
 
     /// Whether closing the modal would drop something typed and not saved: a Routing or Agent
     /// Roles draft, or a provider form that differs from what it was opened as.
     fn modal_dirty(&self) -> bool {
         self.modal.as_ref().is_some_and(Modal::dirty)
+            || self.compaction_dirty()
             || !self
                 .provider_decision(
                     &self.provider_state(self.snapshot.as_ref()),

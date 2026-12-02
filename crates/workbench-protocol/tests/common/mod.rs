@@ -423,6 +423,7 @@ pub fn run_summary() -> RunSummary {
         role: RunRole::Worker,
         phase: RunPhase::WaitingForUser,
         waiting_kind: Some(RunWaitingKind::BlockingQuestions),
+        idle_compact_due_at: Some(UnixMillis(1_793_799_734_000)),
         context: Some(RunContextUsage {
             used_tokens: 3_000,
             window_tokens: 12_000,
@@ -493,6 +494,7 @@ pub fn message(content: MessageContent) -> CommittedMessage {
         content,
         tool: None,
         context_len: None,
+        compaction: None,
         presentation: None,
     }
 }
@@ -537,6 +539,21 @@ pub fn boundary_message() -> CommittedMessage {
         role: MessageRole::TurnBoundary,
         index: Sequence(18),
         context_len: Some(MessageCount(2)),
+        ..message(MessageContent::Inline {
+            text: String::new(),
+        })
+    }
+}
+
+pub fn compaction_message(origin: CompactionOrigin) -> CommittedMessage {
+    CommittedMessage {
+        role: MessageRole::Compaction,
+        index: Sequence(19),
+        compaction: Some(CompactionView {
+            origin,
+            tokens_before: 182_000,
+            tokens_after: 24_000,
+        }),
         ..message(MessageContent::Inline {
             text: String::new(),
         })

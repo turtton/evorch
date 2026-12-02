@@ -371,6 +371,7 @@ async fn benchmark_freezes_metadata_or_anthropic_default_across_candidate_select
                 &[],
                 &[ToolSpec {
                     description_overridden: false,
+                    codex_nullable_closed_v1: false,
                     name: "read".into(),
                     description: String::new(),
                     input_schema: serde_json::json!({}),

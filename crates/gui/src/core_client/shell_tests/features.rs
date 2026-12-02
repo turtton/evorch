@@ -18,7 +18,7 @@ use workbench_protocol::{
     operation::{OperationState, OperationView},
 };
 
-fn values(pull_requests_on: bool) -> FeatureValues {
+pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
     FeatureValues {
         pull_requests: PullRequestFeature {
             enabled: pull_requests_on,
@@ -40,10 +40,20 @@ fn values(pull_requests_on: bool) -> FeatureValues {
             auto_archive_after_days: 0,
             archived_delete_after_days: 30,
         },
+        idle_compaction: workbench_protocol::namespaces::settings::IdleCompactionFeature {
+            enabled: false,
+            threshold_percent: 40,
+            compaction_enabled: true,
+            providers: vec![],
+        },
     }
 }
 
-fn view(revision: char, saved: FeatureValues, restart: &[FeatureSection]) -> FeatureSettingsView {
+pub(super) fn view(
+    revision: char,
+    saved: FeatureValues,
+    restart: &[FeatureSection],
+) -> FeatureSettingsView {
     let mut running = saved.clone();
     // What the core runs differs from the file in the sections that wait for a restart.
     if restart.contains(&FeatureSection::Browser) {
@@ -54,6 +64,7 @@ fn view(revision: char, saved: FeatureValues, restart: &[FeatureSection]) -> Fea
         saved,
         running,
         restart_pending: restart.to_vec(),
+        idle_defaults: vec![],
         problem: None,
     }
 }
@@ -207,7 +218,7 @@ fn the_features_modal_shows_four_cards_and_the_restart_band() {
     ] {
         assert!(harness.get_all_by_label(title).count() >= 1, "{title}");
     }
-    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 2);
+    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 3);
     assert!(
         harness
             .query_all_by_label_contains("Restart to apply")

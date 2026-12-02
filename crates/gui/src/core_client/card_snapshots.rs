@@ -129,6 +129,15 @@ impl CardBoard {
             .count()
     }
 
+    #[cfg(test)]
+    pub fn failures(&self) -> usize {
+        self.lock()
+            .entries
+            .values()
+            .filter(|entry| matches!(entry, Entry::Failed))
+            .count()
+    }
+
     pub fn making(&self, artifact: &ArtifactRef) {
         self.lock().entries.insert(key(artifact), Entry::Making);
     }

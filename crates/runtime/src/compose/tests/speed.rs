@@ -12,6 +12,7 @@ async fn fast_candidate_sends_the_model_id_unchanged_and_preserves_tools() {
     );
     let tools = vec![ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read_file".into(),
         description: "Read".into(),
         input_schema: serde_json::json!({"type": "object"}),
@@ -29,6 +30,7 @@ async fn fast_candidate_sends_the_model_id_unchanged_and_preserves_tools() {
                 run_id: "fast".into(),
                 model_preference: None,
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],
@@ -69,6 +71,7 @@ async fn explicit_fast_preference_sends_priority_for_the_same_model_id() {
                     speed: config::ModelSpeed::Fast,
                 }),
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],

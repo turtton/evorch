@@ -74,6 +74,7 @@ async fn compaction_preserves_routing_generation_tools_and_observation() {
     }];
     let tools = vec![ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read".into(),
         description: "Read".into(),
         input_schema: serde_json::json!({"type":"object"}),

@@ -19,12 +19,14 @@
 //!   revision is applied as well; when something was, it stays waiting.
 use super::*;
 use config::{
-    BrowserToolsConfig, Config, FeatureSettingsEdit, PullRequestsConfig, ThreadRetentionConfig,
+    BrowserToolsConfig, Config, FeatureSettingsEdit, IdleCompactionConfig, IdleCompactionEdit,
+    IdleDelay, IdleDelayEdit, PullRequestsConfig, ThreadRetentionConfig,
     edit_feature_settings_text,
 };
 use std::num::NonZeroU32;
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
+    IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault, IdleProviderDelay,
     PullRequestFeature, SaveFeatureSettings, SettingsProblem, ThreadCleanupFeature,
 };
 
@@ -38,6 +40,13 @@ pub trait FeatureRuntime: Send + Sync {
     fn apply_pull_requests(&self, settings: PullRequestsConfig) -> Result<(), String>;
     fn web_tools_enabled(&self) -> Option<bool>;
     fn set_web_tools_enabled(&self, enabled: bool);
+    /// The idle compaction settings the running core follows.
+    fn idle_compaction(&self) -> Option<IdleCompactionConfig> {
+        None
+    }
+    /// Follows `config` at once: a reservation the new settings no longer allow is
+    /// withdrawn, and a conversation that already waits is looked at again.
+    fn apply_idle_compaction(&self, _config: &Config) {}
 }
 
 impl FeatureRuntime for runtime::AgentRuntime {
@@ -59,6 +68,14 @@ impl FeatureRuntime for runtime::AgentRuntime {
 
     fn set_web_tools_enabled(&self, enabled: bool) {
         runtime::AgentRuntime::set_web_tools_enabled(self, enabled);
+    }
+
+    fn idle_compaction(&self) -> Option<IdleCompactionConfig> {
+        Some(runtime::AgentRuntime::idle_compaction_settings(self))
+    }
+
+    fn apply_idle_compaction(&self, config: &Config) {
+        runtime::AgentRuntime::set_idle_compaction(self, config);
     }
 }
 
@@ -86,6 +103,9 @@ impl FeatureRuntime for Unwired {
 pub(super) struct SavedFeatures {
     revision: SettingsRevision,
     values: Result<FeatureValues, SettingsProblem>,
+    /// What a profile that names no delay inherits, from the configuration the values were
+    /// read from.
+    defaults: Vec<IdleProfileDefault>,
 }
 
 impl SavedFeatures {
@@ -94,6 +114,7 @@ impl SavedFeatures {
             Ok((revision, config)) => Self {
                 revision,
                 values: Ok(values_of(&config)),
+                defaults: defaults_of(&config),
             },
             Err(error) => Self {
                 revision: store.revision().unwrap_or_else(|_| revision_of(&[])),
@@ -101,8 +122,62 @@ impl SavedFeatures {
                     SaveError::Io(_) => SettingsProblem::Unreadable,
                     _ => SettingsProblem::InvalidConfig,
                 }),
+                defaults: defaults_of(store.startup()),
             },
         }
+    }
+}
+
+fn delay_choice(delay: IdleDelay) -> IdleDelayChoice {
+    match delay {
+        IdleDelay::Inherit => IdleDelayChoice::Inherit,
+        IdleDelay::Minutes(minutes) => IdleDelayChoice::Minutes(minutes),
+        IdleDelay::Off => IdleDelayChoice::Off,
+    }
+}
+
+fn idle_feature_of(idle: &IdleCompactionConfig, compaction_enabled: bool) -> IdleCompactionFeature {
+    IdleCompactionFeature {
+        enabled: idle.enabled,
+        threshold_percent: idle.threshold_percent,
+        compaction_enabled,
+        providers: idle
+            .providers
+            .iter()
+            .map(|(profile, entry)| IdleProviderDelay {
+                profile: profile.clone(),
+                delay: delay_choice(entry.delay),
+                models: entry
+                    .models
+                    .iter()
+                    .map(|(model, delay)| IdleModelDelay {
+                        model: model.clone(),
+                        delay: delay_choice(*delay),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// The delay each provider profile inherits from its kind: the one table the runtime
+/// resolves from, so the screen and the timer agree.
+fn defaults_of(config: &Config) -> Vec<IdleProfileDefault> {
+    config
+        .providers
+        .iter()
+        .map(|(profile, entry)| IdleProfileDefault {
+            profile: profile.clone(),
+            default_minutes: config::idle_default_delay_minutes(entry.provider_type),
+        })
+        .collect()
+}
+
+fn idle_delay(choice: IdleDelayChoice) -> IdleDelay {
+    match choice {
+        IdleDelayChoice::Inherit => IdleDelay::Inherit,
+        IdleDelayChoice::Minutes(minutes) => IdleDelay::Minutes(minutes),
+        IdleDelayChoice::Off => IdleDelay::Off,
     }
 }
 
@@ -137,6 +212,7 @@ pub(super) fn values_of(config: &Config) -> FeatureValues {
             auto_archive_after_days: retention.auto_archive_after_days,
             archived_delete_after_days: retention.archived_delete_after_days,
         },
+        idle_compaction: idle_feature_of(&config.compaction.idle, config.compaction.enabled),
     }
 }
 
@@ -153,6 +229,9 @@ fn differing(saved: &FeatureValues, running: &FeatureValues) -> Vec<FeatureSecti
     }
     if saved.thread_cleanup != running.thread_cleanup {
         sections.push(FeatureSection::ThreadCleanup);
+    }
+    if saved.idle_compaction != running.idle_compaction {
+        sections.push(FeatureSection::IdleCompaction);
     }
     sections
 }
@@ -196,6 +275,38 @@ fn edit_of(
             archived_delete_after_days: cleanup.archived_delete_after_days,
             ..baseline.storage.thread_retention
         }),
+        idle_compaction: patch
+            .idle_compaction
+            .as_ref()
+            .map(|idle| {
+                let delays = idle
+                    .delays
+                    .iter()
+                    .map(|change| {
+                        // A delay is keyed by the profile's name, so one for a name no
+                        // profile has would wait for whichever profile takes it later.
+                        if change.delay != IdleDelayChoice::Inherit
+                            && !baseline.providers.contains_key(&change.profile)
+                        {
+                            return Err(SaveError::Invalid(format!(
+                                "compaction.idle.providers.{}: no such provider profile",
+                                change.profile
+                            )));
+                        }
+                        Ok(IdleDelayEdit {
+                            profile: change.profile.clone(),
+                            model: change.model.clone(),
+                            delay: idle_delay(change.delay),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, SaveError>>()?;
+                Ok::<_, SaveError>(IdleCompactionEdit {
+                    enabled: idle.enabled,
+                    threshold_percent: idle.threshold_percent,
+                    delays,
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -216,6 +327,7 @@ impl SettingsArea {
                 restart_pending: differing(&values, &running),
                 saved: values,
                 running,
+                idle_defaults: saved.defaults,
                 problem: None,
             },
             Err(problem) => FeatureSettingsView {
@@ -223,6 +335,7 @@ impl SettingsArea {
                 saved: running.clone(),
                 running,
                 restart_pending: Vec::new(),
+                idle_defaults: saved.defaults,
                 problem: Some(problem),
             },
         })
@@ -238,6 +351,11 @@ impl Inner {
         }
         if let Some(enabled) = self.features.web_tools_enabled() {
             values.agent_web_tools = enabled;
+        }
+        if let Some(idle) = self.features.idle_compaction() {
+            // `compaction.enabled` is read from the file: the switch is not this feature's.
+            let compaction_enabled = values.idle_compaction.compaction_enabled;
+            values.idle_compaction = idle_feature_of(&idle, compaction_enabled);
         }
         values
     }
@@ -300,7 +418,11 @@ impl Inner {
         sections: &[FeatureSection],
         effective: Result<Config, SaveError>,
     ) -> Option<String> {
-        let live = [FeatureSection::PullRequests, FeatureSection::AgentWebTools];
+        let live = [
+            FeatureSection::PullRequests,
+            FeatureSection::AgentWebTools,
+            FeatureSection::IdleCompaction,
+        ];
         if !sections.iter().any(|section| live.contains(section)) {
             return None;
         }
@@ -322,6 +444,9 @@ impl Inner {
         if sections.contains(&FeatureSection::AgentWebTools) {
             self.features
                 .set_web_tools_enabled(config.sandbox.web_tools_enabled);
+        }
+        if sections.contains(&FeatureSection::IdleCompaction) {
+            self.features.apply_idle_compaction(&config);
         }
         (!failed.is_empty()).then(|| {
             format!(

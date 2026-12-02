@@ -1,0 +1,62 @@
+use workbench_protocol::namespaces::settings::{
+    BrowserFeature, FeatureSettingsView, FeatureValues, IdleCompactionFeature, IdleDelayChoice,
+    IdleProviderDelay, PullRequestFeature, SettingsRevision, ThreadCleanupFeature,
+};
+
+use super::*;
+
+fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettingsView {
+    let values = FeatureValues {
+        pull_requests: PullRequestFeature {
+            enabled: false,
+            auto_fix_enabled: false,
+            include_in_review: true,
+            pending_poll_seconds: 30,
+            stable_poll_seconds: 300,
+            timeout_seconds: 30,
+        },
+        agent_web_tools: true,
+        browser: BrowserFeature {
+            enabled: false,
+            executable: None,
+            max_pages: 8,
+            max_tabs: 4,
+            coordinate_actions: false,
+        },
+        thread_cleanup: ThreadCleanupFeature {
+            auto_archive_after_days: 0,
+            archived_delete_after_days: 0,
+        },
+        idle_compaction: IdleCompactionFeature {
+            enabled: true,
+            threshold_percent: threshold,
+            compaction_enabled: true,
+            providers: vec![IdleProviderDelay {
+                profile: "api".into(),
+                delay,
+                models: vec![],
+            }],
+        },
+    };
+    FeatureSettingsView {
+        revision: SettingsRevision::new(revision.to_string().repeat(64)).unwrap(),
+        saved: values.clone(),
+        running: values,
+        restart_pending: vec![],
+        idle_defaults: vec![],
+        problem: None,
+    }
+}
+
+// Given: a draft made from one file, and a newer file another client saved
+// When: nothing was typed into the draft, and then a value is
+// Then: the draft is not an edit until a value is typed, however far the new file is from it
+#[test]
+fn a_draft_is_edited_only_by_what_was_typed_into_it() {
+    let mut draft = CompactionDraft::of(&view('a', 40, IdleDelayChoice::Inherit));
+    let elsewhere = view('b', 55, IdleDelayChoice::Minutes(9));
+    assert!(!draft.edited());
+    assert!(draft.changes(&elsewhere.saved.idle_compaction) > 0);
+    draft.threshold = 41;
+    assert!(draft.edited());
+}

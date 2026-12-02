@@ -1043,3 +1043,77 @@ fn a_waiting_reason_is_two_named_values_and_absent_otherwise() {
         assert_eq!(serde_json::to_value(phase).unwrap(), json!(name));
     }
 }
+
+// Given: compaction rows of both origins
+// When: they are validated and put on the wire
+// Then: they carry the origin and the sizes, and a row that is not a compaction row cannot carry
+//       the data, nor can a compaction row lack it or carry anything else
+#[test]
+fn a_compaction_row_carries_exactly_its_divider_data() {
+    for origin in [
+        CompactionOrigin::Manual,
+        CompactionOrigin::Idle { delay_minutes: 55 },
+    ] {
+        let row = compaction_message(origin);
+        row.validate().unwrap();
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(wire["role"], "compaction");
+        assert_eq!(wire["compaction"]["tokens_before"], 182_000);
+        let back: CommittedMessage = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, row);
+    }
+    let idle = serde_json::to_value(compaction_message(CompactionOrigin::Idle {
+        delay_minutes: 55,
+    }))
+    .unwrap();
+    assert_eq!(idle["compaction"]["origin"]["type"], "idle");
+    assert_eq!(idle["compaction"]["origin"]["payload"]["delay_minutes"], 55);
+
+    let row = compaction_message(CompactionOrigin::Manual);
+    for bad in [
+        CommittedMessage {
+            compaction: None,
+            ..row.clone()
+        },
+        CommittedMessage {
+            role: MessageRole::Assistant,
+            ..row.clone()
+        },
+        CommittedMessage {
+            content: MessageContent::Inline {
+                text: "a summary".into(),
+            },
+            ..row.clone()
+        },
+        CommittedMessage {
+            context_len: Some(MessageCount(1)),
+            ..row.clone()
+        },
+        CommittedMessage {
+            tool: Some(tool_call()),
+            ..row
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+}
+
+// Given: a run with a planned compaction and one without
+// When: they are put on the wire
+// Then: the planned moment is there, and its absence writes nothing
+#[test]
+fn the_planned_compaction_time_is_optional_on_the_wire() {
+    let planned = run_summary();
+    let wire = serde_json::to_value(&planned).unwrap();
+    assert_eq!(wire["idle_compact_due_at"], "1793799734000");
+    let none = RunSummary {
+        idle_compact_due_at: None,
+        ..planned
+    };
+    assert!(
+        serde_json::to_value(&none)
+            .unwrap()
+            .get("idle_compact_due_at")
+            .is_none()
+    );
+}

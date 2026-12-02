@@ -65,6 +65,7 @@ impl LoopState {
             ] {
                 self.tool_specs.push(ToolSpec {
                     description_overridden: false,
+                    codex_nullable_closed_v1: false,
                     name: name.into(),
                     description: name.into(),
                     input_schema: schema,

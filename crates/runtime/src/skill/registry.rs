@@ -269,11 +269,17 @@ impl SkillRegistry {
 pub fn render_skills_section(loaded: &[(String, String)]) -> String {
     let mut section = String::from("## Skills");
     for (name, body) in loaded {
-        section.push_str(&format!(
-            "\n\n<!-- skill:{name} BEGIN -->\n{body}\n<!-- skill:{name} END -->"
-        ));
+        section.push_str("\n\n");
+        section.push_str(&render_skill_fence(name, body));
     }
     section
+}
+
+/// 1 件分の skill 本文をマーカー fence で括った文字列を返す。
+/// [`render_skills_section`] の描画と、`skill_load` が System への inline 済みを
+/// 判定する照合が同じ表現を共有するための単一の定義。
+pub(crate) fn render_skill_fence(name: &str, body: &str) -> String {
+    format!("<!-- skill:{name} BEGIN -->\n{body}\n<!-- skill:{name} END -->")
 }
 
 /// [`SkillRegistry::load_body`] の型付きエラー。Display は識別子のみを運ぶ。

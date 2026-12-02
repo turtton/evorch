@@ -36,6 +36,7 @@ async fn cache_key_is_serialized_when_run_is_set_and_omitted_otherwise() {
             turn: None,
             run_id: id.into(),
             purpose: Default::default(),
+            cache_observation: None,
         });
         // When: sent through the real HTTP adapter.
         client
@@ -66,6 +67,7 @@ async fn cache_tools_are_byte_stable_when_registration_order_changes() {
     input.tools = ["zeta", "alpha"]
         .map(|name| providers::ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: name.into(),
             description: name.into(),
             input_schema: json!({"type":"object"}),
@@ -553,6 +555,7 @@ async fn requests_use_the_official_responses_endpoint_and_shape() {
     );
     input.tools = vec![providers::ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "get_weather".into(),
         description: "Weather".into(),
         input_schema: json!({"type": "object"}),
@@ -565,6 +568,7 @@ async fn requests_use_the_official_responses_endpoint_and_shape() {
         turn: None,
         run_id: "run-shape".into(),
         purpose: Default::default(),
+        cache_observation: None,
     });
     let client = client(&server, Duration::from_secs(1), None);
     let auth = ProviderAuth::new("sk-contract");

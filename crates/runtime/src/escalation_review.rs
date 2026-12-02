@@ -802,6 +802,7 @@ impl QuickModelReviewer {
             category: Some(category.to_string()),
             model_preference: None,
             purpose: event_bus::RequestPurpose::EscalationReview,
+            cache_observation: None,
         };
         let response = tokio::time::timeout(
             self.timeout,

@@ -97,6 +97,26 @@
             "max_pages": 8,
             "max_tabs": 4
           },
+          "idle_compaction": {
+            "delays": [
+              {
+                "delay": {
+                  "payload": 30,
+                  "type": "minutes"
+                },
+                "profile": "work"
+              },
+              {
+                "delay": {
+                  "type": "off"
+                },
+                "model": "claude-opus-4-7",
+                "profile": "work"
+              }
+            ],
+            "enabled": true,
+            "threshold_percent": 50
+          },
           "pull_requests": {
             "auto_fix_enabled": true,
             "enabled": true,
@@ -369,6 +389,12 @@
   "query_reply/settings/feature_settings": {
     "payload": {
       "payload": {
+        "idle_defaults": [
+          {
+            "default_minutes": 4,
+            "profile": "work"
+          }
+        ],
         "restart_pending": [
           "browser"
         ],
@@ -381,6 +407,34 @@
             "executable": "/usr/bin/chromium",
             "max_pages": 8,
             "max_tabs": 4
+          },
+          "idle_compaction": {
+            "compaction_enabled": true,
+            "enabled": true,
+            "providers": [
+              {
+                "delay": {
+                  "payload": 55,
+                  "type": "minutes"
+                },
+                "models": [
+                  {
+                    "delay": {
+                      "type": "off"
+                    },
+                    "model": "claude-opus-4-7"
+                  },
+                  {
+                    "delay": {
+                      "type": "inherit"
+                    },
+                    "model": "claude-haiku-4-5"
+                  }
+                ],
+                "profile": "work"
+              }
+            ],
+            "threshold_percent": 40
           },
           "pull_requests": {
             "auto_fix_enabled": true,
@@ -403,6 +457,34 @@
             "executable": "/usr/bin/chromium",
             "max_pages": 8,
             "max_tabs": 4
+          },
+          "idle_compaction": {
+            "compaction_enabled": true,
+            "enabled": true,
+            "providers": [
+              {
+                "delay": {
+                  "payload": 55,
+                  "type": "minutes"
+                },
+                "models": [
+                  {
+                    "delay": {
+                      "type": "off"
+                    },
+                    "model": "claude-opus-4-7"
+                  },
+                  {
+                    "delay": {
+                      "type": "inherit"
+                    },
+                    "model": "claude-haiku-4-5"
+                  }
+                ],
+                "profile": "work"
+              }
+            ],
+            "threshold_percent": 40
           },
           "pull_requests": {
             "auto_fix_enabled": true,

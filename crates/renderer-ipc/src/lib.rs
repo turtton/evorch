@@ -29,13 +29,14 @@ pub mod server;
 pub mod shared;
 
 pub use client::{
-    ClientConfig, ClientError, ClientStats, CloseReason, FrameWaitEnd, HelperInfo, RendererClient,
+    ClientConfig, ClientError, ClientStats, CloseReason, FrameWaitEnd, HelperInfo, PendingSnapshot,
+    RendererClient,
 };
 pub use frames::{Frame, FrameQueue, FrameStats};
 pub use protocol::*;
 pub use server::{
-    Backend, BackendContext, EventSink, ExitReason, MAX_QUEUED_REQUESTS, ServeConfig, serve,
-    serve_in_thread,
+    Backend, BackendContext, EventSink, ExitReason, MAX_QUEUED_REQUESTS, ServeConfig, SnapshotDone,
+    SnapshotOutcome, SnapshotValve, SnapshotWatch, serve, serve_in_thread, serve_with_valve,
 };
 pub use shared::{FRAME_BUDGET_BYTES, FrameBudget, FramePool, ReceivedFrame};
 

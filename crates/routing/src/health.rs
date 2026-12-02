@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::FailureKind;
 
+/// 一般の認証エラー (HTTP 401/403) でプロファイルを止める固定期間。
+/// 復旧を観測して解除する経路がないため、期限切れだけが解除の手段になる。
+const AUTH_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// (プロファイル名, 実モデル ID)。モデル `None` はプロファイル全体。
 type CooldownKey = (String, Option<String>);
 
@@ -25,7 +29,8 @@ pub struct Cooldown {
 /// プロファイル単位と (プロファイル, モデル) 単位のクールダウン期限。
 ///
 /// 支払い・利用上限と認証エラーはプロファイル全体、レート制限は
-/// (プロファイル, モデル) を止める。期限 `None` は runtime の再構成まで続く。
+/// (プロファイル, モデル) を止める。一般の認証エラーは固定の [`AUTH_COOLDOWN`] で
+/// 解除される。期限 `None` は runtime の再構成まで続く。
 /// runtime は run ごとにこの状態を保持する。状態は永続化せず、モデルと同寿命で、
 /// runtime の再構成では引き継がない。
 #[derive(Debug, Default)]
@@ -72,7 +77,8 @@ impl ProviderHealth {
 
     /// 失敗を記録し、クールダウンを開始・延長した場合はその内容を返します。
     ///
-    /// Retry-After が示されていればそれを優先します。サーバーエラー・timeout など
+    /// quota・レート制限は Retry-After が示されていればそれを優先します。一般の認証エラーは
+    /// Retry-After によらず固定の [`AUTH_COOLDOWN`] です。サーバーエラー・timeout など
     /// 一時的な失敗はクールダウンしません。既存の期限より短い期限では縮めません。
     pub fn record_failure(
         &self,
@@ -87,7 +93,7 @@ impl ProviderHealth {
                 None,
                 Some(retry_after.unwrap_or(Duration::from_secs(self.policy.quota_secs))),
             ),
-            FailureKind::Auth => (None, None),
+            FailureKind::Auth => (None, Some(AUTH_COOLDOWN)),
             FailureKind::RateLimited => (
                 Some(model.to_owned()),
                 Some(retry_after.unwrap_or(Duration::from_secs(self.policy.rate_limit_secs))),
@@ -229,17 +235,73 @@ mod tests {
         assert!(!health.is_cooling_down("codex-work", "gpt-6-luna", now));
     }
 
-    // Given: 認証エラーのプロファイル / When: 十分な時間が経った後に判定する
-    // Then: 期限を持たず止まり続ける
+    // Given: 認証エラーのプロファイル / When: 期限の前後で判定する
+    // Then: プロファイル全体が固定 60 秒だけ止まり、期限ちょうどで解除される
     #[test]
-    fn auth_pauses_profile_without_deadline() {
+    fn auth_pauses_whole_profile_for_a_fixed_minute() {
         let health = health();
         let now = Instant::now();
 
-        let cooldown = health.record_failure("claude", "opus", FailureKind::Auth, None, now);
+        let cooldown = health.record_failure(
+            "claude",
+            "opus",
+            FailureKind::Auth,
+            // 一般の Auth は Retry-After の影響を受けない。
+            Some(Duration::from_secs(86_400)),
+            now,
+        );
 
-        assert_eq!(cooldown.and_then(|cooldown| cooldown.duration), None);
-        assert!(health.is_cooling_down("claude", "haiku", now + Duration::from_secs(86_400)));
+        assert_eq!(
+            cooldown,
+            Some(Cooldown {
+                profile: "claude".into(),
+                model: None,
+                duration: Some(Duration::from_secs(60)),
+                attributes: Default::default(),
+            })
+        );
+        assert!(health.is_cooling_down("claude", "opus", now + Duration::from_secs(59)));
+        assert!(health.is_cooling_down("claude", "haiku", now + Duration::from_secs(59)));
+        assert!(!health.is_cooling_down("codex", "opus", now));
+        assert!(!health.is_cooling_down("claude", "haiku", now + Duration::from_secs(60)));
+    }
+
+    // Given: 期限が切れた認証エラーのプロファイル / When: 再び認証エラーを記録する
+    // Then: その時点から改めて 60 秒止まる
+    #[test]
+    fn a_repeated_auth_failure_pauses_again_from_that_moment() {
+        let health = health();
+        let now = Instant::now();
+        health.record_failure("claude", "opus", FailureKind::Auth, None, now);
+        let again = now + Duration::from_secs(60);
+        assert!(!health.is_cooling_down("claude", "opus", again));
+
+        health.record_failure("claude", "opus", FailureKind::Auth, None, again);
+
+        assert!(health.is_cooling_down("claude", "opus", again + Duration::from_secs(59)));
+        assert!(!health.is_cooling_down("claude", "opus", again + Duration::from_secs(60)));
+    }
+
+    // Given: 長い quota クールダウン中と無期限停止中のプロファイル / When: 認証エラーを記録する
+    // Then: 既存の期限は短縮も解除もされない
+    #[test]
+    fn auth_does_not_shorten_or_lift_existing_cooldowns() {
+        let health = health();
+        let now = Instant::now();
+        health.record_failure("kimi", "k3", FailureKind::Quota, None, now);
+        health.record_failure(
+            "huge",
+            "m",
+            FailureKind::Quota,
+            Some(Duration::from_secs(u64::MAX)),
+            now,
+        );
+
+        health.record_failure("kimi", "k3", FailureKind::Auth, None, now);
+        health.record_failure("huge", "m", FailureKind::Auth, None, now);
+
+        assert!(health.is_cooling_down("kimi", "k3", now + Duration::from_secs(599)));
+        assert!(health.is_cooling_down("huge", "m", now + Duration::from_secs(86_400 * 365)));
     }
 
     // Given: サーバーエラーと timeout / When: 記録する / Then: クールダウンしない

@@ -179,6 +179,7 @@ async fn normal_compaction_structured_and_benchmark_keep_the_same_effective_limi
                 &[],
                 &[ToolSpec {
                     description_overridden: false,
+                    codex_nullable_closed_v1: false,
                     name: "read".into(),
                     description: String::new(),
                     input_schema: json!({}),

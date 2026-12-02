@@ -76,11 +76,13 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
                     speed: Default::default(),
                 }),
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],
             &[ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: "read".into(),
                 description: String::new(),
                 input_schema: json!({"type": "object"}),

@@ -32,6 +32,7 @@ mod model_tool_descriptions_cache;
 mod output_attachments_cache;
 mod plan_boundary_cache;
 mod plan_cache;
+mod plan_reminder_cache;
 #[path = "project_rules_cache/mod.rs"]
 mod project_rules_cache;
 #[path = "read_alias_cache/mod.rs"]
@@ -789,6 +790,7 @@ fn verify_trace_of(
     requests: &[Value],
 ) {
     let protocol = harness.wire.protocol();
+    support::assert_no_unexpected_input(events);
     let mut live_compactions = std::collections::BTreeSet::new();
     let mut starts = Vec::new();
     let mut completed = std::collections::HashMap::new();
@@ -3273,14 +3275,188 @@ async fn ended_run_offline_compaction_resume_reuses_the_new_wire_prefix() {
             // Retains both the input-derived cache accounting and independent
             // protocol assertions: replacement once, then append-only reuse.
             verify_trace(&harness, run, &events, 1);
+            // The diagnosis agrees with the wire: the first request after the saved
+            // replacement is the one explained Compaction boundary (also across a restart that
+            // changes no tool), and everything else is an ordinary append.
+            let diagnoses: Vec<_> = support::agent_diagnoses(&events)
+                .into_iter()
+                .map(|diagnosis| diagnosis.expect("every Agent request is diagnosed"))
+                .collect();
+            assert_eq!(diagnoses.len(), 6, "{diagnoses:?}");
+            assert_eq!(
+                diagnoses[0].outcome,
+                event_bus::CacheInputOutcome::Incomparable
+            );
+            assert_eq!(diagnoses[3].outcome, event_bus::CacheInputOutcome::Expected);
+            assert_eq!(
+                diagnoses[3].boundaries,
+                [event_bus::CacheBoundary::Compaction]
+            );
+            for index in [1, 2, 4, 5] {
+                assert_eq!(
+                    diagnoses[index].outcome,
+                    event_bus::CacheInputOutcome::Stable,
+                    "request {index}: {diagnoses:?}"
+                );
+            }
         }
     }
+}
+
+// The `read` of a later build: the same behavior with one more optional argument.
+struct ReadWithEncoding;
+#[async_trait::async_trait]
+impl Tool for ReadWithEncoding {
+    fn name(&self) -> &'static str {
+        "read"
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object", "required":["index"], "properties":{"index":{"type":"integer"}, "encoding":{"type":"string"}}})
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+    async fn execute(&self, input: Value) -> Result<ToolResult, ToolError> {
+        BulkRead.execute(input).await
+    }
+}
+
+// Given: a saved conversation compacted offline, then restored by a process whose catalog
+//        offers a `read` with one more optional argument
+// When: the first request after the restart is sent, and then one more
+// Then: History is explained by the compaction and Tools by the restart in the one request
+//       (both boundaries recorded, no warning), the wire shows exactly those two changes, and
+//       the request after it is an ordinary append that reuses the new prefix
+#[tokio::test]
+async fn saved_compaction_then_a_restart_with_changed_tools_explains_both_boundaries() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage_config = storage::StorageConfig {
+        db_path: directory.path().join("composite.sqlite3"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(storage_config.clone()).unwrap();
+    let mut harness = harness_with_wire(
+        Wire::ChatCompletions,
+        vec![
+            text_response(&"old analysis to summarize ".repeat(100)),
+            text_response("latest completed turn"),
+            text_response("first after the restart"),
+            text_response("second after the restart"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
+    );
+    harness.runtime = harness
+        .runtime
+        .with_run_store(runtime::RunStore::open(&storage_config, storage.handle()).unwrap());
+    let run = harness.runtime.delegate_background(
+        Role::Worker,
+        "Preserve this original goal".into(),
+        RunConfig {
+            interactive: true,
+            keep_alive: true,
+            ..Default::default()
+        },
+    );
+    let mut events = through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
+    harness
+        .runtime
+        .send_message(run, "Keep this last complete turn".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await);
+    harness
+        .runtime
+        .stop(run, runtime::StopScope::SelfOnly)
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Stopped).await);
+    harness.runtime.wait(run).await.unwrap();
+    harness
+        .runtime
+        .compact_saved_chat(run, RunConfig::default())
+        .await
+        .unwrap();
+    restart_saved_compaction_harness_with(
+        &mut harness,
+        &storage_config,
+        &storage,
+        Some(Arc::new(ReadWithEncoding)),
+    );
+    harness
+        .runtime
+        .resume_chat(run, RunConfig::default())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await);
+    for text in [
+        "First input after the restart",
+        "Second input after the restart",
+    ] {
+        harness.runtime.send_message(run, text.into()).unwrap();
+        events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await);
+    }
+    harness.runtime.cancel(run).unwrap();
+    harness.runtime.wait(run).await.unwrap();
+    let requests = chat_requests(&harness);
+    assert_eq!(requests.len(), 4);
+    let read_schema = |request: &Value| {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "read")
+            .unwrap()["function"]["parameters"]["properties"]
+            .clone()
+    };
+    assert!(read_schema(&requests[1]).get("encoding").is_none());
+    assert!(read_schema(&requests[2]).get("encoding").is_some());
+    assert!(read_schema(&requests[3]).get("encoding").is_some());
+    assert_ne!(requests[1]["tools"], requests[2]["tools"]);
+    assert_ne!(requests[1]["messages"], requests[2]["messages"]);
+    // Independent of the diagnosis: the request after the restart is the only one that changes
+    // tools and history, and the next one only appends to the new prefix.
+    assert_append_only(CacheProtocol::OpenAi, &requests[2], &requests[3]).unwrap();
+    let diagnoses: Vec<_> = support::agent_diagnoses(&events)
+        .into_iter()
+        .map(|diagnosis| diagnosis.expect("every Agent request is diagnosed"))
+        .collect();
+    assert_eq!(diagnoses.len(), 4, "{diagnoses:?}");
+    let composite = &diagnoses[2];
+    assert_eq!(composite.outcome, event_bus::CacheInputOutcome::Expected);
+    assert_eq!(
+        composite.changed,
+        [
+            event_bus::CacheInputComponent::Tools,
+            event_bus::CacheInputComponent::History
+        ]
+    );
+    assert_eq!(
+        composite.boundaries,
+        [
+            event_bus::CacheBoundary::Compaction,
+            event_bus::CacheBoundary::RestartTools
+        ]
+    );
+    assert!(composite.notice().is_none());
+    assert_eq!(diagnoses[3].outcome, event_bus::CacheInputOutcome::Stable);
 }
 
 fn restart_saved_compaction_harness(
     harness: &mut Harness,
     storage_config: &storage::StorageConfig,
     storage: &storage::Storage,
+) {
+    restart_saved_compaction_harness_with(harness, storage_config, storage, None);
+}
+
+/// A restart into a build whose `read` tool is `replacement_read` (the same one when `None`).
+fn restart_saved_compaction_harness_with(
+    harness: &mut Harness,
+    storage_config: &storage::StorageConfig,
+    storage: &storage::Storage,
+    replacement_read: Option<Arc<dyn Tool>>,
 ) {
     let root = harness._directory.path();
     let current = Config::load(&LoadOptions {
@@ -3293,7 +3469,9 @@ fn restart_saved_compaction_harness(
     let bus = Arc::new(EventBus::new(1024));
     harness.receiver = bus.subscribe();
     let mut executor = ToolExecutor::new(bus.clone());
-    executor.register(Arc::new(BulkRead)).unwrap();
+    executor
+        .register(replacement_read.unwrap_or_else(|| Arc::new(BulkRead)))
+        .unwrap();
     harness.runtime = runtime::compose_runtime_with_catalog_cache(
         RuntimeComposition {
             model_catalog_dir: Some(test_support::model_catalog_dir()),
@@ -5532,6 +5710,14 @@ async fn saved_image_history_survives_repeated_restore_with_identical_wire_prefi
     let mut history: Vec<providers::Message> = serde_json::from_str(&record.messages_json).unwrap();
     history.iter_mut().find(|message| message.role == providers::Role::User && message.content.iter().any(|block| matches!(block, providers::ContentBlock::Text { text } if text == &prompt))).unwrap().content.push(providers::ContentBlock::Image { media_type: "image/png".into(), data: "aW1hZ2U=".into() });
     record.messages_json = serde_json::to_string(&history).unwrap();
+    // A pre-migration snapshot predates the prompt-cache observation, which describes the
+    // history as originally sent and not the one rewritten here.
+    let mut descriptor: Value = serde_json::from_str(&record.config_json).unwrap();
+    descriptor
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_observation");
+    record.config_json = descriptor.to_string();
     storage.handle().upsert_run_context(&record).unwrap();
     let mut events = Vec::new();
     for text in [
@@ -6194,6 +6380,8 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
                 json!({"command":"ls", "cwd": tools_dir.join("sub")}),
             ),
             call("load", "skill_load", json!({"name":"deploy"})),
+            call("load-again", "skill_load", json!({"name":"deploy"})),
+            path_read("after-notice", &shared.join("sub/b.rs")),
             text_response("done"),
         ],
         1_000_000,
@@ -6213,10 +6401,11 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
 
     verify_trace(&harness, run, &events, 0);
     let requests = chat_requests(&harness);
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 8);
     let systems = wire_texts(&requests[0], "system");
     for request in &requests {
         assert_eq!(wire_texts(request, "system"), systems);
+        assert_eq!(request["tools"], requests[0]["tools"]);
     }
     assert!(!systems.join("\n").contains("shared-root-rule"));
     let first = assert_instructions_follow(&requests[1], "first-read");
@@ -6245,6 +6434,17 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
     assert_eq!(instruction_messages(last).len(), 2);
     assert!(!last.to_string().contains("untrusted-root-rule"));
     assert!(tool_result_text(last, "load").contains("deploy body"));
+    // The second body request is answered with the short notice; the first result,
+    // already sent, keeps the body.
+    assert!(tool_result_text(&requests[5], "load").contains("deploy body"));
+    assert_eq!(
+        tool_result_text(&requests[5], "load"),
+        tool_result_text(last, "load")
+    );
+    assert!(!tool_result_text(last, "load-again").contains("deploy body"));
+    assert!(tool_result_text(last, "load-again").contains(
+        "Already returned by an earlier skill_load in this conversation (unchanged); the body is not repeated."
+    ));
 }
 
 /// Waits until `run` waits for input after `requests` more of its own model

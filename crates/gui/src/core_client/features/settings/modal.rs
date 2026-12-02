@@ -326,6 +326,7 @@ impl Modal {
         }
         if self.wanted.is_none()
             && self.tab != SettingsTab::Providers
+            && self.tab != SettingsTab::Compaction
             && self.routing.is_none()
             && self.unavailable.is_none()
         {
@@ -754,7 +755,7 @@ impl Modal {
         let busy = busy || self.syncing();
         let editable = !self.needs_review();
         match self.tab {
-            SettingsTab::Providers => None,
+            SettingsTab::Providers | SettingsTab::Compaction => None,
             SettingsTab::Routing => {
                 let routing = self.routing.as_mut()?;
                 let action = ui
@@ -809,7 +810,7 @@ impl Modal {
                 .as_mut()
                 .map(|seeded| &mut seeded.model.profiles),
             SettingsTab::AgentRoles => self.roles.as_mut().map(|seeded| &mut seeded.model.profiles),
-            SettingsTab::Providers => None,
+            SettingsTab::Providers | SettingsTab::Compaction => None,
         };
         let action = match picker {
             Some(picker) => role_profile_header(ui, picker, !busy, locked),
@@ -830,7 +831,7 @@ impl Modal {
     /// to save (Providers, or a section not seeded).
     pub(super) fn footer_state(&self) -> Option<FooterState> {
         match self.tab {
-            SettingsTab::Providers => None,
+            SettingsTab::Providers | SettingsTab::Compaction => None,
             SettingsTab::Routing => {
                 let model = &self.routing.as_ref()?.model;
                 let mut dirty = model.dirty_routes();
@@ -934,7 +935,7 @@ impl Modal {
                     self.roles_ui.stop_editing();
                 }
             }
-            SettingsTab::Providers => {}
+            SettingsTab::Providers | SettingsTab::Compaction => {}
         }
     }
 
@@ -943,7 +944,7 @@ impl Modal {
         match self.tab {
             SettingsTab::Routing => self.save_route(),
             SettingsTab::AgentRoles => self.save_role(),
-            SettingsTab::Providers => None,
+            SettingsTab::Providers | SettingsTab::Compaction => None,
         }
     }
 

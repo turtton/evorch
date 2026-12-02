@@ -7,6 +7,7 @@
 mod apply;
 mod error;
 mod file_update;
+mod fs;
 mod parser;
 mod seek_sequence;
 mod streaming_parser;
@@ -16,12 +17,14 @@ pub mod tool_contract;
 
 pub use apply::{
     Applied, AppliedChange, ApplyError, ChangeKind, CommitFailure, Plan, apply_patch, plan,
+    plan_with,
 };
 pub use error::ApplyPatchError;
 pub use error::ErrorClass;
 pub use error::IoError;
 pub use error::ParseError;
 pub use error::TargetsError;
+pub use fs::{FileContents, PatchFs, Probe, StdFs, TargetRole};
 pub use parser::Hunk;
 pub use parser::UpdateFileChunk;
 pub use parser::parse_patch;

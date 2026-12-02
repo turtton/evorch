@@ -1,6 +1,7 @@
 //! LLM provider クライアントを統一的に扱うための抽象を提供します。
 
 pub mod auth;
+pub mod cache_observation;
 pub mod client;
 mod compaction;
 pub(crate) mod dedup;

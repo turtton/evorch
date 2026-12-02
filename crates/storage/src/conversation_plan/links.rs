@@ -106,6 +106,40 @@ pub fn lane_plan_status(
     }
 }
 
+/// Whether the lead's view of a lane (the same inputs as [`lane_plan_status`]) shows work that
+/// ended without the lane being closed as done: its current report is `failed`, it was
+/// discarded, its creation was stopped or cancelled before it started, or its current root
+/// was stopped or cancelled. `pending`, `working`, `waiting`, `blocked`, `ready` and a close as
+/// done are not an end of this kind. `lane_plan_status` folds `failed` and `ready` into the
+/// same `blocked` leaf, so the plan reminder (which must not nudge about a lane that is only
+/// waiting to be collected) reads the distinction here, next to the table that folds it.
+#[must_use]
+pub fn lane_plan_terminal(
+    lane: &crate::lanes::LaneRecord,
+    latest_report: Option<&crate::lanes::LaneReport>,
+    close: Option<event_bus::lane::LaneCloseKind>,
+    root_ended: bool,
+) -> bool {
+    use crate::lanes::LaneStatus;
+    use event_bus::lane::LaneCloseKind;
+    match close {
+        Some(LaneCloseKind::Discarded) => return true,
+        Some(LaneCloseKind::LeadClosed | LaneCloseKind::HumanClosed) => return false,
+        None => {}
+    }
+    if !lane.is_started() {
+        return lane.start_blocked_reason.is_some();
+    }
+    if root_ended {
+        return true;
+    }
+    latest_report.is_some_and(|report| {
+        report.management_revision == lane.management_revision
+            && report.brief_revision == lane.brief_revision
+            && report.status == LaneStatus::Failed
+    })
+}
+
 /// What kind of source a link follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlanLinkKind {

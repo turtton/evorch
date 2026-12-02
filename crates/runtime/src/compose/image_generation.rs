@@ -55,6 +55,7 @@ impl RoutedModel {
             run_id: invocation.run_id.clone(),
             turn: invocation.turn.clone(),
             purpose: event_bus::RequestPurpose::ImageGeneration,
+            cache_observation: None,
         });
         loop {
             let route = &chain.member(position).target;
@@ -96,7 +97,7 @@ impl RoutedModel {
                             &route.profile,
                             &route.model_id,
                             std::time::Duration::from_secs(60),
-                            std::time::Instant::now(),
+                            tokio::time::Instant::now().into_std(),
                         );
                     }
                     // Unlike chat, the image packet explicitly includes unsupported endpoints.

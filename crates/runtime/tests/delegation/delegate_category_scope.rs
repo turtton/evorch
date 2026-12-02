@@ -106,6 +106,13 @@ async fn delegate_routes_public_targets_in_awaited_and_background_modes() {
             )
             .await;
         }
+        // What Codex answers when it has no category or review target: every optional
+        // property present as null, which reads as the base Worker.
+        delegate_case(
+            json!({"target":{"role":"worker","category":null},"background":background,"prompt":"CHILD","review_of":null,"output_attachments":null,"interactive":null,"name":null,"plan_task_id":null,"load_skills":null,"task":null}),
+            true,
+        )
+        .await;
         for category in config::agent_categories::public_categories() {
             delegate_case(json!({"target":{"role":category.role,"category":category.id.as_str()}, "background":background, "prompt":"CHILD"}), true).await;
         }
@@ -125,7 +132,6 @@ async fn delegate_rejects_invalid_targets_before_spawning_in_both_modes() {
             json!({"role":"reviewer","category":"lesson_review"}),
             json!({"role":"reviewer","category":"tool-execution"}),
             json!({"role":"worker","category":"conversation"}),
-            json!({"role":"worker","category":null}),
             json!({"role":null}),
             json!({"role":"Planner"}),
             json!({"role":"unknown"}),
@@ -133,6 +139,14 @@ async fn delegate_rejects_invalid_targets_before_spawning_in_both_modes() {
             json!({"category":"quick"}),
         ] {
             let args = json!({"target":target,"background":background,"prompt":"CHILD"});
+            delegate_case(args, false).await;
+        }
+        for target in [json!({"role":"worker","review_of":null,"unknown":null})] {
+            let args = json!({"target":target,"background":background,"prompt":"CHILD"});
+            delegate_case(args, false).await;
+        }
+        for review_of in ["run-9999", "not-a-run"] {
+            let args = json!({"target":{"role":"worker"},"background":background,"prompt":"CHILD","review_of":review_of});
             delegate_case(args, false).await;
         }
         for mut args in [

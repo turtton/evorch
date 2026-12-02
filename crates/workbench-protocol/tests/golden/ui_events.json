@@ -99,6 +99,7 @@
             "window_tokens": 12000
           },
           "id": "run-1",
+          "idle_compact_due_at": "1793799734000",
           "parent_run": "run-0",
           "phase": "waiting_for_user",
           "revision": "3",
