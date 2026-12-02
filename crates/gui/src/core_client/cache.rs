@@ -7,6 +7,7 @@ use workbench_protocol::namespaces::{
 };
 
 use super::{composing::Composing, tool_activity::LiveTools};
+use workbench_protocol::namespaces::conversation::ComposingPreview;
 use workbench_protocol::{
     events::{CursorDecision, CursorTracker, EventCursor, EventEnvelope, SnapshotItem, UiEvent},
     ids::{PageCursor, RunId, ThreadId},
@@ -202,12 +203,24 @@ impl Cache {
     }
 
     /// Replaces a run's display-only preview. Also used by the visual fixture.
-    pub fn replace_composing(&mut self, thread: ThreadId, run: RunId, text: Option<String>) {
-        self.composing.replace(thread, run, text);
+    pub fn replace_composing(
+        &mut self,
+        thread: ThreadId,
+        run: RunId,
+        preview: Option<ComposingPreview>,
+    ) {
+        self.composing.replace(thread, run, preview);
     }
 
+    /// Everything the run shows while it generates: none once every part has been taken over.
+    pub fn composing_preview(&self, thread: &ThreadId, run: &RunId) -> Option<&ComposingPreview> {
+        self.composing.preview(thread, run)
+    }
+
+    /// The reply text of the preview alone; it says nothing of its reasoning or calls.
     pub fn composing_text(&self, thread: &ThreadId, run: &RunId) -> Option<&str> {
-        self.composing.text(thread, run)
+        self.composing_preview(thread, run)
+            .and_then(|preview| preview.text.as_deref())
     }
 
     /// False means this projection cannot be continued and needs a fresh cut.
@@ -275,6 +288,8 @@ impl Cache {
                 self.runs.insert(run.id.to_string(), run);
             }
             UiEvent::Execution(ExecutionEvent::ToolStarted { tool }) => {
+                self.composing
+                    .retire_tool(&tool.thread, &tool.run, &tool.call_id);
                 // A start that comes after its row was committed must not bring the card back.
                 if !self.has_committed_call(tool.thread.as_str(), tool.run.as_str(), &tool.call_id)
                 {
@@ -300,12 +315,26 @@ impl Cache {
             UiEvent::Conversation(ConversationEvent::InputReceiptChanged { receipt }) => {
                 self.merge_receipt(receipt);
             }
-            UiEvent::Conversation(ConversationEvent::ComposingChanged { thread, run, text }) => {
-                self.replace_composing(thread, run, text);
+            UiEvent::Conversation(ConversationEvent::ComposingChanged {
+                thread,
+                run,
+                preview,
+            }) => {
+                self.replace_composing(thread, run, preview);
             }
             UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
-                if message.role == MessageRole::Assistant {
-                    self.replace_composing(message.thread.clone(), message.run.clone(), None);
+                match (message.role, &message.tool) {
+                    (MessageRole::Assistant, _) => {
+                        self.composing.retire_text(&message.thread, &message.run)
+                    }
+                    (MessageRole::Reasoning, _) => self
+                        .composing
+                        .retire_reasoning(&message.thread, &message.run),
+                    (MessageRole::Tool, Some(tool)) => {
+                        self.composing
+                            .retire_tool(&message.thread, &message.run, &tool.call_id)
+                    }
+                    _ => {}
                 }
                 self.live_tools_committed(std::iter::once(&message));
                 if let Some(messages) = self.run_history.get_mut(message.run.as_str()) {

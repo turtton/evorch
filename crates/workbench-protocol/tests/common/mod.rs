@@ -9,6 +9,9 @@ use workbench_protocol::errors::*;
 use workbench_protocol::events::*;
 use workbench_protocol::handshake::*;
 use workbench_protocol::ids::*;
+use workbench_protocol::namespaces::conversation::{
+    ComposingPreview, PreparingTool, ReasoningPreview,
+};
 use workbench_protocol::namespaces::{
     ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationCommand,
     ConversationEvent, ConversationQuery, ConversationReply, ExecutionCommand, ExecutionEvent,
@@ -599,7 +602,20 @@ pub fn ui_events() -> Vec<UiEvent> {
         UiEvent::Conversation(ConversationEvent::ComposingChanged {
             thread: thread(),
             run: run(),
-            text: Some("Working on it…".into()),
+            preview: Some(ComposingPreview {
+                text: Some("Working on it…".into()),
+                reasoning: Some(ReasoningPreview {
+                    text: "Checking the plan".into(),
+                    truncated: false,
+                }),
+                tools: vec![PreparingTool {
+                    index: 1,
+                    call_id: Some("call-1".into()),
+                    name: "shell".into(),
+                    received_bytes: ReceivedBytes(42),
+                    arguments_tail: "{\"command\":\"ls".into(),
+                }],
+            }),
         }),
         UiEvent::Projection(ProjectionEvent::ResyncRequired {
             reason: ResyncReason::SlowSubscriber,

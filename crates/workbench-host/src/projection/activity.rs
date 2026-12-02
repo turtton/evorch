@@ -120,6 +120,8 @@ impl Projection {
                     return;
                 }
                 let tool = live.at((self.activity_now)());
+                // The card takes over the call's preview, in the same step that publishes it.
+                state.composing.retire_tool(&key.0, &key.1);
                 state.activities.insert(key, live);
                 state.publish(
                     UiEvent::Execution(ExecutionEvent::ToolStarted { tool }),

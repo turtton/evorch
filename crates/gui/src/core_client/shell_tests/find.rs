@@ -596,7 +596,7 @@ fn a_reply_being_composed_is_searched_and_not_counted_twice_once_committed() {
         cache.composing.replace(
             ThreadId::new("thr-1").unwrap(),
             RunId::new("run-1").unwrap(),
-            Some("drafting a needle".into()),
+            Some(reply_preview("drafting a needle")),
         );
     });
     screen.harness.run_steps(4);
@@ -609,7 +609,7 @@ fn a_reply_being_composed_is_searched_and_not_counted_twice_once_committed() {
     screen.shared.lock().unwrap().cache.composing.replace(
         thread.clone(),
         run.clone(),
-        Some("drafting a needle, and another needle".into()),
+        Some(reply_preview("drafting a needle, and another needle")),
     );
     frames(&mut screen);
     assert_eq!(find(&screen).count(), 2);

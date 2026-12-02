@@ -6,6 +6,7 @@ use std::sync::{
     Barrier,
     atomic::{AtomicUsize, Ordering},
 };
+use workbench_protocol::namespaces::conversation::ComposingPreview;
 use workbench_protocol::namespaces::{LifecycleEvent as WireLifecycleEvent, ProjectionEvent};
 use workbench_protocol::queries::ReadBody;
 
@@ -2533,18 +2534,26 @@ fn body_delta(run: &str, text: &str) -> event_bus::MessageEvent {
     }
 }
 
-fn composing_replay(p: &Projection) -> Vec<(String, Option<String>)> {
+fn composing_events(p: &Projection) -> Vec<(String, Option<ComposingPreview>)> {
     p.state
         .lock()
         .unwrap()
         .replay
         .iter()
         .filter_map(|entry| match &entry.event {
-            UiEvent::Conversation(ConversationEvent::ComposingChanged { run, text, .. }) => {
-                Some((run.to_string(), text.clone()))
+            UiEvent::Conversation(ConversationEvent::ComposingChanged { run, preview, .. }) => {
+                Some((run.to_string(), preview.clone()))
             }
             _ => None,
         })
+        .collect()
+}
+
+/// The reply text of each replacement, for tests that show text alone.
+fn composing_replay(p: &Projection) -> Vec<(String, Option<String>)> {
+    composing_events(p)
+        .into_iter()
+        .map(|(run, preview)| (run, preview.and_then(|preview| preview.text)))
         .collect()
 }
 
@@ -2579,7 +2588,10 @@ fn composing_shows_the_unmodified_recent_text_in_live_delivery_and_replay() {
                     std::pin::pin!(stream.recv()).as_mut().poll(cx)
                 {
                     if let UiEvent::Conversation(ConversationEvent::ComposingChanged {
-                        text: Some(text),
+                        preview:
+                            Some(ComposingPreview {
+                                text: Some(text), ..
+                            }),
                         ..
                     }) = envelope.event
                     {
@@ -2623,8 +2635,8 @@ async fn composing_tick_coalesces_text_without_refreshing_and_completion_clears_
         p.observe_composing(&Event::new(model_boundary(run)));
     }
     let receive = |event: EventEnvelope| match event.event {
-        UiEvent::Conversation(ConversationEvent::ComposingChanged { run, text, .. }) => {
-            (run.to_string(), text)
+        UiEvent::Conversation(ConversationEvent::ComposingChanged { run, preview, .. }) => {
+            (run.to_string(), preview.and_then(|preview| preview.text))
         }
         other => panic!("expected preview, got {other:?}"),
     };
@@ -2705,7 +2717,7 @@ fn composing_is_scoped_and_slow_subscribers_use_the_existing_terminal_notice() {
         for (sub, expected) in [(&mut left, "left preview"), (&mut right, "right preview")] {
             assert!(matches!(
                 sub.recv().await.unwrap().event,
-                UiEvent::Conversation(ConversationEvent::ComposingChanged { text: Some(text), .. }) if text == expected
+                UiEvent::Conversation(ConversationEvent::ComposingChanged { preview: Some(ComposingPreview { text: Some(text), .. }), .. }) if text == expected
             ));
             assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(
                 std::pin::pin!(sub.recv()).as_mut().poll(cx).is_pending()
@@ -3377,4 +3389,302 @@ async fn a_scoped_revocation_that_only_expires_a_cut_is_logged_without_moving_th
             .code,
         ErrorCode::ResyncRequired
     );
+}
+
+fn reasoning_delta(run: &str, text: &str) -> event_bus::MessageEvent {
+    event_bus::MessageEvent::ReasoningDelta {
+        run_id: Some(run.into()),
+        delta: text.into(),
+    }
+}
+
+fn tool_delta(
+    run: &str,
+    index: usize,
+    call: Option<&str>,
+    name: Option<&str>,
+    arguments: &str,
+) -> event_bus::MessageEvent {
+    event_bus::MessageEvent::ToolCallDelta {
+        run_id: Some(run.into()),
+        index,
+        call_id: call.map(str::to_owned),
+        tool_name: name.map(str::to_owned),
+        arguments_delta: arguments.into(),
+    }
+}
+
+/// What a client that follows the replay shows for `run`: replacements applied in order,
+/// each part removed by the event that takes it over.
+fn client_view(p: &Projection, run: &str) -> Option<ComposingPreview> {
+    let mut view = None;
+    for entry in p.state.lock().unwrap().replay.iter() {
+        match &entry.event {
+            UiEvent::Conversation(ConversationEvent::ComposingChanged {
+                run: changed,
+                preview,
+                ..
+            }) if changed.as_str() == run => view = preview.clone(),
+            UiEvent::Conversation(ConversationEvent::MessageCommitted { message })
+                if message.run.as_str() == run =>
+            {
+                match (message.role, &message.tool) {
+                    (MessageRole::Assistant, _) => ComposingPreview::retire_text(&mut view),
+                    (MessageRole::Reasoning, _) => ComposingPreview::retire_reasoning(&mut view),
+                    (MessageRole::Tool, Some(tool)) => {
+                        ComposingPreview::retire_tool(&mut view, &tool.call_id)
+                    }
+                    _ => {}
+                }
+            }
+            UiEvent::Execution(ExecutionEvent::ToolStarted { tool })
+                if tool.run.as_str() == run =>
+            {
+                ComposingPreview::retire_tool(&mut view, &tool.call_id)
+            }
+            _ => {}
+        }
+    }
+    view
+}
+
+fn tool_names(preview: &Option<ComposingPreview>) -> Vec<String> {
+    preview
+        .iter()
+        .flat_map(|preview| &preview.tools)
+        .map(|tool| tool.call_id.clone().unwrap_or_default())
+        .collect()
+}
+
+// Given: a run showing text, reasoning and two prepared calls
+// When: each part's successor arrives in an order the bus and the scanner do not fix
+// Then: the client's view loses exactly that part each time, later ticks send nothing
+//       stale, and the host believes what the client shows
+#[test]
+fn each_successor_takes_over_only_its_own_part_and_nothing_stale_is_sent_afterwards() {
+    use tokio::time::Instant;
+    let (_rt, _dir, store, p, _clock, _bus) = activity_fixture();
+    let now = Instant::now();
+    let tick = shell_jobs::OUTPUT_INTERVAL;
+    p.observe_composing(&Event::new(model_boundary("run")));
+    p.observe_composing(&Event::new(reasoning_delta("run", "thinking")));
+    p.observe_composing(&Event::new(body_delta("run", "answer")));
+    p.observe_composing(&Event::new(tool_delta(
+        "run",
+        0,
+        Some("call-a"),
+        Some("shell"),
+        "{",
+    )));
+    p.observe_composing(&Event::new(tool_delta(
+        "run",
+        1,
+        Some("call-b"),
+        Some("shell"),
+        "{",
+    )));
+    p.flush_composing(now);
+    let view = client_view(&p, "run").unwrap();
+    assert_eq!(view.text.as_deref(), Some("answer"));
+    assert_eq!(view.reasoning.as_ref().unwrap().text, "thinking");
+    assert_eq!(tool_names(&Some(view)), ["call-a", "call-b"]);
+    assert_eq!(
+        composing_events(&p).len(),
+        1,
+        "one replacement for all parts"
+    );
+
+    // The reasoning row is committed first: only the reasoning goes.
+    p.observe_composing(&Event::new(event_bus::MessageEvent::ReasoningCompleted {
+        run_id: "run".into(),
+        text: "thinking".into(),
+    }));
+    store
+        .handle()
+        .append_event(
+            None,
+            &Event::new(event_bus::MessageEvent::ReasoningCompleted {
+                run_id: "run".into(),
+                text: "thinking".into(),
+            }),
+        )
+        .unwrap();
+    p.advance_bodies().unwrap();
+    let view = client_view(&p, "run");
+    assert_eq!(view.as_ref().unwrap().text.as_deref(), Some("answer"));
+    assert!(view.as_ref().unwrap().reasoning.is_none());
+    assert_eq!(tool_names(&view), ["call-a", "call-b"]);
+    let sent = composing_events(&p).len();
+    p.flush_composing(now + tick * 2);
+    assert_eq!(composing_events(&p).len(), sent, "nothing stale is resent");
+
+    // One of the two calls starts: only that call goes.
+    p.observe_activity(activity_start(
+        "call-a",
+        "shell",
+        serde_json::json!({"command": "ls"}),
+    ));
+    let view = client_view(&p, "run");
+    assert_eq!(tool_names(&view), ["call-b"]);
+    assert_eq!(view.as_ref().unwrap().text.as_deref(), Some("answer"));
+    p.flush_composing(now + tick * 4);
+    assert_eq!(composing_events(&p).len(), sent);
+
+    // The other call's row is committed before its start is seen; a late start brings
+    // nothing back.
+    store
+        .handle()
+        .append_event(None, &activity_done("call-b", 1500, false))
+        .unwrap();
+    p.advance_bodies().unwrap();
+    let view = client_view(&p, "run");
+    assert!(view.as_ref().unwrap().tools.is_empty());
+    p.observe_activity(activity_start(
+        "call-b",
+        "shell",
+        serde_json::json!({"command": "pwd"}),
+    ));
+    p.flush_composing(now + tick * 6);
+    assert_eq!(
+        client_view(&p, "run").unwrap().text.as_deref(),
+        Some("answer")
+    );
+    assert_eq!(composing_events(&p).len(), sent);
+
+    // The response is accepted: the text goes at once, and the last part's removal
+    // leaves no preview, not an empty one.
+    p.observe_composing(&Event::new(event_bus::MessageEvent::MessageCompleted {
+        run_id: "run".into(),
+        text: "answer".into(),
+    }));
+    assert_eq!(client_view(&p, "run"), None);
+    assert_eq!(composing_events(&p).len(), sent + 1);
+    p.flush_composing(now + tick * 8);
+    assert_eq!(
+        composing_events(&p).len(),
+        sent + 1,
+        "the host shows nothing either"
+    );
+}
+
+// Given: a run that shows a call and a reasoning whose response has just been accepted
+// When: the card, then the committed reasoning, take over
+// Then: they stay on screen until then (no blank in between), and a fresh model call
+//       drops whatever of the old one was left
+#[test]
+fn an_accepted_response_keeps_what_has_a_successor_until_the_successor_arrives() {
+    use tokio::time::Instant;
+    let (_rt, _dir, _store, p, _clock, _bus) = activity_fixture();
+    let now = Instant::now();
+    p.observe_composing(&Event::new(model_boundary("run")));
+    p.observe_composing(&Event::new(reasoning_delta("run", "thinking")));
+    p.observe_composing(&Event::new(body_delta("run", "answer")));
+    p.observe_composing(&Event::new(tool_delta(
+        "run",
+        0,
+        Some("call-a"),
+        Some("shell"),
+        "{",
+    )));
+    p.observe_composing(&Event::new(tool_delta(
+        "run",
+        1,
+        None,
+        Some("anonymous"),
+        "{",
+    )));
+    p.flush_composing(now);
+    p.observe_composing(&Event::new(event_bus::MessageEvent::ReasoningCompleted {
+        run_id: "run".into(),
+        text: "thinking".into(),
+    }));
+    p.observe_composing(&Event::new(event_bus::MessageEvent::MessageCompleted {
+        run_id: "run".into(),
+        text: "answer".into(),
+    }));
+    let view = client_view(&p, "run").unwrap();
+    assert!(view.text.is_none(), "the text goes with the response");
+    assert_eq!(view.reasoning.as_ref().unwrap().text, "thinking");
+    assert_eq!(
+        tool_names(&Some(view)),
+        ["call-a"],
+        "a call without an id has no successor"
+    );
+    let sent = composing_events(&p).len();
+    p.flush_composing(now + shell_jobs::OUTPUT_INTERVAL * 2);
+    assert_eq!(composing_events(&p).len(), sent);
+
+    p.observe_composing(&Event::new(model_boundary("run")));
+    assert_eq!(
+        client_view(&p, "run"),
+        None,
+        "the next model call starts clean"
+    );
+    assert_eq!(composing_events(&p).len(), sent + 1);
+}
+
+// Given: a run streaming text, reasoning and a tool call in bursts
+// When: the bursts arrive between ticks
+// Then: each tick sends one replacement holding every part, at the existing interval,
+//       and no raw fragment refreshes the models
+#[tokio::test(start_paused = true)]
+async fn mixed_fragment_bursts_become_one_replacement_per_tick_without_refreshing() {
+    use tokio::time::Instant;
+    let (p, bus) = make(&tokio::runtime::Handle::current(), 128, Default::default());
+    let mut sub = p.subscribe_with_snapshot(&all(None)).unwrap();
+    let mut drained = p.model_event_batches.subscribe();
+    let refreshes = p.model_refreshes.subscribe();
+    p.state.lock().unwrap().models.runs.insert(
+        "run".into(),
+        RunSummary {
+            id: RunId::new("run").unwrap(),
+            thread: ThreadId::new("thread").unwrap(),
+            parent_run: None,
+            role: RunRole::Worker,
+            phase: RunPhase::Running,
+            waiting_kind: None,
+            context: None,
+            revision: Revision(1),
+        },
+    );
+    p.observe_composing(&Event::new(model_boundary("run")));
+    let receive = |event: EventEnvelope| match event.event {
+        UiEvent::Conversation(ConversationEvent::ComposingChanged {
+            preview: Some(preview),
+            ..
+        }) => preview,
+        other => panic!("expected a preview, got {other:?}"),
+    };
+    bus.emit(Event::new(tool_delta(
+        "run",
+        0,
+        Some("call"),
+        Some("write_file"),
+        "",
+    )));
+    bus.emit(Event::new(reasoning_delta("run", "plan ")));
+    bus.emit(Event::new(reasoning_delta("run", "the edit")));
+    bus.emit(Event::new(body_delta("run", "Editing")));
+    let first = receive(sub.recv().await.unwrap());
+    assert_eq!(first.text.as_deref(), Some("Editing"));
+    assert_eq!(first.reasoning.as_ref().unwrap().text, "plan the edit");
+    assert_eq!(
+        first.tools[0].received_bytes.get(),
+        0,
+        "shown from its name, before any argument"
+    );
+    let started = Instant::now();
+    for (burst, bytes) in [("{\"path\":", 8_u64), ("\"é.rs\"", 8 + 7)] {
+        drained.borrow_and_update();
+        bus.emit(Event::new(tool_delta("run", 0, None, None, burst)));
+        bus.emit(Event::new(reasoning_delta("run", ".")));
+        drained.changed().await.unwrap();
+        let next = receive(sub.recv().await.unwrap());
+        assert_eq!(next.tools[0].received_bytes.get(), bytes);
+        assert!(next.reasoning.as_ref().unwrap().text.ends_with('.'));
+        assert_eq!(next.text.as_deref(), Some("Editing"));
+    }
+    assert_eq!(Instant::now() - started, shell_jobs::OUTPUT_INTERVAL * 2);
+    assert_eq!(*refreshes.borrow(), 0);
+    assert_eq!(composing_events(&p).len(), 3);
 }

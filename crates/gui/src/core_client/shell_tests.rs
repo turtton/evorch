@@ -26,6 +26,14 @@ use super::features::{FeatureAction, FeatureError, FeatureId, FeatureReply, Feat
 use super::shell::{self, CoreTab};
 use super::{CoreClientScreen, Shared};
 
+/// A preview that holds only the reply written so far.
+fn reply_preview(text: &str) -> workbench_protocol::namespaces::conversation::ComposingPreview {
+    workbench_protocol::namespaces::conversation::ComposingPreview {
+        text: Some(text.to_owned()),
+        ..Default::default()
+    }
+}
+
 fn view<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
     serde_json::from_value(value).unwrap()
 }

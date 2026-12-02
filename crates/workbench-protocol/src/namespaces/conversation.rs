@@ -10,14 +10,18 @@ use crate::{
     },
     handshake::{Capability, WireLimits},
     ids::{AttachmentId, ProjectId, RunId, ThreadId},
-    limits::MAX_INLINE_MESSAGE_BYTES,
     queries::{ReadCommittedHistory, ThreadQuery},
-    validation::{ValidationError, check_bytes, check_line, check_text},
+    validation::{ValidationError, check_line, check_text},
     views::{CommittedMessage, InputReceipt, Page},
 };
 use serde::{Deserialize, Serialize};
 
+pub mod composing;
 pub mod input_draft;
+pub use composing::{
+    ComposingPreview, MAX_ARGUMENTS_TAIL_BYTES, MAX_PREPARING_TOOLS, PreparingTool,
+    ReasoningPreview,
+};
 pub use input_draft::{GetInputDraft, InputDraft, MAX_INPUT_DRAFT_BYTES};
 
 /// Base64 bound keeps a complete upload below the default 1 MiB frame.
@@ -286,16 +290,28 @@ pub enum ConversationEvent {
     MessageCommitted {
         message: CommittedMessage,
     },
-    /// Replace the run's entire displayed preview (the most recent part of the
-    /// response, within the inline message limit). It is a display-only,
-    /// in-memory value: never stored, and not a committed message.
-    /// `None` clears it; `Some("")` is an empty replacement, not a clear.
-    /// An assistant `MessageCommitted` for the same run also clears it,
-    /// without a separate `None` event from the host.
+    /// Replace everything the run shows while its model call is generated: the
+    /// reply's text, its reasoning and the tool calls being prepared. It is a
+    /// display-only, in-memory value: never stored, and not a committed message.
+    /// `None` clears all of it; `Some` replaces all of it (it is not a delta), and
+    /// `text: Some("")` is an empty reply that exists, not a clear.
+    ///
+    /// Some events clear one part of the same run's preview without a separate
+    /// `None` event from the host, so a client and the host agree on what is shown:
+    ///
+    /// | event | removes | keeps |
+    /// |---|---|---|
+    /// | `MessageCommitted`, role `assistant` | `text` | `reasoning`, every tool |
+    /// | `MessageCommitted`, role `reasoning` | `reasoning` | `text`, every tool |
+    /// | `ExecutionEvent::ToolStarted`, or `MessageCommitted` with role `tool` | the tool whose `call_id` equals the event's call id | everything else; nothing changes if none matches |
+    ///
+    /// Calls are never matched by name or position. A preview left with no part
+    /// does not exist, exactly as if it had been cleared. The host applies the same
+    /// rule to what it believes is shown when it publishes the event.
     ComposingChanged {
         thread: ThreadId,
         run: RunId,
-        text: Option<String>,
+        preview: Option<ComposingPreview>,
     },
 }
 
@@ -304,10 +320,9 @@ impl ConversationEvent {
         match self {
             Self::InputReceiptChanged { receipt } => receipt.validate(),
             Self::MessageCommitted { message } => message.validate(),
-            Self::ComposingChanged { text, .. } => match text {
-                Some(text) => check_bytes("text", text, MAX_INLINE_MESSAGE_BYTES, true),
-                None => Ok(()),
-            },
+            Self::ComposingChanged { preview, .. } => {
+                preview.as_ref().map_or(Ok(()), ComposingPreview::validate)
+            }
         }
     }
 }
