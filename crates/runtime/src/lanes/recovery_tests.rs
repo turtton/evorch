@@ -12,7 +12,6 @@ fn seed_lane(f: &Fixture, lead: RunId, index: usize, run: RunId) -> LaneRecord {
             start_seed: serde_json::to_string(&StartSeed {
                 run_id: run,
                 project_root: None,
-                plan: None,
             })
             .unwrap(),
             project_id: None,

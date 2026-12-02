@@ -26,7 +26,9 @@ use crate::repo::event::{EventAccounting, append_event_in_transaction, row_to_ev
 use crate::{HardLimits, StorageError};
 
 mod links;
-pub(crate) use links::{active_links_of_kind, check_link_target, links_of_thread};
+pub(crate) use links::{
+    active_links_of_kind, check_link_target, create_lane_linked, links_of_thread,
+};
 
 /// What a write asks for.
 pub(crate) enum WriteRequest {
@@ -449,6 +451,14 @@ fn commit_staged(
     *accounting = staged.accounting;
     plan_gate(PlanWritePoint::AfterCommit)?;
     Ok((staged.applied, 1, bytes))
+}
+
+fn plan_gate_before_commit() -> Result<(), StorageError> {
+    plan_gate(PlanWritePoint::BeforeCommit)
+}
+
+fn plan_gate_after_commit() -> Result<(), StorageError> {
+    plan_gate(PlanWritePoint::AfterCommit)
 }
 
 #[cfg(feature = "plan-write-gate")]

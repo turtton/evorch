@@ -62,6 +62,13 @@ enum Command {
         crate::repo::conversation_plan::WriteRequest,
         ReplyTx<crate::conversation_plan::PlanApplied>,
     ),
+    LaneLinked(
+        Box<(
+            crate::lanes::NewLane,
+            crate::conversation_plan::LaneLinkRequest,
+        )>,
+        ReplyTx<crate::conversation_plan::LaneLinked>,
+    ),
     AdvanceHandoff(
         crate::handoffs::HandoffTransition,
         ReplyTx<crate::handoffs::HandoffReceipt>,

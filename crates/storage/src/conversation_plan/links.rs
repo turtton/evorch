@@ -28,10 +28,6 @@ use event_bus::PlanTaskStatus;
 /// A detach or a reattach starts the next one, and a link only ever belongs to one.
 pub const LANE_OPENING_RELATION: u64 = 1;
 
-/// The `reason_code` of the harness report the runtime appends when a lane's current root run
-/// ends by cancellation, which tells a cancelled root from one that failed.
-pub const LANE_CANCELLED_REASON: &str = "cancelled";
-
 /// The source ID of the link of a lane under its `relation`th management relation. Each
 /// relation has its own key, so the link of an earlier relation, once ended, is never found
 /// again by a later one.
@@ -61,21 +57,23 @@ pub fn lane_of_link_source(source_id: &str) -> Option<&str> {
 /// | intent made, never started | `pending` |
 /// | intent stopped or cancelled before it started | `interrupted` |
 /// | the current root was stopped, with no explicit resume since | `interrupted` |
-/// | the current root was cancelled (its closing harness report says so) | `interrupted` |
+/// | the current execution of the root ended by a confirmed cancel | `interrupted` |
 /// | started, no current report, or `working` | `in_progress` |
 /// | `waiting` / `blocked` (attached) | `blocked` |
 /// | `ready` (waiting to be collected and closed), `failed` | `blocked` |
 ///
-/// `stopped` is whether the lane's delivery destination holds a Stop for its current root and
-/// generation; a Stop of an older root never counts.
+/// `root_ended` is whether the lane's current root is stopped (its delivery destination holds a
+/// Stop for the root and generation, until an explicit resume) or its current execution ended by
+/// a confirmed cancel (see `lane_root_ended`); a Stop or cancel of an older root or execution
+/// never counts, and a report of the lane is not what tells a cancel from a failure.
 #[must_use]
 pub fn lane_plan_status(
     lane: &crate::lanes::LaneRecord,
     latest_report: Option<&crate::lanes::LaneReport>,
     close: Option<event_bus::lane::LaneCloseKind>,
-    stopped: bool,
+    root_ended: bool,
 ) -> PlanTaskStatus {
-    use crate::lanes::{LanePolicy, LaneReportProducer, LaneStatus};
+    use crate::lanes::{LanePolicy, LaneStatus};
     use event_bus::lane::LaneCloseKind;
     match close {
         Some(LaneCloseKind::LeadClosed | LaneCloseKind::HumanClosed) => {
@@ -90,20 +88,13 @@ pub fn lane_plan_status(
     if !lane.is_started() {
         return PlanTaskStatus::Pending;
     }
-    if stopped {
+    if root_ended {
         return PlanTaskStatus::Interrupted;
     }
     let current = latest_report.filter(|report| {
         report.management_revision == lane.management_revision
             && report.brief_revision == lane.brief_revision
     });
-    if current.is_some_and(|report| {
-        report.status == LaneStatus::Failed
-            && report.producer == LaneReportProducer::Harness
-            && report.reason_code.as_deref() == Some(LANE_CANCELLED_REASON)
-    }) {
-        return PlanTaskStatus::Interrupted;
-    }
     match current.map(|report| report.status) {
         None | Some(LaneStatus::Working) => PlanTaskStatus::InProgress,
         Some(LaneStatus::Waiting | LaneStatus::Blocked) if lane.policy == LanePolicy::Summary => {
@@ -236,4 +227,28 @@ pub struct PlanLinkView {
     pub generation: u64,
     pub stamp: u64,
     pub active: bool,
+}
+
+/// What `lane_open` asks of its lead's plan when it creates a lane (see
+/// [`crate::StorageHandle::create_lane_with_plan_link`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneLinkRequest {
+    /// The leaf the call named; `None` makes a top-level leaf.
+    pub task_id: Option<String>,
+    /// The title of a made leaf, and the one used instead when the first holds a secret.
+    pub title: String,
+    pub fallback_title: String,
+    /// The run that opened the lane, kept for audit only.
+    pub parent_run_id: Option<String>,
+}
+
+/// A lane created together with its leaf.
+#[derive(Debug)]
+pub struct LaneLinked {
+    pub creation: crate::lanes::LaneCreation,
+    /// The plan change the link made, or what the link already was (see
+    /// [`PlanApplied::link`]); `None` when the lane gets no leaf.
+    pub applied: Option<crate::conversation_plan::PlanApplied>,
+    /// Why a leaf the call did not name could not be made; the lane exists regardless.
+    pub link_error: Option<crate::StorageError>,
 }

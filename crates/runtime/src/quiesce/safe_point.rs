@@ -408,6 +408,8 @@ impl LoopState {
             &self.task.publication.incarnation(),
             reason,
         );
+        // The retirement is what makes a cancel final: a lane's leaf follows it from here.
+        runtime.sync_lane_plan_of_root(self.task.run_id);
         #[cfg(test)]
         if let Ok(execution) = runtime.execution_snapshot(self.task.run_id) {
             runtime.execution_hook(crate::runtime::HookPoint::TerminalIntentRetired, &execution);

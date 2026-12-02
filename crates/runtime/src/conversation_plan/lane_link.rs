@@ -10,9 +10,8 @@
 //! The state is never passed in. Every update asks storage to read the lane and write its leaf
 //! in one transaction (`sync_lane_plan_link`), so a notice that arrives late, twice or out of
 //! order, a retry, an older incarnation of the lane's root, an older report or another lead
-//! cannot leave an older state behind. The lane opens its link at creation, from the
-//! lane's own durable intent, so a crash before the root started loses nothing: the link and the
-//! intent are recovered together.
+//! cannot leave an older state behind. The lane and its link are created in one storage
+//! transaction, so nothing between the two can be lost.
 //!
 //! Locks: the owner thread's authority gate is taken first and held across the storage call; no
 //! runs or mailbox lock is held across storage.
@@ -20,12 +19,12 @@
 use super::link::{PLAN_LINK_REFUSAL, refusal};
 use super::*;
 use crate::lanes::LaneError;
-use event_bus::PlanTaskStatus;
+use crate::runtime::lock_runs;
 use storage::conversation_plan::{
-    LANE_OPENING_RELATION, PLAN_TITLE_MAX_BYTES, PlanLinkBind, PlanLinkKind, PlanLinkOutcome,
-    PlanLinkSource, PlanLinkTarget, lane_link_source_id,
+    LANE_OPENING_RELATION, LaneLinkRequest, LaneLinked, PLAN_TITLE_MAX_BYTES, PlanLinkKind,
+    PlanLinkOutcome, lane_link_source_id,
 };
-use storage::lanes::{LaneCreation, LaneRecord, NewLane};
+use storage::lanes::{LaneCreation, NewLane};
 
 /// The `code` of the `LaneError` that refuses a `plan_task_id`. Its message is the refusal text
 /// every plan-derived refusal shares (`PLAN_LINK_REFUSAL`), which the history tools hide.
@@ -37,17 +36,6 @@ pub(crate) struct LanePlanRequest<'a> {
     pub(crate) task_id: Option<String>,
     /// The mailbox of the calling run, which the authority gate checks against the live root.
     pub(crate) mailbox: &'a Arc<crate::mailbox::RunMailbox>,
-}
-
-struct Done {
-    creation: LaneCreation,
-    bound: Option<Result<PlanApplied, StorageError>>,
-}
-
-enum Created {
-    Done(Box<Done>),
-    Refused(String),
-    Failed(LaneError),
 }
 
 /// A usable single-line title from the objective the lead wrote, cut to the title limit.
@@ -73,15 +61,15 @@ fn fallback_title(lane_id: &str) -> String {
 
 impl AgentRuntime {
     /// Creates the lane's durable intent and, for a lane its lead manages, the leaf that
-    /// follows it: the named open leaf, or a new top-level one when the call named none. A
-    /// refused `plan_task_id` creates nothing: no lane, no root, no plan change. A call that
-    /// names no leaf never fails for the plan's sake: a plan that is full or cannot be
-    /// reached leaves the lane untracked, with a diagnostic. A detached lane has no lead to
-    /// follow it: it gets no leaf and no link, and a named leaf is refused.
+    /// follows it: the named open leaf, or a new top-level one when the call named none. The
+    /// lane and its leaf are one storage transaction, so nothing between them can be lost
+    /// and nothing of either is written when a named leaf cannot be taken: no lane, no root,
+    /// no plan change. A call that names no leaf never fails for the plan's sake: a plan
+    /// that is full leaves the lane untracked, with a diagnostic. A detached lane has no
+    /// lead to follow it: it gets no leaf and no link, and a named leaf is refused.
     ///
-    /// A retry of the same creation key finds the same lane and the same leaf: the link is
-    /// found (or, if the first attempt stopped between the two writes, made now), never made
-    /// twice, and one that ended stays ended.
+    /// A retry of the same creation key finds the same lane and the same leaf: a link that
+    /// exists, ended or not, is never made again.
     pub(crate) fn create_lane_planned(
         &self,
         caller: RunId,
@@ -93,53 +81,71 @@ impl AgentRuntime {
             return Ok(store.create_lane(new)?);
         };
         let explicit = plan.task_id.is_some();
+        if explicit && !new.brief.report_policy.is_managed() {
+            return Err(LaneError::new(
+                PLAN_LINK_REFUSED,
+                format!(
+                    "{PLAN_LINK_REFUSAL} cannot be used with a detached lane: no lead \
+                     follows it; nothing was started"
+                ),
+            ));
+        }
         let lane_id = new.lane_id.clone();
+        let request = LaneLinkRequest {
+            task_id: plan.task_id.clone(),
+            title: lane_leaf_title(&new.brief.objective)
+                .unwrap_or_else(|| fallback_title(&lane_id)),
+            fallback_title: fallback_title(&lane_id),
+            parent_run_id: Some(caller.to_string()),
+        };
         let mut pending = Some(new);
         let outcome = self.with_plan_authority(
             &Caller {
                 run: caller,
                 mailbox: plan.mailbox,
             },
-            |store, thread| {
+            |store, _thread| {
                 let new = pending.take().expect("the closure runs once");
-                Ok(self.create_and_bind_lane(store, thread, new, plan.task_id.as_deref(), caller))
+                Ok(store.create_lane_with_plan_link(new, request.clone()))
             },
         );
         match outcome {
-            Ok(Created::Done(done)) => {
-                let Done { creation, bound } = *done;
+            Ok(Ok(linked)) => {
+                let LaneLinked {
+                    creation,
+                    applied,
+                    link_error,
+                } = linked;
                 let thread = creation.lane.origin_thread_id.clone();
-                match bound {
-                    Some(Ok(applied)) => {
-                        self.notify_plan(&applied);
-                        if matches!(
-                            applied.link,
-                            Some(
-                                PlanLinkOutcome::Bound { .. }
-                                    | PlanLinkOutcome::AlreadyBound { .. }
-                            )
-                        ) {
-                            self.shared.plan_links.track_lane(
-                                &lane_link_source_id(&creation.lane.lane_id, LANE_OPENING_RELATION),
-                                &thread,
-                            );
-                            self.start_plan_projector();
-                        }
+                if let Some(applied) = applied {
+                    self.notify_plan(&applied);
+                    if matches!(
+                        applied.link,
+                        Some(PlanLinkOutcome::Bound { .. } | PlanLinkOutcome::AlreadyBound { .. })
+                    ) {
+                        self.shared.plan_links.track_lane(
+                            &lane_link_source_id(&creation.lane.lane_id, LANE_OPENING_RELATION),
+                            &thread,
+                        );
+                        self.start_plan_projector();
                     }
-                    Some(Err(error)) => self.emit_lane_link_diagnostic(
+                }
+                if let Some(error) = link_error {
+                    self.emit_lane_link_diagnostic(
                         Some(thread),
                         format!(
                             "the lane {} is not tracked in the plan: {}",
                             creation.lane.lane_id,
                             storage_error(error)
                         ),
-                    ),
-                    None => {}
+                    );
                 }
                 Ok(creation)
             }
-            Ok(Created::Refused(reason)) => Err(LaneError::new(PLAN_LINK_REFUSED, reason)),
-            Ok(Created::Failed(error)) => Err(error),
+            Ok(Err(error @ StorageError::ConversationPlan(_))) if explicit => {
+                Err(LaneError::new(PLAN_LINK_REFUSED, refusal(&error)))
+            }
+            Ok(Err(error)) => Err(error.into()),
             Err(reason) => {
                 if explicit {
                     return Err(LaneError::new(
@@ -158,81 +164,6 @@ impl AgentRuntime {
                 );
                 Ok(creation)
             }
-        }
-    }
-
-    /// Runs under the owner thread's authority gate, which the model's own plan edits take
-    /// too, so the leaf checked here is the leaf bound below.
-    fn create_and_bind_lane(
-        &self,
-        store: &StorageHandle,
-        thread: &str,
-        new: NewLane,
-        task_id: Option<&str>,
-        caller: RunId,
-    ) -> Created {
-        let existing = match store.lane_by_creation_key(thread, &new.creation_key) {
-            Ok(existing) => existing,
-            Err(error) => return Created::Failed(error.into()),
-        };
-        if existing.is_none()
-            && let Some(task_id) = task_id
-        {
-            if !new.brief.report_policy.is_managed() {
-                return Created::Refused(format!(
-                    "{PLAN_LINK_REFUSAL} cannot be used with a detached lane: no lead \
-                     follows it; nothing was started"
-                ));
-            }
-            if let Err(error) = store.check_conversation_plan_link_target(thread, task_id) {
-                return Created::Refused(refusal(&error));
-            }
-        }
-        let objective = new.brief.objective.clone();
-        let creation = match store.create_lane(new) {
-            Ok(creation) => creation,
-            Err(error) => return Created::Failed(error.into()),
-        };
-        let lane = &creation.lane;
-        let bound = (lane.policy.is_managed() && lane.lead_thread_id.as_deref() == Some(thread))
-            .then(|| self.bind_lane_leaf(store, thread, lane, &objective, task_id, Some(caller)));
-        Created::Done(Box::new(Done { creation, bound }))
-    }
-
-    fn bind_lane_leaf(
-        &self,
-        store: &StorageHandle,
-        thread: &str,
-        lane: &LaneRecord,
-        objective: &str,
-        task_id: Option<&str>,
-        caller: Option<RunId>,
-    ) -> Result<PlanApplied, StorageError> {
-        let bind_with = |target: PlanLinkTarget| {
-            store.bind_conversation_plan_link(PlanLinkBind {
-                thread_id: thread.to_owned(),
-                source: PlanLinkSource {
-                    kind: PlanLinkKind::Lane,
-                    source_id: lane_link_source_id(&lane.lane_id, LANE_OPENING_RELATION),
-                    parent_run_id: caller.map(|run| run.to_string()),
-                    generation: LANE_OPENING_RELATION,
-                },
-                target,
-                initial_status: PlanTaskStatus::Pending,
-                stamp: 0,
-            })
-        };
-        if let Some(task_id) = task_id {
-            return bind_with(PlanLinkTarget::Existing {
-                task_id: task_id.to_owned(),
-            });
-        }
-        let title = lane_leaf_title(objective).unwrap_or_else(|| fallback_title(&lane.lane_id));
-        match bind_with(PlanLinkTarget::Create { title }) {
-            Err(StorageError::SecretDetected { .. }) => bind_with(PlanLinkTarget::Create {
-                title: fallback_title(&lane.lane_id),
-            }),
-            result => result,
         }
     }
 
@@ -287,6 +218,20 @@ impl AgentRuntime {
         }
     }
 
+    /// [`Self::sync_lane_plan`] for the lane whose current root is `run`, if there is one.
+    pub(crate) fn sync_lane_plan_of_root(&self, run: RunId) {
+        let is_lane_root = lock_runs(&self.shared.runs)
+            .get(&run)
+            .is_some_and(|entry| entry.parent.is_none() && entry.config.lane_scope.is_some());
+        if !is_lane_root {
+            return;
+        }
+        let Some(thread) = self.goal_thread(run) else {
+            return;
+        };
+        self.sync_lane_plan_of_thread(&thread);
+    }
+
     /// Follows every tracked lane once.
     pub(super) fn project_tracked_lanes(&self) {
         self.load_tracked_lane_links();
@@ -304,7 +249,6 @@ impl AgentRuntime {
     /// Follows the lanes of one plan, for the root turn that ends under the thread's gate.
     pub(super) fn sync_lane_plans_of_thread_locked(&self, store: &StorageHandle, thread: &str) {
         self.start_plan_projector();
-        self.heal_lane_links_locked(store, thread);
         let Ok(links) = store.conversation_plan_links(thread) else {
             return;
         };
@@ -316,48 +260,6 @@ impl AgentRuntime {
                 .plan_links
                 .track_lane(&link.source_id, &link.owner_thread_id);
             self.sync_lane_source_locked(store, &link.source_id, thread);
-        }
-    }
-
-    /// Makes the leaf of every lane this thread opened whose plan intent is stored but whose leaf
-    /// never was, which only a crash between the two writes leaves: the lane was recovered and
-    /// started from its intent alone. The leaf the call named is taken again if it is still open;
-    /// if it is not, the lane stays untracked and a diagnostic says so. The caller holds the
-    /// thread's authority gate.
-    fn heal_lane_links_locked(&self, store: &StorageHandle, thread: &str) {
-        let Ok(lanes) = store.lanes_missing_plan_link(thread, 200) else {
-            return;
-        };
-        for lane in lanes {
-            let Ok(seed) = serde_json::from_str::<crate::lanes::StartSeed>(&lane.start_seed) else {
-                continue;
-            };
-            let Some(intent) = seed.plan else {
-                continue;
-            };
-            let source = lane_link_source_id(&lane.lane_id, LANE_OPENING_RELATION);
-            match self.bind_lane_leaf(
-                store,
-                thread,
-                &lane,
-                &lane.brief.objective,
-                intent.task_id.as_deref(),
-                None,
-            ) {
-                Ok(applied) => {
-                    self.notify_plan(&applied);
-                    self.shared.plan_links.track_lane(&source, thread);
-                    self.sync_lane_source_locked(store, &source, thread);
-                }
-                Err(error) => self.emit_lane_link_diagnostic(
-                    Some(thread.to_owned()),
-                    format!(
-                        "the lane {} is not tracked in the plan: {}",
-                        lane.lane_id,
-                        storage_error(error)
-                    ),
-                ),
-            }
         }
     }
 

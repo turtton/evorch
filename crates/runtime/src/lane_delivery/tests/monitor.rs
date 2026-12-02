@@ -1505,6 +1505,7 @@ async fn lane_restore_admission_failure_has_one_failed_report_not_one_per_execut
                     lane.root_run_id,
                     "late-admission-finalization",
                     "runtime_failed",
+                    true,
                 )
                 .unwrap();
             assert_eq!(

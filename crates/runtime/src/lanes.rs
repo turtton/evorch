@@ -62,19 +62,9 @@ pub(crate) enum LaneActivityError {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct StartSeed {
+pub(super) struct StartSeed {
     pub(super) run_id: RunId,
     project_root: Option<std::path::PathBuf>,
-    /// What `lane_open` asked of the lead's plan, kept with the intent so a crash between the
-    /// intent and its leaf loses nothing. Only the leaf the call named, never plan text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) plan: Option<PlanIntent>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct PlanIntent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) task_id: Option<String>,
 }
 
 pub(crate) async fn persist_initial_context(
@@ -298,11 +288,6 @@ impl AgentRuntime {
         let seed = StartSeed {
             run_id,
             project_root: config.project_root.clone(),
-            plan: plan
-                .filter(|_| brief.report_policy.is_managed())
-                .map(|plan| PlanIntent {
-                    task_id: plan.task_id.clone(),
-                }),
         };
         // Only a new lane stores this; a creation-key retry returns the stored lane
         // and its title (a user rename included) unchanged.

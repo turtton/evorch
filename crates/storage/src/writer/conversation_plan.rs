@@ -65,6 +65,24 @@ impl StorageHandle {
         self.request(|reply| Command::ConversationPlan(WriteRequest::LinkBind(bind), reply))
     }
 
+    /// Creates a lane (as [`Self::create_lane`] does) and, for a lane its lead manages, the leaf
+    /// of the lead's plan that follows it, in one transaction: the lane's rows, the plan
+    /// revision, its change event and the link commit together or not at all. A named leaf that
+    /// cannot be taken fails the call and leaves no lane. A leaf the call did not name that
+    /// cannot be made (the plan is full, say) does not stop the lane: it is created and
+    /// `link_error` says why. A retry of the creation key finds the lane and the link it has,
+    /// made or ended, and never makes a second or a revived one.
+    ///
+    /// # Errors
+    /// As [`Self::create_lane`], and for a named leaf as [`Self::bind_conversation_plan_link`].
+    pub fn create_lane_with_plan_link(
+        &self,
+        new: crate::lanes::NewLane,
+        link: crate::conversation_plan::LaneLinkRequest,
+    ) -> Result<crate::conversation_plan::LaneLinked, StorageError> {
+        self.request(|reply| Command::LaneLinked(Box::new((new, link)), reply))
+    }
+
     /// Sets the state of the leaf linked to a source (cause `runtime_link`). A notice that
     /// holds the state the leaf has, is older than one applied, or names a link that ended or
     /// does not exist changes nothing: no revision and no event. The result's `link` names

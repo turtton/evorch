@@ -313,20 +313,6 @@ impl StorageHandle {
         self.lane_read(move |conn| crate::repo::lanes::get_by_creation_key(conn, &origin, &key))
     }
 
-    /// The lanes `thread` leads since their opening whose plan intent never got its leaf
-    /// (`StartSeed.plan` is set, no link row), at most `limit` (200 at most).
-    ///
-    /// # Errors
-    /// Returns an error for SQLite failure or a closed writer.
-    pub fn lanes_missing_plan_link(
-        &self,
-        thread: &str,
-        limit: usize,
-    ) -> Result<Vec<LaneRecord>, StorageError> {
-        let thread = thread.to_owned();
-        self.lane_read(move |conn| crate::repo::lanes::missing_plan_links(conn, &thread, limit))
-    }
-
     /// Recoverable creation intents a crash left, in lane ID order, at most
     /// `limit` (200 at most). Cancelled or locally failed intents are excluded.
     ///

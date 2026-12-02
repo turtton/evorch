@@ -130,6 +130,8 @@ impl AgentRuntime {
                 reason,
             )
             .map_err(|reason| RuntimeError::RestartStorage { reason })?;
+        // Retiring the intent is what makes a cancel final for a lane's leaf.
+        self.sync_lane_plan_of_root(run);
         let (interrupt, phase) = if reason == crate::quiesce::StopReason::Cancelled {
             (RunInterrupt::Cancel, AgentRunPhase::Error)
         } else {

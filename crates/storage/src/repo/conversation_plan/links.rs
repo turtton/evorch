@@ -260,6 +260,14 @@ fn check_target(
     Ok(())
 }
 
+/// A bind written into an open transaction that is not committed yet.
+enum BindStaged {
+    /// Nothing was written: the source already had a link, or the leaf already held the state.
+    Nothing(PlanApplied),
+    /// A revision (and the link) was written; the accounting is what the commit settles.
+    Revision(super::Staged),
+}
+
 /// Links a source to a leaf: takes the named leaf or adds a top-level one, sets its first
 /// state, and records the link, all in one transaction and one revision.
 pub(super) fn bind(
@@ -268,6 +276,24 @@ pub(super) fn bind(
     limits: &HardLimits,
     accounting: &mut EventAccounting,
 ) -> Result<WriteOutcome, StorageError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    match bind_in(&tx, &bind, limits, accounting)? {
+        BindStaged::Nothing(applied) => {
+            tx.commit()?;
+            Ok((applied, 0, 0))
+        }
+        BindStaged::Revision(staged) => commit_staged(tx, staged, accounting),
+    }
+}
+
+/// [`bind`] inside a transaction the caller opened and commits (or drops, which leaves
+/// nothing of the bind behind).
+fn bind_in(
+    tx: &Transaction<'_>,
+    bind: &PlanLinkBind,
+    limits: &HardLimits,
+    accounting: &EventAccounting,
+) -> Result<BindStaged, StorageError> {
     if bind.thread_id.is_empty() || bind.source.source_id.is_empty() {
         return Err(StorageError::Serialization(
             "a plan link needs a thread and a source".into(),
@@ -278,24 +304,26 @@ pub(super) fn bind(
     if let Some(run) = &bind.source.parent_run_id {
         guard.check_text("conversation_plan", "source_run_id", run)?;
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    ensure_live_thread(&tx, &bind.thread_id)?;
-    if let Some(link) = find(&tx, bind.source.kind, &bind.source.source_id)? {
+    ensure_live_thread(tx, &bind.thread_id)?;
+    if let Some(link) = find(tx, bind.source.kind, &bind.source.source_id)? {
         return if !link.active {
-            Ok(nothing(PlanLinkOutcome::Released))
+            Ok(BindStaged::Nothing(nothing(PlanLinkOutcome::Released).0))
         } else if link.owner_thread_id == bind.thread_id {
-            Ok(nothing(PlanLinkOutcome::AlreadyBound {
-                plan_id: link.plan_id,
-                task_id: link.task_id,
-            }))
+            Ok(BindStaged::Nothing(
+                nothing(PlanLinkOutcome::AlreadyBound {
+                    plan_id: link.plan_id,
+                    task_id: link.task_id,
+                })
+                .0,
+            ))
         } else {
             Err(reject(PlanRejection::BindingConflict))
         };
     }
-    let existing = plan_row(&tx, &bind.thread_id)?;
+    let existing = plan_row(tx, &bind.thread_id)?;
     let current = existing.as_ref().map_or(0, |row| row.revision);
     let old = match &existing {
-        Some(row) => load_tree(&tx, row)?,
+        Some(row) => load_tree(tx, row)?,
         None => PlanTree::empty(plan_id_for_thread(&bind.thread_id)),
     };
     if existing.is_none() {
@@ -312,7 +340,7 @@ pub(super) fn bind(
     let created_leaf = matches!(bind.target, PlanLinkTarget::Create { .. });
     match &bind.target {
         PlanLinkTarget::Existing { task_id } => {
-            let taken = active_task_ids(&tx, &old.plan_id)?;
+            let taken = active_task_ids(tx, &old.plan_id)?;
             check_target(&old, existing.as_ref(), task_id, &taken).map_err(reject)?;
             if old.nodes[task_id].status != Some(bind.initial_status) {
                 operations.push(status_update(task_id, bind.initial_status));
@@ -351,14 +379,13 @@ pub(super) fn bind(
         created: created_leaf,
     };
     let Some(applied) = applied.filter(|_| !new.same_tasks(&old)) else {
-        insert(&tx, &bind, &new.plan_id, &task_id, now_ns)?;
-        tx.commit()?;
+        insert(tx, bind, &new.plan_id, &task_id, now_ns)?;
         let mut unchanged = unchanged(existing.as_ref(), current, done.progress);
         unchanged.link = Some(link);
-        return Ok((unchanged, 0, 0));
+        return Ok(BindStaged::Nothing(unchanged));
     };
     let mut staged = stage_revision(
-        &tx,
+        tx,
         Revision {
             existing: existing.as_ref(),
             thread_id: &bind.thread_id,
@@ -376,9 +403,128 @@ pub(super) fn bind(
         limits,
         accounting,
     )?;
-    insert(&tx, &bind, &new.plan_id, &task_id, now_ns)?;
+    insert(tx, bind, &new.plan_id, &task_id, now_ns)?;
     staged.applied.link = Some(link);
-    commit_staged(tx, staged, accounting)
+    Ok(BindStaged::Revision(staged))
+}
+
+/// Creates a lane and, for a lane its lead manages, the leaf that follows it, in one
+/// transaction, so no crash or fault leaves a lane without the leaf its call asked for or a
+/// leaf without its lane. A named leaf that cannot be taken fails the whole call and nothing of
+/// the lane is written. A leaf the call did not name is a plan matter only: when it cannot
+/// be added the lane is still created and `link_error` says why. A lane of an earlier call
+/// (the creation key was used) keeps what its link holds: a link that exists, ended or not,
+/// is never made again, and a lane whose management relation changed since its creation (a
+/// detach, a reattach) or whose lead is not the caller gets none.
+pub(crate) fn create_lane_linked(
+    conn: &Connection,
+    new: &crate::lanes::NewLane,
+    request: &crate::conversation_plan::LaneLinkRequest,
+    limits: &HardLimits,
+    accounting: &mut EventAccounting,
+) -> Result<(crate::conversation_plan::LaneLinked, u64, u64), StorageError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let creation = crate::repo::lanes::create_in(&tx, new)?;
+    let lane = &creation.lane;
+    let follows = lane.policy.is_managed()
+        && lane.lead_thread_id.as_deref() == Some(new.origin_thread_id.as_str())
+        && crate::repo::lanes::relation_epoch(&tx, &lane.lane_id)?
+            == crate::conversation_plan::LANE_OPENING_RELATION;
+    if request.task_id.is_some() && !lane.policy.is_managed() {
+        return Err(reject(PlanRejection::BindingConflict));
+    }
+    let linked = |creation, applied, link_error| crate::conversation_plan::LaneLinked {
+        creation,
+        applied,
+        link_error,
+    };
+    if !follows {
+        tx.commit()?;
+        return Ok((linked(creation, None, None), 0, 0));
+    }
+    let source_id = crate::conversation_plan::lane_link_source_id(
+        &lane.lane_id,
+        crate::conversation_plan::LANE_OPENING_RELATION,
+    );
+    let bind_with = |target: PlanLinkTarget| PlanLinkBind {
+        thread_id: new.origin_thread_id.clone(),
+        source: crate::conversation_plan::PlanLinkSource {
+            kind: PlanLinkKind::Lane,
+            source_id: source_id.clone(),
+            parent_run_id: request.parent_run_id.clone(),
+            generation: crate::conversation_plan::LANE_OPENING_RELATION,
+        },
+        target,
+        initial_status: PlanTaskStatus::Pending,
+        stamp: 0,
+    };
+    let attempt = |target: PlanLinkTarget, accounting: &EventAccounting| {
+        tx.execute_batch("SAVEPOINT lane_plan_link")?;
+        match bind_in(&tx, &bind_with(target), limits, accounting) {
+            Ok(staged) => {
+                tx.execute_batch("RELEASE lane_plan_link")?;
+                Ok(staged)
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO lane_plan_link; RELEASE lane_plan_link")?;
+                Err(error)
+            }
+        }
+    };
+    let result = if let Some(task_id) = &request.task_id {
+        attempt(
+            PlanLinkTarget::Existing {
+                task_id: task_id.clone(),
+            },
+            accounting,
+        )
+    } else {
+        match attempt(
+            PlanLinkTarget::Create {
+                title: request.title.clone(),
+            },
+            accounting,
+        ) {
+            Err(StorageError::SecretDetected { .. }) => attempt(
+                PlanLinkTarget::Create {
+                    title: request.fallback_title.clone(),
+                },
+                accounting,
+            ),
+            other => other,
+        }
+    };
+    match result {
+        Ok(BindStaged::Nothing(applied)) => {
+            tx.commit()?;
+            Ok((linked(creation, Some(applied), None), 0, 0))
+        }
+        Ok(BindStaged::Revision(staged)) => {
+            let applied = staged.applied.clone();
+            let bytes = staged.accounting.last_event_bytes;
+            super::plan_gate_before_commit()?;
+            tx.commit()?;
+            *accounting = staged.accounting;
+            super::plan_gate_after_commit()?;
+            Ok((linked(creation, Some(applied), None), 1, bytes))
+        }
+        Err(error) if request.task_id.is_none() && is_plan_matter(&error) => {
+            tx.commit()?;
+            Ok((linked(creation, None, Some(error)), 0, 0))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a failure of binding comes from the plan's state or the text given to it, which
+/// does not stop a lane that named no leaf, rather than from the database.
+fn is_plan_matter(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::ConversationPlan(_)
+            | StorageError::SecretDetected { .. }
+            | StorageError::LimitExceeded { .. }
+    )
 }
 
 /// Sets the state of the linked leaf from a source's notice.
@@ -538,7 +684,7 @@ pub(super) fn sync_lane(
                 &lane,
                 report.as_ref(),
                 close,
-                crate::repo::lanes::lane_stopped(&tx, &lane)?,
+                crate::repo::lanes::lane_root_ended(&tx, &lane)?,
             ),
             ProjectionGuard::Any,
         )

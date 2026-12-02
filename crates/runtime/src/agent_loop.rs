@@ -203,8 +203,6 @@ pub(crate) struct LoopState {
     wake_adoption: Option<crate::runtime::user_inbox::InputAdoption>,
     /// One harness episode per execution incarnation, never per model report.
     lane_failure_episode: String,
-    /// Whether this incarnation ended by cancellation, which a lane records apart from a failure.
-    lane_cancelled: bool,
     pub(crate) thread_id: Option<String>,
     /// Registration of this run's files with the core's file-touch registry; dropping it
     /// unregisters the run and discards its pending notices.
@@ -333,7 +331,6 @@ impl LoopState {
             input_adoptions: Vec::new(),
             wake_adoption: None,
             lane_failure_episode: providers::RequestTurnContext::unattributed(false).prompt_id,
-            lane_cancelled: false,
             thread_id: None,
             file_touch: None,
             turn: task.turn.clone(),
@@ -2703,7 +2700,6 @@ impl LoopState {
     }
 
     fn finish_cancelled(&mut self) {
-        self.lane_cancelled = true;
         self.finish_error(event_bus::CANCELLED_REASON.to_owned());
     }
 }

@@ -182,7 +182,7 @@ brief and management revision.
 | discarded, also before the root started | `interrupted` |
 | the start was stopped or cancelled by the operator | `interrupted` |
 | the current root was stopped (the durable Stop of the lane's thread names its current root and generation), until the user explicitly resumes it | `interrupted`, back to what the facts say after the resume |
-| the current root was cancelled (the harness's closing report carries the reason `cancelled`, a crash carries `runtime_failed` and is a failure) | `interrupted`; a later report of the lane replaces it |
+| the execution of the current root ended by a confirmed cancel (its resume intent is retired as cancelled; a crash is a failure and shows as `failed`) | `interrupted` until the same run is resumed as a new execution, then what the lane's current report and close say (the failure report the cancel left is `blocked`) |
 | detached, or handed to another lead | `interrupted`, a `completed` leaf included, and the tracking ends in the same revision |
 
 `blocked` therefore covers a lane that waits on something and a lane whose
@@ -195,22 +195,26 @@ neither notified automatically nor projected into the plan, so the leaf stays
 `in_progress` until the closing report; `lane_list` still returns the latest
 report on request, and the leaf adds no second channel for what the policy
 keeps out. A Stop or cancel request alone changes nothing; the leaf follows the
-Stop that was persisted and the cancel that was confirmed by the root ending. The text of a report
-or an error is never copied into `result` or `blocker`.
+Stop that was persisted and the cancel that was confirmed by the root's
+execution ending. A cancel belongs to that execution: a resumed run is a new
+execution, and a late final state of the old one never takes the leaf back.
+The lead is told of a cancel as before (a harness failure report); the leaf is
+not a second channel. The text of a report or an error is never copied into
+`result` or `blocker`.
 
 The same ownership rules as for delegations apply: titles and notes are the
 parent's, a status change to a different value, a parent node, removal or
 clear ends the tracking, and an ended link stays so that a late notice or a
 retry of the same `lane_open` creation key cannot bring it back. A retry finds
-the same lane and the same leaf. The call's plan request (the named ID, or that a
-leaf was to be made) is stored with the lane's start seed, so a crash between the
-intent and its leaf loses nothing: the lead's next root turn that ends makes the
-leaf of every lane it opened and still manages as opened (no management action
-since) that has none, taking the named leaf if it is still open and otherwise
-leaving the lane untracked with a warning. Intents of earlier builds carry no
-such request and get no leaf. Detaching a lane ends the tracking, completed
-leaf included; reattaching it is a new management relation and does not bring
-the old link back, and no new leaf is made for it. Notifying
+the same lane and the same leaf: the lane, its leaf and the link are written in
+one storage transaction, so a crash or fault leaves both or neither, and a
+link that exists (ended or not) is never made again. A lane whose management
+relation has changed since it was opened (a detach, a reattach) gets no leaf
+from a retry. Detaching a lane ends the tracking, completed leaf included;
+reattaching it is a new management relation and does not bring the old link
+back, and no new leaf is made for it. The leaf ID is stored in the plan and the
+link only: not in the lane record, its start seed, a management receipt or any
+result a lead or a lane receives. Notifying
 the lead, ACKs, spawn credit, goals, wakes and finish decisions are not
 affected, and nothing changes the system prompt, tools or sent history.
 

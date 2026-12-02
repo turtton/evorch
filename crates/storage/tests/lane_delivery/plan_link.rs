@@ -4,9 +4,9 @@
 use super::*;
 use event_bus::{PlanTaskStatus, lane::LaneCloseKind};
 use storage::conversation_plan::{
-    LANE_CANCELLED_REASON, LANE_OPENING_RELATION, PlanLinkBind, PlanLinkKind, PlanLinkOutcome,
-    PlanLinkSource, PlanLinkTarget, PlanOperation, PlanRejection, PlanUpdate, TaskRef,
-    lane_link_source_id, lane_plan_status,
+    LANE_OPENING_RELATION, PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkSource,
+    PlanLinkTarget, PlanOperation, PlanRejection, PlanUpdate, TaskRef, lane_link_source_id,
+    lane_plan_status,
 };
 use storage::lane_management::*;
 
@@ -143,16 +143,6 @@ fn the_state_table_follows_the_leads_view_of_the_ledger() {
     ) -> PlanTaskStatus {
         lane_plan_status(lane, report, close, false)
     }
-    let cancelled = |lane: &LaneRecord| LaneReport {
-        producer: LaneReportProducer::Harness,
-        reason_code: Some(LANE_CANCELLED_REASON.into()),
-        ..reported(S::Failed, lane)
-    };
-    let crashed = |lane: &LaneRecord| LaneReport {
-        producer: LaneReportProducer::Harness,
-        reason_code: Some("runtime_failed".into()),
-        ..reported(S::Failed, lane)
-    };
     let cases: Vec<(&str, PlanTaskStatus)> = vec![
         ("unstarted", plain(&unstarted, None, None)),
         (
@@ -229,28 +219,12 @@ fn the_state_table_follows_the_leads_view_of_the_ledger() {
             lane_plan_status(&started, None, Some(LaneCloseKind::LeadClosed), true),
         ),
         (
-            "cancelled root",
-            plain(&started, Some(&cancelled(&started)), None),
+            "the root ended by a confirmed cancel",
+            lane_plan_status(&started, Some(&reported(S::Failed, &started)), None, true),
         ),
         (
-            "cancelled root of the summary policy",
-            plain(&summary, Some(&cancelled(&summary)), None),
-        ),
-        (
-            "a crashed root is a failure, not a cancel",
-            plain(&started, Some(&crashed(&started)), None),
-        ),
-        (
-            "a cancel of an older brief is not current",
-            plain(
-                &started,
-                Some(&{
-                    let mut report = cancelled(&started);
-                    report.brief_revision += 1;
-                    report
-                }),
-                None,
-            ),
+            "a close stands over a cancel",
+            lane_plan_status(&started, None, Some(LaneCloseKind::HumanClosed), true),
         ),
         (
             "human closed before the start",
@@ -285,9 +259,7 @@ fn the_state_table_follows_the_leads_view_of_the_ledger() {
         P::Interrupted,
         P::Completed,
         P::Interrupted,
-        P::Interrupted,
-        P::Blocked,
-        P::InProgress,
+        P::Completed,
         P::Completed,
         P::Interrupted,
         P::Completed,
@@ -735,37 +707,52 @@ fn a_close_stands_over_a_stop() {
     assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::Completed));
 }
 
-fn harness_report(f: &Fixture, reason: &str) {
-    let lane = lane_record(f);
-    let mut input = report(LaneStatus::Failed);
-    input.producer = LaneReportProducer::Harness;
-    input.reason_code = Some(reason.into());
-    input.failure_episode = Some(format!("harness:run-1:{}:{reason}", lane.generation));
-    f.h()
-        .append_lane_report("lane-1", lane.management_revision, input, 6)
+fn intent(f: &Fixture, incarnation: &str, payload: &str) {
+    f.sql()
+        .execute(
+            "INSERT OR REPLACE INTO resume_intents(run_id, incarnation, payload) VALUES ('run-1', ?1, ?2)",
+            [incarnation, payload],
+        )
         .unwrap();
 }
 
 #[test]
-fn a_cancelled_root_interrupts_the_leaf_but_a_crash_only_blocks_it_and_a_later_report_wins() {
+fn a_confirmed_cancel_of_the_current_execution_interrupts_the_leaf_and_a_new_execution_ends_it() {
     let f = Fixture::new();
     started(&f);
     bind_after_start(&f);
     let task = first_task(&f);
-    harness_report(&f, "runtime_failed");
+    say(&f, LaneStatus::Failed);
     assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::Blocked));
-    harness_report(&f, LANE_CANCELLED_REASON);
-    assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::Interrupted));
-    assert!(link_active(&f));
-    // An older incarnation's cancel is older than what the lane said since.
+
+    let running = r#"{"active":true,"stop_reason":null}"#;
+    let accepted = r#"{"active":true,"stop_reason":"cancelled"}"#;
+    let cancelled = r#"{"active":false,"stop_reason":"cancelled"}"#;
+    let crashed = r#"{"active":false,"stop_reason":"terminal"}"#;
+    intent(&f, "inc-1", running);
+    assert_eq!(sync(&f, &task), (Some(PlanTaskStatus::Blocked), false));
+    intent(&f, "inc-1", accepted);
+    assert_eq!(
+        sync(&f, &task),
+        (Some(PlanTaskStatus::Blocked), false),
+        "a cancel that was only accepted changes nothing"
+    );
+    intent(&f, "inc-1", crashed);
+    assert_eq!(sync(&f, &task), (Some(PlanTaskStatus::Blocked), false));
+    intent(&f, "inc-1", cancelled);
+    assert_eq!(sync(&f, &task), (Some(PlanTaskStatus::Interrupted), true));
+    assert!(link_active(&f), "a cancel does not end the tracking");
+    assert_eq!(sync(&f, &task), (Some(PlanTaskStatus::Interrupted), false));
+
+    // The same root run resumed: a new execution writes a new intent. The cancel of the old
+    // one does not count any more, and the lane's current facts say what the leaf is.
+    intent(&f, "inc-2", running);
+    assert_eq!(sync(&f, &task), (Some(PlanTaskStatus::Blocked), true));
     say(&f, LaneStatus::Working);
     assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::InProgress));
-    // And a cancel of a brief the lead has replaced is not current.
-    harness_report(&f, LANE_CANCELLED_REASON);
-    let mut brief = lane_record(&f).brief;
-    brief.objective = "something else now".into();
-    f.h().revise_lane_brief("lane-1", 1, brief, 50).unwrap();
-    assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::InProgress));
+    // A late write of the old execution's final state is not the new one's.
+    intent(&f, "inc-2", running);
+    assert_eq!(sync(&f, &task), (Some(PlanTaskStatus::InProgress), false));
 }
 
 #[test]
@@ -779,5 +766,301 @@ fn a_close_of_a_lane_that_never_started_completes_or_interrupts_the_leaf() {
         let task = bind(&f);
         f.h().close_lane(human_close(&f, kind)).unwrap();
         assert_eq!(sync(&f, &task).0, Some(expected), "{kind:?}");
+    }
+}
+
+fn new_lane(n: u32, policy: LanePolicy) -> NewLane {
+    NewLane {
+        lane_id: format!("lane-{n}"),
+        thread_id: format!("thread-{n}"),
+        origin_thread_id: OWNER.into(),
+        origin_run_id: "lead-root".into(),
+        creation_key: format!("open-{n}"),
+        brief: LaneBrief {
+            verification_requirements: Default::default(),
+            objective: "implement".into(),
+            inputs: vec![],
+            deliverables: vec![],
+            acceptance_criteria: vec!["verified".into()],
+            constraints: vec![],
+            workspace: Default::default(),
+            report_policy: policy,
+        },
+        start_seed: "seed".into(),
+        project_id: None,
+        project_root: None,
+        title: None,
+        at_ns: 1,
+    }
+}
+
+fn link_request(task_id: Option<&str>) -> storage::conversation_plan::LaneLinkRequest {
+    storage::conversation_plan::LaneLinkRequest {
+        task_id: task_id.map(str::to_owned),
+        title: "the lane".into(),
+        fallback_title: "lane lane-1".into(),
+        parent_run_id: Some("lead-root".into()),
+    }
+}
+
+fn plan_events(f: &Fixture) -> u64 {
+    f.count("conversation_plan_history")
+}
+
+fn fill_plan(f: &Fixture) {
+    let operations = (0..storage::conversation_plan::PLAN_MAX_NODES)
+        .map(|n| PlanOperation::Add {
+            client_ref: format!("n{n}"),
+            parent: None,
+            position: None,
+            title: format!("task {n}"),
+            description: None,
+            weight: None,
+            status: None,
+        })
+        .collect::<Vec<_>>();
+    for chunk in operations.chunks(storage::conversation_plan::PLAN_MAX_OPERATIONS) {
+        let current = revision(f);
+        f.h()
+            .update_conversation_plan(PlanUpdate {
+                thread_id: OWNER.into(),
+                expected_revision: current,
+                source_run_id: None,
+                operations: chunk.to_vec(),
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_lane_and_its_leaf_are_created_in_one_transaction_and_a_retry_changes_nothing() {
+    let f = Fixture::new();
+    lead_thread(&f);
+    let linked = f
+        .h()
+        .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+        .unwrap();
+    assert!(linked.creation.created && linked.link_error.is_none());
+    let applied = linked.applied.unwrap();
+    assert!(applied.changed);
+    let Some(PlanLinkOutcome::Bound {
+        task_id, created, ..
+    }) = applied.link
+    else {
+        panic!("a new lane gets a new leaf");
+    };
+    assert!(created);
+    assert_eq!(leaf(&f, &task_id), Some(PlanTaskStatus::Pending));
+    assert!(link_active(&f));
+    assert_eq!((revision(&f), plan_events(&f)), (1, 1));
+
+    let again = f
+        .h()
+        .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+        .unwrap();
+    assert!(!again.creation.created);
+    assert!(matches!(
+        again.applied.unwrap().link,
+        Some(PlanLinkOutcome::AlreadyBound { .. })
+    ));
+    assert_eq!((revision(&f), plan_events(&f), f.count("lanes")), (1, 1, 1));
+}
+
+#[test]
+fn a_named_leaf_that_cannot_be_taken_leaves_no_lane_and_no_plan_change() {
+    let f = Fixture::new();
+    lead_thread(&f);
+    for bad in ["no-such-task", "other-plan:t1"] {
+        let error = f
+            .h()
+            .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(Some(bad)))
+            .unwrap_err();
+        assert!(
+            matches!(error, StorageError::ConversationPlan(_)),
+            "{error:?}"
+        );
+        assert_eq!(f.count("lanes"), 0, "{bad}");
+        assert_eq!(f.count("threads WHERE thread_id = 'thread-1'"), 0, "{bad}");
+        assert_eq!((revision(&f), f.count("conversation_plan_links")), (0, 0));
+    }
+    // A taken leaf: another source already follows it.
+    let mut owned = new_lane(2, LanePolicy::Attached);
+    owned.creation_key = "first".into();
+    let first = f
+        .h()
+        .create_lane_with_plan_link(owned, link_request(None))
+        .unwrap();
+    let Some(PlanLinkOutcome::Bound { task_id, .. }) = first.applied.unwrap().link else {
+        panic!("bound");
+    };
+    let before = (revision(&f), plan_events(&f), f.count("lanes"));
+    let error = f
+        .h()
+        .create_lane_with_plan_link(
+            new_lane(3, LanePolicy::Attached),
+            link_request(Some(&task_id)),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StorageError::ConversationPlan(_)));
+    assert_eq!((revision(&f), plan_events(&f), f.count("lanes")), before);
+    // A detached lane has no lead to follow it.
+    let error = f
+        .h()
+        .create_lane_with_plan_link(
+            new_lane(4, LanePolicy::Detached),
+            link_request(Some(&task_id)),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StorageError::ConversationPlan(_)));
+    assert_eq!(f.count("lanes"), before.2);
+}
+
+#[test]
+fn a_leaf_that_cannot_be_made_does_not_stop_the_lane_and_a_detached_lane_gets_none() {
+    let f = Fixture::new();
+    lead_thread(&f);
+    fill_plan(&f);
+    let before = (revision(&f), plan_events(&f));
+    let linked = f
+        .h()
+        .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+        .unwrap();
+    assert!(linked.creation.created);
+    assert!(matches!(
+        linked.link_error,
+        Some(StorageError::ConversationPlan(_))
+    ));
+    assert!(linked.applied.is_none());
+    assert_eq!(f.count("lanes"), 1);
+    assert_eq!((revision(&f), plan_events(&f)), before);
+    assert!(!link_active(&f));
+
+    let detached = f
+        .h()
+        .create_lane_with_plan_link(new_lane(2, LanePolicy::Detached), link_request(None))
+        .unwrap();
+    assert!(
+        detached.creation.created && detached.applied.is_none() && detached.link_error.is_none()
+    );
+    assert_eq!((revision(&f), plan_events(&f)), before);
+}
+
+#[test]
+fn a_retry_never_brings_back_a_link_the_model_released_or_a_detach_ended() {
+    let f = Fixture::new();
+    lead_thread(&f);
+    let linked = f
+        .h()
+        .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+        .unwrap();
+    let Some(PlanLinkOutcome::Bound { task_id, .. }) = linked.applied.unwrap().link else {
+        panic!("bound");
+    };
+    let current = revision(&f);
+    f.h()
+        .update_conversation_plan(PlanUpdate {
+            thread_id: OWNER.into(),
+            expected_revision: current,
+            source_run_id: None,
+            operations: vec![set(&task_id, PlanTaskStatus::Completed)],
+        })
+        .unwrap();
+    assert!(!link_active(&f));
+    let settled = (revision(&f), plan_events(&f));
+    let again = f
+        .h()
+        .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+        .unwrap();
+    assert!(!again.creation.created);
+    assert_eq!(again.applied.unwrap().link, Some(PlanLinkOutcome::Released));
+    assert_eq!((revision(&f), plan_events(&f)), settled);
+
+    // A lane that was never followed (the plan was full) and then detached is not followed by
+    // a retry either.
+    let g = Fixture::new();
+    lead_thread(&g);
+    fill_plan(&g);
+    let _ = g
+        .h()
+        .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+        .unwrap();
+    g.h()
+        .update_conversation_plan(PlanUpdate {
+            thread_id: OWNER.into(),
+            expected_revision: revision(&g),
+            source_run_id: None,
+            operations: vec![PlanOperation::Remove {
+                task: TaskRef::Id(first_task(&g)),
+            }],
+        })
+        .unwrap();
+    manage(&g, 1, LaneManagementAction::Detach);
+    let settled = (revision(&g), plan_events(&g));
+    let again = g
+        .h()
+        .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+        .unwrap();
+    assert!(!again.creation.created && again.applied.is_none() && again.link_error.is_none());
+    assert_eq!((revision(&g), plan_events(&g)), settled);
+}
+
+#[test]
+fn a_stop_before_the_commit_leaves_no_lane_and_no_leaf_and_a_stop_after_it_leaves_both() {
+    use storage::plan_write_gate::{PlanWriteGate, PlanWritePoint, PlanWriteResolution};
+    for point in [PlanWritePoint::BeforeCommit, PlanWritePoint::AfterCommit] {
+        let f = Fixture::new();
+        lead_thread(&f);
+        let gate = PlanWriteGate::new();
+        let handle = f.h();
+        handle.install_plan_write_gate(gate.clone()).unwrap();
+        gate.arm(point);
+        let writer = {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                handle.create_lane_with_plan_link(
+                    new_lane(1, LanePolicy::Attached),
+                    link_request(None),
+                )
+            })
+        };
+        assert_eq!(gate.wait_reached(), point);
+        let whole = (1, 1, 1, 1);
+        let seen = (
+            f.count("lanes"),
+            f.count("threads WHERE thread_id = 'thread-1'"),
+            f.count("conversation_plan_links"),
+            plan_events(&f),
+        );
+        if point == PlanWritePoint::BeforeCommit {
+            assert_eq!(seen, (0, 0, 0, 0), "nothing is visible before the commit");
+        } else {
+            assert_eq!(seen, whole, "everything is there once committed");
+        }
+        gate.resolve(PlanWriteResolution::Stop);
+        assert!(writer.join().unwrap().is_err());
+
+        // No turn, no resend of anything but the same call: it finds or makes the one lane
+        // and the one leaf.
+        let again = f
+            .h()
+            .create_lane_with_plan_link(new_lane(1, LanePolicy::Attached), link_request(None))
+            .unwrap();
+        assert_eq!(
+            again.creation.created,
+            point == PlanWritePoint::BeforeCommit
+        );
+        assert!(matches!(
+            again.applied.unwrap().link,
+            Some(PlanLinkOutcome::Bound { .. } | PlanLinkOutcome::AlreadyBound { .. })
+        ));
+        assert_eq!(
+            (
+                f.count("lanes"),
+                f.count("conversation_plan_links"),
+                plan_events(&f),
+                revision(&f)
+            ),
+            (1, 1, 1, 1)
+        );
     }
 }

@@ -1686,11 +1686,16 @@ impl AgentRuntime {
     }
     /// Harness failures use one stable episode per execution/recovery attempt,
     /// independent from the number or wording of model-authored reports.
+    /// `follow_plan` is whether the lead's plan leaf is
+    /// to follow the report now. A root that ended by cancellation sets it off, because the
+    /// terminal retirement that follows is what shows the cancel, and the leaf should not pass
+    /// through the failure on the way.
     pub(crate) fn record_lane_harness_failure(
         &self,
         run: RunId,
         episode: &str,
         reason: &str,
+        follow_plan: bool,
     ) -> Result<(), LaneError> {
         let Some(store) = self.shared.run_store.get() else {
             return Ok(());
@@ -1725,12 +1730,7 @@ impl AgentRuntime {
             lane.management_revision,
             event_bus::LaneReportInput {
                 status: LaneStatus::Failed,
-                summary: if reason == storage::conversation_plan::LANE_CANCELLED_REASON {
-                    "The lane's root run was cancelled."
-                } else {
-                    "Runtime execution or recovery failed; inspect the run diagnostic."
-                }
-                .into(),
+                summary: "Runtime execution or recovery failed; inspect the run diagnostic.".into(),
                 artifact_refs: Vec::new(),
                 artifact_revision: None,
                 failure_episode: Some(format!("harness:{run}:{}:{episode}", lane.generation)),
@@ -1741,7 +1741,9 @@ impl AgentRuntime {
             },
             crate::run_store::review_time_ns(),
         )?;
-        self.record_lane_report_progress(&appended.report)?;
+        if follow_plan {
+            self.record_lane_report_progress(&appended.report)?;
+        }
         self.shared.bus.emit(event_bus::Event::new(
             appended
                 .lane
