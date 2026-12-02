@@ -171,9 +171,13 @@ impl Evals {
 impl Screen {
     /// Settles the window and answers what the evaluation feature asks until it asks no more.
     fn serve_evals(&mut self, core: &mut Evals) {
+        self.serve_evals_of(core, &KIDS);
+    }
+
+    fn serve_evals_of(&mut self, core: &mut Evals, kids: &[(&str, &str)]) {
         for _ in 0..16 {
             let mut answered = false;
-            for action in self.list_kids(&KIDS) {
+            for action in self.list_kids(kids) {
                 let Action::Feature(FeatureAction {
                     feature: FeatureId::Evaluation,
                     tag,
@@ -358,4 +362,46 @@ fn wide_the_evaluation_is_a_chip_of_the_row() {
         .click();
     screen.serve_evals(&mut core);
     assert_eq!(core.reports(), ["g-1/m-1"]);
+}
+
+// Given: a thread with a running subagent and no finished one, whose evaluations were read
+//        only in part (one group could not be read) and none of the thread's was found
+// When: the dropdown is opened, the core is mended and Check evaluations again is pressed
+// Then: the band is there all the same, says what was checked and what was not confirmed
+//       (never that none exists), and after the second reading the evaluation is offered
+#[test]
+fn with_no_finished_run_and_no_match_the_band_still_says_what_was_checked_and_reads_again() {
+    const RUNNING_ONLY: [(&str, &str); 1] = [("run-1-a", "running")];
+    let mut screen = bare_window(vec2(1440.0, 900.0), 256, &RUNNING_ONLY);
+    let mut core = Evals {
+        groups: vec![
+            ("g-1", vec![("m-1", "thr-9")]),
+            ("g-2", vec![("m-1", "thr-1")]),
+        ],
+        unreadable: vec!["g-2"],
+        ..Evals::default()
+    };
+    screen.serve_evals_of(&mut core, &RUNNING_ONLY);
+    assert_eq!(core.lists(), 1);
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Finished subagents")
+            .is_none()
+    );
+    screen.harness.get_by_label("Evaluations: 0").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label(
+        "Checked 1 group. Not confirmed: 1 group failed to load. Others of this thread may exist.",
+    );
+    assert!(screen.harness.query_by_label_contains("None of").is_none());
+
+    core.unreadable.clear();
+    screen
+        .harness
+        .get_by_label("Check evaluations again")
+        .click();
+    screen.serve_evals_of(&mut core, &RUNNING_ONLY);
+    assert_eq!(core.lists(), 2);
+    screen.harness.get_by_label("Evaluations: 1");
 }

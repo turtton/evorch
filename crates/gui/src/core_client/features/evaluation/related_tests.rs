@@ -563,3 +563,42 @@ fn the_band_and_the_screen_read_apart() {
     assert!(feature.selected.is_none() && feature.member.is_none());
     assert!(feature.related().reading());
 }
+
+// Given: a list and then a group read, each of which the core's event said had settled before
+//        the answer that carries its data arrived
+// When: that first answer with data is taken, the pass runs, and the same answer comes again
+// Then: it is applied once: the list is not asked again nor its groups queued twice, and the
+//       group's answer is not counted as one that failed
+#[test]
+fn an_answer_after_its_event_is_applied_once() {
+    let mut rig = Rig::new();
+    let first = rig.observe("t1");
+    let list_id = list_of(&first[0]).operation_id.clone();
+    rig.feature.event(&UiEvent::Evaluation(
+        EvaluationEvent::EvaluationOperationChanged {
+            view: view(&list_id, OperationState::Ready),
+        },
+    ));
+    rig.reply(first[0].tag, list_answer(&list_id, vec![present("g-a")]));
+    rig.reply(first[0].tag, list_answer(&list_id, vec![present("g-a")]));
+    let asked = rig.pass();
+    assert_eq!(asked.len(), 1, "the group alone is asked for: {asked:?}");
+    let group_id = group_of(&asked[0]).operation_id.clone();
+    assert_eq!(group_of(&asked[0]).group.as_str(), "g-a");
+
+    rig.feature.event(&UiEvent::Evaluation(
+        EvaluationEvent::EvaluationOperationChanged {
+            view: view(&group_id, OperationState::Ready),
+        },
+    ));
+    let answer = || group_with(&group_id, "g-a", &[("m-1", "t1")], 0);
+    rig.reply(asked[0].tag, answer());
+    rig.reply(asked[0].tag, answer());
+    assert!(rig.pass().is_empty(), "nothing is asked again");
+
+    let related = rig.feature.related();
+    assert_eq!(related.found().len(), 1);
+    assert!(!related.reading());
+    assert_eq!(related.summary(), "checked 1 group(s)");
+    assert!(!related.note().contains("Not confirmed"));
+}

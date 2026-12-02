@@ -404,11 +404,15 @@ impl EvaluationFeature {
         match (read, reply) {
             (Pending::List { generation }, EvaluationReply::List(outcome)) => {
                 let related = &mut self.related;
+                if related.list_read.is_applied(generation) {
+                    return;
+                }
                 if let Some(list) =
                     related
                         .list_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
+                    related.list_read.take_ask_again();
                     let items = list.groups.items;
                     related.looked.older_groups = list.omitted > 0
                         || list.scan_truncated
@@ -427,11 +431,15 @@ impl EvaluationFeature {
             }
             (Pending::Group { generation }, EvaluationReply::Group(outcome)) => {
                 let related = &mut self.related;
+                if related.group_read.is_applied(generation) {
+                    return;
+                }
                 if let Some(detail) =
                     related
                         .group_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
+                    related.group_read.take_ask_again();
                     related.take_group(detail);
                 } else if matches!(related.group_read.phase(), Phase::Failed(_)) {
                     related.group_failed();
@@ -439,11 +447,15 @@ impl EvaluationFeature {
             }
             (Pending::Report { generation }, EvaluationReply::Report(outcome)) => {
                 let related = &mut self.related;
+                if related.report_read.is_applied(generation) {
+                    return;
+                }
                 if let Some(report) =
                     related
                         .report_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
+                    related.report_read.take_ask_again();
                     related.report = Some(report);
                 }
             }

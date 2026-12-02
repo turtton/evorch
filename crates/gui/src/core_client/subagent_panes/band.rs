@@ -136,6 +136,10 @@ impl Band<'_> {
         let runs = self.candidates.len();
         let evals = self.eval_count();
         match (runs, evals) {
+            (0, 0) => match self.evals.as_ref().map_or("", |evals| evals.summary) {
+                "" => "Evaluations (0)".to_owned(),
+                summary => format!("Evaluations (0) · {summary}"),
+            },
             (0, evals) => format!("Evaluations ({evals})"),
             (runs, 0) => format!("Finished subagents ({runs})"),
             (runs, evals) => format!("Finished subagents ({runs}) · Evaluations ({evals})"),
@@ -157,7 +161,8 @@ impl Band<'_> {
                 }
             ));
         }
-        if self.eval_count() > 0 {
+        // With no run to name, the evaluations are the whole band, whatever their count.
+        if self.eval_count() > 0 || (self.candidates.is_empty() && self.evals.is_some()) {
             parts.push(format!("Evaluations: {}", self.eval_count()));
         }
         parts.join("; ")
@@ -327,27 +332,7 @@ mod tests {
     /// The band drawn in a ui exactly `width` wide, in a window a little wider. Returns the
     /// harness and the room the band took.
     fn drawn(width: f32) -> (Harness<'static>, Rect) {
-        drawn_with(width, false)
-    }
-
-    fn evals() -> Vec<EvalCandidate> {
-        [("g-1", "m-1"), ("g-2", "m-1")]
-            .into_iter()
-            .map(|(group, member)| {
-                EvalCandidate::new(
-                    EvalKey {
-                        group: workbench_protocol::ids::EvaluationGroupId::new(group).unwrap(),
-                        member: workbench_protocol::ids::EvaluationMemberId::new(member).unwrap(),
-                    },
-                    workbench_protocol::namespaces::evaluation::EvaluationMemberPhase::Finished,
-                )
-            })
-            .collect()
-    }
-
-    fn drawn_with(width: f32, with_evals: bool) -> (Harness<'static>, Rect) {
         let candidates = candidates();
-        let evals = evals();
         let took = Rc::new(Cell::new(Rect::NOTHING));
         let inner = Rc::clone(&took);
         let mut harness = Harness::builder()
@@ -360,12 +345,7 @@ mod tests {
                             candidates: &candidates,
                             open: None,
                             unread: PaneAttention::Error,
-                            evals: with_evals.then_some(EvalSection {
-                                candidates: &evals,
-                                open: None,
-                                summary: "checked 2 groups",
-                                note: "Checked 2 groups.",
-                            }),
+                            evals: None,
                         },
                     );
                 });
@@ -373,48 +353,6 @@ mod tests {
             });
         harness.run();
         (harness, took.get())
-    }
-
-    // Given: a band of finished runs and two evaluation members of the thread
-    // When: it is drawn 300, 760 and 800 points wide
-    // Then: up to 760, inclusive, one dropdown names both counts; at 800 a row of chips offers
-    //       the same two evaluations under their accessible names, with how far the reading
-    //       came and a button to read again; neither takes more width than it has
-    #[test]
-    fn the_evaluations_join_the_runs_in_the_dropdown_and_in_the_row() {
-        for (width, dropdown) in [(300.0, true), (760.0, true), (800.0, false)] {
-            let (harness, took) = drawn_with(width, true);
-            assert!(
-                took.width() <= width + 0.5,
-                "{width}: the band took {took:?}"
-            );
-            let combo = harness
-                .query_all_by_label("Finished subagents: 3, 2 unread; Evaluations: 2")
-                .count();
-            assert_eq!(combo == 1, dropdown, "{width}");
-            let chips = evals()
-                .iter()
-                .filter(|item| harness.query_by_label(&item.accessible_name()).is_some())
-                .count();
-            assert_eq!(chips == 2, !dropdown, "{width}: {chips} chips");
-            assert_eq!(
-                harness.query_by_label("checked 2 groups").is_some(),
-                !dropdown,
-                "{width}"
-            );
-        }
-    }
-
-    // Given: the band with no evaluation section (the evaluation feature is not there)
-    // When: it is drawn narrow and wide
-    // Then: nothing of evaluations shows and the dropdown's name is the runs' alone
-    #[test]
-    fn without_the_evaluation_feature_the_band_is_the_runs_alone() {
-        let (narrow, _) = drawn(300.0);
-        assert!(narrow.query_by_label_contains("Evaluations").is_none());
-        let (wide, _) = drawn(800.0);
-        assert!(wide.query_by_label_contains("Evaluations").is_none());
-        assert!(wide.query_by_label("Check again").is_none());
     }
 
     // Given: a band whose candidates ended three ways, two of them unread

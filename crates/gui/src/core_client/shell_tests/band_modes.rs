@@ -373,7 +373,7 @@ fn a_pane_scrolled_out_of_view_does_not_hold_the_watch() {
 //       and no tab is added
 #[test]
 fn each_pane_shows_the_jobs_of_its_own_run_whatever_the_handle() {
-    let mut screen = open(vec2(1440.0, 900.0), &RUNNING);
+    let mut screen = open(vec2(1440.0, 1000.0), &RUNNING);
     let a1 = job("run-1-a", "job-a1", "job-1", 1);
     let a2 = job("run-1-a", "job-a2", "job-2", 3);
     let b1 = job("run-1-b", "job-b1", "job-1", 2);

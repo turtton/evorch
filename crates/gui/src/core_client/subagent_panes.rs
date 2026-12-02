@@ -185,6 +185,8 @@ impl SubagentPanes {
 }
 
 #[cfg(test)]
+mod band_eval_tests;
+#[cfg(test)]
 mod mode_tests;
 #[cfg(test)]
 mod tests;

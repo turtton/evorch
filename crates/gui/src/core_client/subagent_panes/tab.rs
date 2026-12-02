@@ -91,7 +91,9 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
     let evals = evals(viewer);
     let running = viewer.subagents.running().len();
     let below = Below {
-        band: !candidates.is_empty() || evals.as_ref().is_some_and(|e| !e.candidates.is_empty()),
+        // The band is also there with no candidate at all while the evaluations can be read:
+        // what the reading confirmed, and the button to read again, are in it.
+        band: !candidates.is_empty() || evals.is_some(),
         open: viewer.subagents.is_open(),
         running: running > 0,
     };
