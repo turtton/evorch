@@ -600,6 +600,15 @@ fn candidates(
         .collect();
     let profile_names = model.profile_names.clone();
     let fresh = model.new_candidate(key);
+    // The model a candidate runs: its override, else its profile's default.
+    let defaults: std::collections::BTreeMap<String, String> = model
+        .providers
+        .iter()
+        .map(|(name, provider)| (name.clone(), provider.default_model.clone()))
+        .collect();
+    let resolved = |profile: &str, model: &Option<String>| {
+        model.clone().or_else(|| defaults.get(profile).cloned())
+    };
     let mut refit = None;
     let mut movement = None;
     let mut removal = None;
@@ -653,7 +662,11 @@ fn candidates(
                             }
                         });
                     named_combo(&combo.response, &format!("{name} model override"));
-                    if candidate.model != before {
+                    // Naming the default model, or going back to the default, is the same model:
+                    // only another model the row runs drops its values.
+                    if resolved(&candidate.profile, &candidate.model)
+                        != resolved(&candidate.profile, &before)
+                    {
                         retarget = Some(index);
                     }
                     if candidate.auto {
@@ -1152,5 +1165,33 @@ mod attribute_tests {
         harness.get_by_label("Move candidate 2 up").click();
         harness.run_steps(3);
         assert_eq!(saved(&harness), vec![plain, two, unread]);
+    }
+
+    // Given: a saved row on the profile default (`two`) at Blue, unconfirmed (no list read)
+    // When: its model is set to `two` by name, and then back to the profile default
+    // Then: both are the same model, so Blue is kept and saved each time
+    #[test]
+    fn naming_the_default_model_keeps_an_unconfirmed_value() {
+        let mut harness = screen(
+            vec![RouteCandidateView {
+                daybreak: DaybreakAccess::Blue,
+                ..candidate("codex", None, ModelKind::Chat)
+            }],
+            false,
+        );
+        choose_model(&mut harness, 1, "two");
+        assert_eq!(
+            saved(&harness),
+            vec![(
+                Some("two".to_owned()),
+                ModelSpeed::Standard,
+                DaybreakAccess::Blue
+            )]
+        );
+        choose_model(&mut harness, 1, "(profile default)");
+        assert_eq!(
+            saved(&harness),
+            vec![(None, ModelSpeed::Standard, DaybreakAccess::Blue)]
+        );
     }
 }

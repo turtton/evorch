@@ -34,6 +34,10 @@ pub enum PickerStage {
         /// The selection the step opened with; a value it holds stays choosable even when the
         /// model does not offer it, so going through the options never drops it.
         initial: ModelPreference,
+        /// What was already chosen for this very model (profile and model), if it was: its
+        /// values are applied as they are, even unconfirmed. Values the step opened with that
+        /// came from another model are not, and are judged on Apply like a new choice.
+        saved: Option<Box<ModelPreference>>,
         /// The option row the arrow keys change, as an index into [`OptionChoices::axes`].
         focus: usize,
     },
@@ -142,6 +146,10 @@ impl ModelPickerState {
                 self.stage = PickerStage::Options {
                     draft: model.clone(),
                     initial: model,
+                    saved: current
+                        .filter(|current| same_model(current, &option.preference))
+                        .cloned()
+                        .map(Box::new),
                     focus: 0,
                 };
                 self.refused = false;
@@ -150,30 +158,41 @@ impl ModelPickerState {
         }
     }
 
-    /// Apply or Enter in the options step: the draft is the selection, once each value changed
-    /// in it is still offered by `profiles` (what the picker shows now). A value that is not
-    /// (the model list changed while the picker was open) is put back to what it was, nothing
-    /// is chosen and [`Self::refused`] asks to choose again. A value kept from before (saved,
-    /// perhaps unconfirmed) is not judged: it was not chosen here.
+    /// Apply or Enter in the options step: the draft is the selection, once each of its values
+    /// that was not already chosen for this model is offered by `profiles` (what the picker
+    /// shows now): one picked here, or carried over from another model. A value that is not
+    /// (the model list changed while the picker was open) is put back to what this model had
+    /// (or the default), nothing is chosen and [`Self::refused`] asks to choose again. A value
+    /// already chosen for this model (saved, perhaps unconfirmed) is not judged.
     pub fn apply(&mut self, profiles: &[ProfileSummary]) -> Option<Option<ModelPreference>> {
-        let PickerStage::Options { draft, initial, .. } = &mut self.stage else {
+        let PickerStage::Options {
+            draft,
+            initial,
+            saved,
+            ..
+        } = &mut self.stage
+        else {
             return None;
         };
         let efforts = effort_rows(initial, profiles);
         let options = attribute_options(initial, profiles);
+        let saved = saved.as_deref();
         let mut stale = false;
-        if draft.reasoning_effort != initial.reasoning_effort
+        if saved.map(|saved| &saved.reasoning_effort) != Some(&draft.reasoning_effort)
             && !efforts.contains(&draft.reasoning_effort)
         {
-            draft.reasoning_effort.clone_from(&initial.reasoning_effort);
+            draft.reasoning_effort = saved.and_then(|saved| saved.reasoning_effort.clone());
             stale = true;
         }
-        if draft.speed != initial.speed && !options.speed.offers(draft.speed) {
-            draft.speed = initial.speed;
+        if saved.map(|saved| saved.speed) != Some(draft.speed) && !options.speed.offers(draft.speed)
+        {
+            draft.speed = saved.map(|saved| saved.speed).unwrap_or_default();
             stale = true;
         }
-        if draft.daybreak != initial.daybreak && !options.daybreak.offers(draft.daybreak) {
-            draft.daybreak = initial.daybreak;
+        if saved.map(|saved| saved.daybreak) != Some(draft.daybreak)
+            && !options.daybreak.offers(draft.daybreak)
+        {
+            draft.daybreak = saved.map(|saved| saved.daybreak).unwrap_or_default();
             stale = true;
         }
         self.refused = stale;
@@ -216,6 +235,7 @@ impl ModelPickerState {
             draft,
             initial,
             focus,
+            ..
         } = &mut self.stage
         else {
             return;
@@ -664,6 +684,7 @@ mod tests {
             PickerStage::Options {
                 draft: kept.clone(),
                 initial: kept,
+                saved: None,
                 focus: 0,
             }
         );
@@ -954,6 +975,38 @@ mod tests {
             state.open(Some(&saved), &unread);
             assert_eq!(state.choose_row(&row("two"), Some(&saved), &unread), None);
             assert_eq!(state.apply(&unread), Some(Some(saved)));
+        }
+
+        // Given: `two` at Blue chosen, and `three`, which offers Blue too
+        // When: `three` is picked (its options open with the Blue carried over), its Blue stops
+        //       being offered while the picker is open, and Apply is pressed
+        // Then: nothing is chosen: Blue was chosen for `two`, not for `three`; it is put back to
+        //       Off and Apply then chooses `three` at Off
+        #[test]
+        fn a_value_carried_from_another_model_is_judged_on_apply() {
+            let offered = profiles();
+            let saved = ModelPreference {
+                daybreak: DaybreakAccess::Blue,
+                ..preference("codex", "two")
+            };
+            let mut state = ModelPickerState::default();
+            state.open(Some(&saved), &offered);
+            assert_eq!(
+                state.choose_row(&row("three"), Some(&saved), &offered),
+                None
+            );
+            assert_eq!(state.draft_mut().unwrap().daybreak, DaybreakAccess::Blue);
+            let changed = codex(vec![
+                caps("two", [Supported, Unsupported, Supported, Unsupported]),
+                caps("three", [Supported, Supported, Unsupported, Unsupported]),
+            ]);
+            assert_eq!(state.apply(&changed), None);
+            assert!(state.open && state.refused);
+            assert_eq!(state.draft_mut().unwrap().daybreak, DaybreakAccess::Off);
+            assert_eq!(
+                state.apply(&changed),
+                Some(Some(preference("codex", "three")))
+            );
         }
     }
 }

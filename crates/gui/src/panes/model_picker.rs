@@ -394,6 +394,7 @@ fn options_step(
         draft,
         initial,
         focus,
+        ..
     } = &mut state.stage
     else {
         return None;
