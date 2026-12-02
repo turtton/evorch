@@ -450,11 +450,17 @@ async fn a_window_process() {
         thread: ThreadId::new(support::THREAD).unwrap(),
     };
     let config = PathBuf::from(var("EVORCH_E2E_CONFIG"));
+    // With no preview configured every card is Unavailable at once (nothing is started).
+    let preview = if std::env::var_os("EVORCH_E2E_NO_PREVIEW").is_some() {
+        Preview::None
+    } else {
+        Preview::Product(config)
+    };
     let mut window = open_window_with(
         connect,
         egui::vec2(1100.0, 1500.0),
         None::<NoRenderer>,
-        Preview::Product(config),
+        preview,
     );
     match mode.as_str() {
         // Both entries, one after the other, each with everything a user does.
@@ -1216,14 +1222,10 @@ async fn a_card_shows_its_page_before_open_and_open_then_runs_it() {
     assert_eq!(env.run_tabs(), 0);
 }
 
-// Given: a conversation whose card presents a page, in a window whose renderer cannot be started
-//        (the failure comes before any page is loaded, so it does not depend on timing)
-// When: the card is in view
-// Then: the window reports why the card was given up, instead of waiting for a picture
-//       that will never come
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
-async fn a_card_that_is_given_up_says_why_instead_of_waiting_for_a_picture() {
+/// Starts a card window with `more` in its environment, whose card the window gives up, and
+/// returns the reason the window says (the card's state, then what it means), after the window
+/// has ended.
+async fn reason_a_card_is_given_up(tap_name: &str, more: &[(&str, &str)]) -> String {
     support::use_real_helper();
     let (port, _hits) = loopback_listener();
     let page = support::interactive_page(port);
@@ -1233,28 +1235,56 @@ async fn a_card_that_is_given_up_says_why_instead_of_waiting_for_a_picture() {
         &[(support::ASSET, support::asset_png())],
     )
     .await;
-    let tap = support::tap(&env, "card-gone");
+    let tap = support::tap(&env, tap_name);
     let dir = tempfile::tempdir().unwrap();
-    let copy = support::gui_copy(dir.path(), "no-helper", true);
+    let copy = support::gui_copy(dir.path(), "bound", true);
 
     let artifact = serde_json::to_string(&env.artifacts[0].0).unwrap();
-    let mut window = GuiProcess::start(
-        &env,
-        &tap,
-        &copy,
-        "card",
-        &dir.path().join("cfg"),
-        &[
-            ("EVORCH_E2E_CARD_ARTIFACT", &artifact),
-            ("EVORCH_RENDERER_EXEC", "/nonexistent/evorch-renderer"),
-        ],
-    );
+    let mut vars = vec![("EVORCH_E2E_CARD_ARTIFACT", artifact.as_str())];
+    vars.extend_from_slice(more);
+    let mut window = GuiProcess::start(&env, &tap, &copy, "card", &dir.path().join("cfg"), &vars);
     let reason = window
         .card_picture()
         .await
-        .expect_err("a window without a renderer makes no card picture");
-    assert!(reason.starts_with("Failed: "), "{reason:?}");
+        .expect_err("the card is given up, it makes no picture");
     window.until_line("done").await;
     window.finish().await;
     tap.settled().await;
+    reason
+}
+
+/// The reason is the card's state, a colon, and a text that says something.
+fn assert_reason(reason: &str, state: &str) {
+    let text = reason
+        .strip_prefix(state)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or_else(|| panic!("{reason:?} does not start with {state:?}: "));
+    assert!(!text.trim().is_empty(), "{reason:?} says nothing");
+}
+
+// Given: a conversation whose card presents a page, in a window whose renderer cannot be started
+//        (the failure comes before any page is loaded, so it does not depend on timing)
+// When: the card is in view
+// Then: the window reports that the card Failed, with a reason, instead of waiting for a picture
+//       that will never come
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
+async fn a_card_that_failed_says_why_instead_of_waiting_for_a_picture() {
+    let reason = reason_a_card_is_given_up(
+        "card-failed",
+        &[("EVORCH_RENDERER_EXEC", "/nonexistent/evorch-renderer")],
+    )
+    .await;
+    assert_reason(&reason, "Failed");
+}
+
+// Given: a conversation whose card presents a page, in a window with no preview configured
+// When: the card is in view
+// Then: the window reports that the card is Unavailable, with a reason, at once
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
+async fn a_card_that_is_unavailable_says_why_instead_of_waiting_for_a_picture() {
+    let reason =
+        reason_a_card_is_given_up("card-unavailable", &[("EVORCH_E2E_NO_PREVIEW", "1")]).await;
+    assert_reason(&reason, "Unavailable");
 }

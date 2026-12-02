@@ -759,7 +759,8 @@ impl Window {
             CardView::NotTaken | CardView::Making => CardOutcome::Waiting,
             CardView::Picture(_) => CardOutcome::Picture,
             CardView::Failed => CardOutcome::Gone(
-                "Failed: the page was read but its picture could not be made".to_owned(),
+                "Failed: the card's picture could not be made (the window's log says why)"
+                    .to_owned(),
             ),
             CardView::Unavailable => CardOutcome::Gone(
                 "Unavailable: no picture can be made here (no renderer, or the renderer was lost)"
