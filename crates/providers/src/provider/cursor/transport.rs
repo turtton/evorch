@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 mod arguments;
+mod diagnostics;
 mod handlers;
 
 type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
@@ -76,6 +77,7 @@ struct Run {
     seen_execs: HashSet<u64>,
     tool_ids: HashSet<String>,
     mcp_arguments: arguments::McpArguments,
+    diagnostics: diagnostics::ToolObservation,
     observer: AttemptObserver,
     emitter: UsageEmitter,
 }
@@ -83,11 +85,14 @@ pub(super) async fn start(
     http: reqwest::Client,
     config: CursorConfig,
     profile: Option<String>,
-    token: String,
+    credentials: super::CursorTokenBundle,
     request: ChatRequest,
     mut conversation: tokio::sync::OwnedMutexGuard<Conversation>,
     route: super::models::ModelRoute,
 ) -> Result<DeltaStream, ProviderError> {
+    let diagnostics =
+        diagnostics::ToolObservation::new(config.event_bus.clone(), &request, &credentials);
+    let token = credentials.access_token;
     let body = history::build_run(&request, &mut conversation, &route)?;
     let mut observer = AttemptObserver::new(
         config.event_bus.clone(),
@@ -162,6 +167,7 @@ pub(super) async fn start(
         seen_execs: HashSet::new(),
         tool_ids: HashSet::new(),
         mcp_arguments: arguments::McpArguments::default(),
+        diagnostics,
         observer,
         emitter,
     };
@@ -215,6 +221,7 @@ impl Run {
                         continue;
                     }
                 }
+                self.diagnostics.finish(&self.content);
                 self.completed = true;
                 let finish_reason = if self.tool_ids.is_empty() {
                     FinishReason::Stop
@@ -336,7 +343,11 @@ impl Run {
                         });
                     }
                 }
-                2 | 3 | 7 => self.mcp_arguments.observe(field.number, field.data)?,
+                2 | 3 | 7 => {
+                    self.mcp_arguments.observe(field.number, field.data)?;
+                    self.diagnostics.interaction(field.number, field.data);
+                }
+                15 => self.diagnostics.interaction(field.number, field.data),
                 8 => {
                     self.usage.output_tokens = self
                         .usage

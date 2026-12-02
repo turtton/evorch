@@ -266,7 +266,7 @@ impl ProviderClient for CursorClient {
             self.http.clone(),
             self.config.clone(),
             self.profile.clone(),
-            token.access_token,
+            token,
             request.clone(),
             state,
             route,

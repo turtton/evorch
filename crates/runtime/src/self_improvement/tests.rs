@@ -101,6 +101,7 @@ fn all_real_diagnostic_codes_and_unknown_are_pinned() {
         ("BudgetExhausted", TransientOrExternal),
         ("ProviderUnavailable", TransientOrExternal),
         ("ProviderModelRoute", TransientOrExternal),
+        ("CursorToolObservation", TransientOrExternal),
         ("ProviderCatalogFetch", TransientOrExternal),
         ("ProviderUsageMissing", TransientOrExternal),
         ("CacheRegression", TransientOrExternal),
@@ -229,6 +230,7 @@ fn collector_persists_attaches_deduplicates_and_ignores() {
         "ProviderUnavailable",
         "BudgetWarning",
         "BudgetExhausted",
+        "CursorToolObservation",
         "tool_result",
         "unknown",
     ] {
