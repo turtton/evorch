@@ -205,7 +205,12 @@ pub(crate) fn save_openai_compatible_provider_edit_inner(
     profile.insert("default_model", value(input.default_model.as_str()));
     insert_profile(&mut doc, &input.name, original_name, profile, quota)?;
     remove_original_profile(&mut doc, original_name, &input.name);
-    write_document_in_scope(path, &doc, scope)
+    write_provider_edit(
+        path,
+        &doc,
+        scope,
+        original_name.filter(|original| *original != input.name),
+    )
 }
 
 pub(crate) fn model_values(input: &[ModelEntryConfig]) -> Result<Array, ConfigError> {
@@ -338,6 +343,32 @@ pub(crate) fn remove_original_profile(
         && let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut)
     {
         providers.remove(original);
+    }
+    // The idle-compaction override is keyed by profile name: it follows the rename, or a
+    // later profile of the old name would inherit it.
+    if let Some(original) = original_name.filter(|original| *original != name)
+        && let Some(overrides) = idle_providers_mut(doc)
+        && let Some(moved) = overrides.remove(original)
+    {
+        overrides.insert(name, moved);
+    }
+}
+
+/// `[compaction.idle.providers]`, when the document has it as a table.
+pub(crate) fn idle_providers_mut(doc: &mut DocumentMut) -> Option<&mut dyn toml_edit::TableLike> {
+    doc.get_mut("compaction")?
+        .as_table_like_mut()?
+        .get_mut("idle")?
+        .as_table_like_mut()?
+        .get_mut("providers")?
+        .as_table_like_mut()
+}
+
+/// Drops the idle-compaction override of a deleted profile, so a profile later created
+/// under the same name does not get it back.
+pub(crate) fn remove_idle_override(doc: &mut DocumentMut, name: &str) {
+    if let Some(overrides) = idle_providers_mut(doc) {
+        overrides.remove(name);
     }
 }
 
@@ -500,6 +531,32 @@ pub(crate) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), Confi
 }
 
 /// Check the final document in its effective configuration before opening any file.
+/// Writes a document from which provider `removed` was renamed or deleted, unless the
+/// effective configuration still holds an idle-compaction override for it. This layer's
+/// override was moved or dropped already; one that another layer (a drop-in, say) defines
+/// would silently attach to whichever profile takes the name next, so it is refused, naming
+/// the key to remove.
+pub(crate) fn write_provider_edit(
+    path: &Path,
+    doc: &DocumentMut,
+    scope: SaveScope<'_>,
+    removed: Option<&str>,
+) -> Result<(), ConfigError> {
+    let checked = checked_text_for_save(path, doc, scope)?;
+    if let Some(removed) = removed {
+        let config = checked.config();
+        if !config.providers.contains_key(removed)
+            && config.compaction.idle.providers.contains_key(removed)
+        {
+            return Err(invalid_field(
+                &format!("compaction.idle.providers.{removed}"),
+                "another configuration layer still holds this idle-compaction override; remove it there before removing or renaming the provider",
+            ));
+        }
+    }
+    checked.write()
+}
+
 pub(crate) fn write_document_in_scope(
     path: &Path,
     doc: &DocumentMut,

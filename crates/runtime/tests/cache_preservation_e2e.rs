@@ -16,6 +16,9 @@ mod file_touch_cache;
 mod final_review;
 #[path = "hosted_search_cache/mod.rs"]
 mod hosted_search_cache;
+#[cfg(feature = "idle-test-support")]
+#[path = "cache_preservation_e2e/idle_compaction.rs"]
+mod idle_compaction_wire_cache;
 mod image_generation_cache;
 mod lane_cache;
 #[path = "cache_preservation_e2e/malformed_arguments.rs"]
@@ -191,6 +194,9 @@ impl Tool for GatedRead {
     }
 }
 
+/// Logs in again as the account of the given id token and reloads the model.
+type CodexRelogin = Box<dyn Fn(&str)>;
+
 struct Harness {
     _directory: test_socket_dir::SplitDir,
     runtime: AgentRuntime,
@@ -199,6 +205,9 @@ struct Harness {
     wire: Wire,
     /// The routed model a Codex harness runs on, to read the run's pins back.
     fixed_model: Option<Arc<dyn runtime::AgentModel>>,
+    /// Logs a Codex harness in again as the account whose id token is given, under the same
+    /// credential reference, and reloads the model as a settings reload does.
+    codex_relogin: Option<CodexRelogin>,
 }
 
 /// Provider wire exercised through the real routing factory and HTTP client.
@@ -511,16 +520,32 @@ summarizer = "structural"
     let credential_store: Arc<FileCredentialStore> =
         Arc::new(FileCredentialStore::open(directory.path().join("credentials")).unwrap());
     let env = Arc::new(MapEnv::from_iter([(KEY_ENV, "offline-test-key")]));
-    let fixed_model = match wire {
-        Wire::Codex => Some(codex_model_with_cache(
-            &config,
-            &credential_store,
-            &bus,
-            &mock.codex_base_url(),
-            catalog_cache.clone(),
-        )),
-        Wire::ChatCompletions | Wire::Responses => None,
-    };
+    let live = matches!(wire, Wire::Codex).then(|| {
+        Arc::new(runtime::compose::SwitchableModel::new(
+            codex_model_with_cache(
+                &config,
+                &credential_store,
+                &bus,
+                &mock.codex_base_url(),
+                catalog_cache.clone(),
+            ),
+        ))
+    });
+    let codex_relogin = live.clone().map(|live| {
+        let (config, store, bus) = (config.clone(), credential_store.clone(), bus.clone());
+        let (base_url, cache) = (mock.codex_base_url(), catalog_cache.clone());
+        Box::new(move |id_token: &str| {
+            live.replace(codex_model_with_login(
+                &config,
+                &store,
+                &bus,
+                &base_url,
+                cache.clone(),
+                id_token,
+            ));
+        }) as CodexRelogin
+    });
+    let fixed_model = live.map(|live| live as Arc<dyn runtime::AgentModel>);
     let model_source = fixed_model
         .clone()
         .map_or(ModelSource::Configured, ModelSource::Fixed);
@@ -550,6 +575,7 @@ summarizer = "structural"
         mock,
         wire,
         fixed_model,
+        codex_relogin,
     }
 }
 
@@ -580,15 +606,33 @@ fn codex_model_with_cache(
     base_url: &str,
     catalog_cache: Arc<providers::CodexCatalogCache>,
 ) -> Arc<dyn runtime::AgentModel> {
+    codex_model_with_login(config, store, bus, base_url, catalog_cache, CODEX_ID_TOKEN)
+}
+
+/// The id token of the account every Codex harness logs in as: `acc`.
+const CODEX_ID_TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MifX0.signature";
+
+/// Like [`codex_model_with_cache`], with the bundle of the account that logged in.
+fn codex_model_with_login(
+    config: &Config,
+    store: &Arc<FileCredentialStore>,
+    bus: &Arc<EventBus>,
+    base_url: &str,
+    catalog_cache: Arc<providers::CodexCatalogCache>,
+    id_token: &str,
+) -> Arc<dyn runtime::AgentModel> {
     use sandbox::credential::{CredentialStore, Secret};
 
     store
         .set(
             CODEX_ACCOUNT,
-            &Secret::from(json!({
-                "access_token": "offline-access", "refresh_token": "offline-refresh",
-                "id_token": "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2MifX0.signature"
-            }).to_string()),
+            &Secret::from(
+                json!({
+                    "access_token": "offline-access", "refresh_token": "offline-refresh",
+                    "id_token": id_token
+                })
+                .to_string(),
+            ),
         )
         .unwrap();
     let model = runtime::compose::compose_routed_model(

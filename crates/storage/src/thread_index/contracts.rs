@@ -276,6 +276,16 @@ pub enum SnapshotApiError {
     RevisionConflict,
     InvalidSnapshot,
     InvalidProvenance(ExtractionError),
+    /// A [`SnapshotCommitGate`] refused the commit after the transaction staged its
+    /// writes: everything was rolled back.
+    CommitDeclined,
+}
+
+/// Memory-only callback the writer thread calls after a snapshot transaction staged all
+/// of its writes and immediately before the final COMMIT. It must not wait or do I/O.
+pub trait SnapshotCommitGate: Send + Sync {
+    /// `true` commits. `false` rolls the transaction back.
+    fn permit_commit(&self) -> bool;
 }
 
 impl From<StorageError> for SnapshotApiError {

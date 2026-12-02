@@ -30,6 +30,9 @@ pub(crate) struct PlanLinks {
 struct Tracked {
     loaded: bool,
     children: HashMap<RunId, TrackedChild>,
+    lanes_loaded: bool,
+    /// Lane link source ID -> the thread whose plan owns the leaf.
+    lanes: HashMap<String, String>,
 }
 
 struct TrackedChild {
@@ -69,6 +72,49 @@ impl PlanLinks {
 
     fn children(&self) -> Vec<RunId> {
         self.tracked().children.keys().copied().collect()
+    }
+
+    pub(super) fn track_lane(&self, source_id: &str, thread: &str) {
+        self.tracked()
+            .lanes
+            .entry(source_id.to_owned())
+            .or_insert_with(|| thread.to_owned());
+    }
+
+    pub(super) fn untrack_lane(&self, source_id: &str) {
+        self.tracked().lanes.remove(source_id);
+    }
+
+    /// The links of `lane_id` that are followed, as `(source ID, owner thread)`.
+    pub(super) fn lane_links_of(&self, lane_id: &str) -> Vec<(String, String)> {
+        self.tracked()
+            .lanes
+            .iter()
+            .filter(|(source, _)| {
+                storage::conversation_plan::lane_of_link_source(source) == Some(lane_id)
+            })
+            .map(|(source, thread)| (source.clone(), thread.clone()))
+            .collect()
+    }
+
+    pub(super) fn lane_links(&self) -> Vec<(String, String)> {
+        self.tracked()
+            .lanes
+            .iter()
+            .map(|(source, thread)| (source.clone(), thread.clone()))
+            .collect()
+    }
+
+    pub(super) fn lanes_loaded(&self) -> bool {
+        self.tracked().lanes_loaded
+    }
+
+    pub(super) fn mark_lanes_loaded(&self, links: Vec<(String, String)>) {
+        let mut tracked = self.tracked();
+        for (source, thread) in links {
+            tracked.lanes.entry(source).or_insert(thread);
+        }
+        tracked.lanes_loaded = true;
     }
 
     fn already_sent(&self, child: RunId, status: PlanTaskStatus) -> bool {
@@ -125,7 +171,7 @@ pub(crate) const PLAN_LINK_REFUSAL: &str = "invalid_request: plan_task_id";
 /// Why an explicit `plan_task_id` was refused. One answer for every plan-derived reason: an
 /// unknown ID, another plan's ID, a parent, a completed leaf and a taken leaf are not told
 /// apart, so the refusal carries nothing of the plan.
-fn refusal(error: &StorageError) -> String {
+pub(super) fn refusal(error: &StorageError) -> String {
     match error {
         StorageError::ConversationPlan(
             PlanRejection::UnknownTask(_)
@@ -228,6 +274,20 @@ impl AgentRuntime {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn emit_lane_link_diagnostic(&self, thread: Option<String>, detail: String) {
+        self.shared
+            .bus
+            .emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                source: "conversation_plan".into(),
+                severity: event_bus::DiagnosticSeverity::Warning,
+                code: event_bus::event::diagnostic_codes::CONVERSATION_PLAN_LINK_FAILED.into(),
+                detail,
+                run_id: None,
+                thread_id: thread,
+                call_id: None,
+            }));
     }
 
     fn emit_link_diagnostic(&self, run: RunId, detail: String) {
@@ -367,6 +427,7 @@ impl AgentRuntime {
         for child in self.shared.plan_links.children() {
             self.project_delegate_link(child);
         }
+        self.project_tracked_lanes();
     }
 
     /// Starts what keeps the leaves following their children after the spawn: the one task
@@ -408,7 +469,7 @@ impl AgentRuntime {
     }
 
     /// Starts, once per runtime, the task that follows every phase change.
-    fn start_delegate_projector(&self, handle: &tokio::runtime::Handle) {
+    pub(super) fn start_delegate_projector(&self, handle: &tokio::runtime::Handle) {
         if !self
             .shared
             .plan_links

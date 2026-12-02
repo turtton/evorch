@@ -423,7 +423,79 @@ pub(crate) fn reports(
         .collect::<Result<_, _>>()?)
 }
 
-fn latest_report(conn: &Connection, lane: &LaneRecord) -> Result<Option<LaneReport>, StorageError> {
+/// Which management relation the lane is in: 1 from its creation, and one more for every
+/// detach and every reattach it went through (each is recorded with its own receipt, in the
+/// transaction that changed the lane).
+pub(crate) fn relation_epoch(conn: &Connection, lane_id: &str) -> Result<u64, StorageError> {
+    let ended: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM lane_management_receipts WHERE lane_id = ?1 \
+         AND json_extract(request_json, '$.action.type') IN ('detach', 'reattach')",
+        [lane_id],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(ended).unwrap_or(0) + 1)
+}
+
+/// Whether the lane's thread holds a durable Stop for the lane's current root and generation,
+/// which only an explicit user resume clears. A Stop recorded for another root or generation
+/// is an older incarnation's and does not count.
+/// Whether the lane's current root is stopped, or its current execution ended by a confirmed
+/// cancel: what keeps the lead's leaf `interrupted` until the user resumes it.
+pub(crate) fn lane_root_ended(conn: &Connection, lane: &LaneRecord) -> Result<bool, StorageError> {
+    Ok(lane_stopped(conn, lane)? || lane_root_cancelled(conn, lane)?)
+}
+
+/// Whether the execution that holds the lane root's resume intent has ended by cancellation.
+/// The intent row belongs to one execution (its incarnation): a resumed root writes a new row,
+/// so a cancel of an earlier execution stops counting the moment the new one is admitted. The
+/// row says `active: false` with the reason `cancelled` only once the execution is retired (or
+/// a queued admission was cancelled before it ran); the acceptance of a cancel of a running
+/// execution leaves it active.
+fn lane_root_cancelled(conn: &Connection, lane: &LaneRecord) -> Result<bool, StorageError> {
+    let Some(root) = lane.root_run_id.as_deref() else {
+        return Ok(false);
+    };
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM resume_intents WHERE run_id = ?1",
+            [root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&payload).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    Ok(
+        value.get("active").and_then(serde_json::Value::as_bool) == Some(false)
+            && value.get("stop_reason").and_then(serde_json::Value::as_str) == Some("cancelled"),
+    )
+}
+
+pub(crate) fn lane_stopped(conn: &Connection, lane: &LaneRecord) -> Result<bool, StorageError> {
+    let Some(root) = lane.root_run_id.as_deref() else {
+        return Ok(false);
+    };
+    let row: Option<(bool, Option<String>)> = conn
+        .query_row(
+            "SELECT stopped, owner_json FROM lane_delivery_destinations WHERE thread_id = ?1",
+            [&lane.thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((true, Some(owner))) = row else {
+        return Ok(false);
+    };
+    let owner: crate::lane_delivery::LaneDeliveryOwner =
+        serde_json::from_str(&owner).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    Ok(owner.root_run_id == root && owner.generation == lane.generation)
+}
+
+pub(crate) fn latest_report(
+    conn: &Connection,
+    lane: &LaneRecord,
+) -> Result<Option<LaneReport>, StorageError> {
     if lane.latest_report_seq == 0 {
         return Ok(None);
     }
@@ -479,6 +551,15 @@ fn tombstone_check(
 }
 
 pub(crate) fn create(conn: &Connection, new: &NewLane) -> Result<LaneCreation, StorageError> {
+    let tx = immediate(conn)?;
+    let creation = create_in(&tx, new)?;
+    tx.commit()?;
+    Ok(creation)
+}
+
+/// [`create`] in the caller's open transaction, which the caller commits (or drops, which
+/// leaves nothing of the lane behind).
+pub(crate) fn create_in(tx: &Transaction<'_>, new: &NewLane) -> Result<LaneCreation, StorageError> {
     for (field, value) in [
         ("lane_id", &new.lane_id),
         ("thread_id", &new.thread_id),
@@ -511,7 +592,6 @@ pub(crate) fn create(conn: &Connection, new: &NewLane) -> Result<LaneCreation, S
         .map_err(|error| StorageError::Serialization(error.to_string()))?;
     let request_hash = hash_hex(&[&brief_json]);
 
-    let tx = immediate(conn)?;
     let existing: Option<(String, String)> = tx
         .query_row(
             "SELECT lane_id, request_hash FROM lanes WHERE origin_thread_id = ?1 AND creation_key = ?2",
@@ -525,14 +605,14 @@ pub(crate) fn create(conn: &Connection, new: &NewLane) -> Result<LaneCreation, S
                 LaneConflictReason::CreationKeyReused,
             ));
         }
-        let lane = require(&tx, &lane_id)?;
+        let lane = require(tx, &lane_id)?;
         return Ok(LaneCreation {
             lane,
             created: false,
         });
     }
     tombstone_check(
-        &tx,
+        tx,
         &[&new.thread_id, &new.origin_thread_id],
         &new.origin_run_id,
     )?;
@@ -594,9 +674,8 @@ pub(crate) fn create(conn: &Connection, new: &NewLane) -> Result<LaneCreation, S
             new.at_ns,
         ],
     )?;
-    bump_revision(&tx)?;
-    let lane = require(&tx, &new.lane_id)?;
-    tx.commit()?;
+    bump_revision(tx)?;
+    let lane = require(tx, &new.lane_id)?;
     Ok(LaneCreation {
         lane,
         created: true,

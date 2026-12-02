@@ -94,3 +94,8 @@ pub use types::{
     MIN_THREAD_INDEX_MAX_BYTES, StorageConfig, ThreadIndexConfig, ThreadRetentionConfig,
 };
 pub use types::{DEFAULT_ROLE_PROFILE, RoleProfileConfig, is_valid_role_profile_name};
+pub use types::{
+    IDLE_DELAY_MAX_MINUTES, IDLE_DELAY_MIN_MINUTES, IDLE_LATE_TOLERANCE_SECS,
+    IDLE_THRESHOLD_PERCENT_DEFAULT, IDLE_THRESHOLD_PERCENT_MAX, IDLE_THRESHOLD_PERCENT_MIN,
+    IdleCompactionConfig, IdleDelay, IdleProviderConfig, idle_default_delay_minutes,
+};

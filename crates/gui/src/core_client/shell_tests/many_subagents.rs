@@ -111,12 +111,35 @@ impl Screen {
         queued
     }
 
+    /// Two frames, the client's queue emptied and answered after each, as its connection
+    /// does between frames. Returns the most requests a frame left in the queue.
     fn flush_recording(&mut self, rows: usize) -> (usize, Vec<(u64, Query)>) {
-        self.harness.run_steps(2);
-        let mut queued = 0;
         let mut queries = Vec::new();
+        let mut most = 0;
+        for _ in 0..2 {
+            self.harness.step();
+            most = most.max(self.drain_answering(rows, &mut queries));
+        }
+        (most, queries)
+    }
+
+    fn drain_answering(&mut self, rows: usize, queries: &mut Vec<(u64, Query)>) -> usize {
+        let mut queued = 0;
         while let Ok(action) = self.actions.try_recv() {
             queued += 1;
+            if let Action::History(_, Some((run, generation)), false) = &action {
+                // A run's first page, answered as the connection does; none holds
+                // messages: these tests are about what is asked, not what is said.
+                let mut shared = self.shared.lock().unwrap();
+                if shared.cache.run_is_current(run.as_str(), *generation) {
+                    let page = Page {
+                        items: Vec::new(),
+                        next_cursor: None,
+                        snapshot_revision: Revision(1),
+                    };
+                    shared.cache.run_history_page(run.as_str(), page, false);
+                }
+            }
             if let Action::Feature(FeatureAction {
                 feature,
                 tag,
@@ -134,7 +157,7 @@ impl Screen {
                 queries.push((tag, query));
             }
         }
-        (queued, queries)
+        queued
     }
 
     /// Flushes until `done`, each time checking that the client's queue kept room. The
@@ -156,22 +179,19 @@ impl Screen {
         panic!("{what} was not shown");
     }
 
-    /// The subagent tabs not titled with their run's name yet.
-    fn untitled_run_tabs(&self) -> Vec<String> {
-        let state = self.harness.state();
-        state
-            .dock
-            .iter_all_tabs()
-            .filter_map(|(_, tab)| match tab {
-                CoreTab::Run(id) => state.run_tabs.get(*id),
-                _ => None,
+    /// The subagents whose name the Subagents tab does not know yet.
+    fn unnamed_runs(&self) -> usize {
+        let mut shared = self.shared.lock().unwrap();
+        let execution = shared
+            .features
+            .execution_mut()
+            .expect("the execution feature");
+        (0..COUNT)
+            .filter(|index| {
+                let run = RunId::new(format!("run-1-{index:03}")).unwrap();
+                execution.run_name(&run).is_none()
             })
-            .filter(|tab| {
-                let index: usize = tab.run.as_str()["run-1-".len()..].parse().unwrap();
-                tab.title != format!("Transcript: kid {index}")
-            })
-            .map(|tab| tab.title.clone())
-            .collect()
+            .count()
     }
 
     fn in_window(&self, label: &str) -> bool {
@@ -185,14 +205,14 @@ impl Screen {
 //        opens on it, a goal with eight criteria and a team board with a page of tasks
 // When: the window is drawn and answered frame by frame, the goal's details are opened
 //       and folded, and the Teams tab is pressed near its start
-// Then: every subagent opens below the Subagents tab (past the split bound as tabs of the
-//       last split), its title counts them and every subagent tab comes to be titled
-//       with its run's name, the client's queue never fills nor refuses
+// Then: no subagent opens a dock tab, every one is stacked in the Subagents tab and its
+//       history is kept, its title counts them and every one comes to be named, the
+//       client's queue never fills nor refuses
 //       a request, the goal's criteria show, Teams comes forward although the wider title
 //       pushes its centre past the tab bar's edge and lists its tasks, and the
 //       conversation's Stop, Message and Queue stay in the window
 #[test]
-fn a_window_opened_on_many_running_subagents_opens_them_all_and_keeps_its_areas_usable() {
+fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas_usable() {
     let local = crate::core_client::local::LocalPanes::new(
         Arc::new(crate::diff::FixtureDiffSource::empty()),
         None,
@@ -213,13 +233,21 @@ fn a_window_opened_on_many_running_subagents_opens_them_all_and_keeps_its_areas_
         .iter_all_tabs()
         .filter(|(_, tab)| matches!(tab, CoreTab::Run(_)))
         .count();
-    assert_eq!(run_tabs, COUNT);
+    assert_eq!(run_tabs, 0, "no subagent opens a dock tab");
     screen
         .harness
         .get_by_label(&format!("Subagents({COUNT}) tab"));
-    screen.flush_until("every subagent's name", |s| {
-        s.untitled_run_tabs().is_empty()
-    });
+    screen.flush_until("every subagent's name", |s| s.unnamed_runs() == 0);
+    {
+        let shared = screen.shared.lock().unwrap();
+        for index in 0..COUNT {
+            let run = format!("run-1-{index:03}");
+            assert!(
+                shared.cache.run_history.contains_key(&run),
+                "{run}'s history is kept, scrolled to or not"
+            );
+        }
+    }
 
     screen.harness.get_by_label("Show goal details").click();
     screen.flush_until("the last criterion", |s| {
@@ -343,7 +371,9 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
         let (_, queries) = screen.flush_recording(ROWS);
         inspect(&screen, queries);
     }
-    screen.harness.get_by_label("33.3 tok/s (avg 50.0 tok/s)");
+    screen
+        .harness
+        .get_by_label("gen 33.3 tok/s (avg 50.0 tok/s)");
     screen.harness.get_by_label("TTFT 840ms (avg 1.2s)");
     screen
         .harness
@@ -448,9 +478,10 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
             }
         }
     }
-    screen.harness.get_by_label("kid 0");
+    // The list card and the stacked pane both carry the name.
+    assert!(screen.harness.get_all_by_label("kid 0").count() >= 1);
     screen.harness.get_by_label("TTFT 1.2s");
-    screen.harness.get_by_label("50.0 tok/s").hover();
+    screen.harness.get_by_label("gen 50.0 tok/s").hover();
     let (_, after_hover) = screen.flush_recording(1);
     assert!(
         !after_hover.iter().any(|(_, query)| matches!(

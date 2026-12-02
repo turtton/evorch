@@ -7,7 +7,7 @@ use workbench_protocol::{
 
 pub(crate) const CACHE_HINT: &str =
     "Cache hit rate of the latest request: its cached input tokens / all its input tokens.";
-pub(crate) const RATE_HINT: &str = "Reported output tokens / full provider request duration (not just visible output or time after the first visible token).";
+pub(crate) const RATE_HINT: &str = "Generation speed: reported output tokens / request time after the first output (text or tool call). Output tokens may include reasoning produced before that first output. TTFT is shown separately.";
 pub(crate) const TTFT_HINT: &str = "Time to first token, when observed on a completed response.";
 
 /// The cache hit rate of the latest request, `cache 80.0%`: `cache —` when no request
@@ -62,6 +62,12 @@ pub(crate) fn rate_text(tenths: Option<u64>) -> String {
         || "— tok/s".into(),
         |n| format!("{}.{} tok/s", n / 10, n % 10),
     )
+}
+
+/// The generation speed metric, `gen 33.3 tok/s`: the `gen` prefix names it as the speed after
+/// the first output rather than a rate over the whole request.
+pub(crate) fn generation_rate_text(tenths: Option<u64>) -> String {
+    format!("gen {}", rate_text(tenths))
 }
 
 pub(crate) fn ttft_text(ms: Option<u64>) -> String {

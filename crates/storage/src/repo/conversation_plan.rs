@@ -26,7 +26,9 @@ use crate::repo::event::{EventAccounting, append_event_in_transaction, row_to_ev
 use crate::{HardLimits, StorageError};
 
 mod links;
-pub(crate) use links::{active_links_of_kind, links_of_thread};
+pub(crate) use links::{
+    active_links_of_kind, check_link_target, create_lane_linked, links_of_thread,
+};
 
 /// What a write asks for.
 pub(crate) enum WriteRequest {
@@ -41,6 +43,8 @@ pub(crate) enum WriteRequest {
     LinkBind(crate::conversation_plan::PlanLinkBind),
     /// A runtime state notice for a bound leaf (see `links`).
     LinkProject(crate::conversation_plan::PlanLinkProjection),
+    /// A lane link made to hold the state of its lane now (see `links::sync_lane`).
+    LaneSync { source_id: String },
 }
 
 /// The result of a write and what it added to the event log (rows, payload bytes).
@@ -276,6 +280,9 @@ pub(crate) fn write(
         WriteRequest::LinkProject(projection) => {
             return links::project(conn, projection, limits, accounting);
         }
+        WriteRequest::LaneSync { source_id } => {
+            return links::sync_lane(conn, &source_id, limits, accounting);
+        }
     };
     if thread_id.is_empty() {
         return Err(StorageError::Serialization(
@@ -444,6 +451,14 @@ fn commit_staged(
     *accounting = staged.accounting;
     plan_gate(PlanWritePoint::AfterCommit)?;
     Ok((staged.applied, 1, bytes))
+}
+
+fn plan_gate_before_commit() -> Result<(), StorageError> {
+    plan_gate(PlanWritePoint::BeforeCommit)
+}
+
+fn plan_gate_after_commit() -> Result<(), StorageError> {
+    plan_gate(PlanWritePoint::AfterCommit)
 }
 
 #[cfg(feature = "plan-write-gate")]

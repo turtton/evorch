@@ -35,8 +35,9 @@ use sha2::{Digest, Sha256};
 
 pub mod links;
 pub use links::{
-    PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkProjection, PlanLinkSource,
-    PlanLinkTarget, PlanLinkView, ProjectionGuard,
+    LANE_OPENING_RELATION, LaneLinkRequest, LaneLinked, PlanLinkBind, PlanLinkKind,
+    PlanLinkOutcome, PlanLinkProjection, PlanLinkSource, PlanLinkTarget, PlanLinkView,
+    ProjectionGuard, lane_link_source_id, lane_of_link_source, lane_plan_status,
 };
 
 /// Most tasks (parents included) in one plan.

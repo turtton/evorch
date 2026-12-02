@@ -33,6 +33,7 @@ pub mod escalation;
 pub mod escalation_review;
 pub(crate) mod file_touch;
 pub(crate) mod git_read;
+pub mod idle_compaction;
 pub mod image_generation;
 pub mod lane_close;
 pub mod lane_delivery;

@@ -137,3 +137,12 @@ E1 の往復、通常の compaction、Responses scope の変更、tools-only 境
   - Codex の非 `off` 候補が HTTP 403（`/detail/code`・`/error/code`・`x-error-json` の `error.code`）または SSE 失敗由来の HTTP 400 で正確に `access_program_not_enabled` を返した場合のみ、一般 `Auth`（profile 全体停止）から分離し、その `MemberKey` だけを当該 run の health 寿命まで停止する（永続化しない）。なお 403 / ストリーム拒否の形状は `rust-v0.171.0` のソース・テスト由来であり、実サブスクリプション backend では未観測である（`docs/codex-compatibility.md`）。一般の 403 や `off` 候補の 403 は従来どおり profile 全体を停止する。
   - `RateLimited`（429）は従来どおり `(profile, 実 slug)` 単位で冷却し、同じ profile・slug であれば `speed` / `daybreak` 属性をまたいで共有する。
 - **`+fast` からの移行（手動）**: 自動の書き換えや互換パーサは行わない。利用者は手動で ①`providers.*.models` / `default_model` を実 slug に集約、②必要な route 候補に `speed = "fast"` を追加、③名前付き `role_profiles` やモデル別設定（`model_tool_descriptions` / `edit_tool` / `context_window` / 料金 / `preset`）の差を確認、④保存済みの選択や pin を選び直す。残った `+fast` は literal の slug として扱われる。
+
+## 追補: 待機中の自動 compact（idle）の要約モデル
+
+`[compaction.idle]`（[config-reference](../operations/config-reference.md)）による待機中の compact だけは、上記の選択順（公式 compaction → チェーン → 構造的要約）の例外とする。
+
+- 要約は **最後に成功した通常リクエストと同じ profile / モデル**へ、そのリクエスト（system・tools・`tool_choice`・設定・送信先は不変）に最終 assistant 応答と一時的な要約指示を足して送る。目的は、cache が切れる直前に旧 prefix の cache を使うことだからである。別モデル・別 system への送り直しはしない。
+- 公式（native）compaction は使わない。部分範囲だけを置き換える checkpoint に旧 prefix 全体から得た不透明 blob を入れると、保持する tail が二重になるため。Codex を明示の分指定で有効にした場合も同一モデルのテキスト要約を使う。
+- モデル要約の失敗（tool call・空・異常終了・timeout）は構造的要約へ落とす。入力による中断はこの fallback の対象にせず、候補ごと破棄して旧履歴のまま入力を処理する。
+- 手動・通常自動・agent 起因・モデル切替の選択順は変えない。idle の成功は通常の compaction と同じ history-replacement boundary 一回であり、次のリクエストが新しい checkpoint の prefix を作る。

@@ -147,6 +147,7 @@ impl StorageHandle {
                 consumed_reference_id.map(String::from),
                 host_inputs.clone(),
                 Some(fence),
+                None,
                 reply,
             )
         })

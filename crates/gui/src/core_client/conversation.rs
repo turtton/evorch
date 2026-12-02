@@ -19,7 +19,7 @@ use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
     RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_text, context_metric,
-    rate_text, ttft_text, wall_text,
+    generation_rate_text, rate_text, ttft_text, wall_text,
 };
 use super::features::diagnostics::{WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -463,22 +463,18 @@ pub fn run_tab(
             let target = Target::Run(tab.run.clone());
             pane.find.bar(ui, &target);
             let find = pane.find.frame(&target);
-            transcript::transcript(
+            run_body(
                 ui,
-                &mut pane.requested_bodies,
-                TranscriptView {
+                pane,
+                RunBody {
                     cache,
-                    scope: Scope::Run {
-                        thread: &tab.thread,
-                        run: &tab.run,
-                    },
+                    thread: &tab.thread,
+                    run: &tab.run,
+                    name,
                     base,
                     chips: chips.as_ref(),
-                    branch: None,
-                    find: find.as_ref(),
                 },
-                |ui| run_transcript_empty(ui, name),
-                |_, _| {},
+                find.as_ref(),
                 effects,
             );
             if let Some(frame) = find {
@@ -486,6 +482,51 @@ pub fn run_tab(
             }
         });
     });
+}
+
+/// The run whose messages [`run_body`] draws.
+pub struct RunBody<'a> {
+    pub cache: &'a Cache,
+    pub thread: &'a ThreadId,
+    pub run: &'a RunId,
+    pub name: Option<&'a str>,
+    pub base: Option<&'a Path>,
+    pub chips: Option<&'a PullRequestChips<'a>>,
+}
+
+/// The committed messages of a single run, without the header a dock tab puts above them:
+/// the body of a run tab, and of a pane of the Subagents tab. The bodies a message asks
+/// for are the pane's own, so a run shown in two places reads each one once.
+pub(super) fn run_body(
+    ui: &mut Ui,
+    pane: &mut ConversationPane,
+    body: RunBody<'_>,
+    find: Option<&super::find::FindFrame>,
+    effects: &mut Vec<Effect>,
+) {
+    let RunBody {
+        cache,
+        thread,
+        run,
+        name,
+        base,
+        chips,
+    } = body;
+    transcript::transcript(
+        ui,
+        &mut pane.requested_bodies,
+        TranscriptView {
+            cache,
+            scope: Scope::Run { thread, run },
+            base,
+            chips,
+            branch: None,
+            find,
+        },
+        |ui| run_transcript_empty(ui, name),
+        |_, _| {},
+        effects,
+    );
 }
 
 /// What the mark of a thread shows, for the header and the status strip alike. It is the
@@ -1275,7 +1316,7 @@ fn status_strip(
             ui,
             &format!(
                 "{} (avg {})",
-                rate_text(latest.tokens_per_second_x10),
+                generation_rate_text(latest.tokens_per_second_x10),
                 rate_text(average.tokens_per_second_x10),
             ),
             RATE_HINT,
@@ -1383,7 +1424,7 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("— tok/s (avg 50.0 tok/s)");
+        harness.get_by_label("gen — tok/s (avg 50.0 tok/s)");
         harness.get_by_label("TTFT — (avg 1.2s)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());

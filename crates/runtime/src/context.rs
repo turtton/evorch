@@ -285,6 +285,17 @@ impl AgentContext {
         Ok(TextCompactionView { indexed, protected })
     }
 
+    /// The history a request sends, with each message's raw index: the latest
+    /// checkpoint's replacement (its marker carries the index of the range's last raw
+    /// message) and the raw tail. Unlike [`Self::compaction_view`], hidden raw text of
+    /// an ordinary checkpoint is not restored, so this is what the model actually saw.
+    pub(crate) fn visible_indexed(&self) -> Vec<(usize, Message)> {
+        self.responses_replay.filter(
+            self.project_indexed(self.latest_checkpoint()),
+            self.responses_replay.scope(),
+        )
+    }
+
     fn raw_compaction_view(&self) -> Vec<(usize, Message)> {
         self.project_indexed(
             self.latest_checkpoint()

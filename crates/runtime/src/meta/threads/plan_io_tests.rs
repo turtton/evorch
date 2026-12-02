@@ -643,3 +643,95 @@ fn an_index_row_of_the_previous_extractor_holding_a_plan_leaf_adds_nothing_until
     assert!(found[0].0.starts_with("run-400#1.0@"), "{found:?}");
     assert_eq!(count(&d.search(LINK_ID)), 0);
 }
+
+fn lane_brief_input(objective: &str, extra: Value) -> Value {
+    let mut input = json!({"brief": {
+        "objective": objective,
+        "inputs": [],
+        "deliverables": ["artifact"],
+        "acceptance_criteria": ["reviewed"],
+        "constraints": [],
+        "report_policy": "attached",
+    }});
+    for (key, value) in extra.as_object().unwrap() {
+        input[key] = value.clone();
+    }
+    input
+}
+
+#[test]
+fn a_leaf_named_by_a_lane_open_is_dropped_but_its_brief_and_neighbouring_results_stay() {
+    let f = Fixture::new();
+    f.thread("lead", Some(f.project.path()), "run-500", |_| {});
+    f.native_run(
+        "run-500",
+        Some("lead"),
+        None,
+        vec![
+            user(vec![text("ORDINARYTEXT kickoff lanes")]),
+            assistant(vec![
+                call_use(
+                    "l0",
+                    "lane_open",
+                    lane_brief_input("LANEOBJECTIVE shared", json!({"plan_task_id": LINK_ID})),
+                ),
+                call_use(
+                    "l1",
+                    "lane_open",
+                    lane_brief_input("LANEOBJECTIVE shared", json!({})),
+                ),
+                call_use(
+                    "l2",
+                    "lane_open",
+                    lane_brief_input("LANEREFUSED", json!({"plan_task_id": LINK_ID})),
+                ),
+            ]),
+            user(vec![
+                call_result("l0", "LANEOK-0", false),
+                call_result("l1", "LANEOK-1", false),
+                call_result("l2", &refusal(), true),
+            ]),
+        ],
+    );
+    f.native_run(
+        "run-501",
+        None,
+        Some("run-500"),
+        vec![user(vec![text("BRIEFTEXT child")])],
+    );
+    f.index("run-500");
+    f.index("run-501");
+    let who: Who<'_> = ("run-501", Some("lead"), Some(f.project.path()));
+    let search = |query: &str| {
+        f.call(
+            who,
+            "thread_search",
+            json!({"query": query, "kinds": ["tool_use", "tool_result"]}),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(&search("LANEOBJECTIVE")), 2);
+    assert_eq!(count(&search("LANEREFUSED")), 1);
+    for query in [LINK_ID, "PLANLINKREFUSAL"] {
+        assert_eq!(count(&search(query)), 0, "{query}");
+    }
+    let read = f
+        .call(
+            who,
+            "thread_read",
+            json!({"thread":"lead","view":"messages"}),
+        )
+        .unwrap()
+        .to_string();
+    for text in [LINK_ID, "PLANLINKREFUSAL"] {
+        assert!(!read.contains(text), "{text}: {read}");
+    }
+    for kept in [
+        "LANEOBJECTIVE shared",
+        "LANEREFUSED",
+        "LANEOK-0",
+        "LANEOK-1",
+    ] {
+        assert!(read.contains(kept), "{kept}: {read}");
+    }
+}

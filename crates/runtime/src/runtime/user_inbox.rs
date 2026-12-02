@@ -139,7 +139,9 @@ pub(crate) struct UserInbox {
     receiver: Mutex<Weak<Mutex<ReceiveState>>>,
     /// Set once under `trusted_send`: this incarnation accepts no more host input.
     sealed: AtomicBool,
-    #[cfg(test)]
+    /// The idle compaction in flight or about to start, if any. A host input cancels it.
+    idle: Mutex<Option<Arc<crate::idle_compaction::IdleFence>>>,
+    #[cfg(any(test, feature = "idle-test-support"))]
     pause: Mutex<Option<test_pause::SendPause>>,
     #[cfg(test)]
     claim_gate_contended: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -160,7 +162,8 @@ impl Default for UserInbox {
             consumption: Mutex::new(()),
             receiver: Mutex::new(Weak::new()),
             sealed: AtomicBool::new(false),
-            #[cfg(test)]
+            idle: Mutex::new(None),
+            #[cfg(any(test, feature = "idle-test-support"))]
             pause: Mutex::new(None),
             #[cfg(test)]
             claim_gate_contended: Mutex::new(None),
@@ -262,6 +265,52 @@ impl UserInbox {
     /// Checked by host sends while they hold the trusted-send lock.
     pub(crate) fn sealed(&self) -> bool {
         self.sealed.load(Ordering::Acquire)
+    }
+
+    /// A trusted host input is about to be persisted and queued: an idle compaction that
+    /// has not committed yet loses to it. Called by the send after its permit is held and
+    /// before anything is persisted, so the input never waits for the summary.
+    pub(crate) fn preempt_idle(&self) {
+        if let Some(fence) = self.idle_slot().as_ref() {
+            fence.cancel();
+        }
+    }
+
+    /// Publishes `fence` so inputs can cancel it, then decides whether the idle compaction
+    /// may start: no host send holds the trusted-send gate (a send past its permit but not
+    /// yet enqueued is invisible to the queue counters), the fence was not cancelled and
+    /// `attention` finds nothing waiting. The gate is released before this returns, so
+    /// nothing is held across the compaction.
+    pub(crate) fn begin_idle(
+        &self,
+        fence: &Arc<crate::idle_compaction::IdleFence>,
+        attention: impl FnOnce() -> bool,
+    ) -> bool {
+        *self.idle_slot() = Some(Arc::clone(fence));
+        let gate = match self.trusted_send.try_lock() {
+            Ok(gate) => Some(gate),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let start = gate.is_some() && !fence.is_cancelled() && !self.sealed() && !attention();
+        drop(gate);
+        if !start {
+            self.end_idle();
+        }
+        start
+    }
+
+    /// The idle compaction ended; later inputs have nothing to cancel.
+    pub(crate) fn end_idle(&self) {
+        *self.idle_slot() = None;
+    }
+
+    fn idle_slot(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<Arc<crate::idle_compaction::IdleFence>>> {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     // Hold the observation lock through enqueueing so consumption cannot race
@@ -463,7 +512,7 @@ impl UserInbox {
 
     /// A test stop in a host send; no-op outside tests.
     pub(crate) fn pause_point(&self, _point: SendPausePoint) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "idle-test-support"))]
         {
             let pause = self
                 .pause
@@ -498,7 +547,7 @@ pub(crate) async fn seal_off_thread(inbox: std::sync::Arc<UserInbox>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "idle-test-support"))]
 pub(crate) mod test_pause {
     use std::sync::mpsc;
 
@@ -801,5 +850,82 @@ mod channel_withdrawal_tests {
         assert!(receiver.try_recv().is_err());
         drop(receiver);
         assert!(sender.is_closed());
+    }
+}
+
+#[cfg(test)]
+mod idle_dispatch_tests {
+    use super::*;
+    use crate::idle_compaction::IdleFence;
+
+    // Given: nothing is queued and no send is under way / When: an idle compaction asks
+    // to start / Then: it may, and an input that comes later cancels its fence
+    #[test]
+    fn an_idle_inbox_lets_the_compaction_start_and_a_later_input_cancels_it() {
+        let inbox = UserInbox::default();
+        let fence = IdleFence::new();
+
+        assert!(inbox.begin_idle(&fence, || false));
+        inbox.preempt_idle();
+
+        assert!(fence.is_cancelled());
+        assert!(!fence.begin_commit());
+    }
+
+    // Given: a host send holds the trusted-send gate with its permit but queued nothing
+    // When: an idle compaction asks to start
+    // Then: it must not, and it leaves nothing published for later inputs to cancel
+    #[test]
+    fn a_send_inside_the_gate_refuses_the_start() {
+        let inbox = UserInbox::default();
+        let fence = IdleFence::new();
+
+        inbox
+            .serialize_trusted_send(|| {
+                assert!(!inbox.begin_idle(&fence, || false));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        inbox.preempt_idle();
+
+        assert!(!fence.is_cancelled());
+    }
+
+    // Given: something already needs attention / When: an idle compaction asks to start
+    // Then: it must not
+    #[test]
+    fn attention_or_a_sealed_inbox_refuses_the_start() {
+        let inbox = UserInbox::default();
+        assert!(!inbox.begin_idle(&IdleFence::new(), || true));
+        inbox.seal();
+        assert!(!inbox.begin_idle(&IdleFence::new(), || false));
+    }
+
+    // Given: the commit already took the fence / When: an input arrives
+    // Then: the input does not cancel it and simply follows the new history
+    #[test]
+    fn an_input_after_the_commit_took_the_fence_cancels_nothing() {
+        let inbox = UserInbox::default();
+        let fence = IdleFence::new();
+        assert!(inbox.begin_idle(&fence, || false));
+        assert!(fence.begin_commit());
+
+        inbox.preempt_idle();
+
+        assert!(!fence.is_cancelled());
+        assert!(!fence.cancel());
+    }
+
+    // Given: the idle compaction ended / When: an input arrives / Then: nothing to cancel
+    #[test]
+    fn an_ended_idle_compaction_is_not_cancelled() {
+        let inbox = UserInbox::default();
+        let fence = IdleFence::new();
+        assert!(inbox.begin_idle(&fence, || false));
+        inbox.end_idle();
+
+        inbox.preempt_idle();
+
+        assert!(!fence.is_cancelled());
     }
 }

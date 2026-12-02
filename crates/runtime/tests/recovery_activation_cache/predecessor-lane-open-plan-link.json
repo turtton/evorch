@@ -1,0 +1,106 @@
+[
+  {
+    "name": "lane_open",
+    "description": "Open an independent Orchestrator lane from an agent-authored brief; does not transfer this lead's goal or ownership. Workspace declarations grant no permissions. Returns lane/thread/root IDs. Attached root questions go to the lead only when durable delivery is bound; otherwise questions go to the user. Use lane_list for reports; ready remains unverified.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "brief": {
+          "additionalProperties": false,
+          "properties": {
+            "acceptance_criteria": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "constraints": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "deliverables": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "inputs": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "description",
+                      "thread",
+                      "message",
+                      "artifact"
+                    ]
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "value"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "report_policy": {
+              "enum": [
+                "attached",
+                "summary",
+                "detached"
+              ]
+            },
+            "verification_requirements": {
+              "additionalProperties": false,
+              "properties": {
+                "pull_request": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "workspace": {
+              "additionalProperties": false,
+              "properties": {
+                "branch": {
+                  "type": "string"
+                },
+                "notes": {
+                  "type": "string"
+                },
+                "worktree": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "objective",
+            "inputs",
+            "deliverables",
+            "acceptance_criteria",
+            "constraints",
+            "report_policy"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "brief"
+      ],
+      "type": "object"
+    }
+  }
+]

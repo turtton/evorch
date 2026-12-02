@@ -474,6 +474,25 @@ pub trait AgentModel: Send + Sync {
         config::ModelAttributes::default()
     }
 
+    /// Whether `profile` resolves, now and in one generation of this model, to `connection`
+    /// and to the replay scope `request` carried (an account or endpoint can change under
+    /// an unchanged credential reference). An error resolving the scope is a mismatch. A
+    /// model that cannot tell answers no.
+    async fn idle_connection_unchanged(
+        &self,
+        _profile: &str,
+        _connection: &crate::idle_compaction::IdleConnection,
+        _request: &providers::ChatRequest,
+    ) -> bool {
+        false
+    }
+
+    /// The connection `profile` resolves to now, for deciding whether a frozen request may
+    /// be sent again through its own client. `None` when this model cannot tell.
+    fn idle_connection(&self, _profile: &str) -> Option<crate::idle_compaction::IdleConnection> {
+        None
+    }
+
     fn selected_model_for_run(&self, _run_id: &str, role: Role, category: Option<&str>) -> String {
         self.selected_model(role, category)
     }

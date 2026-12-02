@@ -1201,11 +1201,17 @@ impl RoutedModel {
                 // an ordinary turn must not wait on a models.dev fetch for a side question
                 // that may never be asked.
                 self.load_cached_metadata_catalog().await;
-                btw.publish(
+                btw.publish_routed(
                     &request,
                     Arc::clone(&provider.client),
                     provider.auth.clone(),
                     self.context_window(&route),
+                    crate::idle_compaction::IdleOrigin {
+                        profile: route.profile.clone(),
+                        model_id: route.model_id.clone(),
+                        attributes: route.attributes,
+                        connection: Some(crate::idle_compaction::IdleConnection::of(provider)),
+                    },
                 );
             }
             let result = structured::send(provider, &mut request, bus).await;
@@ -1990,6 +1996,35 @@ impl AgentModel for RoutedModel {
             Err(_) if invocation.review_basis.is_some() => "unresolved:final-review".into(),
             Err(_) => self.selected_model(role, invocation.category.as_deref()),
         }
+    }
+
+    async fn idle_connection_unchanged(
+        &self,
+        profile: &str,
+        connection: &crate::idle_compaction::IdleConnection,
+        request: &ChatRequest,
+    ) -> bool {
+        let Some(provider) = self.providers.get(profile) else {
+            return false;
+        };
+        if crate::idle_compaction::IdleConnection::of(provider) != *connection {
+            return false;
+        }
+        let expected = request
+            .responses_replay
+            .as_ref()
+            .and_then(|replay| replay.expected_scope.clone());
+        provider
+            .client
+            .resolve_responses_scope(&provider.auth, request)
+            .await
+            .is_ok_and(|now| now == expected)
+    }
+
+    fn idle_connection(&self, profile: &str) -> Option<crate::idle_compaction::IdleConnection> {
+        self.providers
+            .get(profile)
+            .map(crate::idle_compaction::IdleConnection::of)
     }
 
     fn selected_attributes_for_invocation(

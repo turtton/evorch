@@ -84,8 +84,23 @@ fn snapshot_transaction<T>(
     state: &WriterState,
     operation: impl FnOnce(&Connection) -> Result<T, crate::thread_index::SnapshotApiError>,
 ) -> Result<T, crate::thread_index::SnapshotApiError> {
+    snapshot_transaction_gated(state, None, operation)
+}
+
+/// [`snapshot_transaction`] that asks `gate` after everything is staged and right before
+/// COMMIT. A refusal drops the transaction, which rolls it back.
+fn snapshot_transaction_gated<T>(
+    state: &WriterState,
+    gate: Option<&dyn crate::thread_index::SnapshotCommitGate>,
+    operation: impl FnOnce(&Connection) -> Result<T, crate::thread_index::SnapshotApiError>,
+) -> Result<T, crate::thread_index::SnapshotApiError> {
     let transaction = immediate_transaction(&state.conn)?;
     let value = operation(&transaction)?;
+    if let Some(gate) = gate
+        && !gate.permit_commit()
+    {
+        return Err(crate::thread_index::SnapshotApiError::CommitDeclined);
+    }
     transaction.commit()?;
     Ok(value)
 }
@@ -276,6 +291,36 @@ pub(super) fn run_writer_with_index(
                 record_event_failure(&mut state, &result);
                 let _ = reply.send(result);
             }
+            Ok(Command::LaneLinked(request, reply)) => {
+                let started = Instant::now();
+                let (new, link) = *request;
+                let result = ledger_clock.write(|| {
+                    crate::repo::conversation_plan::create_lane_linked(
+                        &state.conn,
+                        &new,
+                        &link,
+                        &state.config.hard_limits,
+                        &mut state.accounting,
+                    )
+                });
+                let result = result.map(|(linked, count, bytes)| {
+                    if count > 0 {
+                        let elapsed =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        state.statistics.append_total_micros =
+                            state.statistics.append_total_micros.saturating_add(elapsed);
+                        state.statistics.max_append_micros =
+                            state.statistics.max_append_micros.max(elapsed);
+                    }
+                    state.statistics.events_written =
+                        state.statistics.events_written.saturating_add(count);
+                    state.statistics.event_payload_bytes =
+                        state.statistics.event_payload_bytes.saturating_add(bytes);
+                    linked
+                });
+                record_event_failure(&mut state, &result);
+                let _ = reply.send(result);
+            }
             Ok(Command::AdvanceHandoff(change, reply)) => {
                 let started = Instant::now();
                 let result = crate::handoffs::advance(
@@ -382,6 +427,7 @@ pub(super) fn run_writer_with_index(
                 reference_id,
                 host_inputs,
                 recovery_fence,
+                commit_gate,
                 reply,
             )) => {
                 let full = recovery_fence.is_some();
@@ -394,7 +440,7 @@ pub(super) fn run_writer_with_index(
                     if full {
                         state.conn.pragma_update(None, "synchronous", "FULL")?;
                     }
-                    snapshot_transaction(&state, |conn| {
+                    snapshot_transaction_gated(&state, commit_gate.as_deref(), |conn| {
                         use crate::thread_index::SnapshotTransaction as _;
                         if let Some(fence) = &recovery_fence
                             && let Some(archive) = &fence.archived_waiting

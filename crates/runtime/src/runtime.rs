@@ -150,6 +150,16 @@ pub struct AgentRuntime {
 #[derive(Clone)]
 pub struct WeakAgentRuntime(Weak<Shared>);
 
+/// A host send held between its channel permit and its persistence, for tests.
+#[doc(hidden)]
+#[cfg(any(test, feature = "idle-test-support"))]
+pub struct HostSendPause {
+    /// Receives once the send is held.
+    pub reached: std::sync::mpsc::Receiver<()>,
+    /// Lets the send continue.
+    pub resume: std::sync::mpsc::Sender<()>,
+}
+
 impl WeakAgentRuntime {
     pub fn upgrade(&self) -> Option<AgentRuntime> {
         AgentRuntime::from_weak(&self.0)
@@ -249,6 +259,7 @@ pub(crate) struct Shared {
     /// Threads and runs deleted by retention, set once after the startup phase.
     pub(crate) tombstones: OnceLock<crate::thread_retention::TombstoneGuard>,
     pub(crate) compaction_configured: AtomicBool,
+    pub(crate) idle_compaction: crate::idle_compaction::IdleShared,
     pub(crate) escalation_settings: OnceLock<EscalationSettings>,
     pub(crate) escalations: Mutex<HashMap<RunId, EscalationMemo>>,
     pub(crate) review_runs: Mutex<HashMap<RunId, crate::escalation_review::ReviewRunContext>>,
@@ -930,6 +941,7 @@ impl AgentRuntime {
                 thread_scratch: Mutex::new(None),
                 tombstones: OnceLock::new(),
                 compaction_configured: AtomicBool::new(false),
+                idle_compaction: Default::default(),
                 escalation_settings: OnceLock::new(),
                 escalations: Mutex::new(HashMap::new()),
                 review_runs: Mutex::new(HashMap::new()),
@@ -1084,6 +1096,8 @@ impl AgentRuntime {
             compaction: Some(CompactionSettings::from(&config.compaction)),
             resolution: Some(Arc::new(resolution)),
         });
+        drop(current);
+        self.set_idle_compaction(config);
     }
 
     pub(crate) fn with_model_resolution_and_catalog_cache(
@@ -1129,6 +1143,7 @@ impl AgentRuntime {
                 .compaction
                 .get_or_insert_with(|| CompactionSettings::from(&config.compaction));
         }
+        self.set_idle_compaction(config);
         self
     }
 
@@ -1368,6 +1383,7 @@ impl AgentRuntime {
                 thread_scratch: Mutex::new(None),
                 tombstones: OnceLock::new(),
                 compaction_configured: AtomicBool::new(false),
+                idle_compaction: Default::default(),
                 escalation_settings: OnceLock::new(),
                 escalations: Mutex::new(HashMap::new()),
                 review_runs: Mutex::new(HashMap::new()),
@@ -2920,6 +2936,19 @@ impl AgentRuntime {
         Err(failure)
     }
 
+    /// Stops the next host send of `run_id` once it holds its channel permit and before
+    /// it persists or queues anything. For tests.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "idle-test-support"))]
+    pub fn pause_next_host_send(&self, run_id: RunId) -> Result<HostSendPause, RuntimeError> {
+        let inbox = Arc::clone(&self.entry(run_id)?.user_inbox);
+        let control = inbox.pause_next_send(user_inbox::SendPausePoint::AfterReserve);
+        Ok(HostSendPause {
+            reached: control.reached,
+            resume: control.resume,
+        })
+    }
+
     fn send_inbox_message(
         &self,
         run_id: RunId,
@@ -2964,6 +2993,11 @@ impl AgentRuntime {
                 .map_err(|_| RuntimeError::RunTerminated {
                     run_id: run_id.to_string(),
                 })?;
+            // A summary an idle compaction is preparing loses to this input from here
+            // on, before the receipt is persisted or the input queued.
+            if trusted_user {
+                inbox.preempt_idle();
+            }
             inbox.pause_point(user_inbox::SendPausePoint::AfterReserve);
             let prompt_id = trusted_user.then(|| {
                 submission_id

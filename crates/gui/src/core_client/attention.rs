@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::theme::tokens::ThreadRunPhase;
 use workbench_protocol::ids::ThreadId;
-use workbench_protocol::views::RunSummary;
+use workbench_protocol::views::{RunPhase, RunSummary};
 
 use super::cache::Cache;
 use super::run_tabs::{RunTabId, RunTabs};
@@ -20,6 +20,9 @@ use crate::panes::tab_attention::{
 enum Surface {
     Conversation,
     Run(RunTabId),
+    /// A finished subagent as the Subagents tab lists it, with no run tab of its own. Read
+    /// there, or in the run tab of the same run, it is read.
+    FinishedBand,
 }
 
 impl Surface {
@@ -33,6 +36,15 @@ impl Surface {
 }
 
 type Key = (Surface, String);
+
+/// A subagent (a run with a parent) that ended: what the Subagents tab lists as finished.
+pub fn finished_subagent(run: &RunSummary) -> bool {
+    run.parent_run.is_some()
+        && matches!(
+            run.phase,
+            RunPhase::Done | RunPhase::Failed | RunPhase::Cancelled
+        )
+}
 
 #[derive(Default)]
 pub struct TabAttention {
@@ -68,6 +80,16 @@ impl TabAttention {
                 );
             }
         }
+        if let Some(thread) = thread {
+            for run in cache.runs.values() {
+                if &run.thread == thread && finished_subagent(run) {
+                    observed.insert(
+                        (Surface::FinishedBand, run.id.as_str().to_owned()),
+                        run_phase(run),
+                    );
+                }
+            }
+        }
         let unresolved = thread.filter(|_| root.is_none());
         self.acks.retain(|key, _| {
             observed.contains_key(key)
@@ -76,6 +98,11 @@ impl TabAttention {
                     ((Surface::Conversation, run), Some(thread))
                         if cache.runs.get(run).is_some_and(|run| &run.thread == thread)
                 )
+                // What was read of another thread's finished subagent is kept for when
+                // that thread is selected again; the run working again or going away
+                // ends it, so its next end is unread.
+                || (key.0 == Surface::FinishedBand
+                    && cache.runs.get(&key.1).is_some_and(finished_subagent))
         });
         for (key, phase) in observed {
             let ack = self.acks.entry(key).or_default();
@@ -106,11 +133,53 @@ impl TabAttention {
             .map(|(_, ack)| (ack.phase(), ack.is_unread()))
     }
 
+    /// What `tab` shows, before it is drawn. A run tab also shows the finished subagent
+    /// the Subagents tab lists, so showing it reads that too; the other way round does not
+    /// hold.
     pub fn displayed(&self, tab: CoreTab) -> Displayed {
+        let mut shown: Vec<_> = self
+            .acks_of(tab)
+            .map(|(key, ack)| (key.clone(), ack.revision()))
+            .collect();
+        if matches!(tab, CoreTab::Run(_)) {
+            let band: Vec<_> = shown
+                .iter()
+                .filter_map(|((_, run), _)| {
+                    let key = (Surface::FinishedBand, run.clone());
+                    self.acks.get(&key).map(|ack| (key, ack.revision()))
+                })
+                .collect();
+            shown.extend(band);
+        }
+        Displayed(shown)
+    }
+
+    /// What the Subagents tab shows of the finished subagent `run` when its text is drawn.
+    pub fn displayed_finished(&self, run: &str) -> Displayed {
+        let key = (Surface::FinishedBand, run.to_owned());
         Displayed(
-            self.acks_of(tab)
-                .map(|(key, ack)| (key.clone(), ack.revision()))
+            self.acks
+                .get(&key)
+                .map(|ack| (key, ack.revision()))
+                .into_iter()
                 .collect(),
+        )
+    }
+
+    /// The end of the finished subagent `run` as the Subagents tab lists it, with whether
+    /// it is unread; none for a run that is not finished or not followed.
+    pub fn finished(&self, run: &str) -> Option<(ThreadRunPhase, bool)> {
+        self.acks
+            .get(&(Surface::FinishedBand, run.to_owned()))
+            .map(|ack| (ack.phase(), ack.is_unread()))
+    }
+
+    /// The strongest of what is unread among the finished subagents `runs`, for the closed
+    /// list that holds them.
+    pub fn finished_attention<'a>(&self, runs: impl IntoIterator<Item = &'a str>) -> PaneAttention {
+        strongest(
+            runs.into_iter()
+                .filter_map(|run| self.acks.get(&(Surface::FinishedBand, run.to_owned()))),
         )
     }
 
@@ -226,7 +295,7 @@ mod tests {
 
         // When: another thread is selected, so the tab leaves the dock
         let mut dock = DockState::new(vec![CoreTab::Run(id)]);
-        tabs.sweep(&mut dock, Some(&ThreadId::new("thr-2").unwrap()), |_| None);
+        tabs.sweep(&mut dock, Some(&ThreadId::new("thr-2").unwrap()));
         assert_eq!(tabs.shown().count(), 0);
         attention.observe(None, None, &cache, &tabs);
 
@@ -260,5 +329,184 @@ mod tests {
         assert!(read(&mut attention, CoreTab::Conversation));
         assert!(!read(&mut attention, CoreTab::Conversation));
         assert_eq!(attention.of(CoreTab::Conversation), PaneAttention::None);
+    }
+
+    fn band_view(attention: &TabAttention, runs: &[&str]) -> (PaneAttention, Vec<bool>) {
+        let unread = runs
+            .iter()
+            .map(|run| attention.finished(run).is_some_and(|(_, unread)| unread))
+            .collect();
+        (attention.finished_attention(runs.iter().copied()), unread)
+    }
+
+    fn read_band(attention: &mut TabAttention, run: &str, focused: Option<bool>) -> bool {
+        let displayed = attention.displayed_finished(run);
+        attention.acknowledge(displayed, focused)
+    }
+
+    // Given: a thread with a done, a failed and a stopped subagent, none with a tab, and
+    //        a running one
+    // When: the selected thread is followed
+    // Then: each finished one is followed with how it ended and unread, the running one is
+    //       not, and the strongest of them (a failure) is what the closed list shows
+    #[test]
+    fn a_finished_subagent_without_a_tab_is_unread_with_how_it_ended() {
+        let cache = cache(&[
+            run("run-1d", "thr-1", Some("run-1"), RunPhase::Done),
+            run("run-1f", "thr-1", Some("run-1"), RunPhase::Failed),
+            run("run-1s", "thr-1", Some("run-1"), RunPhase::Cancelled),
+            run("run-1r", "thr-1", Some("run-1"), RunPhase::Running),
+        ]);
+        let mut attention = TabAttention::default();
+        attention.observe(
+            Some(&ThreadId::new("thr-1").unwrap()),
+            None,
+            &cache,
+            &RunTabs::default(),
+        );
+        let phase = |run| attention.finished(run).map(|(phase, _)| phase);
+        assert_eq!(phase("run-1d"), Some(ThreadRunPhase::Done));
+        assert_eq!(phase("run-1f"), Some(ThreadRunPhase::Error));
+        assert_eq!(phase("run-1s"), Some(ThreadRunPhase::Stopped));
+        assert_eq!(phase("run-1r"), None);
+        let all = ["run-1d", "run-1f", "run-1s"];
+        assert_eq!(band_view(&attention, &all).0, PaneAttention::Error);
+        assert_eq!(band_view(&attention, &["run-1d"]).0, PaneAttention::Info);
+    }
+
+    // Given: three finished subagents, all unread
+    // When: the list is shown or drawn without reading, then read when the window has no
+    //       focus, the focus is unknown, a stale revision is used, then really read
+    // Then: nothing is cleared until the text is read with the focus and the current
+    //       revision; reading one clears that one only, and the list's mark stays while
+    //       another is unread and goes with the last; the ends stay known throughout
+    #[test]
+    fn reading_one_finished_subagent_clears_only_its_mark() {
+        let cache = cache(&[
+            run("run-1d", "thr-1", Some("run-1"), RunPhase::Done),
+            run("run-1f", "thr-1", Some("run-1"), RunPhase::Failed),
+            run("run-1s", "thr-1", Some("run-1"), RunPhase::Cancelled),
+        ]);
+        let thread = ThreadId::new("thr-1").unwrap();
+        let tabs = RunTabs::default();
+        let mut attention = TabAttention::default();
+        attention.observe(Some(&thread), None, &cache, &tabs);
+        let all = ["run-1d", "run-1f", "run-1s"];
+
+        assert!(!read_band(&mut attention, "run-1f", None));
+        assert!(!read_band(&mut attention, "run-1f", Some(false)));
+        assert_eq!(band_view(&attention, &all).1, [true, true, true]);
+        let stale = attention.displayed_finished("run-1f");
+        let mut cache = cache;
+        cache.runs.get_mut("run-1f").unwrap().phase = RunPhase::Cancelled;
+        attention.observe(Some(&thread), None, &cache, &tabs);
+        assert!(!attention.acknowledge(stale, Some(true)));
+
+        assert!(read_band(&mut attention, "run-1f", Some(true)));
+        assert_eq!(band_view(&attention, &all).1, [true, false, true]);
+        assert_eq!(band_view(&attention, &all).0, PaneAttention::Info);
+        assert!(read_band(&mut attention, "run-1d", Some(true)));
+        assert!(read_band(&mut attention, "run-1s", Some(true)));
+        assert_eq!(
+            band_view(&attention, &all),
+            (PaneAttention::None, vec![false; 3])
+        );
+        assert_eq!(
+            attention.finished("run-1f").map(|(phase, _)| phase),
+            Some(ThreadRunPhase::Stopped),
+            "how it ended stays after it was read"
+        );
+    }
+
+    // Given: a failed subagent with a run tab of its own, both unread
+    // When: the band's mark is read, then the tab's of a second one, then the tab of the first
+    // Then: reading the band leaves the tab unread; reading a tab clears the tab and the
+    //       band's mark of that run alone
+    #[test]
+    fn reading_a_run_tab_reads_the_band_but_not_the_other_way_round() {
+        let cache = cache(&[
+            run("run-1a", "thr-1", Some("run-1"), RunPhase::Failed),
+            run("run-1b", "thr-1", Some("run-1"), RunPhase::Done),
+        ]);
+        let thread = ThreadId::new("thr-1").unwrap();
+        let mut tabs = RunTabs::default();
+        let pane = |run: &str| RunPane {
+            thread: thread.clone(),
+            run: RunId::new(run).unwrap(),
+            name: String::new(),
+            child: true,
+        };
+        let a = tabs.open(pane("run-1a"));
+        let b = tabs.open(pane("run-1b"));
+        let mut attention = TabAttention::default();
+        attention.observe(Some(&thread), None, &cache, &tabs);
+
+        assert!(read_band(&mut attention, "run-1a", Some(true)));
+        assert_eq!(attention.of(CoreTab::Run(a)), PaneAttention::Error);
+
+        assert!(read(&mut attention, CoreTab::Run(b)));
+        assert_eq!(attention.of(CoreTab::Run(b)), PaneAttention::None);
+        assert_eq!(band_view(&attention, &["run-1b"]).1, [false]);
+        assert_eq!(attention.of(CoreTab::Run(a)), PaneAttention::Error);
+
+        let (mut again, mut tabs_again) = (TabAttention::default(), RunTabs::default());
+        let a = tabs_again.open(pane("run-1a"));
+        again.observe(Some(&thread), None, &cache, &tabs_again);
+        assert!(read(&mut again, CoreTab::Run(a)));
+        assert_eq!(band_view(&again, &["run-1a"]).1, [false]);
+    }
+
+    // Given: a finished subagent of thr-1 that was read
+    // When: another thread is selected and thr-1 again, then the run works again and ends again
+    // Then: the read stays read over the round trip; the second end is unread, and a token
+    //       drawn before it cannot clear it; a run that went away is no longer followed
+    #[test]
+    fn a_read_end_stays_read_across_threads_and_a_second_end_is_unread() {
+        let mut cache = cache(&[
+            run("run-1a", "thr-1", Some("run-1"), RunPhase::Done),
+            run("run-2a", "thr-2", Some("run-2"), RunPhase::Done),
+        ]);
+        let (one, two) = (
+            ThreadId::new("thr-1").unwrap(),
+            ThreadId::new("thr-2").unwrap(),
+        );
+        let tabs = RunTabs::default();
+        let mut attention = TabAttention::default();
+        attention.observe(Some(&one), None, &cache, &tabs);
+        assert!(read_band(&mut attention, "run-1a", Some(true)));
+
+        attention.observe(Some(&two), None, &cache, &tabs);
+        attention.observe(Some(&one), None, &cache, &tabs);
+        assert_eq!(band_view(&attention, &["run-1a"]).1, [false]);
+
+        let before = attention.displayed_finished("run-1a");
+        cache.runs.get_mut("run-1a").unwrap().phase = RunPhase::Running;
+        attention.observe(Some(&one), None, &cache, &tabs);
+        assert_eq!(attention.finished("run-1a"), None);
+        cache.runs.get_mut("run-1a").unwrap().phase = RunPhase::Done;
+        attention.observe(Some(&one), None, &cache, &tabs);
+        assert_eq!(band_view(&attention, &["run-1a"]).1, [true]);
+        assert!(!attention.acknowledge(before, Some(true)));
+        assert_eq!(band_view(&attention, &["run-1a"]).1, [true]);
+
+        cache.runs.remove("run-1a");
+        attention.observe(Some(&one), None, &cache, &tabs);
+        assert_eq!(attention.finished("run-1a"), None);
+    }
+
+    // Given: a subagent that ended and a root that is done, both unread
+    // When: the finished subagent is read
+    // Then: the Conversation's own flag is untouched
+    #[test]
+    fn reading_a_finished_subagent_leaves_the_conversation_unread() {
+        let root = run("run-1", "thr-1", None, RunPhase::Done);
+        let cache = cache(&[
+            root.clone(),
+            run("run-1a", "thr-1", Some("run-1"), RunPhase::Done),
+        ]);
+        let mut attention = TabAttention::default();
+        attention.observe(Some(&root.thread), Some(&root), &cache, &RunTabs::default());
+        assert!(read_band(&mut attention, "run-1a", Some(true)));
+        assert_eq!(attention.of(CoreTab::Conversation), PaneAttention::Info);
     }
 }

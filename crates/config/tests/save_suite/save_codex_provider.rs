@@ -160,3 +160,141 @@ fn codex_model_override_preserves_other_model_fields() {
             .contains("context_window")
     );
 }
+
+const IDLE_OVERRIDE: &str = "\n[compaction.idle.providers.work]\ndelay = 7\n\n[compaction.idle.providers.work.models]\n\"gpt-5-codex\" = \"off\"\n";
+
+fn with_idle_override(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+    std::fs::create_dir_all(tmp.path().join(".agents/evorch")).expect("config directory");
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    config::save_codex_provider(&path, &codex("work")).unwrap();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(IDLE_OVERRIDE);
+    std::fs::write(&path, text).unwrap();
+    // The strict validation accepts it while the profile exists.
+    assert!(
+        load(tmp.path())
+            .compaction
+            .idle
+            .providers
+            .contains_key("work")
+    );
+    path
+}
+
+#[test]
+fn renaming_a_provider_moves_its_idle_compaction_override() {
+    // Given: a provider with an idle-compaction override
+    let tmp = tempfile::tempdir().unwrap();
+    let path = with_idle_override(&tmp);
+    // When: it is renamed through the edit path
+    config::save_codex_provider_edit(&path, &codex("renamed"), Some("work")).unwrap();
+    // Then: the override follows the new name and nothing stays under the old one
+    let loaded = load(tmp.path());
+    let providers = &loaded.compaction.idle.providers;
+    assert!(!providers.contains_key("work"));
+    let moved = &providers["renamed"];
+    assert_eq!(moved.delay, config::IdleDelay::Minutes(7));
+    assert_eq!(moved.models["gpt-5-codex"], config::IdleDelay::Off);
+}
+
+#[test]
+fn deleting_a_provider_drops_its_override_so_a_new_one_does_not_inherit_it() {
+    // Given
+    let tmp = tempfile::tempdir().unwrap();
+    let path = with_idle_override(&tmp);
+    config::save_openai_compatible_provider(&path, &openai("local")).unwrap();
+    // When: deleted, then another provider takes the name
+    config::delete_provider(&path, "work").unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("compaction.idle.providers.work"));
+    config::save_codex_provider(&path, &codex("work")).unwrap();
+    // Then: the new provider starts without the old override; the file still loads strictly
+    let loaded = load(tmp.path());
+    assert!(!loaded.compaction.idle.providers.contains_key("work"));
+    assert!(loaded.providers.contains_key("local"));
+}
+
+/// A user file with provider `work`, and a drop-in that defines its idle-compaction
+/// override: the layer the save cannot move.
+fn work_with_a_dropin_override(
+    tmp: &tempfile::TempDir,
+) -> (config::LoadOptions, std::path::PathBuf) {
+    let dir = tmp.path().join(".agents/evorch");
+    std::fs::create_dir_all(dir.join("config.d")).expect("config directory");
+    let path = dir.join("config.toml");
+    config::save_codex_provider(&path, &codex("work")).unwrap();
+    std::fs::write(
+        dir.join("config.d/idle.toml"),
+        "[compaction.idle.providers.work]\ndelay = 7\n",
+    )
+    .unwrap();
+    let options = config::LoadOptions {
+        user_config_dir: Some(dir),
+        read_env: false,
+        ..config::LoadOptions::default()
+    };
+    assert!(
+        Config::load_strict(&options)
+            .unwrap()
+            .compaction
+            .idle
+            .providers
+            .contains_key("work")
+    );
+    (options, path)
+}
+
+#[test]
+fn a_rename_or_delete_that_strands_an_override_in_another_layer_is_refused() {
+    // Given: provider `work` whose idle override lives in a drop-in
+    let tmp = tempfile::tempdir().unwrap();
+    let (options, path) = work_with_a_dropin_override(&tmp);
+    let before = std::fs::read(&path).unwrap();
+    let context = config::LayeredSaveContext::new(&options);
+
+    // When: it is renamed, then deleted
+    let renamed = context
+        .save_codex_provider_edit(
+            &path,
+            &codex("renamed"),
+            Some("work"),
+            config::CodexModelIntent::ExplicitModels,
+        )
+        .unwrap_err();
+    let deleted = context.delete_provider(&path, "work").unwrap_err();
+
+    // Then: both name the key to remove and leave the file untouched
+    for error in [renamed, deleted] {
+        assert!(
+            error.to_string().contains("compaction.idle.providers.work"),
+            "{error}"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn removing_the_override_first_lets_the_rename_through() {
+    // Given: the same layout, with the drop-in override removed
+    let tmp = tempfile::tempdir().unwrap();
+    let (options, path) = work_with_a_dropin_override(&tmp);
+    std::fs::remove_file(tmp.path().join(".agents/evorch/config.d/idle.toml")).unwrap();
+
+    // When: the provider is renamed
+    config::LayeredSaveContext::new(&options)
+        .save_codex_provider_edit(
+            &path,
+            &codex("renamed"),
+            Some("work"),
+            config::CodexModelIntent::ExplicitModels,
+        )
+        .unwrap();
+
+    // Then: it is saved
+    assert!(
+        Config::load_strict(&options)
+            .unwrap()
+            .providers
+            .contains_key("renamed")
+    );
+}

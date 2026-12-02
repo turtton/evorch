@@ -306,7 +306,7 @@ async fn btw_snapshot_after_agent_turn(
                 attempts: None,
                 run_id: run.to_string(),
                 purpose: event_bus::RequestPurpose::Agent,
-                btw: Some(registry.publisher(run)),
+                btw: Some(registry.publisher(run, crate::idle_compaction::system_clock())),
                 ..Default::default()
             },
             Role::Worker,

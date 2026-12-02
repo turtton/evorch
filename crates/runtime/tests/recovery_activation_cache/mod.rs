@@ -12,6 +12,7 @@ mod code_symbols;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluator_start_description;
+mod lane_open_plan_link;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_description;
@@ -59,6 +60,7 @@ enum SchemaCase {
     PlanLink,
     CodeSymbols,
     CodeSymbolsUnchanged,
+    LaneOpenPlanLink,
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -342,7 +344,9 @@ async fn recover_case(
     let shell_wake = matches!(schema_case, SchemaCase::ShellWake);
     let shell_poll = shell_wake || matches!(schema_case, SchemaCase::ShellPoll);
     let plan_link = matches!(schema_case, SchemaCase::PlanLink);
-    let plan_description = matches!(schema_case, SchemaCase::PlanDescription) || plan_link;
+    let lane_open_link = matches!(schema_case, SchemaCase::LaneOpenPlanLink);
+    let plan_description =
+        matches!(schema_case, SchemaCase::PlanDescription) || plan_link || lane_open_link;
     // Both plan scenarios need a conversation root with its trusted thread binding.
     let plan_conversation = plan_schema || plan_description;
     let schema_change = child_completion
@@ -499,8 +503,9 @@ async fn recover_case(
             apply_patch_description_override: apply_patch_description_change,
             shell_poll: shell_poll && !shell_wake,
             shell_wake,
-            plan_description: plan_description && !plan_link,
+            plan_description: plan_description && !plan_link && !lane_open_link,
             plan_link,
+            lane_open_plan_link: lane_open_link,
             ..Default::default()
         })
     });
@@ -1321,7 +1326,20 @@ async fn recover_case(
     } else if shell_poll {
         shell_poll_schema::assert_transition(&requests, after_index);
     }
-    if plan_link {
+    if lane_open_link {
+        lane_open_plan_link::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    } else if plan_link {
         plan_link_tools::assert_transition(
             h.wire,
             &requests,

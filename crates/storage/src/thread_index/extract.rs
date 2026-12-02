@@ -318,11 +318,11 @@ fn extract_block(
     Some(finish_block(locator, role, kind, tool_name, text, redactor))
 }
 
-/// The plan leaf a `delegate` call names is the caller's plan, not part of the call a reader of
-/// the history needs: the index keeps the call without that top-level field. The saved
-/// messages are not changed. Applied before the text is cut, so no JSON is read half-way.
+/// The plan leaf a `delegate` or `lane_open` call names is the caller's plan, not part of the call
+/// a reader of the history needs: the index keeps the call without that top-level field. The
+/// saved messages are not changed. Applied before the text is cut, so no JSON is read half-way.
 pub fn drop_plan_task_id(tool_name: Option<&str>, input: &mut Value) {
-    if tool_name == Some("delegate")
+    if matches!(tool_name, Some("delegate" | "lane_open"))
         && let Some(object) = input.as_object_mut()
     {
         object.remove("plan_task_id");

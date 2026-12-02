@@ -80,6 +80,8 @@ struct Service {
     scratch_hint: Option<ScratchHint>,
     /// How long an archive keeps its scratch and attachments.
     grace: crate::archive_grace::ArchiveGrace,
+    /// Ticks after every save that may change an archive state, for idle compaction waits.
+    archive_changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// What the ledger and the `threads` table already hold of a lane whose thread the sidebar
@@ -278,36 +280,44 @@ impl WorkspaceArea {
         let runtime = handles.runtime.clone();
         let reader = runtime.clone();
         let source = handles.source("workspace").ok();
+        let service = Arc::new(Service {
+            store: SidebarStore::new(handles.config_dir.join("sidebar.json")),
+            runtime: Some(runtime),
+            mirror: Some(handles.storage.clone()),
+            retention: Some(RetentionSource {
+                ownership_root: handles.ownership_root.clone(),
+                sidebar_path: handles.config_dir.join("sidebar.json"),
+                policy: runtime::thread_retention::policy_from_config(&handles.config.storage),
+            }),
+            protected: vec![canonical(&handles.config_dir)],
+            source,
+            tombstones: Box::new(move || {
+                let set = reader
+                    .with_storage_reader(|db| db.tombstones())
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default();
+                Ok(Arc::new(move |id: &str| set.contains_thread(id)))
+            }),
+            pager: Pager::default(),
+            changes: AtomicU64::new(0),
+            registered: Default::default(),
+            tasks: Some(handles.tasks.clone()),
+            needs_projection: AtomicBool::new(true),
+            scratch_hint: Some({
+                let archive = handles.scratch_archive.clone();
+                Arc::new(move |thread: &str| archive.hint(thread))
+            }),
+            grace: handles.archive_grace.clone(),
+            archive_changes: Arc::new(tokio::sync::watch::channel(0).0),
+        });
+        handles
+            .runtime
+            .set_thread_archive_authority(Arc::new(archive_read::HostArchive::new(
+                &service,
+                &handles.runtime,
+            )));
         Ok(Self {
-            inner: Some(Arc::new(Service {
-                store: SidebarStore::new(handles.config_dir.join("sidebar.json")),
-                runtime: Some(runtime),
-                mirror: Some(handles.storage.clone()),
-                retention: Some(RetentionSource {
-                    ownership_root: handles.ownership_root.clone(),
-                    sidebar_path: handles.config_dir.join("sidebar.json"),
-                    policy: runtime::thread_retention::policy_from_config(&handles.config.storage),
-                }),
-                protected: vec![canonical(&handles.config_dir)],
-                source,
-                tombstones: Box::new(move || {
-                    let set = reader
-                        .with_storage_reader(|db| db.tombstones())
-                        .map_err(|error| error.to_string())?
-                        .unwrap_or_default();
-                    Ok(Arc::new(move |id: &str| set.contains_thread(id)))
-                }),
-                pager: Pager::default(),
-                changes: AtomicU64::new(0),
-                registered: Default::default(),
-                tasks: Some(handles.tasks.clone()),
-                needs_projection: AtomicBool::new(true),
-                scratch_hint: Some({
-                    let archive = handles.scratch_archive.clone();
-                    Arc::new(move |thread: &str| archive.hint(thread))
-                }),
-                grace: handles.archive_grace.clone(),
-            })),
+            inner: Some(service),
         })
     }
 
@@ -356,6 +366,7 @@ impl WorkspaceArea {
                 needs_projection: AtomicBool::new(true),
                 scratch_hint: None,
                 grace: crate::archive_grace::ArchiveGrace::immediate(),
+                archive_changes: Arc::new(tokio::sync::watch::channel(0).0),
             })),
         }
     }
@@ -581,7 +592,11 @@ impl WorkspaceArea {
                 service.publish();
                 WorkspaceResult::Applied(done.applied)
             }
-            Err(rejection) => WorkspaceResult::Rejected(rejection),
+            Err(rejection) => {
+                // An archive may have been saved before a later step failed.
+                service.notify_archive_changed();
+                WorkspaceResult::Rejected(rejection)
+            }
         };
         Ok(CommandReply::with_result(CommandResult::Workspace(result)))
     }
@@ -1592,7 +1607,12 @@ impl Service {
         }
     }
 
+    fn notify_archive_changed(&self) {
+        self.archive_changes.send_modify(|tick| *tick += 1);
+    }
+
     fn publish(&self) {
+        self.notify_archive_changed();
         let Some(source) = &self.source else {
             return;
         };

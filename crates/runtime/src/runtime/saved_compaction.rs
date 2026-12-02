@@ -148,6 +148,7 @@ impl AgentRuntime {
             &mut context,
             event_bus::CompactionReason::Manual,
             None,
+            None,
             &mut events,
             &mut operation,
         )

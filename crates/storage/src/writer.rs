@@ -62,6 +62,13 @@ enum Command {
         crate::repo::conversation_plan::WriteRequest,
         ReplyTx<crate::conversation_plan::PlanApplied>,
     ),
+    LaneLinked(
+        Box<(
+            crate::lanes::NewLane,
+            crate::conversation_plan::LaneLinkRequest,
+        )>,
+        ReplyTx<crate::conversation_plan::LaneLinked>,
+    ),
     AdvanceHandoff(
         crate::handoffs::HandoffTransition,
         ReplyTx<crate::handoffs::HandoffReceipt>,
@@ -171,6 +178,7 @@ enum Command {
         Option<String>,
         crate::HostInputWrite,
         Option<crate::resume_intent::RecoveryContinueFence>,
+        Option<Arc<dyn crate::thread_index::SnapshotCommitGate>>,
         SnapshotReplyTx<(
             crate::thread_index::SnapshotReceipt,
             Vec<crate::HostInputTransition>,
@@ -990,6 +998,39 @@ impl StorageHandle {
                 consumed_reference_id.map(String::from),
                 host_inputs.clone(),
                 None,
+                None,
+                reply,
+            )
+        })
+    }
+
+    /// [`Self::save_snapshot_bundle_with_host_inputs`], except that the writer asks `gate`
+    /// right before the final COMMIT. A refusal rolls everything back and returns
+    /// [`crate::thread_index::SnapshotApiError::CommitDeclined`].
+    ///
+    /// # Errors
+    /// As the ungated save, plus a declined commit.
+    pub fn save_snapshot_bundle_with_host_inputs_gated(
+        &self,
+        write: &crate::thread_index::SnapshotWrite,
+        host_inputs: &crate::HostInputWrite,
+        gate: Arc<dyn crate::thread_index::SnapshotCommitGate>,
+    ) -> Result<
+        (
+            crate::thread_index::SnapshotReceipt,
+            Vec<crate::HostInputTransition>,
+        ),
+        crate::thread_index::SnapshotApiError,
+    > {
+        self.snapshot_request(|reply| {
+            Command::SaveSnapshotBundleWithEvidence(
+                Box::new(write.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+                host_inputs.clone(),
+                None,
+                Some(gate),
                 reply,
             )
         })
