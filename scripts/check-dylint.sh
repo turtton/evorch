@@ -9,12 +9,14 @@
 #   ui [--bless]       the UI tests of lints/ (the lints' own detection power;
 #                      no baseline); --bless rewrites lints/ui/*.stderr
 #   baseline-test      the tests of the baseline gate (scripts/dylint-baseline.sh)
+#   site-keys          the real lints on a small package in five variants, compared by the
+#                      baseline gate (scripts/tests/test_dylint_site_keys.sh)
 #   check [-p PKG]...  the lints over the product workspace, then the baseline
 #                      gate; -p narrows the run to a package (investigation: the
 #                      gate then checks violations only)
 #   shrink-baseline    full check, then delete the baseline entries that are gone
 #   bootstrap-baseline LINT   freeze the sites of a lint that is just introduced
-#   all                bootstrap, ui, baseline-test, check
+#   all                bootstrap, ui, baseline-test, site-keys, check
 #
 # Everything the nightly needs lives under $EVORCH_DYLINT_HOME/<pin> (default
 # ~/.cache/evorch-dylint/<pin>): rustup, cargo home, cargo-dylint, the driver,
@@ -209,6 +211,12 @@ cmd_ui() {
   return "$status"
 }
 
+cmd_site_keys() {
+  ensure_bootstrapped
+  identity lints "$root/lints"
+  stage site-keys scripts/tests/test_dylint_site_keys.sh
+}
+
 cmd_baseline_test() {
   stage baseline-tests bash -c "scripts/tests/test_dylint_baseline.sh && scripts/tests/test_check_dylint_runs.sh"
 }
@@ -321,13 +329,14 @@ while [[ $i -lt ${#cmds[@]} ]]; do
     ui)
       if [[ "${cmds[$i]:-}" == --bless ]]; then i=$((i + 1)); cmd_ui --bless || status=$?; else cmd_ui || status=$?; fi ;;
     baseline-test) cmd_baseline_test || status=$? ;;
+    site-keys) cmd_site_keys || status=$? ;;
     check)
       args=()
       while [[ $i -lt ${#cmds[@]} && "${cmds[$i]}" == -p ]]; do args+=(-p "${cmds[$((i + 1))]}"); i=$((i + 2)); done
       cmd_check "${args[@]}" || status=$? ;;
     shrink-baseline) cmd_check --mode shrink || status=$? ;;
     bootstrap-baseline) cmd_check --mode bootstrap "${cmds[$i]:?bootstrap-baseline needs a lint name}" || status=$?; i=$((i + 1)) ;;
-    all) cmd_bootstrap && cmd_ui && cmd_baseline_test && cmd_check || status=$? ;;
+    all) cmd_bootstrap && cmd_ui && cmd_baseline_test && cmd_site_keys && cmd_check || status=$? ;;
     run-dir) echo "$OUT"; quiet=1 ;; # for scripts/tests/test_check_dylint_runs.sh
     lock-probe) lock_probe "${cmds[@]:$i}" || status=$?; i=${#cmds[@]}; quiet=1 ;;
     *) die "unknown command: $c (see the top of this script)" ;;

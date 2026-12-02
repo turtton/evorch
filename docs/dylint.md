@@ -81,13 +81,40 @@ The key is what the lint itself reports as two notes of the diagnostic
 (`evorch-item:` the definition path of the owning item, `evorch-site:` the
 statement kind and the call's source, whitespace collapsed, and the branches,
 match arms, loops and closures around it within the item, named by their
-condition, pattern or head: `... [in if ready: else]`). It has no line number,
-no absolute path and no message text, so moving code down a file or rewording
-a message keeps a site the same site; a *different* call in the same file, a
-second copy of the same call in the same item, the same call in a moved item,
-or the same call in **another branch, arm or loop** of its function is a **new**
-site and fails. (Adding code before a site does not change its structure; adding
-an `if` around it does, and that is a re-key.)
+condition, pattern or head: `... [in if ready: else]`). Loops additionally name
+the branches around their source-written exits: a `break` targeting that loop,
+or a function `return` that crosses no closure. Implicit exits from `for`,
+`while`, `?` and `.await` do not count. For example:
+`for _ in 0..2000 (exits: break in if started.exists(): then)`.
+
+**The invariant is that structures coexisting in one item have distinct
+identities.** Every loop, closure, if branch and match arm of the item is
+counted, not only those with waits: identical labels get source-order ordinals
+(`closure`, `closure #2`, ...; the first stays unmarked). Thus moving a wait to
+another coexisting structure fails even when both heads and exit conditions
+are identical. Replacing a polling loop with one whose exit label differs also
+fails. Conditions, patterns and loop heads are whitespace-normalised and
+bounded to 80 characters; they are source labels, not semantic identities.
+A different call in the same file, a second copy of the same call in one
+item (counted separately), or a moved item is a new site.
+
+The key has no line number, absolute path or message text, so inserting lines,
+ordinary statements or rewording diagnostics preserves it. There is no hash of
+the whole body. Residual boundaries are deliberate:
+
+- Moving an identical call within the same block is not distinguished.
+- Removing a structure and rebuilding it with the same label/ordinal is not
+  distinguished (including a loop with the same head and same exits).
+- Inserting another same-label structure **before** an existing one changes
+  its ordinal and requires an explicit reviewed re-key. Adding an enclosing
+  `if` likewise changes the key.
+
+`scripts/check-dylint.sh site-keys` runs real Cargo JSON through the comparator:
+line/statement insertion passes; moving between same-head loops with different
+or identical exits, closures, if branches and match arms fails; rebuilding with
+a different exit fails. It also tests the residual boundaries above and
+cold/warm key equality. UI snapshots separately cover conditional `break` and
+`return`, labelled/nested loops, closure returns and desugared exits.
 
 - `scripts/dylint-baseline.sh compare` is the gate. It fails when the run did
   not finish (`build-finished` missing or not successful, a truncated message
@@ -149,7 +176,7 @@ A nightly with `rustc-dev` must not leak into anything else. The design:
 
 | what | how |
 |---|---|
-| The compiler | `lints/rust-toolchain.toml` is the one place the nightly is named. `flake.nix` reads it with fenix (`fromToolchainFile`) and the SHA-256 of that day's `channel-rust-nightly.toml`, so the bytes are pinned. The root `rust-toolchain.toml` (1.99.0), the `default`/`upstream-cargo`/`cef` dev shells and the dev shells and the dependency derivations (`evorch-deps`, `evorch-gui-cef-deps`) are untouched: their derivation paths are unchanged. The product and test derivations (`evorch`, `checks.tests`, ...) do change, because their source is the whole repository and now contains `scripts/`, `docs/` and `.github` files of this change; `lints/` is not in it. |
+| The compiler | `lints/rust-toolchain.toml` is the one place the nightly is named. `flake.nix` reads it with fenix (`fromToolchainFile`) and the SHA-256 of that day's `channel-rust-nightly.toml`, so the bytes are pinned. The root `rust-toolchain.toml` (1.99.0), the `default`/`upstream-cargo`/`cef` dev shells and the dependency derivations (`evorch-deps`, `evorch-gui-cef-deps`) are untouched: their derivation paths are unchanged. The product and test derivations (`evorch`, `checks.tests`, ...) do change, because their source is the whole repository and now contains `scripts/`, `docs/` and `.github` files of this change; `lints/` is not in it. |
 | The shell | `devShells.dylint` is its own `mkShell`: no turtton/cargo fork, no sccache, no lefthook hook, no `mold`. `cargo` and `rustc` on its PATH are **rustup's proxies**, because cargo-dylint asks rustup. |
 | rustup | `RUSTUP_HOME` is private, holds one toolchain (a symlink to the fenix store path under the official name `nightly-2026-08-20-<host>`), `RUSTUP_AUTO_INSTALL=0`, and `RUSTUP_TOOLCHAIN` names it. Nothing is downloaded and a missing toolchain is an error, never another compiler. |
 | Cargo and caches | `CARGO_HOME`, the cargo-dylint prefix, `DYLINT_DRIVER_PATH`, the rust-clippy clone (`DYLINT_CLIPPY_REPO`) and `CARGO_TARGET_DIR` all live under `$EVORCH_DYLINT_HOME/<pin>` (default `~/.cache/evorch-dylint/<pin>`), where `<pin>` is the nix hash of the toolchain and the dylint version: a new pin starts a new directory and an old one is deleted by hand. Not the fork's `~/.cargo/targets`, not `target/`. |
@@ -195,15 +222,28 @@ driver 42 MiB, cargo-dylint 12 MiB; plus 1.8 GiB of nix store for the toolchain.
 A warm run still shows every site (cargo replays the diagnostics of an unchanged
 unit), so the baseline gate sees the same result cold and warm.
 
+After adding the structural-key regression suite, two local `all` runs took
+142 s / 36 s in stage totals (first: workspace rebuild, **not** an empty home).
+The new `site-keys` stage took 27 s / 28 s: its 191 MiB private target is rebuilt
+and removed on every invocation. Both runs found 10 site groups, no new or
+shrinkable entry, and emitted identical nonempty item/site keys. Largest observed
+persistent sizes were target 4387 MiB, cargo home 1476 MiB, clippy 133 MiB,
+driver 42 MiB and prefix 12 MiB (6050 MiB total, plus the temporary 191 MiB
+and the Nix closures above). These are measured directory sizes, not a
+filesystem-wide peak.
+
 Delete `~/.cache/evorch-dylint/<pin>` to start cold, when no dylint run is
-active. Runs in parallel with one pin (two worktrees) are fine: each run writes
-its JSON, stderr, target list, timings and UI temp files into its own
+active. Each run writes its JSON, stderr, target list, timings and UI temp files
+into its own
 `<pin>/runs/run.XXXXXX/`, removed when it ends (`EVORCH_DYLINT_KEEP_OUT=1`
-keeps it; one older than a day is swept). Only the bootstrap assets (cargo-dylint, the
+keeps it; one older than a day is swept). The bootstrap assets (cargo-dylint, the
 rust-clippy clone, the driver) are shared, and building them takes the lock
 `<pin>/bootstrap.lock` (a directory naming its owner's pid; a lock whose owner
 is gone is taken over); cargo itself serialises the shared target and cargo
-home.
+home. This isolates the run's output, not its compiled artifacts: the target
+directory is shared by pin. Serialise runs of different source revisions;
+the site-key tests use a private temporary target to avoid replaying diagnostics
+from another same-named fixture or reference library.
 
 ## Updating the pin
 
@@ -251,6 +291,7 @@ the older cache. The measured keys of the introduction are in the PR description
 | `lints/baselines/` | the baselines |
 | `scripts/check-dylint.sh` | the entry |
 | `scripts/dylint-baseline.sh`, `scripts/tests/test_dylint_baseline.sh`, `scripts/tests/test_check_dylint_runs.sh` | the gate and its tests; the tests of per-run directories and the bootstrap lock |
+| `scripts/tests/test_dylint_site_keys.sh`, `lints/fixtures/site-keys/` | end-to-end site identity tests over real Cargo diagnostics and source variants |
 | `flake.nix` | `dylintToolchain`, `devShells.dylint`, the `lints/` filter of the crane source |
 | `.github/workflows/ci.yml` | the `dylint` job |
 

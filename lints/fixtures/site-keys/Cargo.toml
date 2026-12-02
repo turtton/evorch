@@ -1,0 +1,9 @@
+# A tiny package for scripts/tests/test_dylint_site_keys.sh: the real lints run on
+# each of the variants/ as `tests/waits.rs`, and the baseline gate compares them.
+[package]
+name = "site-keys-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]

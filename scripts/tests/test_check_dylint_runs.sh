@@ -17,6 +17,7 @@ printf '#!/usr/bin/env bash\necho "host: x86_64-unknown-linux-gnu"\n' > "$work/t
 chmod +x "$work/toolchain/bin/rustc"
 
 export EVORCH_DYLINT_TOOLCHAIN_DIR="$work/toolchain" EVORCH_DYLINT_HOME="$work/home"
+unset EVORCH_DYLINT_KEEP_OUT
 fails=0
 check() { # <name> <command...>
   local name=$1
