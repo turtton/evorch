@@ -127,8 +127,20 @@ outline cannot name, such as a canvas; refs stay the default.
   paths and sizes against the user's request. An ordinary denial or review
   failure stops the upload. A critical approval goes to the user. In `user`
   the confirmation shows the receiving frame's origin and filenames and sizes.
-  Chromium, outside the sandbox, reads the accepted files itself. The page
-  can send them only through the proxy and Fetch rules below.
+  Core opens each approved file through its sandbox boundary and gives Chromium
+  a private copy of exactly the bytes that passed the credential check. The copy
+  keeps the resolved filename. Reviewed uploads send the same snapshot that was
+  reviewed, even if the source has since changed. The page can send the files
+  only through the proxy and Fetch rules below.
+  The copies live under `/var/tmp/evorch-browser-upload-<uid>`. If the run's
+  sandbox includes the staging directory, any ancestor, or any descendant,
+  the upload is refused. This is checked before copying and immediately before
+  dispatch. It does not cover allowed directories added after upload or the
+  boundaries of other projects' runs.
+  Chromium may read the copies after the tool returns, so it keeps them until
+  its process group is confirmed reaped. They can accumulate in long-lived
+  browser sessions, and remain on disk if reap cannot be confirmed or core is
+  forcibly terminated.
 - **`yolo` skips the URL and upload reviews, not the technical checks.** The
   proxy and NetworkGuard still permit loopback and RFC1918 addresses: review
   no longer stops inappropriate requests to these addresses, sensitive data in

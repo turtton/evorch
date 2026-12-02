@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use browser::agent::{AgentError, CdpTarget, PageAgent, PageProvider};
+use browser::agent::{AgentError, CdpTarget, PageAgent, PageProvider, UploadOwner};
 use config::EscalationApproval::{Auto, Off, User, Yolo};
 use providers::{ContentBlock, Message, Role as MessageRole};
 use sandbox::{
@@ -39,6 +39,7 @@ struct Target {
     effects: Arc<AtomicUsize>,
     file_input: bool,
     document: AtomicUsize,
+    uploaded: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -68,6 +69,10 @@ impl CdpTarget for Target {
             "DOM.setFileInputFiles" => {
                 assert_eq!(params["backendNodeId"], 7);
                 assert_eq!(params["files"].as_array().unwrap().len(), 1);
+                self.uploaded
+                    .lock()
+                    .unwrap()
+                    .push(params["files"][0].as_str().unwrap().into());
                 self.effects.fetch_add(1, Ordering::SeqCst);
                 json!({})
             }
@@ -102,6 +107,7 @@ enum DuringApproval {
     Keep,
     SwitchOff,
     ReplaceDocument,
+    UpdateSource,
 }
 
 struct Execution {
@@ -112,6 +118,7 @@ struct Execution {
     model: Arc<ScriptedModel>,
     workspace: tempfile::TempDir,
     target: Arc<Target>,
+    uploads: UploadOwner,
 }
 
 impl Execution {
@@ -134,8 +141,10 @@ impl Execution {
             effects: effects.clone(),
             file_input,
             document: AtomicUsize::new(0),
+            uploaded: Default::default(),
         });
-        let page = Arc::new(PageAgent::new(target.clone()));
+        let uploads = UploadOwner::default();
+        let page = Arc::new(PageAgent::with_upload_owner(target.clone(), &uploads));
         page.snapshot().await.unwrap();
         let mut executor = ToolExecutor::new(runtime.shared.bus.clone())
             .with_policy(policy)
@@ -160,6 +169,7 @@ impl Execution {
             model,
             workspace,
             target,
+            uploads,
         }
     }
 
@@ -205,6 +215,9 @@ impl Execution {
                                     DuringApproval::Keep => {}
                                     DuringApproval::SwitchOff => self.runtime.set_sandbox_escalation(Off, false),
                                     DuringApproval::ReplaceDocument => { self.target.document.fetch_add(1, Ordering::SeqCst); }
+                                    DuringApproval::UpdateSource => {
+                                        std::fs::write(self.workspace.path().join("report.txt"), "a later revision").unwrap();
+                                    }
                                 }
                                 ApprovalRegistry::for_bus(&self.runtime.shared.bus)
                                     .resolve_presented(call_id, approve, ApprovalProvenance::CLI).unwrap();
@@ -244,6 +257,7 @@ impl Execution {
         let run = self.state.task.run_id;
         self.runtime.cancel(run).unwrap();
         self.runtime.wait(run).await.unwrap();
+        self.uploads.confirmed_reap();
     }
 }
 
@@ -473,6 +487,35 @@ async fn a_reviewed_upload_does_not_dispatch_to_a_replaced_document() {
         .await;
     assert!(!ok);
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn a_reviewed_upload_dispatches_the_reviewed_snapshot() {
+    let mut fixture = Execution::new(None, true, true, ApprovalPolicy::allow_all()).await;
+    fixture.runtime.set_sandbox_escalation(User, false);
+    let original = fixture.workspace.path().join("report.txt");
+    let (ok, _) = fixture
+        .invoke(
+            "browser_upload_file",
+            json!({"ref":"e7", "paths":[original]}),
+            Some(true),
+            DuringApproval::UpdateSource,
+        )
+        .await;
+    assert!(ok);
+    {
+        let uploads = fixture.target.uploaded.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        let staged = std::path::Path::new(&uploads[0]);
+        assert_ne!(staged, original);
+        assert_eq!(staged.file_name(), original.file_name());
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), "safe text");
+        assert_eq!(
+            std::fs::read_to_string(original).unwrap(),
+            "a later revision"
+        );
+    }
     fixture.finish().await;
 }
 

@@ -68,6 +68,30 @@ async fn start(root: &Path) {
     .await
     .unwrap();
 }
+
+fn stage_upload(owner: &Chromium, root: &Path) -> PathBuf {
+    let mut batch = sandbox::upload::UploadBatch::new_in(root, &[]).unwrap();
+    batch
+        .write("report.txt".as_ref(), b"accepted bytes")
+        .unwrap();
+    let file = PathBuf::from(&batch.paths()[0]);
+    owner.upload_inbox().retain(batch).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"accepted bytes");
+    file
+}
+
+#[tokio::test]
+async fn confirmed_reap_removes_upload_copies() {
+    let root = tempfile::tempdir().unwrap();
+    let executable = fixture(root.path());
+    let profile = tempfile::tempdir().unwrap();
+    let proxy = Proxy::start(Arc::new(Allow)).await.unwrap();
+    let (mut owner, _) = Chromium::spawn(executable, profile, proxy).await.unwrap();
+    let file = stage_upload(&owner, root.path());
+    let directory = file.parent().unwrap().parent().unwrap();
+    owner.retire().unwrap().await.unwrap().unwrap();
+    assert!(!directory.exists());
+}
 fn env(bytes: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
     bytes
         .split(|&b| b == 0)
@@ -359,6 +383,7 @@ async fn launch_contract_and_cleanup_in_controlled_environment() {
     let proxy = Proxy::start(Arc::new(Allow)).await.unwrap();
     let proxy_done = proxy.completion();
     let (mut unconfirmed, _) = Chromium::spawn(exe, profile, proxy).await.unwrap();
+    let kept_upload = stage_upload(&unconfirmed, &root);
     ready.event(Some("pid")).await;
     tree.capture(std::process::id() as i32);
     let helper = tree
@@ -371,6 +396,7 @@ async fn launch_contract_and_cleanup_in_controlled_environment() {
     tree.assert_group_dead(helper_group);
     assert!(unconfirmed.retire().unwrap().await.unwrap().is_err());
     assert!(kept.exists(), "unconfirmed reap must retain the profile");
+    assert_eq!(std::fs::read(kept_upload).unwrap(), b"accepted bytes");
     proxy_done.wait().await;
     drop(unconfirmed);
     drop(tree); // outer pidfds recover target, NOT the failed reaper

@@ -879,7 +879,11 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
     )
     .unwrap();
     let page = Arc::new(UploadPage::default());
-    let agent = Arc::new(browser::agent::PageAgent::new(page.clone()));
+    let owner = browser::agent::UploadOwner::default();
+    let agent = Arc::new(browser::agent::PageAgent::with_upload_owner(
+        page.clone(),
+        &owner,
+    ));
     agent.snapshot().await.unwrap();
     let browsing = |bounded: bool| {
         let executor = ToolExecutor::with_standard_tools_in(
@@ -912,6 +916,9 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
     let read_only = upload(&bounded, layout.readonly.join("shared.txt"))
         .await
         .unwrap();
+    let scratch = upload(&bounded, layout.scratch.join("tmp.txt"))
+        .await
+        .unwrap();
     let outside = denial(upload(&bounded, layout.outside.join("secret.txt")).await);
     let linked = denial(upload(&bounded, layout.project.join("escape.txt")).await);
     let cargo_secret = denial(upload(&bounded, layout.cargo.join("credentials.toml")).await);
@@ -920,6 +927,7 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
     // Then: only readable files reached the page, checked after resolving links.
     assert!(!inside.is_error, "{}", inside.content);
     assert!(!read_only.is_error, "{}", read_only.content);
+    assert!(!scratch.is_error, "{}", scratch.content);
     for reason in [&outside, &linked, &cargo_secret] {
         assert!(reason.contains("cannot be uploaded"), "{reason}");
     }
@@ -931,13 +939,21 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
         unbounded.contains("needs the run's sandbox boundary"),
         "{unbounded}"
     );
-    assert_eq!(
-        *page.files.lock().unwrap(),
-        [
-            json!([layout.project.join("inside.txt")]),
-            json!([layout.readonly.join("shared.txt")]),
-        ]
-    );
+    let calls = page.files.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    for (files, (source, content)) in calls.iter().zip([
+        (layout.project.join("inside.txt"), "project file"),
+        (layout.readonly.join("shared.txt"), "read-only file"),
+        (layout.scratch.join("tmp.txt"), "scratch file"),
+    ]) {
+        let paths = files.as_array().unwrap();
+        assert_eq!(paths.len(), 1);
+        let staged = Path::new(paths[0].as_str().unwrap());
+        assert_ne!(staged, source);
+        assert_eq!(staged.file_name(), source.file_name());
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), content);
+    }
+    owner.confirmed_reap();
 }
 
 const SOURCE: &str = "pub fn find_me() {}\n";

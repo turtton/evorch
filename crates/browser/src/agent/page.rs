@@ -2,13 +2,23 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use sandbox::upload::UploadBatch;
 use serde_json::{Value, json};
 
+use super::upload::{UploadInbox, UploadOwner};
 use super::{AgentError, CdpTarget, Redaction, Snapshot, keys, snapshot};
 
 mod wait;
 
 pub use wait::{WaitFor, WaitLimits, WaitOutcome, Waited};
+
+fn upload_label(reference: &str, files: &[String]) -> String {
+    let names: Vec<_> = files
+        .iter()
+        .map(|file| file.rsplit('/').next().unwrap_or(file))
+        .collect();
+    format!("upload {reference} {names:?}")
+}
 
 /// How [`PageAgent::outline`] shows the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +130,7 @@ fn find_frame<'a>(tree: &'a Value, id: &str) -> Option<&'a Value> {
 /// [`PageAgent::snapshot`]; others are rejected so the model re-reads the page.
 pub struct PageAgent {
     target: Arc<dyn CdpTarget>,
+    uploads: Option<UploadInbox>,
     refs: Mutex<BTreeSet<i64>>,
     /// The outline lines of the last read, which changes are counted from.
     last: Mutex<Option<Vec<snapshot::Line>>>,
@@ -132,8 +143,21 @@ pub struct PageAgent {
 
 impl PageAgent {
     pub fn new(target: Arc<dyn CdpTarget>) -> Self {
+        Self::with_upload_inbox(target, None)
+    }
+
+    /// Construct a page whose browser owner can retain staged uploads.
+    pub fn with_upload_owner(target: Arc<dyn CdpTarget>, owner: &UploadOwner) -> Self {
+        Self::with_upload_inbox(target, Some(owner.inbox()))
+    }
+
+    pub(super) fn with_upload_inbox(
+        target: Arc<dyn CdpTarget>,
+        uploads: Option<UploadInbox>,
+    ) -> Self {
         Self {
             target,
+            uploads,
             refs: Mutex::new(BTreeSet::new()),
             last: Mutex::default(),
             blocked: Mutex::default(),
@@ -624,11 +648,45 @@ impl PageAgent {
         files: &[String],
         approved: Option<&UploadTarget>,
     ) -> Result<(), AgentError> {
-        let names: Vec<&str> = files
-            .iter()
-            .map(|file| file.rsplit('/').next().unwrap_or(file))
-            .collect();
-        self.act(format!("upload {reference} {names:?}"), async {
+        self.upload(
+            reference,
+            upload_label(reference, files),
+            approved,
+            false,
+            || Ok(json!(files)),
+        )
+        .await
+    }
+
+    /// Complete all pre-send checks before handing the batch to this page's
+    /// launch generation, which may have to retain it even if CDP fails.
+    pub async fn upload_staged_files_to(
+        &self,
+        reference: &str,
+        batch: UploadBatch,
+        approved: Option<&UploadTarget>,
+        check_regions: impl FnOnce(&UploadBatch) -> Result<(), AgentError>,
+    ) -> Result<(), AgentError> {
+        let label = upload_label(reference, batch.paths());
+        self.upload(reference, label, approved, true, || {
+            let files = json!(batch.paths());
+            let inbox = self.uploads.as_ref().ok_or_else(UploadInbox::unavailable)?;
+            check_regions(&batch)?;
+            inbox.retain(batch)?;
+            Ok(files)
+        })
+        .await
+    }
+
+    async fn upload(
+        &self,
+        reference: &str,
+        label: String,
+        approved: Option<&UploadTarget>,
+        staged: bool,
+        prepare: impl FnOnce() -> Result<Value, AgentError>,
+    ) -> Result<(), AgentError> {
+        self.act(label, async {
             let node = self.node(reference)?;
             if let Some(approved) = approved {
                 let current = self.upload_destination(node).await?;
@@ -639,12 +697,21 @@ impl PageAgent {
                 }
             }
             self.check_file_input(reference, node).await?;
+            let files = prepare()?;
             self.target
                 .call(
                     "DOM.setFileInputFiles",
                     json!({"files": files, "backendNodeId": node}),
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    if staged {
+                        // A CDP error may include the private paths in its input.
+                        AgentError::Refused("Chromium did not accept the upload files".into())
+                    } else {
+                        error
+                    }
+                })?;
             self.target.settle().await
         })
         .await

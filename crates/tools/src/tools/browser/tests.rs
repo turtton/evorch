@@ -9,6 +9,11 @@ use serde_json::Value;
 use super::*;
 use crate::network_guard::{DnsResolver, NetworkGuardError};
 
+type DescribeBarrier = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 #[derive(Default)]
 struct FakePage {
     calls: Mutex<Vec<String>>,
@@ -16,6 +21,8 @@ struct FakePage {
     events: FakeEvents,
     /// AX nodes that replace the single link when set.
     nodes: Mutex<Option<Value>>,
+    describe: Mutex<Option<DescribeBarrier>>,
+    fail_settle: std::sync::atomic::AtomicBool,
 }
 
 struct FakeEvents(tokio::sync::watch::Sender<PageEvents>);
@@ -43,6 +50,11 @@ impl CdpTarget for FakePage {
             }]}),
             "Runtime.evaluate" => json!({"result": {"value": "https://example.test/"}}),
             "DOM.describeNode" => {
+                let describe = self.describe.lock().unwrap().take();
+                if let Some((ready, release)) = describe {
+                    ready.send(()).unwrap();
+                    release.await.unwrap();
+                }
                 json!({"node": {"nodeName": "INPUT", "localName": "input", "attributes": ["type", "file"]}})
             }
             "DOMSnapshot.captureSnapshot" => json!({
@@ -76,6 +88,14 @@ impl CdpTarget for FakePage {
         Ok(())
     }
 
+    async fn settle(&self) -> Result<(), AgentError> {
+        if self.fail_settle.load(std::sync::atomic::Ordering::Relaxed) {
+            Err(AgentError::Navigation("fixture did not settle".into()))
+        } else {
+            Ok(())
+        }
+    }
+
     async fn page_events(
         &self,
     ) -> Result<Option<tokio::sync::watch::Receiver<PageEvents>>, AgentError> {
@@ -87,6 +107,7 @@ type OpenPage = (Arc<FakePage>, Arc<PageAgent>);
 
 #[derive(Default)]
 struct FakeProvider {
+    uploads: browser::agent::UploadOwner,
     pages: tokio::sync::Mutex<HashMap<String, OpenPage>>,
     tabs: Mutex<Vec<TabInfo>>,
     news: Mutex<Vec<String>>,
@@ -113,7 +134,7 @@ impl PageProvider for FakeProvider {
         let mut pages = self.pages.lock().await;
         let (_, agent) = pages.entry(key.to_owned()).or_insert_with(|| {
             let page = Arc::new(FakePage::default());
-            let agent = Arc::new(PageAgent::new(page.clone()));
+            let agent = Arc::new(PageAgent::with_upload_owner(page.clone(), &self.uploads));
             (page, agent)
         });
         Ok(Arc::clone(agent))
@@ -427,60 +448,128 @@ async fn page_operations_return_the_outline_and_dialogs_are_listed() {
     }
 }
 
+fn upload_executor(
+    provider: Arc<FakeProvider>,
+    boundary: &sandbox::SandboxBoundary,
+    base: &std::path::Path,
+) -> crate::ToolExecutor {
+    let mut executor = crate::ToolExecutor::new(Arc::new(event_bus::EventBus::new(64)))
+        .with_policy(sandbox::ApprovalPolicy::allow_all())
+        .with_browser_provider(provider, BrowserToolOptions::default());
+    executor.set_file_boundary(boundary);
+    executor.upload_base = Some(base.to_owned());
+    executor
+}
+
+async fn execute_upload(
+    executor: &crate::ToolExecutor,
+    paths: Value,
+) -> Result<ToolResult, ToolError> {
+    executor
+        .execute(
+            &context("run-a"),
+            "browser_upload_file",
+            "upload",
+            json!({"ref":"e5","paths":paths}),
+        )
+        .await
+}
+
+fn assert_no_copies(base: &std::path::Path) {
+    for parent in std::fs::read_dir(base).unwrap() {
+        assert_eq!(
+            std::fs::read_dir(parent.unwrap().path()).unwrap().count(),
+            0
+        );
+    }
+}
+
 #[tokio::test]
-async fn uploads_resolve_links_and_refuse_credentials_and_non_files() {
+async fn uploads_preserve_name_order_bytes_and_lifetime_and_refuse_non_files() {
+    use std::path::Path;
     let dir = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    std::fs::write(root.join("report.txt"), "quarterly numbers").unwrap();
-    std::os::unix::fs::symlink(root.join("report.txt"), root.join("latest.txt")).unwrap();
+    let contents = b"quarterly numbers\xff";
+    let name = "定例 レポート.txt";
+    let report = root.join(name);
+    std::fs::write(&report, contents).unwrap();
+    std::fs::create_dir(root.join("other")).unwrap();
+    let other = root.join("other").join(name);
+    std::fs::write(&other, b"").unwrap();
+    std::os::unix::fs::symlink(&report, root.join("latest.txt")).unwrap();
+    let credential = root.join("id_ed25519");
     std::fs::write(
-        root.join("id_ed25519"),
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+        &credential,
+        ["-----BEGIN", "OPENSSH PRIVATE KEY-----\n"].join(" "),
     )
     .unwrap();
     let provider = Arc::new(FakeProvider::default());
-    let upload = |paths: Vec<std::path::PathBuf>| {
-        let tool = tool(&provider, "browser_upload_file");
-        async move {
-            tool.execute_with_context(&context("run-a"), json!({"ref": "e5", "paths": paths}))
-                .await
-                .unwrap()
-        }
-    };
-    tool(&provider, "browser_snapshot")
-        .execute_with_context(&context("run-a"), json!({}))
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
         .await
         .unwrap();
+    let boundary = sandbox::SandboxBoundary::new(root.clone());
+    let executor = upload_executor(provider.clone(), &boundary, base.path());
 
-    let linked = upload(vec![root.join("latest.txt")]).await;
-    let credential = upload(vec![root.join("report.txt"), root.join("id_ed25519")]).await;
-    let directory = upload(vec![root.clone()]).await;
-    let missing = upload(vec![root.join("absent.txt")]).await;
-
-    assert!(!linked.is_error, "{}", linked.content);
+    let direct = tool(&provider, "browser_upload_file")
+        .execute_with_context(&context("run-a"), json!({"ref":"e5","paths":[report]}))
+        .await
+        .unwrap();
+    assert!(direct.is_error && direct.content.contains("needs the run's sandbox boundary"));
+    let partial = execute_upload(&executor, json!([report, credential]))
+        .await
+        .unwrap();
     assert!(
-        credential.is_error && credential.content.contains("private-key-block"),
+        partial.is_error && partial.content.contains("private-key-block"),
         "{}",
-        credential.content
+        partial.content
     );
+    let directory = execute_upload(&executor, json!([root])).await.unwrap();
     assert!(
         directory.is_error && directory.content.contains("not a regular file"),
         "{}",
         directory.content
     );
-    assert!(missing.is_error, "{}", missing.content);
-    assert_eq!(
-        provider.uploaded("run-a").await,
-        [json!([root.join("report.txt")])],
-        "only the resolved, credential-free upload reached the page"
+    assert!(
+        execute_upload(&executor, json!([root.join("absent.txt")]))
+            .await
+            .is_err()
     );
-    let upload_tool = tool(&provider, "browser_upload_file");
-    assert!(upload_tool.permissions().fs_read && upload_tool.permissions().network);
+    assert!(provider.uploaded("run-a").await.is_empty());
+    assert_no_copies(base.path());
+
+    let result = execute_upload(&executor, json!([root.join("latest.txt"), other, report]))
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    let another = execute_upload(&executor, json!([report])).await.unwrap();
+    assert!(!another.is_error, "{}", another.content);
+    std::fs::write(&report, "a later edit").unwrap();
+    let uploaded = provider.uploaded("run-a").await;
+    let first_paths = uploaded[0].as_array().unwrap();
+    assert_eq!(first_paths.len(), 3);
+    let mut parents = std::collections::BTreeSet::new();
+    for (value, expected) in first_paths.iter().zip([contents.as_slice(), b"", contents]) {
+        let staged = Path::new(value.as_str().unwrap());
+        assert_ne!(staged, report);
+        assert_ne!(staged, other);
+        assert_eq!(staged.file_name().unwrap(), name);
+        assert_eq!(std::fs::read(staged).unwrap(), expected);
+        assert!(parents.insert(staged.parent().unwrap()));
+        assert!(!result.content.contains(staged.to_str().unwrap()));
+    }
+    provider.uploads.confirmed_reap();
+    assert_no_copies(base.path());
 }
 
 #[tokio::test]
 async fn upload_review_names_the_receiving_site_and_workspace_relative_files() {
     let dir = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir(root.join("docs")).unwrap();
     std::fs::write(root.join("docs/report.txt"), "quarterly numbers").unwrap();
@@ -488,13 +577,18 @@ async fn upload_review_names_the_receiving_site_and_workspace_relative_files() {
     std::fs::write(elsewhere.path(), "1234").unwrap();
     let provider = Arc::new(FakeProvider::default());
     let args = json!({"ref": "e5", "paths": [root.join("docs/report.txt"), elsewhere.path()]});
+    let boundary = sandbox::SandboxBoundary::new(root.clone()).read_only(elsewhere.path());
+    let executor = upload_executor(provider.clone(), &boundary, base.path());
 
-    let before_page = upload_review(provider.as_ref(), "run-a", &args, Some(&root)).await;
+    let before_page = executor
+        .browser_upload_review("run-a", "upload", &args)
+        .await;
     tool(&provider, "browser_snapshot")
         .execute_with_context(&context("run-a"), json!({}))
         .await
         .unwrap();
-    let (facts, _) = upload_review(provider.as_ref(), "run-a", &args, Some(&root))
+    let (facts, approval) = executor
+        .browser_upload_review("run-a", "upload", &args)
         .await
         .unwrap();
 
@@ -519,6 +613,313 @@ async fn upload_review_names_the_receiving_site_and_workspace_relative_files() {
             .any(|call| call == "DOM.setFileInputFiles"),
         "reviewing never uploads"
     );
+    drop(approval);
+    assert_no_copies(base.path());
+}
+
+#[tokio::test]
+async fn reviewed_upload_is_scoped_to_one_call_and_cannot_be_reused() {
+    let work = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let input = work.path().join("report.txt");
+    let second = work.path().join("notes.txt");
+    std::fs::write(&input, "reviewed").unwrap();
+    std::fs::write(&second, "other").unwrap();
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let executor = upload_executor(
+        provider.clone(),
+        &sandbox::SandboxBoundary::new(work.path().to_owned()),
+        base.path(),
+    );
+    let args = json!({"ref":"e5","paths":[input]});
+    let (_, approval) = executor
+        .browser_upload_review("run-a", "right-call", &args)
+        .await
+        .unwrap();
+    let ctx = ToolExecutionContext {
+        browser_upload_approval: Some(Arc::new(approval)),
+        ..context("run-a")
+    };
+    let call = |call, args| executor.execute(&ctx, "browser_upload_file", call, args);
+    assert!(call("wrong-call", args.clone()).await.is_err());
+    assert!(
+        call("right-call", json!({"ref":"e5","paths":[second]}))
+            .await
+            .is_err()
+    );
+    assert!(provider.uploaded("run-a").await.is_empty());
+    std::fs::remove_file(&input).unwrap();
+    assert!(!call("right-call", args.clone()).await.unwrap().is_error);
+    assert!(call("right-call", args).await.unwrap().is_error);
+    let uploads = provider.uploaded("run-a").await;
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(
+        std::fs::read(uploads[0][0].as_str().unwrap()).unwrap(),
+        b"reviewed"
+    );
+    provider.uploads.confirmed_reap();
+    assert_no_copies(base.path());
+}
+
+#[tokio::test]
+async fn review_does_not_keep_a_revoked_file_grant_or_a_replaced_page() {
+    use sandbox::{LivePaths, PathAccess, SandboxBoundary};
+    let work = tempfile::tempdir().unwrap();
+    let inputs = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let input = inputs.path().join("report.txt");
+    std::fs::write(&input, "reviewed").unwrap();
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let grants = vec![inputs.path().to_owned()];
+    let live = LivePaths::new(grants.clone());
+    let executor = upload_executor(
+        provider.clone(),
+        &SandboxBoundary::new(work.path().to_owned())
+            .with_allowed(live.clone(), PathAccess::ReadOnly),
+        base.path(),
+    );
+    let args = json!({"ref":"e5","paths":[input]});
+    for replacement in [false, true] {
+        let (_, approval) = executor
+            .browser_upload_review("run-a", "upload", &args)
+            .await
+            .unwrap();
+        let ctx = ToolExecutionContext {
+            browser_upload_approval: Some(Arc::new(approval)),
+            ..context("run-a")
+        };
+        if replacement {
+            assert!(provider.close("run-a").await);
+            provider
+                .page("run-a")
+                .await
+                .unwrap()
+                .snapshot()
+                .await
+                .unwrap();
+        } else {
+            live.set(Vec::new());
+        }
+        let result = executor
+            .execute(&ctx, "browser_upload_file", "upload", args.clone())
+            .await;
+        if replacement {
+            assert!(result.unwrap().content.contains("upload page changed"));
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(provider.uploaded("run-a").await.is_empty());
+        drop(ctx);
+        assert_no_copies(base.path());
+        live.set(grants.clone());
+    }
+}
+
+#[tokio::test]
+async fn executor_upload_refuses_a_target_removed_before_open() {
+    let work = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let input = work.path().canonicalize().unwrap().join("report.txt");
+    std::fs::write(&input, "approved").unwrap();
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let executor = upload_executor(
+        provider.clone(),
+        &sandbox::SandboxBoundary::new(work.path().to_owned()),
+        base.path(),
+    );
+    let remove = input.clone();
+    let _guard = crate::file_scope::before_open(move |path| {
+        if path == remove {
+            std::fs::remove_file(path).unwrap();
+        }
+    });
+    let result = execute_upload(&executor, json!([input])).await.unwrap();
+    assert!(result.is_error);
+    assert!(!input.exists(), "the open hook ran on the caller's task");
+    assert!(provider.uploaded("run-a").await.is_empty());
+    assert_no_copies(base.path());
+}
+
+#[tokio::test]
+async fn upload_size_limit_accepts_exactly_32_mib() {
+    let work = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let input = work.path().join("report.txt");
+    let file = std::fs::File::create(&input).unwrap();
+    let limit = 32 * 1024 * 1024;
+    file.set_len(limit).unwrap();
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let executor = upload_executor(
+        provider.clone(),
+        &sandbox::SandboxBoundary::new(work.path().to_owned()),
+        base.path(),
+    );
+    let result = execute_upload(&executor, json!([input])).await.unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    let uploads = provider.uploaded("run-a").await;
+    assert_eq!(
+        std::fs::metadata(uploads[0][0].as_str().unwrap())
+            .unwrap()
+            .len(),
+        limit
+    );
+    file.set_len(limit + 1).unwrap();
+    let denied = execute_upload(&executor, json!([input])).await.unwrap();
+    assert!(
+        denied.is_error
+            && denied
+                .content
+                .contains("over the 33554432-byte upload limit")
+    );
+    assert_eq!(provider.uploaded("run-a").await.len(), 1);
+    provider.uploads.confirmed_reap();
+    assert_no_copies(base.path());
+}
+
+#[tokio::test]
+async fn upload_refuses_staging_exposure_before_and_after_copying() {
+    use sandbox::{LivePaths, PathAccess, SandboxBoundary};
+    let input = tempfile::NamedTempFile::new().unwrap();
+    let root = input.path().parent().unwrap().canonicalize().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    // Mount only the input file, so neither the workspace nor RO region covers
+    // the independent staging fixture.
+    let work = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let normal = SandboxBoundary::new(work.path().to_owned()).read_only(input.path());
+    let args = json!([root.join(input.path().file_name().unwrap())]);
+    let executor = upload_executor(
+        provider.clone(),
+        &normal.clone().read_write(base.path()),
+        base.path(),
+    );
+    assert!(
+        execute_upload(&executor, args.clone())
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+
+    let live = LivePaths::new(vec![base.path().to_owned()]);
+    let executor = upload_executor(
+        provider.clone(),
+        &normal.with_allowed(live.clone(), PathAccess::ReadOnly),
+        base.path(),
+    );
+    assert!(
+        execute_upload(&executor, args.clone())
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+    live.set(Vec::new());
+
+    let fake = provider.pages.lock().await["run-a"].0.clone();
+    let (ready, checking) = tokio::sync::oneshot::channel();
+    let (resume, release) = tokio::sync::oneshot::channel();
+    *fake.describe.lock().unwrap() = Some((ready, release));
+    let work = execute_upload(&executor, args);
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => panic!("upload finished before checking the input: {result:?}"),
+        status = checking => status.unwrap(),
+    }
+    live.set(vec![base.path().to_owned()]);
+    resume.send(()).unwrap();
+    assert!(work.await.unwrap().is_error);
+    assert!(provider.uploaded("run-a").await.is_empty());
+    assert_no_copies(base.path());
+}
+
+#[tokio::test]
+async fn upload_before_dispatch_cancel_drops_staging_but_settle_failure_does_not() {
+    let work = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let input = work.path().join("report.txt");
+    std::fs::write(&input, "approved bytes").unwrap();
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let fake = provider.pages.lock().await["run-a"].0.clone();
+    let executor = upload_executor(
+        provider.clone(),
+        &sandbox::SandboxBoundary::new(work.path().to_owned()),
+        base.path(),
+    );
+    let args = json!([input]);
+
+    let (ready, checking) = tokio::sync::oneshot::channel();
+    let (_resume, release) = tokio::sync::oneshot::channel();
+    *fake.describe.lock().unwrap() = Some((ready, release));
+    {
+        let call = execute_upload(&executor, args.clone());
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => panic!("upload finished before checking the input: {result:?}"),
+            status = checking => status.unwrap(),
+        }
+    }
+    assert!(provider.uploaded("run-a").await.is_empty());
+    assert_no_copies(base.path());
+
+    fake.fail_settle
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let result = execute_upload(&executor, args).await.unwrap();
+    assert!(result.is_error && result.content.contains("did not settle"));
+    let sent = provider.uploaded("run-a").await;
+    assert_eq!(
+        std::fs::read(sent[0][0].as_str().unwrap()).unwrap(),
+        b"approved bytes"
+    );
+    provider.uploads.confirmed_reap();
+    assert_no_copies(base.path());
+
+    let result = execute_upload(&executor, json!([input])).await.unwrap();
+    assert!(result.is_error && result.content.contains("no active browser owner"));
+    assert_eq!(provider.uploaded("run-a").await.len(), 1);
+    assert_no_copies(base.path());
 }
 
 #[tokio::test]

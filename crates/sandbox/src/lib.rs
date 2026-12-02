@@ -22,6 +22,8 @@ pub mod policy;
 mod process;
 pub mod scratch;
 pub mod session;
+#[cfg(unix)]
+pub mod upload;
 
 pub use approval::{ApprovalGate, ApprovalOutcome};
 
