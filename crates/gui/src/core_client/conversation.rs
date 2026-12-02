@@ -1353,7 +1353,6 @@ fn status_strip(
         crate::core_client::idle_countdown::show(
             ui,
             current.and_then(|run| run.idle_compact_due_at),
-            true,
         );
         if wall.is_some_and(|wall| wall.running()) {
             ui.ctx().request_repaint_after(WALL_REPAINT);

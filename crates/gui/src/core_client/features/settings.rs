@@ -364,6 +364,9 @@ impl SettingsFeature {
         self.auth.cancel_confirm();
         self.confirm_delete = None;
         self.confirm_close = false;
+        // Typed and not saved in Compaction is dropped with the modal: the next one is made from
+        // the saved values. A save still running keeps the draft its answer is for.
+        self.compaction_close();
     }
 
     /// Whether closing the modal would drop something typed and not saved: a Routing or Agent

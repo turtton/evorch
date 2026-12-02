@@ -1042,6 +1042,13 @@ fn screen_with_models(
 }
 
 fn idle_view(enabled: bool) -> workbench_protocol::namespaces::settings::FeatureSettingsView {
+    idle_view_with(enabled, true)
+}
+
+fn idle_view_with(
+    enabled: bool,
+    compaction_enabled: bool,
+) -> workbench_protocol::namespaces::settings::FeatureSettingsView {
     use workbench_protocol::namespaces::settings::{
         FeatureSection, IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault,
         IdleProviderDelay,
@@ -1050,7 +1057,7 @@ fn idle_view(enabled: bool) -> workbench_protocol::namespaces::settings::Feature
     saved.idle_compaction = IdleCompactionFeature {
         enabled,
         threshold_percent: 40,
-        compaction_enabled: true,
+        compaction_enabled,
         providers: vec![IdleProviderDelay {
             profile: "claude".into(),
             delay: IdleDelayChoice::Inherit,
@@ -1094,6 +1101,26 @@ fn open_model_settings_with_idle(enabled: bool) -> Screen {
         settings_snapshot(action)
             .or_else(|| auth_status(action))
             .or_else(|| feature_view(action, enabled))
+    });
+    screen
+}
+
+fn open_model_settings_with_idle_and_compaction(enabled: bool, compaction_enabled: bool) -> Screen {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    open(&mut screen, "Model Settings", |action| {
+        settings_snapshot(action)
+            .or_else(|| auth_status(action))
+            .or_else(|| {
+                matches!(
+                    action.request,
+                    FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {}))
+                )
+                .then(|| {
+                    FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
+                        Box::new(idle_view_with(enabled, compaction_enabled)),
+                    ))))
+                })
+            })
     });
     screen
 }
@@ -1192,4 +1219,95 @@ fn the_compaction_section_edits_rows_and_saves_only_what_changed() {
         }]
     );
     assert!(save.changes.pull_requests.is_none() && save.changes.browser.is_none());
+}
+
+// Given: Model Settings with idle compaction on and a Compaction edit not saved
+// When: the modal is closed with "Discard and close" and opened again on the same revision
+// Then: the section is made from the saved values again: the edit is gone, nothing is unsaved
+//       and no save is sent
+#[test]
+fn discarding_and_closing_drops_the_compaction_edit_for_the_next_opening() {
+    let mut screen = open_model_settings_with_idle(true);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Compaction")
+        .click();
+    screen.harness.run_steps(8);
+    screen.settle();
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "api idle compaction")
+        .click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Off").click();
+    screen.harness.run_steps(4);
+    screen
+        .harness
+        .get_by_label_contains("Unsaved changes: 1 setting");
+
+    screen.harness.get_by_label("Close").click();
+    screen.harness.run_steps(4);
+    screen
+        .harness
+        .get_by_label("Discard unsaved changes and close?");
+    screen.harness.get_by_label("Discard and close").click();
+    screen.harness.run_steps(4);
+    screen.settle();
+
+    screen.harness.get_by_label("⚙").click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label_contains("Model Settings")
+        .click();
+    screen.harness.run_steps(8);
+    let sent = screen.settle();
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Compaction")
+        .click();
+    screen.harness.run_steps(8);
+    screen.settle();
+    // The api row is back to inheriting its 4 minutes.
+    screen.harness.get_by_label("4m");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Unsaved changes")
+            .is_none()
+    );
+    let saves = sent
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                Action::Feature(FeatureAction {
+                    request: FeatureRequest::Command(
+                        workbench_protocol::commands::Command::Settings(
+                            SettingsCommand::SaveFeatureSettings(_)
+                        )
+                    ),
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(saves, 0);
+}
+
+// Given: idle compaction on but compaction.enabled = false in the settings file
+// When: the Compaction section is drawn
+// Then: the choices keep what they inherit, and every Effective cell reads off
+#[test]
+fn nothing_is_effective_while_compaction_is_turned_off() {
+    let mut screen = open_model_settings_with_idle_and_compaction(true, false);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Compaction")
+        .click();
+    screen.harness.run_steps(8);
+    screen.settle();
+    assert!(screen.harness.query_by_label("55m").is_none());
+    assert!(screen.harness.query_by_label("4m").is_none());
+    assert_eq!(screen.harness.query_all_by_label("off").count(), 4);
 }

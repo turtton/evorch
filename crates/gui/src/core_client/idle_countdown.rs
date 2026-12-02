@@ -44,21 +44,17 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-/// Draws the countdown if one is planned: `compact in 12m`, or `12m` where `full` is off
-/// (the narrow Agents card). Nothing is drawn otherwise.
-pub(crate) fn show(ui: &mut Ui, due: Option<UnixMillis>, full: bool) {
-    show_at(ui, due, full, now_ms());
+/// Draws the countdown if one is planned, as `compact in 12m` (the status row and the Agents
+/// card alike). Nothing is drawn otherwise.
+pub(crate) fn show(ui: &mut Ui, due: Option<UnixMillis>) {
+    show_at(ui, due, now_ms());
 }
 
-fn show_at(ui: &mut Ui, due: Option<UnixMillis>, full: bool, now_ms: u64) {
+fn show_at(ui: &mut Ui, due: Option<UnixMillis>, now_ms: u64) {
     let (Some(due), Some(short)) = (due, short_label(due, now_ms)) else {
         return;
     };
-    let text = if full {
-        format!("compact in {short}")
-    } else {
-        short
-    };
+    let text = format!("compact in {short}");
     let label = text.clone();
     let response = ui.add(
         egui::Label::new(muted(icons::with_icon(icons::MOON, text)).size(FONT_SMALL))
@@ -117,21 +113,19 @@ mod tests {
         assert!(!HINT.contains("start of the wait"));
     }
 
-    // Given: a planned moment, drawn in the full and the short form
+    // Given: a planned moment, and none
     // When: the frame is run
-    // Then: the full form reads `compact in 12m` and the short one `12m`; none draws nothing
+    // Then: it reads `compact in 12m`; none draws nothing
     #[test]
     fn the_widget_draws_the_planned_time_only() {
         use egui_kittest::{Harness, kittest::Queryable};
         let due = Some(UnixMillis(NOW + 11 * MINUTE_MS + 1));
         let mut harness = Harness::new_ui(|ui| {
-            show_at(ui, due, true, NOW);
-            show_at(ui, due, false, NOW);
-            show_at(ui, None, true, NOW);
+            show_at(ui, due, NOW);
+            show_at(ui, None, NOW);
         });
         harness.run_steps(2);
         harness.get_by_label("compact in 12m");
-        harness.get_by_label("12m");
         assert_eq!(harness.query_all_by_label_contains("compact in").count(), 1);
         if let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") {
             let path = std::path::PathBuf::from(path);

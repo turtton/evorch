@@ -73,6 +73,9 @@ struct ProviderRows {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct CompactionDraft {
     based_on: SettingsRevision,
+    /// The saved values the draft was made from: what it is compared with to tell an edit from
+    /// a file another client saved meanwhile.
+    base: IdleCompactionFeature,
     threshold: u32,
     providers: BTreeMap<String, ProviderRows>,
 }
@@ -82,6 +85,7 @@ impl CompactionDraft {
         let saved = &view.saved.idle_compaction;
         Self {
             based_on: view.revision.clone(),
+            base: saved.clone(),
             threshold: saved.threshold_percent,
             providers: saved
                 .providers
@@ -157,6 +161,11 @@ impl CompactionDraft {
                 .then_some(self.threshold),
             delays,
         }
+    }
+
+    /// Whether anything was typed since the draft was made, whatever the file says now.
+    fn edited(&self) -> bool {
+        self.changes(&self.base) > 0
     }
 
     fn changes(&self, saved: &IdleCompactionFeature) -> usize {
@@ -265,10 +274,10 @@ impl SettingsFeature {
     }
 
     pub(super) fn compaction_dirty(&self) -> bool {
-        match (&self.compaction.draft, &self.features.view) {
-            (Some(draft), Some(view)) => draft.changes(&view.saved.idle_compaction) > 0,
-            _ => false,
-        }
+        self.compaction
+            .draft
+            .as_ref()
+            .is_some_and(CompactionDraft::edited)
     }
 
     /// Keeps the draft in step with the view: seeded when there is none, replaced by a newer
@@ -323,6 +332,13 @@ impl SettingsFeature {
             why_not: (changes > 0 && conflict)
                 .then_some("Changed elsewhere: discard these edits to use the saved settings"),
         })
+    }
+
+    /// The modal closes: the draft goes unless a save is running, which answers to it.
+    pub(super) fn compaction_close(&mut self) {
+        if self.compaction.saving.is_none() {
+            self.compaction.draft = None;
+        }
     }
 
     pub(super) fn compaction_discard(&mut self) {
@@ -489,7 +505,14 @@ fn table(
             ui.label(muted("Effective"));
             ui.end_row();
             for provider in providers {
-                provider_rows(ui, draft, open, provider, default_of(&provider.name));
+                provider_rows(
+                    ui,
+                    draft,
+                    open,
+                    provider,
+                    default_of(&provider.name),
+                    view.saved.idle_compaction.compaction_enabled,
+                );
             }
         });
 }
@@ -500,8 +523,12 @@ fn provider_rows(
     open: &mut BTreeSet<String>,
     provider: &ProviderView,
     default_minutes: Option<u32>,
+    compaction_enabled: bool,
 ) {
     let profile = provider.name.as_str();
+    // The choices stay as they are; what takes effect is nothing while compaction is off.
+    let effective_text =
+        |minutes: Option<u32>| minutes_text(minutes.filter(|_| compaction_enabled));
     let expanded = open.contains(profile);
     let mut own = draft.provider(profile);
     let models: Vec<String> = {
@@ -568,7 +595,7 @@ fn provider_rows(
         draft.providers.entry(profile.to_owned()).or_default().own = Some(own);
     }
     let above = inherited(default_minutes, own);
-    ui.label(medium(minutes_text(effective(own, default_minutes))));
+    ui.label(medium(effective_text(effective(own, default_minutes))));
     ui.end_row();
     if !expanded {
         return;
@@ -594,7 +621,7 @@ fn provider_rows(
                 .models
                 .insert(model.clone(), row);
         }
-        let text = minutes_text(effective(row, above));
+        let text = effective_text(effective(row, above));
         if row.mode == Mode::Inherit {
             ui.label(muted(text));
         } else {
