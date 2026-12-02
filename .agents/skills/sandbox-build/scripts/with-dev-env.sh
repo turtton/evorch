@@ -99,11 +99,14 @@ if [[ -z "${EVORCH_PROCESS_GUARD_BUNDLE:-}" ]]; then
     echo "with-dev-env: EVORCH_PROCESS_GUARD_BUNDLE not set (process-guard bundle unavailable)" >&2
   fi
 fi
-# Keep CPU de-prioritization even when setting the I/O class is unavailable.
-if [[ "${EVORCH_BUILD_NICE:-1}" != "0" ]] && command -v nice >/dev/null 2>&1; then
-  if command -v ionice >/dev/null 2>&1 && ionice -c 3 true >/dev/null 2>&1; then
-    exec nice -n 10 ionice -c 3 "$@"
+# Apply each scheduler setting independently when available and permitted.
+prio=()
+if [[ "${EVORCH_BUILD_NICE:-1}" != "0" ]]; then
+  if command -v nice >/dev/null 2>&1; then
+    prio+=(nice -n 10)
   fi
-  exec nice -n 10 "$@"
+  if command -v ionice >/dev/null 2>&1 && ionice -c 3 true >/dev/null 2>&1; then
+    prio+=(ionice -c 3)
+  fi
 fi
-exec "$@"
+exec ${prio[@]+"${prio[@]}"} "$@"
