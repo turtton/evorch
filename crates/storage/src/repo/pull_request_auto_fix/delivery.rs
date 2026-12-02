@@ -12,7 +12,7 @@ impl OutboxNotice for PrNoticeRef {
  AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
  AND (n.receipt_prompt_id IS NOT NULL OR (p.phase='ready' AND (p.mode='manual' OR (s.enabled=1 AND p.policy_revision=s.policy_revision AND p.budget_epoch=s.budget_epoch))))
  AND (?2 OR COALESCE(json_extract(s.wake_guard_json,'$.suppressed'),0)=0)
- ) SELECT payload FROM eligible WHERE rank=1 ORDER BY notification_id LIMIT 20";
+ ) SELECT payload,notification_id FROM eligible WHERE rank=1 ORDER BY notification_id LIMIT 20";
     fn notification_id(&self) -> &str {
         &self.notification_id
     }

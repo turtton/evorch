@@ -69,7 +69,7 @@ fn result_index(request: &Value, id: &str) -> usize {
         .unwrap_or_else(|| panic!("missing wire result {id}"))
 }
 
-fn result_body(request: &Value, id: &str) -> Value {
+pub(super) fn result_body(request: &Value, id: &str) -> Value {
     let item = &items(request)[result_index(request, id)];
     let body = item.get("content").or_else(|| item.get("output")).unwrap();
     serde_json::from_str(body.as_str().unwrap()).unwrap()
