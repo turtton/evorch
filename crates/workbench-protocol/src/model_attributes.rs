@@ -37,3 +37,29 @@ impl DaybreakAccess {
         matches!(self, Self::Off)
     }
 }
+
+/// Which values a profile's adapter can carry at all, before any model list says more. It is
+/// the core's one judgement of what an adapter sends (`ApiProtocolConfig::sends_service_tier`
+/// and `sends_codex_attributes`); a client never infers it from a provider or model name.
+/// Standard and off need no entry: every adapter carries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributeReach {
+    /// The adapter sends a service tier, so `fast` can be sent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fast: bool,
+    /// The adapter is a Codex subscription's: `ultrafast` and Daybreak can be sent, and the
+    /// model list decides, per model, which of `fast`, `ultrafast`, Blue and Red it offers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catalog: bool,
+}
+
+impl AttributeReach {
+    pub const fn is_none(&self) -> bool {
+        !self.fast && !self.catalog
+    }
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
+}

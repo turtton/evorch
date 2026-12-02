@@ -159,6 +159,9 @@ pub struct SettingsFeature {
     /// The reads of what the accounts of saved Codex providers are offered, by profile. They
     /// outlive the modal and a reconnect; whether one is shown is decided when it is drawn.
     accounts: account_capabilities::AccountProbes,
+    /// The saved profiles whose model lists something drawn in the last frame offers from
+    /// (the chat's model picker, the Routing rows), apart from the ACCOUNT card.
+    capabilities_wanted: BTreeSet<String>,
     /// What the controller of the `auth` area holds: the credential of every provider.
     auth: AuthFeature,
     modal: Option<Modal>,
@@ -198,6 +201,7 @@ impl Default for SettingsFeature {
             login_after_save: None,
             fetch: None,
             accounts: BTreeMap::new(),
+            capabilities_wanted: BTreeSet::new(),
             read_models: Vec::new(),
             auth: AuthFeature::default(),
             modal: None,
@@ -624,9 +628,18 @@ impl SettingsFeature {
         // A Codex provider's credential reference changed elsewhere while the credential status
         // still names the old one: the core is asked to read the providers again, and until
         // then the ACCOUNT of that provider is not settled (`credential_of` compares both).
+        // A status being read for the old reference when the new snapshot arrives (its refresh
+        // asked before the change) would settle on the old one: a change of the reference since
+        // the snapshot held drops that read too, whatever order the replies come in.
+        let held = self.snapshot.as_ref();
         if snapshot.providers.iter().any(|view| {
             view.kind == workbench_protocol::namespaces::settings::ProviderKind::OpenaiCodex
-                && self.auth.storage_moved(&view.name, &view.credential)
+                && (self.auth.storage_moved(&view.name, &view.credential)
+                    || held.is_some_and(|held| {
+                        held.providers
+                            .iter()
+                            .any(|old| old.name == view.name && old.credential != view.credential)
+                    }))
         }) {
             self.auth.distrust();
         }
@@ -869,8 +882,26 @@ impl Feature for SettingsFeature {
         }
         // Synchronize the auth projection independently of the form, just like the settings
         // snapshot below. This does not use a draft name or authorize a credential action.
-        self.auth
-            .maintain(ctx, self.modal_tab() == Some(SettingsTab::Providers));
+        // Whatever offers a model list's values needs the credential settled as the ACCOUNT
+        // card does, so it reads the status too.
+        if self.modal_tab() == Some(SettingsTab::Routing)
+            && let Some(snapshot) = &self.snapshot
+        {
+            let codex: Vec<String> = snapshot
+                .providers
+                .iter()
+                .filter(|view| {
+                    view.kind == workbench_protocol::namespaces::settings::ProviderKind::OpenaiCodex
+                })
+                .map(|view| view.name.clone())
+                .collect();
+            self.capabilities_wanted.extend(codex);
+        }
+        let wanted = !self.capabilities_wanted.is_empty();
+        self.auth.maintain(
+            ctx,
+            self.modal_tab() == Some(SettingsTab::Providers) || wanted,
+        );
         self.start_login_after_save(ctx);
         for id in std::mem::take(&mut self.read_models) {
             let tag = self.tag(Pending::ProviderModels(id.clone()));
@@ -881,7 +912,7 @@ impl Feature for SettingsFeature {
         }
         // The snapshot is read for whatever shows it: the Config file tab, or the Model Settings
         // modal over any tab. What was started is looked up whether or not anything shows it.
-        let shown = visibility.is_visible() || self.modal.is_some();
+        let shown = visibility.is_visible() || self.modal.is_some() || wanted;
         if shown && self.stale && !self.snapshot_in_flight {
             self.stale = false;
             self.snapshot_in_flight = true;
@@ -889,6 +920,7 @@ impl Feature for SettingsFeature {
             let tag = self.tag(Pending::Snapshot { after_save });
             ctx.query(tag, Query::Settings(SettingsQuery::GetSettingsSnapshot {}));
         }
+        self.request_wanted_capabilities(ctx);
         if std::mem::take(&mut self.refresh_after_stale) {
             let operation_id = new_operation();
             self.quiet_refreshes.insert(operation_id.clone());
@@ -928,6 +960,10 @@ impl Feature for SettingsFeature {
     }
 
     fn as_settings_mut(&mut self) -> Option<&mut SettingsFeature> {
+        Some(self)
+    }
+
+    fn as_settings(&self) -> Option<&SettingsFeature> {
         Some(self)
     }
 }

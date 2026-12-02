@@ -266,6 +266,13 @@ pub struct BindingProvider {
     /// The kind a candidate without a model override has.
     pub default_model_kind: ModelKind,
     pub models: Vec<BindingModel>,
+    /// The speeds and Daybreak programs the profile's adapter can carry; absent: only
+    /// standard and off.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_attributes::AttributeReach::is_none"
+    )]
+    pub attributes: crate::model_attributes::AttributeReach,
 }
 
 /// A saved candidate with the kind it resolves to (`None` when it cannot be decided).
@@ -675,6 +682,7 @@ mod tests {
                     enabled: true,
                     kind: ModelKind::Chat,
                 }],
+                attributes: Default::default(),
             }],
             routes: vec![RouteView {
                 name: "fast".into(),

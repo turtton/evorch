@@ -58,6 +58,7 @@ impl SettingsFeature {
         };
         let busy = self.running();
         let snapshot = self.snapshot.clone();
+        let details = self.model_capabilities();
         let mut provider_action = None;
         let mut save: Option<ModalSave> = None;
         let mut reload = false;
@@ -76,7 +77,7 @@ impl SettingsFeature {
                 }
                 _ => {
                     if let Some(modal) = &mut self.modal {
-                        save = modal.body(ui, busy, height).or(save.take());
+                        save = modal.body(ui, busy, height, &details).or(save.take());
                     }
                 }
             },

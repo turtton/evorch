@@ -320,6 +320,7 @@ fn providers_view(config: &Config) -> Vec<BindingProvider> {
                     kind: kind_of(model.effective_kind()),
                 })
                 .collect(),
+            attributes: crate::model_attributes::reach(profile.api_protocol),
         })
         .collect()
 }

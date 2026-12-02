@@ -945,6 +945,7 @@ fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
             models: models.iter().map(|m| m.id.clone()).collect(),
             default_model: Some(resaved_default.clone()),
             effort_levels: Default::default(),
+            attributes: Default::default(),
         };
         let mut picker = screen_with_models(model, offered.clone());
         picker.harness.get_by_label(model).click();
@@ -967,6 +968,7 @@ fn a_hosted_gateway_under_an_alias_keeps_its_kind_from_add_to_the_picker() {
                     speed: Default::default(),
                 },
             },
+            &Default::default(),
         );
         assert!(
             crate::model::model_picker::picker_rows(&summaries, label)

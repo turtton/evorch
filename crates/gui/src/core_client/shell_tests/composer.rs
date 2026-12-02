@@ -916,6 +916,7 @@ fn offer_models(default: &str) {
                 models: vec!["m1".into(), "m2".into()],
                 default_model: None,
                 effort_levels: Default::default(),
+                attributes: Default::default(),
             }],
         );
     });
@@ -1440,4 +1441,141 @@ fn the_composer_viewport_stays_within_the_cap_at_a_fractional_scale() {
         viewport > COMPOSER_MAX_HEIGHT - 1.0,
         "the draft fills the viewport up to the cap: {viewport}"
     );
+}
+
+/// The thread model choices the screen sent to the core since the last call; it sent no other
+/// command (a role, a message).
+fn model_choices_sent(screen: &mut Screen) -> Vec<workbench_protocol::commands::ModelChoice> {
+    use workbench_protocol::namespaces::workspace::WorkspaceCommand;
+    let mut choices = Vec::new();
+    while let Ok(action) = screen.actions.try_recv() {
+        assert!(
+            !matches!(action, Action::Command { .. }),
+            "nothing but the model choice"
+        );
+        if let Action::Feature(FeatureAction {
+            request:
+                FeatureRequest::Command(Command::Workspace(WorkspaceCommand::SetThreadModelChoice(
+                    save,
+                ))),
+            ..
+        }) = action
+        {
+            choices.push(save.choice);
+        }
+    }
+    choices
+}
+
+// Given: a core whose profile `p` sends the fast tier (no catalog), and thr-1 on the role default
+// When: m2 is picked and its options opened; Fast is switched on and Esc pressed; then picked
+//       again, Fast switched on and Apply pressed
+// Then: Esc sends nothing; Apply sends m2 with fast as the thread's explicit choice (what the
+//       next input runs with), and neither the role nor anything else is sent
+#[test]
+fn a_speed_chosen_in_the_picker_is_saved_for_the_next_input_only_on_apply() {
+    use crate::panes::model_picker::{APPLY_LABEL, OPTIONS_HEADING, SEARCH_LABEL};
+    use egui::accesskit::Role;
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    offer_models("fixture/default");
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0].attributes = workbench_protocol::model_attributes::AttributeReach {
+            fast: true,
+            catalog: false,
+        };
+    });
+    screen.settle();
+    screen.harness.run_steps(2);
+    let pick = |screen: &mut Screen| {
+        screen.harness.get_by_label("fixture/default").click();
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label(SEARCH_LABEL);
+        screen.press(Key::ArrowDown);
+        screen.press(Key::ArrowDown);
+        screen.press(Key::Enter);
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label(OPTIONS_HEADING);
+        screen
+            .harness
+            .get_by_role_and_label(Role::CheckBox, "Fast")
+            .click();
+        screen.harness.run_steps(2);
+    };
+    pick(&mut screen);
+    screen.press(Key::Escape);
+    screen.harness.run_steps(2);
+    screen.press(Key::Escape);
+    screen.harness.run_steps(2);
+    assert!(screen.harness.query_by_label(SEARCH_LABEL).is_none());
+    assert!(
+        model_choices_sent(&mut screen).is_empty(),
+        "Esc sends nothing"
+    );
+    assert!(screen.commands().is_empty());
+
+    pick(&mut screen);
+    screen.harness.get_by_label(APPLY_LABEL).click();
+    screen.harness.run_steps(2);
+    let sent = model_choices_sent(&mut screen);
+    let [workbench_protocol::commands::ModelChoice::Explicit(chosen)] = sent.as_slice() else {
+        panic!("one explicit choice: {sent:?}");
+    };
+    assert_eq!(
+        (
+            chosen.profile.as_str(),
+            chosen.model.as_deref(),
+            chosen.speed
+        ),
+        (
+            "p",
+            Some("m2"),
+            workbench_protocol::model_attributes::ModelSpeed::Fast
+        )
+    );
+    assert!(chosen.daybreak.is_default() && chosen.reasoning_effort.is_none());
+    screen.harness.get_by_label("Role: Worker");
+}
+
+/// Whether the screen asked the core, since the last call, to read the credential status or
+/// the providers again (the settings feature settling the credentials of a model list).
+fn credentials_read(screen: &mut Screen) -> bool {
+    use workbench_protocol::namespaces::auth::{AuthCommand, AuthQuery};
+    let mut read = false;
+    while let Ok(action) = screen.actions.try_recv() {
+        if let Action::Feature(FeatureAction { request, .. }) = action {
+            read |= matches!(
+                request,
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(_)))
+                    | FeatureRequest::Query(workbench_protocol::queries::Query::Auth(
+                        AuthQuery::GetCredentialStatus {}
+                    ))
+            );
+        }
+    }
+    read
+}
+
+// Given: a core whose profile `p` has a model catalog, the settings never opened
+// When: the composer is drawn, then its model picker is opened
+// Then: nothing is read for the model lists until the picker opens; opening it starts the
+//       credential sync that the model list read waits for
+#[test]
+fn opening_the_model_picker_starts_reading_the_model_lists() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    offer_models("fixture/default");
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0].attributes = workbench_protocol::model_attributes::AttributeReach {
+            fast: true,
+            catalog: true,
+        };
+    });
+    screen.settle();
+    screen.harness.run_steps(4);
+    assert!(
+        !credentials_read(&mut screen),
+        "nothing before the picker opens"
+    );
+    screen.harness.get_by_label("fixture/default").click();
+    screen.harness.run_steps(4);
+    assert!(credentials_read(&mut screen));
 }

@@ -25,16 +25,7 @@ impl ProviderProfile {
     /// Why this profile's protocol cannot carry `attributes` (the one shared judgement of
     /// what an adapter can send; see [`config::ApiProtocolConfig::attribute_problem`]).
     pub fn attribute_problem(&self, attributes: config::ModelAttributes) -> Option<String> {
-        let protocol = match self.api_protocol {
-            model::ApiProtocol::AnthropicMessages => config::ApiProtocolConfig::AnthropicMessages,
-            model::ApiProtocol::OpenAiResponses => config::ApiProtocolConfig::OpenAiResponses,
-            model::ApiProtocol::OpenAiCompletions => config::ApiProtocolConfig::OpenAiCompletions,
-            model::ApiProtocol::OpenAiCodexResponses => {
-                config::ApiProtocolConfig::OpenAiCodexResponses
-            }
-            model::ApiProtocol::CursorAgent => config::ApiProtocolConfig::CursorAgent,
-        };
-        protocol.attribute_problem(attributes)
+        protocol_config(self.api_protocol).attribute_problem(attributes)
     }
 
     /// `model_id` (プロファイル名を除いたモデル ID) に提示する編集ツールを返します。
@@ -44,6 +35,18 @@ impl ProviderProfile {
     pub fn edit_tool_for(&self, model_id: &str) -> config::EditToolConfig {
         self.edit_tool
             .for_model(provider_type_config(self.provider_type), model_id)
+    }
+}
+
+/// The configured protocol an adapter speaks, for the judgements of
+/// [`config::ApiProtocolConfig`] (what it can send).
+pub fn protocol_config(protocol: model::ApiProtocol) -> config::ApiProtocolConfig {
+    match protocol {
+        model::ApiProtocol::AnthropicMessages => config::ApiProtocolConfig::AnthropicMessages,
+        model::ApiProtocol::OpenAiResponses => config::ApiProtocolConfig::OpenAiResponses,
+        model::ApiProtocol::OpenAiCompletions => config::ApiProtocolConfig::OpenAiCompletions,
+        model::ApiProtocol::OpenAiCodexResponses => config::ApiProtocolConfig::OpenAiCodexResponses,
+        model::ApiProtocol::CursorAgent => config::ApiProtocolConfig::CursorAgent,
     }
 }
 

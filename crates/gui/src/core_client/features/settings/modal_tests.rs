@@ -21,7 +21,7 @@ use egui_kittest::{
 };
 use workbench_protocol::namespaces::settings::{
     BindingSettingsView, CredentialRef, ModelKind, OpenaiCompatibleKind, ProviderInput,
-    ProviderKind,
+    ProviderKind, RouteCandidateView,
 };
 
 const DOCUMENT: &str = "version = 3\n";
@@ -2204,4 +2204,99 @@ fn discard_is_off_while_the_view_of_a_save_is_awaited() {
             .unwrap(),
     );
     assert_eq!(binding.generation.temperature.as_deref(), Some("0.5"));
+}
+
+/// [`bindings_view`] with `local` able to carry the fast tier (as the core judges an adapter
+/// that sends `service_tier` without a catalog) and `fast` holding `candidates`.
+fn fast_capable(letter: char, candidates: Vec<RouteCandidateView>) -> BindingSettingsView {
+    let mut view = bindings_view(letter);
+    view.providers[0].attributes = workbench_protocol::model_attributes::AttributeReach {
+        fast: true,
+        catalog: false,
+    };
+    view.routes[0].candidates = candidates;
+    view
+}
+
+fn speed_of(screen: &Harness<'static, Screen>, row: usize, value: &str) -> (bool, bool) {
+    let label = format!("fast candidate {row} speed {value}");
+    let node = screen.get_by_label(&label);
+    let node = node.accesskit_node();
+    (
+        node.toggled() == Some(egui::accesskit::Toggled::True),
+        node.is_disabled(),
+    )
+}
+
+// Given: the route `fast` with one candidate, on a profile whose adapter carries the fast tier
+// When: the candidate is duplicated, the copy is set to Fast, and the route is saved; then the
+//       view that holds the save arrives
+// Then: the save sends the same model twice, standard then fast (two fallback members), and
+//       nothing else; Daybreak and Ultrafast are not offered by this profile; after the view
+//       the two rows show what was saved and nothing is unsaved
+#[test]
+fn the_same_model_in_two_rows_with_other_speeds_is_saved_and_shown_again() {
+    use workbench_protocol::model_attributes::ModelSpeed;
+    let mut screen = loaded_with(DOCUMENT, None);
+    let one = vec![candidate("local", None, ModelKind::Chat)];
+    open_with(&mut screen, "Routing", fast_capable('a', one));
+    open_route(&mut screen, "fast");
+    assert_eq!(speed_of(&screen, 1, "Standard"), (true, false));
+    assert_eq!(speed_of(&screen, 1, "Fast"), (false, false));
+    assert!(
+        screen
+            .query_by_label("fast candidate 1 speed Ultrafast")
+            .is_none()
+    );
+    let blue = screen.query_by_label("fast candidate 1 Daybreak Blue");
+    assert!(blue.is_none(), "no Daybreak on this adapter");
+
+    click(&mut screen, "Duplicate candidate 1");
+    click(&mut screen, "fast candidate 2 speed Fast");
+    assert_eq!(speed_of(&screen, 1, "Fast"), (false, false));
+    assert_eq!(speed_of(&screen, 2, "Fast"), (true, false));
+
+    click(&mut screen, "Save routing");
+    let SettingsCommand::SaveRoute(save) = typed_save(&mut screen) else {
+        panic!("a route save was expected");
+    };
+    assert_eq!(save.name, "fast");
+    let speeds: Vec<_> = save
+        .candidates
+        .iter()
+        .map(|c| (c.provider_profile.as_str(), c.model.as_deref(), c.speed))
+        .collect();
+    assert_eq!(
+        speeds,
+        vec![
+            ("local", None, ModelSpeed::Standard),
+            ("local", None, ModelSpeed::Fast)
+        ]
+    );
+    assert!(save.candidates.iter().all(|c| c.daybreak.is_default()));
+
+    end(
+        &mut screen,
+        &SettingsCommand::SaveRoute(save.clone()),
+        OperationState::Ready,
+    );
+    let saved: Vec<RouteCandidateView> = save
+        .candidates
+        .iter()
+        .map(|c| RouteCandidateView {
+            speed: c.speed,
+            ..candidate("local", None, ModelKind::Chat)
+        })
+        .collect();
+    answer_view(&mut screen, fast_capable('e', saved));
+    assert_eq!(speed_of(&screen, 1, "Standard"), (true, false));
+    assert_eq!(speed_of(&screen, 2, "Fast"), (true, false));
+    assert!(
+        settings(&mut screen)
+            .modal
+            .as_ref()
+            .and_then(|modal| modal.routing.as_ref())
+            .is_some_and(|routing| routing.model.dirty_routes().is_empty()),
+        "the save is confirmed"
+    );
 }

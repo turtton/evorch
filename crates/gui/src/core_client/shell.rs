@@ -58,6 +58,9 @@ pub enum Effect {
     CleanStop,
     Send(Box<Action>),
     ModelChoice(ThreadId, workbench_protocol::commands::ModelChoice),
+    /// The model picker is open over these profiles: their model lists (labels, speeds and
+    /// Daybreak) are read through the settings feature, as its ACCOUNT card reads them.
+    ModelLists(Vec<String>),
     /// A mention started, or a send waits for the skill list: ask the core for the
     /// project's skills again.
     RefreshSkills(ProjectId),
@@ -610,6 +613,10 @@ impl TabViewer for Viewer<'_, '_> {
                             .as_ref()
                             .and_then(|p| w.model_catalog(p.as_str()))
                     }),
+                    self.pass
+                        .settings()
+                        .map(|settings| settings.applied_model_capabilities())
+                        .unwrap_or_default(),
                     workspace.and_then(|w| thread.and_then(|t| w.model().details.get(t.as_str()))),
                     workspace.is_some_and(|w| {
                         thread.is_some_and(|t| w.model_choice_pending(t.as_str()))

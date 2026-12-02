@@ -73,6 +73,8 @@ struct SkillsKnown {
 pub struct ConversationPane {
     model_picker: crate::panes::core_model_picker::CoreModelPicker,
     model_catalog: Option<workbench_protocol::namespaces::settings::ProjectModelChoices>,
+    /// What the saved providers' model lists say, for the picker's labels and options.
+    model_details: crate::panes::core_model_picker::ModelDetails,
     model_choice: workbench_protocol::commands::ModelChoice,
     model_thread: Option<ThreadId>,
     model_saving: bool,
@@ -117,6 +119,7 @@ impl Default for ConversationPane {
         Self {
             model_picker: Default::default(),
             model_catalog: None,
+            model_details: Default::default(),
             model_choice: Default::default(),
             model_thread: None,
             model_saving: false,
@@ -164,6 +167,7 @@ impl ConversationPane {
         &mut self,
         thread: Option<&ThreadId>,
         catalog: Option<&workbench_protocol::namespaces::settings::ProjectModelChoices>,
+        details: crate::panes::core_model_picker::ModelDetails,
         detail: Option<&workbench_protocol::namespaces::workspace::ThreadDetail>,
         saving: bool,
     ) {
@@ -172,6 +176,7 @@ impl ConversationPane {
         }
         self.model_thread = thread.cloned();
         self.model_catalog = catalog.cloned();
+        self.model_details = details;
         self.model_saving = saving;
         self.model_choice = detail
             .map(|d| d.model_choice.clone())

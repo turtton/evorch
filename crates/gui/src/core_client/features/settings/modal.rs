@@ -735,7 +735,13 @@ impl Modal {
         }
     }
 
-    pub(super) fn body(&mut self, ui: &mut egui::Ui, busy: bool, height: f32) -> Option<ModalSave> {
+    pub(super) fn body(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        height: f32,
+        details: &crate::panes::core_model_picker::ModelDetails,
+    ) -> Option<ModalSave> {
         if self.tab != SettingsTab::Providers && self.routing.is_none() {
             match &self.unavailable {
                 Some(unavailable) => unavailable_tab(ui, Some(&unavailable.reason)),
@@ -758,6 +764,7 @@ impl Modal {
                             &mut routing.model,
                             &mut self.routing_ui,
                             height,
+                            details,
                             editable,
                         )
                     })

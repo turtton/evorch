@@ -93,3 +93,12 @@ pub(crate) fn daybreak_to_saved(
         config::DaybreakAccess::Red => workspace_state::DaybreakAccess::Red,
     }
 }
+
+/// What a profile's adapter can carry, as the core judges it for its configuration check and
+/// its pre-send check.
+pub(crate) fn reach(protocol: config::ApiProtocolConfig) -> wire::AttributeReach {
+    wire::AttributeReach {
+        fast: protocol.sends_service_tier(),
+        catalog: protocol.sends_codex_attributes(),
+    }
+}

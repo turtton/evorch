@@ -181,6 +181,7 @@ pub fn binding_settings() -> BindingSettingsView {
                 enabled: true,
                 kind: ModelKind::Chat,
             }],
+            attributes: Default::default(),
         }],
         routes: vec![RouteView {
             name: "fast".into(),

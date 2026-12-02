@@ -2479,6 +2479,18 @@ mod account {
             FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::ProviderModels(
                 ProviderModelCandidates {
                     account,
+                    details: vec![
+                        workbench_protocol::namespaces::settings::ModelCapabilities {
+                            id: "gpt-5-codex".into(),
+                            display_name: Some("GPT-5 Codex".into()),
+                            reasoning_efforts: vec![],
+                            default_reasoning_effort: None,
+                            fast: CapabilityState::Supported,
+                            ultrafast: CapabilityState::Unsupported,
+                            daybreak_blue: CapabilityState::Supported,
+                            daybreak_red: CapabilityState::Unsupported,
+                        },
+                    ],
                     ..candidates(id, &["gpt-5-codex"], false)
                 },
             )))),
@@ -3240,5 +3252,221 @@ mod account {
         let sent = fetches(&mut screen);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].1.provider, other);
+    }
+
+    /// What `providers` moved to: the same Codex profile whose credential is saved elsewhere.
+    fn moved_away() -> Vec<ProviderView> {
+        vec![ProviderView {
+            credential: CredentialRef::Keyring {
+                service: "evorch".into(),
+                account: "moved-account".into(),
+            },
+            ..codex("work", CODEX_URL)
+        }]
+    }
+
+    /// Answers what the screen asks (settings with `providers`, statuses with `status`) except
+    /// the request that the core read the providers again, which is returned unanswered.
+    fn answer_but_the_refresh(
+        screen: &mut Harness<'static, Screen>,
+        providers: &[ProviderView],
+        status: &FeatureReply,
+    ) -> (u64, OperationId) {
+        let mut refresh = None;
+        for _ in 0..4 {
+            for action in asked(screen) {
+                match &action.request {
+                    FeatureRequest::Query(Query::Settings(
+                        SettingsQuery::GetSettingsSnapshot {},
+                    )) => answer(screen, action.tag, snapshot_reply(providers.to_vec())),
+                    FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
+                        answer(screen, action.tag, status.clone());
+                    }
+                    FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(
+                        asked,
+                    ))) => refresh = Some((action.tag, asked.operation_id.clone())),
+                    _ => {}
+                }
+            }
+        }
+        refresh.expect("the core is asked to read the providers again")
+    }
+
+    // Given: a shown answer, and the settings opened again, so the core is asked to read the
+    //        providers again
+    // When: before that read ends, a snapshot arrives in which the credential reference moved;
+    //       then the read ends and the status after it still names the old reference (the core
+    //       read the providers before the change)
+    // Then: the account does not stay unsettled: the status is read again after a new read of
+    //       the providers, and the account is read once, for the moved reference
+    #[test]
+    fn a_reference_that_moves_while_the_providers_are_read_again_is_settled() {
+        let mut screen = loaded_with(work());
+        let old = status(vec![signed_in("work", 1, 100)]);
+        let read = open_settled(&mut screen, &work(), &old).remove(0);
+        answered(
+            &mut screen,
+            &read.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        close(&mut screen);
+        settings(&mut screen).open_modal(SettingsTab::Providers);
+        screen.run_steps(4);
+        let (tag, refresh) = answer_but_the_refresh(&mut screen, &work(), &old);
+
+        let moved = moved_away();
+        read_snapshot(&mut screen, 'b', moved.clone(), None);
+        answer(
+            &mut screen,
+            tag,
+            auth_reply(auth_view(
+                &refresh,
+                AuthOperationKind::RefreshStatus,
+                OperationState::Ready,
+            )),
+        );
+        // The status read after that read: the old reference, which no longer is saved.
+        for action in asked(&mut screen) {
+            if matches!(
+                &action.request,
+                FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {}))
+            ) {
+                answer(&mut screen, action.tag, old.clone());
+            } else {
+                screen.state_mut().frame.actions.push(action);
+            }
+        }
+        let followed = status(vec![CredentialSlot {
+            storage: moved[0].credential.clone(),
+            ..signed_in("work", 2, 100)
+        }]);
+        let mut reads = fetches_in(&answer_core(&mut screen, &moved, &followed)).len();
+        screen.run_steps(4);
+        reads += fetches(&mut screen).len();
+        assert_eq!(reads, 1, "read once for the moved reference");
+        assert!(
+            screen
+                .query_by_label_contains("Checking the sign-in")
+                .is_none()
+        );
+    }
+
+    // Given: a saved Codex provider, the settings never opened (so the credential status was
+    //        never read)
+    // When: the chat's model picker shows it (it asks for its model list) and the screen is
+    //       drawn again and again
+    // Then: the credential status is read first (the core reads the providers again), then the
+    //       account's models are read once; what the read found is offered by profile
+    #[test]
+    fn the_model_picker_reads_a_model_list_without_the_account_card() {
+        let mut screen = loaded_with(work());
+        assert!(fetches(&mut screen).is_empty());
+        let signed = status(vec![signed_in("work", 1, 100)]);
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            settings(&mut screen).want_model_capabilities(["work".to_owned()]);
+            screen.run_steps(2);
+            sent.extend(fetches_in(&answer_core(&mut screen, &work(), &signed)));
+        }
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let (tag, fetch) = sent.remove(0);
+        assert_eq!(fetch.provider, "work");
+        pending(&mut screen, tag, &fetch);
+        assert!(settings(&mut screen).model_capabilities().is_empty());
+        answered(
+            &mut screen,
+            &fetch.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Unsupported,
+        );
+        let lists = settings(&mut screen).model_capabilities();
+        assert_eq!(
+            lists["work"]
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gpt-5-codex"]
+        );
+        // Nothing of it was drawn: the settings stay closed.
+        assert!(screen.query_by_label_contains("Daybreak Blue").is_none());
+    }
+
+    /// The core announces settings saved at `saved` and applied at `applied`, and the screen
+    /// reads them (the providers unchanged).
+    fn saved_not_applied(screen: &mut Harness<'static, Screen>, saved: char, applied: char) {
+        screen.state_mut().feature.event(&UiEvent::Settings(
+            SettingsEvent::SettingsSnapshotChanged {
+                revision: revision(saved),
+                applied_revision: Some(revision(applied)),
+            },
+        ));
+        screen.run_steps(2);
+        let read = settings_asked(screen);
+        assert_eq!(read.len(), 1);
+        answer(
+            screen,
+            read[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+                SettingsSnapshot {
+                    revision: revision(saved),
+                    applied_revision: Some(revision(applied)),
+                    apply_failure: None,
+                    document: DOCUMENT.into(),
+                    providers: work(),
+                    problem: None,
+                    provider_templates: provider_templates(),
+                },
+            ))))),
+        );
+    }
+
+    // Given: the model list of a saved Codex provider read while the saved settings are the
+    //        applied ones
+    // When: a save is not applied yet, and then it is
+    // Then: the chat's model picker is given nothing while the saved settings are not the ones
+    //       that run the next input (Routing still reads the saved lists); once they are applied
+    //       the same list is given again without a new read
+    #[test]
+    fn the_picker_is_given_model_lists_only_for_the_applied_settings() {
+        let mut screen = loaded_with(work());
+        let read = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        answered(
+            &mut screen,
+            &read.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        assert!(
+            settings(&mut screen)
+                .applied_model_capabilities()
+                .contains_key("work")
+        );
+
+        saved_not_applied(&mut screen, 'b', 'a');
+        assert!(
+            settings(&mut screen)
+                .model_capabilities()
+                .contains_key("work")
+        );
+        assert!(
+            settings(&mut screen)
+                .applied_model_capabilities()
+                .is_empty()
+        );
+
+        saved_not_applied(&mut screen, 'b', 'b');
+        assert!(
+            settings(&mut screen)
+                .applied_model_capabilities()
+                .contains_key("work")
+        );
+        screen.run_steps(4);
+        assert!(fetches(&mut screen).is_empty());
     }
 }

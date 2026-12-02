@@ -94,6 +94,9 @@ impl CommandHost {
                         },
                         models: p.models,
                         default_model: p.default_model,
+                        attributes: crate::model_attributes::reach(routing::protocol_config(
+                            p.api_protocol,
+                        )),
                     })
                     .collect();
                 SettingsReply::ModelChoices(ProjectModelChoices {
