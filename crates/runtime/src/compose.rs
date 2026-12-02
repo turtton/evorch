@@ -1171,7 +1171,7 @@ impl RoutedModel {
                     run_id: invocation.run_id.clone(),
                     purpose: invocation.purpose,
                     cache_observation: (invocation.purpose == event_bus::RequestPurpose::Agent)
-                        .then(|| invocation.cache_observation.as_ref())
+                        .then_some(invocation.cache_observation.as_ref())
                         .flatten()
                         .map(|handle| {
                             handle
