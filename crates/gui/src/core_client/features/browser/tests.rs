@@ -1525,6 +1525,11 @@ mod flow {
         comp.with(|f| f.requests.push(UiRequest::Do(id, Action::Capture)));
         comp.pump();
         comp.settle_until(|c| c.board().pictures() == 1);
+        comp.with(|f| {
+            if let Capture::Decoding(job) = &f.previews[0].capture {
+                job.wait_ready();
+            }
+        });
         comp.pump();
         comp.with(|f| {
             assert!(matches!(f.previews[0].capture, Capture::Idle));

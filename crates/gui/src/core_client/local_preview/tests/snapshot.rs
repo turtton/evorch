@@ -315,26 +315,36 @@ fn only_one_snapshot_exists_and_none_starts_over_a_waiting_open() {
     let dir = tempfile::tempdir().unwrap();
     let (launcher, helper) = backend(PATIENT);
     let (owner, events) = local_owner(dir.path(), launcher);
-    let first = owner.open_snapshot(SCOPE, b"hold".to_vec()).unwrap();
+    let snapshot = owner.open_snapshot(SCOPE, b"hold".to_vec()).unwrap();
     helper.entered.recv().unwrap();
     assert!(matches!(
         owner.open_snapshot(SCOPE, b"<p>two</p>".to_vec()),
         Err(Error::Busy)
     ));
-    let waiting = owner.open(SCOPE, page(b"pane")).ok().unwrap();
+    let first = owner.open(SCOPE, page(b"hold")).ok().unwrap();
     helper.release.send(()).unwrap();
-    ready(&waiting, &events);
-    assert!(matches!(
-        snapshot_result(&first, &events),
-        Err(Error::Superseded)
-    ));
-    // The Open is the helper's now, and no snapshot can start while one waits.
+    assert_eq!(helper.entered.recv().unwrap(), first.id);
+
     let second = owner.open(SCOPE, page(b"another")).ok().unwrap();
+    assert!(
+        !helper
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Open { tab, .. } if *tab == second.id)),
+        "the second Open is waiting behind the held first Open"
+    );
     assert!(matches!(
         owner.open_snapshot(SCOPE, b"<p>three</p>".to_vec()),
         Err(Error::Busy)
     ));
+
+    helper.release.send(()).unwrap();
+    ready(&first, &events);
     ready(&second, &events);
+    assert!(matches!(
+        snapshot_result(&snapshot, &events),
+        Err(Error::Superseded)
+    ));
     owner.shutdown().join().unwrap();
 }
 
