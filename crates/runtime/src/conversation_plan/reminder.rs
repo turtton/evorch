@@ -58,8 +58,8 @@ pub(crate) const EMPTY_PLAN_REMINDER: &str = "[Plan reminder] Two assignments st
 /// plan's own ID, or, before the plan exists, the conversation it will belong to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Mark {
-    identity: String,
-    revision: u64,
+    pub(in crate::conversation_plan) identity: String,
+    pub(in crate::conversation_plan) revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +175,7 @@ impl PlanReminderState {
 
     /// Takes what a read of the plan shows: a changed mark restarts the count and the empty
     /// stretch; registrations of starts issued in this very stretch join it.
-    fn observe(&mut self, mark: &Mark, empty: bool) {
+    pub(in crate::conversation_plan) fn observe(&mut self, mark: &Mark, empty: bool) {
         if self.quiet.as_ref().map(|quiet| &quiet.mark) != Some(mark) {
             self.quiet = Some(Quiet {
                 mark: mark.clone(),
@@ -212,7 +212,7 @@ impl PlanReminderState {
         }
     }
 
-    fn empty_due(&self, mark: &Mark) -> bool {
+    pub(in crate::conversation_plan) fn empty_due(&self, mark: &Mark) -> bool {
         self.empty
             .as_ref()
             .is_some_and(|stretch| stretch.mark == *mark && stretch.starts.len() >= EMPTY_STARTS)
@@ -235,17 +235,21 @@ impl PlanReminderState {
 }
 
 /// What one look at the plan under the owner's authority found.
-struct Look {
-    mark: Mark,
-    empty: bool,
+pub(in crate::conversation_plan) struct Look {
+    pub(in crate::conversation_plan) mark: Mark,
+    pub(in crate::conversation_plan) empty: bool,
     /// The plan has no room left for the reminder's advice to be followed.
-    full: bool,
+    pub(in crate::conversation_plan) full: bool,
     /// Whether an unfinished leaf is the root's own business; `None` when not asked for.
-    own_business: Option<bool>,
+    pub(in crate::conversation_plan) own_business: Option<bool>,
 }
 
 impl AgentRuntime {
-    fn look_at_plan(&self, caller: &Caller<'_>, detail: bool) -> Result<Look, String> {
+    pub(in crate::conversation_plan) fn look_at_plan(
+        &self,
+        caller: &Caller<'_>,
+        detail: bool,
+    ) -> Result<Look, String> {
         self.with_plan_authority(caller, |store, thread| {
             let read = store
                 .conversation_plan_reminder_read(thread, detail)
@@ -254,7 +258,11 @@ impl AgentRuntime {
         })
     }
 
-    fn judge(&self, thread: &str, read: &PlanReminderRead) -> Look {
+    pub(in crate::conversation_plan) fn judge(
+        &self,
+        thread: &str,
+        read: &PlanReminderRead,
+    ) -> Look {
         let own_business = read.open_leaves.as_ref().map(|leaves| {
             leaves.iter().any(|leaf| match &leaf.follow {
                 PlanLeafFollow::Manual => true,
@@ -380,26 +388,14 @@ mod tests {
         respond(&mut state, 5);
         // The response that made the plan is the 0th: the change is seen at its boundary.
         assert!(!stalled_at(&mut state, 1));
-        for (after, due) in [(23, false), (1, true), (1, true), (24, true)] {
-            respond(&mut state, after);
-            assert_eq!(
-                stalled_at(&mut state, 1),
-                due,
-                "{} responses",
-                state.responses - 5
-            );
-            if due {
-                // The reminder is given, and not given again for this revision.
-                state.given(Due::Stalled, mark(1));
-                assert!(!stalled_at(&mut state, 1));
-            }
-            if after == 1 && due {
-                break;
-            }
-        }
-        // 24, 25, 48 and 72 responses on: not again for the same revision.
-        for _ in 0..3 {
-            respond(&mut state, 24);
+        respond(&mut state, 23);
+        assert!(!stalled_at(&mut state, 1), "23 responses");
+        respond(&mut state, 1);
+        assert!(stalled_at(&mut state, 1), "24 responses");
+        state.given(Due::Stalled, mark(1));
+        // 25, 48 and every later count: not again for the same revision.
+        for responses in [1, 23, 24, 24] {
+            respond(&mut state, responses);
             assert!(!stalled_at(&mut state, 1));
         }
     }
