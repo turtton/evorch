@@ -13,6 +13,7 @@ fn models() -> Models {
                 role: RunRole::Worker,
                 phase: RunPhase::Running,
                 waiting_kind: None,
+                idle_compact_due_at: None,
                 context: None,
                 revision: Revision(1),
             },

@@ -858,6 +858,7 @@ mod tests {
             role: RunRole::Worker,
             phase: RunPhase::Running,
             waiting_kind: None,
+            idle_compact_due_at: None,
             context: None,
             revision: Revision(1),
         };
@@ -892,6 +893,7 @@ mod tests {
         let terminal = RunSummary {
             phase: RunPhase::Done,
             waiting_kind: None,
+            idle_compact_due_at: None,
             context: None,
             ..updated
         };

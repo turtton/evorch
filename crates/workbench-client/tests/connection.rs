@@ -809,6 +809,7 @@ fn history_message(text: String) -> workbench_protocol::views::CommittedMessage 
         content: MessageContent::Inline { text },
         tool: None,
         context_len: None,
+        compaction: None,
         presentation: None,
     }
 }

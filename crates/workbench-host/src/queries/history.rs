@@ -229,6 +229,7 @@ impl Bodies {
             role: raw.role,
             content,
             context_len: raw.context_len.map(MessageCount),
+            compaction: raw.compaction.map(compaction_view),
             tool,
             presentation,
         }))
@@ -511,6 +512,7 @@ fn message_role(role: storage::history::Role) -> MessageRole {
         Role::Error => MessageRole::Error,
         Role::Artifacts => MessageRole::Artifacts,
         Role::TurnBoundary => MessageRole::TurnBoundary,
+        Role::Compaction => MessageRole::Compaction,
     }
 }
 
@@ -525,6 +527,7 @@ fn storage_role(role: MessageRole) -> storage::history::Role {
         MessageRole::Error => Role::Error,
         MessageRole::Artifacts => Role::Artifacts,
         MessageRole::TurnBoundary => Role::TurnBoundary,
+        MessageRole::Compaction => Role::Compaction,
     }
 }
 
@@ -583,6 +586,8 @@ struct RawMessage {
     presentation: Option<storage::history::PresentationRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_len: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<storage::history::CompactionRow>,
 }
 impl RawMessage {
     /// What the row may weigh once it is a view: a presentation expands past the tokens it
@@ -617,6 +622,7 @@ impl From<storage::history::read::Descriptor> for RawMessage {
             tool: value.tool,
             presentation: value.presentation,
             context_len: value.context_len,
+            compaction: value.compaction,
         }
     }
 }
@@ -743,6 +749,7 @@ impl RunFold {
             tool: message.tool,
             presentation: message.presentation,
             context_len: message.context_len,
+            compaction: message.compaction,
         }
     }
     fn observe(
@@ -804,6 +811,7 @@ impl RunFold {
             tool: None,
             presentation: None,
             context_len: None,
+            compaction: None,
         };
         self.reducer.next += 1;
         Some(raw)
@@ -1270,3 +1278,16 @@ mod paging_tests;
 mod presentation;
 #[cfg(test)]
 mod tests;
+
+fn compaction_view(row: storage::history::CompactionRow) -> CompactionView {
+    CompactionView {
+        origin: match row.origin {
+            storage::history::CompactionOrigin::Manual => CompactionOrigin::Manual,
+            storage::history::CompactionOrigin::Idle { delay_minutes } => {
+                CompactionOrigin::Idle { delay_minutes }
+            }
+        },
+        tokens_before: row.tokens_before,
+        tokens_after: row.tokens_after,
+    }
+}

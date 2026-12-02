@@ -12,7 +12,7 @@ use crate::StorageError;
 use crate::thread_retention::TombstoneSet;
 
 /// The `(kind, subkind)` pairs of the rows a transcript is built from.
-pub const COMMITTED_SUBKINDS: [(&str, &str); 13] = [
+pub const COMMITTED_SUBKINDS: [(&str, &str); 14] = [
     ("Message", "MessageCompleted"),
     ("Message", "ReasoningCompleted"),
     ("Message", "FinalResultPublished"),
@@ -26,6 +26,7 @@ pub const COMMITTED_SUBKINDS: [(&str, &str); 13] = [
     ("Provider", "RequestFailed"),
     ("Provider", "CooldownStarted"),
     ("Provider", "FallbackTriggered"),
+    ("compaction", "Compacted"),
 ];
 
 /// The columns that tell a stored row from another one written later under the same id.
@@ -51,11 +52,12 @@ pub(crate) const IDS_COMMITTED_OF_RUN_SQL: &str = "SELECT id FROM events \
      WHEN 'Message' THEN +subkind IN ('MessageCompleted', 'ReasoningCompleted', 'FinalResultPublished', 'MessagePart') \
      WHEN 'Lifecycle' THEN +subkind IN ('TaskPromptPublished', 'AgentRunStateChanged', 'TurnCompleted') \
      WHEN 'Tool' THEN +subkind IN ('ToolStarted', 'ToolCompleted', 'ArtifactsPresented') \
-     WHEN 'Provider' THEN +subkind IN ('RequestFailed', 'CooldownStarted', 'FallbackTriggered') ELSE 0 END";
+     WHEN 'Provider' THEN +subkind IN ('RequestFailed', 'CooldownStarted', 'FallbackTriggered') \
+     WHEN 'compaction' THEN +subkind = 'Compacted' ELSE 0 END";
 // A compressed or tokenized payload cannot be searched for the run id, so it stays a
 // candidate and decoding confirms it.
 pub(crate) const IDS_UNCONVERTED_OF_RUN_SQL: &str = "SELECT id FROM events \
-     WHERE subkind IS NULL AND id <= ?2 AND kind IN ('Message', 'Lifecycle', 'Tool', 'Provider') \
+     WHERE subkind IS NULL AND id <= ?2 AND kind IN ('Message', 'Lifecycle', 'Tool', 'Provider', 'compaction') \
      AND (typeof(payload) = 'blob' OR body_format = 1 \
           OR instr(payload, substr(json_quote(?1), 2, length(json_quote(?1)) - 2)) > 0)";
 pub(crate) const NEWEST_COMMITTED_SQL: &str = "SELECT id, session_id, monotonic_ns, wall_clock_ns \

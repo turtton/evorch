@@ -40,6 +40,12 @@ fn values(pull_requests_on: bool) -> FeatureValues {
             auto_archive_after_days: 0,
             archived_delete_after_days: 30,
         },
+        idle_compaction: workbench_protocol::namespaces::settings::IdleCompactionFeature {
+            enabled: false,
+            threshold_percent: 40,
+            compaction_enabled: true,
+            providers: vec![],
+        },
     }
 }
 
@@ -54,6 +60,7 @@ fn view(revision: char, saved: FeatureValues, restart: &[FeatureSection]) -> Fea
         saved,
         running,
         restart_pending: restart.to_vec(),
+        idle_defaults: vec![],
         problem: None,
     }
 }

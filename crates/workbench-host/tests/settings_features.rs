@@ -41,6 +41,9 @@ struct FakeCore {
     pr_applied: Mutex<Vec<config::PullRequestsConfig>>,
     /// The PR service does not take settings.
     refuse_pull_requests: AtomicBool,
+    /// What the core follows of idle compaction, and every configuration it was told to follow.
+    idle: Mutex<config::IdleCompactionConfig>,
+    idle_applied: Mutex<Vec<config::IdleCompactionConfig>>,
 }
 
 impl FakeCore {
@@ -50,6 +53,8 @@ impl FakeCore {
             web_tools: AtomicBool::new(true),
             pr_applied: Mutex::default(),
             refuse_pull_requests: AtomicBool::new(false),
+            idle: Mutex::default(),
+            idle_applied: Mutex::default(),
         })
     }
 }
@@ -74,6 +79,16 @@ impl FeatureRuntime for FakeCore {
 
     fn set_web_tools_enabled(&self, enabled: bool) {
         self.web_tools.store(enabled, Ordering::SeqCst);
+    }
+
+    fn idle_compaction(&self) -> Option<config::IdleCompactionConfig> {
+        Some(self.idle.lock().unwrap().clone())
+    }
+
+    fn apply_idle_compaction(&self, config: &config::Config) {
+        let idle = config.compaction.idle.clone();
+        self.idle_applied.lock().unwrap().push(idle.clone());
+        *self.idle.lock().unwrap() = idle;
     }
 }
 
@@ -231,6 +246,7 @@ fn all_sections() -> FeatureSettingsPatch {
         agent_web_tools: Some(false),
         browser: Some(browser(2)),
         thread_cleanup: Some(cleanup(0)),
+        idle_compaction: None,
     }
 }
 
@@ -643,5 +659,176 @@ async fn keys_the_screen_did_not_edit_keep_the_files_own_values_under_a_drop_in(
         text.replace("enabled = false", "enabled = true"),
         "{}",
         f.file()
+    );
+}
+
+const WITH_PROVIDERS: &str = "version = 3\n# keep me\n[providers.\"claude-api\"]\ntype = \"anthropic\"\napi_key_env = \"KEY\"\nmodels = [\"claude-opus-4-7\", \"claude-haiku-4-5\"]\ndefault_model = \"claude-opus-4-7\"\n\n[providers.max]\ntype = \"anthropic-subscription\"\ncredential = { type = \"keyring\", service = \"evorch\", account = \"claude\" }\nmodels = [\"claude-opus-4-7\"]\ndefault_model = \"claude-opus-4-7\"\n";
+
+fn idle_patch(patch: IdleCompactionPatch) -> FeatureSettingsPatch {
+    FeatureSettingsPatch {
+        idle_compaction: Some(patch),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn idle_compaction_is_saved_in_the_file_and_followed_at_once() {
+    // Given: a file with two providers and a running core that follows idle compaction.
+    let core = FakeCore::new();
+    let mut f = Fixture::new(WITH_PROVIDERS, core.clone());
+    let before = f.view();
+    assert_eq!(before.problem, None);
+    assert!(!before.saved.idle_compaction.enabled);
+    // The kind defaults the screen shows come from the core's one table.
+    let default_of = |profile: &str| {
+        before
+            .idle_defaults
+            .iter()
+            .find(|entry| entry.profile == profile)
+            .map(|entry| entry.default_minutes)
+    };
+    assert_eq!(default_of("claude-api"), Some(Some(4)));
+    assert_eq!(default_of("max"), Some(Some(55)));
+
+    // When: it is switched on with a threshold, a provider delay and one model row.
+    let done = f
+        .save_features(
+            "idle-save",
+            before.revision.clone(),
+            idle_patch(IdleCompactionPatch {
+                enabled: Some(true),
+                threshold_percent: Some(30),
+                delays: vec![
+                    IdleDelayChange {
+                        profile: "claude-api".into(),
+                        model: None,
+                        delay: IdleDelayChoice::Minutes(20),
+                    },
+                    IdleDelayChange {
+                        profile: "claude-api".into(),
+                        model: Some("claude-haiku-4-5".into()),
+                        delay: IdleDelayChoice::Off,
+                    },
+                ],
+            }),
+        )
+        .await;
+
+    // Then: the file and the running core hold them, nothing waits for a restart, and the
+    // rest of the file is as it was.
+    assert_eq!(done.operation.state, OperationState::Ready);
+    assert_eq!(done.message, None);
+    let file = f.file();
+    assert!(file.contains("# keep me"), "{file}");
+    let loaded = config::Config::load_strict(&config::LoadOptions {
+        user_config_dir: Some(f.dir.path().to_path_buf()),
+        read_env: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let idle = loaded.compaction.idle.clone();
+    assert!(idle.enabled);
+    assert_eq!(idle.threshold_percent, 30);
+    assert_eq!(
+        idle.providers["claude-api"].delay,
+        config::IdleDelay::Minutes(20)
+    );
+    assert_eq!(*core.idle.lock().unwrap(), idle);
+    assert_eq!(core.idle_applied.lock().unwrap().len(), 1);
+    let after = f.view();
+    assert!(after.restart_pending.is_empty());
+    assert_eq!(after.saved.idle_compaction, after.running.idle_compaction);
+    assert!(after.saved.idle_compaction.enabled);
+    assert_eq!(after.saved.idle_compaction.providers.len(), 1);
+}
+
+#[tokio::test]
+async fn a_features_save_that_names_no_idle_section_does_not_touch_the_running_idle_settings() {
+    // Given: a running core and a save of the web tools only.
+    let core = FakeCore::new();
+    let mut f = Fixture::new(WITH_PROVIDERS, core.clone());
+    let revision = f.view().revision;
+
+    // When: it is saved. Then: idle compaction is not applied.
+    f.save_features(
+        "web-only",
+        revision,
+        FeatureSettingsPatch {
+            agent_web_tools: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(core.idle_applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_delay_for_a_profile_that_does_not_exist_is_refused() {
+    // Given: a file with one provider.
+    let core = FakeCore::new();
+    let mut f = Fixture::new(WITH_PROVIDERS, core.clone());
+    let revision = f.view().revision;
+
+    // When: a delay is saved for a name no profile has.
+    let refused = f
+        .save_features(
+            "ghost",
+            revision,
+            idle_patch(IdleCompactionPatch {
+                delays: vec![IdleDelayChange {
+                    profile: "ghost".into(),
+                    model: None,
+                    delay: IdleDelayChoice::Minutes(5),
+                }],
+                ..Default::default()
+            }),
+        )
+        .await;
+
+    // Then: it is refused, and neither the file nor the core changed.
+    assert!(matches!(
+        refused.operation.state,
+        OperationState::Failed { .. }
+    ));
+    assert_eq!(f.file(), WITH_PROVIDERS);
+    assert!(core.idle_applied.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_idle_threshold_or_delay_out_of_range_does_not_validate() {
+    // Given/When/Then: the protocol refuses what the file would refuse.
+    for patch in [
+        IdleCompactionPatch {
+            threshold_percent: Some(71),
+            ..Default::default()
+        },
+        IdleCompactionPatch {
+            threshold_percent: Some(0),
+            ..Default::default()
+        },
+        IdleCompactionPatch {
+            delays: vec![IdleDelayChange {
+                profile: "p".into(),
+                model: None,
+                delay: IdleDelayChoice::Minutes(1441),
+            }],
+            ..Default::default()
+        },
+    ] {
+        assert!(idle_patch(patch).validate().is_err());
+    }
+    assert_eq!(
+        (IDLE_DELAY_MINUTES.start(), IDLE_DELAY_MINUTES.end()),
+        (
+            &config::IDLE_DELAY_MIN_MINUTES,
+            &config::IDLE_DELAY_MAX_MINUTES
+        )
+    );
+    assert_eq!(
+        (IDLE_THRESHOLD_PERCENT.start(), IDLE_THRESHOLD_PERCENT.end()),
+        (
+            &config::IDLE_THRESHOLD_PERCENT_MIN,
+            &config::IDLE_THRESHOLD_PERCENT_MAX
+        )
     );
 }

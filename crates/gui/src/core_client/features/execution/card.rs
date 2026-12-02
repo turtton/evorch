@@ -41,6 +41,7 @@ fn metrics(
     wall: Option<WallSample>,
     now: Instant,
     context: Option<RunContextUsage>,
+    idle_compact_due_at: Option<workbench_protocol::wire::UnixMillis>,
 ) {
     let total = usage.map(|usage| &usage.total);
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
@@ -70,6 +71,7 @@ fn metrics(
         );
         show(ui, &ctx, &ctx_hint);
         show(ui, &wall_text(wall.as_ref(), now), RUN_WALL_HINT);
+        crate::core_client::idle_countdown::show(ui, idle_compact_due_at, false);
     });
 }
 
@@ -81,6 +83,7 @@ pub(super) fn run_card(
     wall: Option<WallSample>,
     now: Instant,
     context: Option<RunContextUsage>,
+    idle_compact_due_at: Option<workbench_protocol::wire::UnixMillis>,
 ) -> (Option<CardAction>, bool) {
     let id = run.summary.id.as_str();
     let drillable = run.child_count > 0;
@@ -108,7 +111,7 @@ pub(super) fn run_card(
     let row = ui.scope(|ui| {
         card(ui, id, |ui| {
             let mut action = run_card_header(ui, &header).then_some(CardAction::Drill);
-            metrics(ui, usage, wall, now, context);
+            metrics(ui, usage, wall, now, context, idle_compact_due_at);
             ui.horizontal_wrapped(|ui| {
                 if open_pane_button(ui) {
                     action = Some(CardAction::Open);
@@ -282,7 +285,7 @@ mod tests {
             .with_size(egui::vec2(230.0, 220.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
-                metrics(ui, Some(&usage), None, Instant::now(), Some(context));
+                metrics(ui, Some(&usage), None, Instant::now(), Some(context), None);
             });
         harness.run();
         harness.get_by_label("cache 75.0%");
@@ -325,7 +328,7 @@ mod tests {
                 .with_size(egui::vec2(230.0, 220.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
-                    metrics(ui, Some(&usage), None, Instant::now(), None);
+                    metrics(ui, Some(&usage), None, Instant::now(), None, None);
                 });
             harness.run();
             harness.get_by_label("TTFT 1.2s").hover();

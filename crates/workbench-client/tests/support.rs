@@ -268,6 +268,7 @@ pub fn big_event(id: &str, cursor: EventCursor, bytes: usize) -> EventEnvelope {
                 },
                 tool: None,
                 context_len: None,
+                compaction: None,
                 presentation: None,
             },
         }),

@@ -1658,6 +1658,12 @@ fn feature_view(revision: char, web_tools: bool) -> FeatureReply {
             auto_archive_after_days: 0,
             archived_delete_after_days: 0,
         },
+        idle_compaction: workbench_protocol::namespaces::settings::IdleCompactionFeature {
+            enabled: false,
+            threshold_percent: 40,
+            compaction_enabled: true,
+            providers: vec![],
+        },
     };
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
         Box::new(FeatureSettingsView {
@@ -1665,6 +1671,7 @@ fn feature_view(revision: char, web_tools: bool) -> FeatureReply {
             saved: values.clone(),
             running: values,
             restart_pending: vec![],
+            idle_defaults: vec![],
             problem: None,
         }),
     ))))

@@ -675,6 +675,11 @@ impl ExecutionFeature {
                     .runs
                     .get(id.as_str())
                     .and_then(|run| run.context);
+                let idle_due = ctx
+                    .cache()
+                    .runs
+                    .get(id.as_str())
+                    .and_then(|run| run.idle_compact_due_at);
                 let usage = diagnostics.and_then(|diagnostics| diagnostics.run_usage(thread, id));
                 let wall = diagnostics.and_then(|diagnostics| diagnostics.run_wall(thread, id));
                 let (action, in_view) = card::run_card(
@@ -685,6 +690,7 @@ impl ExecutionFeature {
                     wall,
                     now,
                     context,
+                    idle_due,
                 );
                 if in_view {
                     visible.insert(id.clone());

@@ -434,7 +434,7 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // which a version 12 client cannot decode, so a version 12 client is refused here too.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(13));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(14));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),

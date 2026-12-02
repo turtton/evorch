@@ -32,6 +32,10 @@ struct PublicationFence {
     // Each task writes only to its own token. Restoring/replacing an execution
     // installs a fresh token, so a late completion cannot update the new one.
     context_usage: Mutex<Option<crate::RunContextUsage>>,
+    // The wall-clock time (Unix milliseconds) at which this execution's idle compaction is
+    // reserved to start, for display only. It follows the same rule: a late disarm of an
+    // older execution cannot clear what the new one reserved.
+    idle_compact_due_ms: Mutex<Option<u64>>,
 }
 
 impl ExecutionControl {
@@ -76,6 +80,7 @@ impl ExecutionControl {
                 incarnation,
                 cancelled: AtomicBool::new(cancelled),
                 context_usage: Mutex::default(),
+                idle_compact_due_ms: Mutex::default(),
             })),
             cancel_tx: watch::channel(if cancelled {
                 RunInterrupt::Cancel
@@ -238,6 +243,25 @@ impl PublicationToken {
 
     pub(super) fn context_usage(&self) -> Option<crate::RunContextUsage> {
         *self.0.context_usage.lock().unwrap()
+    }
+
+    /// Records (or with `None` withdraws) when this execution's idle compaction is
+    /// reserved to start, as Unix milliseconds. Display only: the reservation itself lives
+    /// in the loop's wait.
+    pub(crate) fn set_idle_compact_due(&self, due_unix_ms: Option<u64>) {
+        *self
+            .0
+            .idle_compact_due_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = due_unix_ms;
+    }
+
+    pub(super) fn idle_compact_due(&self) -> Option<u64> {
+        *self
+            .0
+            .idle_compact_due_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn incarnation(&self) -> String {
