@@ -195,7 +195,7 @@ impl AgentRuntime {
         };
         let lane = &creation.lane;
         let bound = (lane.policy.is_managed() && lane.lead_thread_id.as_deref() == Some(thread))
-            .then(|| self.bind_lane_leaf(store, thread, lane, &objective, task_id, caller));
+            .then(|| self.bind_lane_leaf(store, thread, lane, &objective, task_id, Some(caller)));
         Created::Done(Box::new(Done { creation, bound }))
     }
 
@@ -206,7 +206,7 @@ impl AgentRuntime {
         lane: &LaneRecord,
         objective: &str,
         task_id: Option<&str>,
-        caller: RunId,
+        caller: Option<RunId>,
     ) -> Result<PlanApplied, StorageError> {
         let bind_with = |target: PlanLinkTarget| {
             store.bind_conversation_plan_link(PlanLinkBind {
@@ -214,7 +214,7 @@ impl AgentRuntime {
                 source: PlanLinkSource {
                     kind: PlanLinkKind::Lane,
                     source_id: lane_link_source_id(&lane.lane_id, LANE_OPENING_RELATION),
-                    parent_run_id: Some(caller.to_string()),
+                    parent_run_id: caller.map(|run| run.to_string()),
                     generation: LANE_OPENING_RELATION,
                 },
                 target,
@@ -277,6 +277,16 @@ impl AgentRuntime {
         }
     }
 
+    /// [`Self::sync_lane_plan`] for the lane whose root thread is `thread`, if there is one.
+    pub(crate) fn sync_lane_plan_of_thread(&self, thread: &str) {
+        let Ok(store) = self.plan_store() else {
+            return;
+        };
+        if let Ok(Some(lane)) = store.lane_by_thread(thread) {
+            self.sync_lane_plan(&lane.lane_id);
+        }
+    }
+
     /// Follows every tracked lane once.
     pub(super) fn project_tracked_lanes(&self) {
         self.load_tracked_lane_links();
@@ -294,6 +304,7 @@ impl AgentRuntime {
     /// Follows the lanes of one plan, for the root turn that ends under the thread's gate.
     pub(super) fn sync_lane_plans_of_thread_locked(&self, store: &StorageHandle, thread: &str) {
         self.start_plan_projector();
+        self.heal_lane_links_locked(store, thread);
         let Ok(links) = store.conversation_plan_links(thread) else {
             return;
         };
@@ -305,6 +316,48 @@ impl AgentRuntime {
                 .plan_links
                 .track_lane(&link.source_id, &link.owner_thread_id);
             self.sync_lane_source_locked(store, &link.source_id, thread);
+        }
+    }
+
+    /// Makes the leaf of every lane this thread opened whose plan intent is stored but whose leaf
+    /// never was, which only a crash between the two writes leaves: the lane was recovered and
+    /// started from its intent alone. The leaf the call named is taken again if it is still open;
+    /// if it is not, the lane stays untracked and a diagnostic says so. The caller holds the
+    /// thread's authority gate.
+    fn heal_lane_links_locked(&self, store: &StorageHandle, thread: &str) {
+        let Ok(lanes) = store.lanes_missing_plan_link(thread, 200) else {
+            return;
+        };
+        for lane in lanes {
+            let Ok(seed) = serde_json::from_str::<crate::lanes::StartSeed>(&lane.start_seed) else {
+                continue;
+            };
+            let Some(intent) = seed.plan else {
+                continue;
+            };
+            let source = lane_link_source_id(&lane.lane_id, LANE_OPENING_RELATION);
+            match self.bind_lane_leaf(
+                store,
+                thread,
+                &lane,
+                &lane.brief.objective,
+                intent.task_id.as_deref(),
+                None,
+            ) {
+                Ok(applied) => {
+                    self.notify_plan(&applied);
+                    self.shared.plan_links.track_lane(&source, thread);
+                    self.sync_lane_source_locked(store, &source, thread);
+                }
+                Err(error) => self.emit_lane_link_diagnostic(
+                    Some(thread.to_owned()),
+                    format!(
+                        "the lane {} is not tracked in the plan: {}",
+                        lane.lane_id,
+                        storage_error(error)
+                    ),
+                ),
+            }
         }
     }
 

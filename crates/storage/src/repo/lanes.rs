@@ -405,6 +405,26 @@ pub(crate) fn unstarted_excluding(
         .collect::<Result<_, _>>()?)
 }
 
+/// The lanes `thread` opened with a plan intent in their start seed and still manages as it
+/// opened them (no management action since), whose opening link was never made: what a crash
+/// between the intent and its leaf left.
+pub(crate) fn missing_plan_links(
+    conn: &Connection,
+    thread: &str,
+    limit: usize,
+) -> Result<Vec<LaneRecord>, StorageError> {
+    let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM lanes WHERE lead_thread_id = ?1 AND origin_thread_id = ?1 \
+         AND management_revision = 1 AND json_extract(start_seed, '$.plan') IS NOT NULL AND {LIVE} \
+         AND NOT EXISTS (SELECT 1 FROM conversation_plan_links k WHERE k.source_kind = 'lane' \
+             AND k.source_id = lanes.lane_id || ':1') ORDER BY lane_id LIMIT ?2"
+    ))?;
+    Ok(statement
+        .query_map(params![thread, limit], from_row)?
+        .collect::<Result<_, _>>()?)
+}
+
 pub(crate) fn reports(
     conn: &Connection,
     lane_id: &str,
@@ -434,6 +454,28 @@ pub(crate) fn relation_epoch(conn: &Connection, lane_id: &str) -> Result<u64, St
         |row| row.get(0),
     )?;
     Ok(u64::try_from(ended).unwrap_or(0) + 1)
+}
+
+/// Whether the lane's thread holds a durable Stop for the lane's current root and generation,
+/// which only an explicit user resume clears. A Stop recorded for another root or generation
+/// is an older incarnation's and does not count.
+pub(crate) fn lane_stopped(conn: &Connection, lane: &LaneRecord) -> Result<bool, StorageError> {
+    let Some(root) = lane.root_run_id.as_deref() else {
+        return Ok(false);
+    };
+    let row: Option<(bool, Option<String>)> = conn
+        .query_row(
+            "SELECT stopped, owner_json FROM lane_delivery_destinations WHERE thread_id = ?1",
+            [&lane.thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((true, Some(owner))) = row else {
+        return Ok(false);
+    };
+    let owner: crate::lane_delivery::LaneDeliveryOwner =
+        serde_json::from_str(&owner).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    Ok(owner.root_run_id == root && owner.generation == lane.generation)
 }
 
 pub(crate) fn latest_report(

@@ -237,6 +237,7 @@ async fn a_retry_finds_the_same_lane_and_leaf_even_after_a_crash_between_the_wri
             start_seed: serde_json::to_string(&StartSeed {
                 run_id: run,
                 project_root: None,
+                plan: None,
             })
             .unwrap(),
             project_id: None,
@@ -481,4 +482,183 @@ async fn a_lanes_own_delegation_changes_only_the_lanes_plan_and_the_lead_plan_st
     }
     f.cancel(lead).await;
     f.cancel(lane.root_run_id).await;
+}
+
+#[tokio::test]
+async fn a_stop_of_a_started_lane_interrupts_its_leaf_until_the_user_resumes_it() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let lane = f.open_planned(lead, "stop", brief(), None).unwrap();
+    f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+    let task = f.plan("lead").nodes[0].task_id.clone();
+    assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::InProgress));
+
+    f.runtime
+        .stop(lane.root_run_id, crate::StopScope::SelfOnly)
+        .unwrap();
+    f.runtime.wait(lane.root_run_id).await.unwrap();
+    assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::Interrupted));
+    let settled = f.revision("lead");
+    f.runtime.sync_lane_plan(&lane.lane_id);
+    assert_eq!(f.revision("lead"), settled, "the same state is no news");
+
+    f.runtime
+        .explicitly_resume_lane_delivery(lane.root_run_id)
+        .unwrap();
+    assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::InProgress));
+    f.cancel(lead).await;
+}
+
+#[tokio::test]
+async fn a_cancel_of_a_started_lane_interrupts_its_leaf_and_a_failure_only_blocks_it() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let lane = f.open_planned(lead, "cancel", brief(), None).unwrap();
+    f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+    let task = f.plan("lead").nodes[0].task_id.clone();
+    f.cancel(lane.root_run_id).await;
+    assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::Interrupted));
+    assert!(
+        f.plan("lead")
+            .nodes
+            .iter()
+            .all(|node| node.title != "REPORTBODY"),
+        "no report text reaches the plan"
+    );
+
+    // A root that is not the lane's current one cannot move its leaf.
+    let other = f.open_planned(lead, "failure", brief(), None).unwrap();
+    f.phase(other.root_run_id, AgentRunPhase::Waiting).await;
+    let other_task = f
+        .plan("lead")
+        .nodes
+        .into_iter()
+        .find(|node| node.task_id != task)
+        .unwrap()
+        .task_id;
+    f.runtime
+        .record_lane_harness_failure(
+            lane.root_run_id,
+            "late-old-root",
+            storage::conversation_plan::LANE_CANCELLED_REASON,
+        )
+        .unwrap();
+    assert_eq!(
+        f.leaf_of("lead", &other_task),
+        Some(PlanTaskStatus::InProgress)
+    );
+    f.runtime
+        .record_lane_harness_failure(other.root_run_id, "crash", "runtime_failed")
+        .unwrap();
+    assert_eq!(
+        f.leaf_of("lead", &other_task),
+        Some(PlanTaskStatus::Blocked)
+    );
+    f.cancel(lead).await;
+    f.cancel(other.root_run_id).await;
+}
+
+#[tokio::test]
+async fn a_detach_of_a_closed_lane_interrupts_even_its_completed_leaf() {
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let lane = f.open_planned(lead, "closed", brief(), None).unwrap();
+    f.phase(lane.root_run_id, AgentRunPhase::Waiting).await;
+    let task = f.plan("lead").nodes[0].task_id.clone();
+    f.say(&lane, LaneStatus::Ready);
+    f.close(lead, &lane);
+    assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::Completed));
+    f.runtime
+        .detach_lane(
+            LaneManagementContext::User(LaneHumanContext),
+            LaneManagementRequest {
+                operation_id: "detach-closed".into(),
+                lane_id: lane.lane_id.clone(),
+                expected_management_revision: 1,
+                action: storage::lane_management::LaneManagementAction::Detach,
+            },
+        )
+        .unwrap();
+    assert_eq!(f.leaf_of("lead", &task), Some(PlanTaskStatus::Interrupted));
+    f.cancel(lead).await;
+    f.cancel(lane.root_run_id).await;
+}
+
+fn seeded_intent(f: &Fixture, lead: RunId, key: &str, plan: Option<super::PlanIntent>) -> String {
+    let run = f.runtime.shared.run_ids.next();
+    let lane = f
+        .storage
+        .handle()
+        .create_lane(NewLane {
+            lane_id: format!("seeded-{key}"),
+            thread_id: format!("seeded-thread-{key}"),
+            origin_thread_id: "lead".into(),
+            origin_run_id: lead.to_string(),
+            creation_key: key.into(),
+            brief: brief(),
+            start_seed: serde_json::to_string(&StartSeed {
+                run_id: run,
+                project_root: None,
+                plan,
+            })
+            .unwrap(),
+            project_id: None,
+            project_root: None,
+            title: None,
+            at_ns: 1,
+        })
+        .unwrap();
+    lane.lane.lane_id
+}
+
+#[tokio::test]
+async fn a_lane_recovered_from_its_intent_gets_the_leaf_the_call_asked_for_at_the_leads_next_turn()
+{
+    let mut f = Fixture::new();
+    let lead = f.lead().await;
+    let mine = f.add_leaf("lead", "my own leaf");
+    let named = seeded_intent(
+        &f,
+        lead,
+        "named",
+        Some(super::PlanIntent {
+            task_id: Some(mine.clone()),
+        }),
+    );
+    let auto = seeded_intent(&f, lead, "auto", Some(super::PlanIntent { task_id: None }));
+    // An intent from before plan intents were stored has no leaf to make.
+    let old = seeded_intent(&f, lead, "old", None);
+    let settled = f.revision("lead");
+
+    f.runtime
+        .send_message(lead, "a later turn of the lead".into())
+        .unwrap();
+    f.phase(lead, AgentRunPhase::Waiting).await;
+
+    let nodes = f.plan("lead").nodes;
+    assert_eq!(
+        nodes.len(),
+        2,
+        "the named leaf and one made for the other intent"
+    );
+    assert_eq!(f.leaf_of("lead", &mine), Some(PlanTaskStatus::Pending));
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.title == "an independent deliverable")
+    );
+    let links = f.storage.handle().conversation_plan_links("lead").unwrap();
+    let followed = |lane: &str| {
+        links
+            .iter()
+            .any(|link| link.source_id == format!("{lane}:1"))
+    };
+    assert!(followed(&named) && followed(&auto) && !followed(&old));
+    // Healed once: another turn changes nothing.
+    let healed = f.revision("lead");
+    assert!(healed > settled);
+    f.runtime.send_message(lead, "and another".into()).unwrap();
+    f.phase(lead, AgentRunPhase::Waiting).await;
+    assert_eq!(f.revision("lead"), healed);
+    f.cancel(lead).await;
 }

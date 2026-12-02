@@ -1518,6 +1518,7 @@ impl AgentRuntime {
             "lane_delivery_stopped",
             "operator stop",
         );
+        self.sync_lane_plan_of_thread(&thread);
         self.announce_pr_delivery_state(&thread);
         Ok(())
     }
@@ -1679,6 +1680,7 @@ impl AgentRuntime {
             "lane_delivery_resumed",
             "explicit user resume",
         );
+        self.sync_lane_plan_of_thread(&thread);
         self.announce_pr_delivery_state(&thread);
         Ok(())
     }
@@ -1723,7 +1725,12 @@ impl AgentRuntime {
             lane.management_revision,
             event_bus::LaneReportInput {
                 status: LaneStatus::Failed,
-                summary: "Runtime execution or recovery failed; inspect the run diagnostic.".into(),
+                summary: if reason == storage::conversation_plan::LANE_CANCELLED_REASON {
+                    "The lane's root run was cancelled."
+                } else {
+                    "Runtime execution or recovery failed; inspect the run diagnostic."
+                }
+                .into(),
                 artifact_refs: Vec::new(),
                 artifact_revision: None,
                 failure_episode: Some(format!("harness:{run}:{}:{episode}", lane.generation)),

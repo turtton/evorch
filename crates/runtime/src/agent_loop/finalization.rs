@@ -119,7 +119,11 @@ impl LoopState {
             && let Err(error) = runtime.record_lane_harness_failure(
                 self.task.run_id,
                 &self.lane_failure_episode,
-                "runtime_failed",
+                if self.lane_cancelled {
+                    storage::conversation_plan::LANE_CANCELLED_REASON
+                } else {
+                    "runtime_failed"
+                },
             )
         {
             runtime.lane_delivery_diagnostic(

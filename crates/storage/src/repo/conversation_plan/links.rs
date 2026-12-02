@@ -432,14 +432,13 @@ fn project_in(
         tx.commit()?;
         return Ok(nothing(PlanLinkOutcome::Released));
     };
-    let ends = notice.guard == ProjectionGuard::EndUnlessCompleted;
+    let ends = notice.guard == ProjectionGuard::End;
     let keeps = node.status == Some(notice.status)
         || (notice.guard == ProjectionGuard::OnlyWhileActive
             && !matches!(
                 node.status,
                 Some(PlanTaskStatus::Pending | PlanTaskStatus::InProgress)
-            ))
-        || (ends && node.status == Some(PlanTaskStatus::Completed));
+            ));
     if keeps {
         raise_stamp(&tx, notice.kind, &notice.source_id, notice.stamp)?;
         if ends {
@@ -497,8 +496,9 @@ pub(crate) fn check_link_target(
 
 /// Makes the leaf of a lane's link hold the state the lane has now, from the ledger as this
 /// transaction reads it. A link whose lane is no longer managed by the link's owner under
-/// the relation it was made for ends here: its leaf is interrupted (unless completed) and
-/// released. Nothing a caller passes decides the state.
+/// the relation it was made for ends here: its leaf is interrupted, a completed one included
+/// (the lead no longer manages that work), and released. Nothing a caller passes decides the
+/// state.
 pub(super) fn sync_lane(
     conn: &Connection,
     source_id: &str,
@@ -528,16 +528,18 @@ pub(super) fn sync_lane(
         || lane.lead_thread_id.as_deref() != Some(link.owner_thread_id.as_str())
         || relation != link.generation;
     let (status, guard) = if ended {
-        (
-            PlanTaskStatus::Interrupted,
-            ProjectionGuard::EndUnlessCompleted,
-        )
+        (PlanTaskStatus::Interrupted, ProjectionGuard::End)
     } else {
         let report = crate::repo::lanes::latest_report(&tx, &lane)?;
         let close =
             crate::repo::lane_control::current_close(&tx, &lane.lane_id)?.map(|close| close.kind);
         (
-            crate::conversation_plan::lane_plan_status(&lane, report.as_ref(), close),
+            crate::conversation_plan::lane_plan_status(
+                &lane,
+                report.as_ref(),
+                close,
+                crate::repo::lanes::lane_stopped(&tx, &lane)?,
+            ),
             ProjectionGuard::Any,
         )
     };

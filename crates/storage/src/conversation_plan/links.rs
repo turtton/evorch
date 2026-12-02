@@ -28,6 +28,10 @@ use event_bus::PlanTaskStatus;
 /// A detach or a reattach starts the next one, and a link only ever belongs to one.
 pub const LANE_OPENING_RELATION: u64 = 1;
 
+/// The `reason_code` of the harness report the runtime appends when a lane's current root run
+/// ends by cancellation, which tells a cancelled root from one that failed.
+pub const LANE_CANCELLED_REASON: &str = "cancelled";
+
 /// The source ID of the link of a lane under its `relation`th management relation. Each
 /// relation has its own key, so the link of an earlier relation, once ended, is never found
 /// again by a later one.
@@ -46,33 +50,33 @@ pub fn lane_of_link_source(source_id: &str) -> Option<&str> {
 }
 
 /// The state a managed lane shows its lead's plan leaf, from the lead's own view of the
-/// ledger and nothing else. Everything the lead cannot see yet is left out: a report of an
-/// older brief or management relation, report and error text, and, under the summary
-/// policy, a report that is not a closing one.
+/// ledger and nothing else. What the lead is not told is left out: a report of an older brief
+/// or management relation, report and error text, and, under the summary policy, a report
+/// that is not a closing one (it is neither notified nor projected into the plan).
 ///
 /// | The lead's view of the lane | Leaf |
 /// |---|---|
+/// | closed by the lead or a human (also before the start) | `completed` |
+/// | discarded (also before the start) | `interrupted` |
 /// | intent made, never started | `pending` |
 /// | intent stopped or cancelled before it started | `interrupted` |
+/// | the current root was stopped, with no explicit resume since | `interrupted` |
+/// | the current root was cancelled (its closing harness report says so) | `interrupted` |
 /// | started, no current report, or `working` | `in_progress` |
 /// | `waiting` / `blocked` (attached) | `blocked` |
 /// | `ready` (waiting to be collected and closed), `failed` | `blocked` |
-/// | closed by the lead or a human | `completed` |
-/// | discarded | `interrupted` |
+///
+/// `stopped` is whether the lane's delivery destination holds a Stop for its current root and
+/// generation; a Stop of an older root never counts.
 #[must_use]
 pub fn lane_plan_status(
     lane: &crate::lanes::LaneRecord,
     latest_report: Option<&crate::lanes::LaneReport>,
     close: Option<event_bus::lane::LaneCloseKind>,
+    stopped: bool,
 ) -> PlanTaskStatus {
-    use crate::lanes::{LanePolicy, LaneStatus};
+    use crate::lanes::{LanePolicy, LaneReportProducer, LaneStatus};
     use event_bus::lane::LaneCloseKind;
-    if lane.start_blocked_reason.is_some() && !lane.is_started() {
-        return PlanTaskStatus::Interrupted;
-    }
-    if !lane.is_started() {
-        return PlanTaskStatus::Pending;
-    }
     match close {
         Some(LaneCloseKind::LeadClosed | LaneCloseKind::HumanClosed) => {
             return PlanTaskStatus::Completed;
@@ -80,10 +84,26 @@ pub fn lane_plan_status(
         Some(LaneCloseKind::Discarded) => return PlanTaskStatus::Interrupted,
         None => {}
     }
+    if lane.start_blocked_reason.is_some() && !lane.is_started() {
+        return PlanTaskStatus::Interrupted;
+    }
+    if !lane.is_started() {
+        return PlanTaskStatus::Pending;
+    }
+    if stopped {
+        return PlanTaskStatus::Interrupted;
+    }
     let current = latest_report.filter(|report| {
         report.management_revision == lane.management_revision
             && report.brief_revision == lane.brief_revision
     });
+    if current.is_some_and(|report| {
+        report.status == LaneStatus::Failed
+            && report.producer == LaneReportProducer::Harness
+            && report.reason_code.as_deref() == Some(LANE_CANCELLED_REASON)
+    }) {
+        return PlanTaskStatus::Interrupted;
+    }
     match current.map(|report| report.status) {
         None | Some(LaneStatus::Working) => PlanTaskStatus::InProgress,
         Some(LaneStatus::Waiting | LaneStatus::Blocked) if lane.policy == LanePolicy::Summary => {
@@ -163,9 +183,9 @@ pub enum ProjectionGuard {
     /// Only a leaf that is `pending` or `in_progress` (a source that cannot be observed
     /// any more is given up on, but a state it already reported stays).
     OnlyWhileActive,
-    /// The source's tracking ends with this notice: the leaf takes the state unless it is
-    /// `completed` (finished work stays), and the link is released in the same transaction.
-    EndUnlessCompleted,
+    /// The source's tracking ends with this notice: the leaf takes the state, finished work
+    /// included, and the link is released in the same transaction.
+    End,
 }
 
 /// A notice of the state a source is in.

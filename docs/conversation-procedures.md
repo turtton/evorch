@@ -178,28 +178,39 @@ brief and management revision.
 | the current report is `waiting` or `blocked` | `blocked` |
 | the current report is `ready`, not yet closed | `blocked`: the lead has to collect and close it |
 | the current report is `failed` | `blocked` |
-| closed by the lead or a human (`LeadClosed`, `HumanClosed`) | `completed` |
-| discarded, or the start was stopped or cancelled by the operator | `interrupted` |
-| detached, or handed to another lead | `interrupted` (`completed` stays), and the tracking ends |
+| closed by the lead or a human (`LeadClosed`, `HumanClosed`), also before the root started | `completed` |
+| discarded, also before the root started | `interrupted` |
+| the start was stopped or cancelled by the operator | `interrupted` |
+| the current root was stopped (the durable Stop of the lane's thread names its current root and generation), until the user explicitly resumes it | `interrupted`, back to what the facts say after the resume |
+| the current root was cancelled (the harness's closing report carries the reason `cancelled`, a crash carries `runtime_failed` and is a failure) | `interrupted`; a later report of the lane replaces it |
+| detached, or handed to another lead | `interrupted`, a `completed` leaf included, and the tracking ends in the same revision |
 
 `blocked` therefore covers a lane that waits on something and a lane whose
 work is done but not yet collected; the lead's next step in both is its own.
 A close that already stands is not news (`AlreadyClosed` changes nothing). A
 later input or brief revision that clears the close, or a new report, moves
 the leaf back to what the facts say then (a `ready` of an older brief no
-longer counts). With the `summary` policy the lead never sees `waiting` or
-`blocked` reports, so the leaf stays `in_progress` until the closing report:
-the leaf is no back channel for what the policy keeps out. The text of a report
+longer counts). With the `summary` policy intermediate reports (`waiting`, `blocked`) are
+neither notified automatically nor projected into the plan, so the leaf stays
+`in_progress` until the closing report; `lane_list` still returns the latest
+report on request, and the leaf adds no second channel for what the policy
+keeps out. A Stop or cancel request alone changes nothing; the leaf follows the
+Stop that was persisted and the cancel that was confirmed by the root ending. The text of a report
 or an error is never copied into `result` or `blocker`.
 
 The same ownership rules as for delegations apply: titles and notes are the
 parent's, a status change to a different value, a parent node, removal or
 clear ends the tracking, and an ended link stays so that a late notice or a
 retry of the same `lane_open` creation key cannot bring it back. A retry finds
-the same lane and the same leaf; if the first attempt stopped after the lane's
-intent was stored and before the leaf was, the retry makes the leaf. Detaching
-a lane ends the tracking; reattaching it is a new management relation and
-does not bring the old link back, and no new leaf is made for it. Notifying
+the same lane and the same leaf. The call's plan request (the named ID, or that a
+leaf was to be made) is stored with the lane's start seed, so a crash between the
+intent and its leaf loses nothing: the lead's next root turn that ends makes the
+leaf of every lane it opened and still manages as opened (no management action
+since) that has none, taking the named leaf if it is still open and otherwise
+leaving the lane untracked with a warning. Intents of earlier builds carry no
+such request and get no leaf. Detaching a lane ends the tracking, completed
+leaf included; reattaching it is a new management relation and does not bring
+the old link back, and no new leaf is made for it. Notifying
 the lead, ACKs, spawn credit, goals, wakes and finish decisions are not
 affected, and nothing changes the system prompt, tools or sent history.
 

@@ -349,6 +349,7 @@ async fn unstarted_intent_survives_and_recovery_is_idempotent() {
             start_seed: serde_json::to_string(&StartSeed {
                 run_id: id,
                 project_root: None,
+                plan: None,
             })
             .unwrap(),
             project_id: None,
@@ -1096,6 +1097,7 @@ fn old_start_seed_ignores_requires_ownership_without_reemitting_it() {
     let seed = StartSeed {
         run_id: RunId::new(7),
         project_root: None,
+        plan: None,
     };
     let mut old = serde_json::to_value(&seed).unwrap();
     old["requires_ownership"] = serde_json::json!(true);
