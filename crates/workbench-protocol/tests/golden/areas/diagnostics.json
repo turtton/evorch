@@ -261,6 +261,7 @@
             "ttft_ms": null
           },
           "run": "run-1",
+          "running": false,
           "total": {
             "incomplete": false,
             "totals": {
@@ -275,7 +276,8 @@
               "unpriced_tokens": 0,
               "unreported_requests": 0
             }
-          }
+          },
+          "wall_ms": 12345
         },
         "operation": {
           "operation_id": "op-1",
@@ -339,6 +341,7 @@
               }
             }
           },
+          "running": true,
           "thread": "thr-1",
           "total": {
             "incomplete": false,
@@ -354,7 +357,8 @@
               "unpriced_tokens": 0,
               "unreported_requests": 0
             }
-          }
+          },
+          "wall_ms": 754000
         },
         "operation": {
           "operation_id": "op-1",

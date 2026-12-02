@@ -53,6 +53,15 @@ pub struct ThreadUsage {
     pub conversation_average: RequestTiming,
     /// The lanes opened from this thread, which `total` does not include.
     pub lanes: LaneUsage,
+    /// How long the thread was running, in milliseconds: the union of the Running intervals of
+    /// every run of the thread (earlier roots and the runs they started included, lanes not),
+    /// so two runs that overlap count once. An interval still open when the core answered is
+    /// included up to that moment. A lower bound: time the stored history cannot prove is not
+    /// counted.
+    pub wall_ms: u64,
+    /// `true` when `wall_ms` still grows: some run of the thread is running now. The client
+    /// advances the value by the time since it received it, and only while this is set.
+    pub running: bool,
 }
 
 /// What the lanes opened from a thread cost: every lane whose origin is the thread, closed
@@ -101,6 +110,12 @@ pub struct RunUsage {
     pub latest: RequestTiming,
     /// Average over retained successful response requests of this run.
     pub average: RequestTiming,
+    /// How long this run alone was running, in milliseconds (the runs it started are not
+    /// included). An interval still open when the core answered is included up to that
+    /// moment. A lower bound, like [`ThreadUsage::wall_ms`].
+    pub wall_ms: u64,
+    /// `true` when `wall_ms` still grows: the run is running now.
+    pub running: bool,
 }
 
 /// What the requests of one profile used inside one quota window. The core
@@ -192,7 +207,8 @@ pub struct GetLiveUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageChange {
-    /// The runs that have new requests, at most [`MAX_USAGE_CHANGED_RUNS`];
+    /// The runs whose usage may have changed (a ledger commit, or a state change that opens or
+    /// closes a running interval), at most [`MAX_USAGE_CHANGED_RUNS`];
     /// empty when `all_runs` is set.
     pub runs: Vec<RunId>,
     /// Any run may have changed: more runs than `runs` can name, or a request

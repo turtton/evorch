@@ -142,13 +142,15 @@ pub use repo::event::deferred::{
     MAX_RESOLVE_REFS, StoredEventFailure, StoredEventFailureReason, deferred_events_after,
     for_each_event_for_runs_deferred, for_each_event_ordered_deferred, resolve_bodies,
 };
+pub use repo::event::state_history::{RunStateHistory, StateTransition};
 pub use repo::event::{EventPage, StoredEvent, StoredFormat};
 pub use repo::user_questions::AnswerMode;
 pub use review::{AssistantReferenceRow, EvidenceAttachment, LineageEdge, ReviewEvidenceRow};
 pub use run::{RunContextReceipt, RunContextRecord, RunLedgerEntry};
 pub use writer::{
-    MutationAdmission, Storage, StorageHandle, StorageStatistics, THREAD_INDEX_LEASE_NS,
-    ThreadIndexCounters, ThreadIndexJobStatus, UsageCommitObserver, WalWaitStatus,
+    MutationAdmission, StateChangeObserver, Storage, StorageHandle, StorageStatistics,
+    THREAD_INDEX_LEASE_NS, ThreadIndexCounters, ThreadIndexJobStatus, UsageCommitObserver,
+    WalWaitStatus,
 };
 
 /// A pause point in the conversation plan write, for tests of a stop around the commit.

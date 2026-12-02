@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::layout::paged_list;
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
+use crate::core_client::tool_activity::Clock;
 use crate::panes::usage_widgets::{SortColumn, segment};
 use crate::theme::text::{h3, muted};
 use read::{Phase, Read};
@@ -40,6 +41,7 @@ mod run_usage;
 mod thread_usage;
 mod usage;
 
+pub(crate) use metrics::WallSample;
 pub(crate) use thread_usage::{cost_hint, cost_text, total_cost};
 
 pub const TODAY_REFRESH: Duration = Duration::from_secs(60);
@@ -133,6 +135,8 @@ pub struct DiagnosticsFeature {
     live_asked: Option<Instant>,
     live_next: Option<Instant>,
     live_window: usize,
+    /// The time a wall time is advanced by; a test moves it by hand.
+    clock: Clock,
 }
 
 impl Default for DiagnosticsFeature {
@@ -174,6 +178,7 @@ impl Default for DiagnosticsFeature {
             live_asked: None,
             live_next: None,
             live_window: live::DEFAULT_WINDOW,
+            clock: Clock::default(),
         }
     }
 }
@@ -248,6 +253,27 @@ impl DiagnosticsFeature {
     /// The cost of `thread`, once the core answered for it.
     pub fn thread_usage(&self, thread: &workbench_protocol::ids::ThreadId) -> Option<&ThreadUsage> {
         self.thread_usage.usage(thread)
+    }
+
+    /// The wall time of `thread`, once the core answered for it.
+    pub(crate) fn thread_wall(&self, thread: &ThreadId) -> Option<WallSample> {
+        self.thread_usage.wall(thread)
+    }
+
+    /// The wall time of `run` as the card of `thread` shows it.
+    pub(super) fn run_wall(&self, thread: &ThreadId, run: &RunId) -> Option<WallSample> {
+        self.run_usage.wall(thread, run)
+    }
+
+    /// The moment a wall time is shown at.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    /// Moves the clock a wall time is advanced by, for a test.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
     }
 
     pub(super) fn observe_root(&mut self, thread: Option<&ThreadId>, root: Option<&RunId>) {
@@ -752,8 +778,11 @@ impl Feature for DiagnosticsFeature {
                         );
                     }
                     Pending::Run(request) => {
-                        self.run_usage
-                            .reply(&request, Err(error.code.unwrap_or(ErrorCode::Busy)));
+                        self.run_usage.reply(
+                            &request,
+                            Err(error.code.unwrap_or(ErrorCode::Busy)),
+                            self.clock.now(),
+                        );
                     }
                     Pending::Live { generation } => {
                         self.live_read.fail(generation, error.message);
@@ -783,10 +812,12 @@ impl Feature for DiagnosticsFeature {
                 }
             }
             (Pending::Thread { generation }, DiagnosticsReply::ThreadUsage(outcome)) => {
-                self.thread_usage.reply(generation, *outcome);
+                let received_at = self.clock.now();
+                self.thread_usage.reply(generation, *outcome, received_at);
             }
             (Pending::Run(request), DiagnosticsReply::RunUsage(outcome)) => {
-                self.run_usage.reply(&request, Ok(*outcome));
+                let received_at = self.clock.now();
+                self.run_usage.reply(&request, Ok(*outcome), received_at);
             }
             (Pending::Live { generation }, DiagnosticsReply::LiveUsage(outcome)) => {
                 if let Some(live) =

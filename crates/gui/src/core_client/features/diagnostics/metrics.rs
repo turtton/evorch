@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use workbench_protocol::{
     namespaces::diagnostics::{RequestTiming, UsageValue},
     views::RunContextUsage,
@@ -90,6 +92,58 @@ pub(crate) fn context_metric(context: Option<RunContextUsage>) -> (String, Strin
     )
 }
 
+/// What the thread's wall time hover says.
+pub(crate) const THREAD_WALL_HINT: &str = "Wall time: how long this thread was running. Runs that overlap count once; waiting is not counted. A lower bound when the history is incomplete.";
+/// What a run's wall time hover says.
+pub(crate) const RUN_WALL_HINT: &str = "Wall time: how long this run was running, waiting excluded. The runs it started are not included. A lower bound when the history is incomplete.";
+
+/// The wall time the core answered, and the moment the client took it: a running one is
+/// advanced by the time since then, so the screen moves without asking the core again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WallSample {
+    wall_ms: u64,
+    running: bool,
+    received_at: Instant,
+}
+
+impl WallSample {
+    pub(crate) fn new(wall_ms: u64, running: bool, received_at: Instant) -> Self {
+        Self {
+            wall_ms,
+            running,
+            received_at,
+        }
+    }
+
+    /// Whether the figure still grows, so the screen must be drawn again.
+    pub(crate) fn running(&self) -> bool {
+        self.running
+    }
+
+    /// The time to show at `now`. A sample that is not running does not move, and a new sample
+    /// replaces this figure whatever it says: nothing here keeps the larger of two.
+    pub(crate) fn shown(&self, now: Instant) -> Duration {
+        let answered = Duration::from_millis(self.wall_ms);
+        if self.running {
+            answered.saturating_add(now.saturating_duration_since(self.received_at))
+        } else {
+            answered
+        }
+    }
+}
+
+/// The wall time label, `wall 1m 5s`; `wall —` when the core has not answered for a scope
+/// that exists.
+pub(crate) fn wall_text(sample: Option<&WallSample>, now: Instant) -> String {
+    sample.map_or_else(
+        || "wall —".to_owned(),
+        |sample| format!("wall {}", crate::format::duration(sample.shown(now))),
+    )
+}
+
+/// How often a running wall time is drawn again.
+pub(crate) const WALL_REPAINT: Duration = Duration::from_secs(1);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +182,27 @@ mod tests {
         assert!(hint.ends_with("1,200,000 / 1,500,000"), "{hint}");
         assert!(cache_hint(Some(&usage(0, 0))).ends_with(": —"));
         assert!(cache_hint(None).ends_with(": —"));
+    }
+
+    #[test]
+    fn a_running_wall_time_runs_on_from_when_it_was_taken_and_a_stopped_one_stands_still() {
+        let taken = Instant::now();
+        let later = taken + Duration::from_secs(90);
+        let running = WallSample::new(65_000, true, taken);
+        assert_eq!(wall_text(Some(&running), taken), "wall 1m 5s");
+        assert_eq!(wall_text(Some(&running), later), "wall 2m 35s");
+        let stopped = WallSample::new(65_000, false, taken);
+        assert_eq!(wall_text(Some(&stopped), later), "wall 1m 5s");
+        // A clock that reads before the sample adds nothing instead of subtracting.
+        assert_eq!(
+            running.shown(taken - Duration::from_secs(5)),
+            Duration::from_secs(65)
+        );
+        assert_eq!(wall_text(None, later), "wall —");
+        assert_eq!(
+            wall_text(Some(&WallSample::new(0, false, taken)), later),
+            "wall 0s"
+        );
     }
 
     #[test]

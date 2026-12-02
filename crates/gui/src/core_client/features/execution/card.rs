@@ -1,8 +1,13 @@
 //! One run of the Execution tab, drawn as a card of the Subagents column.
+use std::time::Instant;
+
 use crate::core_client::cache::Cache;
 use crate::core_client::features::diagnostics::{
-    cost_hint, cost_text,
-    metrics::{RATE_HINT, TTFT_HINT, cache_hint, cache_text, context_metric, rate_text, ttft_text},
+    WallSample, cost_hint, cost_text,
+    metrics::{
+        RATE_HINT, RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_text, context_metric,
+        rate_text, ttft_text, wall_text,
+    },
 };
 use crate::panes::phase_glyph::Glyph;
 use crate::panes::run_card_widgets::{
@@ -30,7 +35,13 @@ pub(super) enum CardAction {
     Stop,
 }
 
-fn metrics(ui: &mut egui::Ui, usage: Option<&RunUsage>, context: Option<RunContextUsage>) {
+fn metrics(
+    ui: &mut egui::Ui,
+    usage: Option<&RunUsage>,
+    wall: Option<WallSample>,
+    now: Instant,
+    context: Option<RunContextUsage>,
+) {
     let total = usage.map(|usage| &usage.total);
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
     let average = usage.map_or_else(Default::default, |usage| usage.average);
@@ -58,6 +69,7 @@ fn metrics(ui: &mut egui::Ui, usage: Option<&RunUsage>, context: Option<RunConte
             ),
         );
         show(ui, &ctx, &ctx_hint);
+        show(ui, &wall_text(wall.as_ref(), now), RUN_WALL_HINT);
     });
 }
 
@@ -66,6 +78,8 @@ pub(super) fn run_card(
     run: &RunDetail,
     shown: Shown,
     usage: Option<&RunUsage>,
+    wall: Option<WallSample>,
+    now: Instant,
     context: Option<RunContextUsage>,
 ) -> (Option<CardAction>, bool) {
     let id = run.summary.id.as_str();
@@ -94,7 +108,7 @@ pub(super) fn run_card(
     let row = ui.scope(|ui| {
         card(ui, id, |ui| {
             let mut action = run_card_header(ui, &header).then_some(CardAction::Drill);
-            metrics(ui, usage, context);
+            metrics(ui, usage, wall, now, context);
             ui.horizontal_wrapped(|ui| {
                 if open_pane_button(ui) {
                     action = Some(CardAction::Open);
@@ -114,6 +128,9 @@ pub(super) fn run_card(
         })
     });
     let visible = ui.is_visible() && ui.clip_rect().intersect(row.response.rect).is_positive();
+    if visible && wall.is_some_and(|wall| wall.running()) {
+        ui.ctx().request_repaint_after(WALL_REPAINT);
+    }
     (row.inner, visible)
 }
 
@@ -234,6 +251,8 @@ mod tests {
     #[test]
     fn a_wrapped_metric_row_shows_averages_and_hovers_the_latest_request() {
         let usage = RunUsage {
+            wall_ms: 0,
+            running: false,
             run: RunId::new("child").unwrap(),
             total: UsageValue {
                 totals: UsageTotals {
@@ -263,7 +282,7 @@ mod tests {
             .with_size(egui::vec2(230.0, 220.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
-                metrics(ui, Some(&usage), Some(context));
+                metrics(ui, Some(&usage), None, Instant::now(), Some(context));
             });
         harness.run();
         harness.get_by_label("cache 75.0%");
@@ -283,6 +302,8 @@ mod tests {
     #[test]
     fn the_ttft_hover_names_the_latest_request_and_a_missing_one_is_a_dash() {
         let usage = |latest_ttft_ms| RunUsage {
+            wall_ms: 0,
+            running: false,
             run: RunId::new("child").unwrap(),
             total: UsageValue::default(),
             latest: RequestTiming {
@@ -304,7 +325,7 @@ mod tests {
                 .with_size(egui::vec2(230.0, 220.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
-                    metrics(ui, Some(&usage), None);
+                    metrics(ui, Some(&usage), None, Instant::now(), None);
                 });
             harness.run();
             harness.get_by_label("TTFT 1.2s").hover();

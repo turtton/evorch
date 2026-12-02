@@ -100,14 +100,16 @@ pub fn samples() -> AreaSamples {
                         "tokens_per_second_x10": 333, "ttft_ms": 840,
                         "input_tokens": 1_000, "cache_read_tokens": 800}},
                     "conversation_average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
-                    "lanes": {"lanes": 2, "total": {"totals": totals(), "incomplete": true}}}}),
+                    "lanes": {"lanes": 2, "total": {"totals": totals(), "incomplete": true}},
+                    "wall_ms": 754_000, "running": true}}),
             ),
             reply(
                 "run_usage",
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "run": "run-1", "total": {"totals": totals(), "incomplete": false},
                     "latest": {"tokens_per_second_x10": 333, "ttft_ms": null},
-                    "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200}}}),
+                    "average": {"tokens_per_second_x10": 500, "ttft_ms": 1_200},
+                    "wall_ms": 12_345, "running": false}}),
             ),
             reply(
                 "live_usage",

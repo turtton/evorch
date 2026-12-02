@@ -25,7 +25,7 @@ use read_ops::{ReadOps, digest_of, first_line, page_of};
 use runtime::AgentRuntime;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::SystemTime};
 use storage::{
-    Database, StorageHandle, UsageCommitObserver,
+    Database, StateChangeObserver, StorageHandle, UsageCommitObserver,
     usage::{UsageDailyRow, UsageRequestRow, UsageStatus},
 };
 use usage_notice::{USAGE_NOTICE_INTERVAL, UsageNotices};
@@ -72,6 +72,8 @@ pub struct DiagnosticsArea {
     wired: Option<Wired>,
     /// Keeps the ledger's commit notices flowing to the task that announces them.
     _usage_commits: Option<Arc<UsageCommitObserver>>,
+    /// Keeps the committed state changes flowing to the same task.
+    _state_changes: Option<Arc<StateChangeObserver>>,
 }
 
 #[derive(Clone)]
@@ -115,6 +117,11 @@ impl DiagnosticsArea {
             Arc::new(move |runs: &[Option<String>]| notices.record(runs))
         };
         storage.observe_usage_commits(&observer);
+        let state_observer: Arc<StateChangeObserver> = {
+            let notices = Arc::clone(&notices);
+            Arc::new(move |run: &str| notices.record(&[Some(run.to_owned())]))
+        };
+        storage.observe_state_changes(&state_observer);
         let announce = source.clone();
         let started = tasks.spawn("usage-notices", move |mut stop| async move {
             notices
@@ -147,6 +154,7 @@ impl DiagnosticsArea {
                 retention_days,
             }),
             _usage_commits: Some(observer),
+            _state_changes: Some(state_observer),
         }
     }
 
@@ -237,7 +245,8 @@ impl DiagnosticsArea {
             digest_of(&("thread_usage", &request.thread)),
             move || {
                 let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
-                usage::thread_usage(&database, &thread, now_ns(), wired.retention_days)
+                let observe = || observation_of(&wired.runtime);
+                usage::thread_usage(&database, &observe, &thread, now_ns(), wired.retention_days)
                     .map(|usage| DiagnosticsRead::ThreadUsage(Box::new(usage)))
             },
         )?;
@@ -266,7 +275,8 @@ impl DiagnosticsArea {
             digest_of(&("run_usage", &request.run)),
             move || {
                 let database = Database::open_read_only(&wired.database).map_err(storage_error)?;
-                usage::run_usage(&database, &run, now_ns(), wired.retention_days)
+                let observe = || observation_of(&wired.runtime);
+                usage::run_usage(&database, &observe, &run, now_ns(), wired.retention_days)
                     .map(|usage| DiagnosticsRead::RunUsage(Box::new(usage)))
             },
         )?;
@@ -357,6 +367,19 @@ impl DiagnosticsArea {
 }
 
 // ---- usage ------------------------------------------------------------------
+
+/// A look at the live process for the open intervals of a wall time: the clock now and the
+/// runs the runtime holds in the `Running` phase. The runtime lock is not held while a
+/// database is read: this is called after the read and returns plain values.
+fn observation_of(runtime: &AgentRuntime) -> usage::Observation {
+    let running = runtime
+        .list_agents()
+        .into_iter()
+        .filter(|agent| agent.phase == event_bus::AgentRunPhase::Running)
+        .map(|agent| agent.run_id.to_string())
+        .collect();
+    usage::Observation::at_now(running)
+}
 
 /// The wall clock in Unix nanoseconds; the ledger's own clock for its rows.
 fn now_ns() -> i64 {

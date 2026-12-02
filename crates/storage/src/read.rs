@@ -922,6 +922,63 @@ impl Database {
         crate::for_each_committed_event_of_run(&self.conn, run, through, visit)
     }
 
+    /// The runs of a thread and their state histories, read in one snapshot so that a run
+    /// that joins the thread, or a transition recorded, between the two reads cannot make them
+    /// disagree. A deleted run has no history.
+    ///
+    /// # Errors
+    /// Returns an error if a query fails or a transition row of a listed run is unreadable.
+    pub fn thread_state_histories(
+        &self,
+        thread_id: &str,
+    ) -> Result<
+        (
+            Vec<crate::threads::ThreadRunRow>,
+            Vec<crate::RunStateHistory>,
+        ),
+        StorageError,
+    > {
+        self.thread_state_histories_after_membership(thread_id, || {})
+    }
+
+    /// [`Self::thread_state_histories`] with `after_membership` run once the runs of the
+    /// thread are read and before their transitions are: the point a test commits from
+    /// another connection to see that the second read does not move.
+    pub(crate) fn thread_state_histories_after_membership(
+        &self,
+        thread_id: &str,
+        after_membership: impl FnOnce(),
+    ) -> Result<
+        (
+            Vec<crate::threads::ThreadRunRow>,
+            Vec<crate::RunStateHistory>,
+        ),
+        StorageError,
+    > {
+        crate::repo::run_messages::read_snapshot(&self.conn, || {
+            let runs = crate::repo::threads::runs_of_thread(&self.conn, thread_id)?;
+            after_membership();
+            let ids: Vec<String> = runs.iter().map(|run| run.run_id.clone()).collect();
+            let histories = event::state_history::state_histories(&self.conn, &ids)?;
+            Ok((runs, histories))
+        })
+    }
+
+    /// The state history of one run, `None` when the run is deleted. The deletion and the
+    /// transitions come from one snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if a query fails or a transition row of the run is unreadable.
+    pub fn run_state_history(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::RunStateHistory>, StorageError> {
+        crate::repo::run_messages::read_snapshot(&self.conn, || {
+            let ids = [run_id.to_owned()];
+            Ok(event::state_history::state_histories(&self.conn, &ids)?.pop())
+        })
+    }
+
     /// Whether this run published the requested completed turn. Only this run's
     /// boundary payloads are decoded, without holding a read across other checks.
     pub fn has_turn_boundary(&self, run: &str, count: u64) -> Result<bool, StorageError> {

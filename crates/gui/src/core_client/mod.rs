@@ -1306,6 +1306,19 @@ impl CoreClientScreen {
             .flatten()
             .zip(selection.thread.as_ref())
             .and_then(|(diagnostics, thread)| diagnostics.thread_usage(thread).cloned());
+        let (thread_wall, wall_now) = shared
+            .connected
+            .then(|| shared.features.diagnostics())
+            .flatten()
+            .map_or((None, std::time::Instant::now()), |diagnostics| {
+                (
+                    selection
+                        .thread
+                        .as_ref()
+                        .and_then(|thread| diagnostics.thread_wall(thread)),
+                    diagnostics.now(),
+                )
+            });
         let project_name = selection
             .project
             .as_ref()
@@ -1377,6 +1390,8 @@ impl CoreClientScreen {
                     loading_attachments: &s.loading_attachments,
                     link_base: link_base.as_deref(),
                     thread_usage: thread_usage.as_ref(),
+                    thread_wall,
+                    now: wall_now,
                     branching: &s.branching,
                 },
                 selection: &selection,

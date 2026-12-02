@@ -139,3 +139,39 @@ fn the_usage_queries_are_plain_queries_and_data_only_comes_from_a_ready_operatio
             .is_err()
     );
 }
+
+#[test]
+fn the_wall_time_of_a_thread_and_a_run_is_required_and_nothing_else_is_accepted() {
+    use serde_json::json;
+    use workbench_protocol::namespaces::diagnostics::{RunUsage, ThreadUsage};
+
+    let value = json!({"totals": {"requests": 0, "failed": 0, "input_tokens": 0,
+        "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "reasoning_tokens": 0, "recorded_cost_micro_usd": 0, "unpriced_tokens": 0,
+        "unreported_requests": 0}, "incomplete": false});
+    let run = json!({"run": "run-1", "total": value, "latest": {}, "average": {},
+        "wall_ms": 5_000, "running": true});
+    let decoded: RunUsage = serde_json::from_value(run.clone()).unwrap();
+    assert_eq!((decoded.wall_ms, decoded.running), (5_000, true));
+    let thread = json!({"thread": "thr-1", "total": value, "conversation": value,
+        "current_root_latest": null, "conversation_average": {},
+        "lanes": {"lanes": 0, "total": value}, "wall_ms": 0, "running": false});
+    let decoded: ThreadUsage = serde_json::from_value(thread.clone()).unwrap();
+    assert_eq!((decoded.wall_ms, decoded.running), (0, false));
+
+    // A value without either field, from a core of an earlier version, does not decode.
+    for field in ["wall_ms", "running"] {
+        let mut broken = run.clone();
+        broken.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<RunUsage>(broken).is_err(),
+            "{field} is required of a run"
+        );
+        let mut broken = thread.clone();
+        broken.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<ThreadUsage>(broken).is_err(),
+            "{field} is required of a thread"
+        );
+    }
+}

@@ -179,9 +179,10 @@ async fn startup_backfills_and_projects_a_preexisting_close_then_reclaims_scratc
             [&lane.lane_id],
         )
         .unwrap();
-        // The database is rewound to v89, before the column v91 and the v92 table add them.
+        // The database is rewound to v89, before the column v91, the v92 table and the v93 index add them.
         tx.execute_batch(
-            "ALTER TABLE pull_request_snapshots DROP COLUMN display_body;
+            "DROP INDEX idx_events_state_changed_by_run;
+             ALTER TABLE pull_request_snapshots DROP COLUMN display_body;
              DROP TABLE conversation_plan_links;",
         )
         .unwrap();
