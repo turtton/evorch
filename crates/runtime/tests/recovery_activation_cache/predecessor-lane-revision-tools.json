@@ -1,0 +1,72 @@
+[
+  {
+    "name": "lane_close",
+    "description": "Close a lane you manage on your own judgement, ending its management ledger entry; this is not a system-verified acceptance. Required: you are the lane's current lead, the lane is attached or summary, ready_seq is its latest report and that report is a Ready reported for the lane's current brief (a Ready for an older brief is rejected as stale_brief; ask for a new Ready), and expected_management_revision / expected_request_revision still match. The revisions come from the lane (management_revision from lane_list or lane_verify; request_revision from lane_verify or from the current revisions that a stale_* rejection returns); if you hold none, send 0 and read the current revisions from the rejection, then decide again. note is your reason, kept in the close record. Not required and not checked here: an immutable artifact revision, a clean checkout, fresh PR facts, a Reviewer or its approval; no Git, GitHub or file is read. Optional verification_ref (a lane_verify result of this lane, in any state) is attached for reference only. The record keeps the Ready's artifact_refs/revision as reported, the attached review's state and verdict, and its observation limits; nothing is re-observed at close. Retry with the same arguments returns the same close_id with outcome already_closed; after new lane input, a new report or a brief or management change the close is cleared and the same arguments are rejected as stale_request (never closed again silently). Archives the lane thread and its descendants (not the lead), pauses their PR monitoring, and allows idle scratch and attachments to be collected. Does not stop, detach or delete the lane. To recommend, not require: put a full commit SHA, PR URL or artifact file in your lane's Ready (lane_report) when you can.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_management_revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expected_request_revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lane_id": {
+          "type": "string"
+        },
+        "note": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        },
+        "ready_seq": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "verification_ref": {
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "lane_id",
+        "ready_seq",
+        "expected_management_revision",
+        "expected_request_revision",
+        "note"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lane_list",
+    "description": "Read currently managed lanes in latest real-activity order (lane ID breaks ties), at most 20 entries/16 KiB. Continue with next_cursor and the same filter; stale_cursor requires a fresh listing. Reports are bounded self-reports, not verified completion. Pass notifications_after (empty string starts) to read durable notification references instead of lanes, at most 20/16 KiB including acknowledged notices; follow next_notifications_after until empty. Do not combine notification mode with lane cursor/filter. Reads do not update activity or wake anyone.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "filter": {
+          "enum": [
+            "attached",
+            "summary"
+          ]
+        },
+        "limit": {
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "notifications_after": {
+          "maxLength": 256,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    }
+  }
+]

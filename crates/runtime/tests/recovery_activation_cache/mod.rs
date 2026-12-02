@@ -13,6 +13,7 @@ mod code_symbols;
 mod cold_chat;
 mod evaluator_start_description;
 mod lane_open_plan_link;
+mod lane_revision_description;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_description;
@@ -50,6 +51,8 @@ enum SchemaCase {
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
+    LaneRevisions,
+    LaneRevisionsUnchanged,
     Categories,
     CategoriesUnchanged,
     ApplyPatchDescription,
@@ -330,6 +333,7 @@ async fn recover_case(
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let ask_user = matches!(schema_case, SchemaCase::AskUser);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
+    let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
         schema_case,
@@ -361,6 +365,7 @@ async fn recover_case(
         || question_listing
         || ask_user
         || lane_send
+        || lane_revisions
         || categories
         || code_symbols
         || apply_patch_description_change
@@ -371,6 +376,7 @@ async fn recover_case(
         || matches!(
             schema_case,
             SchemaCase::LaneSendUnchanged
+                | SchemaCase::LaneRevisionsUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -421,6 +427,9 @@ async fn recover_case(
     }
     if lane_send {
         script.insert(0, lane_send_schema::legacy_call());
+    }
+    if lane_revisions {
+        script.insert(0, lane_revision_description::legacy_call());
     }
     if categories {
         script.insert(0, category_schema::legacy_call());
@@ -494,6 +503,7 @@ async fn recover_case(
             question_listing,
             ask_user,
             lane_send,
+            lane_revisions,
             categories,
             wait_liveness,
             wait_union,
@@ -796,6 +806,7 @@ async fn recover_case(
             || question_listing
             || ask_user
             || lane_send
+            || lane_revisions
             || categories
             || review_of
             || plan_review_verdict
@@ -875,6 +886,7 @@ async fn recover_case(
                 || question_listing
                 || ask_user
                 || lane_send
+                || lane_revisions
                 || categories
                 || shell_poll
                 || plan_description
@@ -1112,6 +1124,15 @@ async fn recover_case(
                 .any(|m| m["role"] == "tool" || m["type"] == "function_call_output")
         );
     }
+    if matches!(schema_case, SchemaCase::LaneRevisionsUnchanged) {
+        for request in &requests {
+            let tools = request["tools"].to_string();
+            assert!(
+                tools.contains("\"lane_list\"") && tools.contains("\"lane_close\""),
+                "the unchanged control must carry lane_list and lane_close"
+            );
+        }
+    }
     if matches!(schema_case, SchemaCase::LaneSendUnchanged) {
         for request in &requests {
             assert!(
@@ -1238,6 +1259,20 @@ async fn recover_case(
     }
     if ask_user {
         ask_user_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if lane_revisions {
+        lane_revision_description::assert_transition(
             h.wire,
             &requests,
             after_index,

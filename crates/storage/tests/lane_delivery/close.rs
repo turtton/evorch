@@ -1167,9 +1167,26 @@ fn closing_a_lane_drops_its_read_notices_from_the_leads_listing_but_never_an_unr
     );
 }
 
-/// What a lead sees without any rejection: the Ready notification and the lane's
-/// `lane_list` entry.
-fn observed_ready_revisions(f: &Fixture) -> ((u64, u64, u64), (u64, u64)) {
+/// The revisions one observation gives a lead: `(lane_id, ready_seq, management, request)`.
+type Observed = (String, u64, u64, u64);
+
+/// A lead close built only from what the lead observed, never from the close context.
+fn close_from(observed: &Observed) -> CloseLane {
+    let (lane_id, ready_seq, management, request) = observed.clone();
+    CloseLane {
+        closer: lead(),
+        kind: LaneCloseKind::LeadClosed,
+        lane_id,
+        ready_seq: Some(ready_seq),
+        expected_management_revision: management,
+        expected_request_revision: request,
+        note: "accepted on my own judgement".into(),
+        verification_id: None,
+        at_ns: 30,
+    }
+}
+/// What the lead reads in its Ready notification.
+fn notified(f: &Fixture) -> Observed {
     let notice = f
         .h()
         .lane_lead_inbox("lead".into(), String::new())
@@ -1188,6 +1205,15 @@ fn observed_ready_revisions(f: &Fixture) -> ((u64, u64, u64), (u64, u64)) {
         serde_json::to_value(&notice).unwrap()["kind"]["request_revision"],
         request_revision
     );
+    (
+        notice.lane_id,
+        notice.report_seq.unwrap(),
+        notice.management_revision,
+        request_revision,
+    )
+}
+/// What the lead reads in the lane's `lane_list` entry.
+fn listed(f: &Fixture) -> Observed {
     let page = f
         .h()
         .lane_list(LaneListRequest {
@@ -1203,12 +1229,10 @@ fn observed_ready_revisions(f: &Fixture) -> ((u64, u64, u64), (u64, u64)) {
         entry.request_revision
     );
     (
-        (
-            notice.report_seq.unwrap(),
-            notice.management_revision,
-            request_revision,
-        ),
-        (entry.management_revision, entry.request_revision),
+        entry.lane_id.clone(),
+        entry.latest_report.as_ref().unwrap().report_seq,
+        entry.management_revision,
+        entry.request_revision,
     )
 }
 
@@ -1219,37 +1243,25 @@ fn the_ready_notification_carries_the_revisions_a_first_close_needs() {
     f.h()
         .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 3)
         .unwrap();
-    let ((ready_seq, management, request), _) = observed_ready_revisions(&f);
-    assert!(request > 0, "a report moves the request revision off zero");
-    let closed = f
-        .h()
-        .close_lane(CloseLane {
-            ready_seq: Some(ready_seq),
-            expected_management_revision: management,
-            expected_request_revision: request,
-            ..close_now(&f)
-        })
-        .unwrap();
+    let observed = notified(&f);
+    assert!(
+        observed.3 > 0,
+        "a report moves the request revision off zero"
+    );
+    let closed = f.h().close_lane(close_from(&observed)).unwrap();
     assert_eq!(closed.outcome, LaneCloseOutcome::Closed);
 }
 
 #[test]
-fn the_lane_list_entry_carries_the_revisions_a_first_close_needs() {
+fn the_lane_list_entry_alone_carries_what_a_first_close_needs() {
     let f = Fixture::new();
     started(&f);
     f.h()
         .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 3)
         .unwrap();
-    let ((ready_seq, ..), (management, request)) = observed_ready_revisions(&f);
-    let closed = f
-        .h()
-        .close_lane(CloseLane {
-            ready_seq: Some(ready_seq),
-            expected_management_revision: management,
-            expected_request_revision: request,
-            ..close_now(&f)
-        })
-        .unwrap();
+    // lane_id, ready_seq and both revisions come from the one entry; neither the
+    // notification nor the close context is read.
+    let closed = f.h().close_lane(close_from(&listed(&f))).unwrap();
     assert_eq!(closed.outcome, LaneCloseOutcome::Closed);
 }
 
@@ -1260,25 +1272,19 @@ fn lane_input_after_the_ready_makes_the_notified_request_revision_stale() {
     f.h()
         .append_lane_report_with_delivery("lane-1".into(), 1, report(LaneStatus::Ready), 3)
         .unwrap();
-    let ((ready_seq, management, notified), (_, listed_before)) = observed_ready_revisions(&f);
-    assert_eq!(notified, listed_before);
+    let before = notified(&f);
+    assert_eq!(listed(&f), before);
     f.h()
         .accept_lane_user_input("lane-1".into(), user_receipt())
         .unwrap();
-    let (_, (_, listed_after)) = observed_ready_revisions(&f);
-    assert!(listed_after > notified, "the listing follows the lane");
-    let request = |expected_request_revision| CloseLane {
-        ready_seq: Some(ready_seq),
-        expected_management_revision: management,
-        expected_request_revision,
-        ..close_now(&f)
-    };
+    let after = listed(&f);
+    assert!(after.3 > before.3, "the listing follows the lane");
     rejected(
-        f.h().close_lane(request(notified)),
+        f.h().close_lane(close_from(&before)),
         LaneOperationError::StaleRequest,
     );
     assert_eq!(f.count("lane_closes"), 0);
     // Reading the lane again gives a value that closes.
-    let closed = f.h().close_lane(request(listed_after)).unwrap();
+    let closed = f.h().close_lane(close_from(&after)).unwrap();
     assert_eq!(closed.outcome, LaneCloseOutcome::Closed);
 }

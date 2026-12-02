@@ -1,0 +1,3 @@
+# Pre-request_revision lane_list / lane_close tool fixture
+
+`predecessor-lane-revision-tools.json` holds the `lane_list` and `lane_close` ToolSpecs as `meta::specs::tool_spec` returned them at `origin/main` 7ad845a8 (identical at 4cd772c7) (before the Ready notification and `lane_list` entries carried `request_revision`). Only the two descriptions differ from the successor; the input schemas are identical and are asserted equal by the test. The description strings are copied verbatim from that commit's `crates/runtime/src/meta/lanes.rs` and `lane_verification.rs`; the rest of each spec is the successor's, dumped from the current code.
