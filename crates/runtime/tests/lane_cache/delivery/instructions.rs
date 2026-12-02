@@ -868,23 +868,62 @@ async fn an_instruction_held_by_suppressed_recovery_is_delivered_once_after_resu
 }
 
 /// The fixture's target resolution with the product's own `restore_root` (the trait default),
-/// which is where a failed wake's cause is classified. It counts the driver's target
-/// resolutions: the second one of a delivery to a live root is made right before the claim
-/// is queued for that root's loop, so it tells the test the claim is waiting there.
+/// which is where a failed wake's cause is classified. The driver resolves its target again
+/// right after it registered a claim, just before queueing that claim for the live root's
+/// loop, so a resolution made while the destination holds a lease tells the test the claim
+/// exists and is on its way to that loop.
 struct ProductRestoreHost {
     host: Arc<Host>,
-    resolutions: tokio::sync::watch::Sender<usize>,
+    db_path: std::path::PathBuf,
+    claims_seen: tokio::sync::watch::Sender<usize>,
 }
 impl LaneDeliveryHost for ProductRestoreHost {
     fn resolve(
         &self,
         thread: &str,
     ) -> Result<LaneDeliveryTarget, storage::lane_delivery::LaneDeliveryNack> {
-        self.resolutions.send_modify(|count| *count += 1);
+        let leased: bool = rusqlite::Connection::open(&self.db_path)
+            .unwrap()
+            .query_row(
+                "SELECT lease_token IS NOT NULL FROM lane_delivery_destinations WHERE thread_id=?1",
+                [thread],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if leased {
+            self.claims_seen.send_modify(|count| *count += 1);
+        }
         self.host.resolve(thread)
     }
     fn now_ns(&self) -> i64 {
         self.host.now_ns()
+    }
+}
+
+fn lead_ended(n: &NudgeFixture, event: &Event) -> bool {
+    matches!(&event.kind, EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. })
+        if run_id == &n.f.lead.to_string()
+            && matches!(to, AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped))
+}
+
+/// Waits for the provider to hold a request, failing with the root's terminal event instead
+/// of waiting forever when the root ends first.
+async fn request_arrival(n: &mut NudgeFixture, arrived: std::sync::mpsc::Receiver<()>) {
+    let mut arrival = tokio::task::spawn_blocking(move || arrived.recv().is_ok());
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut arrival => {
+                assert!(result.unwrap(), "the provider closed before the Resume's request arrived");
+                return;
+            }
+            event = n.f.h.receiver.recv() => {
+                let event = event.unwrap();
+                let ended = lead_ended(n, &event);
+                n.f.events.push(event);
+                assert!(!ended, "the lane root ended before its Resume request arrived: {:?}", n.f.events.last());
+            }
+        }
     }
 }
 
@@ -894,7 +933,13 @@ async fn through_requests_and_waiting(n: &mut NudgeFixture, count: usize) {
         loop {
             let event = n.f.h.receiver.recv().await.unwrap();
             let done = matches!(&event.kind, EventKind::Provider(ProviderEvent::RequestCompleted { run_id: Some(run), .. }) if run == &n.f.lead.to_string());
+            let ended = lead_ended(n, &event);
             n.f.events.push(event);
+            assert!(
+                !ended,
+                "the lane root ended before its request completed: {:?}",
+                n.f.events.last()
+            );
             if done {
                 break;
             }
@@ -1026,13 +1071,14 @@ async fn resume_saved_wait_lane(hold_delivery: bool) {
         .unwrap();
     restart_runtime(&mut n.f.h, &n.f.config, &n.f.store);
     assert!(n.f.h.runtime.inspect_agent(root).is_err());
-    let (resolutions, mut resolved) = tokio::sync::watch::channel(0);
+    let (claims_seen, mut claimed) = tokio::sync::watch::channel(0);
     if let Some(task) =
         n.f.h
             .runtime
             .bind_lane_delivery_host(Arc::new(ProductRestoreHost {
                 host: n.f.host.clone(),
-                resolutions,
+                db_path: n.f.config.db_path.clone(),
+                claims_seen,
             }))
     {
         task.abort();
@@ -1088,9 +1134,7 @@ async fn resume_saved_wait_lane(hold_delivery: bool) {
     let producers = n.f.h.runtime.producer_gate();
     let held = hold_delivery.then(|| producers.pause());
     n.f.h.runtime.resume_chat(root, chat_authority()).unwrap();
-    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
-        .await
-        .unwrap();
+    request_arrival(&mut n, arrived).await;
     let resume_request = n.f.requests()[before_requests.len()].clone();
     let in_resume_request = resume_request.to_string().contains(INSTRUCTION);
     // Either the instruction rode on the Resume's request, or it is taken in after that
@@ -1110,16 +1154,17 @@ async fn resume_saved_wait_lane(hold_delivery: bool) {
         assert!(producers.resume(pause));
         // The claim is accepted by the live root's loop only after its response to the held
         // request, so release the response once the claim is queued for that loop.
-        let queued_after = *resolved.borrow() + 2;
         let runtime = n.f.h.runtime.clone();
         let thread = n.f.host.thread.clone();
-        late_delivery = Some(tokio::spawn(async move {
-            runtime.drive_lane_deliveries(&thread).await
-        }));
-        resolved
-            .wait_for(|count| *count >= queued_after)
-            .await
-            .unwrap();
+        let mut delivery =
+            tokio::spawn(async move { runtime.drive_lane_deliveries(&thread).await });
+        tokio::select! {
+            result = &mut delivery => {
+                panic!("the delivery ended before its claim reached the root's loop: {result:?}")
+            }
+            seen = claimed.wait_for(|count| *count >= 1) => { seen.unwrap(); }
+        }
+        late_delivery = Some(delivery);
     }
     gate.release();
     through_requests_and_waiting(&mut n, resumed_requests).await;
@@ -1129,17 +1174,10 @@ async fn resume_saved_wait_lane(hold_delivery: bool) {
             LaneDeliveryOutcome::Delivered { notifications: 1 }
         );
     }
-    // The delivery the Resume scheduled may still be acknowledging after the turn is idle:
-    // its producer permit drains when it has finished.
-    match n.drive().await.unwrap() {
-        LaneDeliveryOutcome::Empty => {}
-        LaneDeliveryOutcome::Busy => {
-            producers.drained().await;
-            assert_eq!(n.drive().await.unwrap(), LaneDeliveryOutcome::Empty);
-        }
-        other => panic!("unexpected delivery outcome {other:?}"),
-    }
-    // The queued instruction was received exactly once, and nothing is left to deliver.
+    // Every delivery task the Resume or this test started has finished, ACK included. This
+    // is a wait, not a drive: the receipt and the state below are read as the delivery left
+    // them.
+    producers.drained().await;
     assert_eq!(n.receipts(), 1);
     // The original notification is the one received, once, and then acknowledged.
     let received: i64 = db()
