@@ -220,6 +220,12 @@ impl ConversationPane {
             self.approval_reads.clear();
         }
     }
+
+    /// The bodies already asked of this projection, which the last lines of a pane's run
+    /// ask through as the transcript does: one read per body whoever shows it.
+    pub(super) fn requested_bodies(&mut self) -> &mut BTreeSet<String> {
+        &mut self.requested_bodies
+    }
 }
 
 pub struct ConversationIo<'a> {

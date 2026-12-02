@@ -256,6 +256,9 @@ struct State {
     inbox: DataInbox,
     visible: bool,
     connected: bool,
+    /// The Subagents tab's panes are drawn: the runs whose page they show.
+    band: Option<Vec<RunId>>,
+    minimized: bool,
 }
 
 fn with_ctx<R>(
@@ -297,6 +300,15 @@ struct Rig {
 
 impl Rig {
     fn new(runs: &[&str]) -> Self {
+        Self::build(runs, true)
+    }
+
+    /// A rig whose Browser tab is not shown: only the panes of the Subagents tab can ask.
+    fn without_tab(runs: &[&str]) -> Self {
+        Self::build(runs, false)
+    }
+
+    fn build(runs: &[&str], visible: bool) -> Self {
         let clock = Arc::new(Mutex::new(Instant::now()));
         let reads = Arc::clone(&clock);
         let state = State {
@@ -308,8 +320,10 @@ impl Rig {
             cache: Cache::default(),
             frame: FeatureFrame::default(),
             inbox: DataInbox::default(),
-            visible: true,
+            visible,
             connected: true,
+            band: None,
+            minimized: false,
         };
         let harness = Harness::builder()
             .with_size(egui::vec2(640.0, 480.0))
@@ -318,9 +332,14 @@ impl Rig {
                     let visibility = Visibility {
                         available: true,
                         expanded: state.visible,
-                        minimized: false,
+                        minimized: state.minimized,
                     };
+                    let band = state.band.clone();
                     with_ctx(state, |feature, ctx| {
+                        if let Some(runs) = band {
+                            feature.band_begin(ctx, ui.ctx());
+                            feature.band_watch(runs);
+                        }
                         feature.maintain(ctx, visibility);
                         if visibility.is_visible() {
                             feature.render(ui, ctx);
@@ -1621,3 +1640,5 @@ fn a_run_shown_again_after_its_page_changed_is_watched_only_under_the_new_genera
 fn no_note_tells_the_person_to_refresh() {
     assert!(!NOTE_CAPACITY.to_lowercase().contains("refresh"));
 }
+
+mod band;

@@ -196,6 +196,17 @@ impl BrowserFeature {
         }
     }
 
+    /// The agents' observation, which the Subagents tab's panes read and ask through.
+    pub(in crate::core_client) fn observation(&self) -> &observation::ObservationFeature {
+        &self.observation
+    }
+
+    pub(in crate::core_client) fn observation_mut(
+        &mut self,
+    ) -> &mut observation::ObservationFeature {
+        &mut self.observation
+    }
+
     /// Gives the window its offline renderer. Nothing starts until a page is opened.
     pub fn configure_preview(&mut self, config_dir: PathBuf, wake: Wake) {
         self.repaint = Some(wake.clone());
@@ -844,6 +855,10 @@ impl Feature for BrowserFeature {
         if let Some(wait) = self.observation.relist_in(self.clock.now()) {
             egui_ctx.request_repaint_after(wait);
         }
+    }
+
+    fn as_browser(&self) -> Option<&BrowserFeature> {
+        Some(self)
     }
 
     fn as_browser_mut(&mut self) -> Option<&mut BrowserFeature> {
