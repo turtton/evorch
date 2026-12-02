@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use secret_guard::SecretRedactor;
 use serde_json::{Value, json};
 
 use crate::error::ToolError;
@@ -123,11 +124,13 @@ impl Tool for CodeSymbols {
     async fn execute(&self, args: Value) -> Result<ToolResult, ToolError> {
         let request = Request::from_args(&args)?;
         let limits = self.limits;
-        let report = tokio::task::spawn_blocking(move || search(&request, &limits))
-            .await
-            .map_err(|error| ToolError::Io {
-                detail: format!("code_symbols task failed: {error}"),
-            })??;
+        let report = tokio::task::spawn_blocking(move || {
+            search(&request, &limits, &SecretRedactor::from_env())
+        })
+        .await
+        .map_err(|error| ToolError::Io {
+            detail: format!("code_symbols task failed: {error}"),
+        })??;
         Ok(ToolResult::success(report.render()).with_structured_content(true))
     }
 }
@@ -218,12 +221,23 @@ impl Report {
         document.to_string()
     }
 
+    /// The size of the result as the agent receives it. Redaction can make the
+    /// text longer than `render` (a short secret becomes a longer marker), so
+    /// the byte limit is judged on this, not on `render`.
+    fn delivered_len(&self, redactor: &SecretRedactor) -> usize {
+        ToolResult::success(self.render())
+            .with_structured_content(true)
+            .redacted_for_agent_with(redactor)
+            .content
+            .len()
+    }
+
     /// Adds the next matching item unless a limit stops it, and says whether
     /// the scan may go on. The first item that does not fit is left out whole.
-    fn accept(&mut self, item: Item, limits: &Limits) -> bool {
+    fn accept(&mut self, item: Item, limits: &Limits, redactor: &SecretRedactor) -> bool {
         let count_reached = self.items.len() >= limits.items;
         self.items.push(item);
-        let too_large = self.render().len() > limits.bytes;
+        let too_large = self.delivered_len(redactor) > limits.bytes;
         if !count_reached && !too_large {
             return true;
         }
@@ -239,14 +253,18 @@ impl Report {
 
     /// The limit notes and counts that came after the last item was accepted
     /// can still push the result over its byte limit; drop whole items until it fits.
-    fn fit(&mut self, limits: &Limits) {
-        while self.render().len() > limits.bytes && self.items.pop().is_some() {
+    fn fit(&mut self, limits: &Limits, redactor: &SecretRedactor) {
+        while self.delivered_len(redactor) > limits.bytes && self.items.pop().is_some() {
             self.hits.insert(LimitHit::Bytes);
         }
     }
 }
 
-fn search(request: &Request, limits: &Limits) -> Result<Report, ToolError> {
+fn search(
+    request: &Request,
+    limits: &Limits,
+    redactor: &SecretRedactor,
+) -> Result<Report, ToolError> {
     let metadata =
         std::fs::metadata(&request.path).map_err(|error| path_error(&request.path, &error))?;
     let query = request.name.as_deref().map(syntax::bare);
@@ -269,6 +287,7 @@ fn search(request: &Request, limits: &Limits) -> Result<Report, ToolError> {
                 |relative| scan::open_listed_file(&root, relative),
                 query,
                 limits,
+                redactor,
                 false,
             )?,
         }
@@ -289,6 +308,7 @@ fn search(request: &Request, limits: &Limits) -> Result<Report, ToolError> {
             |_| scan::open_named_file(&request.path),
             query,
             limits,
+            redactor,
             true,
         )?;
     } else {
@@ -296,7 +316,7 @@ fn search(request: &Request, limits: &Limits) -> Result<Report, ToolError> {
             path: shown_path(&request.path),
         });
     }
-    report.fit(limits);
+    report.fit(limits, redactor);
     Ok(report)
 }
 
@@ -310,6 +330,7 @@ fn scan_files(
     open: impl Fn(&str) -> std::io::Result<File>,
     query: Option<&str>,
     limits: &Limits,
+    redactor: &SecretRedactor,
     explicit: bool,
 ) -> Result<(), ToolError> {
     let mut parser = syntax::new_parser()?;
@@ -339,23 +360,23 @@ fn scan_files(
             report.hits.insert(LimitHit::ScanBytes);
             break;
         }
-        let mut bytes = Vec::new();
-        let read = (&mut file)
-            .take(limits.file_bytes.saturating_add(1))
-            .read_to_end(&mut bytes);
-        if let Err(error) = read {
-            if explicit {
-                return Err(io_error(error));
+        let bytes = match read_source(&mut file, parsed_bytes, limits) {
+            Ok(Source::Bytes(bytes)) => bytes,
+            Ok(Source::FileTooLarge) => {
+                report.skipped_files += 1;
+                report.hits.insert(LimitHit::FileBytes);
+                continue;
             }
-            report.skipped_files += 1;
-            continue;
-        }
-        if bytes.len() as u64 > limits.file_bytes {
-            report.skipped_files += 1;
-            report.hits.insert(LimitHit::FileBytes);
-            continue;
-        }
-        parsed_bytes += bytes.len() as u64;
+            Ok(Source::OverScanBudget) => {
+                report.hits.insert(LimitHit::ScanBytes);
+                break;
+            }
+            Err(error) if explicit => return Err(io_error(error)),
+            Err(_) => {
+                report.skipped_files += 1;
+                continue;
+            }
+        };
         let Ok(text) = String::from_utf8(bytes) else {
             if explicit {
                 return Err(ToolError::Io {
@@ -365,6 +386,8 @@ fn scan_files(
             report.skipped_files += 1;
             continue;
         };
+        // Only a file that was read and decoded uses the scan budget.
+        parsed_bytes += text.len() as u64;
         report.scanned_files += 1;
         let analysis = syntax::analyze(&mut parser, &text);
         if analysis.has_error {
@@ -378,12 +401,34 @@ fn scan_files(
                 path: relative.clone(),
                 declaration,
             };
-            if !report.accept(item, limits) {
+            if !report.accept(item, limits, redactor) {
                 return Ok(());
             }
         }
     }
     Ok(())
+}
+
+enum Source {
+    Bytes(Vec<u8>),
+    FileTooLarge,
+    OverScanBudget,
+}
+
+/// Reads the file and judges its size by the bytes actually read: the length
+/// seen at open time can be stale by the time the content is read.
+fn read_source(file: &mut File, parsed_bytes: u64, limits: &Limits) -> std::io::Result<Source> {
+    let mut bytes = Vec::new();
+    file.take(limits.file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    let read = bytes.len() as u64;
+    Ok(if read > limits.file_bytes {
+        Source::FileTooLarge
+    } else if parsed_bytes.saturating_add(read) > limits.scan_bytes {
+        Source::OverScanBudget
+    } else {
+        Source::Bytes(bytes)
+    })
 }
 
 fn shown_path(path: &Path) -> String {

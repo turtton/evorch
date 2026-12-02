@@ -2,8 +2,11 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use secret_guard::SecretRedactor;
+
 use super::{CodeSymbols, Limits};
 use crate::error::ToolError;
+use crate::result::ToolResult;
 use crate::tool::Tool;
 
 fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -718,4 +721,84 @@ fn schema_requires_a_path_and_allows_a_name() {
     assert!(!validator.is_valid(&json!({ "path": "" })));
     assert!(!validator.is_valid(&json!({ "path": "src", "name": "" })));
     assert!(!validator.is_valid(&json!({ "path": "src", "mode": "outline" })));
+}
+
+// Given: a file that holds more bytes than the scan budget has left
+// When: reading it, whatever length it had when it was opened
+// Then: the bytes actually read are what is judged, and the budget is reported
+#[test]
+fn read_source_judges_the_scan_budget_by_the_bytes_read() {
+    let dir = tree(&[("a.rs", "fn m() {}\n")]);
+    let size = "fn m() {}\n".len() as u64;
+    let limits = Limits {
+        scan_bytes: size + 4,
+        ..Limits::default()
+    };
+    let open = || std::fs::File::open(dir.path().join("a.rs")).unwrap();
+
+    let fits = super::read_source(&mut open(), 4, &limits).unwrap();
+    let over = super::read_source(&mut open(), 5, &limits).unwrap();
+
+    assert!(matches!(fits, super::Source::Bytes(bytes) if bytes.len() as u64 == size));
+    assert!(matches!(over, super::Source::OverScanBudget));
+}
+
+// Given: a listed file that is not UTF-8, then a file that fills the scan budget
+// When: searching the directory
+// Then: the skipped file used none of the budget, so the second file is still searched
+#[tokio::test]
+async fn a_skipped_invalid_utf8_file_does_not_use_the_scan_budget() {
+    let dir = tree(&[("b.rs", "fn m() {}\n")]);
+    std::fs::write(dir.path().join("a.rs"), [0xff, 0xfe, 0xfd, 0xfc]).unwrap();
+
+    let result = run_with(
+        Limits {
+            scan_bytes: "fn m() {}\n".len() as u64,
+            ..Limits::default()
+        },
+        dir.path(),
+        "m",
+    )
+    .await;
+
+    assert_eq!(rows(&result).len(), 1);
+    assert_eq!(result["skipped_files"], 1);
+    assert_eq!(result["scanned_files"], 1);
+    assert!(hits(&result).is_empty());
+}
+
+// Given: a result that exactly fits the byte limit until a secret in it is redacted
+// When: searching with a redactor whose marker is longer than the secret
+// Then: whole items are dropped so the redacted result fits, and `bytes` is reported
+#[test]
+fn byte_limit_holds_after_redaction_makes_the_result_longer() {
+    let dir = tree(&[(
+        "a.rs",
+        "fn s3cr3tzz() {}\nfn s3cr3tzz() {}\nfn s3cr3tzz() {}\nfn s3cr3tzz() {}\n",
+    )]);
+    let request = super::Request {
+        path: dir.path().join("a.rs"),
+        name: None,
+    };
+    let plain = SecretRedactor::with_known_values([]);
+    let secret = SecretRedactor::with_known_values(["s3cr3tzz".to_owned()]);
+    let full = super::search(&request, &Limits::default(), &plain).unwrap();
+    let limits = Limits {
+        bytes: full.render().len(),
+        ..Limits::default()
+    };
+
+    let unredacted = super::search(&request, &limits, &plain).unwrap();
+    let report = super::search(&request, &limits, &secret).unwrap();
+    let delivered = ToolResult::success(report.render())
+        .with_structured_content(true)
+        .redacted_for_agent_with(&secret)
+        .content;
+
+    assert_eq!(unredacted.items.len(), 4);
+    assert!(unredacted.hits.is_empty());
+    assert!(delivered.contains("[REDACTED:"), "{delivered}");
+    assert!(delivered.len() <= limits.bytes, "{}", delivered.len());
+    assert!(!report.items.is_empty() && report.items.len() < 4);
+    assert!(report.hits.contains(&super::LimitHit::Bytes));
 }
