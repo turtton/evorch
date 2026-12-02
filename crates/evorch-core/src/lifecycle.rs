@@ -73,7 +73,7 @@ impl OperatorSignals {
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod finalization;
-mod loop_host;
+pub(crate) mod loop_host;
 #[cfg(target_os = "linux")]
 pub mod product_exit;
 #[cfg(target_os = "linux")]
@@ -340,7 +340,7 @@ impl LifecycleDriver {
             tokio::select! {
                 _ = signals.received() => {
                     #[cfg(target_os = "linux")]
-                    { initial_receipts = signals.receipts(); clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts); }
+                    { initial_receipts = signals.receipts(); clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts, self.watchdog.as_ref()); }
                     break Ok(());
                 },
                 request = stop_request => {
@@ -369,7 +369,7 @@ impl LifecycleDriver {
                     if let Some(command) = command
                         && !host.dispatch(command, &self.finalization, &mut signals).await {
                         initial_receipts = signals.receipts();
-                        clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts);
+                        clean_stop = start_signal_stop(&mut host, &self.restart, initial_receipts, self.watchdog.as_ref());
                         break Ok(());
                     }
                     #[cfg(not(target_os = "linux"))]
@@ -564,12 +564,19 @@ impl LifecycleDriver {
 }
 
 #[cfg(target_os = "linux")]
-fn start_signal_stop(
+pub(crate) fn start_signal_stop(
     host: &mut LoopHost<'_>,
     coordinator: &crate::restart::RestartCoordinator,
     count: u64,
+    watchdog: Option<&shutdown_watchdog::Observer>,
 ) -> Option<CleanStop> {
     let origin = if count == 0 {
+        // No real signal was received, so the watcher cannot start the budget.
+        // The clean stop may wait for a cancellation owner before it reports a
+        // teardown itself.
+        if let Some(observer) = watchdog {
+            observer.teardown_started();
+        }
         CleanStopOrigin::SignalReaderFailed
     } else {
         CleanStopOrigin::Signal

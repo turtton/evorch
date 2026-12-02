@@ -44,6 +44,9 @@ pub trait CoreStartupHook: Sync {
         inputs: CoreStartupInputs,
         services: &'a mut BackgroundServices,
     ) -> CoreStartupFuture<'a>;
+    /// Called when a failed activation is about to run its internal cleanup,
+    /// before that cleanup is awaited, so the core can start its shutdown budget.
+    fn teardown_started(&self) {}
 }
 
 /// A current-CAS request, carrying the non-cloneable, process-local reservation.

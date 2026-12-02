@@ -50,7 +50,7 @@ pub(super) struct PreparedFinalization {
 }
 /// Moved out of the driver into the loop's scope. Drop is memory-only and also
 /// covers early errors/unwind, not merely the normal shutdown tail.
-pub(super) struct FinalizationInbox {
+pub(crate) struct FinalizationInbox {
     recv: mpsc::Receiver<PreparedFinalization>,
 }
 pub(super) fn channel(core: RestartCoordinator) -> (FinalizationHandle, FinalizationInbox) {

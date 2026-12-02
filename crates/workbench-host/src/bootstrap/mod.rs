@@ -1092,6 +1092,7 @@ impl BootstrappedHost {
             match result {
                 Ok(diagnostics) => self.recovery_diagnostics = Some(diagnostics),
                 Err(error) => {
+                    recovery.teardown_started();
                     let _ = self.shutdown().await;
                     return Err(error);
                 }
@@ -1143,6 +1144,9 @@ impl BootstrappedHost {
             &deferred.storage,
             self.evaluations.clone(),
         ) {
+            if let Some(recovery) = recovery {
+                recovery.teardown_started();
+            }
             let _ = self.shutdown().await;
             return Err(error);
         }
@@ -1156,6 +1160,9 @@ impl BootstrappedHost {
             self.config.pull_requests,
             deferred.adapters,
         ) {
+            if let Some(recovery) = recovery {
+                recovery.teardown_started();
+            }
             if let Err(drain) = self.shutdown().await {
                 tracing::warn!(%drain, "lane/PR startup cleanup failed");
             }

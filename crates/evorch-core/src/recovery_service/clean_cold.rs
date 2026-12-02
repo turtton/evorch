@@ -3,11 +3,19 @@ use std::collections::BTreeMap;
 use storage::recovery::restart::{RestartDisposition, RestartMutation};
 use workbench_host::bootstrap::BootstrapError;
 
-struct ProductColdRecovery(Arc<core_instance::Instance>);
+struct ProductColdRecovery(
+    Arc<core_instance::Instance>,
+    crate::lifecycle::shutdown_watchdog::Observer,
+);
 
 impl CoreGraphRecovery {
-    pub fn for_cold_product(instance: Arc<core_instance::Instance>) -> impl CoreStartupHook {
-        ProductColdRecovery(instance)
+    /// `teardown` starts the shutdown budget when a failed activation begins
+    /// its internal cleanup.
+    pub fn for_cold_product(
+        instance: Arc<core_instance::Instance>,
+        teardown: crate::lifecycle::shutdown_watchdog::Observer,
+    ) -> impl CoreStartupHook {
+        ProductColdRecovery(instance, teardown)
     }
 }
 
@@ -23,6 +31,9 @@ impl CoreStartupHook for ProductColdRecovery {
             Arc::new(UnsupportedRecoveryAdmin),
             Some(self.0.clone()),
         )
+    }
+    fn teardown_started(&self) {
+        self.1.teardown_started();
     }
 }
 
