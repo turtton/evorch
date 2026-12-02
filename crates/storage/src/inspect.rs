@@ -22,6 +22,7 @@ mod bodies;
 mod lanes;
 mod open;
 mod recorded_state;
+mod stats;
 mod storage_summary;
 pub use bodies::{
     BLOB_PREVIEW_BYTES, BlobOptions, BodyCheckScope, DEFAULT_REFERENCES_LISTED,
@@ -29,6 +30,7 @@ pub use bodies::{
 };
 pub use lanes::{LANE_DIAGNOSTICS_LIST_MAX, LANE_DIAGNOSTICS_UNCOLLECTED_EVALUATED_MAX};
 pub use open::InspectedDatabase;
+pub use stats::{StatsAxis, StatsFilters};
 pub use storage_summary::{DEFAULT_TOP_THREADS, StorageSummaryOptions};
 
 /// Wording of the refusal to read a schema older than the current one, which

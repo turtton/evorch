@@ -69,6 +69,7 @@ async fn preferred(
                 run_id: "run-preference".into(),
                 model_preference: preference,
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],

@@ -233,9 +233,11 @@ impl StorageHandle {
     }
 
     /// One page of the lanes a lead manages: newest real activity first, ties by lane
-    /// ID, at most 20 entries and 16 KiB. A listing that needs more than one page is
+    /// ID, at most 20 entries and 16 KiB. Lanes whose close stands are left out unless
+    /// `include_closed` is set. A listing that needs more than one page is
     /// frozen on its first page, so the pages of one listing neither repeat nor skip a
-    /// lane; a cursor whose listing was evicted is `LaneCursor(Stale)`.
+    /// lane; a cursor whose listing was evicted is `LaneCursor(Stale)`, and so is one
+    /// whose next returned lane was closed after the listing began (without `include_closed`).
     ///
     /// # Errors
     /// `LaneCursor(..)` for a stale, foreign or malformed cursor, an empty lead, or a

@@ -11,8 +11,11 @@ pub(crate) fn injection_budget_bytes(
     last_usage: Option<&Usage>,
     estimated_new_bytes: u64,
 ) -> u64 {
-    let used_tokens = last_usage.map_or(0, |usage| {
-        usage.input_tokens.saturating_add(usage.output_tokens)
+    // A positive occupancy already is the whole conversation after the response; the
+    // turn's input/output are accounting figures that may count several model calls.
+    let used_tokens = last_usage.map_or(0, |usage| match usage.context_tokens {
+        Some(occupancy) if occupancy > 0 => occupancy,
+        _ => usage.input_tokens.saturating_add(usage.output_tokens),
     });
     let estimated_new_tokens = estimated_new_bytes / BYTES_PER_TOKEN;
     let available_tokens = settings
@@ -57,6 +60,29 @@ mod tests {
         };
 
         assert_eq!(injection_budget_bytes(&settings(), Some(&usage), 0), 0);
+    }
+
+    // Given: input+output が窓を超えるが正の context_tokens が小さい / When: 予算計算
+    // Then: 占有量だけを使い、None と Some(0) は従来の input+output に戻る
+    #[test]
+    fn positive_context_tokens_replace_turn_accounting() {
+        let usage = |context_tokens| Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            context_tokens,
+            ..Usage::default()
+        };
+
+        assert_eq!(
+            injection_budget_bytes(&settings(), Some(&usage(Some(31))), 0),
+            236
+        );
+        for unmeasured in [None, Some(0)] {
+            assert_eq!(
+                injection_budget_bytes(&settings(), Some(&usage(unmeasured)), 0),
+                0
+            );
+        }
     }
 
     // Given: 十分な空きと小さい最大注入量 / When: 予算計算 / Then: 最大値に clamp される

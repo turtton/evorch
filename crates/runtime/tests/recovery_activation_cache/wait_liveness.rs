@@ -275,6 +275,26 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
         }
         let usage = completed_requests(&events, run);
         assert_eq!(usage.len(), requests.len());
+        let diagnoses = support::agent_diagnoses(&events);
+        assert_eq!(diagnoses.len(), requests.len());
+        for (index, diagnosis) in diagnoses.iter().enumerate().skip(1) {
+            let diagnosis = diagnosis.as_ref().expect("diagnosed");
+            if index == 3 {
+                assert_eq!(diagnosis.outcome, event_bus::CacheInputOutcome::Expected);
+                assert_eq!(
+                    diagnosis.boundaries,
+                    [event_bus::CacheBoundary::RestartTools]
+                );
+                assert!(diagnosis.unexplained.is_empty());
+                assert!(diagnosis.notice().is_none());
+            } else {
+                assert_eq!(
+                    diagnosis.outcome,
+                    event_bus::CacheInputOutcome::Stable,
+                    "request {index}: {diagnosis:?}"
+                );
+            }
+        }
         assert!(usage[3].1 < usage[2].0, "changed tools really are cold");
         for (a, b) in [(0, 1), (1, 2), (3, 4)] {
             assert!(usage[b].1 >= usage[a].0);

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use model::{
-    Availability, CatalogCache, CatalogCapabilities, CatalogEntry, CatalogFetcher, CatalogSource,
-    ModelCatalog, ModelError, ProviderType, RefreshSource,
+    Availability, CatalogCache, CatalogCapabilities, CatalogEntry, CatalogFetchCause,
+    CatalogFetcher, CatalogParseCause, CatalogSource, ModelCatalog, ModelError, ProviderType,
+    RefreshSource,
 };
 use storage::{Database, Storage, StorageConfig};
 
@@ -31,10 +32,10 @@ impl MockFetcher {
         }
     }
 
-    /// 常にフェッチ失敗を返すフェッチャーを生成する。
-    fn fail(message: &str) -> Self {
+    /// 常に指定のエラーで失敗するフェッチャーを生成する。
+    fn fail(error: ModelError) -> Self {
         Self {
-            result: Err(ModelError::Fetch(message.to_string())),
+            result: Err(error),
             called: AtomicBool::new(false),
         }
     }
@@ -70,6 +71,26 @@ fn test_entry(model_id: &str) -> CatalogEntry {
         source: CatalogSource::ModelsDev,
         attributes_confirmed: true,
     }
+}
+
+/// HTTP ステータス起因の取得失敗 (自由文を含まない)。
+fn http_status_error() -> ModelError {
+    ModelError::Fetch(CatalogFetchCause::HttpStatus(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+    ))
+}
+
+/// モデル ID を `Display` に、応答本文の一部を source に含む解析失敗。
+///
+/// 履歴へ自由文が保存されないことの検証に使う。
+fn leaky_parse_error() -> ModelError {
+    let body_error = serde_json::from_str::<u8>("\"secret-body-text\"")
+        .expect_err("文字列は u8 として解析できない");
+    assert!(
+        body_error.to_string().contains("secret-body-text"),
+        "事前条件: serde のエラー文は本文を含む"
+    );
+    ModelError::Parse(CatalogParseCause::model_json("secret-model-id", body_error))
 }
 
 fn storage_config(dir: &tempfile::TempDir) -> StorageConfig {
@@ -129,8 +150,8 @@ async fn refresh_success_merges_and_records_history() {
 
 // Given: キャッシュが存在せず、常に失敗するフェッチャー
 // When: refresh を実行する
-// Then: カタログは空のままで、履歴 source="unavailable" の詳細に
-//       フェッチエラーの文言が含まれる
+// Then: カタログは空のままで、履歴 source="unavailable" の詳細が
+//       フォールバックの説明と取得エラーの固定分類だけからなる
 #[tokio::test]
 async fn fetch_failure_without_cache_records_unavailable() {
     let dir = tempfile::tempdir().expect("一時ディレクトリを作成できる");
@@ -139,7 +160,7 @@ async fn fetch_failure_without_cache_records_unavailable() {
     let storage = Storage::open(config.clone()).expect("storage を開ける");
     let mut catalog = ModelCatalog::new();
     let before = catalog.entries().clone();
-    let fetcher = MockFetcher::fail("boom: 模擬ネットワーク障害");
+    let fetcher = MockFetcher::fail(http_status_error());
 
     let outcome = catalog
         .refresh(&fetcher, &cache, &storage.handle())
@@ -162,10 +183,10 @@ async fn fetch_failure_without_cache_records_unavailable() {
     assert_eq!(records.len(), 1, "履歴は 1 件");
     assert_eq!(records[0].source, "unavailable");
     assert_eq!(records[0].model_count, 0, "維持した項目数が記録される");
-    assert!(
-        records[0].detail.contains("boom"),
-        "詳細にフェッチエラーの文言が含まれる: {}",
-        records[0].detail
+    assert_eq!(
+        records[0].detail,
+        "外部カタログの取得とキャッシュのいずれも利用できません: fetch_http_status",
+        "詳細は固定の説明と固定分類のみ"
     );
 }
 
@@ -183,7 +204,7 @@ async fn fresh_cache_skips_fetch() {
         .store(&[test_entry("cached-model"), test_entry("gpt-4o")])
         .expect("キャッシュを事前保存できる");
     let mut catalog = ModelCatalog::new();
-    let fetcher = MockFetcher::fail("boom: 呼ばれてはならない");
+    let fetcher = MockFetcher::fail(http_status_error());
 
     let outcome = catalog
         .refresh(&fetcher, &cache, &storage.handle())
@@ -211,23 +232,24 @@ async fn fresh_cache_skips_fetch() {
     assert_eq!(records[0].model_count, 2, "マージ後の項目数が記録される");
 }
 
-// Given: 期限切れまで待機したキャッシュと、常に失敗するフェッチャー
+// Given: TTL が 0 で常に期限切れのキャッシュと、モデル ID・応答本文の一部を
+//        含む解析エラーで失敗するフェッチャー
 // When: refresh を実行する
 // Then: fetch の試行後に期限切れキャッシュがフォールバック採用され、
-//       履歴 source="cache-stale" の詳細にフェッチエラーの文言が含まれる
+//       履歴 source="cache-stale" の詳細は固定の説明と固定分類のみで、
+//       エラーの自由文 (本文・モデル ID) は保存されない
 #[tokio::test]
 async fn stale_cache_used_when_fetch_fails() {
     let dir = tempfile::tempdir().expect("一時ディレクトリを作成できる");
-    let cache = CatalogCache::new(dir.path(), Duration::from_millis(1));
+    let cache = CatalogCache::new(dir.path(), Duration::ZERO);
     let config = storage_config(&dir);
     let storage = Storage::open(config.clone()).expect("storage を開ける");
     cache
         .store(&[test_entry("stale-model")])
         .expect("キャッシュを事前保存できる");
-    std::thread::sleep(Duration::from_millis(10));
     assert!(cache.load().is_none(), "事前条件: キャッシュは期限切れ");
     let mut catalog = ModelCatalog::new();
-    let fetcher = MockFetcher::fail("boom: 模擬ネットワーク障害");
+    let fetcher = MockFetcher::fail(leaky_parse_error());
 
     let outcome = catalog
         .refresh(&fetcher, &cache, &storage.handle())
@@ -254,9 +276,14 @@ async fn stale_cache_used_when_fetch_fails() {
     assert_eq!(records.len(), 1, "履歴は 1 件");
     assert_eq!(records[0].source, "cache-stale");
     assert_eq!(records[0].model_count, 1, "マージ後の項目数が記録される");
+    assert_eq!(
+        records[0].detail,
+        "外部カタログの取得に失敗したため期限切れのキャッシュを利用しました: parse_model_json",
+        "詳細は固定の説明と固定分類のみ"
+    );
     assert!(
-        records[0].detail.contains("boom"),
-        "詳細にフェッチエラーの文言が含まれる: {}",
+        !records[0].detail.contains("secret"),
+        "エラーの自由文 (本文・モデル ID) は履歴に保存されない: {}",
         records[0].detail
     );
 }

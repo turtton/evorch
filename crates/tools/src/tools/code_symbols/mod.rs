@@ -14,12 +14,17 @@ mod tests;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read as _;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use secret_guard::SecretRedactor;
 use serde_json::{Value, json};
 
+use sandbox::pinned::TargetKind;
+
 use crate::error::ToolError;
+use crate::executor::ToolExecutionContext;
+use crate::file_scope::{FileScope, open_selected};
 use crate::result::ToolResult;
 use crate::tool::{Permissions, Tool, ToolExecutionMode};
 use syntax::Declaration;
@@ -122,10 +127,27 @@ impl Tool for CodeSymbols {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolResult, ToolError> {
+        self.run(args, &FileScope::Unrestricted).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        ctx: &ToolExecutionContext,
+        args: Value,
+    ) -> Result<ToolResult, ToolError> {
+        self.run(args, &ctx.file_scope).await
+    }
+}
+
+impl CodeSymbols {
+    async fn run(&self, args: Value, scope: &FileScope) -> Result<ToolResult, ToolError> {
         let request = Request::from_args(&args)?;
         let limits = self.limits;
+        // Opened here, from what the executor approved, and then handed to the
+        // blocking task: what was approved is what is scanned.
+        let root = open_root(scope, &request.path)?;
         let report = tokio::task::spawn_blocking(move || {
-            search(&request, &limits, &SecretRedactor::from_env())
+            search(&request, root, &limits, &SecretRedactor::from_env())
         })
         .await
         .map_err(|error| ToolError::Io {
@@ -265,61 +287,100 @@ impl Report {
     }
 }
 
+/// What the request names, opened and judged on its descriptor.
+enum Root {
+    Directory(OwnedFd),
+    File(File),
+}
+
+/// Opens the file or directory a request names. Under a file boundary only the
+/// target the executor approved for `path` is opened, without following a
+/// link; without one the path is opened as given.
+fn open_root(scope: &FileScope, path: &Path) -> Result<Root, ToolError> {
+    let (kind, fd) = match scope.referent("code_symbols", path)? {
+        Some(selection) => {
+            let opened = open_selected(selection).map_err(|error| path_error(path, &error))?;
+            (opened.kind(), opened.into_fd())
+        }
+        None => {
+            let flags = rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK;
+            let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
+                .map_err(|errno| path_error(path, &std::io::Error::from(errno)))?;
+            let metadata = File::from(fd.try_clone().map_err(io_error)?)
+                .metadata()
+                .map_err(|error| path_error(path, &error))?;
+            let kind = if metadata.is_dir() {
+                TargetKind::Directory
+            } else if metadata.is_file() {
+                TargetKind::File
+            } else {
+                TargetKind::Other
+            };
+            (kind, fd)
+        }
+    };
+    match kind {
+        TargetKind::Directory => Ok(Root::Directory(fd)),
+        TargetKind::File => Ok(Root::File(File::from(fd))),
+        TargetKind::Other => Err(ToolError::NotAFile {
+            path: shown_path(path),
+        }),
+    }
+}
+
 fn search(
     request: &Request,
+    root: Root,
     limits: &Limits,
     redactor: &SecretRedactor,
 ) -> Result<Report, ToolError> {
-    let metadata =
-        std::fs::metadata(&request.path).map_err(|error| path_error(&request.path, &error))?;
     let query = request.name.as_deref().map(syntax::bare);
     let mut report = Report::default();
-    if metadata.is_dir() {
-        if query.is_none() {
-            return Err(ToolError::InvalidArgs {
-                detail: "name is required to search a directory; to outline a file, pass the .rs file as path".into(),
-            });
-        }
-        let root = scan::open_root_directory(&request.path)
-            .map_err(|error| path_error(&request.path, &error))?;
-        match scan::list_rust_files(&root, limits.entries).map_err(io_error)? {
-            scan::Listing::TooManyEntries => {
-                report.hits.insert(LimitHit::Entries);
+    match root {
+        Root::Directory(root) => {
+            if query.is_none() {
+                return Err(ToolError::InvalidArgs {
+                    detail: "name is required to search a directory; to outline a file, pass the .rs file as path".into(),
+                });
             }
-            scan::Listing::Files(files) => scan_files(
+            match scan::list_rust_files(&root, limits.entries).map_err(io_error)? {
+                scan::Listing::TooManyEntries => {
+                    report.hits.insert(LimitHit::Entries);
+                }
+                scan::Listing::Files(files) => scan_files(
+                    &mut report,
+                    files,
+                    |relative| scan::open_listed_file(&root, relative),
+                    query,
+                    limits,
+                    redactor,
+                    false,
+                )?,
+            }
+        }
+        Root::File(file) => {
+            if request.path.extension() != Some("rs".as_ref()) {
+                return Err(ToolError::InvalidArgs {
+                    detail: "path must be a .rs file or a directory".into(),
+                });
+            }
+            let shown = request
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            scan_files(
                 &mut report,
-                files,
-                |relative| scan::open_listed_file(&root, relative),
+                vec![shown],
+                |_| file.try_clone(),
                 query,
                 limits,
                 redactor,
-                false,
-            )?,
+                true,
+            )?;
         }
-    } else if metadata.is_file() {
-        if request.path.extension() != Some("rs".as_ref()) {
-            return Err(ToolError::InvalidArgs {
-                detail: "path must be a .rs file or a directory".into(),
-            });
-        }
-        let shown = request
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        scan_files(
-            &mut report,
-            vec![shown],
-            |_| scan::open_named_file(&request.path),
-            query,
-            limits,
-            redactor,
-            true,
-        )?;
-    } else {
-        return Err(ToolError::NotAFile {
-            path: shown_path(&request.path),
-        });
     }
     report.fit(limits, redactor);
     Ok(report)

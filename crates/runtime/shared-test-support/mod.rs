@@ -531,3 +531,31 @@ pub fn review_host_run(runtime: &runtime::AgentRuntime) -> runtime::RunId {
         .expect("cancel unrelated agent loop before it starts");
     run
 }
+
+/// Every Agent request in `events` is explained: no legitimate boundary of a scenario may be
+/// reported as unexpected.
+pub fn assert_no_unexpected_input(events: &[Event]) {
+    for diagnosis in agent_diagnoses(events).into_iter().flatten() {
+        assert_ne!(
+            diagnosis.outcome,
+            event_bus::CacheInputOutcome::Unexpected,
+            "a legitimate boundary must not be reported as unexpected: {diagnosis:?}"
+        );
+    }
+}
+
+/// The input diagnosis of every Agent request in `events`, in send order. An Agent request
+/// without a diagnosis (no observation handle) is `None`.
+pub fn agent_diagnoses(events: &[Event]) -> Vec<Option<event_bus::CacheInputDiagnosis>> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(event_bus::ProviderEvent::RequestStarted {
+                purpose: Some(event_bus::RequestPurpose::Agent),
+                cache_input,
+                ..
+            }) => Some(cache_input.clone()),
+            _ => None,
+        })
+        .collect()
+}

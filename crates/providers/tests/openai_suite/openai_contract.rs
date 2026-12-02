@@ -36,6 +36,7 @@ async fn cache_key_is_serialized_when_run_is_set_and_omitted_otherwise() {
             turn: None,
             run_id: id.into(),
             purpose: Default::default(),
+            cache_observation: None,
         });
         // When: sent through the real HTTP adapter.
         client
@@ -565,6 +566,7 @@ async fn requests_use_the_official_responses_endpoint_and_shape() {
         turn: None,
         run_id: "run-shape".into(),
         purpose: Default::default(),
+        cache_observation: None,
     });
     let client = client(&server, Duration::from_secs(1), None);
     let auth = ProviderAuth::new("sk-contract");

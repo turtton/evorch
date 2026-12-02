@@ -27,6 +27,8 @@ use crate::tools::{
 
 #[cfg(test)]
 mod browser_observation_tests;
+#[cfg(test)]
+mod fd_binding_tests;
 mod prepared;
 mod specs;
 mod workspace_boundary;
@@ -122,6 +124,9 @@ pub struct ToolExecutionContext {
     /// runtime: it never changes a tool's schema, arguments or result.
     pub file_access_observer: Option<Arc<dyn crate::file_observation::FileAccessObserver>>,
     pub browser_upload_approval: Option<Arc<BrowserUploadApproval>>,
+    /// The file targets this call may open under the run's boundary. The executor
+    /// sets it on every call, so a value placed here by a caller never survives.
+    pub file_scope: crate::file_scope::FileScope,
 }
 
 /// Binds a reviewed upload to one open browser page and one document and file input.
@@ -1128,13 +1133,22 @@ impl ToolExecutor {
                 self.policy.mode(),
             )
         });
-        if action != Action::Deny
-            && let Err(error) = self.enforce_file_boundary(ctx, tool_name, &args).await
-        {
-            self.emit_denied(tool_name, call_id, &error);
-            self.emit_completed(ctx, tool_name, call_id, Err(&error));
-            return Err(error);
+        let mut file_scope = crate::file_scope::FileScope::Unrestricted;
+        if action != Action::Deny {
+            match self.enforce_file_boundary(ctx, tool_name, &args).await {
+                Ok(scope) => file_scope = scope,
+                Err(error) => {
+                    self.emit_denied(tool_name, call_id, &error);
+                    self.emit_completed(ctx, tool_name, call_id, Err(&error));
+                    return Err(error);
+                }
+            }
         }
+        let call_ctx = ToolExecutionContext {
+            file_scope,
+            ..ctx.clone()
+        };
+        let ctx = &call_ctx;
         let execute = async |args| {
             if self.shell_cpu.is_some()
                 && let Some(shell) =

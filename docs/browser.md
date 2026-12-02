@@ -259,18 +259,26 @@ This section covers two different things. Keep them apart:
   (120 points, in every state). While the frame is in view, the window reads the
   page the same way as an Open (the one verified read of the connection, only
   when it is free), opens it in a short-lived tab of the same helper (960x540,
-  scale 1, no streaming; the open waits for 500 ms and the one Capture for
-  250 ms), closes the tab, and keeps a 320x180 picture in memory: nothing is
-  written to disk. This is the only reason the helper starts without an Open: it
+  scale 1, no streaming) and keeps a 320x180 picture in memory: nothing is
+  written to disk. The helper takes the one picture itself, when the page has
+  finished loading and Chromium has returned the screenshot, and closes the tab
+  before it answers; nothing in this path is decided by how long the page took.
+  The only time limit is a safety valve of 120 seconds for the whole card,
+  because a page that never finishes loading gives the helper no event to wait for:
+  such a card holds the one card place and a renderer process until then (it used
+  to be given up after about 0.75 seconds), and then fails with a message of its
+  own. This is the only reason the helper starts without an Open: it
   starts when an HTML card is in view and the window is connected, not at
   startup (it still stops 30 seconds after its last tab closed). One picture is
   made at a time, the newest card in view first, and there are at most 16 per
   conversation. A card out of view, a measured frame, a held history, a hidden
-  or minimized window and a disconnected window start nothing. There is no retry:
-  a picture that could not be made says so until the conversation or the
-  connection changes. A pane Open always goes first: it takes the reader and its
-  tab place from a picture in the making, and the card is asked for again
-  afterwards. Isolation is that of the pane (same helper, same offline page
+  or minimized window and a disconnected window start nothing. A picture that could not be made says
+  so until the conversation or the connection changes, and is not retried by
+  itself. A pane Open always goes first and never waits for the card's page: it
+  takes the reader and its tab place from a picture in the making, the helper
+  closes the card's tab at once whatever the page is doing, the Open is sent once
+  that close is confirmed, and the card (which shows no failure for it) is asked
+  again afterwards if it is still in view. Isolation is that of the pane (same helper, same offline page
   policy); nothing of a card is interactive.
 Figures for Open and wheel input before and after the move are in
 [renderer-measurement.md](renderer-measurement.md) §11.

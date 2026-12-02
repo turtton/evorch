@@ -198,6 +198,10 @@ pub(crate) struct LoopState {
     pub(crate) last_provider_input: Option<crate::quiesce::ProviderInput>,
     pub(crate) input_selection_transition: Option<crate::restore::InputSelectionTransition>,
     pub(crate) provider_request_started: bool,
+    /// Prompt-cache input diagnosis state of this run (Agent requests only).
+    pub(crate) cache_observation: providers::cache_observation::AgentCacheObservation,
+    /// Candidate observation state saved with a context that is not committed yet.
+    pub(crate) cache_candidate: Option<providers::cache_observation::CacheObservationSnapshot>,
     pub(crate) consumed_intent_inputs: Vec<String>,
     /// Bridge inbox consumption to published execution, including unwinding.
     input_adoptions: Vec<crate::runtime::user_inbox::InputAdoption>,
@@ -240,6 +244,7 @@ pub(crate) struct LoopState {
     initial_prompt_pending: Option<String>,
     pub(crate) goal_wake_pending: bool,
     pub(crate) plan_notice: crate::conversation_plan::notice::PlanNotice,
+    pub(crate) plan_reminder: crate::conversation_plan::reminder::PlanReminderState,
     pub(crate) boundary_context_deferred: bool,
     /// Model switches prepared since the last response; bounds a switch that never settles.
     model_switches: u32,
@@ -330,6 +335,11 @@ impl LoopState {
             last_provider_input: None,
             input_selection_transition: None,
             provider_request_started: false,
+            cache_observation: providers::cache_observation::AgentCacheObservation::new(
+                task.run_id.to_string(),
+                String::new(),
+            ),
+            cache_candidate: None,
             consumed_intent_inputs: Vec::new(),
             input_adoptions: Vec::new(),
             wake_adoption: None,
@@ -369,6 +379,7 @@ impl LoopState {
             initial_prompt_pending: None,
             goal_wake_pending: false,
             plan_notice: Default::default(),
+            plan_reminder: Default::default(),
             boundary_context_deferred: false,
             model_switches: 0,
             current_activity: std::sync::Mutex::new(event_bus::RunActivity::Idle),
@@ -512,6 +523,10 @@ pub(crate) async fn run_agent(
         .as_ref()
         .map(|restored| restored.plan_notice)
         .unwrap_or_default();
+    let plan_reminder = restored
+        .as_ref()
+        .map(|restored| restored.plan_reminder.clone().restored())
+        .unwrap_or_default();
     let allowed_instructions = restored
         .as_ref()
         .map(|restored| (*restored.allowed_instructions).clone())
@@ -547,6 +562,9 @@ pub(crate) async fn run_agent(
         .as_ref()
         .map(|restored| restored.host_inputs.clone())
         .unwrap_or_default();
+    let cache_snapshot = restored
+        .as_ref()
+        .and_then(|restored| restored.cache_observation.clone());
     let context = if let Some(checkpoint) = &benchmark {
         AgentContext::from_restored(
             task.run_id,
@@ -603,6 +621,20 @@ pub(crate) async fn run_agent(
         .runtime()
         .and_then(|runtime| runtime.shared.quiesce.provider_input(state.task.run_id));
     state.provider_request_started = state.last_provider_input.is_some();
+    if let Some(runtime) = state.runtime() {
+        let handoff = runtime
+            .shared
+            .handoff_tool_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&state.task.run_id);
+        state.cache_observation = providers::cache_observation::AgentCacheObservation::restore(
+            cache_snapshot.as_ref(),
+            state.task.run_id.to_string(),
+            runtime.shared.boot_id.clone(),
+            handoff,
+        );
+    }
     if let Some(input) = &state.last_provider_input {
         state.shared.model.restore_checkpoint_provider_state(
             &state.task.run_id.to_string(),
@@ -672,6 +704,7 @@ pub(crate) async fn run_agent(
     state.allowed_instructions = allowed_instructions;
     state.project_rule_injections = project_rule_injections;
     state.plan_notice = plan_notice;
+    state.plan_reminder = plan_reminder;
     // The run's own host prompt: already in a restored context (and committed
     // there when the same run resumed), or appended by setup below.
     if let Some(prompt_id) = state.task.initial_prompt_id.clone() {
@@ -1398,6 +1431,7 @@ impl LoopState {
                 model_preference: self.channels.model_preference_rx.borrow().clone(),
                 purpose: event_bus::RequestPurpose::Agent,
                 model_system_destination: self.model_system_destination(),
+                cache_observation: None,
             };
             let preparation_model = self
                 .shared
@@ -1571,6 +1605,7 @@ impl LoopState {
                 btw: self
                     .runtime()
                     .map(|runtime| runtime.btw_publisher(self.task.run_id)),
+                cache_observation: Some(self.cache_observation.clone()),
             };
             match self.publish_budget() {
                 crate::budget_tracker::BudgetDecision::Continue => {}
@@ -1623,6 +1658,12 @@ impl LoopState {
                 compaction::diagnostics::emit_exhausted(self, &reason);
                 self.finish_error(reason);
                 return;
+            }
+            // The last of the runtime's own additions. It is never added to a request that was
+            // prepared or saved earlier, and it needs room of its own.
+            if self.append_plan_reminder(self.benchmark.is_some(), estimated, window) {
+                visible_messages = self.context.visible_messages();
+                (estimated, _) = self.estimated_context(&visible_messages);
             }
             if self.boundary_pending || self.host_inputs().unrecorded().next().is_some() {
                 self.boundary_pending = false;
@@ -1819,6 +1860,9 @@ impl LoopState {
             };
             self.boundary_context_deferred = false;
             self.plan_notice.response_received();
+            if self.plan_reminder_applies() {
+                self.plan_reminder.response_accepted();
+            }
             // A provider may omit usage (Codex does). The placeholder zero is not a
             // measurement: it must not reach the rules budget, the context baseline or
             // the cumulative budgets as "nothing used". Charge an estimate from the

@@ -105,7 +105,7 @@ pub const WAKE_FAILURE_LOG_TARGET: &str = "runtime::lane_delivery::wake_failure"
 /// is not logged (it can carry paths or saved content); the kind names the original cause.
 pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack {
     use crate::{RunRestoreFailure, RuntimeError};
-    let (nack, run, cause) = match error {
+    let (nack, run, kind) = match error {
         RuntimeError::RunRestoreFailed {
             reason: RunRestoreFailure::LaneDeliveryFenced(reason),
             ..
@@ -116,14 +116,14 @@ pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack
         } => (
             LaneDeliveryNack::ChatResumeRequired,
             run_id.as_str(),
-            Some(cause.kind()),
+            cause.kind().as_str(),
         ),
         RuntimeError::RunRestoreFailed { run_id, reason } => (
             LaneDeliveryNack::RestoreFailed,
             run_id.as_str(),
-            Some(reason.kind()),
+            reason.kind().as_str(),
         ),
-        _ => (LaneDeliveryNack::RestoreFailed, "", None),
+        _ => (LaneDeliveryNack::RestoreFailed, "", "runtime_error"),
     };
     let run: String = run
         .chars()
@@ -134,7 +134,7 @@ pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack
         target: WAKE_FAILURE_LOG_TARGET,
         run_id = %run,
         nack = ?nack,
-        reason_kind = cause.unwrap_or("runtime_error"),
+        reason_kind = kind,
         "lane delivery wake failed"
     );
     nack
@@ -1267,6 +1267,7 @@ impl AgentRuntime {
                         policy: None,
                         cursor: None,
                         limit: 1,
+                        include_closed: true,
                     })
                     .is_ok_and(|page| !page.items.is_empty())
         });
@@ -1338,6 +1339,7 @@ impl AgentRuntime {
                     policy: None,
                     cursor,
                     limit: 20,
+                    include_closed: true,
                 })?;
                 for lane in page.items {
                     self.lane_guard_signal(&lane.lane_id, signal.clone())?;

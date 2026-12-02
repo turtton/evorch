@@ -108,10 +108,10 @@ impl AgentRuntime {
         scope: &str,
         retained_root: bool,
     ) -> Result<(), RuntimeError> {
-        let root = crate::meta::parse_run_id(&record.run_id).map_err(|reason| {
+        let root = record.run_id.parse::<crate::RunId>().map_err(|error| {
             RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),
-                reason: RunRestoreFailure::CorruptContext(reason),
+                reason: RunRestoreFailure::CorruptContext(CorruptContextError::saved_run_id(error)),
             }
         })?;
         // Fence pending admission and registered runs together, in the same

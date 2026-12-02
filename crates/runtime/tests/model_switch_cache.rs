@@ -396,6 +396,27 @@ summary_idle_timeout_secs = 60
             .collect::<Vec<_>>();
         assert_eq!(usage.len(), 5);
         assert!(usage[4].1 >= usage[3].0);
+        // The diagnosis agrees with the independent wire assertions above: the request after
+        // the compaction is the one explained boundary, and the next one is ordinary.
+        let diagnoses = support::agent_diagnoses(&events);
+        assert_eq!(diagnoses.len(), 5, "{diagnoses:?}");
+        let after_compaction = diagnoses[3].as_ref().unwrap();
+        assert_eq!(
+            after_compaction.outcome,
+            event_bus::CacheInputOutcome::Expected
+        );
+        assert_eq!(
+            after_compaction.boundaries,
+            [event_bus::CacheBoundary::Compaction]
+        );
+        assert_eq!(
+            after_compaction.changed,
+            [event_bus::CacheInputComponent::History]
+        );
+        assert_eq!(
+            diagnoses[4].as_ref().unwrap().outcome,
+            event_bus::CacheInputOutcome::Stable
+        );
         assert_eq!(primary.remaining_scripts(), 0);
         return;
     }
@@ -567,6 +588,34 @@ summary_idle_timeout_secs = 60
         usage[1].1 >= usage[0].0,
         "the new prefix is reused: {usage:?}"
     );
+    // The first request to the new member is the one explained RoleChain boundary (the switch
+    // compaction and the preset or tool changes ride on it); nothing before it or after it is
+    // flagged, and the failed attempts that retried the same input repeat one verdict.
+    let diagnoses: Vec<_> = support::agent_diagnoses(&events)
+        .into_iter()
+        .map(|diagnosis| diagnosis.expect("every Agent request is diagnosed"))
+        .collect();
+    let switch = diagnoses
+        .iter()
+        .position(|d| d.outcome == event_bus::CacheInputOutcome::Expected)
+        .expect("one explained boundary");
+    assert_eq!(
+        diagnoses[switch].boundaries,
+        [event_bus::CacheBoundary::RoleChain]
+    );
+    assert!(diagnoses[switch].unexplained.is_empty());
+    assert_eq!(switch, diagnoses.len() - 2, "{diagnoses:?}");
+    assert_eq!(
+        diagnoses[0].outcome,
+        event_bus::CacheInputOutcome::Incomparable
+    );
+    for diagnosis in diagnoses[1..switch].iter().chain(&diagnoses[switch + 1..]) {
+        assert_eq!(
+            diagnosis.outcome,
+            event_bus::CacheInputOutcome::Stable,
+            "{diagnoses:?}"
+        );
+    }
     assert_eq!(primary.remaining_scripts() + small.remaining_scripts(), 0);
 }
 

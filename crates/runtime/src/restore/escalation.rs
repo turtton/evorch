@@ -40,6 +40,7 @@ pub(crate) fn persist_escalation_seed(
     };
     let descriptor = RunRestoreDescriptor {
         model_system: None,
+        cache_observation: None,
         review_basis: None,
         recovery_waits: Vec::new(),
         recovery_boundary: None,
@@ -92,6 +93,7 @@ pub(crate) fn persist_escalation_seed(
         allowed_instructions: Default::default(),
         project_rule_injections: Default::default(),
         plan_notice: Default::default(),
+        plan_reminder: Default::default(),
         loaded_skills: runtime.review_skill_refs_of(source_run_id),
     };
     let mut messages = vec![providers::Message {
@@ -141,7 +143,7 @@ pub(crate) fn persist_escalation_seed(
     let saved = store
         .handle
         .save_snapshot_bundle(&write)
-        .map_err(super::provenance::storage_error)?;
+        .map_err(storage::StorageError::from)?;
     // Materialize authentic inputs, not old review decisions or a shared Arc.
     // Keep answer/reference context and ordering, but make every row belong to
     // the target so source retention cannot remove its authority evidence.

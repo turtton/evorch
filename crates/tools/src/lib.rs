@@ -11,6 +11,7 @@
 pub mod error;
 pub mod executor;
 pub mod file_observation;
+pub mod file_scope;
 pub mod image;
 pub mod lsp;
 pub mod mcp;
@@ -18,6 +19,7 @@ pub mod network_guard;
 pub mod origin;
 pub mod output;
 mod output_context;
+mod patch_fs;
 mod path_args;
 #[cfg(test)]
 mod physical_window_tests;

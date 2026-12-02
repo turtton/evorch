@@ -226,6 +226,9 @@ pub struct LaneListRequest {
     pub cursor: Option<String>,
     /// Clamped to `1..=`[`LANE_LIST_PAGE_MAX`].
     pub limit: usize,
+    /// `false` lists only lanes with no close standing; `true` lists every managed lane.
+    /// Part of what a cursor is bound to: a continuation must repeat it.
+    pub include_closed: bool,
 }
 
 /// One entry of a `lane_list` page. Bounded: the brief is shown by its objective's
@@ -237,6 +240,12 @@ pub struct LaneListItem {
     pub policy: LanePolicy,
     pub management_revision: u64,
     pub brief_revision: u64,
+    /// The value `lane_close` takes as `expected_request_revision`; it moves on lane
+    /// input and on every new report.
+    pub request_revision: u64,
+    /// A close (by the lead, a human or a discard) stands as of this read. The lane's next
+    /// real input or report clears it.
+    pub closed: bool,
     /// The start of the objective, cut at a character boundary. A preview, not the brief.
     pub objective_preview: String,
     pub workspace: LaneWorkspaceDeclaration,

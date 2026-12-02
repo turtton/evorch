@@ -41,6 +41,7 @@ async fn additional_roles_keep_affinity_per_run() {
                         run_id: format!("{}-{run_id}", role.name()),
                         model_preference: None,
                         purpose: Default::default(),
+                        cache_observation: None,
                     },
                     role,
                     &[],

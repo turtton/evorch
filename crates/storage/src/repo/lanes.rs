@@ -20,6 +20,11 @@ use event_bus::{
 /// A lane is visible while its thread is not tombstoned.
 const LIVE: &str = "thread_id NOT IN (SELECT thread_id FROM thread_tombstones)";
 
+/// The default listing leaves out a lane whose close currently stands; `include_closed`
+/// (bound as `?4` in both first-page statements) lists every managed lane. It is part of
+/// the `WHERE`, before the order and the `LIMIT`/snapshot numbering, never applied after them.
+const OPEN_OR_ALL: &str = "(?4 OR current_close_id IS NULL)";
+
 const COLUMNS: &str = "lane_id, thread_id, origin_thread_id, origin_run_id, creation_key, scope, \
     lead_thread_id, policy, management_revision, brief_json, brief_revision, start_seed, \
     root_run_id, generation, latest_report_seq, created_at_ns, updated_at_ns, last_activity_at_ns, start_blocked_reason, detached_since_management_revision";
@@ -1065,7 +1070,16 @@ fn preview(objective: &str) -> String {
     preview
 }
 
-fn item(conn: &Connection, lane: LaneRecord) -> Result<LaneListItem, StorageError> {
+/// One row of a listing: its position, the lane, its `request_revision` and whether a
+/// close currently stands (`current_close_id IS NOT NULL`, read together with the row).
+type ListRow = (i64, LaneRecord, u64, bool);
+
+fn item(
+    conn: &Connection,
+    lane: LaneRecord,
+    request_revision: u64,
+    closed: bool,
+) -> Result<LaneListItem, StorageError> {
     let latest_report = latest_report(conn, &lane)?;
     Ok(LaneListItem {
         objective_preview: preview(&lane.brief.objective),
@@ -1075,6 +1089,8 @@ fn item(conn: &Connection, lane: LaneRecord) -> Result<LaneListItem, StorageErro
         policy: lane.policy,
         management_revision: lane.management_revision,
         brief_revision: lane.brief_revision,
+        request_revision,
+        closed,
         root_run_id: lane.root_run_id,
         generation: lane.generation,
         created_at_ns: lane.created_at_ns,
@@ -1083,9 +1099,16 @@ fn item(conn: &Connection, lane: LaneRecord) -> Result<LaneListItem, StorageErro
     })
 }
 
+/// What a cursor is bound to: the lead, the policy filter and the effective
+/// `include_closed` (an omitted flag and `false` are the same listing).
 fn filter_hash(request: &LaneListRequest) -> String {
     let policy = request.policy.map_or("", LanePolicy::as_str);
-    hash_hex(&["lane_list_v1", &request.lead_thread_id, policy])[..16].to_owned()
+    let closed = if request.include_closed {
+        "include_closed"
+    } else {
+        "open_only"
+    };
+    hash_hex(&["lane_list_v2", &request.lead_thread_id, policy, closed])[..16].to_owned()
 }
 
 fn encode_cursor(snapshot_id: i64, position: i64, filter: &str) -> String {
@@ -1118,7 +1141,7 @@ fn worst_cursor() -> String {
     encode_cursor(i64::MAX, i64::MAX, &"f".repeat(16))
 }
 
-/// Takes entries from `rows` (position, lane) while the entry count and the serialized
+/// Takes entries from `rows` while the entry count and the serialized
 /// size of the whole page (items, the cursor it may carry and its fixed fields) stay
 /// inside the limits. Returns the items and the position of the first entry left out.
 ///
@@ -1126,21 +1149,27 @@ fn worst_cursor() -> String {
 /// A single entry that cannot fit a page by itself is an error, never returned
 /// anyway: write-side limits keep an entry far below the budget, so this means a
 /// stored lane that breaks them.
+///
+/// Without `include_closed`, an entry that this page returns (not the one read ahead for
+/// `limit + 1`, nor one that moves to the next page for size) and whose close stands now
+/// makes the page `LaneCursor(Stale)`: the listing's membership was frozen while the lane
+/// was open, and it must be neither returned as open nor skipped silently.
 fn fill_page(
     conn: &Connection,
-    rows: Vec<(i64, LaneRecord)>,
+    rows: Vec<ListRow>,
     limit: usize,
     snapshot_revision: u64,
+    include_closed: bool,
 ) -> Result<(Vec<LaneListItem>, Option<i64>), StorageError> {
     let worst = worst_cursor();
     let mut items: Vec<LaneListItem> = Vec::new();
     let mut next = None;
-    for (position, lane) in rows {
+    for (position, lane, request_revision, closed) in rows {
         if items.len() >= limit {
             next = Some(position);
             break;
         }
-        let entry = item(conn, lane)?;
+        let entry = item(conn, lane, request_revision, closed)?;
         let mut candidate = items.clone();
         candidate.push(entry);
         let page = LaneListPage {
@@ -1164,6 +1193,9 @@ fn fill_page(
             }
             next = Some(position);
             break;
+        }
+        if closed && !include_closed {
+            return Err(StorageError::LaneCursor(LaneCursorError::Stale));
         }
         items = page.items;
     }
@@ -1208,6 +1240,10 @@ pub(crate) fn list(
                 COLUMNS
                     .split(", ")
                     .map(|column| format!("l.{column}"))
+                    .chain([
+                        "l.request_revision".to_owned(),
+                        "l.current_close_id IS NOT NULL".to_owned(),
+                    ])
                     .collect::<Vec<_>>()
                     .join(", ")
             ))?;
@@ -1217,7 +1253,9 @@ pub(crate) fn list(
                     |row| {
                         let position: i64 = row.get(0)?;
                         let lane = record_at(row, 1)?;
-                        Ok((position, lane))
+                        let request_revision = row.get(1 + COLUMNS.split(", ").count())?;
+                        let closed = row.get(2 + COLUMNS.split(", ").count())?;
+                        Ok((position, lane, request_revision, closed))
                     },
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1228,6 +1266,7 @@ pub(crate) fn list(
                 limit,
                 u64::try_from(as_of)
                     .map_err(|_| StorageError::OutOfRange("lane ledger revision"))?,
+                request.include_closed,
             )?;
             LaneListPage {
                 items,
@@ -1253,19 +1292,41 @@ fn first_page(
 ) -> Result<LaneListPage, StorageError> {
     let as_of = ledger_revision(tx)?;
     let mut statement = tx.prepare(&format!(
-        "SELECT {COLUMNS} FROM lanes WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) \
-         AND {LIVE} ORDER BY last_activity_at_ns DESC, lane_id LIMIT ?3"
+        "SELECT {COLUMNS}, request_revision, current_close_id IS NOT NULL FROM lanes \
+         WHERE lead_thread_id = ?1 AND (?2 IS NULL OR policy = ?2) AND {LIVE} AND {OPEN_OR_ALL} \
+         ORDER BY last_activity_at_ns DESC, lane_id LIMIT ?3"
     ))?;
     let lanes = statement
-        .query_map(params![request.lead_thread_id, policy, fetch], from_row)?
+        .query_map(
+            params![
+                request.lead_thread_id,
+                policy,
+                fetch,
+                request.include_closed
+            ],
+            |row| {
+                Ok((
+                    from_row(row)?,
+                    row.get::<_, u64>(COLUMNS.split(", ").count())?,
+                    row.get::<_, bool>(COLUMNS.split(", ").count() + 1)?,
+                ))
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let positioned = lanes
         .into_iter()
         .enumerate()
-        .map(|(index, lane)| (i64::try_from(index).unwrap_or(i64::MAX), lane))
+        .map(|(index, (lane, request_revision, closed))| {
+            (
+                i64::try_from(index).unwrap_or(i64::MAX),
+                lane,
+                request_revision,
+                closed,
+            )
+        })
         .collect();
-    let (items, next) = fill_page(tx, positioned, limit, as_of)?;
+    let (items, next) = fill_page(tx, positioned, limit, as_of, request.include_closed)?;
     let Some(next) = next else {
         return Ok(LaneListPage {
             items,
@@ -1289,9 +1350,15 @@ fn first_page(
         &format!(
             "INSERT INTO lane_list_snapshot_rows (snapshot_id, position, lane_id) \
              SELECT ?1, row_number() OVER (ORDER BY last_activity_at_ns DESC, lane_id) - 1, lane_id \
-             FROM lanes WHERE lead_thread_id = ?2 AND (?3 IS NULL OR policy = ?3) AND {LIVE}"
+             FROM lanes WHERE lead_thread_id = ?2 AND (?3 IS NULL OR policy = ?3) AND {LIVE} \
+             AND {OPEN_OR_ALL}"
         ),
-        params![snapshot_id, request.lead_thread_id, policy],
+        params![
+            snapshot_id,
+            request.lead_thread_id,
+            policy,
+            request.include_closed
+        ],
     )?;
     evict_snapshots(tx, &request.lead_thread_id)?;
     Ok(LaneListPage {
@@ -1369,8 +1436,8 @@ mod tests {
     #[test]
     fn a_single_entry_larger_than_a_page_is_an_error_never_returned_anyway() {
         let conn = crate::Database::open_in_memory().unwrap();
-        let rows = vec![(0, record(1, LANE_LIST_PAGE_MAX_BYTES + 1))];
-        let error = fill_page(&conn.conn, rows, 20, 1).unwrap_err();
+        let rows = vec![(0, record(1, LANE_LIST_PAGE_MAX_BYTES + 1), 0, false)];
+        let error = fill_page(&conn.conn, rows, 20, 1, false).unwrap_err();
         assert!(matches!(
             error,
             StorageError::LaneInvalid(ref e) if e.field == "lane_list_item"
@@ -1382,8 +1449,10 @@ mod tests {
         let conn = crate::Database::open_in_memory().unwrap();
         // Three entries of about 6 KiB each: two fit under 16 KiB with the page's own
         // structure and cursor, the third does not.
-        let rows = (0..3).map(|n| (i64::from(n), record(n, 6_000))).collect();
-        let (items, next) = fill_page(&conn.conn, rows, 20, 1).unwrap();
+        let rows = (0..3)
+            .map(|n| (i64::from(n), record(n, 6_000), 0, false))
+            .collect();
+        let (items, next) = fill_page(&conn.conn, rows, 20, 1, false).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(next, Some(2));
         let page = LaneListPage {
@@ -1393,5 +1462,35 @@ mod tests {
             snapshot_revision: 1,
         };
         assert!(serde_json::to_vec(&page).unwrap().len() <= LANE_LIST_PAGE_MAX_BYTES);
+    }
+
+    /// Only an entry the page returns can invalidate it: the entry read ahead for
+    /// `limit + 1`, or one the 16 KiB budget pushes to the next page, is judged when the
+    /// page that returns it is read.
+    #[test]
+    fn a_closed_entry_stales_a_default_page_only_when_that_page_would_return_it() {
+        let conn = crate::Database::open_in_memory().unwrap();
+        let rows = |closed_at: u32, notes: usize, count: u32| -> Vec<ListRow> {
+            (0..count)
+                .map(|n| (i64::from(n), record(n, notes), 0, n == closed_at))
+                .collect()
+        };
+        let stale =
+            |error: StorageError| matches!(error, StorageError::LaneCursor(LaneCursorError::Stale));
+        // Returned: the page is stale in the default listing, whole in the full one.
+        let error = fill_page(&conn.conn, rows(1, 10, 3), 2, 1, false).unwrap_err();
+        assert!(stale(error));
+        let (items, next) = fill_page(&conn.conn, rows(1, 10, 3), 2, 1, true).unwrap();
+        assert_eq!((items.len(), next), (2, Some(2)));
+        assert_eq!(
+            items.iter().map(|item| item.closed).collect::<Vec<_>>(),
+            [false, true]
+        );
+        // (a) the `limit + 1` read-ahead entry: this page succeeds and points at it.
+        let (items, next) = fill_page(&conn.conn, rows(2, 10, 3), 2, 1, false).unwrap();
+        assert_eq!((items.len(), next), (2, Some(2)));
+        // (b) a closed entry that the byte budget moves to the next page: same.
+        let (items, next) = fill_page(&conn.conn, rows(2, 6_000, 3), 20, 1, false).unwrap();
+        assert_eq!((items.len(), next), (2, Some(2)));
     }
 }

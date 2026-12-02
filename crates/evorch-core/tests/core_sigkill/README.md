@@ -20,7 +20,7 @@ DirectSandbox is only T.
 |---|---|---|---|---|
 | L01 | shell | P* | Conversation CreateExecution → agent shell (pipe) | ShellJob; yes |
 | L02 | shell_pty | P* | Same tool, interactive PTY | ShellJob; yes |
-| L03 | grep | P* | agent grep → external rg | Other; yes |
+| L03 | (removed) | - | agent grep searches in-process through file descriptors and starts no child (#1257); no cell | - |
 | L04 | git_diff | P* | agent git_diff → external git diff | Other; yes |
 | L05 | comment_checker | P* | agent write → post-edit checker | SandboxSession; yes |
 | L06 | lsp_t | T | real LspDiagnostics explicitly registered | SandboxSession; yes |

@@ -6,6 +6,7 @@ fn observation(purpose: RequestPurpose) -> ObservationContext {
         run_id: "run".into(),
         purpose,
         turn: None,
+        cache_observation: None,
     }
 }
 

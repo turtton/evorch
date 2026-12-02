@@ -289,7 +289,7 @@ impl AgentRuntime {
             let bundle = store
                 .with_database(|db| {
                     db.snapshot_bundle(&member.run_id)
-                        .map_err(crate::restore::provenance::storage_error)
+                        .map_err(storage::StorageError::from)
                 })
                 .map_err(error)?;
             if let Some(receipt) = &member.snapshot {

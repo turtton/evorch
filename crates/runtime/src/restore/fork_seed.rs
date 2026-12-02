@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use storage::RunContextRecord;
 
 use super::{RestoredState, RunRestoreDescriptor, conversation_end};
+use crate::CorruptContextError;
 
 /// Completed-turn boundary of another chat run, used only while the forked
 /// conversation has no saved context of its own.
@@ -20,16 +21,16 @@ impl RestoredState {
         record: &RunContextRecord,
         context_len: u64,
     ) -> Result<Self, crate::RuntimeError> {
-        let corrupt = |reason: String| crate::RuntimeError::RunRestoreFailed {
+        let corrupt = |cause: CorruptContextError| crate::RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
-            reason: crate::RunRestoreFailure::CorruptContext(reason),
+            reason: crate::RunRestoreFailure::CorruptContext(cause),
         };
         let unsupported = |reason: String| crate::RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
             reason: crate::RunRestoreFailure::UnsupportedConfig(reason),
         };
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-            .map_err(|error| corrupt(error.to_string()))?;
+            .map_err(|error| corrupt(CorruptContextError::descriptor_json(error)))?;
         if record.parent_run_id.is_some()
             || descriptor.parent_run_id.is_some()
             || descriptor.renewable_team.is_some()
@@ -52,29 +53,29 @@ impl RestoredState {
             ));
         }
         let messages: Vec<providers::Message> = serde_json::from_str(&record.messages_json)
-            .map_err(|error| corrupt(error.to_string()))?;
+            .map_err(|error| corrupt(CorruptContextError::messages_json(error)))?;
         let end = usize::try_from(context_len)
             .ok()
             .filter(|len| *len > 0)
             .and_then(|len| conversation_end(&messages, len))
-            .ok_or_else(|| corrupt("fork seed boundary is outside the saved history".into()))?;
+            .ok_or_else(|| corrupt(CorruptContextError::fork_boundary_outside()))?;
         let ends_turn = messages[end - 1].role == providers::Role::Assistant
             && !messages[end - 1]
                 .content
                 .iter()
                 .any(|block| matches!(block, providers::ContentBlock::ToolUse { .. }));
         if !ends_turn {
-            return Err(corrupt("fork seed boundary does not end a turn".into()));
+            return Err(corrupt(CorruptContextError::fork_boundary_not_turn_end()));
         }
         let checkpoints: Vec<crate::CompactionCheckpoint> =
             serde_json::from_str(&record.checkpoints_json)
-                .map_err(|error| corrupt(error.to_string()))?;
+                .map_err(|error| corrupt(CorruptContextError::checkpoints_json(error)))?;
         descriptor
             .responses_replay
             .clone()
             .unwrap_or_default()
             .validate(&messages, &checkpoints)
-            .map_err(corrupt)?;
+            .map_err(|reason| corrupt(CorruptContextError::responses_replay(reason)))?;
         descriptor.responses_replay = Some(crate::ResponsesReplayState::reset(end));
         // Interrupted calls belong to a batch after the boundary.
         descriptor.thread_id = None;
@@ -84,17 +85,17 @@ impl RestoredState {
             descriptor.turn = None;
         }
         let mut truncated = record.clone();
-        truncated.messages_json =
-            serde_json::to_string(&messages[..end]).map_err(|error| corrupt(error.to_string()))?;
+        truncated.messages_json = serde_json::to_string(&messages[..end])
+            .map_err(|error| corrupt(CorruptContextError::messages_encode(error)))?;
         truncated.checkpoints_json = serde_json::to_string(
             &checkpoints
                 .into_iter()
                 .filter(|checkpoint| checkpoint.range.1 <= end)
                 .collect::<Vec<_>>(),
         )
-        .map_err(|error| corrupt(error.to_string()))?;
-        truncated.config_json =
-            serde_json::to_string(&descriptor).map_err(|error| corrupt(error.to_string()))?;
+        .map_err(|error| corrupt(CorruptContextError::checkpoints_encode(error)))?;
+        truncated.config_json = serde_json::to_string(&descriptor)
+            .map_err(|error| corrupt(CorruptContextError::descriptor_encode(error)))?;
         // Updates appended after the boundary were cut off with it.
         let mut restored = Self::from_record(&truncated)?;
         if let Some(system) = &mut restored.model_system {
@@ -102,11 +103,14 @@ impl RestoredState {
         }
         // A fork runs under a new run ID: its first snapshot is revision 1.
         restored.snapshot_revision = super::revision::SnapshotRevision::fresh();
+        restored.cache_observation = None;
         restored.allowed_directories.rewrite_pending = true;
         restored.allowed_instructions.forget_history();
         restored.project_rule_injections.forget_history();
         // The seed keeps old history that may hold retired todo lists.
         restored.plan_notice = crate::conversation_plan::notice::PlanNotice::Pending;
+        // A fork has a new plan: nothing of the source's count or starts is its own.
+        restored.plan_reminder = Default::default();
         Ok(restored)
     }
 }

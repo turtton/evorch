@@ -13,11 +13,14 @@ mod code_symbols;
 mod cold_chat;
 mod evaluator_start_description;
 mod investigator_catalog;
+mod lane_list_closed_schema;
 mod lane_open_plan_link;
+mod lane_revision_description;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_description;
 mod plan_link_tools;
+mod plan_reminder_due;
 mod plan_review_verdict_schema;
 mod plan_schema;
 mod question_listing_schema;
@@ -51,6 +54,9 @@ enum SchemaCase {
     QuestionListingUnchanged,
     LaneSend,
     LaneSendUnchanged,
+    LaneRevisions,
+    LaneRevisionsUnchanged,
+    LaneListClosed,
     Categories,
     CategoriesUnchanged,
     ApplyPatchDescription,
@@ -58,6 +64,9 @@ enum SchemaCase {
     ShellPoll,
     ShellWake,
     PlanDescription,
+    /// The plan-description boundary of a root whose plan reminder is already due when it
+    /// is restored.
+    PlanReminderDue,
     PlanLink,
     CodeSymbols,
     CodeSymbolsUnchanged,
@@ -331,6 +340,8 @@ async fn recover_case(
     let question_listing = matches!(schema_case, SchemaCase::QuestionListing);
     let ask_user = matches!(schema_case, SchemaCase::AskUser);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
+    let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
+    let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
         schema_case,
@@ -346,8 +357,12 @@ async fn recover_case(
     let shell_poll = shell_wake || matches!(schema_case, SchemaCase::ShellPoll);
     let plan_link = matches!(schema_case, SchemaCase::PlanLink);
     let lane_open_link = matches!(schema_case, SchemaCase::LaneOpenPlanLink);
-    let plan_description =
-        matches!(schema_case, SchemaCase::PlanDescription) || plan_link || lane_open_link;
+    let plan_description = matches!(
+        schema_case,
+        SchemaCase::PlanDescription | SchemaCase::PlanReminderDue
+    ) || plan_link
+        || lane_open_link;
+    let reminder_due = matches!(schema_case, SchemaCase::PlanReminderDue);
     // Both plan scenarios need a conversation root with its trusted thread binding.
     let plan_conversation = plan_schema || plan_description;
     let schema_change = child_completion
@@ -362,6 +377,8 @@ async fn recover_case(
         || question_listing
         || ask_user
         || lane_send
+        || lane_revisions
+        || lane_list_closed
         || categories
         || code_symbols
         || apply_patch_description_change
@@ -372,6 +389,7 @@ async fn recover_case(
         || matches!(
             schema_case,
             SchemaCase::LaneSendUnchanged
+                | SchemaCase::LaneRevisionsUnchanged
                 | SchemaCase::CategoriesUnchanged
                 | SchemaCase::ReviewOfUnchanged
                 | SchemaCase::PlanReviewVerdictUnchanged
@@ -401,6 +419,11 @@ async fn recover_case(
     if plan_description {
         script.insert(0, plan_description::sent_call());
     }
+    if reminder_due {
+        // 26 responses before the restart, 24 of them after the plan was made: due at the
+        // first request of the successor, which must not carry it.
+        script.splice(1..1, plan_reminder_due::predecessor_responses());
+    }
     // Retain all original turns, then read the same path on the successor and
     // check reuse on one more turn after that read.
     script.extend([
@@ -422,6 +445,12 @@ async fn recover_case(
     }
     if lane_send {
         script.insert(0, lane_send_schema::legacy_call());
+    }
+    if lane_revisions {
+        script.insert(0, lane_revision_description::legacy_call());
+    }
+    if lane_list_closed {
+        script.insert(0, lane_list_closed_schema::legacy_call());
     }
     if categories {
         script.insert(0, category_schema::legacy_call());
@@ -495,6 +524,8 @@ async fn recover_case(
             question_listing,
             ask_user,
             lane_send,
+            lane_revisions,
+            lane_list_closed,
             categories,
             wait_liveness,
             wait_union,
@@ -703,7 +734,9 @@ async fn recover_case(
         .collect::<Vec<_>>();
     assert_eq!(
         before.len(),
-        if schema_change || apply_patch_description {
+        if reminder_due {
+            plan_reminder_due::PREDECESSOR_REQUESTS
+        } else if schema_change || apply_patch_description {
             3
         } else if tools_case {
             2
@@ -742,6 +775,7 @@ async fn recover_case(
         .unwrap();
     restarted.adopt_restart_handoff(proof).unwrap();
     let mut expected_wire_tools = original["tools"].clone();
+    let mut tools_boundary_applied = false;
     if tools_case {
         let tx = fixture_db
             .restart_transaction("routed-wire")
@@ -788,6 +822,7 @@ async fn recover_case(
             return;
         }
         let evidence = comparison.unwrap();
+        tools_boundary_applied = evidence.boundary;
         assert_eq!(evidence.boundary, changed_tool || schema_change);
         if wait_schema
             || wait_liveness
@@ -797,6 +832,8 @@ async fn recover_case(
             || question_listing
             || ask_user
             || lane_send
+            || lane_revisions
+            || lane_list_closed
             || categories
             || review_of
             || plan_review_verdict
@@ -876,6 +913,8 @@ async fn recover_case(
                 || question_listing
                 || ask_user
                 || lane_send
+                || lane_revisions
+                || lane_list_closed
                 || categories
                 || shell_poll
                 || plan_description
@@ -1091,6 +1130,33 @@ async fn recover_case(
         assert_append_only(h.wire.protocol(), &pair[0], &pair[1]).unwrap();
         assert_eq!(pair[1]["prompt_cache_key"], original["prompt_cache_key"]);
     }
+    let diagnoses = support::agent_diagnoses(&all_events);
+    support::assert_no_unexpected_input(&all_events);
+    assert_eq!(
+        diagnoses.len(),
+        requests.len() + usize::from(retry_boundary),
+        "every Agent request carries a diagnosis"
+    );
+    for (index, diagnosis) in diagnoses.iter().enumerate().skip(after_index) {
+        let diagnosis = diagnosis.as_ref().expect("diagnosed");
+        let tools_boundary = index == after_index && tools_boundary_applied;
+        assert_eq!(
+            diagnosis.outcome,
+            if tools_boundary {
+                event_bus::CacheInputOutcome::Expected
+            } else {
+                event_bus::CacheInputOutcome::Stable
+            },
+            "request {index}: {diagnosis:?}"
+        );
+        if tools_boundary {
+            assert_eq!(
+                diagnosis.boundaries,
+                [event_bus::CacheBoundary::HandoffTools]
+            );
+            assert_eq!(diagnosis.changed, [event_bus::CacheInputComponent::Tools]);
+        }
+    }
     assert!(
         requests.last().unwrap()[history_key]
             .to_string()
@@ -1112,6 +1178,15 @@ async fn recover_case(
                 .iter()
                 .any(|m| m["role"] == "tool" || m["type"] == "function_call_output")
         );
+    }
+    if matches!(schema_case, SchemaCase::LaneRevisionsUnchanged) {
+        for request in &requests {
+            let tools = request["tools"].to_string();
+            assert!(
+                tools.contains("\"lane_list\"") && tools.contains("\"lane_close\""),
+                "the unchanged control must carry lane_list and lane_close"
+            );
+        }
     }
     if matches!(schema_case, SchemaCase::LaneSendUnchanged) {
         for request in &requests {
@@ -1251,6 +1326,34 @@ async fn recover_case(
                 .unwrap(),
         );
     }
+    if lane_list_closed {
+        lane_list_closed_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if lane_revisions {
+        lane_revision_description::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
     if lane_send {
         lane_send_schema::assert_transition(
             h.wire,
@@ -1366,6 +1469,9 @@ async fn recover_case(
                 .lock()
                 .unwrap(),
         );
+    }
+    if reminder_due {
+        plan_reminder_due::assert_due_after_the_boundary(h.wire, &requests, after_index);
     }
     if apply_patch_description {
         if apply_patch_description_change {

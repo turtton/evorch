@@ -116,6 +116,7 @@ async fn missing_worker_route_composes_but_complete_fails_before_any_http_reques
                 category: category.map(str::to_owned),
                 model_preference: None,
                 purpose: Default::default(),
+                cache_observation: None,
             };
             let error = model
                 .complete(&invocation, Role::Worker, &[], &[])
@@ -153,6 +154,7 @@ async fn admission_reports_the_missing_logical_route_and_invocation_context() {
                     category: category.map(str::to_owned),
                     model_preference: None,
                     purpose: Default::default(),
+                    cache_observation: None,
                 },
                 Role::Worker,
             )
@@ -202,6 +204,7 @@ async fn unavailable_candidate_reports_existing_route_before_any_http_request() 
                     category: category.map(str::to_owned),
                     model_preference: None,
                     purpose: Default::default(),
+                    cache_observation: None,
                 },
                 Role::Worker,
                 &[],
@@ -267,6 +270,7 @@ async fn explicit_model_preference_remains_authoritative_without_routes() {
                     speed: Default::default(),
                 }),
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],

@@ -22,6 +22,13 @@ pub(super) struct PromptCache {
 }
 
 impl PromptCache {
+    /// Drops every entry, returning how many there were.
+    pub(super) fn evict(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
+    }
+
     /// Looks up the longest reusable prefix, then retains the current input.
     pub(super) fn observe(&mut self, request: &Value) -> (u64, u64) {
         let model = request.get("model").cloned();

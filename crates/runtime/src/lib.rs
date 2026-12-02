@@ -52,6 +52,7 @@ pub use runtime::{
     ActivatedReservation, ActivationFailure, ActivationReservation, ActivationReservationProblem,
     AutomaticActivationReservation, ManualActivationReservation,
 };
+mod cache_boot;
 mod conversation_plan;
 pub mod mailbox;
 pub mod mcp;
@@ -114,7 +115,9 @@ pub use entry_routing::{
     COORDINATION_KEYWORDS, DIRECT_KEYWORDS, EntryRouter, LocalVerdict, RoutingDecision,
     UncertainReason, classify_local,
 };
-pub use error::{RunRestoreFailure, RuntimeError};
+pub use error::{
+    CorruptContextError, CorruptContextKind, RunRestoreFailure, RunRestoreFailureKind, RuntimeError,
+};
 pub use escalation::{EscalationMemo, EscalationSettings};
 pub use event_bus::{AgentRunPhase, RoutingSource};
 pub use restore::ChatForkSeed;
@@ -139,7 +142,7 @@ pub use run::{
     AgentInspection, AgentSummary, ParseRunIdError, PromptOrigin, ReviewBasis, RunConfig,
     RunContextUsage, RunId, RunPurpose, WaitingObservation, WorkspaceInspection,
 };
-pub use run_store::RunStore;
+pub use run_store::{RunStore, RunStoreOpenError};
 pub use runtime::{
     AgentRuntime, AnswerOutcome, AnswerQuestionError, ChatResumeObservation,
     ColdComponentRejection, ColdRestartAdoptionError, ColdRestartBoot, CurrentRecoveryAuthority,

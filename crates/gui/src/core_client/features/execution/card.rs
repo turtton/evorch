@@ -5,8 +5,8 @@ use crate::core_client::cache::Cache;
 use crate::core_client::features::diagnostics::{
     WallSample, cost_hint, cost_text,
     metrics::{
-        RATE_HINT, RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_text, context_metric,
-        generation_rate_text, rate_text, ttft_text, wall_text,
+        RATE_HINT, RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
+        context_metric, generation_rate_text, rate_text, ttft_text, wall_text,
     },
 };
 use crate::panes::phase_glyph::Glyph;
@@ -21,7 +21,7 @@ use crate::theme::widgets::{ghost, metric_detailed};
 use workbench_protocol::{
     namespaces::{
         diagnostics::RunUsage,
-        execution::{RunDetail, RunLifecycle, RunSource},
+        execution::{CacheMissNoticeView, RunDetail, RunLifecycle, RunSource},
     },
     views::{QuestionTarget, RunContextUsage, RunRole},
 };
@@ -35,13 +35,24 @@ pub(super) enum CardAction {
     Stop,
 }
 
-fn metrics(
-    ui: &mut egui::Ui,
-    usage: Option<&RunUsage>,
-    wall: Option<WallSample>,
-    now: Instant,
-    context: Option<RunContextUsage>,
-) {
+/// What a run card shows besides the run itself.
+#[derive(Clone, Copy)]
+pub(super) struct CardMetrics<'a> {
+    pub usage: Option<&'a RunUsage>,
+    pub wall: Option<WallSample>,
+    pub now: Instant,
+    pub context: Option<RunContextUsage>,
+    pub notice: Option<&'a CacheMissNoticeView>,
+}
+
+fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
+    let CardMetrics {
+        usage,
+        wall,
+        now,
+        context,
+        notice,
+    } = shown;
     let total = usage.map(|usage| &usage.total);
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
     let average = usage.map_or_else(Default::default, |usage| usage.average);
@@ -52,6 +63,10 @@ fn metrics(
         };
         show(ui, &cost_text(total), &cost_hint("Run cost", total));
         show(ui, &cache_text(&latest), &cache_hint(total));
+        if let Some(notice) = notice {
+            let (label, hint) = cache_notice(notice);
+            metric_detailed(ui, &label, &hint, true);
+        }
         show(
             ui,
             &generation_rate_text(average.tokens_per_second_x10),
@@ -77,11 +92,9 @@ pub(super) fn run_card(
     ui: &mut egui::Ui,
     run: &RunDetail,
     shown: Shown,
-    usage: Option<&RunUsage>,
-    wall: Option<WallSample>,
-    now: Instant,
-    context: Option<RunContextUsage>,
+    card_metrics: CardMetrics<'_>,
 ) -> (Option<CardAction>, bool) {
+    let wall = card_metrics.wall;
     let id = run.summary.id.as_str();
     let drillable = run.child_count > 0;
     let status = format!(
@@ -108,7 +121,7 @@ pub(super) fn run_card(
     let row = ui.scope(|ui| {
         card(ui, id, |ui| {
             let mut action = run_card_header(ui, &header).then_some(CardAction::Drill);
-            metrics(ui, usage, wall, now, context);
+            metrics(ui, card_metrics);
             ui.horizontal_wrapped(|ui| {
                 if open_pane_button(ui) {
                     action = Some(CardAction::Open);
@@ -282,7 +295,16 @@ mod tests {
             .with_size(egui::vec2(230.0, 220.0))
             .build_ui(|ui| {
                 ui.style_mut().interaction.tooltip_delay = 0.0;
-                metrics(ui, Some(&usage), None, Instant::now(), Some(context));
+                metrics(
+                    ui,
+                    CardMetrics {
+                        usage: Some(&usage),
+                        wall: None,
+                        now: Instant::now(),
+                        context: Some(context),
+                        notice: None,
+                    },
+                );
             });
         harness.run();
         harness.get_by_label("cache 75.0%");
@@ -297,6 +319,47 @@ mod tests {
         harness.get_by_label("cache 75.0%").hover();
         harness.run();
         harness.get_by_label_contains("Cumulative cached / all input tokens: 30 / 100");
+    }
+
+    // Given: a run whose latest request changed an input nothing explains
+    // Then: a small mark sits beside the cache rate and names the components; a run without a
+    //       notice shows none
+    #[test]
+    fn a_cache_notice_sits_beside_the_cache_rate_only_when_there_is_one() {
+        use workbench_protocol::namespaces::execution::{
+            CacheMissComponentView, CacheMissNoticeView, CacheMissReasonView,
+        };
+        let notice = CacheMissNoticeView {
+            request_id: "req-1".into(),
+            reason: CacheMissReasonView::UnexplainedInputChange,
+            components: vec![CacheMissComponentView::Tools],
+        };
+        for shown in [false, true] {
+            let notice = shown.then_some(&notice);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(330.0, 220.0))
+                .build_ui(|ui| {
+                    ui.style_mut().interaction.tooltip_delay = 0.0;
+                    metrics(
+                        ui,
+                        CardMetrics {
+                            usage: None,
+                            wall: None,
+                            now: Instant::now(),
+                            context: None,
+                            notice,
+                        },
+                    );
+                });
+            harness.run();
+            harness.get_by_label("cache —");
+            assert_eq!(harness.query_by_label("cache changed").is_some(), shown);
+            if shown {
+                harness.get_by_label("cache changed").hover();
+                harness.run();
+                harness.get_by_label_contains("changed its tools");
+            }
+        }
     }
 
     #[test]
@@ -325,7 +388,16 @@ mod tests {
                 .with_size(egui::vec2(230.0, 220.0))
                 .build_ui(|ui| {
                     ui.style_mut().interaction.tooltip_delay = 0.0;
-                    metrics(ui, Some(&usage), None, Instant::now(), None);
+                    metrics(
+                        ui,
+                        CardMetrics {
+                            usage: Some(&usage),
+                            wall: None,
+                            now: Instant::now(),
+                            context: None,
+                            notice: None,
+                        },
+                    );
                 });
             harness.run();
             harness.get_by_label("TTFT 1.2s").hover();

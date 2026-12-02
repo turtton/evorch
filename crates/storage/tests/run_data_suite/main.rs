@@ -23,6 +23,7 @@ mod run_context_redaction;
 mod run_contexts;
 mod run_ledger;
 mod run_messages;
+mod snapshot_error_conversion;
 mod stopped;
 mod task_progress_retention;
 mod task_queue;

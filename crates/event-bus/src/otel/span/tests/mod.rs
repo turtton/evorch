@@ -92,6 +92,7 @@ fn request_started_custom(
             run_id: Some(run_id.to_owned()),
             reasoning_effort: None,
             purpose: None,
+            cache_input: None,
         },
         seconds,
     )

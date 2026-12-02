@@ -241,22 +241,6 @@ pub(crate) fn atomic_write<T, E: From<rusqlite::Error> + From<StorageError>>(
     result
 }
 
-pub(crate) fn into_storage_error(error: SnapshotApiError) -> StorageError {
-    match error {
-        SnapshotApiError::Storage(error) => error,
-        SnapshotApiError::RevisionConflict => StorageError::StaleMutation,
-        SnapshotApiError::InvalidSnapshot => {
-            StorageError::Serialization("run context snapshot is not valid JSON".into())
-        }
-        SnapshotApiError::InvalidProvenance(error) => {
-            StorageError::Serialization(format!("invalid snapshot provenance: {error}"))
-        }
-        SnapshotApiError::CommitDeclined => {
-            StorageError::Serialization("snapshot commit was declined".into())
-        }
-    }
-}
-
 fn serde_name(value: &impl Serialize) -> Result<String, StorageError> {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(name)) => Ok(name),

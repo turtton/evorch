@@ -181,6 +181,28 @@ summarizer = "model"
     );
     assert!(events.iter().all(|event| !matches!(&event.kind,
         EventKind::Diagnostic(diagnostic) if diagnostic.code == "CacheRegression")));
+    // The profile and model are unchanged: the rebuilt tool set is a ModelSwitch preparation
+    // without a role-chain member change, a fixed-reason silent Incomparable, never RoleChain.
+    let diagnoses: Vec<_> = crate::support::agent_diagnoses(&events)
+        .into_iter()
+        .map(|diagnosis| diagnosis.expect("every Agent request is diagnosed"))
+        .collect();
+    let reconfigured = &diagnoses[diagnoses.len() - 2];
+    assert_eq!(
+        reconfigured.outcome,
+        event_bus::CacheInputOutcome::Incomparable
+    );
+    assert_eq!(
+        reconfigured.incomparable,
+        [event_bus::CacheIncomparableReason::ModelSwitchWithoutMemberChange]
+    );
+    assert!(reconfigured.boundaries.is_empty());
+    assert!(reconfigured.notice().is_none());
+    assert_eq!(
+        diagnoses[diagnoses.len() - 1].outcome,
+        event_bus::CacheInputOutcome::Stable
+    );
+    crate::support::assert_no_unexpected_input(&events);
     let requests: Vec<Value> = mock
         .recorded_requests()
         .into_iter()

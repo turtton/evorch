@@ -4,6 +4,9 @@ use event_bus::AgentRunPhase;
 
 use crate::RunId;
 
+mod corrupt_context;
+pub use corrupt_context::{CorruptContextError, CorruptContextKind};
+
 /// エージェント実行ランタイムのエラー。
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RuntimeError {
@@ -49,6 +52,7 @@ pub enum RuntimeError {
     #[error("実行 {run_id} の復元に失敗しました: {reason}")]
     RunRestoreFailed {
         run_id: String,
+        #[source]
         reason: RunRestoreFailure,
     },
     /// A skill the user attached with `@name` could not be read. Nothing was
@@ -202,7 +206,10 @@ pub enum RunRestoreFailure {
     /// A delivery wake of a lane root stopped by a saved wait that only the chat's
     /// Resume continues. `cause` is the ordinary loader's own failure, kept for the log.
     #[error("the saved wait needs the lane chat's Resume ({cause})")]
-    ChatResumeRequired { cause: Box<RunRestoreFailure> },
+    ChatResumeRequired {
+        #[source]
+        cause: Box<RunRestoreFailure>,
+    },
     #[error("run storage が設定されていません")]
     StorageNotConfigured,
     #[error("復元用コンテキストの消費を保存できません: {0}")]
@@ -210,7 +217,7 @@ pub enum RunRestoreFailure {
     #[error("復元用コンテキストがありません")]
     MissingContext,
     #[error("復元用コンテキストが破損しています: {0}")]
-    CorruptContext(String),
+    CorruptContext(#[source] CorruptContextError),
     #[error("復元できない実行設定です: {0}")]
     UnsupportedConfig(String),
     /// A saved Orchestrator with a parent predates ADR 0044 §2 and is never revived.
@@ -233,22 +240,60 @@ pub enum RunRestoreFailure {
 }
 
 impl RunRestoreFailure {
-    /// A stable, content-free name of the failure for structured logs.
+    /// The fixed, content-free class of the failure for structured logs.
     #[must_use]
-    pub fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> RunRestoreFailureKind {
+        match self {
+            Self::ReplaySecretDetected => RunRestoreFailureKind::ReplaySecretDetected,
+            Self::LaneDeliveryFenced(_) => RunRestoreFailureKind::LaneDeliveryFenced,
+            Self::ChatResumeRequired { .. } => RunRestoreFailureKind::ChatResumeRequired,
+            Self::StorageNotConfigured => RunRestoreFailureKind::StorageNotConfigured,
+            Self::SnapshotConsumeFailed(_) => RunRestoreFailureKind::SnapshotConsumeFailed,
+            Self::MissingContext => RunRestoreFailureKind::MissingContext,
+            Self::CorruptContext(cause) => RunRestoreFailureKind::CorruptContext(cause.kind()),
+            Self::UnsupportedConfig(_) => RunRestoreFailureKind::UnsupportedConfig,
+            Self::NestedOrchestrator { .. } => RunRestoreFailureKind::NestedOrchestrator,
+            Self::StoppedByOperator => RunRestoreFailureKind::StoppedByOperator,
+            Self::Cancelled => RunRestoreFailureKind::Cancelled,
+            Self::ThreadDeleted(_) => RunRestoreFailureKind::ThreadDeleted,
+        }
+    }
+}
+
+/// The class of a [`RunRestoreFailure`]; [`Self::as_str`] is its log name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunRestoreFailureKind {
+    ReplaySecretDetected,
+    LaneDeliveryFenced,
+    ChatResumeRequired,
+    StorageNotConfigured,
+    SnapshotConsumeFailed,
+    MissingContext,
+    CorruptContext(CorruptContextKind),
+    UnsupportedConfig,
+    NestedOrchestrator,
+    StoppedByOperator,
+    Cancelled,
+    ThreadDeleted,
+}
+
+impl RunRestoreFailureKind {
+    /// A fixed literal: never a path, a saved text or a lower error's message.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReplaySecretDetected => "replay_secret_detected",
-            Self::LaneDeliveryFenced(_) => "lane_delivery_fenced",
-            Self::ChatResumeRequired { .. } => "chat_resume_required",
+            Self::LaneDeliveryFenced => "lane_delivery_fenced",
+            Self::ChatResumeRequired => "chat_resume_required",
             Self::StorageNotConfigured => "storage_not_configured",
-            Self::SnapshotConsumeFailed(_) => "snapshot_consume_failed",
+            Self::SnapshotConsumeFailed => "snapshot_consume_failed",
             Self::MissingContext => "missing_context",
-            Self::CorruptContext(_) => "corrupt_context",
-            Self::UnsupportedConfig(_) => "unsupported_config",
-            Self::NestedOrchestrator { .. } => "nested_orchestrator",
+            Self::CorruptContext(kind) => kind.as_str(),
+            Self::UnsupportedConfig => "unsupported_config",
+            Self::NestedOrchestrator => "nested_orchestrator",
             Self::StoppedByOperator => "stopped_by_operator",
             Self::Cancelled => "cancelled",
-            Self::ThreadDeleted(_) => "thread_deleted",
+            Self::ThreadDeleted => "thread_deleted",
         }
     }
 }

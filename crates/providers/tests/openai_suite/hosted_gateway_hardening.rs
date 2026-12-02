@@ -40,6 +40,7 @@ fn request() -> ChatRequest {
             purpose: Default::default(),
             turn: None,
             attempts: None,
+            cache_observation: None,
         }),
         access_program: None,
     }

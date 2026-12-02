@@ -71,6 +71,13 @@ fn managed(
     crate::repo::pull_requests::tombstone_check(conn, current)?;
     Ok(l)
 }
+pub(crate) fn request_revision(conn: &Connection, lane_id: &str) -> Result<u64, StorageError> {
+    Ok(conn.query_row(
+        "SELECT request_revision FROM lanes WHERE lane_id=?1",
+        [lane_id],
+        |r| r.get(0),
+    )?)
+}
 pub(crate) fn progress_anchor(
     conn: &Connection,
     lane_id: &str,

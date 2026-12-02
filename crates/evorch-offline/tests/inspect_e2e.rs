@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, LifecycleEvent};
+use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventMeta, LifecycleEvent, ToolEvent};
 use runtime::escalation_review::{
     AttemptOutcome, AttemptRecord, Decision, Digest, MANIFEST_VERSION, ManifestKind, ManifestPart,
     ModelRequest, Outcome, OutcomeStatus, ReviewManifest, ReviewedContext, UserRequestRef,
@@ -359,6 +359,9 @@ fn inspection_next_to_a_live_core_changes_and_creates_nothing() {
         &["run", "run-7", "--full"],
         &["events", "--run", "run-7"],
         &["storage", "--physical"],
+        &["stats", "tools"],
+        &["stats", "requests"],
+        &["stats", "events", "--role", "worker", "--model", "m"],
         &["check-bodies", "--verify"],
     ] {
         inspect(&db, args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
@@ -421,6 +424,11 @@ fn malformed_arguments_print_usage() {
         &["blob", "abcdef123456", "--ref-offset", "x"],
         &["storage", "--content"],
         &["check-bodies", "--run", "a", "--thread", "b"],
+        &["stats"],
+        &["stats", "everything"],
+        &["stats", "tools", "--since", "x"],
+        &["stats", "tools", "--format", "csv"],
+        &["stats", "tools", "--limit", "3"],
         &["check-bodies", "--content"],
     ] {
         assert!(
@@ -963,4 +971,483 @@ fn run_shows_the_recorded_waiting_cause_in_every_view_and_drops_it_when_the_run_
     let recorded = &inspect(&path, &["run", "run-7"]).unwrap()["recorded_state"];
     assert_eq!(recorded["phase"], "Running");
     assert!(recorded["waiting"].is_null());
+}
+
+// ---- `inspect stats` ------------------------------------------------------------------
+
+const T0: u64 = 1_700_000_000_000_000_000;
+
+fn event_at(kind: ToolEvent, at_ns: u64) -> Event {
+    Event {
+        meta: EventMeta {
+            schema_version: event_bus::SCHEMA_VERSION,
+            monotonic: std::time::Duration::from_nanos(at_ns),
+            wall_clock: std::time::UNIX_EPOCH + std::time::Duration::from_nanos(at_ns),
+        },
+        kind: kind.into(),
+    }
+}
+
+fn tool_started(tool: &str, run: &str, input: Value, at_ns: u64) -> Event {
+    event_at(
+        ToolEvent::ToolStarted {
+            tool_name: tool.into(),
+            call_id: format!("call-{at_ns}"),
+            input: Some(input),
+            run_id: Some(run.into()),
+            parent_call_id: None,
+        },
+        at_ns,
+    )
+}
+
+fn role_context(run_id: &str, role: &str, parent: Option<&str>) -> RunContextRecord {
+    RunContextRecord {
+        role: role.into(),
+        ..context(run_id, parent, "[]")
+    }
+}
+
+fn open_store(db: &Path) -> Storage {
+    Storage::open(StorageConfig {
+        db_path: db.to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// stdout and the exit status of an inspection, as printed.
+fn inspect_text(db: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(
+        std::env::var("CARGO_BIN_EXE_evorch-offline").expect("CARGO_BIN_EXE_evorch-offline"),
+    )
+    .arg("inspect")
+    .arg("--db")
+    .arg(db)
+    .args(args)
+    .output()
+    .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn window_args(axis: &'static str, since: u64, until: u64) -> Vec<String> {
+    vec![
+        "stats".into(),
+        axis.into(),
+        "--since".into(),
+        since.to_string(),
+        "--until".into(),
+        until.to_string(),
+    ]
+}
+
+fn stats(db: &Path, axis: &'static str, since: u64, until: u64, extra: &[&str]) -> Value {
+    let mut args = window_args(axis, since, until);
+    args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    inspect(db, &args).unwrap_or_else(|error| panic!("{args:?}: {error}"))
+}
+
+fn tool_rows(result: &Value) -> Vec<(String, String, String, u64, u64)> {
+    result["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["role"].as_str().unwrap().to_owned(),
+                row["scope"].as_str().unwrap().to_owned(),
+                row["tool"].as_str().unwrap().to_owned(),
+                row["calls"].as_u64().unwrap(),
+                row["runs"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn started_events(result: &Value) -> u64 {
+    result["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "Tool" && row["subkind"] == "ToolStarted")
+        .map_or(0, |row| row["count"].as_u64().unwrap())
+}
+
+/// A store written by the real writer with three shell starts of two root runs in the three
+/// stored forms (TEXT, an inline zstd BLOB, a tokenized body), a fourth start that is both
+/// tokenized and a BLOB, a child run's start and a completion.
+fn stats_store(dir: &Path) -> PathBuf {
+    let db = dir.join("evorch-events.db");
+    let storage = open_store(&db);
+    let handle = storage.handle();
+    for record in [
+        role_context("root-a", "worker", None),
+        role_context("root-b", "Worker", None),
+        role_context("child-a", "worker", Some("root-a")),
+    ] {
+        handle.upsert_run_context(&record).unwrap();
+    }
+    // Every string stays below the 2,048-byte token threshold, the whole input does not.
+    let lines: Vec<String> = (0..10)
+        .map(|index| {
+            format!("line {index} of a compressible input\n").repeat(80)[..1_900].to_owned()
+        })
+        .collect();
+    let events = [
+        tool_started(
+            "shell",
+            "root-a",
+            serde_json::json!({ "cmd": "ls LEAK-INPUT-MARKER" }),
+            T0 + 1,
+        ),
+        tool_started("shell", "root-a", serde_json::json!(lines), T0 + 2),
+        tool_started(
+            "shell",
+            "root-b",
+            serde_json::json!({ "script": "y".repeat(5_000) }),
+            T0 + 3,
+        ),
+        tool_started(
+            "apply_patch",
+            "root-b",
+            serde_json::json!({ "big": "z".repeat(5_000), "lines": lines }),
+            T0 + 4,
+        ),
+        tool_started(
+            "shell",
+            "child-a",
+            serde_json::json!({ "cmd": "pwd" }),
+            T0 + 5,
+        ),
+        event_at(
+            ToolEvent::ToolCompleted {
+                tool_name: "shell".into(),
+                call_id: format!("call-{}", T0 + 1),
+                is_error: false,
+                output: Some("LEAK-OUTPUT-MARKER".into()),
+                detail: None,
+                run_id: Some("root-a".into()),
+                parent_call_id: None,
+            },
+            T0 + 6,
+        ),
+    ];
+    for event in &events {
+        handle.append_event(Some("evorch-gui"), event).unwrap();
+    }
+    storage.close();
+    db
+}
+
+// Given: tool starts stored as TEXT, as an inline zstd BLOB and with a tokenized body /
+// When: the tools axis is read through the CLI / Then: all three are counted, 3 calls from
+// 2 runs, the child run is separate, and completions are not calls.
+#[test]
+fn stats_tools_counts_text_compressed_and_tokenized_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = stats_store(dir.path());
+
+    // The fixture is what the scenario needs: look at the stored forms first.
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let forms: Vec<(String, String, i64, i64)> = connection
+        .prepare(
+            "SELECT typeof(payload), hex(substr(payload, 1, 4)), body_format, \
+             (SELECT COUNT(*) FROM content_blob_refs_event r WHERE r.event_id = events.id) \
+             FROM events WHERE kind = 'Tool' AND subkind = 'ToolStarted' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(forms[0].0, "text");
+    assert_eq!(
+        (forms[1].0.as_str(), forms[1].1.as_str(), forms[1].2),
+        ("blob", "28B52FFD", 0)
+    );
+    assert_eq!(forms[2].0, "text");
+    assert_eq!((forms[2].2, forms[2].3 > 0), (1, true));
+    assert_eq!(
+        (forms[3].0.as_str(), forms[3].1.as_str(), forms[3].2),
+        ("blob", "28B52FFD", 1)
+    );
+    assert!(forms[3].3 > 0);
+    drop(connection);
+
+    let tools = stats(&db, "tools", T0, T0 + 100, &[]);
+    assert_eq!(tools["axis"], "tools");
+    assert_eq!(
+        tool_rows(&tools),
+        [
+            ("worker", "root", "shell", 3, 2),
+            ("worker", "child", "shell", 1, 1),
+            ("worker", "root", "apply_patch", 1, 1),
+            ("(total)", "", "", 5, 3),
+        ]
+        .map(|(a, b, c, d, e)| (a.to_owned(), b.to_owned(), c.to_owned(), d, e))
+    );
+    let only_root = stats(
+        &db,
+        "tools",
+        T0,
+        T0 + 100,
+        &["--role", "worker", "--project", "none"],
+    );
+    assert_eq!(tool_rows(&only_root).len(), 1);
+
+    let events = stats(&db, "events", T0, T0 + 100, &[]);
+    assert_eq!(started_events(&events), 5);
+    assert!(events["rows"].as_array().unwrap().iter().any(|row| {
+        row["kind"] == "Tool" && row["subkind"] == "ToolCompleted" && row["count"] == 1
+    }));
+
+    // Nothing of the inputs or outputs is printed, in either format.
+    let (ok, table, _) = inspect_text(
+        &db,
+        &[
+            "stats",
+            "tools",
+            "--since",
+            &T0.to_string(),
+            "--until",
+            &(T0 + 100).to_string(),
+            "--format",
+            "table",
+        ],
+    );
+    assert!(ok);
+    let table_rows: Vec<Vec<&str>> = table
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert!(
+        table_rows.contains(&vec!["role", "scope", "tool", "calls", "runs"]),
+        "{table}"
+    );
+    assert!(
+        table_rows.contains(&vec!["worker", "root", "shell", "3", "2"]),
+        "{table}"
+    );
+    for text in [table, tools.to_string(), events.to_string()] {
+        assert!(
+            !text.contains("LEAK-") && !text.contains("zzzz") && !text.contains("yyyy"),
+            "{text}"
+        );
+    }
+}
+
+// Given: two real tool starts rewritten in the fixture to rows the backfill has not converted
+// (subkind NULL) and rows it marked (empty subkind, not a diagnostic), both without a run
+// column / When: each axis reads windows around them / Then: each is one call and one event
+// by itself, two together, and `--role` follows the run the payload names.
+#[test]
+fn stats_restores_unconverted_rows_from_their_payload_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("evorch-events.db");
+    let storage = open_store(&db);
+    let handle = storage.handle();
+    handle
+        .upsert_run_context(&role_context("root-w", "worker", None))
+        .unwrap();
+    handle
+        .upsert_run_context(&role_context("root-r", "reviewer", None))
+        .unwrap();
+    for event in [
+        tool_started("shell", "root-w", serde_json::json!({}), T0 + 10),
+        tool_started("shell", "root-r", serde_json::json!({}), T0 + 20),
+    ] {
+        handle.append_event(Some("evorch-gui"), &event).unwrap();
+    }
+    storage.close();
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    for (subkind, at) in [("NULL", T0 + 10), ("''", T0 + 20)] {
+        let changed = connection
+            .execute(
+                &format!(
+                    "UPDATE events SET subkind = {subkind}, run_id = NULL WHERE wall_clock_ns = ?1"
+                ),
+                [i64::try_from(at).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    drop(connection);
+
+    let counts = |since: u64, until: u64, extra: &[&str]| {
+        (
+            tool_rows(&stats(&db, "tools", since, until, extra))
+                .last()
+                .map(|total| total.3)
+                .unwrap(),
+            started_events(&stats(&db, "events", since, until, extra)),
+        )
+    };
+    assert_eq!(counts(T0 + 10, T0 + 11, &[]), (1, 1));
+    assert_eq!(counts(T0 + 20, T0 + 21, &[]), (1, 1));
+    assert_eq!(counts(T0, T0 + 30, &[]), (2, 2));
+    assert_eq!(counts(T0, T0 + 30, &["--role", "worker"]), (1, 1));
+    assert_eq!(counts(T0, T0 + 30, &["--role", "REVIEWER"]), (1, 1));
+    assert_eq!(counts(T0, T0 + 30, &["--role", "explorer"]), (0, 0));
+}
+
+#[test]
+fn stats_requests_reports_provider_metrics_for_the_window_and_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("evorch-events.db");
+    let storage = open_store(&db);
+    let at = |offset: u64| i64::try_from(T0 + offset).unwrap();
+    let mut slow = usage_request("slow", "run-1", at(1), "agent_turn");
+    slow.output_tokens = 40;
+    slow.ttft_ms = Some(100);
+    slow.duration_ms = 500;
+    let mut failed = usage_request("failed", "run-1", at(2), "agent_turn");
+    failed.status = UsageStatus::Failed;
+    let mut other = usage_request("other", "run-2", at(3), "agent_turn");
+    other.model = "other-model".into();
+    let mut outside = usage_request("outside", "run-1", at(100), "agent_turn");
+    outside.output_tokens = 1_000;
+    storage
+        .handle()
+        .record_usage_requests(vec![slow, failed, other, outside])
+        .unwrap();
+    storage.close();
+
+    let result = stats(
+        &db,
+        "requests",
+        T0,
+        T0 + 100,
+        &["--model", "reviewer-model"],
+    );
+    let rows = result["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        (row["provider"].as_str(), row["model"].as_str()),
+        (Some("p"), Some("reviewer-model"))
+    );
+    assert_eq!(
+        (row["attempts"].as_u64(), row["failed"].as_u64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(row["failure_rate"], 0.5);
+    // 40 tokens over the 400 ms between the first token and the end.
+    assert_eq!(row["output_tokens_per_second"]["value"], 100.0);
+    assert_eq!(row["context_tokens"], Value::Null);
+    assert_eq!(
+        stats(&db, "requests", T0, T0 + 100, &[])["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (ok, table, _) = inspect_text(
+        &db,
+        &[
+            "stats",
+            "requests",
+            "--since",
+            &T0.to_string(),
+            "--until",
+            &(T0 + 100).to_string(),
+            "--format",
+            "table",
+        ],
+    );
+    assert!(ok);
+    assert!(
+        table.contains("reviewer-model") && table.contains("50.0%"),
+        "{table}"
+    );
+}
+
+#[test]
+fn stats_never_creates_migrates_or_changes_a_store_and_hides_stored_text_in_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.db");
+    assert!(
+        inspect(&missing, &["stats", "events"])
+            .unwrap_err()
+            .contains("database not found")
+    );
+    assert!(!missing.exists());
+
+    let db = stats_store(dir.path());
+    let before = directory_state(dir.path());
+    for axis in ["tools", "requests", "events"] {
+        for format in ["json", "table"] {
+            let (ok, _, error) = inspect_text(
+                &db,
+                &[
+                    "stats",
+                    axis,
+                    "--since",
+                    &T0.to_string(),
+                    "--until",
+                    &(T0 + 100).to_string(),
+                    "--format",
+                    format,
+                ],
+            );
+            assert!(ok, "{axis} {format}: {error}");
+        }
+    }
+    assert!(
+        directory_state(dir.path()) == before,
+        "stats changed the store"
+    );
+
+    // An empty window is refused before anything is read.
+    let error = inspect(&db, &["stats", "tools", "--since", "9", "--until", "9"]).unwrap_err();
+    assert!(error.contains("empty or reversed"), "{error}");
+
+    // A row that cannot be read fails the tools axis with its ID, never with its text.
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .execute(
+            "INSERT INTO events(session_id, schema_version, monotonic_ns, wall_clock_ns, kind, payload, subkind) \
+             VALUES (NULL, 1, 1, ?1, 'Tool', 'LEAK-ERR-MARKER not json', 'ToolStarted')",
+            [i64::try_from(T0 + 50).unwrap()],
+        )
+        .unwrap();
+    drop(connection);
+    let (ok, stdout, stderr) = inspect_text(
+        &db,
+        &[
+            "stats",
+            "tools",
+            "--since",
+            &T0.to_string(),
+            "--until",
+            &(T0 + 100).to_string(),
+        ],
+    );
+    assert!(!ok);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("event") && !stderr.contains("LEAK-ERR-MARKER"),
+        "{stderr}"
+    );
+
+    // An older schema is refused, not migrated.
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let current: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    connection
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+    drop(connection);
+    assert!(
+        inspect(&db, &["stats", "events"])
+            .unwrap_err()
+            .contains("conversion command")
+    );
 }

@@ -450,11 +450,17 @@ async fn a_window_process() {
         thread: ThreadId::new(support::THREAD).unwrap(),
     };
     let config = PathBuf::from(var("EVORCH_E2E_CONFIG"));
+    // With no preview configured every card is Unavailable at once (nothing is started).
+    let preview = if std::env::var_os("EVORCH_E2E_NO_PREVIEW").is_some() {
+        Preview::None
+    } else {
+        Preview::Product(config)
+    };
     let mut window = open_window_with(
         connect,
         egui::vec2(1100.0, 1500.0),
         None::<NoRenderer>,
-        Preview::Product(config),
+        preview,
     );
     match mode.as_str() {
         // Both entries, one after the other, each with everything a user does.
@@ -518,18 +524,29 @@ async fn a_window_process() {
             }
         }
         // The card gets its picture with no Open; a later Open runs the page in the pane.
+        // A card that is given up never gets a picture: that is said, not waited out.
         "card" => {
-            window.until(|w| w.card_pictures() == 1).await;
-            say("card picture");
-            assert_eq!(window.pictures_shown(), 0, "no pane preview was made");
-            window.harness.run_steps(16);
-            assert_eq!(window.card_pictures(), 1);
-            say("rendered again");
-            open_from_the_card(&mut window).await;
-            picture_on_screen(&mut window).await;
-            inspect_until(&mut window, |w| reported_width(w).is_some()).await;
-            say("pane works");
-            assert_eq!(window.card_pictures(), 1);
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_env_filter("gui::core_client::features::browser::snapshot=debug")
+                .try_init();
+            let artifact = serde_json::from_str(&var("EVORCH_E2E_CARD_ARTIFACT")).unwrap();
+            match window.card_picture(&artifact).await {
+                Err(reason) => say(format!("card gone {reason}")),
+                Ok(()) => {
+                    say("card picture");
+                    assert_eq!(window.pictures_shown(), 0, "no pane preview was made");
+                    window.harness.run_steps(16);
+                    assert_eq!(window.card_pictures(), 1);
+                    say("rendered again");
+                    open_from_the_card(&mut window).await;
+                    picture_on_screen(&mut window).await;
+                    inspect_until(&mut window, |w| reported_width(w).is_some()).await;
+                    say("pane works");
+                    assert_eq!(window.card_pictures(), 1);
+                }
+            }
         }
         // A window whose renderer cannot be had: the pane says why and shows the page's source.
         "fallback" => {
@@ -646,6 +663,20 @@ impl GuiProcess {
             lines.push(line.clone());
             if line == expected {
                 return lines;
+            }
+        }
+    }
+
+    /// Waits for the card window to say its picture was made; the reason it says when the card
+    /// was given up instead is the error.
+    async fn card_picture(&mut self) -> Result<(), String> {
+        loop {
+            let line = self.line().await;
+            if line == "card picture" {
+                return Ok(());
+            }
+            if let Some(reason) = line.strip_prefix("card gone ") {
+                return Err(reason.to_owned());
             }
         }
     }
@@ -1147,8 +1178,21 @@ async fn a_card_shows_its_page_before_open_and_open_then_runs_it() {
     let dir = tempfile::tempdir().unwrap();
     let copy = support::gui_copy(dir.path(), "bound", true);
 
-    let mut window = GuiProcess::start(&env, &tap, &copy, "card", &dir.path().join("cfg"), &[]);
-    window.until_line("card picture").await;
+    let artifact = serde_json::to_string(&env.artifacts[0].0).unwrap();
+    let mut window = GuiProcess::start(
+        &env,
+        &tap,
+        &copy,
+        "card",
+        &dir.path().join("cfg"),
+        &[("EVORCH_E2E_CARD_ARTIFACT", &artifact)],
+    );
+    if let Err(reason) = window.card_picture().await {
+        // The window ends itself once it has said so; waiting for it leaves nothing running.
+        window.until_line("done").await;
+        window.finish().await;
+        panic!("the card got no picture: {reason} (the cause is in the window's log above)");
+    }
     let reads = tap.wire.lock().unwrap().count("read_content");
     assert!(reads >= 1, "the card's page was read through the core");
     window.until_line("rendered again").await;
@@ -1176,4 +1220,71 @@ async fn a_card_shows_its_page_before_open_and_open_then_runs_it() {
     assert_eq!(status.phase, RendererPhase::Stopped, "{status:?}");
     assert_eq!(status.tabs_used, 0);
     assert_eq!(env.run_tabs(), 0);
+}
+
+/// Starts a card window with `more` in its environment, whose card the window gives up, and
+/// returns the reason the window says (the card's state, then what it means), after the window
+/// has ended.
+async fn reason_a_card_is_given_up(tap_name: &str, more: &[(&str, &str)]) -> String {
+    support::use_real_helper();
+    let (port, _hits) = loopback_listener();
+    let page = support::interactive_page(port);
+    let env = support::start_with(
+        &[("page.html", page.into_bytes(), "text/html")],
+        true,
+        &[(support::ASSET, support::asset_png())],
+    )
+    .await;
+    let tap = support::tap(&env, tap_name);
+    let dir = tempfile::tempdir().unwrap();
+    let copy = support::gui_copy(dir.path(), "bound", true);
+
+    let artifact = serde_json::to_string(&env.artifacts[0].0).unwrap();
+    let mut vars = vec![("EVORCH_E2E_CARD_ARTIFACT", artifact.as_str())];
+    vars.extend_from_slice(more);
+    let mut window = GuiProcess::start(&env, &tap, &copy, "card", &dir.path().join("cfg"), &vars);
+    let reason = window
+        .card_picture()
+        .await
+        .expect_err("the card is given up, it makes no picture");
+    window.until_line("done").await;
+    window.finish().await;
+    tap.settled().await;
+    reason
+}
+
+/// The reason is the card's state, a colon, and a text that says something.
+fn assert_reason(reason: &str, state: &str) {
+    let text = reason
+        .strip_prefix(state)
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or_else(|| panic!("{reason:?} does not start with {state:?}: "));
+    assert!(!text.trim().is_empty(), "{reason:?} says nothing");
+}
+
+// Given: a conversation whose card presents a page, in a window whose renderer cannot be started
+//        (the failure comes before any page is loaded, so it does not depend on timing)
+// When: the card is in view
+// Then: the window reports that the card Failed, with a reason, instead of waiting for a picture
+//       that will never come
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
+async fn a_card_that_failed_says_why_instead_of_waiting_for_a_picture() {
+    let reason = reason_a_card_is_given_up(
+        "card-failed",
+        &[("EVORCH_RENDERER_EXEC", "/nonexistent/evorch-renderer")],
+    )
+    .await;
+    assert_reason(&reason, "Failed");
+}
+
+// Given: a conversation whose card presents a page, in a window with no preview configured
+// When: the card is in view
+// Then: the window reports that the card is Unavailable, with a reason, at once
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires actual CEF; the cef-e2e job supplies EVORCH_RENDERER_EXE and the guard bundle"]
+async fn a_card_that_is_unavailable_says_why_instead_of_waiting_for_a_picture() {
+    let reason =
+        reason_a_card_is_given_up("card-unavailable", &[("EVORCH_E2E_NO_PREVIEW", "1")]).await;
+    assert_reason(&reason, "Unavailable");
 }

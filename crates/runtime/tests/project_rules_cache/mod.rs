@@ -394,3 +394,69 @@ async fn live_and_saved_compaction_clear_all_rule_evidence_then_reinject_once_on
         }
     }
 }
+
+#[tokio::test]
+async fn a_worktree_copy_of_the_root_rule_is_pointed_to_not_repeated_on_all_three_wires() {
+    const POINTER: &str = "identical to the section";
+    const WORKTREE_B: &str = "PROJECT-RULE-CACHE-WORKTREE-B";
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        let (mut h, root_dir, _project_db) = make(wire, |root| {
+            let worktree = root.join(".worktrees/w");
+            vec![
+                read("root", &root.join("x.rs")),
+                text_response("first turn"),
+                read("worktree", &worktree.join("x.rs")),
+                text_response("second turn"),
+                read("changed", &worktree.join("x.rs")),
+                read("unchanged", &worktree.join("x.rs")),
+                text_response("done"),
+            ]
+        });
+        let root = root_dir.path();
+        let worktree = root.join(".worktrees/w");
+        let run = h.runtime.delegate_background(
+            Role::Worker,
+            "Inspect".into(),
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        );
+        let mut events = Vec::new();
+        waiting(&mut h, run, &mut events).await;
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("AGENTS.md"), ROOT_A).unwrap();
+        std::fs::write(worktree.join("x.rs"), "target worktree").unwrap();
+        h.runtime
+            .send_message(run, "Inspect the worktree".into())
+            .unwrap();
+        waiting(&mut h, run, &mut events).await;
+        std::fs::write(worktree.join("AGENTS.md"), WORKTREE_B).unwrap();
+        h.runtime
+            .send_message(run, "Inspect the changed worktree rule".into())
+            .unwrap();
+        waiting(&mut h, run, &mut events).await;
+        finish(&mut h, run).await;
+        let requests = requests(&h);
+        assert_eq!(requests.len(), 7);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(
+                count(request, ROOT_A),
+                1,
+                "request {i}: the body is sent once"
+            );
+            assert_eq!(
+                count(request, POINTER),
+                usize::from(i >= 3),
+                "request {i}: one pointer for the new location"
+            );
+            assert_eq!(
+                count(request, WORKTREE_B),
+                usize::from(i >= 5),
+                "request {i}: the changed body appears once, in the later suffix"
+            );
+        }
+        verify_trace(&h, run, &events, 0);
+    }
+}

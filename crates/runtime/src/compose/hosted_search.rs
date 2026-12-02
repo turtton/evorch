@@ -41,6 +41,7 @@ pub(super) fn resolve(
                 turn: invocation.turn.clone(),
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::WebSearch,
+                cache_observation: None,
             }),
             usage_sink: Some(usage_sink),
         },

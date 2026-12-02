@@ -22,6 +22,7 @@ pub use frontmatter::{
     SkillFrontmatter, SkillValidationError, parse_and_validate, read_frontmatter_prefix,
     split_frontmatter,
 };
+pub(crate) use registry::render_skill_fence;
 pub use registry::{
     SkillDiagnostic, SkillEntry, SkillLoadError, SkillRegistry, SkillScope, SkillSource,
     render_skills_section,

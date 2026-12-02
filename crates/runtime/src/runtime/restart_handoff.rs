@@ -816,6 +816,12 @@ impl AgentRuntime {
             .handle
             .mutate_restart(id, Some(tx.revision), mutation)
             .map_err(error)?;
+        // The restored run's first request is the one tool-schema boundary this evidence allows.
+        self.shared
+            .handoff_tool_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run);
         Ok(Some(PlannedToolSchemaBoundary { old, new }))
     }
 }
