@@ -12,6 +12,7 @@ mod code_symbols;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluator_start_description;
+mod lane_list_closed_schema;
 mod lane_open_plan_link;
 mod lane_revision_description;
 mod lane_send_schema;
@@ -54,6 +55,7 @@ enum SchemaCase {
     LaneSendUnchanged,
     LaneRevisions,
     LaneRevisionsUnchanged,
+    LaneListClosed,
     Categories,
     CategoriesUnchanged,
     ApplyPatchDescription,
@@ -338,6 +340,7 @@ async fn recover_case(
     let ask_user = matches!(schema_case, SchemaCase::AskUser);
     let lane_send = matches!(schema_case, SchemaCase::LaneSend);
     let lane_revisions = matches!(schema_case, SchemaCase::LaneRevisions);
+    let lane_list_closed = matches!(schema_case, SchemaCase::LaneListClosed);
     let categories = matches!(schema_case, SchemaCase::Categories);
     let apply_patch_description = matches!(
         schema_case,
@@ -374,6 +377,7 @@ async fn recover_case(
         || ask_user
         || lane_send
         || lane_revisions
+        || lane_list_closed
         || categories
         || code_symbols
         || apply_patch_description_change
@@ -443,6 +447,9 @@ async fn recover_case(
     }
     if lane_revisions {
         script.insert(0, lane_revision_description::legacy_call());
+    }
+    if lane_list_closed {
+        script.insert(0, lane_list_closed_schema::legacy_call());
     }
     if categories {
         script.insert(0, category_schema::legacy_call());
@@ -517,6 +524,7 @@ async fn recover_case(
             ask_user,
             lane_send,
             lane_revisions,
+            lane_list_closed,
             categories,
             wait_liveness,
             wait_union,
@@ -822,6 +830,7 @@ async fn recover_case(
             || ask_user
             || lane_send
             || lane_revisions
+            || lane_list_closed
             || categories
             || review_of
             || plan_review_verdict
@@ -902,6 +911,7 @@ async fn recover_case(
                 || ask_user
                 || lane_send
                 || lane_revisions
+                || lane_list_closed
                 || categories
                 || shell_poll
                 || plan_description
@@ -1274,6 +1284,20 @@ async fn recover_case(
     }
     if ask_user {
         ask_user_schema::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if lane_list_closed {
+        lane_list_closed_schema::assert_transition(
             h.wire,
             &requests,
             after_index,

@@ -1267,6 +1267,7 @@ impl AgentRuntime {
                         policy: None,
                         cursor: None,
                         limit: 1,
+                        include_closed: true,
                     })
                     .is_ok_and(|page| !page.items.is_empty())
         });
@@ -1338,6 +1339,7 @@ impl AgentRuntime {
                     policy: None,
                     cursor,
                     limit: 20,
+                    include_closed: true,
                 })?;
                 for lane in page.items {
                     self.lane_guard_signal(&lane.lane_id, signal.clone())?;

@@ -540,3 +540,120 @@ async fn the_leads_notification_listing_omits_read_notices_of_a_lane_it_closed()
         h.runtime.wait(run).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_closed_lane_leaves_the_default_lane_list_and_returns_after_new_input() {
+    let mut h = harness(vec![text_response("lead idle")], 1_000_000);
+    let mut events = Vec::new();
+    let (lead, lane, lane_id, _db) = ready_lane(&mut h, &mut events).await;
+    // A Ready that nobody closed is still listed, as open.
+    input(
+        &mut h,
+        lead,
+        "list the lanes",
+        vec![
+            call("list-open", "lane_list", json!({})),
+            text_response("listed"),
+        ],
+        &mut events,
+    )
+    .await;
+    let open = result(&h, "list-open");
+    assert_eq!(open["items"].as_array().unwrap().len(), 1, "{open}");
+    assert_eq!(open["items"][0]["lane_id"], lane_id);
+    assert_eq!(open["items"][0]["closed"], json!(false));
+    let entry = open["items"][0].clone();
+
+    // The lead closes the lane with what the entry carried.
+    input(
+        &mut h,
+        lead,
+        "close it",
+        vec![
+            call(
+                "close",
+                "lane_close",
+                json!({
+                    "lane_id":lane_id,"ready_seq":1,
+                    "expected_management_revision":entry["management_revision"],
+                    "expected_request_revision":entry["request_revision"],
+                    "note":"accepted"
+                }),
+            ),
+            text_response("closed"),
+        ],
+        &mut events,
+    )
+    .await;
+    assert_eq!(result(&h, "close")["outcome"], "closed");
+
+    input(
+        &mut h,
+        lead,
+        "list the lanes after the close",
+        vec![
+            call("list-default", "lane_list", json!({})),
+            call("list-false", "lane_list", json!({"include_closed":false})),
+            call("list-all", "lane_list", json!({"include_closed":true})),
+            call(
+                "list-mixed",
+                "lane_list",
+                json!({"notifications_after":"","include_closed":true}),
+            ),
+            text_response("listed"),
+        ],
+        &mut events,
+    )
+    .await;
+    for id in ["list-default", "list-false"] {
+        let page = result(&h, id);
+        assert_eq!(page["items"], json!([]), "{id}");
+        assert_eq!(page["has_more"], json!(false), "{id}");
+        assert_eq!(page["next_cursor"], Value::Null, "{id}");
+    }
+    let all = result(&h, "list-all");
+    assert_eq!(all["items"].as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all["items"][0]["lane_id"], lane_id);
+    assert_eq!(all["items"][0]["closed"], json!(true));
+    let mixed = result(&h, "list-mixed");
+    assert_eq!(mixed["code"], "invalid_arguments", "{mixed}");
+    assert!(
+        mixed["message"]
+            .as_str()
+            .unwrap()
+            .contains("include_closed")
+    );
+
+    // A real input to the lane clears the close: a new listing has the lane again, open.
+    input(
+        &mut h,
+        lane,
+        "one more thing",
+        vec![text_response("noted")],
+        &mut events,
+    )
+    .await;
+    input(
+        &mut h,
+        lead,
+        "list the lanes after new input",
+        vec![
+            call("list-back", "lane_list", json!({})),
+            text_response("listed"),
+        ],
+        &mut events,
+    )
+    .await;
+    let back = result(&h, "list-back");
+    assert_eq!(back["items"].as_array().unwrap().len(), 1, "{back}");
+    assert_eq!(back["items"][0]["lane_id"], lane_id);
+    assert_eq!(back["items"][0]["closed"], json!(false));
+    assert!(back["items"][0]["request_revision"].as_u64() > entry["request_revision"].as_u64());
+
+    for run in [lead, lane] {
+        h.runtime.cancel(run).unwrap();
+        h.runtime.wait(run).await.unwrap();
+    }
+    assert_eq!(h.mock.remaining_scripts(), 0);
+    assert_prefix_preserved(&lead_requests(&h));
+}

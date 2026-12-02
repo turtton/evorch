@@ -438,6 +438,7 @@ async fn twenty_first_lane_is_not_a_quantity_limit_and_invalid_brief_leaves_no_i
             policy: None,
             cursor: None,
             limit: 20,
+            include_closed: false,
         })
         .unwrap();
     assert_eq!(page.items.len(), 20);

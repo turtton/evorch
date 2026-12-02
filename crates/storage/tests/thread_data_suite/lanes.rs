@@ -103,6 +103,7 @@ fn list_request(cursor: Option<String>) -> LaneListRequest {
         policy: None,
         cursor,
         limit: LANE_LIST_PAGE_MAX,
+        include_closed: false,
     }
 }
 
@@ -1571,4 +1572,297 @@ fn creation_lookup_and_internal_membership_are_read_only_and_policy_independent(
     assert_eq!(before, after);
     assert_eq!(handle.lane(&pending.lane_id).unwrap(), Some(pending));
     assert_eq!(handle.lane(&detached.lane_id).unwrap(), Some(detached));
+}
+
+fn close_by_human(handle: &StorageHandle, n: u32) {
+    use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+    let lane_id = format!("lane-{n:03}");
+    let context = handle.lane_close_context(lane_id.clone()).unwrap();
+    handle
+        .close_lane(CloseLane {
+            closer: LaneCloser::Human {
+                surface: "web".into(),
+                client_id: None,
+            },
+            kind: LaneCloseKind::HumanClosed,
+            lane_id,
+            ready_seq: None,
+            expected_management_revision: context.management_revision,
+            expected_request_revision: context.request_revision,
+            note: "ending this lane".into(),
+            verification_id: None,
+            at_ns: 1_000_000,
+        })
+        .unwrap();
+}
+
+fn listing(include_closed: bool, policy: Option<LanePolicy>) -> LaneListRequest {
+    let mut request = list_request(None);
+    request.include_closed = include_closed;
+    request.policy = policy;
+    request
+}
+
+/// Every page of one listing, as (lane ID, closed) in the order returned.
+fn read_listing(handle: &StorageHandle, mut request: LaneListRequest) -> Vec<(String, bool)> {
+    let mut seen = Vec::new();
+    loop {
+        let page = handle.lane_list(request.clone()).unwrap();
+        seen.extend(
+            page.items
+                .iter()
+                .map(|item| (item.lane_id.clone(), item.closed)),
+        );
+        match page.next_cursor {
+            Some(next) => request.cursor = Some(next),
+            None => return seen,
+        }
+    }
+}
+
+#[test]
+fn the_default_listing_leaves_out_closed_lanes_wherever_they_sit_in_the_order() {
+    // Given: 45 lanes with activity ties, every third one a summary lane, and closed
+    // lanes at the very front, on both sides of the first page boundary and at the end.
+    let f = Fixture::new();
+    let handle = f.handle();
+    let mut model = Vec::new();
+    for n in 1..=45_u32 {
+        let activity = i64::from(n % 9) * 10;
+        let mut lane = new_lane(n, activity);
+        let policy = if n % 3 == 0 {
+            LanePolicy::Summary
+        } else {
+            LanePolicy::Attached
+        };
+        lane.brief.report_policy = policy;
+        handle.create_lane(lane).unwrap();
+        model.push((n, activity, policy));
+    }
+    // Newest first, ties by lane ID: the expected order is computed here, not read back.
+    model.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let order: Vec<u32> = model.iter().map(|lane| lane.0).collect();
+    let closed: BTreeSet<u32> = [0, 1, 2, 19, 20, 21, 43, 44]
+        .into_iter()
+        .map(|position| order[position])
+        .collect();
+    for n in &closed {
+        close_by_human(&handle, *n);
+    }
+
+    for policy in [None, Some(LanePolicy::Attached), Some(LanePolicy::Summary)] {
+        let in_scope: Vec<&(u32, i64, LanePolicy)> = model
+            .iter()
+            .filter(|lane| policy.is_none_or(|wanted| wanted == lane.2))
+            .collect();
+        let expected = |include_closed: bool| -> Vec<(String, bool)> {
+            in_scope
+                .iter()
+                .filter(|lane| include_closed || !closed.contains(&lane.0))
+                .map(|lane| (format!("lane-{:03}", lane.0), closed.contains(&lane.0)))
+                .collect()
+        };
+        // When/Then: each mode returns exactly its expected sequence, page boundaries
+        // included, and `closed` is the real flag of every entry.
+        assert_eq!(
+            read_listing(&handle, listing(false, policy)),
+            expected(false),
+            "default, {policy:?}"
+        );
+        assert_eq!(
+            read_listing(&handle, listing(true, policy)),
+            expected(true),
+            "include_closed, {policy:?}"
+        );
+    }
+    let default_total = read_listing(&handle, listing(false, None)).len();
+    assert_eq!(default_total, 45 - closed.len());
+    assert!(
+        read_listing(&handle, listing(false, None))
+            .iter()
+            .all(|(_, is_closed)| !is_closed)
+    );
+}
+
+#[test]
+fn a_default_listing_of_only_closed_lanes_is_one_empty_page() {
+    let f = Fixture::new();
+    let handle = f.handle();
+    for n in 1..=3 {
+        handle.create_lane(new_lane(n, i64::from(n))).unwrap();
+        close_by_human(&handle, n);
+    }
+    let page = handle.lane_list(listing(false, None)).unwrap();
+    assert!(page.items.is_empty() && !page.has_more && page.next_cursor.is_none());
+    let all = handle.lane_list(listing(true, None)).unwrap();
+    assert_eq!(ids(&all), ["lane-003", "lane-002", "lane-001"]);
+    assert!(all.items.iter().all(|item| item.closed));
+}
+
+#[test]
+fn a_cursor_belongs_to_its_include_closed_mode_and_a_limit_change_keeps_it() {
+    let f = Fixture::new();
+    let handle = f.handle();
+    for n in 1..=30 {
+        handle.create_lane(new_lane(n, i64::from(n))).unwrap();
+    }
+    close_by_human(&handle, 30);
+    let mode_mismatch = StorageError::LaneCursor(LaneCursorError::FilterMismatch);
+    for started_with in [false, true] {
+        let mut first = listing(started_with, None);
+        first.limit = 5;
+        let cursor = handle.lane_list(first).unwrap().next_cursor.unwrap();
+        // The other mode is refused; the same mode continues, with any limit.
+        let mut other = listing(!started_with, None);
+        other.cursor = Some(cursor.clone());
+        assert_eq!(handle.lane_list(other).unwrap_err(), mode_mismatch);
+        let mut same = listing(started_with, None);
+        same.cursor = Some(cursor);
+        same.limit = 2;
+        assert_eq!(handle.lane_list(same).unwrap().items.len(), 2);
+    }
+}
+
+#[test]
+fn a_lane_closed_during_a_default_listing_makes_the_page_that_would_return_it_stale() {
+    let f = Fixture::new();
+    let handle = f.handle();
+    for n in 1..=5 {
+        handle.create_lane(new_lane(n, i64::from(n))).unwrap();
+    }
+    // Pages of two: [5, 4] [3, 2] [1].
+    let mut request = listing(false, None);
+    request.limit = 2;
+    let first = handle.lane_list(request.clone()).unwrap();
+    assert_eq!(ids(&first), ["lane-005", "lane-004"]);
+    // lane-001 is only the read-ahead entry of the second page: that page is whole and
+    // its cursor points at lane-001; lane-001 is judged by the page that returns it.
+    close_by_human(&handle, 1);
+    request.cursor = first.next_cursor;
+    let second = handle.lane_list(request.clone()).unwrap();
+    assert_eq!(ids(&second), ["lane-003", "lane-002"]);
+    request.cursor = second.next_cursor;
+    assert_eq!(
+        handle.lane_list(request.clone()).unwrap_err(),
+        StorageError::LaneCursor(LaneCursorError::Stale)
+    );
+    // A fresh listing simply no longer has it.
+    assert_eq!(
+        read_listing(&handle, listing(false, None)),
+        [
+            ("lane-005".to_owned(), false),
+            ("lane-004".to_owned(), false),
+            ("lane-003".to_owned(), false),
+            ("lane-002".to_owned(), false),
+        ]
+    );
+}
+
+#[test]
+fn a_closed_lane_the_size_budget_moves_to_the_next_page_does_not_stale_this_one() {
+    // Given: 20 lanes whose entries are about 3 KiB each, so a page ends on size.
+    let f = Fixture::new();
+    let handle = f.handle();
+    for n in 1..=20 {
+        handle.create_lane(new_lane(n, i64::from(n))).unwrap();
+        let mut big = report(LaneStatus::Working, &"s".repeat(1024));
+        big.artifact_refs = vec!["a".repeat(256); 6];
+        big.question_refs = vec!["q".repeat(256)];
+        big.reason_code = Some("r".repeat(64));
+        handle
+            .append_lane_report(&format!("lane-{n:03}"), 1, big, 1_000 + i64::from(n))
+            .unwrap();
+    }
+    let mut pages = Vec::new();
+    let mut request = listing(false, None);
+    loop {
+        let page = handle.lane_list(request.clone()).unwrap();
+        pages.push(ids(&page));
+        match page.next_cursor {
+            Some(next) => request.cursor = Some(next),
+            None => break,
+        }
+    }
+    assert!(
+        pages.len() >= 3 && pages[1].len() < LANE_LIST_PAGE_MAX,
+        "{pages:?}"
+    );
+    // The first lane of the third page is the one the second page's budget pushed out.
+    let pushed = pages[2][0].clone();
+    let pushed_number: u32 = pushed[5..].parse().unwrap();
+
+    // When: a new listing is read up to its first page and that lane is then closed.
+    let mut request = listing(false, None);
+    let first = handle.lane_list(request.clone()).unwrap();
+    assert_eq!(ids(&first), pages[0]);
+    close_by_human(&handle, pushed_number);
+
+    // Then: the second page is whole, and only the page that returns the lane is stale.
+    request.cursor = first.next_cursor;
+    let second = handle.lane_list(request.clone()).unwrap();
+    assert_eq!(ids(&second), pages[1]);
+    request.cursor = second.next_cursor;
+    assert_eq!(
+        handle.lane_list(request).unwrap_err(),
+        StorageError::LaneCursor(LaneCursorError::Stale)
+    );
+}
+
+#[test]
+fn the_full_listing_survives_a_close_between_pages_and_shows_the_lane_as_it_is_then() {
+    let f = Fixture::new();
+    let handle = f.handle();
+    for n in 1..=25 {
+        handle.create_lane(new_lane(n, i64::from(n))).unwrap();
+    }
+    let mut request = listing(true, None);
+    let first = handle.lane_list(request.clone()).unwrap();
+    assert!(first.items.iter().all(|item| !item.closed));
+    close_by_human(&handle, 3);
+    request.cursor = first.next_cursor;
+    let second = handle.lane_list(request).unwrap();
+    // Nothing is skipped; lane-003 keeps its place with its present flag.
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .map(|item| (item.lane_id.as_str(), item.closed))
+            .collect::<Vec<_>>(),
+        [
+            ("lane-005", false),
+            ("lane-004", false),
+            ("lane-003", true),
+            ("lane-002", false),
+            ("lane-001", false)
+        ]
+    );
+}
+
+#[test]
+fn a_lane_reopened_by_a_report_during_a_default_listing_appears_only_in_a_new_listing() {
+    let f = Fixture::new();
+    let handle = f.handle();
+    for n in 1..=25 {
+        handle.create_lane(new_lane(n, i64::from(n))).unwrap();
+    }
+    close_by_human(&handle, 3);
+    let mut request = listing(false, None);
+    let first = handle.lane_list(request.clone()).unwrap();
+    assert_eq!(first.items.len(), LANE_LIST_PAGE_MAX);
+
+    handle
+        .append_lane_report("lane-003", 1, report(LaneStatus::Working, "again"), 2_000)
+        .unwrap();
+
+    // The listing in progress is not changed, ...
+    request.cursor = first.next_cursor;
+    let second = handle.lane_list(request).unwrap();
+    assert_eq!(
+        ids(&second),
+        ["lane-005", "lane-004", "lane-002", "lane-001"]
+    );
+    // ... a new one has the lane, open and newest.
+    let fresh = handle.lane_list(listing(false, None)).unwrap();
+    assert_eq!(fresh.items[0].lane_id, "lane-003");
+    assert!(!fresh.items[0].closed);
 }

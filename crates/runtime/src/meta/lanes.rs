@@ -27,6 +27,8 @@ struct ListArgs {
     cursor: Option<String>,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    include_closed: bool,
 }
 fn default_limit() -> usize {
     20
@@ -272,10 +274,14 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
         ));
     };
     if let Some(after) = args.notifications_after {
-        if after.len() > 256 || args.cursor.is_some() || args.filter.is_some() {
+        if after.len() > 256
+            || args.cursor.is_some()
+            || args.filter.is_some()
+            || args.include_closed
+        {
             return failure(LaneError::new(
                 "invalid_arguments",
-                "notification mode cannot use lane cursor/filter; after must be <=256 bytes",
+                "notification mode cannot use lane cursor/filter or include_closed:true; after must be <=256 bytes",
             ));
         }
         return match store.handle.lane_lead_inbox(thread.clone(), after) {
@@ -298,6 +304,7 @@ pub(super) fn list(state: &mut LoopState, runtime: &AgentRuntime, input: Value) 
         policy: args.filter,
         cursor: args.cursor,
         limit: args.limit,
+        include_closed: args.include_closed,
     }) {
         Ok(page) => {
             let mut dispatch = observed_result(
@@ -491,8 +498,8 @@ pub(super) fn open_spec(name: &str) -> providers::ToolSpec {
 pub(super) fn list_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "Read currently managed lanes in latest real-activity order (lane ID breaks ties), at most 20 entries/16 KiB. Continue with next_cursor and the same filter; stale_cursor requires a fresh listing. Reports are bounded self-reports, not verified completion. Each entry carries the management_revision and request_revision that lane_close takes as expected_*; a Ready notification carries request_revision as of that report. Pass notifications_after (empty string starts) to read durable notification references instead of lanes, at most 20/16 KiB including acknowledged notices; follow next_notifications_after until empty. Do not combine notification mode with lane cursor/filter. Reads do not update activity or wake anyone.",
-        json!({"notifications_after":{"type":"string","maxLength":256},"filter":{"enum":["attached","summary"]},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}}),
+        "Read managed lanes in latest real-activity order (lane ID breaks ties), at most 20 entries/16 KiB. By default a lane whose close currently stands is left out; pass include_closed:true to list closed lanes too. Each entry's closed is true while its close stands as of this read; a new input or report to the lane clears the close and it is listed again by default. Continue with next_cursor and the same filter and include_closed; stale_cursor (also when a lane in the listing was closed meanwhile) requires a fresh listing. Reports are bounded self-reports, not verified completion. Each entry carries the management_revision and request_revision that lane_close takes as expected_*; a Ready notification carries request_revision as of that report. Pass notifications_after (empty string starts) to read durable notification references instead of lanes, at most 20/16 KiB including acknowledged notices; follow next_notifications_after until empty. Do not combine notification mode with lane cursor/filter or include_closed:true. Reads do not update activity or wake anyone.",
+        json!({"notifications_after":{"type":"string","maxLength":256},"filter":{"enum":["attached","summary"]},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20},"include_closed":{"type":"boolean","default":false}}),
         &[],
     )
 }
@@ -537,7 +544,7 @@ mod observation_tests {
     fn item() -> storage::lanes::LaneListItem {
         storage::lanes::LaneListItem {
             lane_id:"lane".into(),thread_id:"thread".into(),policy:LanePolicy::Attached,
-            management_revision:0,brief_revision:0,request_revision:0,objective_preview:"objective".into(),
+            management_revision:0,brief_revision:0,request_revision:0,closed:false,objective_preview:"objective".into(),
             workspace:Default::default(),root_run_id:Some("root".into()),generation:1,
             created_at_ns:1,last_activity_at_ns:1,
             latest_report:Some(serde_json::from_value(json!({
