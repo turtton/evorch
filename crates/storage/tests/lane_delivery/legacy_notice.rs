@@ -63,7 +63,7 @@ fn undecodable_notice_is_set_aside_and_decodable_ones_are_claimed() {
         .iter()
         .map(|n| n.notification_id.clone())
         .collect();
-    assert_eq!(ids, [current.clone()]);
+    assert_eq!(ids.as_slice(), std::slice::from_ref(&current));
     assert!(matches!(
         claimed.notifications[0].kind,
         LaneNotificationKind::Ready { .. }
