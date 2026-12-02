@@ -382,11 +382,15 @@ expect fail "another feature cannot enable the watchdog target" watchdog_manifes
 # Every job that runs a product test depends on the sealed artifact job and
 # installs it; the artifact job builds it.
 ci_job() { awk -v job="$1" '$0 ~ "^  " job ":$" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$ci"; }
-job_has() { ci_job "$1" | grep -q -e "$2"; }
+# Read the whole block before matching: under pipefail, `awk | grep -q` fails
+# with SIGPIPE when grep exits on an early match while awk is still writing.
+job_has() { local block; block=$(ci_job "$1") && grep -q -e "$2" <<< "$block"; }
 # The `ci` job's needs list (the aggregate gate) holds the product artifact job,
 # wherever the list puts it.
 gate_needs_product() { # <ci.yml>
-  awk '/^  ci:$/ { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$1" | grep -Eq '^    needs: \[([^]]*, )?product-artifact(,[^]]*)?\]$'
+  local block
+  block=$(awk '/^  ci:$/ { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$1") &&
+    grep -Eq '^    needs: \[([^]]*, )?product-artifact(,[^]]*)?\]$' <<< "$block"
 }
 # A job that runs a product test is not ordered after the artifact job by `needs`:
 # it waits for that job's success and installs the artifact before its first
