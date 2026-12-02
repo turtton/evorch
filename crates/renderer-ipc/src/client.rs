@@ -24,7 +24,7 @@ use crate::codec::{
 use crate::protocol::{
     Ack, EventFrame, EventKind, FrameMeta, Notices, OpenArtifact, Outcome, PROTOCOL_VERSION,
     RemoteError, RendererGeneration, Reply, Request, RequestFrame, RequestId, ResponseFrame,
-    SessionId, TabId, Viewport,
+    SessionId, SnapshotArtifact, TabId, Viewport,
 };
 use crate::shared::{FRAME_BUDGET_BYTES, FramePool, ReceivedFrame};
 
@@ -85,12 +85,19 @@ pub struct ClientConfig {
     /// The generation the core assigned to this helper incarnation.
     pub generation: RendererGeneration,
     /// How long the helper may take to answer `Hello`, which includes starting
-    /// the browser engine.
+    /// the browser engine. If the engine start hangs while the connection stays open, neither an
+    /// answer nor a disconnect arrives to end the wait; this protects the connection before any
+    /// request body is sent, and it is no page deadline.
     pub hello_timeout: Duration,
-    /// Bounds a write, and the remainder of a message once it has begun.
+    /// Bounds a write, and the remainder of a message once it has begun. A peer that stops
+    /// reading or stalls inside a message neither completes nor disconnects, so no event ends the
+    /// wait; this is a transfer guard, not a measure of a page's progress.
     pub io_timeout: Duration,
     /// Extra wait, beyond a request's own `timeout_ms`, for the answer to come
-    /// back.
+    /// back. It protects the requests that carry a `timeout_ms` (and `CloseSession`, which has
+    /// none: a close answer that never comes while the connection stays open is ended only by
+    /// this). A card snapshot does not use it: that request has no deadline, and its picture is
+    /// never waited for by a timer.
     pub reply_grace: Duration,
     /// Budget and recycling for the pixel memory this connection receives.
     /// The core passes one pool to every incarnation so frames a data sender
@@ -135,6 +142,58 @@ pub struct ClientStats {
 }
 
 type Response = Result<(Reply, Vec<u8>), ClientError>;
+
+/// The answer of a card snapshot that is still on its way. Dropping it gives the answer up: a
+/// response that comes later is counted and discarded, and the helper's snapshot is ended by
+/// closing its session, not by this.
+pub struct PendingSnapshot {
+    inner: Arc<Inner>,
+    id: RequestId,
+    reply: std::sync::mpsc::Receiver<Response>,
+}
+
+impl PendingSnapshot {
+    /// The PNG, or why there is none, once the helper has answered or the connection has
+    /// ended; `None` before that. Never waits.
+    pub fn try_take(&self) -> Option<Result<Vec<u8>, ClientError>> {
+        match self.reply.try_recv() {
+            Ok(answer) => Some(Self::png(answer)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(self.lost())),
+        }
+    }
+
+    /// Blocks until [`try_take`](Self::try_take) would answer. It has no deadline of its own:
+    /// the helper answers every snapshot (its safety valve ends one that never finishes), and
+    /// the connection ending answers it too.
+    pub fn wait(&self) -> Result<Vec<u8>, ClientError> {
+        match self.reply.recv() {
+            Ok(answer) => Self::png(answer),
+            Err(_) => Err(self.lost()),
+        }
+    }
+
+    fn lost(&self) -> ClientError {
+        match self.inner.closed() {
+            Some(reason) => ClientError::Closed(reason),
+            None => ClientError::Local("the snapshot answer was lost".into()),
+        }
+    }
+
+    fn png(answer: Response) -> Result<Vec<u8>, ClientError> {
+        match answer {
+            Ok((Reply::Png, png)) => Ok(png),
+            Ok((other, _)) => Err(ClientError::Local(format!("unexpected reply {other:?}"))),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Drop for PendingSnapshot {
+    fn drop(&mut self) {
+        lock(&self.inner.pending).remove(&self.id);
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -645,6 +704,52 @@ impl RendererClient {
             (Reply::Opened { viewport, .. }, _) => Ok(viewport),
             (other, _) => Err(ClientError::Local(format!("unexpected reply {other:?}"))),
         }
+    }
+
+    /// Sends a card snapshot request and returns without waiting for the picture. The request
+    /// is on the wire, in order with the requests before and after it, when this returns; the
+    /// answer is then taken from the returned [`PendingSnapshot`], which holds it even when it
+    /// arrives before anyone asks. The helper takes its time from the page, not from this call,
+    /// so there is no deadline here: the answer ends with the helper's own (a picture, a
+    /// failure, the valve) or with the connection closing. Ending the snapshot earlier is
+    /// `close_session` of its session.
+    pub fn snapshot_artifact(
+        &self,
+        snapshot: SnapshotArtifact,
+        body: &[u8],
+    ) -> Result<PendingSnapshot, ClientError> {
+        if let Some(reason) = self.inner.closed() {
+            return Err(ClientError::Closed(reason));
+        }
+        let id = RequestId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
+        let frame = RequestFrame {
+            generation: self.inner.generation,
+            id,
+            request: Request::SnapshotArtifact(snapshot),
+        };
+        let meta = encode_meta(&frame).map_err(|error| ClientError::Local(error.to_string()))?;
+        let (reply_tx, reply_rx) = channel();
+        lock(&self.inner.pending).insert(id, reply_tx);
+        let written = {
+            let writer = lock(&self.inner.writer);
+            write_message(&*writer, Kind::Request, &meta, body, CONTROL_LIMITS)
+        };
+        if let Err(error) = written {
+            lock(&self.inner.pending).remove(&id);
+            return Err(match error {
+                // Nothing was sent; the channel is still usable.
+                CodecError::TooLarge { .. } => ClientError::Local(error.to_string()),
+                other => {
+                    self.inner.peer_ended(other);
+                    ClientError::Closed(self.inner.closed().unwrap_or(CloseReason::PeerClosed))
+                }
+            });
+        }
+        Ok(PendingSnapshot {
+            inner: Arc::clone(&self.inner),
+            id,
+            reply: reply_rx,
+        })
     }
 
     pub fn resize(&self, tab: TabId, viewport: Viewport) -> Result<(), ClientError> {

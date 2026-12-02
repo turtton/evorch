@@ -114,7 +114,9 @@ pub use entry_routing::{
     COORDINATION_KEYWORDS, DIRECT_KEYWORDS, EntryRouter, LocalVerdict, RoutingDecision,
     UncertainReason, classify_local,
 };
-pub use error::{RunRestoreFailure, RuntimeError};
+pub use error::{
+    CorruptContextError, CorruptContextKind, RunRestoreFailure, RunRestoreFailureKind, RuntimeError,
+};
 pub use escalation::{EscalationMemo, EscalationSettings};
 pub use event_bus::{AgentRunPhase, RoutingSource};
 pub use restore::ChatForkSeed;

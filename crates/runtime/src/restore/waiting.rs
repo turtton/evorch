@@ -172,27 +172,26 @@ pub(crate) fn validate_recovery_waits(
     record: &storage::RunContextRecord,
     waits: &[DurableWait],
 ) -> Result<(), crate::RuntimeError> {
-    let check = || -> Result<(), String> {
-        let d: RunRestoreDescriptor =
-            serde_json::from_str(&record.config_json).map_err(|e| e.to_string())?;
-        let messages: Vec<Message> =
-            serde_json::from_str(&record.messages_json).map_err(|e| e.to_string())?;
-        if (d.recovery_boundary == Some(CheckpointBoundary::ToolsWaiting)) != !waits.is_empty()
-            || d.recovery_waits != waits
-            || !d.interrupted_tool_calls.is_empty()
-        {
-            return Err("ToolsWaiting boundary/evidence mismatch or unconfirmed effects".into());
-        }
-        let run = record
-            .run_id
-            .parse::<crate::RunId>()
-            .map_err(|e| e.to_string())?;
-        validate_wait_messages(run, &messages, waits)
-    };
-    check().map_err(|reason| crate::RuntimeError::RunRestoreFailed {
+    let fail = |cause: crate::CorruptContextError| crate::RuntimeError::RunRestoreFailed {
         run_id: record.run_id.clone(),
-        reason: crate::RunRestoreFailure::CorruptContext(reason),
-    })
+        reason: crate::RunRestoreFailure::CorruptContext(cause),
+    };
+    let d: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
+        .map_err(|error| fail(crate::CorruptContextError::descriptor_json(error)))?;
+    let messages: Vec<Message> = serde_json::from_str(&record.messages_json)
+        .map_err(|error| fail(crate::CorruptContextError::messages_json(error)))?;
+    if (d.recovery_boundary == Some(CheckpointBoundary::ToolsWaiting)) != !waits.is_empty()
+        || d.recovery_waits != waits
+        || !d.interrupted_tool_calls.is_empty()
+    {
+        return Err(fail(crate::CorruptContextError::wait_boundary()));
+    }
+    let run = record
+        .run_id
+        .parse::<crate::RunId>()
+        .map_err(|error| fail(crate::CorruptContextError::run_id(error)))?;
+    validate_wait_messages(run, &messages, waits)
+        .map_err(|reason| fail(crate::CorruptContextError::wait_contract(reason)))
 }
 
 impl RestoredState {

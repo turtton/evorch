@@ -1,6 +1,6 @@
 use super::*;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
-use crate::{RunRestoreFailure, RunStore};
+use crate::{CorruptContextError, RunRestoreFailure, RunStore};
 
 mod registration;
 #[cfg(test)]
@@ -133,15 +133,19 @@ impl AgentRuntime {
                 }
                 None => return Err(unknown_run(recipient)),
             };
-            let identity = store
-                .restore_parent(recipient)
-                .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+            let identity = store.restore_parent(recipient).map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::parent_read(error),
+                ))
+            })?;
             let Some(parent_id) = identity else {
                 let known = previous.is_some()
                     || !store
                         .ledger_entries(recipient)
                         .map_err(|error| {
-                            fail(RunRestoreFailure::CorruptContext(error.to_string()))
+                            fail(RunRestoreFailure::CorruptContext(
+                                CorruptContextError::ledger_read(error),
+                            ))
                         })?
                         .is_empty();
                 return Err(if known {
@@ -153,8 +157,10 @@ impl AgentRuntime {
             let parent = parent_id
                 .as_deref()
                 .map(|id| {
-                    id.parse::<RunId>().map_err(|_| {
-                        fail(RunRestoreFailure::CorruptContext("parent run ID".into()))
+                    id.parse::<RunId>().map_err(|error| {
+                        fail(RunRestoreFailure::CorruptContext(
+                            CorruptContextError::parent_run_id(error),
+                        ))
                     })
                 })
                 .transpose()?;
@@ -183,14 +189,22 @@ impl AgentRuntime {
                 });
             let bundle = store
                 .restore_bundle(recipient)
-                .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?
+                .map_err(|error| {
+                    fail(RunRestoreFailure::CorruptContext(
+                        CorruptContextError::snapshot_bundle_read(error),
+                    ))
+                })?
                 .ok_or_else(|| fail(RunRestoreFailure::MissingContext))?;
             let mut record = bundle.record.clone();
             let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-                .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+                .map_err(|error| {
+                    fail(RunRestoreFailure::CorruptContext(
+                        CorruptContextError::descriptor_json(error),
+                    ))
+                })?;
             if descriptor.parent_run_id != parent || descriptor.role != record.role {
                 return Err(fail(RunRestoreFailure::CorruptContext(
-                    "descriptor identity".into(),
+                    CorruptContextError::descriptor_identity(),
                 )));
             }
             let role = Role::from_name(&descriptor.role)
@@ -209,8 +223,11 @@ impl AgentRuntime {
             descriptor.restorable = false;
             descriptor.non_restorable_reason = Some("snapshot_consumed".into());
             record.restorable = false;
-            record.config_json = serde_json::to_string(&descriptor)
-                .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+            record.config_json = serde_json::to_string(&descriptor).map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::descriptor_encode(error),
+                ))
+            })?;
             let config = RunConfig {
                 name: descriptor.name,
                 lane_scope: descriptor.lane_scope,

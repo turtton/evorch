@@ -95,6 +95,21 @@ pub(crate) fn open_selected(selection: &TargetSelection) -> std::io::Result<Open
     }
 }
 
+/// [`open_selected`], also returning the directories of the region that the walk
+/// passed on the way to the target (see `TargetSelection::open_with_ancestors`).
+pub(crate) fn open_selected_with_ancestors(
+    selection: &TargetSelection,
+) -> std::io::Result<(OpenedTarget, Vec<sandbox::pinned::Ancestor>)> {
+    #[cfg(test)]
+    {
+        selection.open_with_ancestors_observed(&mut |reached| hook::fire(reached))
+    }
+    #[cfg(not(test))]
+    {
+        selection.open_with_ancestors()
+    }
+}
+
 /// Opens an approved directory as a pass-through descriptor, with the same
 /// test observer as [`open_selected`].
 pub(crate) fn open_pass_through_selected(

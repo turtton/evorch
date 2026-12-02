@@ -3022,11 +3022,12 @@ impl AgentRuntime {
             if let Some((objective, criteria)) = initial_goal {
                 let created = self
                     .goal_thread(run_id)
-                    .ok_or_else(|| "missing thread binding".to_string())
+                    .ok_or_else(crate::CorruptContextError::missing_thread_binding)
                     .and_then(|thread| {
                         self.create_thread_goal(&thread, run_id, objective, criteria)
+                            .map_err(crate::CorruptContextError::goal_rejected)
                     });
-                if let Err(reason) = created {
+                if let Err(cause) = created {
                     // The receipt is already accepted but the input never queues.
                     if let Some(prompt_id) = &prompt_id {
                         self.settle_host_inputs(
@@ -3040,7 +3041,7 @@ impl AgentRuntime {
                     }
                     return Err(RuntimeError::RunRestoreFailed {
                         run_id: run_id.to_string(),
-                        reason: crate::RunRestoreFailure::CorruptContext(reason),
+                        reason: crate::RunRestoreFailure::CorruptContext(cause),
                     });
                 }
             }

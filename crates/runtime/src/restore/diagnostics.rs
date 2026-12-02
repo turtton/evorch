@@ -1,7 +1,7 @@
 //! Read-only restoration status for CLI, GUI, and task inspection.
 
 use super::{InterruptedToolCall, RestoredState, RunRestoreDescriptor, TeamRestoreIdentity};
-use crate::{AgentRuntime, RunId, RunRestoreFailure, RuntimeError};
+use crate::{AgentRuntime, CorruptContextError, RunId, RunRestoreFailure, RuntimeError};
 use serde::{Deserialize, Serialize};
 
 /// A saved checkpoint describes available history, never proof of current authority.
@@ -30,27 +30,27 @@ impl AgentRuntime {
         &self,
         run_id: RunId,
     ) -> Result<Option<RunRestoreDiagnostics>, RuntimeError> {
-        let fail = |reason| RuntimeError::RunRestoreFailed {
+        let fail = |cause: CorruptContextError| RuntimeError::RunRestoreFailed {
             run_id: run_id.to_string(),
-            reason: RunRestoreFailure::CorruptContext(reason),
+            reason: RunRestoreFailure::CorruptContext(cause),
         };
         let Some(store) = self.shared.run_store.get() else {
             return Ok(None);
         };
         let Some(record) = store
             .restore_record(run_id)
-            .map_err(|error| fail(error.to_string()))?
+            .map_err(|error| fail(CorruptContextError::snapshot_bundle_read(error)))?
         else {
             return Ok(None);
         };
-        let descriptor: RunRestoreDescriptor =
-            serde_json::from_str(&record.config_json).map_err(|error| fail(error.to_string()))?;
+        let descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
+            .map_err(|error| fail(CorruptContextError::descriptor_json(error)))?;
         // Validate complete history even when incomplete tool effects block executing it.
         let mut history_record = record.clone();
         let mut history_descriptor = descriptor.clone();
         history_descriptor.interrupted_tool_calls.clear();
-        history_record.config_json =
-            serde_json::to_string(&history_descriptor).map_err(|error| fail(error.to_string()))?;
+        history_record.config_json = serde_json::to_string(&history_descriptor)
+            .map_err(|error| fail(CorruptContextError::descriptor_encode(error)))?;
         // A retired Waiting root still has a ToolsWaiting checkpoint. Its
         // paired calls are not yet in the history; validate the wait records
         // before reporting the role used to renew current chat authority.

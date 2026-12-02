@@ -236,10 +236,28 @@ async fn legacy_history_is_reserved_before_same_run_resume_or_new_chat_and_failu
             }
         };
         shell.fail.store(true, Ordering::Relaxed);
-        assert!(matches!(
-            restore(),
-            Err(RuntimeError::RunRestoreFailed { .. })
-        ));
+        let error = restore().unwrap_err();
+        let RuntimeError::RunRestoreFailed {
+            reason: RunRestoreFailure::CorruptContext(cause),
+            ..
+        } = &error
+        else {
+            panic!("expected a corrupt context, got {error:?}");
+        };
+        assert_eq!(
+            cause.kind(),
+            crate::CorruptContextKind::ShellHandleReservation
+        );
+        // The executor's own error is the source, and the detail the run always showed.
+        let reservation = tools::ToolError::Io {
+            detail: "forced allocator failure".into(),
+        };
+        assert_eq!(
+            std::error::Error::source(cause)
+                .and_then(|source| source.downcast_ref::<tools::ToolError>()),
+            Some(&reservation)
+        );
+        assert_eq!(cause.to_string(), reservation.to_string());
         assert_eq!(
             store.restore_record(run).unwrap().unwrap().messages_json,
             before

@@ -70,6 +70,19 @@ cargo run -q -p evorch -- inspect events --around <unix-ns> [--window-ms 5000]
 `events --run` は、payload のどこかの `run_id` がその run と一致するイベントだけを返す。
 親子関係（`parent_run_id`）だけでは一致しない。子 run は `children` から個別に辿る。
 
+run をまたいだ集計（生 SQL は使わない）。1 回で 1 軸、本文は出さず件数と数値だけを返す:
+
+```sh
+cargo run -q -p evorch -- inspect stats tools --role worker       # role・root/child・tool ごとの開始数と使った run 数
+cargo run -q -p evorch -- inspect stats requests --model <model-id>   # provider・model ごとの失敗率、TTFT・所要時間の p50/p90、token 合計、生成速度
+cargo run -q -p evorch -- inspect stats events                   # kind・subkind ごとの件数
+```
+
+- 期間は `[--since, --until)`（Unix ns）。省略すると、実行時の現在時刻までの直近 24 時間。`--format table` で表にできる。
+- `--project` は project ID の完全一致、`--role` は大文字小文字を区別しない。
+- `requests` で `--model` はその attempt のモデル。`tools` / `events` の `--model` は「期間内にそのモデルの attempt を 1 件以上持つ run」のイベントで、個々の tool をそのモデルが呼んだことは意味しない（モデルを切り替えた run は両方のモデルで現れる）。
+- `requests` は保持中の明細行だけの統計で、日次ロールアップ後の古い要求は含まない。
+
 ## 3. code ごとの見どころ
 
 | code | まず見るもの |

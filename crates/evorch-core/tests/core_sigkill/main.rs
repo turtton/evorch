@@ -35,7 +35,6 @@ const CELLS: &[&str] = &[
     "observer_pty_fd_reuse",
     "shell",
     "shell_pty",
-    "grep",
     "git_diff",
     "git_read",
     "bwrap_probe",

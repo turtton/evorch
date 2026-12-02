@@ -1,6 +1,6 @@
 use super::*;
-use crate::RunRestoreFailure;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
+use crate::{CorruptContextError, RunRestoreFailure};
 pub(crate) use reservation::SnapshotReservation;
 
 mod deferred_resume;
@@ -401,7 +401,11 @@ impl AgentRuntime {
             && let Some(receipt) = store
                 .handle
                 .handoff_for_source(run_id.to_string())
-                .map_err(|e| fail(RunRestoreFailure::CorruptContext(e.to_string())))?
+                .map_err(|e| {
+                    fail(RunRestoreFailure::CorruptContext(
+                        CorruptContextError::handoff_read(e),
+                    ))
+                })?
             && receipt.state.is_committed()
             && !(self.inspect_agent(run_id).is_ok_and(|entry| {
                 matches!(
@@ -480,14 +484,22 @@ impl AgentRuntime {
         let store = store.ok_or_else(|| fail(RunRestoreFailure::StorageNotConfigured))?;
         let bundle = store
             .restore_bundle(run_id)
-            .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?
+            .map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::snapshot_bundle_read(error),
+                ))
+            })?
             .ok_or_else(|| fail(RunRestoreFailure::MissingContext))?;
         let mut record = bundle.record.clone();
         if !operator_resume && record.terminal_phase == "Stopped" {
             return Err(fail(RunRestoreFailure::StoppedByOperator));
         }
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-            .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+            .map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::descriptor_json(error),
+                ))
+            })?;
         if retained.is_some() {
             self.validate_retained_history_restore(&record, &descriptor, &authority)?;
         } else {
@@ -522,7 +534,7 @@ impl AgentRuntime {
             || record.parent_run_id.is_some()
         {
             return Err(fail(RunRestoreFailure::CorruptContext(
-                "goal identity".into(),
+                CorruptContextError::goal_identity(),
             )));
         }
         let named_thread = descriptor.name.as_deref().and_then(|name| {
@@ -538,11 +550,15 @@ impl AgentRuntime {
         if let Some((objective, criteria)) = &authority.initial_thread_goal {
             let thread = thread.as_deref().ok_or_else(|| {
                 fail(RunRestoreFailure::CorruptContext(
-                    "missing thread binding".into(),
+                    CorruptContextError::missing_thread_binding(),
                 ))
             })?;
             self.validate_new_thread_goal(thread, objective, criteria)
-                .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
+                .map_err(|reason| {
+                    fail(RunRestoreFailure::CorruptContext(
+                        CorruptContextError::goal_rejected(reason),
+                    ))
+                })?;
         }
         let deferred = after_stop.as_ref().filter(|fence| fence.is_deferred());
         if deferred.is_some() || operator_resume {
@@ -657,7 +673,7 @@ impl AgentRuntime {
                     .is_none_or(|id| id.role() != role.config_key())
             {
                 return Err(fail(RunRestoreFailure::CorruptContext(
-                    "invalid saved wait category".into(),
+                    CorruptContextError::wait_category(),
                 )));
             }
             authority.category.clone_from(&descriptor.category);
@@ -781,15 +797,20 @@ impl AgentRuntime {
                     role: providers::Role::User,
                     content: vec![providers::ContentBlock::Text { text: sent.into() }],
                 });
-                record.messages_json = serde_json::to_string(&history)
-                    .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+                record.messages_json = serde_json::to_string(&history).map_err(|error| {
+                    fail(RunRestoreFailure::CorruptContext(
+                        CorruptContextError::messages_encode(error),
+                    ))
+                })?;
             }
             if let Some(prompt_id) = &prompt_id {
                 if !after_wait {
                     restored.host_inputs.push(prompt_id.clone());
                     record.host_inputs_json = serde_json::to_string(&restored.host_inputs)
                         .map_err(|error| {
-                            fail(RunRestoreFailure::CorruptContext(error.to_string()))
+                            fail(RunRestoreFailure::CorruptContext(
+                                CorruptContextError::host_inputs_encode(error),
+                            ))
                         })?;
                 }
                 let now = crate::run_store::review_time_ns();
@@ -834,8 +855,11 @@ impl AgentRuntime {
         } else {
             None
         };
-        record.config_json = serde_json::to_string(&descriptor)
-            .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+        record.config_json = serde_json::to_string(&descriptor).map_err(|error| {
+            fail(RunRestoreFailure::CorruptContext(
+                CorruptContextError::descriptor_encode(error),
+            ))
+        })?;
         let review = self.chat_review_context(store, run_id)?;
         for receipt in &mut host_input.inserts {
             receipt.root_run_id.clone_from(&review.root_run_id);
@@ -859,8 +883,11 @@ impl AgentRuntime {
             reference.annotate(row);
             descriptor.pending_reference_id = None;
             restored.pending_reference_id = None;
-            record.config_json = serde_json::to_string(&descriptor)
-                .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+            record.config_json = serde_json::to_string(&descriptor).map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::descriptor_encode(error),
+                ))
+            })?;
         }
         // The receipt names the evidence it stands for (its final key).
         if let Some(row) = evidence.first() {
@@ -875,13 +902,17 @@ impl AgentRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let expected = restored.snapshot_revision.get().ok_or_else(|| {
                 fail(RunRestoreFailure::CorruptContext(
-                    "snapshot revision is unknown".into(),
+                    CorruptContextError::unknown_snapshot_revision(),
                 ))
             })?;
             let write = restored
                 .provenance
                 .write(record.clone(), expected)
-                .map_err(|e| fail(RunRestoreFailure::CorruptContext(e.to_string())))?;
+                .map_err(|e| {
+                    fail(RunRestoreFailure::CorruptContext(
+                        CorruptContextError::provenance_write(e),
+                    ))
+                })?;
             let reference = prompt
                 .and(pending_reference.as_ref())
                 .map(|p| p.reference_id.as_str());
@@ -1023,8 +1054,11 @@ impl AgentRuntime {
             RunContinuation::Restored(restored)
         };
         if let Some(thread) = &thread {
-            self.bind_thread_root(thread, run_id)
-                .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
+            self.bind_thread_root(thread, run_id).map_err(|reason| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::thread_binding(reason),
+                ))
+            })?;
         }
         if prompt.is_some()
             && let Err(error) = self.record_lane_user_intervention(run_id, "")
@@ -1038,11 +1072,15 @@ impl AgentRuntime {
         if let Some((objective, criteria)) = config.initial_thread_goal.take() {
             let thread = self.goal_thread(run_id).ok_or_else(|| {
                 fail(RunRestoreFailure::CorruptContext(
-                    "missing thread binding".into(),
+                    CorruptContextError::missing_thread_binding(),
                 ))
             })?;
             self.create_thread_goal(&thread, run_id, objective, criteria)
-                .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
+                .map_err(|reason| {
+                    fail(RunRestoreFailure::CorruptContext(
+                        CorruptContextError::goal_rejected(reason),
+                    ))
+                })?;
         }
         if let Some(prompt) = prompt {
             self.goal_user_input(run_id, prompt);
@@ -1064,7 +1102,11 @@ impl AgentRuntime {
                 store
                     .handle
                     .resume_handoff_start(run_id.to_string())
-                    .map_err(|e| fail(RunRestoreFailure::CorruptContext(e.to_string())))?;
+                    .map_err(|e| {
+                        fail(RunRestoreFailure::CorruptContext(
+                            CorruptContextError::handoff_write(e),
+                        ))
+                    })?;
             }
         }
         let admission = self.try_spawn_run_preadmitted(
@@ -1096,15 +1138,15 @@ impl AgentRuntime {
         let Some(store) = self.shared.run_store.get() else {
             return Ok(None);
         };
-        let fail = |reason| RuntimeError::RunRestoreFailed {
+        let fail = |cause: CorruptContextError| RuntimeError::RunRestoreFailed {
             run_id: format!("chat:{thread_id}"),
-            reason: RunRestoreFailure::CorruptContext(reason),
+            reason: RunRestoreFailure::CorruptContext(cause),
         };
         let mut latest = None;
         for role in [Role::Worker, Role::Orchestrator] {
             if let Some(record) = store
                 .latest_terminal_named(&format!("chat:{}:{thread_id}", role.name()))
-                .map_err(|error| fail(error.to_string()))?
+                .map_err(|error| fail(CorruptContextError::terminal_record_read(error)))?
                 && latest
                     .as_ref()
                     .is_none_or(|previous: &storage::RunContextRecord| {
@@ -1120,10 +1162,15 @@ impl AgentRuntime {
         if latest.is_none() {
             latest = store
                 .bound_root_terminal(thread_id)
-                .map_err(|error| fail(error.to_string()))?;
+                .map_err(|error| fail(CorruptContextError::terminal_record_read(error)))?;
         }
         latest
-            .map(|record| crate::meta::parse_run_id(&record.run_id).map_err(fail))
+            .map(|record| {
+                record
+                    .run_id
+                    .parse::<RunId>()
+                    .map_err(|error| fail(CorruptContextError::saved_run_id(error)))
+            })
             .transpose()
     }
 
@@ -1213,7 +1260,9 @@ impl AgentRuntime {
             self.validate_new_thread_goal(thread_id, objective, criteria)
                 .map_err(|reason| RuntimeError::RunRestoreFailed {
                     run_id: format!("chat:{thread_id}"),
-                    reason: RunRestoreFailure::CorruptContext(reason),
+                    reason: RunRestoreFailure::CorruptContext(CorruptContextError::goal_rejected(
+                        reason,
+                    )),
                 })?;
         }
         let name = format!("chat:{}:{thread_id}", role.name());
@@ -1230,25 +1279,27 @@ impl AgentRuntime {
                     run_id: name.clone(),
                     reason,
                 };
+                let corrupt =
+                    |cause: CorruptContextError| fail(RunRestoreFailure::CorruptContext(cause));
                 let record = store
                     .latest_terminal_chat_for_role(thread_id, role)
-                    .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?;
+                    .map_err(|error| corrupt(CorruptContextError::terminal_record_read(error)))?;
                 match record {
                     None => match seed.as_ref() {
                         None => None,
                         Some(seed) => {
-                            if let Some(source) = store
-                                .restore_record(
-                                    crate::meta::parse_run_id(&seed.source_run_id)
-                                        .map_err(|e| fail(RunRestoreFailure::CorruptContext(e)))?,
-                                )
-                                .map_err(|e| {
-                                    fail(RunRestoreFailure::CorruptContext(e.to_string()))
-                                })?
+                            if let Some(source) =
+                                store
+                                    .restore_record(seed.source_run_id.parse::<RunId>().map_err(
+                                        |e| corrupt(CorruptContextError::saved_run_id(e)),
+                                    )?)
+                                    .map_err(|e| {
+                                        corrupt(CorruptContextError::snapshot_bundle_read(e))
+                                    })?
                             {
                                 let descriptor: RunRestoreDescriptor =
                                     serde_json::from_str(&source.config_json).map_err(|e| {
-                                        fail(RunRestoreFailure::CorruptContext(e.to_string()))
+                                        corrupt(CorruptContextError::descriptor_json(e))
                                     })?;
                                 config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                                 config.spawn_credits = descriptor.spawn_credits.clone();
@@ -1257,13 +1308,15 @@ impl AgentRuntime {
                         }
                     },
                     Some(record) => {
-                        let source = crate::meta::parse_run_id(&record.run_id)
-                            .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
+                        let source = record
+                            .run_id
+                            .parse::<RunId>()
+                            .map_err(|reason| corrupt(CorruptContextError::saved_run_id(reason)))?;
                         self.ensure_replay_allowed(source)?;
                         self.ensure_no_saved_compaction(source)?;
                         let descriptor: RunRestoreDescriptor =
                             serde_json::from_str(&record.config_json).map_err(|error| {
-                                fail(RunRestoreFailure::CorruptContext(error.to_string()))
+                                corrupt(CorruptContextError::descriptor_json(error))
                             })?;
                         self.validate_history_restore(&record, &descriptor, &config)?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
@@ -1285,8 +1338,8 @@ impl AgentRuntime {
                         }
                         route_pins = descriptor.route_pins;
                         restored_source =
-                            Some(crate::meta::parse_run_id(&record.run_id).map_err(|reason| {
-                                fail(RunRestoreFailure::CorruptContext(reason))
+                            Some(record.run_id.parse::<RunId>().map_err(|reason| {
+                                corrupt(CorruptContextError::saved_run_id(reason))
                             })?);
                         let mut restored = RestoredState::for_conversation(&record)?;
                         // The history continues under a new run ID, whose first
@@ -1294,10 +1347,12 @@ impl AgentRuntime {
                         restored.snapshot_revision =
                             crate::restore::revision::SnapshotRevision::fresh();
                         let receipts = restored.take_lifecycle_receipts();
-                        let source = crate::meta::parse_run_id(&record.run_id)
-                            .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
+                        let source = record
+                            .run_id
+                            .parse::<RunId>()
+                            .map_err(|reason| corrupt(CorruptContextError::saved_run_id(reason)))?;
                         if let Some(bundle) = store.restore_bundle(source).map_err(|error| {
-                            fail(RunRestoreFailure::CorruptContext(error.to_string()))
+                            corrupt(CorruptContextError::snapshot_bundle_read(error))
                         })? {
                             if bundle.record.messages_json == record.messages_json
                                 && bundle.record.checkpoints_json == record.checkpoints_json
@@ -1306,12 +1361,10 @@ impl AgentRuntime {
                                     crate::restore::provenance::ConversationProvenance::from_bundle(
                                         &bundle,
                                     );
-                                let messages: Vec<providers::Message> = serde_json::from_str(
-                                    &record.messages_json,
-                                )
-                                .map_err(|error| {
-                                    fail(RunRestoreFailure::CorruptContext(error.to_string()))
-                                })?;
+                                let messages: Vec<providers::Message> =
+                                    serde_json::from_str(&record.messages_json).map_err(
+                                        |error| corrupt(CorruptContextError::messages_json(error)),
+                                    )?;
                                 let context_len = messages
                                     .iter()
                                     .filter(|message| message.role != providers::Role::System)
@@ -1499,9 +1552,9 @@ impl AgentRuntime {
             self.inherit_user_questions(source, run_id, &restored.messages)
                 .map_err(|reason| RuntimeError::RunRestoreFailed {
                     run_id: source.to_string(),
-                    reason: RunRestoreFailure::CorruptContext(format!(
-                        "question inheritance failed: {reason}"
-                    )),
+                    reason: RunRestoreFailure::CorruptContext(
+                        CorruptContextError::question_inheritance(reason),
+                    ),
                 })?;
         }
         let continuation = match restored {
@@ -1514,7 +1567,9 @@ impl AgentRuntime {
         self.bind_thread_root(thread_id, run_id).map_err(|reason| {
             RuntimeError::RunRestoreFailed {
                 run_id: run_id.to_string(),
-                reason: RunRestoreFailure::CorruptContext(reason),
+                reason: RunRestoreFailure::CorruptContext(CorruptContextError::thread_binding(
+                    reason,
+                )),
             }
         })?;
         crate::thread_lineage::record_chat_root(
@@ -1529,7 +1584,9 @@ impl AgentRuntime {
             self.create_thread_goal(thread_id, run_id, objective, criteria)
                 .map_err(|reason| RuntimeError::RunRestoreFailed {
                     run_id: run_id.to_string(),
-                    reason: RunRestoreFailure::CorruptContext(reason),
+                    reason: RunRestoreFailure::CorruptContext(CorruptContextError::goal_rejected(
+                        reason,
+                    )),
                 })?;
         }
         self.goal_user_input(run_id, &host.typed);
@@ -1634,11 +1691,18 @@ impl AgentRuntime {
         self.deny_deleted_run(&seed.source_run_id)
             .map_err(|deleted| fail(RunRestoreFailure::ThreadDeleted(deleted)))?;
 
-        let source = crate::meta::parse_run_id(&seed.source_run_id)
-            .map_err(|reason| fail(RunRestoreFailure::CorruptContext(reason)))?;
+        let source = seed.source_run_id.parse::<RunId>().map_err(|error| {
+            fail(RunRestoreFailure::CorruptContext(
+                CorruptContextError::saved_run_id(error),
+            ))
+        })?;
         let record = store
             .restore_record(source)
-            .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?
+            .map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::snapshot_bundle_read(error),
+                ))
+            })?
             .ok_or_else(|| fail(RunRestoreFailure::MissingContext))?;
         if Role::from_name(&record.role) != Ok(role) {
             return Err(fail(RunRestoreFailure::UnsupportedConfig(
@@ -1648,7 +1712,11 @@ impl AgentRuntime {
         let mut restored = RestoredState::for_fork_seed(&record, seed.context_len)?;
         let bundle = store
             .restore_bundle(source)
-            .map_err(|error| fail(RunRestoreFailure::CorruptContext(error.to_string())))?
+            .map_err(|error| {
+                fail(RunRestoreFailure::CorruptContext(
+                    CorruptContextError::snapshot_bundle_read(error),
+                ))
+            })?
             .ok_or_else(|| fail(RunRestoreFailure::MissingContext))?;
         let receipts = restored.take_lifecycle_receipts();
         if bundle.record.messages_json == record.messages_json
