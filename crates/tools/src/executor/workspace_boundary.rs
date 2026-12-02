@@ -171,6 +171,9 @@ impl ToolExecutor {
                 .map(|()| FileScope::Unrestricted)
                 .map_err(deny);
         }
+        if name == crate::lsp::NAME {
+            return self.enforce_diagnostics_boundary(name, args).map_err(deny);
+        }
         if !is_file_tool(name) {
             return Ok(FileScope::Unrestricted);
         }
@@ -317,6 +320,57 @@ impl ToolExecutor {
 }
 
 impl ToolExecutor {
+    /// The file `lsp_diagnostics` hands to its language server is read by the
+    /// core: only a file this run's boundary may read is selected, as one
+    /// read-only referent, and the tool opens that selection.
+    ///
+    /// The boundary itself is the one every direct file tool uses. Nothing is
+    /// lifted for this tool: there is no reviewed `sandbox_access` retry for it,
+    /// and a benchmark run (which already refuses the tool before this point)
+    /// stays refused here too.
+    fn enforce_diagnostics_boundary(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<FileScope, String> {
+        if self
+            .workspace_boundary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Err("benchmark tool access must stay inside the recorded workspace".into());
+        }
+        let Some(regions) = self
+            .file_boundary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(SandboxBoundary::regions)
+        else {
+            return Ok(FileScope::Unrestricted);
+        };
+        let targets = self.file_boundary_targets(name, args)?;
+        let resolved = resolve_targets(targets).map_err(|path| unresolvable_denial(&path))?;
+        let regions = ResolvedRegions::resolve(&regions);
+        let mut bound = Vec::with_capacity(resolved.len());
+        for (path, _, entry, location) in resolved {
+            let selection = regions
+                .select(&location)
+                .ok_or_else(|| unresolvable_denial(&path))?;
+            if selection.access().is_none() {
+                return Err(format!(
+                    "{} is outside the sandbox boundary (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths), so its content is neither read nor handed to a language server. If the location is needed, ask the user to register it as an allowed directory of the project.",
+                    location.display()
+                ));
+            }
+            bound.push((path, entry, selection));
+        }
+        Ok(FileScope::Bounded(AuthorizedFileTargets::new(
+            bound, regions,
+        )))
+    }
+
     /// Uploads hand host files to Chromium, which sends them where the page
     /// asks. They are limited to what the run's sandbox may read, with no
     /// reviewed escape and no upload at all from an executor without a boundary.
@@ -446,8 +500,15 @@ impl ToolExecutor {
                 .collect()
         } else {
             let write = matches!(name, "write" | "edit");
-            file_path_keys(name)
-                .iter()
+            // lsp_diagnostics is no file tool for the benchmark's workspace check
+            // (it stays refused there), but under a file boundary its path is
+            // judged like a read.
+            let keys = if name == crate::lsp::NAME {
+                &["path"][..]
+            } else {
+                file_path_keys(name)
+            };
+            keys.iter()
                 .filter_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
                 .map(|path| (PathBuf::from(path), write))
                 .collect()

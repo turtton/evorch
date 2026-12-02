@@ -4,12 +4,23 @@ mod client;
 mod detail;
 mod protocol;
 
+use crate::file_scope::FileScope;
+use crate::file_scope::open_selected;
 use crate::{Permissions, Tool, ToolError, ToolExecutionContext, ToolResult};
 use event_bus::event::diagnostic_codes;
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventBus};
+use sandbox::pinned::TargetKind;
 use sandbox::{CommandSpec, Sandbox, SpawnLedger};
 use serde::Deserialize;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+pub(crate) const NAME: &str = "lsp_diagnostics";
 
 #[derive(Debug, thiserror::Error)]
 pub enum LspError {
@@ -29,6 +40,9 @@ pub enum LspError {
     Worker,
     #[error("LSP requires an absolute regular-file path")]
     Path,
+    /// The run's file boundary did not approve the file for this call.
+    #[error("{0}")]
+    Denied(ToolError),
 }
 
 /// Constructor-injected server configuration; register explicitly with ToolExecutor.
@@ -87,11 +101,16 @@ impl LspDiagnostics {
     async fn run(
         &self,
         args: Args,
+        scope: &FileScope,
         ctx: Option<&ToolExecutionContext>,
     ) -> Result<ToolResult, LspError> {
         if !args.path.is_absolute() {
             return Err(LspError::Path);
         }
+        let uri = reqwest::Url::from_file_path(&args.path).map_err(|_| LspError::Path)?;
+        // Opened here, from what the executor approved and before any server
+        // starts: the text sent to the server comes from this descriptor only.
+        let file = open_document_file(scope, &args.path)?;
         let ledger = self
             .ledger
             .read()
@@ -99,9 +118,12 @@ impl LspDiagnostics {
             .clone();
         let mut client =
             client::Connection::spawn(self.sandbox.clone(), self.command.clone(), ledger).await?;
-        let batch = tokio::time::timeout(self.timeout, client.open(&args.path, &self.language))
-            .await
-            .map_err(|_| LspError::Timeout)??;
+        let batch = tokio::time::timeout(self.timeout, async {
+            let text = read_document(file).await?;
+            client.open_document(&uri, &self.language, text).await
+        })
+        .await
+        .map_err(|_| LspError::Timeout)??;
         let content = batch.render(&args.path)?;
         let detail = serde_json::json!({"file":detail::file(&args.path),"count":batch.diagnostics.len(),"codes":batch.diagnostics.iter().filter_map(|d| d.code.as_ref()).map(detail::code).collect::<Vec<_>>()});
         if let Some(bus) = &self.event_bus {
@@ -144,17 +166,19 @@ impl LspDiagnostics {
         let args = serde_json::from_value(args).map_err(|_| ToolError::InvalidArgs {
             detail: "expected an LSP file path".into(),
         })?;
-        Ok(match self.run(args, ctx).await {
-            Ok(result) => result,
-            Err(error) => ToolResult::error(error.to_string()),
-        })
+        let scope = ctx.map(|ctx| ctx.file_scope.clone()).unwrap_or_default();
+        match self.run(args, &scope, ctx).await {
+            Ok(result) => Ok(result),
+            Err(LspError::Denied(error)) => Err(error),
+            Err(error) => Ok(ToolResult::error(error.to_string())),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl Tool for LspDiagnostics {
     fn name(&self) -> &'static str {
-        "lsp_diagnostics"
+        NAME
     }
     fn schema(&self) -> serde_json::Value {
         serde_json::json!({"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false})
@@ -179,5 +203,110 @@ impl Tool for LspDiagnostics {
         args: serde_json::Value,
     ) -> Result<ToolResult, ToolError> {
         self.invoke(args, Some(ctx)).await
+    }
+}
+
+const MAX_BYTES: u64 = 1_048_576;
+
+/// Opens the file to diagnose. Under a file boundary only the target the
+/// executor approved for `path` is opened, without following a link, and a
+/// failure is final: the path is never opened again. Without a boundary the
+/// path is opened as given. Either way the type is judged on the descriptor.
+///
+/// This opens synchronously, on the thread that runs the tool; only the read
+/// from the returned descriptor may move to a blocking task.
+fn open_document_file(scope: &FileScope, path: &Path) -> Result<File, LspError> {
+    match scope.referent(NAME, path).map_err(LspError::Denied)? {
+        Some(selection) => {
+            let opened = open_selected(selection)?;
+            if opened.kind() != TargetKind::File {
+                return Err(LspError::Path);
+            }
+            Ok(opened.into_file())
+        }
+        None => {
+            // O_NONBLOCK keeps a FIFO from stalling the open before it is judged.
+            let flags = rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK;
+            let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
+                .map_err(std::io::Error::from)?;
+            let file = File::from(fd);
+            if !file.metadata()?.is_file() {
+                return Err(LspError::Path);
+            }
+            Ok(file)
+        }
+    }
+}
+
+/// The UTF-8 text of an opened document, at most 1 MiB.
+fn read_document_text(file: File) -> Result<String, LspError> {
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(LspError::Protocol);
+    }
+    Ok(text)
+}
+
+async fn read_document(file: File) -> Result<String, LspError> {
+    tokio::task::spawn_blocking(move || read_document_text(file))
+        .await
+        .map_err(|_| LspError::Worker)?
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+
+    #[test]
+    fn an_opened_document_is_read_after_its_name_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.rs");
+        std::fs::write(&path, "fn opened() {}").unwrap();
+
+        let file = open_document_file(&FileScope::Unrestricted, &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(read_document_text(file).unwrap(), "fn opened() {}");
+    }
+
+    #[test]
+    fn the_size_limit_is_exact_and_bad_text_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.rs");
+        let read = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            read_document_text(open_document_file(&FileScope::Unrestricted, &path).unwrap())
+        };
+
+        assert_eq!(read(&vec![b'a'; 1_048_576]).unwrap().len(), 1_048_576);
+        assert!(matches!(
+            read(&vec![b'a'; 1_048_577]),
+            Err(LspError::Protocol)
+        ));
+        assert!(matches!(read(&[0xff, 0xfe]), Err(LspError::Io(_))));
+    }
+
+    #[test]
+    fn only_a_regular_file_is_opened_and_a_fifo_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+
+        for path in [fifo.as_path(), dir.path()] {
+            assert!(matches!(
+                open_document_file(&FileScope::Unrestricted, path),
+                Err(LspError::Path)
+            ));
+        }
     }
 }
