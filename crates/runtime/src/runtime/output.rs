@@ -302,6 +302,28 @@ fn with_output<T>(
     }
 }
 
+/// The state of a delegated child's plan leaf, from what its parent can observe of the run:
+/// the same phase and status the parent reads through `run_output`, and the parent's
+/// `needs_user_input` (a blocking question of the unfinished child is unanswered) as blocked.
+pub(crate) fn plan_status(
+    entry: &super::RunEntry,
+    needs_user_input: bool,
+) -> event_bus::PlanTaskStatus {
+    use event_bus::PlanTaskStatus;
+    with_output(entry, |phase, status, _| match status {
+        OutputStatus::StillRunning | OutputStatus::Waiting | OutputStatus::TurnCompleted
+            if needs_user_input =>
+        {
+            PlanTaskStatus::Blocked
+        }
+        OutputStatus::StillRunning if phase == AgentRunPhase::Pending => PlanTaskStatus::Pending,
+        OutputStatus::StillRunning | OutputStatus::Waiting => PlanTaskStatus::InProgress,
+        OutputStatus::TurnCompleted | OutputStatus::Completed => PlanTaskStatus::Completed,
+        OutputStatus::Cancelled | OutputStatus::Stopped => PlanTaskStatus::Interrupted,
+        OutputStatus::Failed => PlanTaskStatus::Blocked,
+    })
+}
+
 fn attachment_kind(entry: &super::RunEntry, status: OutputStatus) -> Option<OutputKind> {
     match status {
         OutputStatus::Completed => Some(OutputKind::Completed),

@@ -1090,6 +1090,9 @@ fn thread_tables(
 fn take_plan_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageError> {
     let limit = i64::try_from(RECLAIM_ROWS).unwrap_or(i64::MAX);
     for sql in [
+        "DELETE FROM conversation_plan_links WHERE (source_kind, source_id) IN \
+         (SELECT source_kind, source_id FROM conversation_plan_links WHERE plan_id IN \
+          (SELECT plan_id FROM conversation_plans WHERE thread_id = ?1) LIMIT ?2)",
         // Both tables are WITHOUT ROWID: delete by primary key.
         "DELETE FROM conversation_plan_history WHERE (plan_id, revision) IN \
          (SELECT plan_id, revision FROM conversation_plan_history WHERE plan_id IN \

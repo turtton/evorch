@@ -12,9 +12,9 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 91;
+const LATEST_SCHEMA: u32 = 92;
 
-const EXPECTED_TABLES: [&str; 135] = [
+const EXPECTED_TABLES: [&str; 136] = [
     "history_control",
     "history_run_state",
     "history_event_cuts",
@@ -150,9 +150,10 @@ const EXPECTED_TABLES: [&str; 135] = [
     "conversation_plans",
     "conversation_plan_nodes",
     "conversation_plan_history",
+    "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 117] = [
+const EXPECTED_INDICES: [&str; 119] = [
     "pr_auto_fix_destination",
     "lane_recovery_destination",
     "lane_recovery_saved_root",
@@ -168,6 +169,8 @@ const EXPECTED_INDICES: [&str; 117] = [
     "cli_continuity_by_restart",
     "learning_jobs_state",
     "idx_conversation_plan_nodes_ord",
+    "idx_conversation_plan_links_leaf",
+    "idx_conversation_plan_links_plan",
     "restart_expected_run",
     "recovery_members_run",
     "recovery_claim_prepared",
@@ -1359,6 +1362,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v92.sql"),
                 include_str!("../../undo/undo_v91.sql"),
                 include_str!("../../undo/undo_v89.sql"),
                 include_str!("../../undo/undo_v88.sql"),

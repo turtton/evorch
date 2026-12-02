@@ -1,6 +1,7 @@
 //! Plan handlers registered as the `plan_read`/`plan_update` catalog entries. No goal or wake integration.
 //! Lock order: per-thread authority gate -> registry mutation guard -> short goal/runs
 //! reads. DB round trips retain only the authority guards. No projection cache exists.
+pub(crate) mod link;
 pub(crate) mod notice;
 #[cfg(test)]
 mod tests;
@@ -123,6 +124,9 @@ impl AgentRuntime {
             return false;
         }
         match self.with_plan_authority(caller, |store, thread| {
+            // Children that can no longer be observed are settled first, so the end of this
+            // turn does not leave their leaves running for ever.
+            self.settle_unobservable_delegates(store, thread)?;
             let applied = store
                 .reconcile_conversation_plan(thread, Some(&caller.run.to_string()))
                 .map_err(storage_error)?;

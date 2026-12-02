@@ -424,10 +424,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // list's plan progress (`ThreadSummary::plan_progress`), which a version 6 client does not accept. Version 8
 // added the latest request's token counts and the lane cost, and version 9 the pull request
 // description of the snapshot view (`deny_unknown_fields`), so a version 8 client is refused here
-// instead of losing its connection when it first reads a pull request.
+// instead of losing its connection when it first reads a pull request. Version 10 added the plan change cause `runtime_link`, which a version 9
+// client cannot decode in a plan history entry, so a version 9 client is refused here too.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(9));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(10));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -438,6 +439,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(6),
         ProtocolVersion(7),
         ProtocolVersion(8),
+        ProtocolVersion(9),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

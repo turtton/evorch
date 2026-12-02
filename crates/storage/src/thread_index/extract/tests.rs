@@ -485,3 +485,50 @@ fn legacy_heuristic_secret_and_continuity_copies_are_filtered_without_deduplicat
         }
     );
 }
+
+fn delegate_use(input: Value) -> Value {
+    json!({"type":"tool_use", "id":"call-1", "name":"delegate", "input":input})
+}
+
+#[test]
+fn a_delegate_call_is_indexed_without_the_plan_leaf_it_names_before_the_text_is_cut() {
+    const LEAF: &str = "plan-link-leaf-id-9f3a";
+    // The name sorts before the prompt and fills the 4096 bytes, so the prompt is cut away.
+    let long_name = "n".repeat(5000);
+    let call = |extra: Value| {
+        let mut input = json!({
+            "target": {"role": "explorer"},
+            "prompt": "PUBLICPROMPT of the delegation",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        extract_one(delegate_use(input), &redactor())
+    };
+    // Only the plan leaf differs between the two calls: everything the index keeps is equal.
+    let plain = call(json!({}));
+    let linked = call(json!({"plan_task_id": LEAF}));
+    assert_eq!((linked.text, linked.hash), (plain.text, plain.hash));
+    assert!(!linked.truncated);
+
+    let plain = call(json!({"name": long_name}));
+    let linked = call(json!({"name": long_name, "plan_task_id": LEAF}));
+    assert!(linked.truncated);
+    assert_eq!(linked.text, plain.text);
+    assert!(!linked.text.contains("plan_task_id") && !linked.text.contains(LEAF));
+
+    // A prompt that mentions the field, and a field of that name inside another object, are
+    // the caller's own words: only the top-level field is dropped.
+    let kept = call(json!({
+        "prompt": "write plan_task_id into the report",
+        "target": {"role": "explorer", "plan_task_id": "NESTED-KEEP"},
+        "plan_task_id": LEAF,
+    }));
+    assert!(kept.text.contains("write plan_task_id into the report"));
+    assert!(kept.text.contains("NESTED-KEEP"));
+    assert!(!kept.text.contains(LEAF));
+
+    // Other tools keep a field of the same name.
+    let other = extract_one(tool_use(json!({"plan_task_id": LEAF})), &redactor());
+    assert!(other.text.contains(LEAF));
+}

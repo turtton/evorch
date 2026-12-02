@@ -33,6 +33,12 @@ use event_bus::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod links;
+pub use links::{
+    PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkProjection, PlanLinkSource,
+    PlanLinkTarget, PlanLinkView, ProjectionGuard,
+};
+
 /// Most tasks (parents included) in one plan.
 pub const PLAN_MAX_NODES: usize = 128;
 /// Deepest nesting; a top-level task has depth 1.
@@ -149,6 +155,12 @@ pub enum PlanRejection {
     BindingConflict,
     /// The cursor belongs to another plan or cannot be read.
     InvalidCursor,
+    /// A task to link to a source that has subtasks.
+    LinkTargetNotLeaf(String),
+    /// A task to link to a source that is completed already.
+    LinkTargetCompleted(String),
+    /// A task that another source is linked to.
+    LinkTargetTaken(String),
     /// The cursor was made at an older revision: read the first page again.
     StaleCursor {
         cursor_revision: u64,
@@ -218,6 +230,9 @@ impl fmt::Display for PlanRejection {
             }
             Self::BindingConflict => write!(formatter, "the plan belongs to another thread"),
             Self::InvalidCursor => write!(formatter, "the cursor is not valid for this plan"),
+            Self::LinkTargetNotLeaf(id) => write!(formatter, "task {id} has subtasks"),
+            Self::LinkTargetCompleted(id) => write!(formatter, "task {id} is completed"),
+            Self::LinkTargetTaken(id) => write!(formatter, "task {id} is already tracked"),
             Self::StaleCursor {
                 cursor_revision,
                 current,
@@ -317,6 +332,8 @@ pub struct PlanApplied {
     /// The stored change event, when `changed`. The caller publishes it after this call
     /// returned: the plan transaction has committed by then.
     pub event: Option<crate::StoredEvent>,
+    /// What a runtime link call did to its link; `None` for every other request.
+    pub link: Option<PlanLinkOutcome>,
 }
 
 /// The plan of a thread at a glance.
@@ -1072,13 +1089,15 @@ impl PlanTree {
     }
 
     /// The operations that the runtime's reconciliation applies: every `in_progress` leaf
-    /// becomes `interrupted`, in display order.
-    pub(crate) fn interrupt_operations(&self) -> Vec<PlanOperation> {
+    /// becomes `interrupted`, in display order. A leaf in `tracked` is kept in step with its
+    /// source by the runtime and is left alone.
+    pub(crate) fn interrupt_operations(&self, tracked: &HashSet<String>) -> Vec<PlanOperation> {
         let (flat, _) = self.flatten();
         flat.iter()
             .filter(|entry| {
                 self.nodes[&entry.id].status == Some(PlanTaskStatus::InProgress)
                     && self.nodes[&entry.id].children.is_empty()
+                    && !tracked.contains(&entry.id)
             })
             .map(|entry| PlanOperation::Update {
                 task: TaskRef::Id(entry.id.clone()),

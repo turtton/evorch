@@ -19,9 +19,17 @@ fn run_row(db: &Database, run: &str, state: &str, source: u64, indexed: Option<u
              indexed_revision, source_context_sha256, extractor_version, accounting_version, \
              source_updated_at_ns, retention_at_ns, blocked_reason, evicted_reason, \
              next_attempt_at_ns, source_present, indexed_extractor_version) \
-             VALUES (?1, ?2, ?3, 7, ?4, 'hash', 1, 0, 1, 1, ?5, ?6, ?7, ?8, 1)",
+             VALUES (?1, ?2, ?3, 7, ?4, 'hash', ?9, 0, 1, 1, ?5, ?6, ?7, ?8, ?9)",
             params![
-                run, state, source, indexed, blocked, evicted, retry, present
+                run,
+                state,
+                source,
+                indexed,
+                blocked,
+                evicted,
+                retry,
+                present,
+                crate::thread_index::EXTRACTOR_VERSION
             ],
         )
         .unwrap();

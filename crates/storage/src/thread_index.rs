@@ -20,7 +20,8 @@ pub use accounting::{
 pub use contracts::*;
 pub(crate) use extract::validate_saved_provenance;
 pub use extract::{
-    extract_index_input, extract_snapshot_bundle, parse_index_snapshot, snapshot_sha256,
+    drop_plan_task_id, extract_index_input, extract_snapshot_bundle, parse_index_snapshot,
+    snapshot_sha256,
 };
 
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::{RunContextRecord, RunLedgerEntry, threads::ThreadRunRow};
 
 pub const PROVENANCE_FORMAT_VERSION: u32 = 1;
-pub const EXTRACTOR_VERSION: u32 = 1;
+pub const EXTRACTOR_VERSION: u32 = 2;
 pub const GUARDED_REFERENCE_VERSION: u32 = 1;
 pub const DEFAULT_THREAD_INDEX_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub const TOOL_USE_MAX_BYTES: usize = 4096;

@@ -508,6 +508,10 @@ pub mod diagnostic_codes {
     /// Plan interruption reconciliation could not be confirmed; the run outcome is unchanged.
     pub const CONVERSATION_PLAN_RECONCILE_FAILED: &str = "conversation_plan_reconcile_failed";
 
+    /// A delegated run could not be linked to a plan leaf, or its leaf could not follow it; the
+    /// run itself is unaffected and the leaf (if any) is left as it was.
+    pub const CONVERSATION_PLAN_LINK_FAILED: &str = "conversation_plan_link_failed";
+
     /// Cold startup left one or more graphs or runs for operator review.
     pub const RESTART_COLD_NEEDS_ATTENTION: &str = "restart.cold_needs_attention";
 
@@ -583,6 +587,7 @@ pub mod diagnostic_codes {
         NESTED_ORCHESTRATOR_REJECTED,
         SAVED_TOOL_DESCRIPTION_TARGET_REMOVED,
         CONVERSATION_PLAN_RECONCILE_FAILED,
+        CONVERSATION_PLAN_LINK_FAILED,
         RESTART_COLD_NEEDS_ATTENTION,
     ];
 }

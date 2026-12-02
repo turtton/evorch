@@ -35,7 +35,7 @@ pub(super) fn sent_call() -> ScriptedResponse {
 }
 
 /// The wire description of `name`, whatever the wire shape.
-fn wire_description<'a>(tools: &'a Value, name: &str) -> &'a str {
+pub(super) fn wire_description<'a>(tools: &'a Value, name: &str) -> &'a str {
     let tool = tools
         .as_array()
         .unwrap()
@@ -151,11 +151,11 @@ async fn planned_plan_description_boundary_keeps_history_and_reuses_prefix() {
 #[tokio::test]
 async fn non_handoff_plan_description_change_keeps_history_and_reuses_prefix() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        non_handoff(wire).await;
+        non_handoff(wire, false).await;
     }
 }
 
-async fn non_handoff(wire: Wire) {
+pub(super) async fn non_handoff(wire: Wire, link: bool) {
     let h = harness_with_wire(
         wire,
         vec![
@@ -178,7 +178,8 @@ async fn non_handoff(wire: Wire) {
     };
     let storage = storage::Storage::open(config.clone()).unwrap();
     let predecessor = Arc::new(wait_schema::PredecessorCatalog {
-        plan_description: true,
+        plan_description: !link,
+        plan_link: link,
         ..Default::default()
     });
     let (old, _, mut old_receiver) = process_with_catalog(
@@ -198,7 +199,11 @@ async fn non_handoff(wire: Wire) {
     let run = old
         .delegate_chat(
             "plan-description",
-            Role::Worker,
+            if link {
+                Role::Orchestrator
+            } else {
+                Role::Worker
+            },
             "Keep the plan result".into(),
             conversation(),
         )
@@ -223,13 +228,23 @@ async fn non_handoff(wire: Wire) {
     assert_eq!(requests.len(), 4);
     let boundary = 2;
     let successor = predecessor.successor_tools.lock().unwrap();
-    assert_transition(
-        wire,
-        &requests,
-        boundary,
-        &old_tools(&successor),
-        &successor,
-    );
+    if link {
+        super::plan_link_tools::assert_transition(
+            wire,
+            &requests,
+            boundary,
+            &super::plan_link_tools::old_tools(&successor),
+            &successor,
+        );
+    } else {
+        assert_transition(
+            wire,
+            &requests,
+            boundary,
+            &old_tools(&successor),
+            &successor,
+        );
+    }
     assert_append_only(wire.protocol(), &requests[0], &requests[1]).unwrap();
     assert_eq!(requests[0]["tools"], requests[1]["tools"]);
 

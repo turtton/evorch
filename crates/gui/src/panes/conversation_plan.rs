@@ -836,6 +836,7 @@ fn history_row(
                 PlanChangeCause::RuntimeInterrupt => {
                     (icons::WARNING_CIRCLE, "Interrupted by runtime")
                 }
+                PlanChangeCause::RuntimeLink => (icon, "Followed a delegated run"),
             };
             labeled_icon(ui, cause_icon, palette().TEXT_MUTED, cause);
             if let Some(new) = new_status(item) {

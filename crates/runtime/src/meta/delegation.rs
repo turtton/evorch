@@ -25,6 +25,9 @@ pub(super) struct DelegateArgs {
     output_attachments: serde_json::Value,
     #[serde(default, deserialize_with = "present_review_of")]
     review_of: Option<crate::RunId>,
+    /// A leaf of the caller's plan for the child to follow; see `bind_delegate_plan`.
+    #[serde(default)]
+    plan_task_id: Option<String>,
 }
 
 fn present_review_of<'de, D: serde::Deserializer<'de>>(
@@ -206,6 +209,8 @@ pub(super) async fn delegate(
         serde_json::json!({"run_id": child.to_string()}),
     )
     .await;
+    // The leaf holds the child's state before the parent reads the result.
+    runtime.project_delegate_link(child);
     if should_cleanup_wait(state, &result) {
         cleanup_delegates(runtime, std::iter::once(child)).await;
     }
@@ -309,7 +314,7 @@ pub(crate) fn spawn_delegate(
     let mut config = RunConfig {
         team_task: args.task,
         interactive: args.interactive,
-        name: args.name,
+        name: args.name.clone(),
         category,
         review_basis,
         allowed_skill_roots: state.allowed_skill_roots(&load_skills),
@@ -328,23 +333,66 @@ pub(crate) fn spawn_delegate(
         .map_err(error)?;
         config.prepared_initial_prompt = Some(final_prompt);
     }
+    let plan_request = crate::conversation_plan::link::DelegatePlanRequest {
+        task_id: args.plan_task_id.clone(),
+        name: args.name.clone(),
+        role,
+    };
+    let mut refused = None;
+    let mut bound = None;
+    let bind_plan = |child: crate::RunId| {
+        bound = Some(child);
+        runtime
+            .bind_delegate_plan(state, child, &plan_request)
+            .map_err(|reason| {
+                refused = Some(reason.clone());
+                crate::RuntimeError::Model { reason }
+            })
+    };
     if args.background {
-        return Err(
-            match runtime.delegate_background_as_child(state.caller_run_id(), role, prompt, config)
-            {
-                Ok(run_id) => {
-                    state.record_background_delegate(run_id.to_string(), target);
-                    success(run_id.to_string())
-                }
-                Err(runtime_error) => error(runtime_error.to_string()),
-            },
+        let started = runtime.delegate_background_as_child_with(
+            state.caller_run_id(),
+            role,
+            prompt,
+            config,
+            bind_plan,
         );
+        return Err(match started {
+            Ok(run_id) => {
+                runtime.follow_delegate(run_id);
+                state.record_background_delegate(run_id.to_string(), target);
+                success(run_id.to_string())
+            }
+            Err(runtime_error) => match refused {
+                Some(reason) => error(reason),
+                None => {
+                    if let Some(child) = bound {
+                        runtime.settle_failed_delegate(child);
+                    }
+                    error(runtime_error.to_string())
+                }
+            },
+        });
     }
-    let (child, completion) =
-        match runtime.delegate_awaited_child(state.caller_run_id(), (role, prompt, config)) {
-            Ok(child) => child,
-            Err(runtime_error) => return Err(error(runtime_error.to_string())),
-        };
+    let (child, completion) = match runtime.delegate_awaited_child_with(
+        state.caller_run_id(),
+        (role, prompt, config),
+        bind_plan,
+    ) {
+        Ok(started) => started,
+        Err(runtime_error) => {
+            return Err(match refused {
+                Some(reason) => error(reason),
+                None => {
+                    if let Some(child) = bound {
+                        runtime.settle_failed_delegate(child);
+                    }
+                    error(runtime_error.to_string())
+                }
+            });
+        }
+    };
+    runtime.follow_delegate(child);
     state.foreground_completions.push((child, completion));
     state.emit_delegated(&state.caller_run_id().to_string(), &child.to_string());
     Ok(child)
@@ -360,6 +408,9 @@ pub(crate) async fn wait_delegates(
         .map(|child| child.as_ref().ok().copied())
         .collect();
     let mut results = collect_delegate_results(state, runtime, children).await;
+    for child in spawned.iter().flatten() {
+        runtime.project_delegate_link(*child);
+    }
     if !state.clean_retired && !results.iter().any(DispatchResult::ends_run_loop) {
         for (child, result) in spawned.into_iter().zip(&mut results) {
             if let Some(child) = child {

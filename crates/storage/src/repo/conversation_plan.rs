@@ -25,6 +25,9 @@ use crate::entity::SecretGuard;
 use crate::repo::event::{EventAccounting, append_event_in_transaction, row_to_event};
 use crate::{HardLimits, StorageError};
 
+mod links;
+pub(crate) use links::{active_links_of_kind, links_of_thread};
+
 /// What a write asks for.
 pub(crate) enum WriteRequest {
     /// The model's batch.
@@ -34,6 +37,10 @@ pub(crate) enum WriteRequest {
         thread_id: String,
         source_run_id: Option<String>,
     },
+    /// A runtime bind of a leaf to an observable source (see `links`).
+    LinkBind(crate::conversation_plan::PlanLinkBind),
+    /// A runtime state notice for a bound leaf (see `links`).
+    LinkProject(crate::conversation_plan::PlanLinkProjection),
 }
 
 /// The result of a write and what it added to the event log (rows, payload bytes).
@@ -265,6 +272,10 @@ pub(crate) fn write(
             None,
             PlanChangeCause::RuntimeInterrupt,
         ),
+        WriteRequest::LinkBind(bind) => return links::bind(conn, bind, limits, accounting),
+        WriteRequest::LinkProject(projection) => {
+            return links::project(conn, projection, limits, accounting);
+        }
     };
     if thread_id.is_empty() {
         return Err(StorageError::Serialization(
@@ -309,7 +320,10 @@ pub(crate) fn write(
     let operations = match operations {
         Some(operations) => operations,
         None => {
-            let operations = old.interrupt_operations();
+            // A leaf the runtime keeps in step with a live source is not left behind by the
+            // end of the root's turn: its source decides when it is interrupted.
+            let tracked = links::active_task_ids(&tx, &old.plan_id)?;
+            let operations = old.interrupt_operations(&tracked);
             if operations.is_empty() {
                 let (_, progress) = old.flatten();
                 return Ok((unchanged(existing.as_ref(), current, progress), 0, 0));
@@ -324,51 +338,112 @@ pub(crate) fn write(
     if new.same_tasks(&old) {
         return Ok((unchanged(existing.as_ref(), current, done.progress), 0, 0));
     }
+    if cause == PlanChangeCause::ModelUpdate {
+        // The model's own change of a tracked leaf ends the tracking in the same transaction.
+        links::release_changed(&tx, &old, &new)?;
+    }
+    let staged = stage_revision(
+        &tx,
+        Revision {
+            existing: existing.as_ref(),
+            thread_id: &thread_id,
+            new: &new,
+            done: &done,
+            cause,
+            source_run_id,
+            changes: applied.changes,
+            created: applied.created,
+        },
+        limits,
+        accounting,
+    )?;
+    commit_staged(tx, staged, accounting)
+}
+
+/// The new tree of a plan and the change it makes, ready to be stored.
+struct Revision<'a> {
+    existing: Option<&'a PlanRow>,
+    thread_id: &'a str,
+    new: &'a PlanTree,
+    done: &'a crate::conversation_plan::Finalized,
+    cause: PlanChangeCause,
+    source_run_id: Option<String>,
+    changes: Vec<event_bus::PlanChange>,
+    created: Vec<(String, String)>,
+}
+
+/// A revision written into an open transaction that is not committed yet.
+struct Staged {
+    applied: PlanApplied,
+    accounting: EventAccounting,
+}
+
+/// Writes the projection, the change event and its history row as the revision after the
+/// plan's current one. The caller commits the transaction through [`commit_staged`], after
+/// anything else that must be in the same transaction.
+fn stage_revision(
+    tx: &Transaction<'_>,
+    revision: Revision<'_>,
+    limits: &HardLimits,
+    accounting: &EventAccounting,
+) -> Result<Staged, StorageError> {
+    let Revision {
+        existing,
+        thread_id,
+        new,
+        done,
+        cause,
+        source_run_id,
+        changes,
+        created,
+    } = revision;
+    let current = existing.map_or(0, |row| row.revision);
     let revision = current + 1;
     let event = Event::new(EventKind::ConversationPlan(
         ConversationPlanEvent::Changed {
-            thread_id: thread_id.clone(),
+            thread_id: thread_id.to_owned(),
             plan_id: new.plan_id.clone(),
             revision,
             cause,
             source_run_id,
-            changes: applied.changes,
+            changes,
             progress: done.progress,
         },
     ));
     let wall_clock_ns = crate::db::system_time_to_ns(event.meta.wall_clock)?;
-    write_projection(
-        &tx,
-        existing.as_ref(),
-        &thread_id,
-        &new,
-        &done,
-        revision,
-        wall_clock_ns,
-    )?;
+    write_projection(tx, existing, thread_id, new, done, revision, wall_clock_ns)?;
     let mut next_accounting = accounting.clone();
-    let stored = append_event_in_transaction(&tx, None, &event, limits, &mut next_accounting)?;
+    let stored = append_event_in_transaction(tx, None, &event, limits, &mut next_accounting)?;
     tx.execute(
         "INSERT INTO conversation_plan_history(plan_id, revision, event_id) VALUES (?1,?2,?3)",
         params![new.plan_id, to_i64(revision, "plan revision")?, stored.id],
     )?;
-    plan_gate(PlanWritePoint::BeforeCommit)?;
-    tx.commit()?;
-    let bytes = next_accounting.last_event_bytes;
-    *accounting = next_accounting;
-    plan_gate(PlanWritePoint::AfterCommit)?;
-    Ok((
-        PlanApplied {
+    Ok(Staged {
+        applied: PlanApplied {
             plan_id: Some(new.plan_id.clone()),
             revision,
             changed: true,
             progress: done.progress,
-            created: applied.created,
+            created,
             event: Some(stored),
+            link: None,
         },
-        1,
-        bytes,
-    ))
+        accounting: next_accounting,
+    })
+}
+
+/// Commits the transaction of a staged revision and takes its event accounting.
+fn commit_staged(
+    tx: Transaction<'_>,
+    staged: Staged,
+    accounting: &mut EventAccounting,
+) -> Result<WriteOutcome, StorageError> {
+    plan_gate(PlanWritePoint::BeforeCommit)?;
+    tx.commit()?;
+    let bytes = staged.accounting.last_event_bytes;
+    *accounting = staged.accounting;
+    plan_gate(PlanWritePoint::AfterCommit)?;
+    Ok((staged.applied, 1, bytes))
 }
 
 #[cfg(feature = "plan-write-gate")]
@@ -401,6 +476,7 @@ fn unchanged(row: Option<&PlanRow>, revision: u64, progress: PlanProgress) -> Pl
         progress,
         created: Vec::new(),
         event: None,
+        link: None,
     }
 }
 
@@ -422,10 +498,15 @@ pub(crate) fn rebind_thread(
     if plan_row(conn, to_thread)?.is_some() {
         return Err(reject(PlanRejection::BindingConflict));
     }
-    Ok(conn.execute(
+    let moved = conn.execute(
         "UPDATE conversation_plans SET thread_id = ?2 WHERE thread_id = ?1",
         params![from_thread, to_thread],
-    )? > 0)
+    )? > 0;
+    if moved {
+        // The new thread's root cannot be shown to observe the old thread's sources.
+        links::release_plan_of_thread(conn, to_thread)?;
+    }
+    Ok(moved)
 }
 
 fn read_tx(conn: &Connection) -> Result<Transaction<'_>, StorageError> {

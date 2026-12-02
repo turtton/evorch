@@ -30,10 +30,14 @@ pub(super) struct PredecessorCatalog {
     pub shell_poll: bool,
     pub evaluator_start_description: bool,
     pub plan_description: bool,
+    pub plan_link: bool,
 }
 impl PredecessorCatalog {
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         *self.successor_tools.lock().unwrap() = successor.to_vec();
+        if self.plan_link {
+            return super::plan_link_tools::old_tools(successor);
+        }
         if self.plan_description {
             return super::plan_description::old_tools(successor);
         }

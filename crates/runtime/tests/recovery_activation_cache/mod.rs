@@ -14,6 +14,7 @@ mod evaluator_start_description;
 mod lane_send_schema;
 mod output_attachment_schema;
 mod plan_description;
+mod plan_link_tools;
 mod plan_review_verdict_schema;
 mod plan_schema;
 mod question_listing_schema;
@@ -53,6 +54,7 @@ enum SchemaCase {
     ApplyPatchDescriptionUnchanged,
     ShellPoll,
     PlanDescription,
+    PlanLink,
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -329,7 +331,8 @@ async fn recover_case(
     );
     let retry_boundary = matches!(schema_case, SchemaCase::PlanRetry);
     let shell_poll = matches!(schema_case, SchemaCase::ShellPoll);
-    let plan_description = matches!(schema_case, SchemaCase::PlanDescription);
+    let plan_link = matches!(schema_case, SchemaCase::PlanLink);
+    let plan_description = matches!(schema_case, SchemaCase::PlanDescription) || plan_link;
     // Both plan scenarios need a conversation root with its trusted thread binding.
     let plan_conversation = plan_schema || plan_description;
     let schema_change = child_completion
@@ -477,7 +480,8 @@ async fn recover_case(
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
             shell_poll,
-            plan_description,
+            plan_description: plan_description && !plan_link,
+            plan_link,
             ..Default::default()
         })
     });
@@ -1270,7 +1274,20 @@ async fn recover_case(
     if shell_poll {
         shell_poll_schema::assert_transition(&requests, after_index);
     }
-    if plan_description {
+    if plan_link {
+        plan_link_tools::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    } else if plan_description {
         plan_description::assert_transition(
             h.wire,
             &requests,

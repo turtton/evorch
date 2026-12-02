@@ -64,6 +64,13 @@ impl AgentRuntime {
                 questions.push(question.clone());
             }
         }
+        drop(state);
+        // A blocking question opening or closing changes what the parent's leaf shows.
+        if question.blocking {
+            self.shared
+                .turn_version
+                .send_modify(|version| *version = version.wrapping_add(1));
+        }
     }
     pub(crate) fn wait_questions(&self, run: RunId) -> Vec<UserQuestion> {
         self.shared

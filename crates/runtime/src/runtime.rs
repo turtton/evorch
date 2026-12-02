@@ -57,6 +57,7 @@ pub use restart_transaction::{
 };
 mod nested_orchestrator;
 mod output;
+pub(crate) use output::plan_status;
 mod project;
 pub(crate) mod questions;
 mod saved_compaction;
@@ -164,6 +165,7 @@ pub(crate) struct Shared {
     pub(crate) stop_boundary: OnceLock<Arc<dyn crate::quiesce::StopBoundary>>,
     pub(crate) thread_goals: Mutex<crate::thread_goals::ThreadGoals>,
     pub(crate) plan_authority: crate::conversation_plan::AuthorityGates,
+    pub(crate) plan_links: crate::conversation_plan::link::PlanLinks,
     /// Pull request tracking (ADR 0043), once the host started it.
     pub(crate) pull_requests: OnceLock<crate::pull_requests::PullRequestService>,
     pub(crate) benchmark_recording: OnceLock<crate::benchmark::Recording>,
@@ -855,6 +857,7 @@ impl AgentRuntime {
                 retention_gate: crate::thread_retention::gate::RetentionGate::install(&bus),
                 thread_goals: Mutex::new(crate::thread_goals::ThreadGoals::default()),
                 plan_authority: crate::conversation_plan::AuthorityGates::default(),
+                plan_links: crate::conversation_plan::link::PlanLinks::default(),
                 pull_requests: OnceLock::new(),
                 benchmark_recording: OnceLock::new(),
                 benchmark_replays: Mutex::new(HashMap::new()),
@@ -1306,6 +1309,7 @@ impl AgentRuntime {
                 retention_gate: crate::thread_retention::gate::RetentionGate::install(&bus),
                 thread_goals: Mutex::new(crate::thread_goals::ThreadGoals::default()),
                 plan_authority: crate::conversation_plan::AuthorityGates::default(),
+                plan_links: crate::conversation_plan::link::PlanLinks::default(),
                 pull_requests: OnceLock::new(),
                 benchmark_recording: OnceLock::new(),
                 benchmark_replays: Mutex::new(HashMap::new()),
@@ -1473,8 +1477,24 @@ impl AgentRuntime {
         config: RunConfig,
     ) -> Result<RunId, RuntimeError> {
         let _retention_admission = self.retention_run_admission(parent);
+        self.delegate_background_as_child_with(parent, role, prompt, config, |_| Ok(()))
+    }
+
+    /// As [`Self::delegate_background_as_child`], calling `before` with the reserved run ID
+    /// before the child is started. An error from `before` ends the call with nothing
+    /// registered; the reserved ID stays unused.
+    pub(crate) fn delegate_background_as_child_with(
+        &self,
+        parent: RunId,
+        role: Role,
+        prompt: impl Into<String>,
+        config: RunConfig,
+        before: impl FnOnce(RunId) -> Result<(), RuntimeError>,
+    ) -> Result<RunId, RuntimeError> {
+        let _retention_admission = self.retention_run_admission(parent);
         crate::policy::authorize_child_role(Some(parent), role)?;
         let run_id = self.reserve_child_run_id(parent)?;
+        before(run_id)?;
         self.spawn_reserved_child(parent, run_id, role, prompt, config)
     }
 

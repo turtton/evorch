@@ -17,7 +17,7 @@ use storage::thread_search::{
     CandidatePosition, ConversationCandidate, ConversationScan, MAX_SEARCH_BATCH_RUNS, ScanLimits,
 };
 
-use super::normalize::{Ref, is_plan_io};
+use super::normalize::{Ref, is_plan_io, is_plan_refusal};
 use super::{Members, STORE_ERROR, Scope};
 
 /// Blocks fetched per statement at most.
@@ -175,6 +175,7 @@ pub(super) fn is_plan_block(block: &ConversationCandidate) -> bool {
         IndexBlockKind::ToolUse => is_plan_io(false, block.tool_name.as_deref()),
         IndexBlockKind::ToolResult | IndexBlockKind::ToolError => {
             is_plan_io(true, block.tool_name.as_deref())
+                || is_plan_refusal(block.tool_name.as_deref(), &block.text)
         }
         IndexBlockKind::Text | IndexBlockKind::WorkingNote => false,
     }

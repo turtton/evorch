@@ -101,6 +101,13 @@ pub(crate) fn is_plan_io(result: bool, tool_name: Option<&str>) -> bool {
     tool_name.map_or(result, |name| PLAN_TOOLS.contains(&name))
 }
 
+/// Whether a saved `delegate` result is the refusal of a `plan_task_id`, which says what the
+/// plan could not take.
+pub(crate) fn is_plan_refusal(tool_name: Option<&str>, text: &str) -> bool {
+    tool_name == Some("delegate")
+        && text.starts_with(crate::conversation_plan::link::PLAN_LINK_REFUSAL)
+}
+
 /// Decode only canonical messages. System, reasoning, all Anthropic replay data
 /// and Compaction are excluded; image bytes are replaced before redaction.
 /// Plan tool input and output are excluded too, keeping every other block's
@@ -113,7 +120,10 @@ pub(crate) fn normalize(
     for message in &mut run.messages {
         message.blocks.retain(|block| match block.kind {
             BlockKind::ToolUse => !is_plan_io(false, block.tool_name.as_deref()),
-            BlockKind::ToolResult => !is_plan_io(true, block.tool_name.as_deref()),
+            BlockKind::ToolResult => {
+                !is_plan_io(true, block.tool_name.as_deref())
+                    && !is_plan_refusal(block.tool_name.as_deref(), &block.text)
+            }
             BlockKind::Text | BlockKind::ImageNote => true,
         });
     }
@@ -184,6 +194,8 @@ fn project(
             input: raw,
         } => {
             let mut value = raw.clone();
+            // The same projection the index applies: the call without the plan leaf it names.
+            storage::thread_index::drop_plan_task_id(Some(name), &mut value);
             redactor.redact_json(&mut value);
             let text = value.to_string();
             input = Some(value);

@@ -1,4 +1,4 @@
-use super::threads::normalize::is_plan_io;
+use super::threads::normalize::{is_plan_io, is_plan_refusal};
 use super::{DispatchResult, error, parse, serialize};
 use crate::RunId;
 use crate::agent_loop::LoopState;
@@ -63,9 +63,10 @@ pub(super) fn read(state: &LoopState, input: Value) -> DispatchResult {
     }
 }
 
-/// Replaces plan tool input and output, and results whose tool is unknown, with
-/// a placeholder. Records are kept, so offsets, counts and the other records
-/// read exactly as before.
+/// Replaces plan tool input and output, results whose tool is unknown and the refusal of a
+/// `plan_task_id` with a placeholder, and drops the top-level `plan_task_id` from a `delegate`
+/// call, which keeps its prompt and every other field. Records are kept, so offsets, counts and
+/// the other records read exactly as before.
 fn hide_plan_io(records: &mut [Value]) {
     let mut tools: HashMap<String, Option<String>> = HashMap::new();
     for content in records.iter().map(|record| &record["content"]) {
@@ -91,14 +92,31 @@ fn hide_plan_io(records: &mut [Value]) {
                     .as_str()
                     .and_then(|id| tools.get(id))
                     .and_then(Option::as_deref);
-                is_plan_io(true, name)
+                is_plan_io(true, name) || is_plan_refusal(name, &result_text(content))
             }
             _ => false,
         };
         if hidden {
             record["content"] = json!({"type":"omitted","reason":"conversation_plan_io"});
+        } else if record["content"]["type"] == "tool_use" {
+            let name = record["content"]["name"].as_str().map(str::to_owned);
+            storage::thread_index::drop_plan_task_id(
+                name.as_deref(),
+                &mut record["content"]["input"],
+            );
         }
     }
+}
+
+/// The text parts of a saved tool result, as the other history tools join them.
+fn result_text(content: &Value) -> String {
+    content["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Builds the denial guidance; `history_source_denied` stays first for callers
@@ -415,6 +433,111 @@ mod tests {
             assert_eq!(records[3]["content"]["name"], "shell");
             assert_eq!(records[3]["block_index"], 2);
         }
+    }
+
+    #[test]
+    fn a_delegate_loses_only_the_plan_leaf_it_names_and_its_refusal_is_replaced_in_place() {
+        use providers::{ContentBlock, Message, Role, ToolResultContent};
+        let refusal = format!(
+            "{} cannot be used: PLANLINK-REFUSAL",
+            crate::conversation_plan::link::PLAN_LINK_REFUSAL
+        );
+        let call = |id: &str, input: Value| ContentBlock::ToolUse {
+            id: id.into(),
+            name: "delegate".into(),
+            input,
+        };
+        let result = |id: &str, text: &str, is_error: bool| ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text { text: text.into() }],
+            is_error,
+        };
+        let target = json!({"role": "explorer"});
+        let history = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    call(
+                        "linked",
+                        json!({"target": target, "prompt": "SAMEPROMPT", "plan_task_id": "PLANLINK-ID"}),
+                    ),
+                    call("plain", json!({"target": target, "prompt": "SAMEPROMPT"})),
+                    call(
+                        "mention",
+                        json!({
+                            "target": {"role": "explorer", "plan_task_id": "NESTED-KEEP"},
+                            "prompt": "explain plan_task_id",
+                            "plan_task_id": "PLANLINK-ID",
+                        }),
+                    ),
+                ],
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    result("linked", &refusal, true),
+                    result("plain", "ORDINARYANSWER", false),
+                    result("mention", "MENTIONANSWER", false),
+                ],
+            },
+        ];
+        let saved = serde_json::to_string(&history).unwrap();
+        let mut records = crate::continuity::evidence_records(&history);
+        let before: Vec<_> = records
+            .iter()
+            .map(|record| {
+                (
+                    record["block_index"].clone(),
+                    record["content"]["id"].clone(),
+                )
+            })
+            .collect();
+        hide_plan_io(&mut records);
+        // Same records at the same positions; only the contents changed.
+        assert_eq!(records.len(), before.len());
+        let after: Vec<_> = records
+            .iter()
+            .map(|record| {
+                (
+                    record["block_index"].clone(),
+                    record["content"]["id"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(before.iter().filter(|(_, id)| !id.is_null()).count(), 3);
+        assert_eq!(after.iter().filter(|(_, id)| !id.is_null()).count(), 3);
+        let content = |index: usize| records[index]["content"].clone();
+        let linked = content(0);
+        let plain = content(1);
+        assert_eq!(linked["input"], plain["input"], "only the leaf differs");
+        assert_eq!(linked["input"]["prompt"], "SAMEPROMPT");
+        assert!(content(2)["input"]["target"]["plan_task_id"] == "NESTED-KEEP");
+        assert!(content(2)["input"].get("plan_task_id").is_none());
+        assert_eq!(content(3)["type"], "omitted");
+        assert_eq!(content(4)["content"][0]["text"], "ORDINARYANSWER");
+        assert_eq!(content(5)["content"][0]["text"], "MENTIONANSWER");
+        // The same text whatever the page size.
+        let read = |limit: usize| {
+            let mut shown = Vec::new();
+            let mut offset = 0;
+            loop {
+                let result = page("self", "run-1", &records, offset, limit, 0).unwrap();
+                assert_eq!(result["record_count"], records.len());
+                shown.extend(result["records"].as_array().unwrap().clone());
+                match result["next_offset"].as_u64() {
+                    Some(next) => offset = next as usize,
+                    None => break,
+                }
+            }
+            serde_json::to_string(&shown).unwrap()
+        };
+        let whole = read(4);
+        assert_eq!(whole, read(1));
+        assert!(!whole.contains("PLANLINK"), "{whole}");
+        assert_eq!(whole.matches("conversation_plan_io").count(), 1, "{whole}");
+        // The saved messages are what they were.
+        assert_eq!(saved, serde_json::to_string(&history).unwrap());
+        assert!(saved.contains("PLANLINK-ID"));
     }
 
     #[test]

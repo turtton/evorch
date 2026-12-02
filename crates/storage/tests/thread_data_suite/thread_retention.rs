@@ -253,8 +253,8 @@ impl Fixture {
             "INSERT INTO thread_index_runs(run_id, state, source_revision, snapshot_revision, \
              source_context_sha256, extractor_version, accounting_version, source_updated_at_ns, \
              retention_at_ns, text_bytes, block_count, charged_bytes) \
-             VALUES (?1, 'indexed', 1, 1, 'x', 1, 0, 1, 1, 12, 2, 12)",
-            [id],
+             VALUES (?1, 'indexed', 1, 1, 'x', ?2, 0, 1, 1, 12, 2, 12)",
+            params![id, storage::thread_index::EXTRACTOR_VERSION],
         )
         .unwrap();
         for index in 0..2 {
@@ -330,7 +330,10 @@ impl Fixture {
              SELECT 'plan-{thread}', 'plan-{thread}:' || x, x, NULL, x, 1, 't', '', '', '', 1, 'pending', 0, '{{}}' FROM n;
              WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < {rows}) \
              INSERT INTO conversation_plan_history(plan_id, revision, event_id) \
-             SELECT 'plan-{thread}', x, x FROM n;"
+             SELECT 'plan-{thread}', x, x FROM n;
+             INSERT INTO conversation_plan_links(source_kind, source_id, plan_id, task_id, owner_thread_id, \
+                created_ns) \
+             VALUES ('delegate', 'run-{thread}', 'plan-{thread}', 'plan-{thread}:1', '{thread}', 1);"
         ));
         let kind = EventKind::ConversationPlan(event_bus::ConversationPlanEvent::Changed {
             thread_id: thread.into(),
@@ -631,6 +634,7 @@ fn family_residue(f: &Fixture) -> Vec<(String, i64)> {
         ("conversation_plans", "SELECT COUNT(*) FROM conversation_plans WHERE thread_id IN ('P','C','E')".to_owned()),
         ("conversation_plan_nodes", "SELECT COUNT(*) FROM conversation_plan_nodes WHERE plan_id IN ('plan-P','plan-C')".to_owned()),
         ("conversation_plan_history", "SELECT COUNT(*) FROM conversation_plan_history WHERE plan_id IN ('plan-P','plan-C')".to_owned()),
+        ("conversation_plan_links", "SELECT COUNT(*) FROM conversation_plan_links WHERE plan_id IN ('plan-P','plan-C')".to_owned()),
         ("conversation plan events", "SELECT COUNT(*) FROM events WHERE kind = 'ConversationPlan' AND json_extract(payload, '$.payload.payload.thread_id') IN ('P','C','E')".to_owned()),
         ("pull request events", "SELECT COUNT(*) FROM events WHERE kind = 'PullRequest' AND json_extract(payload, '$.payload.payload.thread_id') IN ('P','C','E')".to_owned()),
     ] {
@@ -658,6 +662,7 @@ fn survivor_rows(f: &Fixture) -> Vec<i64> {
         f.count("SELECT COUNT(*) FROM conversation_plans WHERE thread_id = 'X'"),
         f.count("SELECT COUNT(*) FROM conversation_plan_nodes WHERE plan_id = 'plan-X'"),
         f.count("SELECT COUNT(*) FROM conversation_plan_history WHERE plan_id = 'plan-X'"),
+        f.count("SELECT COUNT(*) FROM conversation_plan_links WHERE plan_id = 'plan-X'"),
         f.count("SELECT COUNT(*) FROM events WHERE kind = 'ConversationPlan' AND json_extract(payload, '$.payload.payload.thread_id') = 'X'"),
         f.count("SELECT COUNT(*) FROM tasks WHERE id = 'task-x'"),
         f.count("SELECT COUNT(*) FROM task_queue_ledger WHERE json_extract(payload, '$.id') = 'task-x'"),
@@ -2147,7 +2152,10 @@ fn inspection_messages_tasks_and_search_do_not_return_a_confirmed_family_before_
         agent_message(&f, "session-1", run, attributed);
     }
     f.sql("UPDATE tasks SET session_id = 'session-1'");
-    f.sql("UPDATE thread_index_runs SET indexed_revision = 1, indexed_extractor_version = 1");
+    f.sql(&format!(
+        "UPDATE thread_index_runs SET indexed_revision = 1, indexed_extractor_version = {}",
+        storage::thread_index::EXTRACTOR_VERSION
+    ));
     let database = confirm_family(&f);
     assert!(family_rows(&f) > 40, "nothing was reclaimed");
 

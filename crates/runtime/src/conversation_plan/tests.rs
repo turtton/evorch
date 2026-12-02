@@ -1,6 +1,7 @@
 //! Exercise the actual private handlers without advertising them to the model.
 mod boundaries;
 mod history_guard;
+mod link;
 mod switch;
 mod writer;
 use super::*;
