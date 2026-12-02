@@ -18,8 +18,11 @@
 //! * The list of runs is read again by itself every [`RELIST_PERIOD`] while the
 //!   area is shown and connected. That read changes nothing on screen until its
 //!   answer, and a failed one stops the period until Retry list.
+mod band;
 mod pixels;
 mod view;
+
+pub use band::{Availability, PaneView};
 
 #[cfg(test)]
 mod tests;
@@ -156,6 +159,9 @@ impl Stage {
 struct Shown {
     picture: Picture,
     tab: ObservationId,
+    /// When the frame on screen was taken in (by this feature's clock), for the "seconds
+    /// ago" a still picture carries.
+    at: Instant,
 }
 
 struct Live {
@@ -189,7 +195,6 @@ pub struct ObservationFeature {
     target: Option<ObservationTarget>,
     /// Navigation to the target's thread was asked for.
     navigated: bool,
-    was_visible: bool,
     runs: Runs,
     relist: bool,
     /// Why the periodic list failed. The runs it found before stay on screen.
@@ -208,6 +213,10 @@ pub struct ObservationFeature {
     /// from the live watch: a scope leaves only with the core's answer about it,
     /// or when the whole session or selection is dropped.
     verify: VecDeque<ObservationScope>,
+    /// What the Subagents tab's panes asked for since the last maintain.
+    band: band::Demand,
+    was_discovering: bool,
+    was_watching: bool,
 }
 
 impl Default for ObservationFeature {
@@ -222,7 +231,6 @@ impl ObservationFeature {
             next_tag: TAG_BASE,
             target: None,
             navigated: false,
-            was_visible: false,
             runs: Runs::Unknown,
             relist: false,
             list_error: None,
@@ -235,6 +243,9 @@ impl ObservationFeature {
             cancels: Vec::new(),
             outbox: VecDeque::new(),
             verify: VecDeque::new(),
+            band: band::Demand::default(),
+            was_discovering: false,
+            was_watching: false,
         }
     }
 }
@@ -415,7 +426,17 @@ impl ObservationFeature {
     /// `scope` is no longer valid, whichever state its watch is in.
     fn revoke_scope(&mut self, scope: &ObservationScope) {
         self.drop_scope(scope);
+        self.unlist(scope);
         self.suspect();
+    }
+
+    /// The core said `scope` is revoked: the list read earlier no longer offers that page, so
+    /// the panes stop offering it before the next list. A page that only stopped being watched
+    /// stays listed, and a new page of the run comes with the next list.
+    fn unlist(&mut self, scope: &ObservationScope) {
+        if let Runs::Loaded(scopes) = &mut self.runs {
+            scopes.retain(|listed| listed != scope);
+        }
     }
 
     fn push_stopped(&mut self, stopped: Stopped) {
@@ -474,6 +495,7 @@ impl ObservationFeature {
             self.release_stage(&live.stage);
         }
         self.stopped.retain(|s| s.scope != scope);
+        self.unlist(&scope);
         self.hold_for(&scope, NOTE_REVOKED.to_owned());
     }
 
@@ -699,7 +721,9 @@ impl ObservationFeature {
         }
     }
 
-    fn drive(&mut self, ctx: &mut FeatureContext<'_>) {
+    /// `watch`: something on screen shows the target, so it may be subscribed. Without it
+    /// the list of runs is still kept, and nothing is started.
+    fn drive(&mut self, ctx: &mut FeatureContext<'_>, watch: bool) {
         let (Some(project), Some(thread)) = (
             ctx.selection().project.clone(),
             ctx.selection().thread.clone(),
@@ -756,7 +780,8 @@ impl ObservationFeature {
                 Query::Browser(BrowserQuery::ListAgentRuns { project, thread }),
             );
         }
-        if self.live.is_none()
+        if watch
+            && self.live.is_none()
             && !self.relist
             && let (Some(target), Runs::Loaded(scopes)) = (&self.target, &self.runs)
             && self.hold.as_ref().is_none_or(|h| h.target != *target)
@@ -841,6 +866,7 @@ impl ObservationFeature {
 
     /// Take the latest frame of the stream, once, and put it on the screen.
     fn ingest(&mut self, ctx: &mut FeatureContext<'_>, egui_ctx: &egui::Context) {
+        let now = self.clock.now();
         let Some(live) = &mut self.live else { return };
         let Some(data) = live.stage.data() else {
             return;
@@ -861,7 +887,9 @@ impl ObservationFeature {
         let shown = live.shown.get_or_insert_with(|| Shown {
             picture: Picture::default(),
             tab: tab.clone(),
+            at: now,
         });
+        shown.at = now;
         shown.picture.show(
             egui_ctx,
             "agent-observation",
@@ -1031,23 +1059,38 @@ impl Feature for ObservationFeature {
     }
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
-        let visible = visibility.is_visible();
-        if visible && !self.was_visible {
+        let tab_visible = visibility.is_visible();
+        // The Subagents tab's panes need no expanded Browser section, only a window that is
+        // up and a feature that can be used.
+        let usable = visibility.available && !visibility.minimized;
+        let demand = std::mem::take(&mut self.band);
+        let band_watch = usable
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|target| demand.watches(&target.run));
+        let watching = tab_visible || band_watch;
+        let discovering = watching || (usable && demand.discovers());
+        if discovering && !self.was_discovering {
             // Shown again: what was asked before is asked afresh.
             self.relist = true;
+        }
+        if watching && !self.was_watching {
             self.hold = None;
         }
-        self.was_visible = visible;
+        self.was_discovering = discovering;
+        self.was_watching = watching;
         if !ctx.connected() {
             return;
         }
-        if !visible {
+        if !watching {
             self.end_live(None);
-            self.flush(ctx);
-            return;
         }
         self.flush(ctx);
-        if let Some(target) = &self.target {
+        if !discovering {
+            return;
+        }
+        if tab_visible && let Some(target) = &self.target {
             let selection = ctx.selection();
             if !self.navigated
                 && (selection.project.as_ref() != Some(&target.project)
@@ -1061,7 +1104,7 @@ impl Feature for ObservationFeature {
                 return;
             }
         }
-        self.drive(ctx);
+        self.drive(ctx, watching);
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {

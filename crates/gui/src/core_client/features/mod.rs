@@ -623,6 +623,10 @@ pub trait Feature: Send {
         None
     }
 
+    fn as_browser(&self) -> Option<&browser::BrowserFeature> {
+        None
+    }
+
     /// The browser feature itself, which the window gives its local preview renderer.
     fn as_browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
         None
@@ -1334,6 +1338,54 @@ impl<'a> DockPass<'a> {
         self.is_available(FeatureId::Execution)
             .then(|| self.features.iter().find_map(|f| f.as_execution()))
             .flatten()
+    }
+
+    /// The agents' observation of the browser feature while that is available: what the
+    /// panes of the Subagents tab read their pages from.
+    pub fn browser_observation(&self) -> Option<&browser::observation::ObservationFeature> {
+        self.is_available(FeatureId::Browser)
+            .then(|| self.features.iter().find_map(|f| f.as_browser()))
+            .flatten()
+            .map(browser::BrowserFeature::observation)
+    }
+
+    /// The Subagents tab is drawn with panes: the browser feature keeps the list of runs
+    /// and takes in a frame already bound, in its own context. Nothing is subscribed here.
+    pub fn band_begin(&mut self, egui_ctx: &egui::Context) {
+        if self.minimized || !self.is_available(FeatureId::Browser) {
+            return;
+        }
+        let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut()) else {
+            return;
+        };
+        let mut ctx = FeatureContext {
+            feature: FeatureId::Browser,
+            view: self.view,
+            frame: &mut self.frame,
+            data: self.data,
+        };
+        browser.observation_mut().band_begin(&mut ctx, egui_ctx);
+    }
+
+    /// What the panes drawn this pass showed and chose: the runs whose page they show, and
+    /// the run the person chose to watch. The browser feature acts on it when it is
+    /// maintained.
+    pub fn band_end(
+        &mut self,
+        watching: Vec<RunId>,
+        chosen: Option<workbench_protocol::namespaces::browser::observation::ObservationTarget>,
+    ) {
+        if self.minimized || !self.is_available(FeatureId::Browser) {
+            return;
+        }
+        let Some(browser) = self.features.iter_mut().find_map(|f| f.as_browser_mut()) else {
+            return;
+        };
+        let observation = browser.observation_mut();
+        observation.band_watch(watching);
+        if let Some(target) = chosen {
+            observation.band_observe(target);
+        }
     }
 
     /// The workspace feature while it is available.

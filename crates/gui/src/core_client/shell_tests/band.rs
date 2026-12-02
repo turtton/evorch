@@ -17,7 +17,7 @@ fn summary(id: &str, phase: &str) -> RunSummary {
     }))
 }
 
-fn name_of(id: &str) -> String {
+pub(super) fn name_of(id: &str) -> String {
     format!("agent {}", id.trim_start_matches("run-1-"))
 }
 
@@ -29,7 +29,7 @@ fn detail(id: &str, phase: &str) -> serde_json::Value {
 
 /// A window of `size` on thr-1 whose root has the subagents `kids` (id, phase), listed and
 /// known to the cache.
-fn window(size: egui::Vec2, kids: &[(&str, &str)]) -> Screen {
+pub(super) fn window(size: egui::Vec2, kids: &[(&str, &str)]) -> Screen {
     window_with_outbox(size, 256, kids)
 }
 
@@ -41,7 +41,7 @@ fn window_with_outbox(size: egui::Vec2, capacity: usize, kids: &[(&str, &str)]) 
 
 /// [`window`] before anything is drawn or listed, for a test that answers the first requests
 /// itself.
-fn bare_window(size: egui::Vec2, capacity: usize, kids: &[(&str, &str)]) -> Screen {
+pub(super) fn bare_window(size: egui::Vec2, capacity: usize, kids: &[(&str, &str)]) -> Screen {
     let local = super::super::local::LocalPanes::new(
         Arc::new(crate::diff::FixtureDiffSource::empty()),
         None,
@@ -55,16 +55,16 @@ fn bare_window(size: egui::Vec2, capacity: usize, kids: &[(&str, &str)]) -> Scre
 
 impl Screen {
     /// Settles the window while the core lists `kids` as run-1's subagents.
-    fn list_kids(&mut self, kids: &[(&str, &str)]) -> Vec<Action> {
+    pub(super) fn list_kids(&mut self, kids: &[(&str, &str)]) -> Vec<Action> {
         let details: Vec<_> = kids.iter().map(|(id, phase)| detail(id, phase)).collect();
         self.settle_runs_with(&details)
     }
 
-    fn rect(&self, label: &str) -> Rect {
+    pub(super) fn rect(&self, label: &str) -> Rect {
         self.harness.get_by_label(label).rect()
     }
 
-    fn body_font_size(&self) -> f32 {
+    pub(super) fn body_font_size(&self) -> f32 {
         self.harness.ctx.global_style().text_styles[&TextStyle::Body].size
     }
 }
@@ -76,11 +76,11 @@ fn band_label(count: usize, unread: usize) -> String {
     }
 }
 
-fn transcript(id: &str) -> String {
+pub(super) fn transcript(id: &str) -> String {
     format!("Transcript of {}", name_of(id))
 }
 
-const KIDS: [(&str, &str); 4] = [
+pub(super) const KIDS: [(&str, &str); 4] = [
     ("run-1-a", "running"),
     ("run-1-b", "waiting_for_user"),
     ("run-1-c", "running"),

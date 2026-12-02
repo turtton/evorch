@@ -13,7 +13,7 @@ use egui::{
 use workbench_protocol::ids::RunId;
 
 use super::band::{self, Band, Candidate};
-use super::column::{self, Column, Info};
+use super::column::{self, Column, Info, Outcome};
 use super::layout::{self, Below, Metrics};
 use crate::core_client::conversation::{self, RunBody};
 use crate::core_client::shell::Viewer;
@@ -68,7 +68,7 @@ pub fn show(viewer: &mut Viewer<'_, '_>, ui: &mut Ui) {
         return;
     }
     let two_rows = layout::two_row_heading(layout::pane_width(ui));
-    let pane_min = metrics.pane_min(two_rows, 0);
+    let pane_min = metrics.pane_min(two_rows, viewer.subagents.modes.foot_lines());
     if below.splits() {
         let range = layout::split_range(tab.height(), below, metrics, pane_min);
         Panel::top(ui.id().with("subagents-list"))
@@ -240,35 +240,49 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
 }
 
 /// The stacked panes of the subagents that work or wait.
+///
+/// The browser feature is told first that the tab is on screen with panes, so that it keeps
+/// the list of runs that tells which have a page, and takes in a frame already bound. What
+/// the panes drew goes to it afterwards, in one piece: it is maintained once in the pass,
+/// with the Browser tab's own wants, and no pane draws or chooses by itself.
 fn panes(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, metrics: Metrics, flat: bool) {
     let Some(thread) = viewer.selection.thread.clone() else {
         return;
     };
-    let cache = viewer.io.cache;
-    let execution = viewer.pass.execution();
-    let info = |run: &RunId| Info {
-        name: execution.and_then(|execution| execution.run_name(run)),
-        model: execution.and_then(|execution| execution.run_model(run)),
-        phase: cache
-            .runs
-            .get(run.as_str())
-            .map_or(crate::theme::tokens::ThreadRunPhase::Running, run_phase),
-    };
-    let chips = viewer.pass.pull_requests().and_then(|prs| prs.chips());
-    let column = Column {
-        thread: &thread,
-        runs: viewer.subagents.running(),
-        cache,
-        info: &info,
-        base: viewer.io.link_base,
-        chips: chips.as_ref(),
-        connected: viewer.io.connected,
-        conversation: viewer.conversation,
-        effects: viewer.effects,
-    };
-    if flat {
-        column::flat(ui, column, metrics);
-    } else {
-        column::show(ui, column, metrics);
+    viewer.pass.band_begin(ui.ctx());
+    let mut outcome = Outcome::default();
+    {
+        let cache = viewer.io.cache;
+        let execution = viewer.pass.execution();
+        let info = |run: &RunId| Info {
+            name: execution.and_then(|execution| execution.run_name(run)),
+            model: execution.and_then(|execution| execution.run_model(run)),
+            phase: cache
+                .runs
+                .get(run.as_str())
+                .map_or(crate::theme::tokens::ThreadRunPhase::Running, run_phase),
+        };
+        let chips = viewer.pass.pull_requests().and_then(|prs| prs.chips());
+        let column = Column {
+            thread: &thread,
+            project: viewer.selection.project.as_ref(),
+            runs: &viewer.subagents.running,
+            cache,
+            info: &info,
+            base: viewer.io.link_base,
+            chips: chips.as_ref(),
+            connected: viewer.io.connected,
+            observation: viewer.pass.browser_observation(),
+            modes: &mut viewer.subagents.modes,
+            conversation: viewer.conversation,
+            effects: viewer.effects,
+            outcome: &mut outcome,
+        };
+        if flat {
+            column::flat(ui, column, metrics);
+        } else {
+            column::show(ui, column, metrics);
+        }
     }
+    viewer.pass.band_end(outcome.watching, outcome.chosen);
 }

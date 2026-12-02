@@ -68,6 +68,23 @@ impl JobCatalog {
         });
         jobs
     }
+    /// The jobs `run` of `thread` ran, the one the host observed last first (see
+    /// [`Self::newest_first`]).
+    pub(crate) fn of_run(&self, thread: &ThreadId, run: &RunId) -> Vec<&ShellJobView> {
+        let mut jobs: Vec<_> = self
+            .jobs
+            .range((run.clone(), String::new())..)
+            .take_while(|(key, _)| &key.0 == run)
+            .map(|(_, job)| job)
+            .filter(|job| &job.thread == thread)
+            .collect();
+        jobs.sort_by(|a, b| {
+            b.observed_seq
+                .cmp(&a.observed_seq)
+                .then_with(|| a.job_uid.cmp(&b.job_uid))
+        });
+        jobs
+    }
     /// Time a job ran as this client saw it: so far while running, the whole run once ended.
     /// `None` for a job first seen already ended, whose start was never observed.
     fn duration(&self, key: &JobKey) -> Option<Duration> {
@@ -123,6 +140,15 @@ fn tone_color(visuals: &egui::Visuals, tone: Tone) -> egui::Color32 {
         Tone::Failure => visuals.error_fg_color,
         Tone::Stopped => visuals.warn_fg_color,
     }
+}
+/// How a job stands, as words and the colour the list gives them.
+pub(crate) fn status_text(visuals: &egui::Visuals, job: &ShellJobView) -> (String, egui::Color32) {
+    let (text, tone) = status(job);
+    (text, tone_color(visuals, tone))
+}
+/// One line of a job's command, its first non-empty line, marked when more follows.
+pub(crate) fn command_line(job: &ShellJobView) -> String {
+    summary(job.command.as_deref())
 }
 /// Hover text on every observed time: it is not the core's run time.
 const OBSERVED_NOTE: &str = "Time observed since the current subscription first saw this job running (not the core's run time). \
@@ -490,6 +516,9 @@ impl ShellJobsPanel {
     }
 }
 
+#[cfg(test)]
+#[path = "shell_jobs_run_tests.rs"]
+mod run_tests;
 #[cfg(test)]
 #[path = "shell_jobs_tests.rs"]
 mod tests;
