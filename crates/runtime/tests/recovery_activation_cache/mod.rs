@@ -53,6 +53,7 @@ enum SchemaCase {
     ApplyPatchDescription,
     ApplyPatchDescriptionUnchanged,
     ShellPoll,
+    ShellWake,
     PlanDescription,
     PlanLink,
 }
@@ -330,7 +331,8 @@ async fn recover_case(
         SchemaCase::Plan | SchemaCase::PlanUnchanged | SchemaCase::PlanRetry
     );
     let retry_boundary = matches!(schema_case, SchemaCase::PlanRetry);
-    let shell_poll = matches!(schema_case, SchemaCase::ShellPoll);
+    let shell_wake = matches!(schema_case, SchemaCase::ShellWake);
+    let shell_poll = shell_wake || matches!(schema_case, SchemaCase::ShellPoll);
     let plan_link = matches!(schema_case, SchemaCase::PlanLink);
     let plan_description = matches!(schema_case, SchemaCase::PlanDescription) || plan_link;
     // Both plan scenarios need a conversation root with its trusted thread binding.
@@ -479,7 +481,8 @@ async fn recover_case(
             child_completion,
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
-            shell_poll,
+            shell_poll: shell_poll && !shell_wake,
+            shell_wake,
             plan_description: plan_description && !plan_link,
             plan_link,
             ..Default::default()
@@ -1271,7 +1274,9 @@ async fn recover_case(
             true,
         );
     }
-    if shell_poll {
+    if shell_wake {
+        shell_poll_schema::assert_wake_transition(&requests, after_index);
+    } else if shell_poll {
         shell_poll_schema::assert_transition(&requests, after_index);
     }
     if plan_link {

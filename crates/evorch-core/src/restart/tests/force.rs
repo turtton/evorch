@@ -759,8 +759,10 @@ async fn expired_shell_then_retry(force: bool, poll_args: Option<PollArgs>) {
             .collect();
         assert_eq!(poll_results.len(), 1);
         assert!(
+            poll_results[0].contains("A message arrived, so this wait ended.")
+                && poll_results[0].contains("action:poll with job_id:"),
+            "{}",
             poll_results[0]
-                .contains("New input arrived; control returned while the command continues.")
         );
         assert_eq!(core.preparation_diagnostic(id).unwrap(), diagnostic);
     }

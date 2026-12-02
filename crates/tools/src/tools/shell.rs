@@ -24,6 +24,8 @@ mod guidance;
 #[cfg(test)]
 mod job_tests;
 mod jobs;
+#[cfg(test)]
+mod wake_tests;
 
 #[cfg(test)]
 mod tests {
@@ -245,7 +247,7 @@ impl Tool for Shell {
                 "timeout_ms": {"type":"integer", "minimum":1, "description":"Total command lifetime. Defaults to 1 hour; no cap."},
                 "max_wait_ms": {"type":"integer", "minimum":jobs::MIN_POLL_MAX_WAIT_MS, "description":"Poll only: the longest this poll waits for the job to finish, at least 100, default 1800000 (30 minutes). At the limit the poll returns status running with the elapsed time and the last few output lines; the command keeps running and its own timeout_ms is unchanged."},
                 "return_on": {"type":"string", "enum":["completion", "output"], "default":"completion", "description":"Poll only: completion waits for terminal teardown or new input, ignoring output. Select output explicitly to also return on new output (for interactive prompts). Stdin always returns on output or completion."},
-                "yield_ms": {"type":"integer", "minimum":0, "maximum":jobs::MAX_WAIT_YIELD_MS, "description":"Start, stdin and stop only. Start: 0..1800000 (30 minutes) returns a job handle after completion or this deadline, ignoring output. Stdin/stop: defaults to 0, max 60000; stdin returns on output or completion, stop waits for teardown or the deadline. Zero returns immediately. Waiting never restarts the command or extends timeout_ms."},
+                "yield_ms": {"type":"integer", "minimum":0, "maximum":jobs::MAX_WAIT_YIELD_MS, "description":"Start, stdin and stop only. Start: 0..1800000 (30 minutes) returns a job handle after completion or this deadline (earlier when a user or parent message arrives), ignoring output. Stdin/stop: defaults to 0, max 60000; stdin returns on output or completion, stop waits for teardown or the deadline. Zero returns immediately. Waiting never restarts the command or extends timeout_ms."},
                 "job_id": {"type":"string", "minLength":1, "description":"Handle returned by this run's asynchronous shell start (for example, job-1)."},
                 "cursor": {"type":"integer", "minimum":0, "description":"Output cursor, in redacted UTF-8 bytes. Omit it to continue after the output already returned; pass a returned cursor (or 0) to re-read from there. When input ends a poll of a running job, omitted cursor favors bounded tail output and flags skipped bytes; explicit cursors keep ordered paging. Older live output may expire."},
                 "input": {"type":"string", "maxLength":16384, "description":"stdin only: bytes to write, at most 16 KiB. Timeout may mean a partial write: inspect output before retrying."},

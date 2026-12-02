@@ -243,121 +243,222 @@ async fn failed_snapshot_unknown_then_resend_preserves_the_wire_prefix() {
     verify_trace(&harness, run, &events, 0);
 }
 
-#[tokio::test]
-async fn shell_host_input_handoff_is_once_only_and_preserves_the_wire_prefix() {
-    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
-        let directory = tempfile::tempdir().unwrap();
-        let started = directory.path().join("started");
-        let release = directory.path().join("release");
-        let command = format!(
-            "echo started > '{}'; while ! test -e '{}'; do sleep 0.01; done",
-            started.display(),
-            release.display()
-        );
-        let shell = Arc::new(tools::tools::Shell::new(Arc::new(
-            sandbox::DirectSandbox::new_unchecked(),
-        )));
-        let gated = Arc::new(GatedRead {
-            started: Notify::new(),
-            release: Notify::new(),
-            child_started: Notify::new(),
-        });
-        let mut harness = harness_with_wire(
-            wire,
-            vec![
-                ScriptedResponse::tool_call(
-                    "shell-start",
-                    MODEL,
-                    0,
-                    "shell-start",
-                    "shell",
-                    [json!({"command":command}).to_string()],
-                ),
-                read_response(0),
-                text_response("cache reuse after handoff"),
-            ],
-            1_000_000,
-            gated.clone(),
-            vec![shell.clone()],
-            None,
-            0.5,
-            |_| {},
-        );
-        let (_storage, config) = attach_store(&mut harness);
-        let run = harness
-            .runtime
-            .delegate_chat(
-                "shell-handoff",
-                Role::Worker,
-                "initial".into(),
-                chat_config("initial", true),
-            )
+/// Who ends the shell wait: the user, or the run's direct parent.
+#[derive(Clone)]
+enum Wake {
+    Host,
+    Parent(event_bus::AgentMessageKind),
+}
+
+const WAKE_TEXT: &str = "unique shell wake input";
+const WAKE_NOTICE: &str = "A message arrived, so this wait ended";
+
+fn fifo(directory: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = directory.join(name);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    path
+}
+
+/// Blocks until the other end of `fifo` is opened: the process on that end is
+/// then known to be running, with no marker file to poll.
+async fn read_fifo(fifo: std::path::PathBuf) {
+    tokio::task::spawn_blocking(move || std::fs::read(fifo).unwrap())
+        .await
+        .unwrap();
+}
+
+async fn write_fifo(fifo: std::path::PathBuf) {
+    use std::io::Write;
+    tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(fifo)
+            .unwrap()
+            .write_all(b"go\n")
             .unwrap();
-        // This external shell only signals readiness with a marker file, not a
-        // Rust notification. Poll that explicit signal; nextest owns hang detection.
-        while !started.exists() {
-            tokio::task::yield_now().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Collects events up to the start of tool call `call_id`.
+async fn through_tool_start(receiver: &mut EventReceiver, call_id: &str) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let event = receiver.recv().await.unwrap();
+        let started = matches!(
+            &event.kind,
+            EventKind::Tool(event_bus::ToolEvent::ToolStarted { call_id: id, .. }) if id == call_id
+        );
+        events.push(event);
+        if started {
+            return events;
         }
-        harness
-            .runtime
-            .send_user_input(
-                run,
-                "unique shell handoff input".into(),
-                Some("handoff".into()),
-            )
-            .unwrap();
-        // Pause the second tool after the handoff request. Finish and observe
-        // the real job before allowing Stop, which correctly refuses unobserved
-        // jobs even if a model has emitted final text.
-        gated.started.notified().await;
-        std::fs::write(&release, "").unwrap();
-        let request = harness
-            .mock
-            .recorded_requests()
-            .into_iter()
-            .find(|r| r.path == wire.path() && r.body.to_string().contains("shell job: "))
-            .unwrap()
-            .body
-            .to_string();
-        let handle = request
-            .split("shell job: ")
-            .nth(1)
-            .unwrap()
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .next()
-            .unwrap();
-        let ctx = tools::ToolExecutionContext {
-            run_id: run.to_string(),
-            thread_id: Some("shell-handoff".into()),
-            ..Default::default()
-        };
-        shell
-            .execute_with_context(&ctx, json!({"action":"poll", "job_id":handle}))
-            .await
-            .unwrap();
-        gated.release.notify_one();
-        let mut events = through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
-        let requests: Vec<_> = harness
+    }
+}
+
+/// A model starts a shell command and a message ends that wait: the start
+/// returns the running job's handle as an ordinary tool result, the message is
+/// presented once after it, and the model polls the same job to its end. Every
+/// step appends to the previous request on all three wires.
+async fn shell_wake_scenario(wire: Wire, wake: Wake) {
+    let directory = tempfile::tempdir().unwrap();
+    let ready = fifo(directory.path(), "ready");
+    let release = fifo(directory.path(), "release");
+    let command = format!(
+        "printf s > '{}'; IFS= read -r _ < '{}'; printf finished",
+        ready.display(),
+        release.display()
+    );
+    let shell = Arc::new(tools::tools::Shell::new(Arc::new(
+        sandbox::DirectSandbox::new_unchecked(),
+    )));
+    let gated = Arc::new(GatedRead {
+        started: Notify::new(),
+        release: Notify::new(),
+        child_started: Notify::new(),
+    });
+    let mut script = Vec::new();
+    if matches!(wake, Wake::Parent(_)) {
+        // The parent stays in a read that never ends, so it makes no further request.
+        script.push(read_response(1));
+    }
+    script.push(ScriptedResponse::tool_call(
+        "shell-start",
+        MODEL,
+        0,
+        "shell-start",
+        "shell",
+        [json!({"command":command}).to_string()],
+    ));
+    script.push(read_response(0));
+    let mut harness = harness_with_wire(
+        wire,
+        script,
+        1_000_000,
+        gated.clone(),
+        vec![shell.clone()],
+        None,
+        0.5,
+        |_| {},
+    );
+    let (run, parent, config) = match wake.clone() {
+        Wake::Host => {
+            let (_storage, config) = attach_store(&mut harness);
+            let run = harness
+                .runtime
+                .delegate_chat(
+                    "shell-wake",
+                    Role::Worker,
+                    "initial".into(),
+                    chat_config("initial", true),
+                )
+                .unwrap();
+            (run, None, Some((_storage, config)))
+        }
+        Wake::Parent(_) => {
+            let parent = harness.runtime.delegate_background(
+                Role::Orchestrator,
+                "Coordinate".into(),
+                RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    ..RunConfig::default()
+                },
+            );
+            gated.child_started.notified().await;
+            let run = harness
+                .runtime
+                .delegate_background_as_child(
+                    parent,
+                    Role::Worker,
+                    "Run the command",
+                    RunConfig::default(),
+                )
+                .unwrap();
+            (run, Some(parent), None)
+        }
+    };
+    // The command opens its end of the FIFO only once it runs, so the wake
+    // below arrives while the start is waiting.
+    read_fifo(ready).await;
+    match (wake.clone(), parent) {
+        (Wake::Host, _) => {
+            harness
+                .runtime
+                .send_user_input(run, WAKE_TEXT.into(), Some("wake".into()))
+                .unwrap();
+        }
+        (Wake::Parent(kind), Some(parent)) => {
+            harness
+                .runtime
+                .send_agent_message(parent, run, kind, WAKE_TEXT, None)
+                .unwrap();
+        }
+        (Wake::Parent(_), None) => unreachable!(),
+    }
+    // The next request holds the start's result and the message; its tool then
+    // pauses, which is when the job handle is read from the wire.
+    gated.started.notified().await;
+    let requests = |harness: &Harness| -> Vec<Value> {
+        let mut requests: Vec<_> = harness
             .mock
             .recorded_requests()
             .into_iter()
             .filter(|r| r.path == wire.path())
             .map(|r| r.body)
             .collect();
-        assert_eq!(requests.len(), 3);
-        for request in &requests[1..] {
-            assert_eq!(
-                request
-                    .to_string()
-                    .matches("unique shell handoff input")
-                    .count(),
-                1
-            );
-            assert!(request.to_string().contains("User input arrived"));
-            assert!(request.to_string().contains("command was not restarted"));
+        if parent.is_some() {
+            requests.remove(0);
         }
+        requests
+    };
+    let handle = requests(&harness)[1]
+        .to_string()
+        .split("shell job: ")
+        .nth(1)
+        .unwrap()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .next()
+        .unwrap()
+        .to_owned();
+    harness.mock.enqueue([
+        ScriptedResponse::tool_call(
+            "poll-response",
+            MODEL,
+            0,
+            "poll-call",
+            "shell",
+            [json!({"action":"poll","job_id":handle}).to_string()],
+        ),
+        text_response("cache reuse after the wake"),
+    ]);
+    gated.release.notify_one();
+    let mut events = through_tool_start(&mut harness.receiver, "poll-call").await;
+    // Let the command end only once the model's own poll waits for it.
+    write_fifo(release).await;
+    let last = if parent.is_some() {
+        AgentRunPhase::Done
+    } else {
+        AgentRunPhase::Waiting
+    };
+    events.extend(through_phase(&mut harness.receiver, run, last).await);
+
+    let requests = requests(&harness);
+    assert_eq!(requests.len(), 4);
+    for later in &requests[1..] {
+        assert_wake_history(wire, later, &handle, false);
+    }
+    assert_wake_history(wire, &requests[3], &handle, true);
+    if let Some((_storage, config)) = config {
         assert_eq!(
-            receipt(&harness, "handoff").status,
+            receipt(&harness, "wake").status,
             storage::HostInputStatus::Delivered
         );
         let record = storage::Database::open(&config)
@@ -367,14 +468,174 @@ async fn shell_host_input_handoff_is_once_only_and_preserves_the_wire_prefix() {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&record.host_inputs_json).unwrap(),
-            ["initial", "handoff"]
+            ["initial", "wake"]
         );
-        std::fs::write(release, "").unwrap();
         harness
             .runtime
             .stop(run, runtime::StopScope::SelfOnly)
             .unwrap();
         events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Stopped).await);
         verify_trace(&harness, run, &events, 0);
+    } else {
+        assert_eq!(harness.mock.remaining_scripts(), 0);
+        // The parent's request already warmed the shared mock cache with the
+        // common instructions, so the child's first request is not cold.
+        let usage = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Provider(ProviderEvent::RequestCompleted {
+                    run_id: Some(id),
+                    input_tokens,
+                    cache_read_tokens,
+                    ..
+                }) if id == &run.to_string() => Some((*input_tokens, *cache_read_tokens)),
+                EventKind::Diagnostic(diagnostic) if diagnostic.code == "CacheRegression" => {
+                    panic!("{diagnostic:?}")
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(usage.len(), requests.len());
+        for index in 1..requests.len() {
+            assert_append_only(wire.protocol(), &requests[index - 1], &requests[index]).unwrap();
+            assert!(
+                usage[index].1 >= usage[index - 1].0,
+                "request {index}: {usage:?}"
+            );
+        }
+        let parent = parent.unwrap();
+        harness.runtime.cancel(parent).unwrap();
+        assert_eq!(
+            harness.runtime.wait(parent).await.unwrap(),
+            AgentRunPhase::Error
+        );
     }
+}
+
+#[tokio::test]
+async fn shell_host_input_wake_is_once_only_and_preserves_the_wire_prefix() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        shell_wake_scenario(wire, Wake::Host).await;
+    }
+}
+
+#[tokio::test]
+async fn shell_parent_message_wake_is_once_only_and_preserves_the_wire_prefix() {
+    for (wire, kind) in [
+        (Wire::ChatCompletions, event_bus::AgentMessageKind::Send),
+        (Wire::Responses, event_bus::AgentMessageKind::Steering),
+        (Wire::Codex, event_bus::AgentMessageKind::Send),
+    ] {
+        shell_wake_scenario(wire, Wake::Parent(kind)).await;
+    }
+}
+
+/// One history item as the provider received it, whatever the wire shape.
+#[derive(Debug)]
+enum WireItem {
+    Call { id: String, arguments: String },
+    Result { id: String, body: String },
+    User(String),
+}
+
+fn wire_items(wire: Wire, request: &Value) -> Vec<WireItem> {
+    let mut items = Vec::new();
+    if matches!(wire, Wire::ChatCompletions) {
+        for message in request["messages"].as_array().unwrap() {
+            for call in message["tool_calls"].as_array().into_iter().flatten() {
+                items.push(WireItem::Call {
+                    id: call["id"].as_str().unwrap().into(),
+                    arguments: call["function"]["arguments"].as_str().unwrap().into(),
+                });
+            }
+            match message["role"].as_str() {
+                Some("tool") => items.push(WireItem::Result {
+                    id: message["tool_call_id"].as_str().unwrap().into(),
+                    body: message["content"].to_string(),
+                }),
+                Some("user") => items.push(WireItem::User(message.to_string())),
+                _ => {}
+            }
+        }
+    } else {
+        for item in request["input"].as_array().unwrap() {
+            match item["type"].as_str() {
+                Some("function_call") => items.push(WireItem::Call {
+                    id: item["call_id"].as_str().unwrap().into(),
+                    arguments: item["arguments"].as_str().unwrap().into(),
+                }),
+                Some("function_call_output") => items.push(WireItem::Result {
+                    id: item["call_id"].as_str().unwrap().into(),
+                    body: item["output"].to_string(),
+                }),
+                _ if item["role"] == "user" => items.push(WireItem::User(item.to_string())),
+                _ => {}
+            }
+        }
+    }
+    items
+}
+
+/// The history a wake leaves, read as structure: the start's own call has one
+/// early-return result naming the job, the message follows it once, and once
+/// the model polls that job, that poll's own call has the one terminal result.
+fn assert_wake_history(wire: Wire, request: &Value, handle: &str, polled: bool) {
+    let items = wire_items(wire, request);
+    let only = |matching: &dyn Fn(&WireItem) -> bool, what: &str| {
+        let found: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matching(item))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(found.len(), 1, "{what}: {items:#?}");
+        found[0]
+    };
+    let call = |wanted: &'static str| move |item: &WireItem| matches!(item, WireItem::Call { id, .. } if id == wanted);
+    let result = |wanted: &'static str| move |item: &WireItem| matches!(item, WireItem::Result { id, .. } if id == wanted);
+    let body = |index: usize| match &items[index] {
+        WireItem::Result { body, .. } => body.clone(),
+        other => panic!("{other:?}"),
+    };
+    let start_call = only(&call("shell-start"), "the start call");
+    let start_result = only(&result("shell-start"), "the start's result");
+    let early = body(start_result);
+    assert!(early.contains(WAKE_NOTICE), "{early}");
+    assert!(early.contains("status: running"), "{early}");
+    assert!(early.contains(&format!("action:poll with job_id:{handle}")));
+    assert!(
+        !early.contains(WAKE_TEXT),
+        "the result never carries the body"
+    );
+    let wake = only(
+        &|item| matches!(item, WireItem::User(text) if text.contains(WAKE_TEXT)),
+        "the message body",
+    );
+    assert!(start_call < start_result && start_result < wake);
+    if !polled {
+        return;
+    }
+    let poll_call = only(&call("poll-call"), "the poll call");
+    let poll_result = only(&result("poll-call"), "the poll's result");
+    let WireItem::Call { arguments, .. } = &items[poll_call] else {
+        unreachable!()
+    };
+    let arguments: Value = serde_json::from_str(arguments).unwrap();
+    assert_eq!(arguments["action"], "poll");
+    assert_eq!(arguments["job_id"], handle);
+    assert!(wake < poll_call && poll_call < poll_result);
+    let end = body(poll_result);
+    assert!(
+        end.contains("status: completed") && end.contains("finished"),
+        "{end}"
+    );
+    assert!(!end.contains(WAKE_NOTICE), "{end}");
+    let terminal = items
+        .iter()
+        .filter(|item| matches!(item, WireItem::Result { body, .. } if body.contains("status: completed")))
+        .count();
+    assert_eq!(
+        terminal, 1,
+        "only the poll's call carries the terminal result"
+    );
 }

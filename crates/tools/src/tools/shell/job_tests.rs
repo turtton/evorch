@@ -808,22 +808,41 @@ async fn host_input_yields_without_cancelling_and_contextless_jobs_remain_owned(
     use std::future::Future;
     use std::task::Poll;
     let shell = shell();
+    let directory = tempfile::tempdir().unwrap();
+    let gate = directory.path().join("gate");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
     let (wake, _) = tokio::sync::watch::channel(false);
     let ctx = ToolExecutionContext {
         shell_wait_policy: crate::executor::ShellWaitPolicy::AutoYield,
         shell_input: Some(Arc::new(HostWake(wake.clone()))),
         ..Default::default()
     };
-    let mut starting =
-        std::pin::pin!(shell.execute_with_context(&ctx, json!({"command":"sleep 100"})));
+    // The command stays blocked opening the FIFO until the job is stopped.
+    let command = format!("IFS= read -r _ < '{}'", gate.display());
+    let mut starting = std::pin::pin!(shell.execute_with_context(&ctx, json!({"command":command})));
     std::future::poll_fn(|cx| {
         assert!(starting.as_mut().poll(cx).is_pending());
         Poll::Ready(())
     })
     .await;
     wake.send_replace(true);
-    let result = starting.await.unwrap();
-    assert!(result.content.contains("User input arrived"));
+    // The wake alone ends the wait: one poll, no timer driven by the paused clock.
+    let result = std::future::poll_fn(|cx| match starting.as_mut().poll(cx) {
+        Poll::Ready(result) => Poll::Ready(result.unwrap()),
+        Poll::Pending => panic!("the wake must end the wait without a timer"),
+    })
+    .await;
+    assert!(
+        result
+            .content
+            .contains("A message arrived, so this wait ended")
+    );
     assert_eq!(job(&result)["status"], "running");
     tokio::time::resume();
     let end = shell

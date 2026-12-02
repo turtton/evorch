@@ -37,6 +37,8 @@ mod run_js_host;
 #[cfg(test)]
 #[path = "quiesce/shell_wait_tests.rs"]
 mod shell_wait_tests;
+#[cfg(test)]
+mod shell_wake_tests;
 mod stop_context;
 mod team;
 mod tool_calls;
