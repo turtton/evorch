@@ -90,10 +90,14 @@ impl AttemptObserver {
                 expired = recent
                     .iter()
                     .any(|entry| in_scope(entry) && entry.started_at.elapsed() >= MAX_BASELINE_AGE);
-                recent.retain(|entry| {
-                    entry.bus.strong_count() > 0 && entry.started_at.elapsed() < MAX_BASELINE_AGE
-                });
-                recent.iter().find(|entry| in_scope(entry)).cloned()
+                // An expired entry is the only evidence that a scope's window ran out, so it
+                // stays until that scope's next completed request replaces it (or the bounded
+                // list evicts it): another scope's send must not erase it. It is never a baseline.
+                recent.retain(|entry| entry.bus.strong_count() > 0);
+                recent
+                    .iter()
+                    .find(|entry| in_scope(entry) && entry.started_at.elapsed() < MAX_BASELINE_AGE)
+                    .cloned()
             });
         let baseline = match previous {
             None if expired => Err(CacheBaselineMissing::Expired),

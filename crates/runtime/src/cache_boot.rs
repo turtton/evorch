@@ -9,3 +9,9 @@ pub(crate) fn new_boot_id() -> String {
     let _ = getrandom::fill(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+/// The identity the observation compares routed members by: profile, resolved model and the
+/// attributes the router tells members apart by (speed, Daybreak).
+pub(crate) fn member_identity(key: &routing::MemberKey) -> String {
+    serde_json::to_string(key).unwrap_or_default()
+}

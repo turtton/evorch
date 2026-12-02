@@ -351,6 +351,36 @@ async fn an_expired_baseline_is_reported_as_expired() {
     );
 }
 
+// Given: two conversations on one bus, the first one's window running out while it is idle
+// When: the second one sends, then the first one sends again
+// Then: the first one still reports an expired window, not a first request, while the
+// second one's own completed request is its new baseline
+#[tokio::test(start_paused = true)]
+async fn another_conversation_sending_does_not_erase_an_expired_window() {
+    let bus = Arc::new(EventBus::new(16));
+    let mut receiver = bus.subscribe();
+    scoped_observer(&bus, "first", &wire()).emit_completed(&usage(100), FinishReason::Stop);
+    scoped_observer(&bus, "second", &wire()).emit_completed(&usage(100), FinishReason::Stop);
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    scoped_observer(&bus, "second", &wire()).emit_completed(&usage(0), FinishReason::Stop);
+    scoped_observer(&bus, "first", &wire()).emit_completed(&usage(0), FinishReason::Stop);
+    let expired = CacheComparison::NoBaseline {
+        reason: CacheBaselineMissing::Expired,
+    };
+    let seen = comparisons(&mut receiver);
+    assert_eq!(&seen[seen.len() - 2..], [expired.clone(), expired]);
+    scoped_observer(&bus, "second", &wire()).emit_completed(&usage(0), FinishReason::Stop);
+    assert!(
+        matches!(
+            comparisons(&mut receiver).last(),
+            Some(CacheComparison::NoBaseline {
+                reason: CacheBaselineMissing::PreviousUncached
+            })
+        ),
+        "the second conversation's own request replaced its expired baseline"
+    );
+}
+
 fn purposed_observer(
     bus: &Arc<EventBus>,
     purpose: event_bus::RequestPurpose,

@@ -1171,8 +1171,12 @@ impl RoutedModel {
                     run_id: invocation.run_id.clone(),
                     purpose: invocation.purpose,
                     cache_observation: (invocation.purpose == event_bus::RequestPurpose::Agent)
-                        .then(|| invocation.cache_observation.clone())
-                        .flatten(),
+                        .then(|| invocation.cache_observation.as_ref())
+                        .flatten()
+                        .map(|handle| {
+                            handle
+                                .for_member(crate::cache_boot::member_identity(&route.member_key()))
+                        }),
                 }),
             };
             let scope = provider

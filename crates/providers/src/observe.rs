@@ -156,6 +156,7 @@ impl AttemptObserver {
                     profile: self.profile.as_deref(),
                     protocol: self.protocol,
                     model: &self.model,
+                    member: handle.member(),
                 },
                 self.cache_input_candidate.as_ref(),
             )

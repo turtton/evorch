@@ -198,6 +198,8 @@ pub(crate) struct AttemptIdentity<'a> {
     pub profile: Option<&'a str>,
     pub protocol: &'a str,
     pub model: &'a str,
+    /// The full routed member, when the caller knows it.
+    pub member: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,14 +210,22 @@ struct SentRecord {
     profile: Option<String>,
     protocol: String,
     model: String,
+    #[serde(default)]
+    member: Option<String>,
     input: StoredInput,
 }
 
 impl SentRecord {
+    /// Whether `now` goes to the member the previous request went to. The full identity
+    /// (speed and Daybreak included) decides when both sides know it.
     fn same_member(&self, now: &AttemptIdentity<'_>) -> bool {
-        self.provider == now.provider
+        let same_target = self.provider == now.provider
             && self.profile.as_deref() == now.profile
-            && self.model == now.model
+            && self.model == now.model;
+        match (self.member.as_deref(), now.member) {
+            (Some(before), Some(after)) => same_target && before == after,
+            _ => same_target,
+        }
     }
 }
 
@@ -229,6 +239,10 @@ pub struct CacheMarks {
     /// A model switch prepared for a role-chain member transition.
     #[serde(default)]
     pub role_chain: bool,
+    /// The member the prepared switch moves to. The mark explains a request only when that
+    /// request really goes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_chain_destination: Option<String>,
     /// The user's model / effort / speed selection was applied.
     #[serde(default)]
     pub user_selection: bool,
@@ -262,9 +276,10 @@ impl CacheMarks {
     }
 
     #[must_use]
-    pub fn role_chain() -> Self {
+    pub fn role_chain(destination: Option<String>) -> Self {
         Self {
             role_chain: true,
+            role_chain_destination: destination,
             ..Self::default()
         }
     }
@@ -297,6 +312,10 @@ impl CacheMarks {
     pub fn merge(&mut self, other: &Self) {
         self.compaction |= other.compaction;
         self.role_chain |= other.role_chain;
+        if other.role_chain {
+            self.role_chain_destination
+                .clone_from(&other.role_chain_destination);
+        }
         self.user_selection |= other.user_selection;
         self.other_switch |= other.other_switch;
         self.responses_scope |= other.responses_scope;
@@ -376,7 +395,12 @@ struct Inner {
 
 /// Observation handle owned by one Agent run. Cloning shares the same state.
 #[derive(Clone)]
-pub struct AgentCacheObservation(Arc<Mutex<Inner>>);
+pub struct AgentCacheObservation {
+    inner: Arc<Mutex<Inner>>,
+    /// The role-chain member the request carrying this clone is routed to, complete with
+    /// speed and Daybreak. Set per request; never part of the shared state.
+    member: Option<Arc<str>>,
+}
 
 impl std::fmt::Debug for AgentCacheObservation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -449,12 +473,29 @@ impl AgentCacheObservation {
         })
     }
 
+    /// The same shared state, for a request routed to `member` (an opaque identity that
+    /// includes every attribute the router distinguishes members by).
+    #[must_use]
+    pub fn for_member(&self, member: impl Into<Arc<str>>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            member: Some(member.into()),
+        }
+    }
+
+    pub(crate) fn member(&self) -> Option<&str> {
+        self.member.as_deref()
+    }
+
     fn from_inner(inner: Inner) -> Self {
-        Self(Arc::new(Mutex::new(inner)))
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+            member: None,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0
+        self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -520,12 +561,10 @@ impl AgentCacheObservation {
             profile: attempt.profile.map(str::to_owned),
             protocol: attempt.protocol.to_owned(),
             model: attempt.model.to_owned(),
+            member: attempt.member.map(str::to_owned),
             input,
         });
         inner.last_diagnosis = Some(diagnosis.clone());
-        if diagnosis.outcome == CacheInputOutcome::Unexpected {
-            eprintln!("TRIPWIRE-UNEXPECTED {diagnosis:?}");
-        }
         diagnosis
     }
 }
@@ -540,8 +579,15 @@ fn classify(
     use CacheBoundary as B;
     use CacheIncomparableReason as R;
     let mut incomparable = BTreeSet::new();
-    let role_chain_applies =
-        marks.role_chain && previous.is_some_and(|last| !last.same_member(attempt));
+    // A role-chain mark explains a request only when it leaves the member the previous one
+    // went to and arrives at the member the switch was prepared for.
+    let reaches_destination = marks
+        .role_chain_destination
+        .as_deref()
+        .is_none_or(|destination| attempt.member.is_none_or(|member| member == destination));
+    let role_chain_applies = marks.role_chain
+        && reaches_destination
+        && previous.is_some_and(|last| !last.same_member(attempt));
     if marks.role_chain && !role_chain_applies && previous.is_some() {
         incomparable.insert(R::ModelSwitchWithoutMemberChange);
     }

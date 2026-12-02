@@ -190,6 +190,7 @@ mod input_diagnosis {
     use event_bus::{
         CacheInputComponent, CacheInputOutcome, CacheMissDiagnosis, CacheMissReason, ProviderEvent,
     };
+    use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
     use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
     use providers::cache_observation::AgentCacheObservation;
 
@@ -213,6 +214,8 @@ mod input_diagnosis {
     }
 
     struct Fixture {
+        /// `(input_tokens, cache_read_tokens)` the provider reported for each response.
+        usage: Vec<(u64, u64)>,
         mock: StreamingMockOpenAi,
         client: OpenAiClient,
         handle: AgentCacheObservation,
@@ -235,6 +238,7 @@ mod input_diagnosis {
         })
         .unwrap();
         Fixture {
+            usage: Vec::new(),
             mock,
             client,
             handle: AgentCacheObservation::new("diagnosed", "boot"),
@@ -244,10 +248,15 @@ mod input_diagnosis {
 
     impl Fixture {
         async fn send(&mut self, request: &ChatRequest) -> CacheMissDiagnosis {
-            self.client
+            let response = self
+                .client
                 .send(&ProviderAuth::new("test-key"), request)
                 .await
                 .unwrap();
+            self.usage.push((
+                response.usage.input_tokens,
+                response.usage.cache_read_tokens,
+            ));
             let mut diagnosis = None;
             while let Some(Ok(event)) = futures_util::FutureExt::now_or_never(self.receiver.recv())
             {
@@ -310,6 +319,24 @@ mod input_diagnosis {
         let dropped = fixture
             .send(&agent_request(&fixture.handle, &system, 3))
             .await;
+        // Independent of the diagnosis: the recorded bodies only append, so the prefix the
+        // provider saw is unchanged, and the input-derived cache reuse went from warm to miss
+        // on that very request.
+        let bodies: Vec<_> = fixture
+            .mock
+            .recorded_requests()
+            .into_iter()
+            .map(|request| request.body)
+            .collect();
+        assert_eq!(bodies.len(), 3);
+        assert_append_only(CacheProtocol::Codex, &bodies[0], &bodies[1]).unwrap();
+        assert_append_only(CacheProtocol::Codex, &bodies[1], &bodies[2]).unwrap();
+        assert!(fixture.usage[1].1 > 0, "warm: {:?}", fixture.usage);
+        assert_eq!(
+            fixture.usage[2].1, 0,
+            "miss after the eviction: {:?}",
+            fixture.usage
+        );
         assert_eq!(dropped.input.outcome, CacheInputOutcome::Stable);
         assert!(dropped.retention_drop);
         assert_eq!(
@@ -344,6 +371,28 @@ mod input_diagnosis {
             let late = fixture
                 .send(&agent_request(&fixture.handle, &system, 3))
                 .await;
+            // Independent of the diagnosis: what the provider received, and what its
+            // input-derived cache then reported for the very same request.
+            let bodies: Vec<_> = fixture
+                .mock
+                .recorded_requests()
+                .into_iter()
+                .map(|request| request.body)
+                .collect();
+            assert_eq!(bodies.len(), 3);
+            assert_append_only(CacheProtocol::Codex, &bodies[0], &bodies[1]).unwrap();
+            assert!(fixture.usage[1].1 > 0, "warm: {:?}", fixture.usage);
+            assert_eq!(fixture.usage[2].1, 0, "miss: {:?}", fixture.usage);
+            let (old_system, new_system) = ("s".repeat(400), "t".repeat(400));
+            assert!(bodies[1].to_string().contains(&old_system));
+            if changed_system {
+                assert!(assert_append_only(CacheProtocol::Codex, &bodies[1], &bodies[2]).is_err());
+                assert!(bodies[2].to_string().contains(&new_system));
+                assert!(!bodies[2].to_string().contains(&old_system));
+            } else {
+                assert_append_only(CacheProtocol::Codex, &bodies[1], &bodies[2]).unwrap();
+                assert!(!bodies[2].to_string().contains(&new_system));
+            }
             assert!(late.window_expired);
             assert!(!late.retention_drop, "no baseline survives the window");
             if changed_system {

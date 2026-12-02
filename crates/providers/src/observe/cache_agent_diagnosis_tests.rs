@@ -240,7 +240,7 @@ fn a_restart_or_a_reconnect_with_unchanged_tools_is_stable_and_the_same_process_
 #[test]
 fn a_role_chain_switch_explains_everything_but_the_affinity_key() {
     let handle = warmed();
-    handle.commit(&CacheMarks::role_chain());
+    handle.commit(&CacheMarks::role_chain(None));
     let mut wire = Wire::new();
     wire.model = "m2";
     wire.system = "other preset";
@@ -259,7 +259,7 @@ fn a_role_chain_switch_explains_everything_but_the_affinity_key() {
     assert_eq!(diagnosis.boundaries, [B::RoleChain]);
 
     let handle = warmed();
-    handle.commit(&CacheMarks::role_chain());
+    handle.commit(&CacheMarks::role_chain(None));
     wire.key = "key-2";
     let mut attempt = observer(
         Some(&handle),
@@ -275,9 +275,50 @@ fn a_role_chain_switch_explains_everything_but_the_affinity_key() {
     assert_eq!(diagnosis.boundaries, [B::RoleChain]);
 }
 
+// Given: two members of one profile and model that differ only in an attribute the router
+// distinguishes them by (speed), so provider, profile and model are identical
+// When: a role-chain switch to the second member is prepared and the first request goes there
+// Then: it is a role-chain boundary and the setting that changed is explained; a request that
+// reaches another member than the prepared one, or the member it came from, is not
+#[test]
+fn members_that_differ_only_in_an_attribute_are_told_apart_by_their_full_identity() {
+    let standard = r#"{"profile":"prof","model":"m1"}"#;
+    let fast = r#"{"profile":"prof","model":"m1","attributes":{"speed":"fast"}}"#;
+    let send_as = |handle: &AgentCacheObservation, member: &str, wire: &Wire| {
+        send_to(&handle.for_member(member), CHAT, wire.model, &wire.json())
+    };
+    let warmed_on_standard = || {
+        let handle = handle();
+        send_as(&handle, standard, &Wire::new());
+        handle
+    };
+    let mut switched = Wire::new();
+    switched.tools = vec!["edit"];
+    switched.history = vec!["summary"];
+
+    let handle = warmed_on_standard();
+    handle.commit(&CacheMarks::role_chain(Some(fast.into())));
+    let diagnosis = send_as(&handle, fast, &switched);
+    assert_eq!(diagnosis.outcome, O::Expected, "{diagnosis:?}");
+    assert_eq!(diagnosis.boundaries, [B::RoleChain]);
+    assert!(diagnosis.changed.contains(&C::Tools));
+
+    let handle = warmed_on_standard();
+    handle.commit(&CacheMarks::role_chain(Some(fast.into())));
+    let diagnosis = send_as(&handle, "some-other-member", &switched);
+    assert_eq!(diagnosis.outcome, O::Incomparable);
+    assert_eq!(diagnosis.incomparable, [R::ModelSwitchWithoutMemberChange]);
+
+    let handle = warmed_on_standard();
+    handle.commit(&CacheMarks::role_chain(Some(standard.into())));
+    let diagnosis = send_as(&handle, standard, &switched);
+    assert_eq!(diagnosis.outcome, O::Incomparable);
+    assert_eq!(diagnosis.incomparable, [R::ModelSwitchWithoutMemberChange]);
+}
+
 #[test]
 fn a_model_switch_without_a_member_change_is_not_a_role_chain_boundary() {
-    for marks in [CacheMarks::role_chain(), CacheMarks::other_switch()] {
+    for marks in [CacheMarks::role_chain(None), CacheMarks::other_switch()] {
         let handle = warmed();
         handle.commit(&marks);
         let mut wire = Wire::new();
@@ -579,4 +620,33 @@ async fn the_started_and_reuse_events_carry_the_diagnosis_for_agent_requests_onl
         started[0].1.clone().unwrap()
     );
     assert!(reuse[1].1.is_none());
+}
+
+// Given: the context of a live request (with the run's handle) and the same context rebuilt
+// after a restore (without one)
+// Then: they are equal, so comparing contexts (the input-selection transition does) never
+// depends on the observation, and the handle never reaches the serialized form
+#[test]
+fn a_live_context_and_a_restored_one_are_equal_whatever_the_handle() {
+    let live = ObservationContext {
+        attempts: None,
+        turn: None,
+        run_id: "run".into(),
+        purpose: RequestPurpose::Agent,
+        cache_observation: Some(handle()),
+    };
+    let restored = ObservationContext {
+        cache_observation: None,
+        ..live.clone()
+    };
+    assert_eq!(live, restored);
+    assert_eq!(
+        serde_json::to_value(&live).unwrap(),
+        serde_json::to_value(&restored).unwrap()
+    );
+    let other_run = ObservationContext {
+        run_id: "other".into(),
+        ..live.clone()
+    };
+    assert_ne!(live, other_run);
 }

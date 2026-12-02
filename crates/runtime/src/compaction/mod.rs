@@ -746,8 +746,10 @@ pub(crate) async fn prepare_model_switch(
     // Why the switch is prepared decides which boundary (if any) the next request may claim.
     let marks = if selecting_input {
         providers::cache_observation::CacheMarks::user_selection()
-    } else if member.is_some() {
-        providers::cache_observation::CacheMarks::role_chain()
+    } else if let Some(member) = &member {
+        providers::cache_observation::CacheMarks::role_chain(Some(
+            crate::cache_boot::member_identity(member),
+        ))
     } else {
         providers::cache_observation::CacheMarks::other_switch()
     };
