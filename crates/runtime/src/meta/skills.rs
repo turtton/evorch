@@ -96,13 +96,15 @@ fn returned_in_history(visible: &[providers::Message], name: &str, body: &str) -
                     let ContentBlock::ToolResult {
                         tool_call_id,
                         content,
-                        is_error: false,
+                        is_error,
                     } = block
                     else {
                         continue;
                     };
+                    // A failed result still belongs to the batch; only a success can match.
                     has_result = true;
-                    if pending.contains(&tool_call_id.as_str())
+                    if !is_error
+                        && pending.contains(&tool_call_id.as_str())
                         && matches!(
                             content.as_slice(),
                             [ToolResultContent::Text { text }] if text == body
@@ -414,6 +416,33 @@ mod tests {
         context.push_tool_result("other-id", tools::ToolResult::success(BODY));
 
         assert_eq!(visible_body_notice(&context, "demo", BODY), None);
+    }
+
+    // Given: 1 batch の [別ツール(失敗), skill_load(成功)] で、失敗結果が先に並ぶ文脈
+    // When:  同じ本文を判定する
+    // Then:  失敗結果で batch が途切れず、後続の成功結果と照合して履歴側の案内になる
+    #[test]
+    fn a_failed_result_does_not_break_the_batch_before_a_successful_load() {
+        let mut context = context_with_system("system");
+        context.push_assistant(Message {
+            role: MessageRole::Assistant,
+            content: vec![
+                ContentBlock::ToolUse {
+                    id: "f1".to_owned(),
+                    name: "shell".to_owned(),
+                    input: json!({"command": "false"}),
+                },
+                ContentBlock::ToolUse {
+                    id: "s1".to_owned(),
+                    name: "skill_load".to_owned(),
+                    input: json!({"name": "demo"}),
+                },
+            ],
+        });
+        context.push_tool_result("f1", tools::ToolResult::error("boom"));
+        context.push_tool_result("s1", tools::ToolResult::success(BODY));
+
+        assert!(visible_body_notice(&context, "demo", BODY).is_some());
     }
 
     // Given: 本文ペアが要約に置換された文脈 / 末尾に残った文脈

@@ -6195,6 +6195,7 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
             ),
             call("load", "skill_load", json!({"name":"deploy"})),
             call("load-again", "skill_load", json!({"name":"deploy"})),
+            path_read("after-notice", &shared.join("sub/b.rs")),
             text_response("done"),
         ],
         1_000_000,
@@ -6214,7 +6215,7 @@ async fn allowed_directory_instructions_append_once_after_the_touching_round_and
 
     verify_trace(&harness, run, &events, 0);
     let requests = chat_requests(&harness);
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 8);
     let systems = wire_texts(&requests[0], "system");
     for request in &requests {
         assert_eq!(wire_texts(request, "system"), systems);
