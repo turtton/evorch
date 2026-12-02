@@ -82,6 +82,26 @@ impl OpenedTarget {
     }
 }
 
+/// A directory the walk to a target passed through inside the selected region,
+/// held as a pass-through descriptor: it can be the base of `openat` and
+/// `fstatat` but is not listed.
+#[derive(Debug)]
+pub struct Ancestor {
+    path: PathBuf,
+    fd: OwnedFd,
+}
+
+impl Ancestor {
+    /// The canonical location of this directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+}
+
 /// The directory entry a change is made to: an open parent and one plain name.
 /// The parent grants no access to any other entry of that directory.
 #[derive(Debug)]
@@ -188,7 +208,37 @@ impl TargetSelection {
     /// before it is opened. This is how a test changes the filesystem between
     /// the selection and one specific open; production passes nothing.
     pub fn open_observed(&self, before: &mut dyn FnMut(&Path)) -> io::Result<OpenedTarget> {
-        let (parent, name, mut seen) = self.walk_to_parent(before)?;
+        self.open_collecting(before, None)
+    }
+
+    /// [`Self::open`], also returning the directories the walk passed through
+    /// from the region root down to the parent of the target, in that order.
+    /// They are the very descriptors the walk used, so what is read through
+    /// them belongs to the same path as the target. Empty when the target is
+    /// the region root itself.
+    ///
+    /// # Errors
+    /// As for [`Self::open`].
+    pub fn open_with_ancestors(&self) -> io::Result<(OpenedTarget, Vec<Ancestor>)> {
+        self.open_with_ancestors_observed(&mut |_| {})
+    }
+
+    /// [`Self::open_with_ancestors`] with the observer of [`Self::open_observed`].
+    pub fn open_with_ancestors_observed(
+        &self,
+        before: &mut dyn FnMut(&Path),
+    ) -> io::Result<(OpenedTarget, Vec<Ancestor>)> {
+        let mut ancestors = Vec::new();
+        let opened = self.open_collecting(before, Some(&mut ancestors))?;
+        Ok((opened, ancestors))
+    }
+
+    fn open_collecting(
+        &self,
+        before: &mut dyn FnMut(&Path),
+        collect: Option<&mut Vec<Ancestor>>,
+    ) -> io::Result<OpenedTarget> {
+        let (parent, name, mut seen) = self.walk_collecting(before, collect)?;
         let Some((parent, name)) = parent.zip(name) else {
             before(Path::new("/"));
             let fd = rustix::fs::open("/", LEAF, Mode::empty())
@@ -268,6 +318,16 @@ impl TargetSelection {
         &self,
         before: &mut dyn FnMut(&Path),
     ) -> io::Result<(Option<OwnedFd>, Option<OsString>, PathBuf)> {
+        self.walk_collecting(before, None)
+    }
+
+    /// [`Self::walk_to_parent`], keeping a duplicate of every directory it passes
+    /// from the region root on when `collect` is given.
+    fn walk_collecting(
+        &self,
+        before: &mut dyn FnMut(&Path),
+        mut collect: Option<&mut Vec<Ancestor>>,
+    ) -> io::Result<(Option<OwnedFd>, Option<OsString>, PathBuf)> {
         let root = plain_names(&self.root)?;
         let relative = plain_names(&self.relative)?;
         let names: Vec<&OsStr> = root.iter().chain(&relative).copied().collect();
@@ -278,6 +338,18 @@ impl TargetSelection {
         before(&seen);
         let mut current = rustix::fs::open("/", TRAVERSE, Mode::empty())
             .map_err(|error| refusal(error, &seen))?;
+        let mut keep = |path: &Path, fd: &OwnedFd| -> io::Result<()> {
+            if let Some(list) = collect.as_deref_mut() {
+                list.push(Ancestor {
+                    path: path.to_owned(),
+                    fd: fd.try_clone()?,
+                });
+            }
+            Ok(())
+        };
+        if root.is_empty() {
+            keep(&seen, &current)?;
+        }
         for (index, name) in ancestors.iter().enumerate() {
             seen.push(name);
             before(&seen);
@@ -285,6 +357,9 @@ impl TargetSelection {
                 .map_err(|error| refusal(error, &seen))?;
             if index + 1 == root.len() {
                 self.check_identity(&current)?;
+            }
+            if index + 1 >= root.len() {
+                keep(&seen, &current)?;
             }
         }
         Ok((Some(current), Some((*last).to_owned()), seen))

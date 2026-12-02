@@ -42,7 +42,6 @@ pub async fn prepare(
         super::evaluation::install_cli(&bindir)?;
     }
     let selector = match cell {
-        "grep" => Some(("rg", String::new())),
         "git_diff" => Some((
             "git",
             "case \" $* \" in *' diff '*) ;; *) exec REAL \"$@\";; esac".into(),
@@ -106,7 +105,6 @@ pub async fn prepare(
             "run_js",
             json!({"code":format!("try {{ await tools.shell({}); }} finally {{ await new Promise(() => {{}}); }}",json!({"command":launch_peer,"cwd":project})), "timeout_ms":120000}),
         ),
-        "grep" => ("grep", json!({"pattern":"matrix", "path":project})),
         "git_diff" => ("git_diff", json!({"cwd":project})),
         "comment_checker" => (
             "write",

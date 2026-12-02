@@ -36,6 +36,7 @@ flate2 = { workspace = true }
 hickory-resolver = { workspace = true }
 htmd = { workspace = true }
 image = { workspace = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+ignore = { workspace = true }
 ipnet = { workspace = true }
 jsonschema = { workspace = true }
 portable-pty = { workspace = true }
