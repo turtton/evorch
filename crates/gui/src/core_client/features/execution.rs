@@ -675,7 +675,8 @@ impl ExecutionFeature {
                     .get(id.as_str())
                     .and_then(|run| run.context);
                 let usage = diagnostics.and_then(|diagnostics| diagnostics.run_usage(thread, id));
-                let (action, in_view) = card::run_card(ui, run, usage, context);
+                let (action, in_view) =
+                    card::run_card(ui, run, card::shown(run, ctx.cache()), usage, context);
                 if in_view {
                     visible.insert(id.clone());
                 }

@@ -57,14 +57,14 @@ impl TabAttention {
         if let Some(root) = root {
             observed.insert(
                 (Surface::Conversation, root.id.as_str().to_owned()),
-                run_phase(root.phase),
+                run_phase(root),
             );
         }
         for (id, tab) in run_tabs.iter() {
             if let Some(run) = cache.runs.get(tab.run.as_str()) {
                 observed.insert(
                     (Surface::Run(id), tab.run.as_str().to_owned()),
-                    run_phase(run.phase),
+                    run_phase(run),
                 );
             }
         }
@@ -145,6 +145,7 @@ mod tests {
             role: RunRole::Orchestrator,
             context: None,
             phase,
+            waiting_kind: None,
             revision: Revision(1),
         }
     }

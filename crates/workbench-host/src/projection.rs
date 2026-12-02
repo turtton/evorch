@@ -921,7 +921,7 @@ impl Projection {
                 .values()
                 .any(|a| a.run == run.id && a.state == ApprovalState::Pending)
             {
-                run.phase = RunPhase::WaitingForApproval;
+                await_approval(run);
             }
             run.revision = Revision(0);
             run.revision = queries::revision(&run);
@@ -1227,14 +1227,7 @@ impl Projection {
         let key = Query::Execution(ExecutionQuery::ListRuns(without_cursor));
         self.with_models(|m| {
             let runs: Vec<_> = m.runs.values().filter(|r| r.thread == q.thread).collect();
-            let structure: Vec<_> = runs
-                .iter()
-                .map(|&run| RunSummary {
-                    context: None,
-                    revision: Revision(0),
-                    ..run.clone()
-                })
-                .collect();
+            let structure: Vec<_> = runs.iter().map(|&run| paging_shape(run)).collect();
             let values: Vec<_> = runs.into_iter().cloned().collect();
             Ok(ExecutionReply::Runs(self.pager.page(
                 &serde_json::to_string(&key).unwrap(),
@@ -1660,6 +1653,27 @@ impl Drop for Projection {
         }
     }
 }
+
+/// What decides whether a `ListRuns` cursor stays valid: the run without its display-only
+/// parts, which change while a page is being read. The latest request's context and why a
+/// wait is shown as it is move `revision`, and so reach the client as `RunChanged`, but they
+/// do not reorder or add a run.
+fn paging_shape(run: &RunSummary) -> RunSummary {
+    RunSummary {
+        context: None,
+        waiting_kind: None,
+        revision: Revision(0),
+        ..run.clone()
+    }
+}
+
+/// A run with an approval to decide waits on it, whatever else the runtime says it waits
+/// for: the reason of a wait for the user does not apply while an approval is pending.
+fn await_approval(run: &mut RunSummary) {
+    run.phase = RunPhase::WaitingForApproval;
+    run.waiting_kind = None;
+}
+
 fn area_owned() -> WorkbenchError {
     queries::error(
         ErrorCode::UnsupportedCapability,

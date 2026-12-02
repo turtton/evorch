@@ -21,6 +21,8 @@ use workbench_protocol::{
 use super::SidebarModel;
 use crate::core_client::cache::Cache;
 use crate::panes::sidebar_widgets::{Attention, BranchKind, Hidden, RowStatus, nest};
+use crate::panes::tab_attention::run_phase;
+use crate::theme::tokens::ThreadRunPhase;
 
 /// One displayed thread of a project and what its row shows.
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +78,7 @@ pub(super) fn run_is_working(phase: RunPhase) -> bool {
 /// thread state. The core's `ThreadSummary::state` is not used for this: it says
 /// Running while a run only waits for the user between turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RunState {
+pub(crate) enum RunState {
     /// Its root run works, or another run of it does while the root has not stopped.
     Running,
     /// Its root run was cancelled.
@@ -101,9 +103,29 @@ fn root_run<'a>(cache: &'a Cache, model: &SidebarModel, thread: &str) -> Option<
     roots.next().is_none().then_some(root)
 }
 
+/// What a row shows of a thread nothing of which works, from its root run: how it ended or
+/// why it waits. A wait the core gave no reason for, and a thread that never ran, show nothing.
+fn settled_status(root: Option<&RunSummary>) -> RowStatus {
+    let Some(root) = root else {
+        return RowStatus::Other;
+    };
+    match run_phase(root) {
+        ThreadRunPhase::Idle => RowStatus::Idle,
+        ThreadRunPhase::Question => RowStatus::Asking,
+        ThreadRunPhase::Done => RowStatus::Done,
+        ThreadRunPhase::Stopped => RowStatus::Stopped,
+        _ => RowStatus::Other,
+    }
+}
+
 /// How `thread`'s runs leave it (see [`RunState`]).
 pub(super) fn run_state(cache: &Cache, model: &SidebarModel, thread: &str) -> RunState {
-    let root = root_run(cache, model, thread);
+    run_state_of(cache, thread, root_run(cache, model, thread))
+}
+
+/// [`run_state`] for a `root` the caller already resolved, which the conversation view does
+/// from the root it follows.
+pub(crate) fn run_state_of(cache: &Cache, thread: &str, root: Option<&RunSummary>) -> RunState {
     let state = match root.map(|run| run.phase) {
         Some(phase) if run_is_working(phase) => return RunState::Running,
         Some(RunPhase::Cancelled) => return RunState::Stopped,
@@ -246,7 +268,7 @@ pub fn project_tree<'a>(
         } else if running {
             RowStatus::Running
         } else {
-            RowStatus::Other
+            settled_status(root_run(cache, model, id))
         };
         let family_running = match detail.and_then(|d| d.family.as_ref()) {
             Some(family) => running_families.contains(family.as_str()),
@@ -630,6 +652,7 @@ mod tests {
             role: RunRole::Orchestrator,
             context: None,
             phase,
+            waiting_kind: None,
             revision: Revision(1),
         }
     }
@@ -776,7 +799,7 @@ mod tests {
             .cache
             .runs
             .insert("r".into(), run("r", "t", RunPhase::Failed));
-        // A failed child run does not fail the thread.
+        // A failed child run does not fail the thread; a finished root settles as Done.
         let mut child_run = run("c", "u", RunPhase::Failed);
         child_run.parent_run = Some(RunId::new("ru").unwrap());
         world.cache.runs.insert("c".into(), child_run);
@@ -795,7 +818,7 @@ mod tests {
             });
         let tree = world.tree();
         assert_eq!(find(&tree.main, "t").status, RowStatus::Failed);
-        assert_eq!(find(&tree.main, "u").status, RowStatus::Other);
+        assert_eq!(find(&tree.main, "u").status, RowStatus::Done);
     }
 
     #[test]
@@ -838,6 +861,62 @@ mod tests {
         let waiting = find(&tree.main, "waiting");
         assert!(!waiting.running && !waiting.family_running);
         assert_eq!(waiting.status, RowStatus::Other);
+    }
+
+    // Given: threads whose roots finished a turn, wait for an answer, wait for another
+    //        reason, finished and were stopped, and one whose idle root has a subagent working
+    // When: the tree is built
+    // Then: a settled row says how its root ended or why it waits, a wait with no reason
+    //       says nothing, and work that goes on keeps the row Running and what it was
+    #[test]
+    fn a_settled_row_shows_how_its_root_ended_or_why_it_waits() {
+        use workbench_protocol::views::RunWaitingKind;
+        let ids = ["idle", "asking", "other", "done", "stopped", "busy"];
+        let mut world = World::new(&ids.map(|id| (id, 1)));
+        let waits = RunPhase::WaitingForUser;
+        let setups = [
+            ("idle", waits, Some(RunWaitingKind::TurnCompleted)),
+            ("asking", waits, Some(RunWaitingKind::BlockingQuestions)),
+            ("other", waits, None),
+            ("done", RunPhase::Done, None),
+            ("stopped", RunPhase::Cancelled, None),
+            ("busy", waits, Some(RunWaitingKind::TurnCompleted)),
+        ];
+        for (id, phase, kind) in setups {
+            let root = format!("r-{id}");
+            let mut run = run(&root, id, phase);
+            run.waiting_kind = kind;
+            world.cache.runs.insert(root.clone(), run);
+            world.detail(ThreadDetail {
+                root_run: Some(RunId::new(&root).unwrap()),
+                ..detail(id)
+            });
+        }
+        let mut worker = run("w", "busy", RunPhase::Running);
+        worker.parent_run = Some(RunId::new("r-busy").unwrap());
+        world.cache.runs.insert("w".into(), worker);
+        let tree = world.tree();
+        let status = |id: &str| find(&tree.main, id).status;
+        assert_eq!(status("idle"), RowStatus::Idle);
+        assert_eq!(status("asking"), RowStatus::Asking);
+        assert_eq!(status("other"), RowStatus::Other);
+        assert_eq!(status("done"), RowStatus::Done);
+        assert_eq!(status("stopped"), RowStatus::Stopped);
+        assert_eq!(status("busy"), RowStatus::Running);
+        for id in ["idle", "asking", "other", "done", "stopped"] {
+            let row = find(&tree.main, id);
+            assert!(!row.running && !row.family_running, "{id} stays archivable");
+        }
+        assert!(find(&tree.main, "busy").running);
+    }
+
+    // Given: a thread no run of which is known
+    // When: the tree is built
+    // Then: it shows nothing, not an Idle moon
+    #[test]
+    fn a_thread_that_never_ran_has_no_status() {
+        let world = World::new(&[("new", 1)]);
+        assert_eq!(find(&world.tree().main, "new").status, RowStatus::Other);
     }
 
     // Given: a root waiting on an approval, and another whose root waits for the user

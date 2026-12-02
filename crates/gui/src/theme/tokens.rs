@@ -1,16 +1,28 @@
 use egui::Color32;
 
 /// The run phases the GUI shows, as one status vocabulary for badges, rows,
-/// tooltips and notifications. `Stopped` is operator-stopped and resumable;
-/// `Waiting` awaits input.
+/// tooltips and notifications. `Stopped` is operator-stopped and resumable.
+/// A run that waits is told apart by why: `Idle` finished its turn, `Question` and
+/// `Approval` need the user (the two read as "Needs you" and differ in shape and hover),
+/// and `Waiting` is any other wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadRunPhase {
     Stopped,
     Pending,
     Running,
     Waiting,
+    Idle,
+    Question,
+    Approval,
     Done,
     Error,
+}
+
+impl ThreadRunPhase {
+    /// The user has to act before the run goes on: an answer or an approval.
+    pub const fn needs_user(self) -> bool {
+        matches!(self, Self::Question | Self::Approval)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +226,8 @@ pub fn phase_color(phase: ThreadRunPhase) -> Color32 {
         ThreadRunPhase::Pending => palette().TEXT_MUTED,
         ThreadRunPhase::Running => palette().RUNNING,
         ThreadRunPhase::Waiting => palette().WAITING,
+        ThreadRunPhase::Idle => palette().TEXT_MUTED,
+        ThreadRunPhase::Question | ThreadRunPhase::Approval => palette().WARNING_FG,
         ThreadRunPhase::Done => palette().SUCCESS,
         ThreadRunPhase::Error => palette().ERROR_FG,
         ThreadRunPhase::Stopped => palette().WARNING_FG,
@@ -226,6 +240,8 @@ pub fn phase_label(phase: ThreadRunPhase) -> &'static str {
         ThreadRunPhase::Pending => "Pending",
         ThreadRunPhase::Running => "Running",
         ThreadRunPhase::Waiting => "Waiting for input",
+        ThreadRunPhase::Idle => "Idle",
+        ThreadRunPhase::Question | ThreadRunPhase::Approval => "Needs you",
         ThreadRunPhase::Done => "Done",
         ThreadRunPhase::Error => "Failed",
         ThreadRunPhase::Stopped => "Stopped",
@@ -236,6 +252,9 @@ pub fn phase_label(phase: ThreadRunPhase) -> &'static str {
 pub fn phase_hint(phase: ThreadRunPhase) -> &'static str {
     match phase {
         ThreadRunPhase::Stopped => STOPPED_HINT,
+        ThreadRunPhase::Idle => IDLE_HINT,
+        ThreadRunPhase::Question => QUESTION_HINT,
+        ThreadRunPhase::Approval => APPROVAL_HINT,
         ThreadRunPhase::Pending
         | ThreadRunPhase::Running
         | ThreadRunPhase::Waiting
@@ -243,6 +262,15 @@ pub fn phase_hint(phase: ThreadRunPhase) -> &'static str {
         | ThreadRunPhase::Error => phase_label(phase),
     }
 }
+
+/// A run that finished its turn waits for the next message.
+pub const IDLE_HINT: &str = "Idle — the turn is done; send a message to continue";
+
+/// A blocking question holds the run until it is answered.
+pub const QUESTION_HINT: &str = "Needs you — a question is waiting for your answer";
+
+/// A tool call holds the run until it is approved or denied.
+pub const APPROVAL_HINT: &str = "Needs you — a tool call is waiting for your approval";
 
 /// How to resume a stopped run; shown on hover instead of a banner.
 pub const STOPPED_HINT: &str = "Stopped — send a message or /continue to resume";
@@ -263,49 +291,55 @@ pub fn attention_color() -> Color32 {
 mod tests {
     use super::*;
 
+    // A colour may stand for two phases (Idle and Pending are muted, Needs you and Stopped are
+    // the warning colour) only where the glyph or the words tell them apart.
     #[test]
-    fn phase_indicator_tokens_are_distinct() {
-        let colors = [
-            palette().RUNNING,
-            palette().WAITING,
-            palette().ERROR_FG,
-            palette().TEXT_MUTED,
-            palette().SUCCESS,
-            palette().WARNING_FG,
-        ];
-        let distinct: std::collections::HashSet<_> = colors.into_iter().collect();
-        assert_eq!(distinct.len(), colors.len());
-        let by_phase: std::collections::HashSet<_> = [
-            ThreadRunPhase::Pending,
-            ThreadRunPhase::Running,
-            ThreadRunPhase::Waiting,
-            ThreadRunPhase::Done,
-            ThreadRunPhase::Error,
-            ThreadRunPhase::Stopped,
-        ]
-        .into_iter()
-        .map(phase_color)
-        .collect();
-        assert_eq!(by_phase.len(), 6, "every phase is drawn in its own colour");
-    }
-
-    #[test]
-    fn every_phase_has_its_own_label() {
+    fn every_phase_is_told_apart_by_colour_or_by_shape_and_words() {
+        use crate::panes::phase_glyph::Glyph;
         let phases = [
             ThreadRunPhase::Pending,
             ThreadRunPhase::Running,
             ThreadRunPhase::Waiting,
+            ThreadRunPhase::Idle,
+            ThreadRunPhase::Question,
+            ThreadRunPhase::Approval,
             ThreadRunPhase::Done,
             ThreadRunPhase::Error,
             ThreadRunPhase::Stopped,
         ];
-        let labels: std::collections::HashSet<_> = phases
+        let looks: std::collections::HashSet<_> = phases
+            .iter()
+            .map(|phase| (phase_color(*phase), Glyph::of(*phase)))
+            .collect();
+        assert_eq!(looks.len(), phases.len(), "colour and shape");
+    }
+
+    #[test]
+    fn every_phase_has_its_own_label() {
+        let labelled = [
+            ThreadRunPhase::Pending,
+            ThreadRunPhase::Running,
+            ThreadRunPhase::Waiting,
+            ThreadRunPhase::Idle,
+            ThreadRunPhase::Question,
+            ThreadRunPhase::Done,
+            ThreadRunPhase::Error,
+            ThreadRunPhase::Stopped,
+        ];
+        let labels: std::collections::HashSet<_> = labelled
             .iter()
             .map(|phase| phase_label(*phase))
             .chain([CANCELLED_LABEL])
             .collect();
-        assert_eq!(labels.len(), phases.len() + 1);
+        assert_eq!(labels.len(), labelled.len() + 1);
         assert_eq!(phase_label(ThreadRunPhase::Error), "Failed");
+        // A question and an approval both read as Needs you; the hover tells them apart.
+        assert_eq!(phase_label(ThreadRunPhase::Question), "Needs you");
+        assert_eq!(phase_label(ThreadRunPhase::Approval), "Needs you");
+        assert_ne!(
+            phase_hint(ThreadRunPhase::Question),
+            phase_hint(ThreadRunPhase::Approval)
+        );
     }
 
     #[test]

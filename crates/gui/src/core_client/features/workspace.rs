@@ -21,7 +21,7 @@ pub use self::body_search::{
 };
 pub use self::skills::ProjectSkills;
 
-use self::tree::RunState;
+pub(crate) use self::tree::{RunState, run_state_of};
 use super::{
     Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Navigation,
     Selection, Visibility,
@@ -2180,6 +2180,7 @@ mod tests {
             role: RunRole::Orchestrator,
             context: None,
             phase,
+            waiting_kind: None,
             revision: Revision(1),
         }
     }

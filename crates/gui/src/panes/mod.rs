@@ -16,6 +16,7 @@ pub mod memory_widgets;
 pub mod model_picker;
 pub mod model_settings;
 pub mod notification_widgets;
+pub mod phase_glyph;
 pub mod phase_indicator;
 pub mod provider_widgets;
 pub mod pull_request_widgets;

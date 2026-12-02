@@ -6,7 +6,7 @@ pub mod ack;
 use crate::theme::tokens::ThreadRunPhase;
 use egui::Color32;
 use egui_dock::TabStyle;
-use workbench_protocol::views::RunPhase;
+use workbench_protocol::views::{RunPhase, RunSummary, RunWaitingKind};
 
 use crate::theme::tokens::palette;
 use ack::AttentionAck;
@@ -33,20 +33,30 @@ impl PaneAttention {
 pub const fn thread_phase_attention(phase: ThreadRunPhase) -> PaneAttention {
     match phase {
         ThreadRunPhase::Pending | ThreadRunPhase::Running => PaneAttention::None,
-        ThreadRunPhase::Done | ThreadRunPhase::Waiting | ThreadRunPhase::Stopped => {
-            PaneAttention::Info
-        }
+        ThreadRunPhase::Done
+        | ThreadRunPhase::Waiting
+        | ThreadRunPhase::Idle
+        | ThreadRunPhase::Question
+        | ThreadRunPhase::Approval
+        | ThreadRunPhase::Stopped => PaneAttention::Info,
         ThreadRunPhase::Error => PaneAttention::Error,
     }
 }
 
-/// The core reports a stopped run as cancelled.
+/// The one place a run's wire state becomes what the GUI shows: the core reports a stopped run
+/// as cancelled, and a run that waits is told apart by the reason the core carried (a wait
+/// without one stays a plain Waiting) or by an approval, which outranks it.
 #[must_use]
-pub const fn run_phase(phase: RunPhase) -> ThreadRunPhase {
-    match phase {
+pub const fn run_phase(run: &RunSummary) -> ThreadRunPhase {
+    match run.phase {
         RunPhase::Pending => ThreadRunPhase::Pending,
         RunPhase::Running => ThreadRunPhase::Running,
-        RunPhase::WaitingForUser | RunPhase::WaitingForApproval => ThreadRunPhase::Waiting,
+        RunPhase::WaitingForApproval => ThreadRunPhase::Approval,
+        RunPhase::WaitingForUser => match run.waiting_kind {
+            Some(RunWaitingKind::TurnCompleted) => ThreadRunPhase::Idle,
+            Some(RunWaitingKind::BlockingQuestions) => ThreadRunPhase::Question,
+            None => ThreadRunPhase::Waiting,
+        },
         RunPhase::Done => ThreadRunPhase::Done,
         RunPhase::Failed => ThreadRunPhase::Error,
         RunPhase::Cancelled => ThreadRunPhase::Stopped,
@@ -89,6 +99,19 @@ mod tests {
         ack
     }
 
+    fn run(phase: RunPhase, waiting_kind: Option<RunWaitingKind>) -> RunSummary {
+        RunSummary {
+            id: workbench_protocol::ids::RunId::new("run-1").unwrap(),
+            thread: workbench_protocol::ids::ThreadId::new("thread-1").unwrap(),
+            parent_run: None,
+            role: workbench_protocol::views::RunRole::Worker,
+            phase,
+            waiting_kind,
+            context: None,
+            revision: workbench_protocol::wire::Revision(1),
+        }
+    }
+
     #[test]
     fn core_run_phases_map_to_workbench_attention() {
         for (phase, expected) in [
@@ -101,11 +124,69 @@ mod tests {
             (RunPhase::Failed, PaneAttention::Error),
         ] {
             assert_eq!(
-                thread_phase_attention(run_phase(phase)),
+                thread_phase_attention(run_phase(&run(phase, None))),
                 expected,
                 "{phase:?}"
             );
         }
+    }
+
+    // Given: a run the core says waits for the user, with each reason it can carry
+    // When: it is mapped for display
+    // Then: a finished turn is Idle, a blocking question is a question, no reason is a plain
+    //       Waiting, and an approval outranks any reason; the same reason on a run that is not
+    //       waiting changes nothing
+    #[test]
+    fn a_wait_is_told_apart_by_the_reason_the_core_carried() {
+        for (phase, kind, expected) in [
+            (
+                RunPhase::WaitingForUser,
+                Some(RunWaitingKind::TurnCompleted),
+                ThreadRunPhase::Idle,
+            ),
+            (
+                RunPhase::WaitingForUser,
+                Some(RunWaitingKind::BlockingQuestions),
+                ThreadRunPhase::Question,
+            ),
+            (RunPhase::WaitingForUser, None, ThreadRunPhase::Waiting),
+            (RunPhase::WaitingForApproval, None, ThreadRunPhase::Approval),
+            (
+                RunPhase::WaitingForApproval,
+                Some(RunWaitingKind::BlockingQuestions),
+                ThreadRunPhase::Approval,
+            ),
+            (
+                RunPhase::Running,
+                Some(RunWaitingKind::TurnCompleted),
+                ThreadRunPhase::Running,
+            ),
+            (
+                RunPhase::Done,
+                Some(RunWaitingKind::BlockingQuestions),
+                ThreadRunPhase::Done,
+            ),
+        ] {
+            assert_eq!(run_phase(&run(phase, kind)), expected, "{phase:?} {kind:?}");
+        }
+    }
+
+    // Reading a tab acknowledges what it showed, so a run that went from Idle to a question
+    // is unread again: the new reason is a new revision, and the old surface cannot clear it.
+    #[test]
+    fn a_changed_reason_is_unread_again() {
+        let mut ack = ack(ThreadRunPhase::Idle);
+        let shown = ack.revision();
+        assert!(ack.acknowledge_surface(Some(&shown), Some(true)));
+        assert!(!ack.is_unread());
+        ack.observe(ThreadRunPhase::Question)
+            .expect("next observation");
+        assert!(ack.is_unread());
+        assert!(
+            !ack.acknowledge_surface(Some(&shown), Some(true)),
+            "the old surface"
+        );
+        assert!(ack.is_unread());
     }
 
     #[test]

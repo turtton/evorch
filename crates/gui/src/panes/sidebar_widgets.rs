@@ -13,10 +13,14 @@ use egui::{
     WidgetInfo, WidgetType,
 };
 
+use super::phase_glyph::{Glyph, glyph};
 use crate::theme::icons;
 use crate::theme::text::medium;
 use crate::theme::text::muted;
-use crate::theme::tokens::{FONT_ICON, FONT_SMALL, Palette, ROW_DENSE, SP_1, SP_2, palette};
+use crate::theme::tokens::{
+    FONT_ICON, FONT_SMALL, Palette, ROW_DENSE, SP_1, SP_2, ThreadRunPhase, palette, phase_color,
+    phase_hint,
+};
 use crate::theme::widgets::{
     RowTone, accessible, compact_row, ghost, icon_button, icon_text, row_title,
 };
@@ -532,13 +536,34 @@ pub fn tree_row_lead(
     }
 }
 
-/// The run state a row shows: a spinner while running, a warning once failed.
+/// The run state a row shows: a spinner while running, a warning once failed, and for a row
+/// that settled, the glyph of how its root run ended or waits. The settled ones are shown
+/// only where nothing else is: a failure, an unread report or a question draws instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowStatus {
     Running,
     Failed,
+    /// The root run finished its turn and waits for the next message.
+    Idle,
+    /// The root run waits for the answer to a blocking question.
+    Asking,
+    Done,
+    Stopped,
     #[default]
     Other,
+}
+
+impl RowStatus {
+    /// The phase whose glyph and words a settled row shows.
+    const fn settled_phase(self) -> Option<ThreadRunPhase> {
+        match self {
+            Self::Idle => Some(ThreadRunPhase::Idle),
+            Self::Asking => Some(ThreadRunPhase::Question),
+            Self::Done => Some(ThreadRunPhase::Done),
+            Self::Stopped => Some(ThreadRunPhase::Stopped),
+            Self::Running | Self::Failed | Self::Other => None,
+        }
+    }
 }
 
 /// The status icon and the question/approval marks at a row's trailing edge.
@@ -556,7 +581,7 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
     } else {
         None
     };
-    let status = if matches!(status, RowStatus::Running) {
+    let mark = if matches!(status, RowStatus::Running) {
         None
     } else if matches!(status, RowStatus::Failed) {
         let response = ui.add(
@@ -577,7 +602,7 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
     } else {
         None
     };
-    if let Some((response, label)) = status {
+    if let Some((response, label)) = mark {
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
         response.on_hover_text(label);
     }
@@ -588,8 +613,20 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
     } else {
         None
     };
+    // How the root run ended or waits shows only where nothing else does: not over a failure
+    // or an unread report, and the wait for an answer not beside the bubble of a question.
+    let settled = status.settled_phase().filter(|phase| {
+        !(attention.unread || hidden.unread)
+            && !(*phase == ThreadRunPhase::Question && question.is_some())
+    });
+    if let Some(phase) = settled {
+        let label = format!("Thread status: {}", phase_hint(phase));
+        if let Some(shape) = Glyph::of(phase) {
+            attention_glyph(ui, shape, phase_color(phase), &label);
+        }
+    }
     if let Some(label) = question {
-        attention_dot(ui, label);
+        attention_glyph(ui, Glyph::Bubble, palette().WARNING_FG, label);
     }
     let approval = if attention.approval {
         Some(APPROVAL_NOTE)
@@ -599,22 +636,7 @@ pub fn thread_status_icon(ui: &mut Ui, status: RowStatus, attention: Attention, 
         None
     };
     if let Some(label) = approval {
-        if question.is_some() {
-            // Two identical dots would be indistinguishable, so an approval
-            // beside a question uses its own glyph.
-            let response = ui.add(
-                egui::Label::new(
-                    RichText::new(icons::SHIELD_WARNING)
-                        .size(FONT_SMALL + 2.0)
-                        .color(palette().WARNING_FG),
-                )
-                .sense(Sense::hover()),
-            );
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
-            response.on_hover_text(label);
-        } else {
-            attention_dot(ui, label);
-        }
+        attention_glyph(ui, Glyph::Shield, palette().WARNING_FG, label);
     }
 }
 
@@ -627,11 +649,9 @@ pub fn running_spinner(ui: &mut Ui, label: &str, color: Color32) {
     response.on_hover_text(label);
 }
 
-pub fn attention_dot(ui: &mut Ui, label: &str) {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(FONT_SMALL, FONT_SMALL), Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), SP_1, palette().WARNING_FG);
+/// A mark of a row's trailing edge that tells what it is by its shape, named by `label`.
+fn attention_glyph(ui: &mut Ui, shape: Glyph, color: Color32, label: &str) {
+    let response = glyph(ui, shape, color);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
     response.on_hover_text(label);
 }
@@ -1384,6 +1404,149 @@ mod tests {
         assert_eq!(
             harness.state(),
             &Some(ToolbarAction::Sort(ProjectSort::RecentActivity))
+        );
+    }
+
+    fn trailing(status: RowStatus, own: Attention, hidden: Attention) -> Harness<'static> {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(320.0, 60.0))
+            .build_ui(move |ui| {
+                crate::theme::install(ui.ctx());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    trailing_controls(
+                        ui,
+                        TrailingView {
+                            status,
+                            own,
+                            hidden: Hidden {
+                                attention: hidden,
+                                ..Hidden::default()
+                            },
+                            display_root: true,
+                            family_running: false,
+                            pinned: false,
+                        },
+                    );
+                });
+            });
+        harness.run_steps(2);
+        harness
+    }
+
+    fn marks(harness: &Harness<'_>) -> Vec<String> {
+        [
+            "Thread status: Idle — the turn is done; send a message to continue",
+            "Thread status: Needs you — a question is waiting for your answer",
+            "Thread status: Done",
+            "Thread status: Stopped — send a message or /continue to resume",
+            "Thread status: Failed",
+            "Thread status: Unread report",
+            super::QUESTION_NOTE,
+            super::QUESTION_HIDDEN_NOTE,
+            super::APPROVAL_NOTE,
+            super::APPROVAL_HIDDEN_NOTE,
+        ]
+        .into_iter()
+        .flat_map(|label| {
+            harness
+                .query_all_by_label(label)
+                .map(move |_| label.to_owned())
+        })
+        .collect()
+    }
+
+    // Given: rows settled in each way, with nothing else asking for attention
+    // When: their trailing edge is drawn
+    // Then: each shows the glyph of how its root ended or waits, named by its hover
+    #[test]
+    fn a_settled_row_draws_the_glyph_of_its_root() {
+        for (status, label) in [
+            (
+                RowStatus::Idle,
+                "Thread status: Idle — the turn is done; send a message to continue",
+            ),
+            (
+                RowStatus::Asking,
+                "Thread status: Needs you — a question is waiting for your answer",
+            ),
+            (RowStatus::Done, "Thread status: Done"),
+            (
+                RowStatus::Stopped,
+                "Thread status: Stopped — send a message or /continue to resume",
+            ),
+            (RowStatus::Failed, "Thread status: Failed"),
+        ] {
+            let harness = trailing(status, Attention::default(), Attention::default());
+            assert_eq!(marks(&harness), [label], "{status:?}");
+        }
+        assert!(
+            marks(&trailing(
+                RowStatus::Other,
+                Attention::default(),
+                Attention::default()
+            ))
+            .is_empty()
+        );
+    }
+
+    // Given: a settled row with an unread report, and a failed one
+    // When: drawn
+    // Then: the unread dot and the failure keep their place over the settled glyph
+    #[test]
+    fn an_unread_report_or_a_failure_outranks_the_settled_glyph() {
+        let unread = Attention {
+            unread: true,
+            ..Attention::default()
+        };
+        assert_eq!(
+            marks(&trailing(RowStatus::Done, unread, Attention::default())),
+            ["Thread status: Unread report"]
+        );
+        assert_eq!(
+            marks(&trailing(RowStatus::Failed, unread, Attention::default())),
+            ["Thread status: Failed"]
+        );
+    }
+
+    // Given: a question, an approval, or both of the user's, own or in a collapsed child
+    // When: the trailing edge is drawn
+    // Then: a question is a bubble and an approval a shield, both when both, and the root's
+    //       own wait for an answer adds no second bubble beside the question's
+    #[test]
+    fn a_question_and_an_approval_each_draw_their_own_mark_once() {
+        let question = Attention {
+            question: true,
+            ..Attention::default()
+        };
+        let approval = Attention {
+            approval: true,
+            ..Attention::default()
+        };
+        let both = question.merge(approval);
+        assert_eq!(
+            marks(&trailing(RowStatus::Other, question, Attention::default())),
+            [super::QUESTION_NOTE]
+        );
+        assert_eq!(
+            marks(&trailing(RowStatus::Other, approval, Attention::default())),
+            [super::APPROVAL_NOTE]
+        );
+        assert_eq!(
+            marks(&trailing(RowStatus::Other, both, Attention::default())),
+            [super::QUESTION_NOTE, super::APPROVAL_NOTE]
+        );
+        assert_eq!(
+            marks(&trailing(RowStatus::Asking, question, Attention::default())),
+            [super::QUESTION_NOTE],
+            "the root's blocking question is the question the row already shows"
+        );
+        assert_eq!(
+            marks(&trailing(RowStatus::Asking, Attention::default(), question)),
+            [super::QUESTION_HIDDEN_NOTE]
+        );
+        assert_eq!(
+            marks(&trailing(RowStatus::Failed, Attention::default(), approval)),
+            ["Thread status: Failed", super::APPROVAL_HIDDEN_NOTE]
         );
     }
 

@@ -7,10 +7,19 @@ Preserve the operational egui workbench; no redesign or new visual dependencies.
 Use `theme/tokens.rs`: CANVAS, SURFACE, TEXT, TEXT_MUTED, ERROR_FG.
 Status is expressed in text as well as color.
 Run status text and color come only from `phase_label`/`agent_phase_label` and
-`phase_color`/`agent_phase_color`: Pending, Running, Waiting for input, Done,
-Failed, Stopped (resumable); owner-cancelled runs read Cancelled in TEXT_MUTED.
-Questions and approvals awaiting the user use `attention_color` (WARNING_FG);
-error text uses ERROR_FG.
+`phase_color`/`agent_phase_color`: Pending, Running, Idle, Needs you, Waiting for input,
+Done, Failed, Stopped (resumable); owner-cancelled runs read Cancelled in TEXT_MUTED.
+A run that waits is told apart by the reason the core carries (`RunSummary::waiting_kind`),
+never guessed from questions or history: a finished turn is Idle (TEXT_MUTED, a moon), a
+blocking question is Needs you (WARNING_FG, a speech bubble with "?") and a pending approval
+is Needs you with a shield; any other wait stays Waiting for input in WAITING, as a plain dot.
+Done is a SUCCESS checked circle, Stopped a WARNING_FG rounded square and Failed an
+ERROR_FG triangle with "!". The shapes (`panes/phase_glyph.rs`) are drawn with the painter,
+so the states differ by form as well as colour; hover and accessible names tell a question
+from an approval. Running keeps its spinner and Pending its dot. The run tab badge fills for
+Needs you however much was read, as reading a tab answers nothing, and an Agents card names
+its own open questions to the user ("· 2 questions"). Questions and approvals awaiting the
+user use `attention_color` (WARNING_FG); error text uses ERROR_FG.
 
 ## 3. Typography
 Use the installed egui theme: body 14, small/mono 12. IDs use monospace.
@@ -72,8 +81,11 @@ question, approval and unread indicators, and the running spinner in the
 Archive slot. The row's own indicators take precedence; rolled-up ones say
 "in a collapsed child thread" in their tooltip and accessible label.
 Pending tool approvals, including a subagent's, mark the owning thread with the
-question's WARNING_FG dot and "Approval needed" text; beside a question dot they
-use a SHIELD_WARNING glyph instead so both stay distinguishable.
+WARNING_FG shield and "Approval needed" text, and an unanswered question of the user's with
+the WARNING_FG speech bubble, so both stay distinguishable when a row has both. A row whose
+root run settled and has nothing else to show draws the glyph of how it ended or waits (moon,
+checked circle, rounded square; the bubble for a root blocked on a question routed to a lead).
+A failure or an unread report takes its place first, and a working subagent keeps the spinner.
 Quota bars fill SUCCESS above 50% remaining, WARNING_FG from 20–50% and ERROR_FG
 below 20%; the percentage stays in the summary, tooltip and accessible value.
 Reset and expiry times read relative ("resets in 1d 5h 30m"), with the absolute

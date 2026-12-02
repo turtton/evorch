@@ -37,6 +37,14 @@ impl Models {
         }
     }
 }
+/// The reason a live run waits, carried from the runtime's typed cause. `None` unless the run is
+/// still `Waiting` for one of the two causes the user sees apart.
+pub(crate) fn waiting_kind(agent: &runtime::AgentSummary) -> Option<RunWaitingKind> {
+    agent.waiting.map(|waiting| match waiting {
+        runtime::WaitingObservation::TurnCompleted => RunWaitingKind::TurnCompleted,
+        runtime::WaitingObservation::BlockingQuestions => RunWaitingKind::BlockingQuestions,
+    })
+}
 pub(crate) fn phase(phase: AgentRunPhase) -> RunPhase {
     match phase {
         AgentRunPhase::Pending => RunPhase::Pending,
@@ -155,6 +163,7 @@ pub(crate) fn collect(
                                 parent_run: meta.parent_run_id.and_then(|id| RunId::new(id).ok()),
                                 role: role(&meta.role),
                                 phase: saved_phase(&meta.terminal_phase),
+                                waiting_kind: None,
                                 context: None,
                                 revision: Revision(0),
                             };
@@ -256,6 +265,7 @@ pub(crate) fn collect(
                         .and_then(|r| RunId::new(r.to_string()).ok()),
                     role: role(&agent.role_name),
                     phase: phase(agent.phase),
+                    waiting_kind: waiting_kind(agent),
                     context: runtime
                         .run_context_usage(agent.run_id)
                         .map(|usage| RunContextUsage {

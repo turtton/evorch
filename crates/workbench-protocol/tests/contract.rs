@@ -1007,3 +1007,39 @@ fn request_diagnostics_do_not_reflect_client_tokens() {
     assert!(!rejection.error.message.contains(marker));
     assert_eq!(rejection.request_id, None);
 }
+
+fn run_with(phase: RunPhase, waiting_kind: Option<RunWaitingKind>) -> RunSummary {
+    RunSummary {
+        phase,
+        waiting_kind,
+        ..run_summary()
+    }
+}
+
+// Given: a run that waits, with each reason the core can carry, and one with none
+// When: it is put on the wire and read back
+// Then: the reason is named by two snake_case values and left out when there is none, an
+//       unknown reason is refused, and the phase names (the approval's too) are unchanged
+#[test]
+fn a_waiting_reason_is_two_named_values_and_absent_otherwise() {
+    for (kind, name) in [
+        (RunWaitingKind::TurnCompleted, "turn_completed"),
+        (RunWaitingKind::BlockingQuestions, "blocking_questions"),
+    ] {
+        let run = run_with(RunPhase::WaitingForUser, Some(kind));
+        let wire = serde_json::to_value(&run).unwrap();
+        assert_eq!(wire["waiting_kind"], json!(name));
+        assert_eq!(serde_json::from_value::<RunSummary>(wire).unwrap(), run);
+    }
+    let plain = serde_json::to_value(run_with(RunPhase::WaitingForUser, None)).unwrap();
+    assert!(plain.get("waiting_kind").is_none(), "{plain}");
+    let mut unknown = plain;
+    unknown["waiting_kind"] = json!("input_boundary");
+    assert!(serde_json::from_value::<RunSummary>(unknown).is_err());
+    for (phase, name) in [
+        (RunPhase::WaitingForUser, "waiting_for_user"),
+        (RunPhase::WaitingForApproval, "waiting_for_approval"),
+    ] {
+        assert_eq!(serde_json::to_value(phase).unwrap(), json!(name));
+    }
+}

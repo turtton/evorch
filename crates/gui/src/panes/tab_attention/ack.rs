@@ -71,6 +71,9 @@ impl AttentionAck {
         match self.phase {
             ThreadRunPhase::Stopped
             | ThreadRunPhase::Waiting
+            | ThreadRunPhase::Idle
+            | ThreadRunPhase::Question
+            | ThreadRunPhase::Approval
             | ThreadRunPhase::Done
             | ThreadRunPhase::Error => self.revision.seq > self.acknowledged_seq,
             ThreadRunPhase::Pending | ThreadRunPhase::Running => false,

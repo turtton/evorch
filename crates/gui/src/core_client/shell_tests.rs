@@ -1154,7 +1154,7 @@ mod progress_band {
                     .is_none()
             );
             let message = harness.get_by_label("Message").rect();
-            let status = harness.get_by_label("Waiting for approval").rect();
+            let status = harness.get_by_label("Needs you").rect();
             let goal = harness.get_by_label("Goal: ship it").rect();
             assert!(
                 goal.max.y <= message.min.y,
@@ -1212,7 +1212,7 @@ mod progress_band {
                 .or_else(|| harness.query_by_label("Send"))
                 .expect("Queue or Send is drawn")
                 .rect();
-            let status = harness.get_by_label("Waiting for approval").rect();
+            let status = harness.get_by_label("Needs you").rect();
             assert!(
                 goal.max.y <= message.min.y,
                 "{context}: {goal:?} over {message:?}"
@@ -1678,7 +1678,7 @@ mod run_tabs {
                 "Worker(quick) · Running",
                 "openai/gpt-5 · openai",
                 "auth-reviewer",
-                "reviewer · Waiting for input",
+                "reviewer · Needs you",
                 "docs-writer",
                 "worker · Done",
                 "local/worker-model · local",

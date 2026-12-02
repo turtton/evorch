@@ -148,6 +148,15 @@ pub enum RunPhase {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunWaitingKind {
+    /// The run finished its turn and waits for the next input.
+    TurnCompleted,
+    /// The run waits for the answer to a question that blocks it.
+    BlockingQuestions,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSummary {
@@ -157,6 +166,12 @@ pub struct RunSummary {
     pub parent_run: Option<RunId>,
     pub role: RunRole,
     pub phase: RunPhase,
+    /// Why a live run is `WaitingForUser`, only when it is one of the two reasons the user sees
+    /// apart: a finished turn or a question that needs an answer. Absent for every other wait,
+    /// for a run only history knows, and while an approval decides the phase. A change to it
+    /// moves `revision` but not the ListRuns paging cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_kind: Option<RunWaitingKind>,
     /// Latest request in the current execution. Neither this field nor its changes
     /// to `revision` affect the ListRuns paging cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
