@@ -205,7 +205,9 @@ pub(super) fn settings_asked(
         .filter(|action| {
             !matches!(
                 &action.request,
-                crate::core_client::features::FeatureRequest::Query(Query::Auth(_))
+                crate::core_client::features::FeatureRequest::Query(
+                    Query::Auth(_) | Query::Settings(SettingsQuery::GetFeatureSettings {})
+                )
             )
         })
         .collect()
@@ -1632,7 +1634,10 @@ fn the_footer_opens_the_modal_while_an_operation_runs() {
     assert_eq!(feature.modal_tab(), Some(SettingsTab::Routing));
 }
 
-fn feature_view(revision: char, web_tools: bool) -> FeatureReply {
+pub(in crate::core_client::features) fn feature_view(
+    revision: char,
+    web_tools: bool,
+) -> FeatureReply {
     use workbench_protocol::namespaces::settings::{
         BrowserFeature, FeatureSettingsView, FeatureValues, PullRequestFeature,
         ThreadCleanupFeature,

@@ -109,6 +109,14 @@ pub fn normalize(parts: Vec<(String, bool)>) -> Vec<(String, bool)> {
     normalized
 }
 
+/// What a row carries besides its role and text.
+#[derive(Default)]
+struct Extras {
+    tool: Option<ToolRow>,
+    presentation: Option<PresentationRow>,
+    compaction: Option<CompactionRow>,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Reducer {
     pub next: u64,
@@ -170,9 +178,11 @@ impl Reducer {
         self.build(
             role,
             parts,
-            tool,
-            presentation,
-            compaction,
+            Extras {
+                tool,
+                presentation,
+                compaction,
+            },
             prompt,
             matches!(
                 kind,
@@ -187,7 +197,7 @@ impl Reducer {
         prompt: bool,
         finish: bool,
     ) -> Option<Message> {
-        self.build(role, parts, None, None, None, prompt, finish)
+        self.build(role, parts, Extras::default(), prompt, finish)
     }
     /// The message of a row restored from its sources, which is never a first prompt or a final result.
     pub fn assemble(&mut self, row: Committed<'_>) -> Option<Message> {
@@ -197,9 +207,11 @@ impl Reducer {
         self.build(
             row.role,
             row.parts,
-            row.tool,
-            row.presentation,
-            row.compaction,
+            Extras {
+                tool: row.tool,
+                presentation: row.presentation,
+                compaction: row.compaction,
+            },
             false,
             false,
         )
@@ -227,12 +239,15 @@ impl Reducer {
         &mut self,
         role: Role,
         parts: Vec<(String, bool)>,
-        tool: Option<ToolRow>,
-        presentation: Option<PresentationRow>,
-        compaction: Option<CompactionRow>,
+        extras: Extras,
         prompt: bool,
         finish: bool,
     ) -> Option<Message> {
+        let Extras {
+            tool,
+            presentation,
+            compaction,
+        } = extras;
         use sha2::{Digest, Sha256};
         let normalized = normalize(parts);
         let mut digest = Sha256::new();

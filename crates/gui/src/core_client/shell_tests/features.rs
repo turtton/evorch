@@ -218,7 +218,7 @@ fn the_features_modal_shows_four_cards_and_the_restart_band() {
     ] {
         assert!(harness.get_all_by_label(title).count() >= 1, "{title}");
     }
-    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 2);
+    assert_eq!(harness.get_all_by_label_contains("Applies now").count(), 3);
     assert!(
         harness
             .query_all_by_label_contains("Restart to apply")

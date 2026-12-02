@@ -887,9 +887,9 @@ fn draw_body(
                 let pending = |section| view.restart_pending.contains(&section);
                 pull_request_card(ui, options, pending(FeatureSection::PullRequests), !busy);
                 web_tools_card(ui, options, pending(FeatureSection::AgentWebTools), !busy);
-                idle_compaction_card(ui, options, pending(FeatureSection::IdleCompaction), !busy);
                 browser_card(ui, options, true, !busy);
                 cleanup_card(ui, options, true, !busy);
+                idle_compaction_card(ui, options, pending(FeatureSection::IdleCompaction), !busy);
             });
         });
 }

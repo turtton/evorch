@@ -163,10 +163,6 @@ mod draw_tests {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(640.0, 160.0))
             .build_ui(|ui| {
-                crate::theme::style::install_preset(
-                    ui.ctx(),
-                    crate::theme::style::ThemePreset::Graphite,
-                );
                 ui.label("Updated the README section.");
                 divider(ui, &manual);
                 ui.label("Thanks. Next, the changelog.");

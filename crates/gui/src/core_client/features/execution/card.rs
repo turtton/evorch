@@ -75,6 +75,7 @@ fn metrics(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_card(
     ui: &mut egui::Ui,
     run: &RunDetail,
