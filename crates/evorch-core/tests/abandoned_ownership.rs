@@ -2,7 +2,7 @@
 //! A fresh core composition reuses them through Continue and lane_send, without
 //! registry edits, owner claims, or grace waits. Synchronization uses IPC/events.
 #![cfg(unix)]
-use event_bus::{AgentRunPhase, EventKind, ToolEvent};
+use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, ToolEvent};
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec};
 use runtime::{AgentModel, Role, RunConfig, RunId, RuntimeError};
 use serde_json::{Value, json};
@@ -21,6 +21,8 @@ use workbench_host::{
 };
 
 const TEXT: &str = "crash-reuse durable supplement";
+/// Reason code of the real lane failure notification delivered to the lead.
+const FAILURE_NOTICE: &str = "runtime_failed";
 #[derive(Default)]
 struct Model {
     source: bool,
@@ -29,6 +31,8 @@ struct Model {
     seen: Mutex<HashMap<String, String>>,
     received: tokio::sync::Notify,
     supplement_calls: Mutex<HashMap<String, usize>>,
+    /// Message count of the first request that carried the failure notification.
+    notice_request_len: Mutex<HashMap<String, usize>>,
 }
 #[async_trait::async_trait]
 impl AgentModel for Model {
@@ -64,6 +68,13 @@ impl AgentModel for Model {
                 .unwrap()
                 .entry(invocation.run_id.clone())
                 .or_default() += 1;
+        }
+        if body.contains(FAILURE_NOTICE) {
+            self.notice_request_len
+                .lock()
+                .unwrap()
+                .entry(invocation.run_id.clone())
+                .or_insert(messages.len());
         }
         self.received.notify_one();
         let script = self.scripted.lock().unwrap().remove(&invocation.run_id);
@@ -208,6 +219,8 @@ async fn abandoned_subprocess_worker() {
         .unwrap();
     *model.source_lead.lock().unwrap() = Some(lead.to_string());
     phase(&host.runtime, lead, AgentRunPhase::Waiting).await;
+    // Subscribe before the lane can fail so no lead TurnCompleted is missed.
+    let mut lead_turns = host.runtime.event_bus().subscribe();
     let lane = host.runtime.open_lane(lead, "lane-key", serde_json::from_value(json!({
         "objective":format!("abandoned-{saved}"), "inputs":[], "deliverables":["patch"],
         "acceptance_criteria":["review"], "constraints":[], "workspace":{}, "report_policy":"attached"
@@ -224,25 +237,66 @@ async fn abandoned_subprocess_worker() {
         "Checkpoint" => phase(&host.runtime, lane.root_run_id, AgentRunPhase::Waiting).await,
         _ => panic!("unknown phase"),
     }
-    // Force the lead to observe the lane outcome before SIGKILL too. The fixture
-    // must not interpret a lane marker in the lead history as a command to finish
-    // or fail the lead; report delivery can otherwise race the checkpoint.
-    let report = format!("lane outcome mentions abandoned-{saved}");
-    host.runtime.send_message(lead, report.clone()).unwrap();
-    loop {
-        let notified = model.received.notified();
-        if model
-            .seen
-            .lock()
-            .unwrap()
-            .get(&lead.to_string())
-            .is_some_and(|body| body.contains(&report))
-        {
-            break;
+    if saved == "Error" {
+        // The lane's Error phase says nothing about delivering its failure notice
+        // to the lead: that is scheduled asynchronously. Killing before the lead
+        // handled it lets the successor restore the lead on its own, ahead of the
+        // explicit Continue. Pin SIGKILL after the real notice was handled:
+        // 1. the lead completed (and saved) the turn that carried the notice,
+        loop {
+            let event = lead_turns.recv().await.unwrap();
+            if let EventKind::Lifecycle(LifecycleEvent::TurnCompleted {
+                run_id,
+                context_len,
+            }) = event.kind
+                && run_id == lead.to_string()
+                && let Some(len) = model
+                    .notice_request_len
+                    .lock()
+                    .unwrap()
+                    .get(&run_id)
+                    .copied()
+                // Earlier turns end below the notice request's message count.
+                && context_len >= len as u64
+            {
+                break;
+            }
         }
-        notified.await;
+        // 2. every outbox operation already admitted has finished, and
+        let producers = host.runtime.producer_gate();
+        producers.close();
+        producers.drained().await;
+        // 3. the notice's ACK and delivery receipt are read back as committed.
+        let db = rusqlite::Connection::open(&host.composition.storage.db_path).unwrap();
+        let (state, receipt): (String, String) = db
+            .query_row(
+                "SELECT n.state,r.status FROM lane_notifications n JOIN host_input_receipts r ON r.prompt_id=n.receipt_prompt_id WHERE n.lane_id=?1 AND n.event_kind='failed' AND n.destination_thread_id='lead'",
+                [&lane.lane_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((state.as_str(), receipt.as_str()), ("acked", "delivered"));
+    } else {
+        // Force the lead to observe the lane outcome before SIGKILL too. The fixture
+        // must not interpret a lane marker in the lead history as a command to finish
+        // or fail the lead; report delivery can otherwise race the checkpoint.
+        let report = format!("lane outcome mentions abandoned-{saved}");
+        host.runtime.send_message(lead, report.clone()).unwrap();
+        loop {
+            let notified = model.received.notified();
+            if model
+                .seen
+                .lock()
+                .unwrap()
+                .get(&lead.to_string())
+                .is_some_and(|body| body.contains(&report))
+            {
+                break;
+            }
+            notified.await;
+        }
+        phase(&host.runtime, lead, AgentRunPhase::Waiting).await;
     }
-    phase(&host.runtime, lead, AgentRunPhase::Waiting).await;
     assert_eq!(
         host.runtime
             .restore_diagnostics(lane.root_run_id)
