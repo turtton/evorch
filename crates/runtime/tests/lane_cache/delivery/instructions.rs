@@ -868,27 +868,70 @@ async fn an_instruction_held_by_suppressed_recovery_is_delivered_once_after_resu
 }
 
 /// The fixture's target resolution with the product's own `restore_root` (the trait default),
-/// which is where a failed wake's cause is classified.
-struct ProductRestoreHost(Arc<Host>);
+/// which is where a failed wake's cause is classified. It counts the driver's target
+/// resolutions: the second one of a delivery to a live root is made right before the claim
+/// is queued for that root's loop, so it tells the test the claim is waiting there.
+struct ProductRestoreHost {
+    host: Arc<Host>,
+    resolutions: tokio::sync::watch::Sender<usize>,
+}
 impl LaneDeliveryHost for ProductRestoreHost {
     fn resolve(
         &self,
         thread: &str,
     ) -> Result<LaneDeliveryTarget, storage::lane_delivery::LaneDeliveryNack> {
-        self.0.resolve(thread)
+        self.resolutions.send_modify(|count| *count += 1);
+        self.host.resolve(thread)
     }
     fn now_ns(&self) -> i64 {
-        self.0.now_ns()
+        self.host.now_ns()
     }
+}
+
+/// Completes the lane root's next `count` provider requests, then its turn.
+async fn through_requests_and_waiting(n: &mut NudgeFixture, count: usize) {
+    for _ in 0..count {
+        loop {
+            let event = n.f.h.receiver.recv().await.unwrap();
+            let done = matches!(&event.kind, EventKind::Provider(ProviderEvent::RequestCompleted { run_id: Some(run), .. }) if run == &n.f.lead.to_string());
+            n.f.events.push(event);
+            if done {
+                break;
+            }
+        }
+    }
+    n.f.events
+        .extend(through_phase(&mut n.f.h.receiver, n.f.lead, AgentRunPhase::Waiting).await);
 }
 
 /// A lane root stopped on a saved `wait` (what a cold restart leaves behind) is answered
 /// once with the chat-Resume NACK without a provider request. The human's chat Resume then
 /// continues it, and the queued instruction arrives once, in the append-only prefix.
+///
+/// The Resume and the queued delivery run concurrently, so the instruction either reaches
+/// the Resume's own first request or is taken in right after it, as a second model call of
+/// the same turn. This test takes whichever happens, deciding from the wire the provider
+/// actually received; the test below forces the second order.
 #[tokio::test]
 async fn a_saved_wait_lane_is_nacked_once_then_a_chat_resume_delivers_the_instruction_on_the_same_prefix()
  {
+    resume_saved_wait_lane(false).await;
+}
+
+/// The same Resume with the delivery held back until the Resume's first request is on the
+/// wire, so the instruction deterministically arrives while that request is in flight and
+/// reaches the lane as a second model call of the turn.
+#[tokio::test]
+async fn a_chat_resume_delivers_the_saved_wait_instruction_after_the_resume_request_on_the_same_prefix()
+ {
+    resume_saved_wait_lane(true).await;
+}
+
+/// `hold_delivery` pauses the delivery producers until the Resume's first request has
+/// arrived at the provider, which then holds its response.
+async fn resume_saved_wait_lane(hold_delivery: bool) {
     use providers::{ContentBlock, Message};
+    const INSTRUCTION: &str = "continue after the human resume";
     use runtime::quiesce::{DurableWait, DurableWaitMode, WaitContinuation, WaitKind, WaitPayload};
     let mut n = NudgeFixture::new_with_wire(Wire::Responses).await;
     let root = n.f.lead;
@@ -910,13 +953,7 @@ async fn a_saved_wait_lane_is_nacked_once_then_a_chat_resume_delivers_the_instru
         &mut n,
         lead,
         vec![
-            send(
-                "cold-send",
-                &lane_id,
-                1,
-                1,
-                "continue after the human resume",
-            ),
+            send("cold-send", &lane_id, 1, 1, INSTRUCTION),
             text_response("queued for the lane"),
         ],
     )
@@ -989,10 +1026,14 @@ async fn a_saved_wait_lane_is_nacked_once_then_a_chat_resume_delivers_the_instru
         .unwrap();
     restart_runtime(&mut n.f.h, &n.f.config, &n.f.store);
     assert!(n.f.h.runtime.inspect_agent(root).is_err());
+    let (resolutions, mut resolved) = tokio::sync::watch::channel(0);
     if let Some(task) =
         n.f.h
             .runtime
-            .bind_lane_delivery_host(Arc::new(ProductRestoreHost(n.f.host.clone())))
+            .bind_lane_delivery_host(Arc::new(ProductRestoreHost {
+                host: n.f.host.clone(),
+                resolutions,
+            }))
     {
         task.abort();
     }
@@ -1036,17 +1077,69 @@ async fn a_saved_wait_lane_is_nacked_once_then_a_chat_resume_delivers_the_instru
         .unwrap();
     assert_eq!(unchanged.messages_json, saved.messages_json);
     assert_eq!(unchanged.config_json, saved.config_json);
-    // The human's chat Resume ends the wait and continues the same history.
-    n.f.h
-        .mock
-        .enqueue(vec![text_response("resumed after the saved wait")]);
-    let resumed_from = n.f.events.len();
+    // The human's chat Resume ends the wait and continues the same history. The provider
+    // holds the response to the Resume's first request, so the turn cannot end before the
+    // delivery is settled below.
+    let (gate, arrived) = mock_openai::ResponseGate::new();
+    let _release = ReleaseOnDrop(gate.clone());
+    n.f.h.mock.enqueue(vec![
+        text_response("resumed after the saved wait").with_gate(gate.clone()),
+    ]);
+    let producers = n.f.h.runtime.producer_gate();
+    let held = hold_delivery.then(|| producers.pause());
     n.f.h.runtime.resume_chat(root, chat_authority()).unwrap();
-    n.f.events
-        .extend(through_phase(&mut n.f.h.receiver, root, AgentRunPhase::Waiting).await);
-    // The Resume's own continuation received the queued instruction: one provider request
-    // carries it, and nothing is left to deliver.
-    assert!(n.f.events.len() > resumed_from);
+    tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+        .await
+        .unwrap();
+    let resume_request = n.f.requests()[before_requests.len()].clone();
+    let in_resume_request = resume_request.to_string().contains(INSTRUCTION);
+    // Either the instruction rode on the Resume's request, or it is taken in after that
+    // request and answered by a second model call.
+    let resumed_requests = if in_resume_request { 1 } else { 2 };
+    if !in_resume_request {
+        n.f.h
+            .mock
+            .enqueue(vec![text_response("answered after the late delivery")]);
+    }
+    let mut late_delivery = None;
+    if let Some(pause) = held {
+        assert!(
+            !in_resume_request,
+            "the held delivery cannot be on the wire yet"
+        );
+        assert!(producers.resume(pause));
+        // The claim is accepted by the live root's loop only after its response to the held
+        // request, so release the response once the claim is queued for that loop.
+        let queued_after = *resolved.borrow() + 2;
+        let runtime = n.f.h.runtime.clone();
+        let thread = n.f.host.thread.clone();
+        late_delivery = Some(tokio::spawn(async move {
+            runtime.drive_lane_deliveries(&thread).await
+        }));
+        resolved
+            .wait_for(|count| *count >= queued_after)
+            .await
+            .unwrap();
+    }
+    gate.release();
+    through_requests_and_waiting(&mut n, resumed_requests).await;
+    if let Some(delivery) = late_delivery {
+        assert_eq!(
+            delivery.await.unwrap().unwrap(),
+            LaneDeliveryOutcome::Delivered { notifications: 1 }
+        );
+    }
+    // The delivery the Resume scheduled may still be acknowledging after the turn is idle:
+    // its producer permit drains when it has finished.
+    match n.drive().await.unwrap() {
+        LaneDeliveryOutcome::Empty => {}
+        LaneDeliveryOutcome::Busy => {
+            producers.drained().await;
+            assert_eq!(n.drive().await.unwrap(), LaneDeliveryOutcome::Empty);
+        }
+        other => panic!("unexpected delivery outcome {other:?}"),
+    }
+    // The queued instruction was received exactly once, and nothing is left to deliver.
     assert_eq!(n.receipts(), 1);
     // The original notification is the one received, once, and then acknowledged.
     let received: i64 = db()
@@ -1068,7 +1161,7 @@ async fn a_saved_wait_lane_is_nacked_once_then_a_chat_resume_delivers_the_instru
     assert_eq!(n.drive().await.unwrap(), LaneDeliveryOutcome::Empty);
     n.f.followup("ordinary turn after the chat resume").await;
     let requests = n.f.requests();
-    assert_eq!(requests.len(), before_requests.len() + 2);
+    assert_eq!(requests.len(), before_requests.len() + resumed_requests + 1);
     // Every request after the resume extends the one sent before the restart: the sent
     // history, instructions, tools, settings and affinity key are unchanged.
     for request in &requests[before_requests.len()..] {
@@ -1080,8 +1173,15 @@ async fn a_saved_wait_lane_is_nacked_once_then_a_chat_resume_delivers_the_instru
     for pair in requests[before_requests.len()..].windows(2) {
         assert_append_only(Wire::Responses.protocol(), &pair[0], &pair[1]).unwrap();
     }
+    // The instruction first appears in the last request of the resumed turn, whichever
+    // order the delivery took, and is never repeated.
+    let first_with_instruction = requests[before_requests.len()..]
+        .iter()
+        .position(|request| request.to_string().contains(INSTRUCTION))
+        .unwrap();
+    assert_eq!(first_with_instruction, resumed_requests - 1);
     let last = requests.last().unwrap().to_string();
-    assert_eq!(last.matches("continue after the human resume").count(), 1);
+    assert_eq!(last.matches(INSTRUCTION).count(), 1);
     assert_eq!(n.f.h.mock.remaining_scripts(), 0);
     n.f.verify(0);
     n.cancel().await;
