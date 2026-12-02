@@ -237,6 +237,9 @@ pub struct LaneListItem {
     pub policy: LanePolicy,
     pub management_revision: u64,
     pub brief_revision: u64,
+    /// The value `lane_close` takes as `expected_request_revision`; it moves on lane
+    /// input and on every new report.
+    pub request_revision: u64,
     /// The start of the objective, cut at a character boundary. A preview, not the brief.
     pub objective_preview: String,
     pub workspace: LaneWorkspaceDeclaration,

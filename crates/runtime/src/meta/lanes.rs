@@ -203,7 +203,7 @@ fn notice_key(lead: &str, notice: &event_bus::lane::LaneNotification) -> Option<
         Kind::Question { question_id, .. } => json!(["question", question_id]),
         Kind::Answer { question_id, .. } => json!(["answer", question_id]),
         Kind::UserAnswered { question_id, .. } => json!(["user_answered", question_id]),
-        Kind::Ready { revision } => json!([
+        Kind::Ready { revision, .. } => json!([
             "ready",
             revision.as_ref().and_then(ArtifactRevision::fingerprint)
         ]),
@@ -485,7 +485,7 @@ pub(super) fn open_spec(name: &str) -> providers::ToolSpec {
 pub(super) fn list_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "Read currently managed lanes in latest real-activity order (lane ID breaks ties), at most 20 entries/16 KiB. Continue with next_cursor and the same filter; stale_cursor requires a fresh listing. Reports are bounded self-reports, not verified completion. Pass notifications_after (empty string starts) to read durable notification references instead of lanes, at most 20/16 KiB including acknowledged notices; follow next_notifications_after until empty. Do not combine notification mode with lane cursor/filter. Reads do not update activity or wake anyone.",
+        "Read currently managed lanes in latest real-activity order (lane ID breaks ties), at most 20 entries/16 KiB. Continue with next_cursor and the same filter; stale_cursor requires a fresh listing. Reports are bounded self-reports, not verified completion. Each entry carries the management_revision and request_revision that lane_close takes as expected_*; a Ready notification carries request_revision as of that report. Pass notifications_after (empty string starts) to read durable notification references instead of lanes, at most 20/16 KiB including acknowledged notices; follow next_notifications_after until empty. Do not combine notification mode with lane cursor/filter. Reads do not update activity or wake anyone.",
         json!({"notifications_after":{"type":"string","maxLength":256},"filter":{"enum":["attached","summary"]},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}}),
         &[],
     )
@@ -531,7 +531,7 @@ mod observation_tests {
     fn item() -> storage::lanes::LaneListItem {
         storage::lanes::LaneListItem {
             lane_id:"lane".into(),thread_id:"thread".into(),policy:LanePolicy::Attached,
-            management_revision:0,brief_revision:0,objective_preview:"objective".into(),
+            management_revision:0,brief_revision:0,request_revision:0,objective_preview:"objective".into(),
             workspace:Default::default(),root_run_id:Some("root".into()),generation:1,
             created_at_ns:1,last_activity_at_ns:1,
             latest_report:Some(serde_json::from_value(json!({
