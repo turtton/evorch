@@ -13,7 +13,10 @@
 //! - the thread is not listed, or its family cannot be resolved.
 //!
 //! The ordinary family is authoritative in the file; a close-only reason
-//! also needs a current lane ledger observation.
+//! also needs a current lane ledger observation. Either one only authorizes
+//! the move once its temporary file grace ended at the checker's clock; until
+//! then the scratch is retained and the archive cleanup scan hints it again.
+use crate::archive_grace::ArchiveGrace;
 use runtime::scratch::archive::{
     ArchiveAuthorization, ArchiveAuthorizationChecker, ArchiveService, ScratchArchiveChecker,
 };
@@ -25,8 +28,11 @@ use workspace_state::{SidebarStore, ThreadId};
 /// The checker over the saved shared sidebar at `sidebar` (`None`: no shared
 /// sidebar, every query keeps the scratch).
 #[must_use]
-pub fn sidebar_checker(sidebar: Option<PathBuf>) -> Arc<ScratchArchiveChecker> {
-    let check = checker(sidebar, None);
+pub fn sidebar_checker(
+    sidebar: Option<PathBuf>,
+    grace: ArchiveGrace,
+) -> Arc<ScratchArchiveChecker> {
+    let check = checker(sidebar, None, grace);
     Arc::new(move |thread| Ok(matches!(check(thread)?, ArchiveAuthorization::Ordinary)))
 }
 
@@ -40,6 +46,7 @@ struct CloseCheck {
 fn checker(
     sidebar: Option<PathBuf>,
     close_check: Option<CloseCheck>,
+    grace: ArchiveGrace,
 ) -> Arc<ArchiveAuthorizationChecker> {
     Arc::new(move |thread: &str| {
         let Some(path) = &sidebar else {
@@ -51,6 +58,7 @@ fn checker(
             .read_unlocked()
             .map_err(|error| io::Error::other(format!("shared sidebar unreadable: {error}")))?;
         let id = ThreadId::new(thread);
+        let now_ns = grace.now_ns();
         match document.sidebar.resolve_states().get(&id) {
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -59,7 +67,11 @@ fn checker(
             Some(state) if !state.is_resolved() => Err(io::Error::other(
                 "thread family is unresolved; keeping the scratch",
             )),
-            Some(state) if state.archived => Ok(ArchiveAuthorization::Ordinary),
+            Some(state) if state.archived => Ok(if grace.family_due(state, now_ns) {
+                ArchiveAuthorization::Ordinary
+            } else {
+                ArchiveAuthorization::Retain
+            }),
             Some(_) => {
                 if !document
                     .sidebar
@@ -97,6 +109,8 @@ fn checker(
                     &id,
                     &db,
                     &check.writer,
+                    &grace,
+                    now_ns,
                 )
                 .map(|close| {
                     close.map_or(ArchiveAuthorization::Retain, ArchiveAuthorization::Close)
@@ -109,8 +123,8 @@ fn checker(
 
 /// Connects the host-owned archive worker to the saved shared sidebar. Call once
 /// before archive hints can arrive.
-pub fn install(archive: &ArchiveService, sidebar: Option<PathBuf>) {
-    archive.set_checker(sidebar_checker(sidebar));
+pub fn install(archive: &ArchiveService, sidebar: Option<PathBuf>, grace: ArchiveGrace) {
+    archive.set_checker(sidebar_checker(sidebar, grace));
 }
 
 pub(crate) fn install_close_checker(
@@ -120,6 +134,7 @@ pub(crate) fn install_close_checker(
     ownership_root: PathBuf,
     writer: storage::StorageHandle,
     recovery: Option<Arc<dyn crate::bootstrap::core_startup::CoreStartupDiagnostics>>,
+    grace: ArchiveGrace,
 ) {
     archive.set_authorization_checker(checker(
         Some(sidebar),
@@ -129,5 +144,6 @@ pub(crate) fn install_close_checker(
             writer,
             recovery,
         }),
+        grace,
     ));
 }

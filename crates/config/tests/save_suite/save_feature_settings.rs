@@ -172,8 +172,16 @@ fn a_key_another_layer_overrides_is_not_rewritten_when_it_is_not_edited() {
 
 #[test]
 fn the_retention_key_the_screen_does_not_have_stays_as_the_file_has_it() {
-    let text = "version = 3\n[storage.thread_retention]\nauto_archive_after_days = 7\ntool_body_delete_after_days = 3\n";
+    let text = "version = 3\n[storage.thread_retention]\nauto_archive_after_days = 7\ntool_body_delete_after_days = 3\narchived_temp_file_delete_after_days = 2\n";
     let baseline = effective(text);
+    assert_eq!(
+        baseline
+            .storage
+            .thread_retention
+            .archived_temp_file_delete_after_days,
+        2,
+        "the screen's edit starts from the file's temporary file grace"
+    );
     let edit = FeatureSettingsEdit {
         thread_retention: Some(ThreadRetentionConfig {
             auto_archive_after_days: 0,

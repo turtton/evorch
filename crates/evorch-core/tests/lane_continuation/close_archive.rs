@@ -99,7 +99,17 @@ async fn closed_lane_before_projection() -> (
     i64,
     workbench_protocol::commands::AttachmentRef,
 ) {
-    let mut core = Core::open().await;
+    closed_lane_in(Core::open().await).await
+}
+
+async fn closed_lane_in(
+    mut core: Core,
+) -> (
+    Core,
+    runtime::lanes::LaneOpened,
+    i64,
+    workbench_protocol::commands::AttachmentRef,
+) {
     let lead = core.send("lead", LEAD, ComposerRole::Orchestrator, "coordinate");
     core.phase(&[lead], AgentRunPhase::Waiting).await;
     let rt = core.boot.runtime.clone();
@@ -307,16 +317,23 @@ async fn revised_brief_after_scratch_check_keeps_existing_scratch() {
     revised.objective = "Use the existing scratch evidence".into();
     let writer = core.boot.storage_writer().clone();
     let lane_id = lane.lane_id.clone();
+    let (revised_tx, revised_rx) = std::sync::mpsc::channel();
     core.boot
         .scratch
         .before_next_close_cleanup_for_test(CleanupTarget::Scratch, move || {
             writer
                 .revise_lane_brief(&lane_id, record.brief_revision, revised, now + 1)
                 .unwrap();
+            revised_tx.send(()).unwrap();
         });
     let projected = core.boot.tick_retention_for_test(now).unwrap();
     assert_eq!(projected.scratch_hints, 1, "{projected:?}");
     core.boot.scratch_archive.barrier().recv().unwrap();
+    assert_eq!(
+        revised_rx.try_recv(),
+        Ok(()),
+        "the scratch cleanup reached its final fence: {projected:?}"
+    );
     assert_eq!(
         core.boot
             .storage_writer()
@@ -661,4 +678,76 @@ async fn close_leaves_files_in_use_and_due_lane_cannot_delete_its_active_lead() 
     assert!(!path.exists() && !scratch.exists());
     assert!(db.thread(LEAD).unwrap().is_some());
     core.boot.shutdown().await.unwrap();
+}
+
+// Given: a one-day temporary file grace over an injected clock and a lane closed at a
+// nanosecond time / When: the owner projects the close, ticks one nanosecond short of the
+// grace's end and then at its end / Then: the close archives the lane at once, its scratch and
+// attachments stay through the grace, and the owner's own scan alone collects both at its end
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_lane_keeps_its_files_for_the_grace_then_the_owner_collects_them() {
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let core = Core::open_with_grace(
+        1,
+        Some({
+            let now = now.clone();
+            Arc::new(move || now.load(std::sync::atomic::Ordering::SeqCst))
+        }),
+    )
+    .await;
+    let (core, lane, at_ns, _) = closed_lane_in(core).await;
+    let scratch = core.boot.scratch.thread_dir(&lane.thread_id);
+    std::fs::write(scratch.join("evidence"), "kept for the grace").unwrap();
+    let files = core
+        .boot
+        .runtime
+        .attachment_root()
+        .unwrap()
+        .files(&lane.thread_id)
+        .unwrap()
+        .path()
+        .to_path_buf();
+    let db = storage::Database::open(core.boot.storage_config()).unwrap();
+
+    now.store(at_ns, std::sync::atomic::Ordering::SeqCst);
+    let projected = core.boot.tick_retention_for_test(at_ns).unwrap();
+    assert!(projected.failures.is_empty(), "{projected:?}");
+    assert_eq!(
+        projected.scratch_hints, 1,
+        "the close still hints: {projected:?}"
+    );
+    core.boot.scratch_archive.barrier().recv().unwrap();
+    assert!(db.thread(&lane.thread_id).unwrap().unwrap().archived);
+    assert!(scratch.join("evidence").exists() && files.is_dir());
+
+    let within = at_ns + NANOS_PER_DAY - 1;
+    now.store(within, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..4 {
+        let report = core.boot.tick_retention_for_test(within).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(
+            (report.attachment_calls, report.scratch_hints),
+            (0, 0),
+            "{report:?}"
+        );
+    }
+    assert!(scratch.join("evidence").exists() && files.is_dir());
+
+    let due = at_ns + NANOS_PER_DAY;
+    now.store(due, std::sync::atomic::Ordering::SeqCst);
+    let mut collected = None;
+    for _ in 0..4 {
+        let report = core.boot.tick_retention_for_test(due).unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        if report.scratch_hints == 1 {
+            collected = Some(report);
+            break;
+        }
+    }
+    let report = collected.expect("a tick at the end of the grace hints the scratch");
+    assert_eq!(report.attachment_calls, 1, "{report:?}");
+    core.boot.scratch_archive.barrier().recv().unwrap();
+    assert!(!scratch.exists() && !files.exists());
+    let mut boot = core.boot;
+    boot.shutdown().await.unwrap();
 }

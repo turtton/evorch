@@ -130,23 +130,42 @@ struct Core {
 }
 
 impl Core {
+    /// A core without a temporary file grace: these tests pin the cleanup
+    /// fences and races themselves, which a grace would only postpone.
     async fn open() -> Self {
+        Self::open_with_grace(0, None).await
+    }
+
+    async fn open_with_grace(
+        grace_days: u32,
+        clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    ) -> Self {
         // Owner hosts bind a unix socket below the ownership root, so the path stays short.
         let dir = test_socket_dir::SplitDir::new();
         let root = dir.path().canonicalize().unwrap();
-        let model = Arc::new(Model::default());
-        let boot = BootstrappedHost::open_with_test_seams(
-            BootstrapOptions {
-                config_dir: root.clone(),
-                project_root: root.clone(),
-                ownership_root: dir.sockets().to_path_buf(),
-            },
-            TestSeams {
-                model: model.clone(),
-                sandbox: Arc::new(Unisolated),
-            },
+        std::fs::write(
+            root.join("config.toml"),
+            format!(
+                "[storage.thread_retention]\narchived_temp_file_delete_after_days = {grace_days}\n"
+            ),
         )
-        .await
+        .unwrap();
+        let model = Arc::new(Model::default());
+        let options = BootstrapOptions {
+            config_dir: root.clone(),
+            project_root: root.clone(),
+            ownership_root: dir.sockets().to_path_buf(),
+        };
+        let seams = TestSeams {
+            model: model.clone(),
+            sandbox: Arc::new(Unisolated),
+        };
+        let boot = match clock {
+            Some(clock) => {
+                BootstrappedHost::open_with_archive_clock_for_test(options, seams, clock).await
+            }
+            None => BootstrappedHost::open_with_test_seams(options, seams).await,
+        }
         .unwrap();
         let backend = HostBackend::new(boot.host.clone(), "core-lane-continuation".into());
         let events = boot.runtime.event_bus().subscribe();

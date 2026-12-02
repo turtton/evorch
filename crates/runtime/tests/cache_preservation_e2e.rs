@@ -4947,16 +4947,20 @@ async fn scratch_restore_preserves_wire_prefix(legacy: bool) {
 }
 
 // Given: an interactive thread whose archived scratch is reclaimed while the run waits for input
-// When: the next input resumes it on the same path, then a further input follows
-// Then: the resumed request only appends the one-time removal notice after the new input,
-//       every request keeps the earlier messages, system, tools, settings and affinity
-//       byte for byte, and the next turn reuses the prefix the resumed request sent
+// When: an input arrives while the archive keeps the scratch for its temporary file grace, the
+//       grace ends and the scratch is reclaimed, the next input resumes it on the same path, then
+//       a further input follows
+// Then: no notice is sent while the scratch is kept; the request after the reclaim only appends
+//       the one-time removal notice after the new input, every request keeps the earlier
+//       messages, system, tools, settings and affinity byte for byte, and the next turn reuses
+//       the prefix the resumed request sent
 #[cfg(feature = "idle-test-support")]
 #[tokio::test]
 async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
     let mut harness = harness(
         vec![
             text_response("Initial work"),
+            text_response("Continued within grace"),
             text_response("Continued after reclaim"),
             text_response("Followed up"),
         ],
@@ -5042,10 +5046,16 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
         ),
     )
     .unwrap();
+    // The host checker keeps an archive's scratch for its temporary file grace
+    // and authorizes the move once it ended; this one answers from `due`.
+    let due = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (consulted_tx, mut consulted) = tokio::sync::mpsc::unbounded_channel();
-    archive.set_checker(Arc::new(move |_| {
-        let _ = consulted_tx.send(());
-        Ok(true)
+    archive.set_checker(Arc::new({
+        let due = due.clone();
+        move |_| {
+            let _ = consulted_tx.send(());
+            Ok(due.load(std::sync::atomic::Ordering::SeqCst))
+        }
     }));
     harness.runtime = AgentRuntime::with_sandbox_factory(
         bus.clone(),
@@ -5086,8 +5096,24 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
     let mut events = through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await;
     std::fs::write(dir.join("saved"), "scratch").unwrap();
 
+    // Within the grace the checker keeps the scratch and nothing is detached.
+    archive.hint("thread");
+    consulted.recv().await.unwrap();
+    let barrier = archive.barrier();
+    tokio::task::spawn_blocking(move || barrier.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(dir.join("saved").exists(), "the grace keeps the scratch");
+    harness
+        .runtime
+        .send_message(run, "Within grace".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, run, AgentRunPhase::Waiting).await);
+    assert!(dir.join("saved").exists());
+
     // The archive worker reaches the saved-sidebar checker only after the idle
     // run released its scratch usage, and the same pass renames the directory.
+    due.store(true, std::sync::atomic::Ordering::SeqCst);
     archive.hint("thread");
     consulted.recv().await.unwrap();
     let barrier = archive.barrier();
@@ -5113,7 +5139,7 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
 
     verify_trace(&harness, run, &events, 0);
     let requests = chat_requests(&harness);
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     let removed = format!(
         "{} was removed after this thread was archived",
         dir.display()
@@ -5155,11 +5181,16 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
             .count()
     };
     assert_eq!(count(&requests[0]), 0, "nothing was reclaimed yet");
-    assert_eq!(count(&requests[1]), 1);
-    assert_eq!(count(&requests[2]), 1, "the notice is never repeated");
+    assert_eq!(
+        count(&requests[1]),
+        0,
+        "a scratch kept for the grace sends no notice"
+    );
+    assert_eq!(count(&requests[2]), 1);
+    assert_eq!(count(&requests[3]), 1, "the notice is never repeated");
     // The notice is appended after the new input and is the last message.
-    let first = requests[0]["messages"].as_array().unwrap().len();
-    let resumed = requests[1]["messages"].as_array().unwrap();
+    let first = requests[1]["messages"].as_array().unwrap().len();
+    let resumed = requests[2]["messages"].as_array().unwrap();
     let appended = &resumed[first..];
     assert!(
         appended.last().unwrap()["content"]
@@ -5170,14 +5201,14 @@ async fn archive_reclaim_resume_appends_one_notice_and_preserves_wire_prefix() {
         message["role"] == "user" && message["content"].to_string().contains("After reclaim")
     }));
     // The next turn appends only its own input after the prefix just sent.
-    let followup = requests[2]["messages"].as_array().unwrap();
+    let followup = requests[3]["messages"].as_array().unwrap();
     assert!(followup.len() > resumed.len());
     assert!(
         followup[resumed.len()..]
             .iter()
             .all(|message| !message["content"].to_string().contains(&removed))
     );
-    assert!(last_message_text(&requests[2]).contains("Followup"));
+    assert!(last_message_text(&requests[3]).contains("Followup"));
 }
 
 /// Gives harness runs `harness`'s directory as their project, so its allowed directories reach them.

@@ -84,6 +84,9 @@ pub struct AreaHandles {
     /// Owner validation for operations that still need it during C0.
     /// The workspace area hints this independent worker after an archive save.
     pub scratch_archive: Arc<runtime::scratch::archive::ArchiveService>,
+    /// How long an archive keeps its scratch and attachments: the one grace
+    /// the core start built, shared with every other archive cleanup path.
+    pub archive_grace: crate::archive_grace::ArchiveGrace,
     /// The connections of the clients and the hooks to run when one leaves; an
     /// area that starts work for a client registers one (ADR 0045 §10).
     pub connections: Arc<crate::connections::ConnectionHooks>,

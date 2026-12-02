@@ -92,6 +92,7 @@ fn world() -> World {
             sidebar_path,
             artifacts_dir: None,
             policy: ThreadRetentionPolicy::default(),
+            archive_grace: workbench_host::archive_grace::ArchiveGrace::new(1),
         },
         _dir: dir,
     }

@@ -38,6 +38,13 @@ struct World {
 }
 impl World {
     fn new(base: &Path, model: Arc<dyn AgentModel>) -> Self {
+        Self::with_grace(base, model, crate::archive_grace::ArchiveGrace::immediate())
+    }
+    fn with_grace(
+        base: &Path,
+        model: Arc<dyn AgentModel>,
+        grace: crate::archive_grace::ArchiveGrace,
+    ) -> Self {
         let bus = Arc::new(event_bus::EventBus::new(512));
         let config = storage::StorageConfig {
             db_path: base.join("test.db"),
@@ -74,7 +81,8 @@ impl World {
             let lock = store.lock().unwrap();
             store.write(&lock, &document).unwrap();
         }
-        let area = WorkspaceArea::with_store(store, Some(runtime.clone()), vec![], None, |_| false);
+        let area = WorkspaceArea::with_store(store, Some(runtime.clone()), vec![], None, |_| false)
+            .with_archive_grace(grace.clone());
         let mut projects = StaticProjects::default();
         projects.insert(&ProjectId::new("project").unwrap(), base.to_owned());
         let host = CommandHost::new(
@@ -82,7 +90,7 @@ impl World {
                 .with_event_bus(bus),
         )
         .with_projects(projects)
-        .with_lane_sidebar_path(base.join("sidebar.json"));
+        .with_lane_sidebar_path(base.join("sidebar.json"), grace);
         Self {
             runtime,
             host,
@@ -416,4 +424,117 @@ async fn unarchive_new_attachment_and_withdrawn_reupload_reach_runtime_read() {
         world.runtime.cancel(run).unwrap();
         world.runtime.wait(run).await.unwrap();
     }
+}
+
+const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+/// A one-day grace over the real clock shifted by `offset`: the manual archive
+/// stamps the real time, so offset 0 is within the grace and `DAY_NS` past it.
+fn shifted_grace(offset: &Arc<std::sync::atomic::AtomicI64>) -> crate::archive_grace::ArchiveGrace {
+    let offset = offset.clone();
+    crate::archive_grace::ArchiveGrace::new(1).with_clock(move || {
+        let real = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(real.as_nanos()).unwrap() + offset.load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
+fn attachment_dir(world: &World) -> std::path::PathBuf {
+    world
+        .runtime
+        .attachment_root()
+        .unwrap()
+        .path()
+        .join(sandbox::attachments::AttachmentRoot::thread_name("thread"))
+}
+
+// Given: a one-day grace / When: a family is archived, restored and archived again within it,
+// and a core starts within it / Then: the attachments stay; a start after it removes them
+#[tokio::test(flavor = "multi_thread")]
+async fn family_archive_attachments_stay_for_the_grace_then_go_at_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let live = World::with_grace(temp.path(), Arc::new(Model(tx)), shifted_grace(&offset));
+    let kept = live.upload("before-archive");
+    let dir = attachment_dir(&live);
+    assert!(matches!(live.archive(true), WorkspaceResult::Applied(_)));
+    assert!(
+        dir.exists(),
+        "the archive keeps its attachments for the grace"
+    );
+    assert!(matches!(live.archive(false), WorkspaceResult::Applied(_)));
+    assert!(
+        AttachmentService::new(live.runtime.attachment_root().unwrap())
+            .references(
+                &ProjectId::new("project").unwrap(),
+                &ThreadId::new("thread").unwrap(),
+                std::slice::from_ref(&kept.id)
+            )
+            .is_ok(),
+        "a restore within the grace keeps what the archive kept"
+    );
+    assert!(matches!(live.archive(true), WorkspaceResult::Applied(_)));
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let within = World::with_grace(temp.path(), Arc::new(Model(tx)), shifted_grace(&offset));
+    assert!(
+        dir.exists(),
+        "a start within the grace keeps the attachments"
+    );
+    drop(within);
+
+    offset.store(DAY_NS, std::sync::atomic::Ordering::SeqCst);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let _after = World::with_grace(temp.path(), Arc::new(Model(tx)), shifted_grace(&offset));
+    assert!(!dir.exists(), "a start after the grace removes them");
+}
+
+// Given: a family archived within its grace / When: a core starts with no grace, or the thread
+// is tombstoned / Then: the attachments go at that start, as before the grace existed
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_removes_attachments_at_once_without_grace_or_after_a_tombstone() {
+    for tombstoned in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let live = World::with_grace(temp.path(), Arc::new(Model(tx)), shifted_grace(&offset));
+        live.upload("before-archive");
+        let dir = attachment_dir(&live);
+        assert!(matches!(live.archive(true), WorkspaceResult::Applied(_)));
+        assert!(dir.exists());
+        drop(live);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let _start = if tombstoned {
+            rusqlite::Connection::open(temp.path().join("test.db"))
+                .unwrap()
+                .execute(
+                    "INSERT INTO thread_tombstones(thread_id,family_key,deleted_at_ns) VALUES('thread','thread',0)",
+                    [],
+                )
+                .unwrap();
+            World::with_grace(temp.path(), Arc::new(Model(tx)), shifted_grace(&offset))
+        } else {
+            World::new(temp.path(), Arc::new(Model(tx)))
+        };
+        assert!(!dir.exists(), "tombstoned={tombstoned}");
+    }
+}
+
+// Given: a family archived longer ago than its grace whose attachments are still there
+// When: it is restored / Then: the restore first retries the removal, as before the grace
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_after_the_grace_retries_the_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let live = World::with_grace(temp.path(), Arc::new(Model(tx)), shifted_grace(&offset));
+    live.upload("before-archive");
+    let dir = attachment_dir(&live);
+    assert!(matches!(live.archive(true), WorkspaceResult::Applied(_)));
+    assert!(dir.exists());
+    offset.store(DAY_NS, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(live.archive(false), WorkspaceResult::Applied(_)));
+    assert!(!dir.exists());
 }

@@ -254,6 +254,7 @@
         },
         "thread_retention": {
           "archived_delete_after_days": 7,
+          "archived_temp_file_delete_after_days": 1,
           "auto_archive_after_days": 7,
           "tool_body_delete_after_days": 7
         }
@@ -2235,6 +2236,7 @@
           "$ref": "#/$defs/ThreadRetentionConfig",
           "default": {
             "archived_delete_after_days": 7,
+            "archived_temp_file_delete_after_days": 1,
             "auto_archive_after_days": 7,
             "tool_body_delete_after_days": 7
           }
@@ -2302,6 +2304,13 @@
           "type": "integer",
           "format": "uint32",
           "default": 7,
+          "minimum": 0
+        },
+        "archived_temp_file_delete_after_days": {
+          "description": "アーカイブしてから、そのスレッドの一時ファイル（scratch ディレクトリと添付ファイル）を\n削除するまでの日数（1 日 = 24 時間）。既定 1。0 は猶予なしで、アーカイブ後の最初の\n機会に削除する（他のキーと違い、0 は削除の無効化ではない）。アーカイブ自体と\nスレッドの期限削除・明示的な削除には影響しない。",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
           "minimum": 0
         },
         "auto_archive_after_days": {

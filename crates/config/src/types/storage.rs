@@ -20,6 +20,8 @@ pub const MAX_THREAD_INDEX_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// アーカイブ済みスレッドを削除するまでの日数の既定値。
 pub const DEFAULT_ARCHIVED_DELETE_AFTER_DAYS: u32 = 7;
+/// アーカイブしてから一時ファイル（scratch・添付）を削除するまでの日数の既定値。
+pub const DEFAULT_ARCHIVED_TEMP_FILE_DELETE_AFTER_DAYS: u32 = 1;
 
 /// ストレージ層の利用者設定。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -46,6 +48,11 @@ pub struct ThreadRetentionConfig {
     /// 時刻を持たない古いアーカイブは日数に関係なく直ちに対象になる
     /// （pin・評価サンプル・実行中の family は除外）。
     pub archived_delete_after_days: u32,
+    /// アーカイブしてから、そのスレッドの一時ファイル（scratch ディレクトリと添付ファイル）を
+    /// 削除するまでの日数（1 日 = 24 時間）。既定 1。0 は猶予なしで、アーカイブ後の最初の
+    /// 機会に削除する（他のキーと違い、0 は削除の無効化ではない）。アーカイブ自体と
+    /// スレッドの期限削除・明示的な削除には影響しない。
+    pub archived_temp_file_delete_after_days: u32,
 }
 
 impl Default for ThreadRetentionConfig {
@@ -54,6 +61,7 @@ impl Default for ThreadRetentionConfig {
             auto_archive_after_days: 7,
             tool_body_delete_after_days: 7,
             archived_delete_after_days: DEFAULT_ARCHIVED_DELETE_AFTER_DAYS,
+            archived_temp_file_delete_after_days: DEFAULT_ARCHIVED_TEMP_FILE_DELETE_AFTER_DAYS,
         }
     }
 }
@@ -227,6 +235,52 @@ mod tests {
                 "{text:?} は拒否される"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod archived_temp_file_tests {
+    use super::*;
+
+    // Given: 省略・0・複数日・上限の archived_temp_file_delete_after_days / When: パースする
+    // Then: 既定は 1 日で、指定した値は他の retention キーを変えずにそのまま保たれる
+    #[test]
+    fn archived_temp_file_days_default_to_one_and_are_independent() {
+        assert_eq!(
+            StorageConfig::default()
+                .thread_retention
+                .archived_temp_file_delete_after_days,
+            1
+        );
+        for days in [0, 1, 30, u32::MAX] {
+            let c: StorageConfig = toml::from_str(&format!(
+                "[thread_retention]\narchived_temp_file_delete_after_days={days}"
+            ))
+            .unwrap();
+            assert_eq!(
+                c.thread_retention.archived_temp_file_delete_after_days,
+                days
+            );
+            assert_eq!(c.thread_retention.auto_archive_after_days, 7);
+            assert_eq!(c.thread_retention.archived_delete_after_days, 7);
+            assert_eq!(c.thread_retention.tool_body_delete_after_days, 7);
+        }
+        for value in ["-1", "4294967296", "\"1\"", "1.5"] {
+            assert!(
+                toml::from_str::<StorageConfig>(&format!(
+                    "[thread_retention]\narchived_temp_file_delete_after_days={value}"
+                ))
+                .is_err(),
+                "{value} is rejected"
+            );
+        }
+        assert!(
+            toml::from_str::<StorageConfig>(
+                "[thread_retention]\narchived_temp_files_delete_after_days=1"
+            )
+            .is_err(),
+            "a misspelled key is rejected"
+        );
     }
 }
 

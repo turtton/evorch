@@ -146,11 +146,15 @@ impl Service {
 /// cannot get a fresh generation after an intervening commit.
 /// The final check relies on the core writer fence. Writes that bypass the
 /// writer lease are outside the contract in `docs/storage-maintenance.md`.
+/// A current close still in its temporary file grace at `now_ns` is no cleanup
+/// observation either: the same scan finds it again once the grace ended.
 pub(crate) fn observe_close_cleanup(
     sidebar: &workspace_state::SidebarState,
     id: &ThreadId,
     db: &storage::Database,
     writer: &storage::StorageHandle,
+    grace: &crate::archive_grace::ArchiveGrace,
+    now_ns: i64,
 ) -> Result<Option<storage::CloseCleanupObservation>, storage::StorageError> {
     let Some(path) = sidebar.resolved_lane_path(id) else {
         return Ok(None);
@@ -161,9 +165,30 @@ pub(crate) fn observe_close_cleanup(
     let Some(observed) = writer.observe_close_cleanup() else {
         return Ok(None);
     };
+    Ok(current_close_archive_at(sidebar, id, db)?
+        .filter(|at| grace.close_due(*at, now_ns))
+        .map(|_| observed))
+}
+
+/// The time of the current close archive of `id`: the oldest close reason on
+/// its lane path whose lane, thread, management revision, close ID and time all
+/// match the lane ledger now. `None` when the path cannot be matched or no
+/// matched reason archives it. Reasons that only a stale projection holds are
+/// never counted.
+pub(crate) fn current_close_archive_at(
+    sidebar: &workspace_state::SidebarState,
+    id: &ThreadId,
+    db: &storage::Database,
+) -> Result<Option<i64>, storage::StorageError> {
+    let Some(path) = sidebar.resolved_lane_path(id) else {
+        return Ok(None);
+    };
+    if !path.iter().any(|(_, link)| link.close_archive.is_some()) {
+        return Ok(None);
+    }
     let lanes: Vec<_> = path.iter().map(|(_, link)| link.lane_id.as_str()).collect();
     let current = db.close_path_projection(&lanes, &id.to_string())?;
-    let mut archived = false;
+    let mut oldest: Option<i64> = None;
     for (thread, link) in path {
         let Some(current) = current.iter().find(|record| record.lane_id == link.lane_id) else {
             return Ok(None);
@@ -173,10 +198,12 @@ pub(crate) fn observe_close_cleanup(
         {
             return Ok(None);
         }
-        archived |= link.close_archive.as_ref().is_some_and(|reason| {
-            current.current_close_id.as_ref() == Some(&reason.close_id)
-                && current.archive_at_ns == Some(reason.at_ns)
-        });
+        if let Some(reason) = link.close_archive.as_ref()
+            && current.current_close_id.as_ref() == Some(&reason.close_id)
+            && current.archive_at_ns == Some(reason.at_ns)
+        {
+            oldest = Some(oldest.map_or(reason.at_ns, |at| at.min(reason.at_ns)));
+        }
     }
-    Ok(archived.then_some(observed))
+    Ok(oldest)
 }

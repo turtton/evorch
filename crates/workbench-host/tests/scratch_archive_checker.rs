@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use workbench_host::archive_grace::ArchiveGrace;
 use workbench_host::scratch_archive::{install, sidebar_checker};
 use workspace_state::{ProjectId, SidebarDocument, SidebarStore, ThreadId, ThreadRecord};
 
@@ -132,7 +133,11 @@ impl World {
 fn a_saved_archived_thread_is_collected() {
     let w = world();
     w.save(vec![record("t", None)], &["t"]);
-    install(&w.archive, Some(w.sidebar.clone()));
+    install(
+        &w.archive,
+        Some(w.sidebar.clone()),
+        ArchiveGrace::immediate(),
+    );
     let dir = w.scratch("t");
     w.hint_and_wait("t");
     assert!(!dir.exists());
@@ -142,7 +147,11 @@ fn a_saved_archived_thread_is_collected() {
 fn a_saved_unarchived_thread_keeps_its_scratch_and_the_hint_is_dropped() {
     let w = world();
     w.save(vec![record("t", None)], &[]);
-    install(&w.archive, Some(w.sidebar.clone()));
+    install(
+        &w.archive,
+        Some(w.sidebar.clone()),
+        ArchiveGrace::immediate(),
+    );
     let dir = w.scratch("t");
     w.hint_and_wait("t");
     assert!(dir.join("keep").exists());
@@ -156,7 +165,11 @@ fn a_saved_unarchived_thread_keeps_its_scratch_and_the_hint_is_dropped() {
 fn collection_does_not_wait_for_the_sidebar_save_lock() {
     let w = world();
     w.save(vec![record("t", None)], &["t"]);
-    install(&w.archive, Some(w.sidebar.clone()));
+    install(
+        &w.archive,
+        Some(w.sidebar.clone()),
+        ArchiveGrace::immediate(),
+    );
     let dir = w.scratch("t");
     let store = SidebarStore::new(w.sidebar.clone());
     let _held = store.lock().unwrap();
@@ -171,13 +184,17 @@ fn collection_does_not_wait_for_the_sidebar_save_lock() {
 fn anything_the_checker_cannot_establish_keeps_the_scratch() {
     // No shared sidebar at all.
     let w = world();
-    install(&w.archive, None);
+    install(&w.archive, None, ArchiveGrace::immediate());
     let dir = w.scratch("t");
     w.hint_and_wait("t");
     assert!(dir.join("keep").exists());
 
     // The file is not there, so the thread is unknown.
-    install(&w.archive, Some(w.sidebar.clone()));
+    install(
+        &w.archive,
+        Some(w.sidebar.clone()),
+        ArchiveGrace::immediate(),
+    );
     w.hint_and_wait("t");
     assert!(dir.join("keep").exists());
 
@@ -213,7 +230,7 @@ fn the_checker_answers_from_the_resolved_family_state() {
         ],
         &["root", "fork"],
     );
-    let check = sidebar_checker(Some(w.sidebar.clone()));
+    let check = sidebar_checker(Some(w.sidebar.clone()), ArchiveGrace::immediate());
     assert!(check("root").unwrap());
     assert!(check("fork").unwrap());
     assert!(!check("lone").unwrap());
@@ -221,7 +238,7 @@ fn the_checker_answers_from_the_resolved_family_state() {
         check("missing").unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
-    assert!(sidebar_checker(None)("root").is_err());
+    assert!(sidebar_checker(None, ArchiveGrace::immediate())("root").is_err());
 }
 
 #[test]
@@ -230,7 +247,11 @@ fn collection_never_touches_attachments() {
     use std::io::Write;
     let w = world();
     w.save(vec![record("t", None)], &["t"]);
-    install(&w.archive, Some(w.sidebar.clone()));
+    install(
+        &w.archive,
+        Some(w.sidebar.clone()),
+        ArchiveGrace::immediate(),
+    );
     let dir = w.scratch("t");
     let canonical = Path::new(w.sockets.path()).canonicalize().unwrap();
     let root = AttachmentRoot::for_scope_in(w.sockets.path(), &canonical);
@@ -252,4 +273,58 @@ fn collection_never_touches_attachments() {
     // Test cleanup of the attachment root belongs to the test.
     let _lock = root.lock_thread("t").unwrap();
     root.remove_thread("t").unwrap();
+}
+
+const DAY: i64 = 86_400 * 1_000_000_000;
+
+/// A one-day grace over the clock in `now` (Unix nanoseconds).
+fn grace_at(now: &Arc<std::sync::atomic::AtomicI64>) -> ArchiveGrace {
+    let now = now.clone();
+    ArchiveGrace::new(1).with_clock(move || now.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+// Given: a family archived at second 1 and a one-day grace / When: its scratch is hinted
+// within the grace and again at its end / Then: the first pass keeps it (and drops the hint),
+// the pass at the end collects it
+#[test]
+fn a_family_archive_keeps_its_scratch_until_its_grace_ended() {
+    let w = world();
+    w.save(vec![record("t", None)], &["t"]);
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000_000_000 + DAY - 1));
+    install(&w.archive, Some(w.sidebar.clone()), grace_at(&now));
+    let dir = w.scratch("t");
+    w.hint_and_wait("t");
+    assert!(dir.join("keep").exists(), "within the grace");
+    now.store(1_000_000_000 + DAY, std::sync::atomic::Ordering::SeqCst);
+    w.hint_and_wait("t");
+    assert!(!dir.exists(), "at the end of the grace");
+}
+
+// Given: archived families with and without a time, and a one-day grace
+// When: the checker is asked right at the archive time / Then: only the archive without a time
+// is due; no grace answers every archive at once
+#[test]
+fn an_archive_saved_without_a_time_is_due_at_once() {
+    let w = world();
+    w.save(
+        vec![record("timed", None), record("legacy", None)],
+        &["timed", "legacy"],
+    );
+    let store = SidebarStore::new(w.sidebar.clone());
+    {
+        let lock = store.lock().unwrap();
+        let mut document = store.read(&lock).unwrap();
+        for family in &mut document.sidebar.families {
+            if family.key == ThreadId::new("legacy") {
+                family.archived_at = None;
+            }
+        }
+        store.write(&lock, &document).unwrap();
+    }
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000_000_000));
+    let check = sidebar_checker(Some(w.sidebar.clone()), grace_at(&now));
+    assert!(!check("timed").unwrap());
+    assert!(check("legacy").unwrap());
+    let immediate = sidebar_checker(Some(w.sidebar.clone()), ArchiveGrace::immediate());
+    assert!(immediate("timed").unwrap() && immediate("legacy").unwrap());
 }

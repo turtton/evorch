@@ -161,3 +161,35 @@ fn project_layer_cannot_change_the_storage_budget() {
         ThreadIndexConfig::default()
     );
 }
+
+#[test]
+fn archived_temp_file_grace_is_accepted_by_strict_and_kept_by_tolerant_load() {
+    for (text, days) in [
+        ("[metrics]\nenabled = true\n", 1),
+        (
+            "[storage.thread_retention]\narchived_temp_file_delete_after_days = 0\n",
+            0,
+        ),
+        (
+            "[storage.thread_retention]\narchived_temp_file_delete_after_days = 3\n",
+            3,
+        ),
+    ] {
+        // Given: 一時ファイルの猶予を省略・0・3 日にした user 設定
+        let root = tempfile::tempdir().unwrap();
+        let opts = user_options(root.path(), Some(text));
+
+        // When / Then: strict 起動でも受理され、通常の読み込みでも未知キーとして捨てられない
+        for load in [Config::load, Config::load_strict] {
+            assert_eq!(
+                load(&opts)
+                    .unwrap()
+                    .storage
+                    .thread_retention
+                    .archived_temp_file_delete_after_days,
+                days,
+                "{text:?}"
+            );
+        }
+    }
+}

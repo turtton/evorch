@@ -17,6 +17,7 @@
 use renderer_ipc as _;
 
 pub mod admin;
+pub mod archive_grace;
 pub mod areas;
 pub mod attachments;
 pub mod bootstrap;

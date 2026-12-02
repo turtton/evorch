@@ -202,6 +202,7 @@ impl Service {
         &self,
         state: &mut AutoArchiveCoordinator,
         db: &storage::Database,
+        now_ns: i64,
         report: &mut RetentionReport,
     ) -> Result<(), String> {
         let runtime = self.runtime.as_ref().ok_or("runtime unavailable")?;
@@ -246,11 +247,18 @@ impl Service {
         };
         let lock = self.store.lock().map_err(|_| "SidebarBusy")?;
         let current = self.store.read(&lock).map_err(|_| "sidebar read failed")?;
-        let manual = current
+        let family = current
             .sidebar
             .resolve_states()
             .get(&ThreadId::new(&id))
-            .is_some_and(|s| s.archived);
+            .cloned();
+        let manual = family.as_ref().is_some_and(|s| s.archived);
+        // The family decides while it is archived; an older close never cuts
+        // its grace short. The cursor already moved on, so a member within its
+        // grace is simply looked at again on a later round.
+        let manual_due = family
+            .as_ref()
+            .is_some_and(|s| self.grace.family_due(s, now_ns));
         let close = if !manual
             && !state.recovery_pending()
             && let Some(writer) = &self.mirror
@@ -260,13 +268,18 @@ impl Service {
                 &ThreadId::new(&id),
                 db,
                 writer,
+                &self.grace,
+                now_ns,
             )
             .map_err(|e| e.to_string())?
         } else {
             None
         };
         drop(lock);
-        if manual || close.is_some() {
+        if manual && !manual_due {
+            report.hold("ArchiveGracePending");
+        }
+        if manual_due || close.is_some() {
             if let Some(hint) = &self.scratch_hint {
                 hint(&id);
                 report.scratch_hints = 1;
@@ -334,6 +347,7 @@ impl WorkspaceArea {
         &self,
         state: &mut AutoArchiveCoordinator,
         db: &storage::Database,
+        now_ns: i64,
         report: &mut RetentionReport,
         cleanup_bound: bool,
     ) {
@@ -344,7 +358,7 @@ impl WorkspaceArea {
             report.hold("BindingMismatch");
             return;
         }
-        if let Err(error) = service.automatic_cleanup(state, db, report) {
+        if let Err(error) = service.automatic_cleanup(state, db, now_ns, report) {
             match error.as_str() {
                 "SidebarBusy" => report.hold("SidebarBusy"),
                 "AttachmentCleanupPending" => report.hold("AttachmentCleanupPending"),
