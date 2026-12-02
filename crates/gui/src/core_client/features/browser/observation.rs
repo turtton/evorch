@@ -426,7 +426,17 @@ impl ObservationFeature {
     /// `scope` is no longer valid, whichever state its watch is in.
     fn revoke_scope(&mut self, scope: &ObservationScope) {
         self.drop_scope(scope);
+        self.unlist(scope);
         self.suspect();
+    }
+
+    /// The core said `scope` is revoked: the list read earlier no longer offers that page, so
+    /// the panes stop offering it before the next list. A page that only stopped being watched
+    /// stays listed, and a new page of the run comes with the next list.
+    fn unlist(&mut self, scope: &ObservationScope) {
+        if let Runs::Loaded(scopes) = &mut self.runs {
+            scopes.retain(|listed| listed != scope);
+        }
     }
 
     fn push_stopped(&mut self, stopped: Stopped) {
@@ -485,6 +495,7 @@ impl ObservationFeature {
             self.release_stage(&live.stage);
         }
         self.stopped.retain(|s| s.scope != scope);
+        self.unlist(&scope);
         self.hold_for(&scope, NOTE_REVOKED.to_owned());
     }
 

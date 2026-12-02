@@ -315,3 +315,32 @@ fn a_page_with_no_tab_is_not_available() {
         .clear();
     assert_eq!(availability(&rig, "run-a"), Availability::Unavailable);
 }
+
+// Given: a page watched from a pane, then the core revokes it (the last browser tab closed)
+// When: its pane asks whether the page can be shown, before the next list of runs
+// Then: it cannot; a watch that only ended leaves it available; a new page of the run is
+//       offered again with the next list
+#[test]
+fn a_revoked_page_is_not_offered_before_the_next_list_and_a_new_one_is() {
+    let mut rig = Rig::without_tab(&["run-a"]);
+    panes(&mut rig, &["run-a"]);
+    choose(&mut rig, "run-a");
+    first_frame(&mut rig, 1);
+
+    panes(&mut rig, &[]);
+    assert_eq!(
+        availability(&rig, "run-a"),
+        Availability::Available,
+        "only the watch ended"
+    );
+    panes(&mut rig, &["run-a"]);
+
+    rig.core.revoked.push(scope("run-a"));
+    rig.event(ObservationState::Revoked);
+    assert_eq!(availability(&rig, "run-a"), Availability::Unavailable);
+    assert_eq!(rig.core.lists(), 1, "no list was read to find out");
+
+    rig.core.scopes = vec![scope_gen("run-a", 2)];
+    rig.advance(RELIST_PERIOD);
+    assert_eq!(availability(&rig, "run-a"), Availability::Available);
+}

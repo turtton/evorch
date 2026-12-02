@@ -52,6 +52,8 @@ struct Browser {
     asked: Vec<FeatureRequest>,
     subscriptions: HashMap<ObservationId, ObservationScope>,
     serial: u64,
+    /// The runs whose page the core answers as revoked when it is read.
+    revoked: Vec<String>,
 }
 
 impl Browser {
@@ -89,6 +91,11 @@ impl Browser {
                     token: Some(oid(900 + self.serial)),
                     state: ObservationState::Starting,
                 })
+            }
+            FeatureRequest::Query(Query::Browser(BrowserQuery::GetAgentObservation { scope }))
+                if self.revoked.iter().any(|run| run == scope.run.as_str()) =>
+            {
+                observation(ObservationReply::State(ObservationState::Revoked))
             }
             FeatureRequest::Query(Query::Browser(BrowserQuery::GetAgentObservation { scope })) => {
                 observation(ObservationReply::Snapshot(Box::new(ObservationSnapshot {
@@ -289,7 +296,7 @@ fn browser_and_shell_are_enabled_only_where_the_run_has_a_page_or_a_job() {
 //       is not watched in its place
 #[test]
 fn one_browser_is_watched_and_the_others_offer_to_take_over() {
-    let mut screen = open(vec2(1440.0, 900.0), &RUNNING);
+    let mut screen = open(vec2(1440.0, 1800.0), &RUNNING);
     let mut core = Browser::listing(&["run-1-a", "run-1-b"]);
     screen.serve_browser(&mut core, &RUNNING);
 
@@ -499,4 +506,119 @@ fn a_mode_whose_jobs_are_gone_gives_way_to_the_transcript() {
 /// browser feature reach [`Screen::serve_browser`].
 fn open(size: egui::Vec2, kids: &[(&str, &str)]) -> Screen {
     bare_window(size, 256, kids)
+}
+
+// Given: a page watched in the first pane, which the core then answers as revoked
+// When: the watch reads its snapshot
+// Then: the pane goes back to its transcript and Browser is disabled, with no new list of
+//       runs read to find that out
+#[test]
+fn a_revoked_page_sends_its_pane_back_to_the_transcript_before_the_next_list() {
+    let mut screen = open(vec2(1440.0, 900.0), &RUNNING);
+    let mut core = Browser::listing(&["run-1-a"]);
+    screen.serve_browser(&mut core, &RUNNING);
+    core.revoked.push("run-1-a".to_owned());
+    screen.press_pane(&screen.show_mode("Browser", "run-1-a"));
+    screen.serve_browser(&mut core, &RUNNING);
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label(&transcript("run-1-a"));
+    assert!(!screen.pane_enabled(&screen.show_mode("Browser", "run-1-a")));
+    assert_eq!(core.listed(), 1);
+}
+
+// Given: a page watched in the first of three panes in the 1024×768 dock
+// When: the column is scrolled until only the foot of that pane is in view
+// Then: the pane's body is not drawn and the watch is released, though part of the pane is
+//       still in view
+#[test]
+fn a_pane_whose_body_is_out_of_view_does_not_hold_the_watch_though_its_foot_is_in_view() {
+    let mut screen = open(vec2(1024.0, 768.0), &RUNNING);
+    let mut core = Browser::listing(&["run-1-a"]);
+    screen.serve_browser(&mut core, &RUNNING);
+    screen.press_pane(&screen.show_mode("Browser", "run-1-a"));
+    screen.serve_browser(&mut core, &RUNNING);
+    assert_eq!(core.unsubscribed(), 0);
+
+    let page = format!("Browser page of {}", name_of("run-1-a"));
+    let foot = format!("Last lines of {}", name_of("run-1-a"));
+    let tab = screen.rect(TAB);
+    let at = screen.rect(&page).center();
+    screen.harness.hover_at(at);
+    let mut foot_only = false;
+    for _ in 0..400 {
+        screen.harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        });
+        screen.harness.run_steps(2);
+        if screen.harness.query_by_label(&page).is_none()
+            && screen
+                .harness
+                .query_by_label(&foot)
+                .is_some_and(|foot| foot.rect().intersects(tab))
+        {
+            foot_only = true;
+            break;
+        }
+    }
+    assert!(foot_only, "a scroll position with only the foot in view");
+    screen.serve_browser(&mut core, &RUNNING);
+    assert_eq!(
+        core.unsubscribed(),
+        1,
+        "the page is not in view, so not watched"
+    );
+}
+
+// Given: a Subagents tab wider than the narrow range (a pane over 760 points), with a page, a
+//        job and a reply of three lines for the first pane
+// When: the heading's buttons choose Shell, Browser and Transcript in turn
+// Then: each choice shows its body, the last two lines stay under Shell and Browser, and the
+//       three buttons are in order inside the tab
+#[test]
+fn a_wide_pane_switches_its_view_and_keeps_the_last_two_lines() {
+    let mut screen = open(vec2(3300.0, 1200.0), &RUNNING);
+    say(&screen, "run-1-a", "one\ntwo\nthree");
+    add_job(&screen, &job("run-1-a", "job-a1", "job-1", 1));
+    give_output(&screen, &job("run-1-a", "job-a1", "job-1", 1), "built fine");
+    let mut core = Browser::listing(&["run-1-a"]);
+    screen.serve_browser(&mut core, &RUNNING);
+    let tab = screen.rect(TAB);
+    assert!(tab.width() > 760.0, "the pane is {} wide", tab.width());
+
+    let rects: Vec<Rect> = ["Transcript", "Browser", "Shell"]
+        .iter()
+        .map(|mode| screen.rect(&screen.show_mode(mode, "run-1-a")))
+        .collect();
+    assert!(rects.iter().all(|rect| tab.contains_rect(rect.shrink(0.5))));
+    assert!(rects[0].right() <= rects[1].left() + 1.0 && rects[1].right() <= rects[2].left() + 1.0);
+    assert_eq!(rects[0].top(), rects[2].top(), "one row at this width");
+
+    let foot = format!("Last lines of {}", name_of("run-1-a"));
+    for (mode, body, shown) in [
+        (
+            "Shell",
+            format!("Shell jobs of {}", name_of("run-1-a")),
+            "built fine",
+        ),
+        (
+            "Browser",
+            format!("Browser page of {}", name_of("run-1-a")),
+            "Waiting for a frame…",
+        ),
+    ] {
+        screen.press_pane(&screen.show_mode(mode, "run-1-a"));
+        screen.serve_browser(&mut core, &RUNNING);
+        screen.harness.get_by_label(shown);
+        let (foot, body) = (screen.rect(&foot), screen.rect(&body));
+        assert!(body.bottom() <= foot.top() + 1.0, "{mode}");
+        assert!(foot.contains_rect(screen.rect("two")), "{mode}");
+        assert!(foot.contains_rect(screen.rect("three")), "{mode}");
+        assert!(screen.harness.query_by_label("one").is_none(), "{mode}");
+    }
+    screen.press_pane(&screen.show_mode("Transcript", "run-1-a"));
+    screen.serve_browser(&mut core, &RUNNING);
+    screen.harness.get_by_label(&transcript("run-1-a"));
 }

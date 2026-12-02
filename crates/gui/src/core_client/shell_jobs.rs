@@ -517,5 +517,8 @@ impl ShellJobsPanel {
 }
 
 #[cfg(test)]
+#[path = "shell_jobs_run_tests.rs"]
+mod run_tests;
+#[cfg(test)]
 #[path = "shell_jobs_tests.rs"]
 mod tests;

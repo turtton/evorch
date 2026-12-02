@@ -195,8 +195,9 @@ including the ones runs build for their own sandbox, shares one agent browser.
   that run's page; a pane scrolled out of view, switched back to its
   transcript, or a minimized window lets it go, and no other pane takes it
   over. The list of runs is read while the Subagents tab shows panes and again
-  every 30 seconds, so a page that opens later enables the button within
-  30 seconds at the latest.
+  every 30 seconds, so a page that opens later enables the button at the
+  next read (about 30 seconds in the normal case; the period waits while a read
+  is out and stops after a failed one until Retry list).
 
 The latest actions (every browser tool call, with failures), refused requests
 and closed dialogs are laid over the frame. Typed text is

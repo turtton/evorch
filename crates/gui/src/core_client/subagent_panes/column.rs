@@ -348,6 +348,11 @@ fn browser(
         });
         return;
     };
+    // A page whose body is out of the column's view is neither drawn nor watched, even when
+    // the foot of its pane is in view.
+    if !ui.clip_rect().intersects(rect) {
+        return;
+    }
     column.outcome.watching.push(run.clone());
     let page = Page {
         name,
