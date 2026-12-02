@@ -186,11 +186,11 @@ pub(super) fn render_items(
         .collect::<Vec<_>>()
         .join("\n");
     let rel_path = tools::escape_control_markers(&deepest.source.rel_path);
-    let heading = format!("## rules: {rel_path}\n");
+    let heading_line = format!("{}\n", heading(deepest.source.scope, &rel_path));
     let prefix = if omitted_text.is_empty() {
-        format!("{header}\n{heading}")
+        format!("{header}\n{heading_line}")
     } else {
-        format!("{header}\n{omitted_text}\n\n{heading}")
+        format!("{header}\n{omitted_text}\n\n{heading_line}")
     };
     let suffix = format!("\n[rules truncated: {rel_path}]");
     let available = budget.saturating_sub(prefix.len().saturating_add(suffix.len()));
@@ -198,7 +198,7 @@ pub(super) fn render_items(
     sections.push(RenderedRule {
         canonical_path: deepest.source.canonical_path.clone(),
         coverage: RenderCoverage::Truncated,
-        text: format!("{heading}{}{suffix}", &deepest.body[..end]),
+        text: format!("{heading_line}{}{suffix}", &deepest.body[..end]),
     });
     RenderedRules {
         header: Some(header.to_owned()),
@@ -223,7 +223,9 @@ fn assemble(header: &str, omitted: &[RenderItem], kept: &[RenderItem]) -> String
 fn section(item: &RenderItem) -> String {
     let rel_path = tools::escape_control_markers(&item.rule().source.rel_path);
     match item {
-        RenderItem::Rule(rule) => format!("## rules: {rel_path}\n{}", rule.body),
+        RenderItem::Rule(rule) => {
+            format!("{}\n{}", heading(rule.source.scope, &rel_path), rule.body)
+        }
         RenderItem::Reference {
             rule,
             target_rel_path,
@@ -231,14 +233,21 @@ fn section(item: &RenderItem) -> String {
             // The target may come from the run's restored evidence rather than this
             // message, so it is escaped here like every other path in the text.
             let target = tools::escape_control_markers(target_rel_path);
-            let scope = match rule.source.scope {
-                RuleScope::Project => "project",
-                RuleScope::User => "user",
-            };
             format!(
-                "## rules: {rel_path}\n[identical to the {scope} section \"## rules: {target}\" in this conversation; apply it to this location too]"
+                "{}\n[identical to the section \"{}\" in this conversation; apply it to this location too]",
+                heading(rule.source.scope, &rel_path),
+                heading(rule.source.scope, &target),
             )
         }
+    }
+}
+/// The heading shared by a rule's section and the pointers to it. User-level rules
+/// are marked, so a user and a project file of the same name stay distinguishable
+/// in the text the model reads.
+fn heading(scope: RuleScope, escaped_rel_path: &str) -> String {
+    match scope {
+        RuleScope::Project => format!("## rules: {escaped_rel_path}"),
+        RuleScope::User => format!("## rules (user): {escaped_rel_path}"),
     }
 }
 fn omitted_marker(rule: &ResolvedRule) -> String {

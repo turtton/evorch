@@ -397,7 +397,7 @@ async fn live_and_saved_compaction_clear_all_rule_evidence_then_reinject_once_on
 
 #[tokio::test]
 async fn a_worktree_copy_of_the_root_rule_is_pointed_to_not_repeated_on_all_three_wires() {
-    const POINTER: &str = "identical to the project section";
+    const POINTER: &str = "identical to the section";
     const WORKTREE_B: &str = "PROJECT-RULE-CACHE-WORKTREE-B";
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         let (mut h, root_dir, _project_db) = make(wire, |root| {

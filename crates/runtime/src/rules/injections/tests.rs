@@ -248,7 +248,7 @@ fn section<'a>(text: &'a str, heading: &str) -> &'a str {
 }
 
 fn pointer(target: &str) -> String {
-    format!("[identical to the project section \"## rules: {target}\" in this conversation;")
+    format!("[identical to the section \"## rules: {target}\" in this conversation;")
 }
 
 #[test]
@@ -444,4 +444,65 @@ fn a_worktree_copy_of_the_root_rule_is_not_sent_again_through_real_discovery() {
     let prepared = prepare_after_successful_tools(&session, &targets, &state).unwrap();
     assert!(prepared.text.ends_with("worktree only"));
     assert!(!prepared.text.contains("identical"));
+}
+
+#[test]
+fn user_and_project_files_of_one_name_have_distinct_headings_and_pointers() {
+    let user = |canonical: &str, rel: &str, body: &str| {
+        let mut rule = at(canonical, rel, body);
+        rule.source.scope = RuleScope::User;
+        rule
+    };
+    let mut state = ProjectRuleInjections::default();
+    let text = inject(
+        &mut state,
+        vec![
+            user("/u/AGENTS.md", "AGENTS.md", "user policy"),
+            at("/r/AGENTS.md", "AGENTS.md", "project policy"),
+        ],
+        10000,
+    )
+    .unwrap();
+    assert!(text.contains("## rules (user): AGENTS.md\nuser policy"));
+    assert!(text.contains("## rules: AGENTS.md\nproject policy"));
+    let text = inject(
+        &mut state,
+        vec![
+            user("/u/w/AGENTS.md", "w/AGENTS.md", "user policy"),
+            at("/r/w/AGENTS.md", "w/AGENTS.md", "project policy"),
+        ],
+        10000,
+    )
+    .unwrap();
+    assert!(text.contains(
+        "## rules (user): w/AGENTS.md\n[identical to the section \"## rules (user): AGENTS.md\""
+    ));
+    assert!(
+        text.contains("## rules: w/AGENTS.md\n[identical to the section \"## rules: AGENTS.md\"")
+    );
+    assert!(!text.contains("user policy") && !text.contains("project policy"));
+}
+
+#[test]
+fn a_path_changing_back_to_a_body_another_path_holds_gets_the_body_not_a_pointer() {
+    let mut state = ProjectRuleInjections::default();
+    let root = at("/r/AGENTS.md", "AGENTS.md", "body A");
+    let worktree = |body| at("/r/w/AGENTS.md", "w/AGENTS.md", body);
+    inject(&mut state, vec![root.clone()], 10000).unwrap();
+    let text = inject(&mut state, vec![root.clone(), worktree("body A")], 10000).unwrap();
+    assert!(text.contains("identical"));
+    for body in ["body B", "body A"] {
+        let text = inject(&mut state, vec![root.clone(), worktree(body)], 10000).unwrap();
+        assert_eq!(
+            section(&text, "w/AGENTS.md"),
+            format!("## rules: w/AGENTS.md\n{body}")
+        );
+        assert!(!text.contains("identical"));
+        assert_eq!(state.0["/r/w/AGENTS.md"].coverage, Coverage::Full);
+    }
+    assert_eq!(state.0["/r/AGENTS.md"].coverage, Coverage::Full);
+    assert_eq!(
+        inject(&mut state, vec![root, worktree("body A")], 10000),
+        None
+    );
 }

@@ -106,9 +106,22 @@ pub(super) fn prepare(
         })
     };
     let pending: Vec<_> = rules.into_iter().filter(|r| !said(r)).collect();
-    let in_history: Vec<Option<(String, String)>> = pending
+    // A path whose recorded body differs is a new version of that path: it is told
+    // in full like any changed rule, even when another path holds the same body.
+    let versioned: Vec<bool> = pending
         .iter()
         .map(|rule| {
+            own(&rule.source.canonical_path)
+                .is_some_and(|i| i.fingerprint != fingerprints[&rule.source.canonical_path])
+        })
+        .collect();
+    let in_history: Vec<Option<(String, String)>> = pending
+        .iter()
+        .zip(&versioned)
+        .map(|(rule, &versioned)| {
+            if versioned {
+                return None;
+            }
             let fingerprint = &fingerprints[&rule.source.canonical_path];
             injected
                 .0
@@ -125,7 +138,7 @@ pub(super) fn prepare(
             if let Some((path, heading)) = &in_history[i] {
                 return Plan::History(path.clone(), heading.clone());
             }
-            if !groupable(i) {
+            if versioned[i] || !groupable(i) {
                 return Plan::Body;
             }
             let key = |j: usize| {
