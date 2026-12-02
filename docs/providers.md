@@ -505,6 +505,12 @@ fallback. Adding appends the first defined route the chain does not use yet. Age
 of chat models, and the Image generator only routes of image generation models
 (see [Model kinds and the image generator](#model-kinds-and-the-image-generator)).
 
+In the Routing tab, each candidate row offers Speed and Daybreak controls when
+they are available for that profile and model. The chat model picker first
+selects a provider and model, then its **Options** step offers that model's
+available reasoning effort, Speed and Daybreak choices; **Apply** accepts the
+selections together.
+
 ### Output limits
 
 For Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses, each
