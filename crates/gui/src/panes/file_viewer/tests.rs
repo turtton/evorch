@@ -94,6 +94,7 @@ fn loads_text_png_and_jpeg_and_rejects_oversized_or_binary_files() {
 
 #[test]
 fn source_preview_highlights_keywords_and_markdown_renders_local_images() {
+    use egui::load::ImageLoader as _;
     use egui_kittest::{Harness, kittest::Queryable};
     let dir = tempfile::tempdir().unwrap();
     let markdown = dir.path().join("readme.md");
@@ -105,14 +106,30 @@ fn source_preview_highlights_keywords_and_markdown_renders_local_images() {
     image::RgbImage::new(4, 3)
         .save(dir.path().join("picture.png"))
         .unwrap();
-    let mut harness = Harness::new_ui(move |ui| file_viewer_pane(ui, &markdown, None));
-    for _ in 0..100 {
-        harness.run_steps(1);
-        if image_shapes(&harness) >= 2 {
-            break;
+    let loader = Arc::new(LocalImageLoader::default());
+    let (installed, viewed) = (loader.clone(), markdown.clone());
+    let mut harness = Harness::new_ui(move |ui| {
+        // Installed before the pane runs, so the markdown renderer finds this
+        // loader registered and the test can wait on the loads it starts.
+        if !ui.ctx().is_loader_installed(installed.id()) {
+            ui.ctx().add_image_loader(installed.clone());
         }
-        std::thread::sleep(Duration::from_millis(5));
+        file_viewer_pane(ui, &viewed, None);
+    });
+    wait_for_file_for_tests(&harness.ctx, &markdown);
+    harness.step();
+    let images: Vec<_> = loader
+        .cache
+        .lock()
+        .unwrap()
+        .values()
+        .map(|file| file.slot.clone())
+        .collect();
+    assert!(!images.is_empty(), "the markdown requested its images");
+    for slot in &images {
+        wait_for_slot(slot);
     }
+    harness.run();
     assert!(harness.query_by_label("Preview heading").is_some());
     assert!(
         image_shapes(&harness) >= 2,
@@ -144,18 +161,7 @@ fn image_shapes(harness: &egui_kittest::Harness<'_, ()>) -> usize {
 
 /// Blocks on the loader's completion signal instead of polling frames.
 fn wait_loaded(cache: &FileCache) {
-    let mut loaded = cache
-        .slot
-        .loaded
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    while loaded.is_none() {
-        loaded = cache
-            .slot
-            .ready
-            .wait(loaded)
-            .unwrap_or_else(|error| error.into_inner());
-    }
+    wait_for_slot(&cache.slot);
 }
 
 fn pending_reload(harness: &egui_kittest::Harness<'_, ()>, path: &Path) -> Option<FileCache> {
@@ -234,6 +240,8 @@ fn header_copies_repo_relative_path_and_offers_absolute_path_on_right_click() {
     let absolute = path.display().to_string();
     let (viewed, project) = (path.clone(), root.clone());
     let mut harness = Harness::new_ui(move |ui| file_viewer_pane(ui, &viewed, Some(&project)));
+    // `run` below cannot settle while the pane still shows its loading state.
+    wait_for_file_for_tests(&harness.ctx, &path);
     harness.run_steps(2);
     let copied = |harness: &Harness<'_>| {
         harness

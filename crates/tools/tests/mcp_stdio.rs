@@ -729,6 +729,10 @@ async fn frame_limit_is_inclusive_and_unknown_flood_is_bounded() {
     let req = request(2, "tools/list");
     let mut steps = vec![sent(&req)];
     steps.extend((0..=MAX_FRAMES_PER_EXCHANGE).map(|_| received(999)));
+    // The peer stays alive until the transport closes its stdin, which happens
+    // only after the supervisor has taken the reader's verdict. Exiting right
+    // after the flood would race the process exit against the frame count.
+    steps.push(json!({"event":"stdin_closed"}));
     steps.push(json!({"event":"close"}));
     let mut h = Harness::new(&steps);
     let transport = h.connect_clock(true).await;
