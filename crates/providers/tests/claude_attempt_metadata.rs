@@ -32,6 +32,7 @@ fn input() -> ChatRequest {
             is_subagent: false,
             parent_subagent_id: Some("parent %\r\n😀".into()),
         }),
+        cache_observation: None,
     });
     request
 }

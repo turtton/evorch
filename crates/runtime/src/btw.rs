@@ -221,6 +221,7 @@ impl BtwSnapshot {
             turn: Some(RequestTurnContext::unattributed(is_subagent)),
             run_id: self.source_run_id.clone(),
             purpose: event_bus::RequestPurpose::Btw,
+            cache_observation: None,
         });
         request
     }

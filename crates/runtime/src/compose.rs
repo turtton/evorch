@@ -1170,6 +1170,9 @@ impl RoutedModel {
                     turn: invocation.turn.clone(),
                     run_id: invocation.run_id.clone(),
                     purpose: invocation.purpose,
+                    cache_observation: (invocation.purpose == event_bus::RequestPurpose::Agent)
+                        .then(|| invocation.cache_observation.clone())
+                        .flatten(),
                 }),
             };
             let scope = provider
@@ -1724,6 +1727,7 @@ impl AgentModel for RoutedModel {
                 turn: invocation.turn.clone(),
                 run_id: invocation.run_id.clone(),
                 purpose: event_bus::RequestPurpose::Compaction,
+                cache_observation: None,
             }),
         };
         let scope = provider

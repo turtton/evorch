@@ -93,6 +93,9 @@ pub struct AgentInvocationContext {
     /// Where the request sent for this call is published for `/btw`. Observation
     /// only: it reaches no wire request and never differs between contexts.
     pub btw: Option<crate::btw::BtwPublisher>,
+    /// The run-owned prompt-cache input diagnosis state (Agent requests only). Observation only:
+    /// it reaches no wire request and never differs between contexts.
+    pub cache_observation: Option<providers::cache_observation::AgentCacheObservation>,
 }
 
 /// One immutable recovery model plus the concrete identity it represents.
@@ -762,6 +765,7 @@ mod tests {
             run_id: "run-1".to_string(),
             model_preference: None,
             purpose: Default::default(),
+            cache_observation: None,
         };
         let response = model
             .complete(&invocation, Role::Worker, &history, &[])

@@ -495,6 +495,65 @@ async fn b3_failed_candidate_does_not_commit_usage_or_success_event() {
 }
 
 #[tokio::test]
+async fn the_cache_observation_is_saved_with_the_context_and_never_blocks_a_restore() {
+    let (_dir, _storage, runtime, mut state) = stored_fixture().await;
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "answer".into(),
+        }],
+    });
+    let run = state.caller_run_id();
+    crate::restore::persist_prepared_context(&state, &state.context).unwrap();
+    let record = runtime
+        .shared
+        .run_store
+        .get()
+        .unwrap()
+        .restore_record(run)
+        .unwrap()
+        .unwrap();
+    let saved = RestoredState::from_record(&record).unwrap();
+    let observed = saved
+        .cache_observation
+        .clone()
+        .expect("saved with the context");
+    assert!(!observed.is_unusable());
+    assert_eq!(observed, state.cache_observation.snapshot());
+    let mut damaged = record.clone();
+    for broken in [json!({"version": "bad"}), json!("text"), json!(7)] {
+        let mut descriptor: serde_json::Value = serde_json::from_str(&record.config_json).unwrap();
+        descriptor["cache_observation"] = broken;
+        damaged.config_json = descriptor.to_string();
+        let restored = RestoredState::from_record(&damaged).unwrap();
+        assert_eq!(restored.messages, saved.messages);
+        assert!(restored.cache_observation.as_ref().unwrap().is_unusable());
+    }
+    let mut descriptor: serde_json::Value = serde_json::from_str(&record.config_json).unwrap();
+    descriptor
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_observation");
+    damaged.config_json = descriptor.to_string();
+    assert!(
+        RestoredState::from_record(&damaged)
+            .unwrap()
+            .cache_observation
+            .is_none()
+    );
+    let count = saved
+        .messages
+        .iter()
+        .filter(|m| m.role != MessageRole::System)
+        .count() as u64;
+    let fork = RestoredState::for_fork_seed(&record, count).unwrap();
+    assert!(
+        fork.cache_observation.is_none(),
+        "a new run compares with nothing"
+    );
+}
+
+#[tokio::test]
 async fn b3_descriptor_saved_end_legacy_corruption_and_fork_reset_round_trip() {
     let (_dir, _storage, runtime, mut state) = stored_fixture().await;
     let run = state.caller_run_id();

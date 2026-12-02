@@ -52,6 +52,7 @@ pub use runtime::{
     ActivatedReservation, ActivationFailure, ActivationReservation, ActivationReservationProblem,
     AutomaticActivationReservation, ManualActivationReservation,
 };
+mod cache_boot;
 mod conversation_plan;
 pub mod mailbox;
 pub mod mcp;

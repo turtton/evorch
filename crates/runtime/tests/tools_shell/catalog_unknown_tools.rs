@@ -76,6 +76,7 @@ async fn tools_reach_wire_when_preferred_model_is_absent_from_catalog() {
                     speed: Default::default(),
                 }),
                 purpose: Default::default(),
+                cache_observation: None,
             },
             Role::Worker,
             &[],

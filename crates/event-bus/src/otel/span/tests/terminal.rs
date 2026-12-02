@@ -19,6 +19,7 @@ fn request_success_ends_with_usage_and_finish_reason_attributes() {
             run_id: Some("run-1".to_owned()),
             reasoning_effort: None,
             purpose: None,
+            cache_input: None,
         },
         2,
     ));
@@ -80,6 +81,7 @@ fn unreported_usage_leaves_the_usage_attributes_off_the_span() {
             run_id: Some("run-1".to_owned()),
             reasoning_effort: None,
             purpose: None,
+            cache_input: None,
         },
         2,
     ));
@@ -138,6 +140,7 @@ fn request_failure_uses_stable_classification_without_raw_data() {
             run_id: Some("run-1".to_owned()),
             reasoning_effort: None,
             purpose: None,
+            cache_input: None,
         },
         2,
     ));

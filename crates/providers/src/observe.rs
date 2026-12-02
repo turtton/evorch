@@ -18,6 +18,8 @@ use crate::stream::StreamEvent;
 
 mod cache;
 #[cfg(test)]
+mod cache_agent_diagnosis_tests;
+#[cfg(test)]
 mod cache_tests;
 mod tool_arguments;
 
@@ -56,6 +58,10 @@ pub(crate) struct AttemptObserver {
     /// provider が終端で usage を報告しなかった。ゼロを実測として cache 観測へ流さない。
     usage_missing: bool,
     cache: Option<cache::CacheObservation>,
+    /// Fingerprints of the wire request, kept as digests until the attempt starts. Agent only.
+    cache_input_candidate: Option<crate::cache_observation::InputCandidate>,
+    /// The input diagnosis made when this attempt started. Agent only.
+    cache_input_diagnosis: Option<event_bus::CacheInputDiagnosis>,
     /// 失敗詳細から伏せる、この attempt の credential。
     known_secret: Option<String>,
 }
@@ -90,6 +96,8 @@ impl AttemptObserver {
             terminal_emitted: false,
             usage_missing: false,
             cache: None,
+            cache_input_candidate: None,
+            cache_input_diagnosis: None,
             known_secret: None,
         }
     }
@@ -126,6 +134,10 @@ impl AttemptObserver {
 
     pub(crate) fn with_cache_observation(mut self, wire_request: &impl serde::Serialize) -> Self {
         self.cache = self.observe_cache_request(wire_request);
+        if self.agent_cache_observation().is_some() {
+            self.cache_input_candidate =
+                crate::cache_observation::InputCandidate::new(wire_request, self.protocol);
+        }
         self
     }
 
@@ -136,6 +148,18 @@ impl AttemptObserver {
     pub(crate) fn emit_started(&mut self) {
         self.started_at = tokio::time::Instant::now();
         self.started_emitted = true;
+        self.cache_input_diagnosis = self.agent_cache_observation().map(|handle| {
+            handle.begin_attempt(
+                crate::cache_observation::AttemptIdentity {
+                    request_id: &self.request_id,
+                    provider: &self.provider,
+                    profile: self.profile.as_deref(),
+                    protocol: self.protocol,
+                    model: &self.model,
+                },
+                self.cache_input_candidate.as_ref(),
+            )
+        });
         if let Some(log) = self.attempt_log() {
             log.started(AttemptRecord {
                 request_id: self.request_id.clone(),
@@ -157,6 +181,7 @@ impl AttemptObserver {
             run_id: self.observation_run_id(),
             reasoning_effort: self.reasoning_effort.clone(),
             purpose: self.observation_purpose(),
+            cache_input: self.cache_input_diagnosis.clone(),
         });
     }
 
@@ -318,6 +343,17 @@ impl AttemptObserver {
         if let Some(log) = self.attempt_log() {
             log.finished(&self.request_id, AttemptOutcome::Failed { failure });
         }
+    }
+
+    /// The run-owned handle, only for Agent requests: auxiliary purposes never touch it.
+    fn agent_cache_observation(&self) -> Option<&crate::cache_observation::AgentCacheObservation> {
+        (self.observation_purpose() == Some(event_bus::RequestPurpose::Agent))
+            .then(|| {
+                self.observation
+                    .as_ref()
+                    .and_then(|context| context.cache_observation.as_ref())
+            })
+            .flatten()
     }
 
     fn attempt_log(&self) -> Option<&AttemptLog> {

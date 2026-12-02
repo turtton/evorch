@@ -214,7 +214,13 @@ async fn compact_now_with(
             return Err(error);
         }
     };
-    if let Err(error) = install_prepared_context_with(state, candidate, true, fence.as_ref()) {
+    if let Err(error) = install_prepared_context_with(
+        state,
+        candidate,
+        true,
+        fence.as_ref(),
+        providers::cache_observation::CacheMarks::compaction(),
+    ) {
         state.compaction = previous_compaction;
         return Err(error);
     }
@@ -402,6 +408,7 @@ pub(crate) async fn compact_candidate(
         review_basis: state.task.config.review_basis.clone(),
         model_preference: model_preference.clone(),
         purpose: event_bus::RequestPurpose::Compaction,
+        cache_observation: None,
     };
     let official = if idle_compaction {
         // The provider-side compaction would send the cut alone and an opaque result
@@ -736,6 +743,14 @@ pub(crate) async fn prepare_model_switch(
         .input_selection_transition
         .as_ref()
         .is_some_and(|transition| !transition.prepared);
+    // Why the switch is prepared decides which boundary (if any) the next request may claim.
+    let marks = if selecting_input {
+        providers::cache_observation::CacheMarks::user_selection()
+    } else if member.is_some() {
+        providers::cache_observation::CacheMarks::role_chain()
+    } else {
+        providers::cache_observation::CacheMarks::other_switch()
+    };
     let mut destination = member;
     if selecting_input && destination.is_none() && candidate.model_system.is_some() {
         destination = state
@@ -795,6 +810,7 @@ pub(crate) async fn prepare_model_switch(
             preference
         },
         purpose: event_bus::RequestPurpose::Agent,
+        cache_observation: None,
     };
     let mut cancel = state.channels.cancel_rx.clone();
     cancel.borrow_and_update();
@@ -809,7 +825,7 @@ pub(crate) async fn prepare_model_switch(
     candidate
         .responses_replay
         .prepare(scope, candidate.messages.len());
-    prepare_candidate(state, selected, resummarize, candidate).await
+    prepare_candidate(state, selected, resummarize, candidate, marks).await
 }
 
 pub(crate) async fn prepare_responses_scope(
@@ -818,10 +834,17 @@ pub(crate) async fn prepare_responses_scope(
     scope: Option<providers::ResolvedResponsesScope>,
 ) -> Result<(), CompactionError> {
     let mut candidate = state.context.clone();
+    // Binding a scope for the first time (a restored run, a conversation without scope yet)
+    // moves no replay floor and changes no sent input; only replacing a bound scope does.
+    let marks = if candidate.responses_replay.scope().is_some() {
+        providers::cache_observation::CacheMarks::responses_scope()
+    } else {
+        providers::cache_observation::CacheMarks::default()
+    };
     candidate
         .responses_replay
         .prepare(scope, candidate.messages.len());
-    prepare_candidate(state, selected, false, candidate).await
+    prepare_candidate(state, selected, false, candidate, marks).await
 }
 
 async fn prepare_candidate(
@@ -829,6 +852,7 @@ async fn prepare_candidate(
     selected: &str,
     resummarize: bool,
     mut candidate: crate::AgentContext,
+    marks: providers::cache_observation::CacheMarks,
 ) -> Result<(), CompactionError> {
     let mut operation =
         progress::Operation::new(state.shared.bus.clone(), state.caller_run_id().to_string());
@@ -896,7 +920,7 @@ async fn prepare_candidate(
                 "protected history does not fit the target context window".into(),
             ));
         }
-        install_prepared_context(state, candidate, replaced)?;
+        install_prepared_context(state, candidate, replaced, marks)?;
         let published = committed_context(state, events);
         if published.contains(&operation.id) {
             operation.committed();
@@ -1098,8 +1122,9 @@ fn install_prepared_context(
     state: &mut LoopState,
     prepared: crate::AgentContext,
     replaced_history: bool,
+    marks: providers::cache_observation::CacheMarks,
 ) -> Result<(), CompactionError> {
-    install_prepared_context_with(state, prepared, replaced_history, None)
+    install_prepared_context_with(state, prepared, replaced_history, None, marks)
 }
 
 /// [`install_prepared_context`] for an idle compaction when `fence` is given: the commit
@@ -1110,6 +1135,7 @@ fn install_prepared_context_with(
     prepared: crate::AgentContext,
     replaced_history: bool,
     fence: Option<&std::sync::Arc<crate::idle_compaction::IdleFence>>,
+    marks: providers::cache_observation::CacheMarks,
 ) -> Result<(), CompactionError> {
     if state.interrupted().is_some() {
         return Err(CompactionError::PrepareFailed(
@@ -1133,6 +1159,9 @@ fn install_prepared_context_with(
         state.project_rule_injections.forget_history();
     }
     state.boundary_pending = true;
+    // The evidence is saved with the context it describes and published only once that
+    // commit succeeded; a failed, cancelled or fenced-out replacement leaves both untouched.
+    state.cache_candidate = Some(state.cache_observation.snapshot_with(&marks));
     let persisted = match fence {
         Some(fence) => {
             crate::restore::persist_prepared_context_gated(state, &prepared, fence.clone())
@@ -1151,6 +1180,7 @@ fn install_prepared_context_with(
         }
         Ok(_) => None,
     };
+    state.cache_candidate = None;
     if let Some(failure) = failure {
         state.told_directories = old_directories;
         state.allowed_instructions = old_instructions;
@@ -1159,6 +1189,7 @@ fn install_prepared_context_with(
         state.input_selection_transition = old_transition;
         return Err(failure);
     }
+    state.cache_observation.commit(&marks);
     state.context = prepared;
     Ok(())
 }

@@ -93,6 +93,7 @@ fn make_event(i: u64) -> Event {
             run_id: run,
             reasoning_effort: None,
             purpose: None,
+            cache_input: None,
         }
         .into(),
         13 | 14 => ProviderEvent::FirstTokenObserved {

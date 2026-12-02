@@ -534,6 +534,7 @@ impl AgentRuntime {
                 category: config.category.clone(),
                 review_basis: config.review_basis.clone(),
                 purpose: event_bus::RequestPurpose::Agent,
+                cache_observation: None,
             };
             let model = runtime.shared.model_for(&config);
             let mut cancellation = execution.cancel_tx.subscribe();

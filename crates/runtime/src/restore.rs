@@ -66,6 +66,8 @@ pub(crate) struct RestoredState {
     /// Prompt IDs of host inputs the saved messages hold. Unreadable lists
     /// restore as empty: they only drive delivery receipts.
     pub(crate) host_inputs: Vec<String>,
+    /// The saved prompt-cache observation of this same run; none for a fork or a new run.
+    pub(crate) cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
 }
 
 impl RestoredState {
@@ -170,6 +172,7 @@ impl RestoredState {
             plan_reminder: descriptor.plan_reminder,
             loaded_skills: descriptor.loaded_skills,
             host_inputs: serde_json::from_str(&record.host_inputs_json).unwrap_or_default(),
+            cache_observation: descriptor.cache_observation,
         })
     }
 }
@@ -243,6 +246,14 @@ pub struct RunRestoreDescriptor {
     /// Explicit input provenance, never reconstructed by counting canonical history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<providers::RequestTurnContext>,
+    /// Fixed-size prompt-cache observation (fingerprints and pending boundary evidence) saved
+    /// with the context it describes. A damaged value restores as unusable, never as an error.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "providers::cache_observation::deserialize_lenient"
+    )]
+    pub cache_observation: Option<providers::cache_observation::CacheObservationSnapshot>,
     #[serde(default)]
     pub boundary_pending: bool,
     #[serde(default)]
@@ -814,6 +825,14 @@ fn write_snapshot_gated(
         plan_notice: state.plan_notice,
         plan_reminder: state.plan_reminder.clone(),
         loaded_skills: state.review_skill_refs(),
+        cache_observation: Some(if end == context.messages.len() {
+            state
+                .cache_candidate
+                .clone()
+                .unwrap_or_else(|| state.cache_observation.snapshot())
+        } else {
+            providers::cache_observation::CacheObservationSnapshot::unusable()
+        }),
     };
     let host_inputs = state.host_inputs().snapshot(end);
     let record = RunContextRecord {

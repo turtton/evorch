@@ -26,6 +26,7 @@ fn scoped_observer(bus: &Arc<EventBus>, run: &str, request: &Value) -> AttemptOb
             turn: None,
             run_id: run.into(),
             purpose: Default::default(),
+            cache_observation: None,
         }),
     )
     .with_cache_observation(request)
@@ -296,6 +297,8 @@ fn reuse_is_reported_before_completion_against_the_measured_baseline() {
                 previous_cache_tokens: 100,
             },
             run_id: Some("run".into()),
+            purpose: Some(event_bus::RequestPurpose::Agent),
+            diagnosis: None,
         }
     );
 }
@@ -365,6 +368,7 @@ fn purposed_observer(
             turn: None,
             run_id: "run".into(),
             purpose,
+            cache_observation: None,
         }),
     )
     .with_cache_observation(request)

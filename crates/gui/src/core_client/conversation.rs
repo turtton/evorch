@@ -18,8 +18,8 @@ use super::branches::{BranchView, Branching};
 use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
-    RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_text, context_metric,
-    generation_rate_text, rate_text, ttft_text, wall_text,
+    RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
+    context_metric, generation_rate_text, rate_text, ttft_text, wall_text,
 };
 use super::features::diagnostics::{WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -1312,6 +1312,13 @@ fn status_strip(
             false,
         );
         metric_detailed(ui, &cache_text(&latest), &cache_hint(main_agent), false);
+        if let Some(notice) = root
+            .or_else(|| current.map(|run| &run.id))
+            .and_then(|run| cache.cache_notices.get(run.as_str()))
+        {
+            let (label, hint) = cache_notice(notice);
+            metric_detailed(ui, &label, &hint, true);
+        }
         metric_detailed(
             ui,
             &format!(

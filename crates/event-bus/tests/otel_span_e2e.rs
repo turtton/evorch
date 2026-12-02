@@ -174,6 +174,7 @@ fn event_sequence() -> Vec<Event> {
                 run_id: Some("run-1".to_owned()),
                 reasoning_effort: None,
                 purpose: None,
+                cache_input: None,
             },
         ),
         event(

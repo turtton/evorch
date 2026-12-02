@@ -184,3 +184,178 @@ async fn compatible_cache_key_is_absent_when_streaming() {
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert!(body.get("prompt_cache_key").is_none());
 }
+
+mod input_diagnosis {
+    use super::*;
+    use event_bus::{
+        CacheInputComponent, CacheInputOutcome, CacheMissDiagnosis, CacheMissReason, ProviderEvent,
+    };
+    use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
+    use providers::cache_observation::AgentCacheObservation;
+
+    const MODEL: &str = "cache-model";
+
+    fn agent_request(handle: &AgentCacheObservation, system: &str, turns: usize) -> ChatRequest {
+        let mut messages = vec![json!({
+            "role": "system", "content": [{"type": "text", "text": system}]
+        })];
+        for turn in 0..turns {
+            messages.push(json!({
+                "role": "user", "content": [{"type": "text", "text": format!("turn {turn} {}", "x".repeat(200))}]
+            }));
+        }
+        let mut request: ChatRequest = serde_json::from_value(json!({
+            "model": MODEL, "messages": messages, "observation": {"run_id": "diagnosed"}
+        }))
+        .unwrap();
+        request.observation.as_mut().unwrap().cache_observation = Some(handle.clone());
+        request
+    }
+
+    struct Fixture {
+        mock: StreamingMockOpenAi,
+        client: OpenAiClient,
+        handle: AgentCacheObservation,
+        receiver: event_bus::EventReceiver,
+    }
+
+    fn fixture(replies: usize) -> Fixture {
+        let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+            (0..replies)
+                .map(|index| ScriptedResponse::text_stream(&format!("r{index}"), MODEL, ["ok"]))
+                .collect(),
+            vec![MODEL.into()],
+        );
+        let bus = Arc::new(EventBus::new(256));
+        let receiver = bus.subscribe();
+        let client = OpenAiClient::new(OpenAiConfig {
+            base_url: mock.base_url(),
+            event_bus: Some(bus),
+            ..OpenAiConfig::default()
+        })
+        .unwrap();
+        Fixture {
+            mock,
+            client,
+            handle: AgentCacheObservation::new("diagnosed", "boot"),
+            receiver,
+        }
+    }
+
+    impl Fixture {
+        async fn send(&mut self, request: &ChatRequest) -> CacheMissDiagnosis {
+            self.client
+                .send(&ProviderAuth::new("test-key"), request)
+                .await
+                .unwrap();
+            let mut diagnosis = None;
+            while let Some(Ok(event)) = futures_util::FutureExt::now_or_never(self.receiver.recv())
+            {
+                if let EventKind::Provider(ProviderEvent::CacheReuseObserved {
+                    diagnosis: Some(found),
+                    ..
+                }) = event.kind
+                {
+                    diagnosis = Some(found);
+                }
+            }
+            diagnosis.expect("an Agent request with a handle is diagnosed when it completes")
+        }
+    }
+
+    // Given: the same request sent with and without an observation handle
+    // Then: the bytes and headers on the wire are identical, so observing changes nothing the
+    // provider sees, and the handle only adds the diagnosis
+    #[tokio::test]
+    async fn the_observation_handle_leaves_the_wire_request_unchanged() {
+        let mut observed = fixture(2);
+        let system = "s".repeat(400);
+        let mut plain = agent_request(&observed.handle, &system, 1);
+        plain.observation.as_mut().unwrap().cache_observation = None;
+        observed
+            .client
+            .send(&ProviderAuth::new("test-key"), &plain)
+            .await
+            .unwrap();
+        let with_handle = observed
+            .send(&agent_request(&observed.handle, &system, 1))
+            .await;
+        assert_eq!(with_handle.input.outcome, CacheInputOutcome::Incomparable);
+        let requests = observed.mock.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body);
+        assert_eq!(requests[0].authorization, requests[1].authorization);
+        assert_eq!(requests[0].openai_beta, requests[1].openai_beta);
+        assert_eq!(requests[0].path, requests[1].path);
+    }
+
+    // Given: a warm cache built from real HTTP input
+    // When: the same wire is sent after the mock cache dropped its entries, inside the window
+    // Then: the input is stable yet reuse fell: the one case a warning is earned without a change
+    #[tokio::test]
+    async fn lost_reuse_with_an_unchanged_input_inside_the_window_is_a_notice() {
+        let mut fixture = fixture(3);
+        let system = "s".repeat(400);
+        fixture
+            .send(&agent_request(&fixture.handle, &system, 1))
+            .await;
+        let warm = fixture
+            .send(&agent_request(&fixture.handle, &system, 2))
+            .await;
+        assert_eq!(warm.input.outcome, CacheInputOutcome::Stable);
+        assert!(!warm.retention_drop);
+        assert!(warm.notice().is_none());
+        // The input-derived mock reported the prefix as cached before the eviction.
+        assert!(fixture.mock.evict_prompt_cache() > 0);
+        let dropped = fixture
+            .send(&agent_request(&fixture.handle, &system, 3))
+            .await;
+        assert_eq!(dropped.input.outcome, CacheInputOutcome::Stable);
+        assert!(dropped.retention_drop);
+        assert_eq!(
+            dropped.notice().unwrap().reason,
+            CacheMissReason::ReuseDropWithoutInputChange
+        );
+    }
+
+    // Given: the same lost cache, but five minutes have passed
+    // Then: the comparison window expired, which is no proof of a problem: silent
+    // And: a changed system prompt in that same request is still named, whatever the window
+    #[tokio::test]
+    async fn an_expired_window_is_silent_but_an_unexplained_change_is_not() {
+        for changed_system in [false, true] {
+            let mut fixture = fixture(3);
+            let system = "s".repeat(400);
+            fixture
+                .send(&agent_request(&fixture.handle, &system, 1))
+                .await;
+            fixture
+                .send(&agent_request(&fixture.handle, &system, 2))
+                .await;
+            fixture.mock.evict_prompt_cache();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5 * 60)).await;
+            tokio::time::resume();
+            let system = if changed_system {
+                "t".repeat(400)
+            } else {
+                system
+            };
+            let late = fixture
+                .send(&agent_request(&fixture.handle, &system, 3))
+                .await;
+            assert!(late.window_expired);
+            assert!(!late.retention_drop, "no baseline survives the window");
+            if changed_system {
+                assert_eq!(late.input.outcome, CacheInputOutcome::Unexpected);
+                assert_eq!(
+                    late.notice().unwrap().components,
+                    [CacheInputComponent::System]
+                );
+            } else {
+                assert_eq!(late.input.outcome, CacheInputOutcome::Stable);
+                assert!(late.notice().is_none());
+            }
+        }
+    }
+}

@@ -332,6 +332,10 @@ pub struct ObservationContext {
     /// both carry one are equal regardless of its contents.
     #[serde(skip)]
     pub attempts: Option<AttemptLog>,
+    /// Run-owned input diagnosis state, attached to Agent requests only. Observation only:
+    /// it never reaches a wire request, and two contexts never differ because of it.
+    #[serde(skip)]
+    pub cache_observation: Option<crate::cache_observation::AgentCacheObservation>,
 }
 
 /// One provider attempt made for a call, as its observer saw it.
