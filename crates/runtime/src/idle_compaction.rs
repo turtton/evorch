@@ -585,6 +585,13 @@ impl crate::AgentRuntime {
             .publish(IdleSettings::from_config(config));
     }
 
+    /// The `[compaction.idle]` settings the running core follows now.
+    pub fn idle_compaction_settings(&self) -> config::IdleCompactionConfig {
+        let settings = self.shared.idle_compaction.settings();
+        let settings = settings.borrow();
+        settings.idle.clone()
+    }
+
     pub(crate) fn idle_clock(&self) -> Arc<dyn IdleClock> {
         self.shared.idle_compaction.clock()
     }

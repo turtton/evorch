@@ -24,6 +24,7 @@ pub fn section_label(tab: SettingsTab) -> &'static str {
         SettingsTab::Providers => "Providers",
         SettingsTab::Routing => "Routing",
         SettingsTab::AgentRoles => "Agent Roles",
+        SettingsTab::Compaction => "Compaction",
     }
 }
 
@@ -35,6 +36,9 @@ pub fn section_subtitle(tab: SettingsTab) -> &'static str {
             "Logical model name to real provider and model. Candidates are tried from the top"
         }
         SettingsTab::AgentRoles => "Which route each agent role uses, and how it is tuned",
+        SettingsTab::Compaction => {
+            "Compact threads that wait for input before their prompt cache expires"
+        }
     }
 }
 
@@ -43,6 +47,7 @@ pub fn section_icon(tab: SettingsTab) -> &'static str {
         SettingsTab::Providers => icons::HARD_DRIVES,
         SettingsTab::Routing => icons::PATH,
         SettingsTab::AgentRoles => icons::USERS,
+        SettingsTab::Compaction => icons::ARROWS_IN_LINE_VERTICAL,
     }
 }
 
@@ -92,6 +97,7 @@ pub fn modal_size(window: egui::Vec2) -> egui::Vec2 {
 pub fn settings_modal(
     ctx: &egui::Context,
     active: SettingsTab,
+    tabs: &[SettingsTab],
     busy: bool,
     mut part: impl FnMut(&mut egui::Ui, ModalPart),
 ) -> Option<SettingsModalAction> {
@@ -121,7 +127,7 @@ pub fn settings_modal(
             painter.hline(main.x_range(), header.max.y, line);
             painter.hline(main.x_range(), footer.min.y, line);
 
-            navigation(ui, nav, active, busy, &mut action, &mut part);
+            navigation(ui, nav, (active, tabs), busy, &mut action, &mut part);
             self::header(ui, header, active, busy, &mut action, &mut part);
             self::body(ui, body, &mut part);
             self::footer(ui, footer, &mut part);
@@ -142,7 +148,7 @@ fn region(ui: &mut egui::Ui, rect: Rect, layout: Layout) -> egui::Ui {
 fn navigation(
     ui: &mut egui::Ui,
     rect: Rect,
-    active: SettingsTab,
+    (active, tabs): (SettingsTab, &[SettingsTab]),
     busy: bool,
     action: &mut Option<SettingsModalAction>,
     part: &mut impl FnMut(&mut egui::Ui, ModalPart),
@@ -156,7 +162,7 @@ fn navigation(
     nav.add_space(SP_2);
     nav.add_enabled_ui(!busy, |ui| {
         readable_selection(ui);
-        for tab in SettingsTab::ALL {
+        for &tab in tabs {
             let selected = tab == active;
             let response = ui.add_sized(
                 vec2(ui.available_width(), NAV_ROW),
@@ -254,7 +260,13 @@ mod tests {
     fn the_active_section_label_reads_on_the_accent_in_graphite() {
         let mut harness = egui_kittest::Harness::new_ui(|ui| {
             install_preset(ui.ctx(), ThemePreset::Graphite);
-            settings_modal(ui.ctx(), SettingsTab::Routing, false, |_, _| {});
+            settings_modal(
+                ui.ctx(),
+                SettingsTab::Routing,
+                &SettingsTab::ALL,
+                false,
+                |_, _| {},
+            );
         });
         harness.run_steps(2);
         let label = harness
@@ -301,12 +313,17 @@ mod tests {
         let mut busy = true;
         let mut harness = egui_kittest::Harness::new_ui_state(
             |ui, state: &mut (bool, Vec<SettingsModalAction>)| {
-                let action =
-                    settings_modal(ui.ctx(), SettingsTab::Providers, state.0, |ui, part| {
+                let action = settings_modal(
+                    ui.ctx(),
+                    SettingsTab::Providers,
+                    &SettingsTab::ALL,
+                    state.0,
+                    |ui, part| {
                         if let ModalPart::Body { .. } = part {
                             ui.label("body");
                         }
-                    });
+                    },
+                );
                 state.1.extend(action);
             },
             (busy, Vec::new()),

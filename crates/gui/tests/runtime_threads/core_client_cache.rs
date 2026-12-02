@@ -267,6 +267,7 @@ fn older_history_prepends_but_refresh_replaces_without_reordering_old_pages() {
         tool: None,
         context_len: None,
         presentation: None,
+        compaction: None,
     };
     let page = |items| Page {
         items,

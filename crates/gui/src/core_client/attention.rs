@@ -215,6 +215,7 @@ mod tests {
             context: None,
             phase,
             waiting_kind: None,
+            idle_compact_due_at: None,
             revision: Revision(1),
         }
     }

@@ -6,10 +6,20 @@ pub enum SettingsTab {
     Providers,
     Routing,
     AgentRoles,
+    /// The idle compaction table; offered only while the feature is on.
+    Compaction,
 }
 
 impl SettingsTab {
     pub const ALL: [Self; 3] = [Self::Providers, Self::Routing, Self::AgentRoles];
+
+    /// The tabs while idle compaction is on.
+    pub const WITH_COMPACTION: [Self; 4] = [
+        Self::Providers,
+        Self::Routing,
+        Self::AgentRoles,
+        Self::Compaction,
+    ];
 
     /// The heading shown above the tab strip while this tab is active.
     pub const fn title(self) -> &'static str {
@@ -17,6 +27,7 @@ impl SettingsTab {
             Self::Providers => "Provider settings",
             Self::Routing => "Routing settings",
             Self::AgentRoles => "Agent role settings",
+            Self::Compaction => "Compaction settings",
         }
     }
 
@@ -25,6 +36,7 @@ impl SettingsTab {
             Self::Providers => "Providers",
             Self::Routing => "Routing",
             Self::AgentRoles => "Agent roles",
+            Self::Compaction => "Compaction",
         }
     }
 }

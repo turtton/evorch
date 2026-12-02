@@ -446,6 +446,14 @@ fn views_golden() {
             ("artifacts".into(), artifacts_message()),
             ("turn_boundary".into(), boundary_message()),
             (
+                "compaction_manual".into(),
+                compaction_message(CompactionOrigin::Manual),
+            ),
+            (
+                "compaction_idle".into(),
+                compaction_message(CompactionOrigin::Idle { delay_minutes: 55 }),
+            ),
+            (
                 "reasoning".into(),
                 CommittedMessage {
                     role: MessageRole::Reasoning,

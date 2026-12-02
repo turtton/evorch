@@ -1267,3 +1267,85 @@ async fn an_unchanged_connection_after_a_reload_still_compacts() {
 
     assert_eq!(world.summary_requests(), 1);
 }
+
+fn unix_ms(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// What a client is told of the plan: the send time of the reservation, once, and nothing
+/// after the plan is withdrawn, spent or replaced by the next turn's.
+#[tokio::test]
+async fn the_planned_time_is_published_with_the_reservation_and_withdrawn_with_it() {
+    let mut world = World::start(|_| {}).await;
+    assert_eq!(world.runtime.run_idle_compact_due(world.run), None);
+    world.two_turns().await;
+    world.clock.wait_for_sleepers(1).await;
+
+    // The plan is the cache end, in wall-clock time, and time passing does not move it.
+    let due = world
+        .runtime
+        .run_idle_compact_due(world.run)
+        .expect("a plan is published");
+    assert_eq!(
+        due,
+        unix_ms(world.clock.wall()) + FOUR_MINUTES.as_millis() as u64
+    );
+    world.clock.advance(Duration::from_secs(60));
+    assert_eq!(world.runtime.run_idle_compact_due(world.run), Some(due));
+
+    // Switching the feature off withdraws it at once; switching it on decides again from
+    // the same send, so the same moment comes back.
+    let seen = world.decided();
+    let mut disabled = world.config.clone();
+    disabled.compaction.idle.enabled = false;
+    world.runtime.set_idle_compaction(&disabled);
+    world.until_decided_beyond(seen).await;
+    assert_eq!(world.runtime.run_idle_compact_due(world.run), None);
+    let seen = world.decided();
+    world.runtime.set_idle_compaction(&world.config.clone());
+    world.until_decided_beyond(seen).await;
+    assert_eq!(world.runtime.run_idle_compact_due(world.run), Some(due));
+}
+
+#[tokio::test]
+async fn an_input_withdraws_the_plan_and_the_next_idle_makes_its_own() {
+    let mut world = World::start(|_| {}).await;
+    world.two_turns().await;
+    world.clock.wait_for_sleepers(1).await;
+    let first = world.runtime.run_idle_compact_due(world.run).unwrap();
+
+    // The person writes 30 seconds later: the new turn is not idle, and the plan after it
+    // counts from its own request.
+    world.clock.advance(Duration::from_secs(30));
+    world.endpoint.script([Reply::Text(long_text("Third"))]);
+    world
+        .runtime
+        .send_message(world.run, "Third question".into())
+        .unwrap();
+    world.until_turn_completed().await;
+    world.clock.wait_for_sleepers(1).await;
+    let second = world.runtime.run_idle_compact_due(world.run).unwrap();
+    assert_eq!(second, first + 30_000);
+}
+
+/// A plan that cannot fit the cache is never shown: the run went idle too late.
+#[tokio::test]
+async fn a_skipped_reservation_publishes_nothing() {
+    let mut world = World::start(|_| {}).await;
+    world
+        .endpoint
+        .script([Reply::Tool, Reply::Text(long_text("First")), Reply::Tool]);
+    world.until_turn_completed().await;
+    world.endpoint.state.lock().unwrap().slow_reply =
+        Some((world.clock.clone(), Duration::from_secs(220)));
+    world
+        .runtime
+        .send_message(world.run, "Second question".into())
+        .unwrap();
+    world.endpoint.script([Reply::Text(long_text("Second"))]);
+    world.until_turn_completed().await;
+    assert_eq!(world.clock.sleepers(), 0);
+    assert_eq!(world.runtime.run_idle_compact_due(world.run), None);
+}

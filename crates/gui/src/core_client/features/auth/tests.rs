@@ -232,6 +232,13 @@ fn opened(
                         OperationState::Ready,
                     )),
                 ),
+                FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
+                    answer(
+                        &mut screen,
+                        action.tag,
+                        crate::core_client::features::settings::tests::feature_view('a', true),
+                    );
+                }
                 other => panic!("unexpected request {other:?}"),
             }
         }
@@ -1428,6 +1435,13 @@ fn a_manual_refresh_holds_the_account_actions_until_the_status_after_it_is_in() 
             FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
                 // The status read that was already on its way: the old one.
                 answer(&mut screen, action.tag, status_reply());
+            }
+            FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})) => {
+                answer(
+                    &mut screen,
+                    action.tag,
+                    crate::core_client::features::settings::tests::feature_view('a', true),
+                );
             }
             other => panic!("unexpected request {other:?}"),
         }

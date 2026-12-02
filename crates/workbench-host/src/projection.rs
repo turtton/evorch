@@ -1672,6 +1672,7 @@ fn paging_shape(run: &RunSummary) -> RunSummary {
     RunSummary {
         context: None,
         waiting_kind: None,
+        idle_compact_due_at: None,
         revision: Revision(0),
         ..run.clone()
     }

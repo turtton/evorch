@@ -18,7 +18,10 @@ mod structured_tests;
 mod tests;
 
 use event_bus::{EventKind, LifecycleEvent, MessageEvent};
-pub use rows::{Committed, PresentationRow, PresentationText, PresentedRow, ToolInput, ToolRow};
+pub use rows::{
+    Committed, CompactionOrigin, CompactionRow, PresentationRow, PresentationText, PresentedRow,
+    ToolInput, ToolRow,
+};
 
 pub type PendingParts = (usize, usize, Vec<(String, bool)>);
 /// Domain-separated digest of ordered normalized part identities. Fixed size
@@ -47,6 +50,7 @@ pub enum Role {
     Error,
     Artifacts,
     TurnBoundary,
+    Compaction,
 }
 
 impl Role {
@@ -60,6 +64,7 @@ impl Role {
             Self::Error => "error",
             Self::Artifacts => "artifacts",
             Self::TurnBoundary => "turn_boundary",
+            Self::Compaction => "compaction",
         }
     }
 
@@ -73,6 +78,7 @@ impl Role {
             "error" => Self::Error,
             "artifacts" => Self::Artifacts,
             "turn_boundary" => Self::TurnBoundary,
+            "compaction" => Self::Compaction,
             _ => return None,
         })
     }
@@ -86,6 +92,7 @@ pub struct Message {
     pub tool: Option<ToolRow>,
     pub presentation: Option<PresentationRow>,
     pub context_len: Option<u64>,
+    pub compaction: Option<CompactionRow>,
 }
 
 /// Merge adjacent plain parts; a deferred body reference always stands alone.
@@ -100,6 +107,14 @@ pub fn normalize(parts: Vec<(String, bool)>) -> Vec<(String, bool)> {
         }
     }
     normalized
+}
+
+/// What a row carries besides its role and text.
+#[derive(Default)]
+struct Extras {
+    tool: Option<ToolRow>,
+    presentation: Option<PresentationRow>,
+    compaction: Option<CompactionRow>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -123,6 +138,7 @@ impl Reducer {
     ) -> Option<Message> {
         let mut tool = None;
         let mut presentation = None;
+        let mut compaction = None;
         let (role, parts) =
             if let EventKind::Message(MessageEvent::MessagePart {
                 text, index, total, ..
@@ -152,6 +168,7 @@ impl Reducer {
                 }
                 tool = committed.tool;
                 presentation = committed.presentation;
+                compaction = committed.compaction;
                 (committed.role, committed.parts)
             };
         let prompt = matches!(
@@ -161,8 +178,11 @@ impl Reducer {
         self.build(
             role,
             parts,
-            tool,
-            presentation,
+            Extras {
+                tool,
+                presentation,
+                compaction,
+            },
             prompt,
             matches!(
                 kind,
@@ -177,7 +197,7 @@ impl Reducer {
         prompt: bool,
         finish: bool,
     ) -> Option<Message> {
-        self.build(role, parts, None, None, prompt, finish)
+        self.build(role, parts, Extras::default(), prompt, finish)
     }
     /// The message of a row restored from its sources, which is never a first prompt or a final result.
     pub fn assemble(&mut self, row: Committed<'_>) -> Option<Message> {
@@ -187,8 +207,11 @@ impl Reducer {
         self.build(
             row.role,
             row.parts,
-            row.tool,
-            row.presentation,
+            Extras {
+                tool: row.tool,
+                presentation: row.presentation,
+                compaction: row.compaction,
+            },
             false,
             false,
         )
@@ -209,17 +232,22 @@ impl Reducer {
             tool: None,
             presentation: None,
             context_len: Some(count),
+            compaction: None,
         })
     }
     fn build(
         &mut self,
         role: Role,
         parts: Vec<(String, bool)>,
-        tool: Option<ToolRow>,
-        presentation: Option<PresentationRow>,
+        extras: Extras,
         prompt: bool,
         finish: bool,
     ) -> Option<Message> {
+        let Extras {
+            tool,
+            presentation,
+            compaction,
+        } = extras;
         use sha2::{Digest, Sha256};
         let normalized = normalize(parts);
         let mut digest = Sha256::new();
@@ -267,6 +295,7 @@ impl Reducer {
             tool,
             presentation,
             context_len: None,
+            compaction,
         };
         self.next += 1;
         Some(raw)

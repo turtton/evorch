@@ -118,6 +118,25 @@ fn feature_values(browser_enabled: bool) -> FeatureValues {
             auto_archive_after_days: 7,
             archived_delete_after_days: 7,
         },
+        idle_compaction: IdleCompactionFeature {
+            enabled: true,
+            threshold_percent: 40,
+            compaction_enabled: true,
+            providers: vec![IdleProviderDelay {
+                profile: "work".into(),
+                delay: IdleDelayChoice::Minutes(55),
+                models: vec![
+                    IdleModelDelay {
+                        model: "claude-opus-4-7".into(),
+                        delay: IdleDelayChoice::Off,
+                    },
+                    IdleModelDelay {
+                        model: "claude-haiku-4-5".into(),
+                        delay: IdleDelayChoice::Inherit,
+                    },
+                ],
+            }],
+        },
     }
 }
 
@@ -127,6 +146,10 @@ pub fn feature_settings() -> FeatureSettingsView {
         saved: feature_values(false),
         running: feature_values(true),
         restart_pending: vec![FeatureSection::Browser],
+        idle_defaults: vec![IdleProfileDefault {
+            profile: "work".into(),
+            default_minutes: Some(4),
+        }],
         problem: None,
     }
 }
@@ -258,6 +281,22 @@ pub fn samples() -> AreaSamples {
                     thread_cleanup: Some(ThreadCleanupFeature {
                         auto_archive_after_days: 0,
                         archived_delete_after_days: 30,
+                    }),
+                    idle_compaction: Some(IdleCompactionPatch {
+                        enabled: Some(true),
+                        threshold_percent: Some(50),
+                        delays: vec![
+                            IdleDelayChange {
+                                profile: "work".into(),
+                                model: None,
+                                delay: IdleDelayChoice::Minutes(30),
+                            },
+                            IdleDelayChange {
+                                profile: "work".into(),
+                                model: Some("claude-opus-4-7".into()),
+                                delay: IdleDelayChoice::Off,
+                            },
+                        ],
                     }),
                 },
             })),

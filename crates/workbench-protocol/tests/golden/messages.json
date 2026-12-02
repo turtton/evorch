@@ -43,6 +43,47 @@
     "run": "run-1",
     "thread": "thr-1"
   },
+  "compaction_idle": {
+    "compaction": {
+      "origin": {
+        "payload": {
+          "delay_minutes": 55
+        },
+        "type": "idle"
+      },
+      "tokens_after": 24000,
+      "tokens_before": 182000
+    },
+    "content": {
+      "payload": {
+        "text": ""
+      },
+      "type": "inline"
+    },
+    "index": "19",
+    "role": "compaction",
+    "run": "run-1",
+    "thread": "thr-1"
+  },
+  "compaction_manual": {
+    "compaction": {
+      "origin": {
+        "type": "manual"
+      },
+      "tokens_after": 24000,
+      "tokens_before": 182000
+    },
+    "content": {
+      "payload": {
+        "text": ""
+      },
+      "type": "inline"
+    },
+    "index": "19",
+    "role": "compaction",
+    "run": "run-1",
+    "thread": "thr-1"
+  },
   "inline": {
     "content": {
       "payload": {

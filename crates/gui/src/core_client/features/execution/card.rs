@@ -43,6 +43,7 @@ pub(super) struct CardMetrics<'a> {
     pub now: Instant,
     pub context: Option<RunContextUsage>,
     pub notice: Option<&'a CacheMissNoticeView>,
+    pub idle_compact_due_at: Option<workbench_protocol::wire::UnixMillis>,
 }
 
 fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
@@ -52,6 +53,7 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
         now,
         context,
         notice,
+        idle_compact_due_at,
     } = shown;
     let total = usage.map(|usage| &usage.total);
     let latest = usage.map_or_else(Default::default, |usage| usage.latest);
@@ -85,6 +87,7 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
         );
         show(ui, &ctx, &ctx_hint);
         show(ui, &wall_text(wall.as_ref(), now), RUN_WALL_HINT);
+        crate::core_client::idle_countdown::show(ui, idle_compact_due_at);
     });
 }
 
@@ -303,6 +306,7 @@ mod tests {
                         now: Instant::now(),
                         context: Some(context),
                         notice: None,
+                        idle_compact_due_at: None,
                     },
                 );
             });
@@ -348,6 +352,7 @@ mod tests {
                             now: Instant::now(),
                             context: None,
                             notice,
+                            idle_compact_due_at: None,
                         },
                     );
                 });
@@ -396,6 +401,7 @@ mod tests {
                             now: Instant::now(),
                             context: None,
                             notice: None,
+                            idle_compact_due_at: None,
                         },
                     );
                 });
@@ -404,5 +410,33 @@ mod tests {
             harness.run();
             harness.get_by_label_contains(hover);
         }
+    }
+
+    // Given: a run card whose run has a compaction planned a quarter of an hour away
+    // When: the metrics are drawn
+    // Then: the card says `compact in …m` in full, as the status row does, not a bare `…m`
+    #[test]
+    fn the_card_names_the_planned_compaction_in_full() {
+        let due = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64)
+            + 15 * 60_000;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(330.0, 220.0))
+            .build_ui(|ui| {
+                metrics(
+                    ui,
+                    CardMetrics {
+                        usage: None,
+                        wall: None,
+                        now: Instant::now(),
+                        context: None,
+                        notice: None,
+                        idle_compact_due_at: Some(workbench_protocol::wire::UnixMillis(due)),
+                    },
+                );
+            });
+        harness.run();
+        harness.get_by_label_contains("compact in 15m");
     }
 }

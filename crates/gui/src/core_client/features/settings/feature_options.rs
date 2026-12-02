@@ -15,7 +15,7 @@ use crate::theme::{
 };
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
-    PullRequestFeature, SaveFeatureSettings, ThreadCleanupFeature,
+    IdleCompactionPatch, PullRequestFeature, SaveFeatureSettings, ThreadCleanupFeature,
 };
 
 /// Days a step starts with when it is turned on after being off.
@@ -90,6 +90,8 @@ struct Draft {
     browser: BrowserDraft,
     archive: Step,
     delete: Step,
+    /// The switch of idle compaction. Its thresholds and delays are edited in Model Settings.
+    idle_enabled: bool,
 }
 
 impl Draft {
@@ -102,6 +104,7 @@ impl Draft {
             browser: BrowserDraft::of(&saved.browser),
             archive: Step::of(saved.thread_cleanup.auto_archive_after_days),
             delete: Step::of(saved.thread_cleanup.archived_delete_after_days),
+            idle_enabled: saved.idle_compaction.enabled,
         }
     }
 
@@ -120,6 +123,12 @@ impl Draft {
             agent_web_tools: (self.web_tools != saved.agent_web_tools).then_some(self.web_tools),
             browser: (self.browser.wire() != saved.browser).then(|| self.browser.wire()),
             thread_cleanup: (self.cleanup() != saved.thread_cleanup).then(|| self.cleanup()),
+            idle_compaction: (self.idle_enabled != saved.idle_compaction.enabled).then(|| {
+                IdleCompactionPatch {
+                    enabled: Some(self.idle_enabled),
+                    ..IdleCompactionPatch::default()
+                }
+            }),
         }
     }
 
@@ -143,6 +152,7 @@ impl Draft {
             browser.coordinate_actions != was_browser.coordinate_actions,
             cleanup.auto_archive_after_days != saved.thread_cleanup.auto_archive_after_days,
             cleanup.archived_delete_after_days != saved.thread_cleanup.archived_delete_after_days,
+            self.idle_enabled != saved.idle_compaction.enabled,
         ]
         .into_iter()
         .filter(|changed| *changed)
@@ -155,7 +165,7 @@ pub(super) struct FeatureOptions {
     open: bool,
     stale: bool,
     in_flight: bool,
-    view: Option<FeatureSettingsView>,
+    pub(super) view: Option<FeatureSettingsView>,
     draft: Option<Draft>,
     /// The running save: the draft is not edited and not saved again meanwhile.
     saving: Option<OperationId>,
@@ -267,6 +277,9 @@ impl SettingsFeature {
 
     /// The ends of a save that did not reach the core, or whose outcome was lost.
     pub(super) fn feature_save_dropped(&mut self, id: &OperationId, note: Option<String>) {
+        if self.compaction_save_dropped(id, note.clone()) {
+            return;
+        }
         if self.features.saving.as_ref() == Some(id) {
             self.features.saving = None;
             self.features.stale = true;
@@ -283,6 +296,9 @@ impl SettingsFeature {
         state: OperationState,
         message: Option<String>,
     ) {
+        if self.compaction_save_ended(id, state, message.clone()) {
+            return;
+        }
         if self.features.saving.as_ref() != Some(id) {
             return;
         }
@@ -318,7 +334,10 @@ impl SettingsFeature {
         if std::mem::take(&mut self.features.refresh_pull_requests) {
             ctx.pull_request(PullRequestIntent::Refresh);
         }
-        if self.features.open && self.features.stale && !self.features.in_flight {
+        if (self.features.open || self.modal.is_some())
+            && self.features.stale
+            && !self.features.in_flight
+        {
             self.features.stale = false;
             self.features.in_flight = true;
             let tag = self.tag(Pending::FeatureView);
@@ -400,6 +419,7 @@ fn section_name(section: FeatureSection) -> &'static str {
         FeatureSection::AgentWebTools => "Agent web tools",
         FeatureSection::Browser => "Agent browser",
         FeatureSection::ThreadCleanup => "Thread cleanup",
+        FeatureSection::IdleCompaction => "Idle compaction",
     }
 }
 
@@ -611,6 +631,37 @@ fn web_tools_card(ui: &mut egui::Ui, options: &mut FeatureOptions, restart: bool
                 ui.label(muted(format!(
                     "Running core: {}",
                     if running { "on" } else { "off" }
+                )));
+            }
+        },
+    );
+}
+
+fn idle_compaction_card(
+    ui: &mut egui::Ui,
+    options: &mut FeatureOptions,
+    restart: bool,
+    editable: bool,
+) {
+    let compaction_enabled = options
+        .view
+        .as_ref()
+        .is_none_or(|view| view.saved.idle_compaction.compaction_enabled);
+    let Some(draft) = &mut options.draft else {
+        return;
+    };
+    card(
+        ui,
+        (icons::MOON, "Idle compaction"),
+        restart,
+        "Compacts a conversation that waits for input shortly before its prompt cache expires. The delay is counted from the last request, and nothing starts before the conversation has been idle for a minute. The delay of each provider and model is set in Model Settings, under Compaction, which appears while this is on.",
+        Some(&mut draft.idle_enabled),
+        editable,
+        |ui| {
+            if !compaction_enabled {
+                ui.label(muted(icons::with_icon(
+                    icons::INFO,
+                    "Compaction is turned off in the settings file (compaction.enabled), so nothing is compacted whatever this says.",
                 )));
             }
         },
@@ -838,6 +889,7 @@ fn draw_body(
                 web_tools_card(ui, options, pending(FeatureSection::AgentWebTools), !busy);
                 browser_card(ui, options, true, !busy);
                 cleanup_card(ui, options, true, !busy);
+                idle_compaction_card(ui, options, pending(FeatureSection::IdleCompaction), !busy);
             });
         });
 }

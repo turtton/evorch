@@ -164,6 +164,7 @@ pub(crate) fn collect(
                                 role: role(&meta.role),
                                 phase: saved_phase(&meta.terminal_phase),
                                 waiting_kind: None,
+                                idle_compact_due_at: None,
                                 context: None,
                                 revision: Revision(0),
                             };
@@ -266,6 +267,7 @@ pub(crate) fn collect(
                     role: role(&agent.role_name),
                     phase: phase(agent.phase),
                     waiting_kind: waiting_kind(agent),
+                    idle_compact_due_at: runtime.run_idle_compact_due(agent.run_id).map(UnixMillis),
                     context: runtime
                         .run_context_usage(agent.run_id)
                         .map(|usage| RunContextUsage {

@@ -25,6 +25,7 @@ use egui_commonmark::{TextMarksFn, TextPiece};
 pub(super) mod artifacts;
 pub(super) mod branching;
 mod cards;
+mod compaction;
 mod composing;
 pub(super) mod explain;
 mod shell_output;
@@ -639,6 +640,7 @@ fn drawn(message: &CommittedMessage) -> bool {
         MessageRole::Tool => message.tool.is_some(),
         MessageRole::Artifacts => message.presentation.is_some(),
         MessageRole::TurnBoundary => false,
+        MessageRole::Compaction => message.compaction.is_some(),
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
             !matches!(&message.content, MessageContent::Inline { text } if text.is_empty())
         }
@@ -859,6 +861,7 @@ fn message_row(
             }
             // A tool call is always drawn as part of its group.
             MessageRole::Tool | MessageRole::TurnBoundary => {}
+            MessageRole::Compaction => compaction::divider(ui, message),
             MessageRole::Artifacts => {
                 let mut env = cards::Env {
                     requested_bodies,

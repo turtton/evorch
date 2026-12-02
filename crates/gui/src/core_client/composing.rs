@@ -137,6 +137,7 @@ mod tests {
             context_len: None,
             tool: None,
             presentation: None,
+            compaction: None,
         }
     }
 
