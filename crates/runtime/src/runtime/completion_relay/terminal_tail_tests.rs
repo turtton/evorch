@@ -250,6 +250,82 @@ async fn shutdown_drains_the_run_return_that_still_holds_the_writer_lease() {
     );
 }
 
+/// #949: a failed shutdown fence skips the dispatch-tail drain, so a run
+/// return can still hold the writer lease after every other owner let it go.
+/// Without any drain, tearing down the Tokio runtime still releases it.
+#[test]
+fn failed_shutdown_fence_leaves_the_writer_lease_to_the_run_return_until_runtime_teardown() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = storage::StorageConfig {
+        db_path: root.join("terminal.db"),
+        ..Default::default()
+    };
+    let acquire_writer =
+        || storage::WriterLeases::acquire(&config.db_path, root, std::time::Duration::ZERO);
+    // Owned here, not by #[tokio::test]: dropping it is the step under test.
+    // Two workers: the held hook blocks one of them.
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let release = tokio.block_on(async {
+        let lease = Arc::new(acquire_writer().unwrap());
+        let maintenance =
+            storage::shared_with_wait(&config.db_path, root, std::time::Duration::ZERO).unwrap();
+        let storage = storage::Storage::open_with_writer_lease(
+            config.clone(),
+            maintenance.db_lease().unwrap(),
+            lease.db_lease(),
+        )
+        .unwrap();
+        let bus = Arc::new(EventBus::new(128));
+        let model = Arc::new(FinishingModel(tokio::sync::Semaphore::new(0)));
+        let runtime =
+            AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+                .with_run_store(crate::RunStore::open(&config, storage.handle()).unwrap());
+        runtime.set_disposal_context(lease, root.into(), root.join("sidebar.json"));
+
+        let run = runtime.delegate_background(Role::Worker, "finish".into(), RunConfig::default());
+        let execution = runtime.execution_snapshot(run).unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let notify = reached.clone();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.on_execution(HookPoint::RunReturning, &execution, move || {
+            notify.notify_one();
+            let _ = held.recv();
+        });
+        model.0.add_permits(1);
+        reached.notified().await;
+        assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
+
+        assert!(
+            runtime
+                .fence_dispatch_shutdown(|| async {
+                    Err::<(), String>("injected producer stop failure".into())
+                })
+                .await
+                .is_err(),
+            "the shutdown fence must fail, so no dispatch tail is drained"
+        );
+        storage.close();
+        drop((execution, runtime, maintenance));
+        assert!(
+            acquire_writer().is_err(),
+            "the held run return still owns the writer lease"
+        );
+        release
+    });
+    // Unblock the worker first; runtime teardown waits for every worker.
+    release.send(()).unwrap();
+    drop(tokio);
+    assert!(
+        acquire_writer().is_ok(),
+        "runtime teardown must release the writer lease without a drain"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retirement_and_terminal_relay_overlap_even_with_late_duplicate_stop_or_cancel() {
     for cancel in [None, Some(false), Some(true)] {

@@ -98,6 +98,45 @@ async fn failed_drain_still_flushes_bridge_and_keeps_leases() {
     ).count(), 1);
 }
 
+/// #949: an emergency drop skips shutdown; `Service::drop` only aborts the
+/// service tasks. The aborted futures and then the Tokio runtime teardown
+/// still release both writer leases without any drain.
+#[test]
+fn emergency_drop_releases_the_writer_leases_by_runtime_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    // Owned here, not by #[tokio::test]: dropping it is the step under test.
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (owners, db) = tokio.block_on(async {
+        let (owners, mut boot) = open(dir.path()).await;
+        assert!(boot.writer_leases.has_root_writer());
+        let db = boot.composition.storage.db_path.clone();
+        let runtime = boot.runtime.clone();
+        let (holding, dropped) = tokio::sync::oneshot::channel::<()>();
+        boot.services.start("holds-runtime", |_stop| async move {
+            // Ignores its stop signal: only the abort can drop this future.
+            let _held = (runtime, holding);
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        drop(boot);
+        assert!(
+            dropped.await.is_err(),
+            "the aborted service future must drop its runtime reference"
+        );
+        (owners, db)
+    });
+    drop(tokio);
+    let reopened =
+        storage::WriterLeases::acquire(&db, owners.path(), std::time::Duration::ZERO).unwrap();
+    assert!(
+        reopened.has_root_writer(),
+        "runtime teardown must release the root writer lease as well"
+    );
+}
+
 #[tokio::test]
 async fn original_restart_safe_point_still_allows_explicit_operator_shutdown() {
     let dir = tempfile::tempdir().unwrap();
