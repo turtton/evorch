@@ -171,6 +171,8 @@ pub fn parse_remote_slug(remote: &str) -> Option<String> {
 }
 
 fn slug_from_path(path: &str) -> Option<String> {
+    let path = path.split(['?', '#']).next()?.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     let owner = segments.next()?;
     let name = segments.next()?;
@@ -285,15 +287,30 @@ mod tests {
             Some("turtton/evorch")
         );
         assert_eq!(
-            parse_remote_slug("git@github.com:turtton/evorch.git").as_deref(),
+            parse_remote_slug("ssh://git@github.com/turtton/evorch.git").as_deref(),
             Some("turtton/evorch")
         );
         assert_eq!(
-            parse_remote_slug("ssh://git@github.com/turtton/evorch").as_deref(),
+            parse_remote_slug("git@github.com:turtton/evorch.git").as_deref(),
             Some("turtton/evorch")
         );
         assert_eq!(parse_remote_slug("not a remote"), None);
         assert_eq!(parse_remote_slug("https://github.com/only"), None);
+    }
+
+    #[test]
+    fn parse_remote_slug_does_not_return_credentials_query_or_fragment() {
+        for remote in [
+            "https://github.com/owner/repo?token=SECRET",
+            "https://github.com/owner/repo.git?token=SECRET",
+            "https://github.com/owner/repo#SECRET",
+            "https://github.com/owner/repo.git#SECRET",
+            "https://user:SECRET@github.com/owner/repo",
+        ] {
+            let slug = parse_remote_slug(remote).expect("the repository path is parseable");
+            assert_eq!(slug, "owner/repo", "{remote}");
+            assert!(!slug.contains("SECRET"), "{remote}");
+        }
     }
 
     // Given: a closed spawn fence / When: the label is derived / Then: the directory name
