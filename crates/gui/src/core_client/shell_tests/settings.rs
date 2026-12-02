@@ -6,7 +6,7 @@ use workbench_protocol::namespaces::{
     auth::{AuthQuery, AuthReply, AuthStatus, CredentialSlot, CredentialState, LoginMethod},
     settings::{
         CredentialRef, ModelKind, ModelView, ProviderKind, ProviderTemplate, ProviderView,
-        SettingsQuery, SettingsReply, SettingsRevision, SettingsSnapshot,
+        SettingsCommand, SettingsQuery, SettingsReply, SettingsRevision, SettingsSnapshot,
     },
 };
 
@@ -1039,4 +1039,157 @@ fn screen_with_models(
     screen.settle();
     screen.harness.run_steps(2);
     screen
+}
+
+fn idle_view(enabled: bool) -> workbench_protocol::namespaces::settings::FeatureSettingsView {
+    use workbench_protocol::namespaces::settings::{
+        FeatureSection, IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault,
+        IdleProviderDelay,
+    };
+    let mut saved = super::features::values(false);
+    saved.idle_compaction = IdleCompactionFeature {
+        enabled,
+        threshold_percent: 40,
+        compaction_enabled: true,
+        providers: vec![IdleProviderDelay {
+            profile: "claude".into(),
+            delay: IdleDelayChoice::Inherit,
+            models: vec![IdleModelDelay {
+                model: "claude-sonnet-5-5".into(),
+                delay: IdleDelayChoice::Minutes(30),
+            }],
+        }],
+    };
+    let mut view = super::features::view('a', saved, &[] as &[FeatureSection]);
+    view.idle_defaults = [
+        ("local", None),
+        ("codex", None),
+        ("claude", Some(55)),
+        ("api", Some(4)),
+    ]
+    .into_iter()
+    .map(|(profile, default_minutes)| IdleProfileDefault {
+        profile: profile.into(),
+        default_minutes,
+    })
+    .collect();
+    view
+}
+
+fn feature_view(action: &FeatureAction, enabled: bool) -> Option<FeatureReply> {
+    matches!(
+        action.request,
+        FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {}))
+    )
+    .then(|| {
+        FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
+            Box::new(idle_view(enabled)),
+        ))))
+    })
+}
+
+fn open_model_settings_with_idle(enabled: bool) -> Screen {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    open(&mut screen, "Model Settings", |action| {
+        settings_snapshot(action)
+            .or_else(|| auth_status(action))
+            .or_else(|| feature_view(action, enabled))
+    });
+    screen
+}
+
+// Given: Model Settings while idle compaction is off in the saved settings
+// When: it is opened
+// Then: the navigation has the three sections and no Compaction
+#[test]
+fn model_settings_has_no_compaction_section_while_the_feature_is_off() {
+    let screen = open_model_settings_with_idle(false);
+    for name in ["Providers", "Routing", "Agent Roles"] {
+        screen
+            .harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, name);
+    }
+    assert!(
+        screen
+            .harness
+            .query_by_role_and_label(egui::accesskit::Role::Button, "Compaction")
+            .is_none()
+    );
+}
+
+// Given: Model Settings while idle compaction is on, with a model override
+// When: the Compaction section is opened and a provider is set to Off and saved
+// Then: the table lists the providers with what each inherits and its Effective minutes, the
+//       model row shows its override, and one save names only the row that changed
+#[test]
+fn the_compaction_section_edits_rows_and_saves_only_what_changed() {
+    use workbench_protocol::namespaces::settings::{IdleDelayChange, IdleDelayChoice};
+    let mut screen = open_model_settings_with_idle(true);
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Compaction")
+        .click();
+    screen.harness.run_steps(8);
+    screen.settle();
+    let harness = &screen.harness;
+    harness.get_by_label("Compact idle threads using at least");
+    harness.get_by_label("Compact threads that wait for input before their prompt cache expires");
+    // The defaults of the kinds, from the core: Claude subscription 55, Claude API 4, the
+    // rest off.
+    harness.get_by_label("55m");
+    harness.get_by_label("4m");
+    assert_eq!(harness.query_all_by_label("off").count(), 2);
+    harness.get_by_label_contains("1 overridden");
+    assert!(
+        harness
+            .query_all_by_label_contains("while waiting")
+            .next()
+            .is_none()
+    );
+    screen.capture("compaction-section");
+
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "api idle compaction")
+        .click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Off").click();
+    screen.harness.run_steps(4);
+    screen
+        .harness
+        .get_by_label_contains("Unsaved changes: 1 setting");
+    screen
+        .harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Save compaction")
+        .click();
+    let sent: Vec<_> = screen
+        .settle()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Feature(FeatureAction {
+                request:
+                    FeatureRequest::Command(workbench_protocol::commands::Command::Settings(
+                        SettingsCommand::SaveFeatureSettings(save),
+                    )),
+                ..
+            }) => Some(save),
+            _ => None,
+        })
+        .collect();
+    let [save] = sent.as_slice() else {
+        panic!("one save was expected: {sent:?}");
+    };
+    assert_eq!(save.expected_revision.as_str(), "a".repeat(64));
+    let idle = save.changes.idle_compaction.as_ref().unwrap();
+    assert_eq!(idle.enabled, None);
+    assert_eq!(idle.threshold_percent, None);
+    assert_eq!(
+        idle.delays,
+        [IdleDelayChange {
+            profile: "api".into(),
+            model: None,
+            delay: IdleDelayChoice::Off,
+        }]
+    );
+    assert!(save.changes.pull_requests.is_none() && save.changes.browser.is_none());
 }

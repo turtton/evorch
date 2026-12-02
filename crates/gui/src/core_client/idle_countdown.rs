@@ -129,9 +129,18 @@ mod tests {
             show_at(ui, due, false, NOW);
             show_at(ui, None, true, NOW);
         });
-        harness.run();
+        harness.run_steps(2);
         harness.get_by_label("compact in 12m");
         harness.get_by_label("12m");
         assert_eq!(harness.query_all_by_label_contains("compact in").count(), 1);
+        if let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") {
+            let path = std::path::PathBuf::from(path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            harness
+                .render()
+                .unwrap()
+                .save(path.with_file_name(format!("{stem}-countdown.png")))
+                .unwrap();
+        }
     }
 }

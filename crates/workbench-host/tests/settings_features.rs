@@ -832,3 +832,42 @@ fn an_idle_threshold_or_delay_out_of_range_does_not_validate() {
         )
     );
 }
+
+#[tokio::test]
+async fn the_agent_runtime_follows_a_saved_idle_compaction_at_once() {
+    // Given: the real agent runtime behind the settings area, idle compaction off.
+    let runtime = common::runtime();
+    let mut f = Fixture::new(WITH_PROVIDERS, Arc::new(runtime.clone()));
+    let before = f.view();
+    assert!(!runtime.idle_compaction_settings().enabled);
+
+    // When: it is switched on with a threshold and a provider delay.
+    let done = f
+        .save_features(
+            "idle-runtime",
+            before.revision.clone(),
+            idle_patch(IdleCompactionPatch {
+                enabled: Some(true),
+                threshold_percent: Some(25),
+                delays: vec![IdleDelayChange {
+                    profile: "claude-api".into(),
+                    model: None,
+                    delay: IdleDelayChoice::Minutes(12),
+                }],
+            }),
+        )
+        .await;
+
+    // Then: the runtime holds exactly what the file says, so the view shows nothing waiting.
+    assert_eq!(done.operation.state, OperationState::Ready);
+    let running = runtime.idle_compaction_settings();
+    assert!(running.enabled);
+    assert_eq!(running.threshold_percent, 25);
+    assert_eq!(
+        running.providers["claude-api"].delay,
+        config::IdleDelay::Minutes(12)
+    );
+    let after = f.view();
+    assert!(after.restart_pending.is_empty());
+    assert_eq!(after.running.idle_compaction.threshold_percent, 25);
+}

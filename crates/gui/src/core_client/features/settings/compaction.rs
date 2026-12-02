@@ -225,7 +225,7 @@ fn row_editor(
                 ui.selectable_value(&mut row.mode, Mode::Custom, "Custom");
                 ui.selectable_value(&mut row.mode, Mode::Off, "Off");
             });
-        accessible(&combo.response, &format!("{label} idle compaction"));
+        super::rows::named_combo(&combo.response, &format!("{label} idle compaction"));
         if before.mode != Mode::Custom && row.mode == Mode::Custom {
             row.minutes = above.unwrap_or(START_MINUTES);
         }

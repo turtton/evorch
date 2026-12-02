@@ -39,6 +39,7 @@ pub(super) fn divider(ui: &mut Ui, message: &CommittedMessage) {
     };
     let idle = matches!(view.origin, CompactionOrigin::Idle { .. });
     let text = label(view);
+    let named = text.clone();
     let color = palette().TEXT_MUTED;
     let font = FontId::proportional(FONT_SMALL);
     let glyph = if idle {
@@ -52,6 +53,8 @@ pub(super) fn divider(ui: &mut Ui, message: &CommittedMessage) {
     let height = galley.size().y.max(ROW_DENSE * 0.75) + SP_2;
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, named.as_str()));
     let middle = rect.center();
     let content = galley.size().x + icon_width;
     let gap = SP_2;
@@ -113,5 +116,75 @@ mod tests {
     fn the_hint_counts_from_the_last_request() {
         assert!(IDLE_HINT.contains("last request"));
         assert!(!IDLE_HINT.contains("waiting"));
+    }
+}
+
+#[cfg(test)]
+mod draw_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use workbench_protocol::{
+        ids::{RunId, ThreadId},
+        views::{MessageContent, MessageRole},
+        wire::Sequence,
+    };
+
+    fn row(index: u64, origin: CompactionOrigin) -> CommittedMessage {
+        CommittedMessage {
+            thread: ThreadId::new("t").unwrap(),
+            run: RunId::new("r").unwrap(),
+            index: Sequence(index),
+            role: MessageRole::Compaction,
+            content: MessageContent::Inline {
+                text: String::new(),
+            },
+            tool: None,
+            context_len: None,
+            compaction: Some(CompactionView {
+                origin,
+                tokens_before: 182_000,
+                tokens_after: 24_000,
+            }),
+            presentation: None,
+        }
+    }
+
+    // Given: a manual and an idle divider
+    // When: they are drawn
+    // Then: each shows its sentence once, and a row without the data draws nothing
+    #[test]
+    fn both_dividers_are_drawn_and_a_row_without_data_is_not() {
+        let manual = row(1, CompactionOrigin::Manual);
+        let idle = row(2, CompactionOrigin::Idle { delay_minutes: 55 });
+        let bare = CommittedMessage {
+            compaction: None,
+            ..row(3, CompactionOrigin::Manual)
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(640.0, 160.0))
+            .build_ui(|ui| {
+                crate::theme::style::install_preset(
+                    ui.ctx(),
+                    crate::theme::style::ThemePreset::Graphite,
+                );
+                ui.label("Updated the README section.");
+                divider(ui, &manual);
+                ui.label("Thanks. Next, the changelog.");
+                divider(ui, &idle);
+                divider(ui, &bare);
+            });
+        harness.run_steps(3);
+        harness.get_by_label("Context compacted \u{b7} 182K \u{2192} 24K tokens");
+        harness
+            .get_by_label("Context compacted while idle (55 min) \u{b7} 182K \u{2192} 24K tokens");
+        if let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") {
+            let path = std::path::PathBuf::from(path);
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            harness
+                .render()
+                .unwrap()
+                .save(path.with_file_name(format!("{stem}-dividers.png")))
+                .unwrap();
+        }
     }
 }

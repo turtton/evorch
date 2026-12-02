@@ -701,7 +701,7 @@ fn run_summary(phase: RunPhase, kind: Option<RunWaitingKind>) -> RunSummary {
 
 // Given: a run waiting for a finished turn
 // When: its pages are cut and an approval then decides its phase
-// Then: a change of the reason or of the context alone leaves the ListRuns cursor valid, a
+// Then: a change of the reason, of the context or of the planned compaction time alone leaves the ListRuns cursor valid, a
 //       change of phase does not, and the approval takes the reason away
 #[test]
 fn only_a_change_of_phase_or_membership_invalidates_run_cursors() {
@@ -716,6 +716,7 @@ fn only_a_change_of_phase_or_membership_invalidates_run_cursors() {
         window_tokens: 2,
     });
     asking.revision = Revision(8);
+    asking.idle_compact_due_at = Some(workbench_protocol::wire::UnixMillis(1_800_000_240_000));
     assert_eq!(paging_shape(&idle), paging_shape(&asking));
     let running = run_summary(RunPhase::Running, None);
     assert_ne!(paging_shape(&idle), paging_shape(&running));

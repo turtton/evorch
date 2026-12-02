@@ -18,7 +18,7 @@ use workbench_protocol::{
     operation::{OperationState, OperationView},
 };
 
-fn values(pull_requests_on: bool) -> FeatureValues {
+pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
     FeatureValues {
         pull_requests: PullRequestFeature {
             enabled: pull_requests_on,
@@ -49,7 +49,11 @@ fn values(pull_requests_on: bool) -> FeatureValues {
     }
 }
 
-fn view(revision: char, saved: FeatureValues, restart: &[FeatureSection]) -> FeatureSettingsView {
+pub(super) fn view(
+    revision: char,
+    saved: FeatureValues,
+    restart: &[FeatureSection],
+) -> FeatureSettingsView {
     let mut running = saved.clone();
     // What the core runs differs from the file in the sections that wait for a restart.
     if restart.contains(&FeatureSection::Browser) {

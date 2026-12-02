@@ -7,8 +7,8 @@ use crate::{
     repo::event::{EventAccounting, append_event},
 };
 use event_bus::{
-    AgentRunPhase, DiagnosticEvent, DiagnosticSeverity, Event, EventKind, LifecycleEvent,
-    MessageEvent, ProviderEvent, ProviderFailureKind, ToolEvent,
+    AgentRunPhase, CompactionEvent, CompactionReason, DiagnosticEvent, DiagnosticSeverity, Event,
+    EventKind, LifecycleEvent, MessageEvent, ProviderEvent, ProviderFailureKind, ToolEvent,
 };
 use serde_json::{Value, json};
 
@@ -691,4 +691,110 @@ fn the_budget_of_a_presentation_covers_its_largest_view() {
     assert!(none >= (rows::PRESENTATION_TITLE_BYTES + rows::PRESENTATION_CAPTION_BYTES) * 2);
     assert!(one - none >= widest);
     assert_eq!(eight - none, 8 * (one - none));
+}
+
+fn compacted(reason: CompactionReason, before: u64, after: u64) -> CompactionEvent {
+    CompactionEvent::Compacted {
+        operation_id: "op".into(),
+        run_id: "run".into(),
+        reason,
+        threshold: 0.4,
+        context_window_tokens: 200_000,
+        window_source: Default::default(),
+        estimated_tokens_before: before,
+        estimated_tokens_after: after,
+        compacted_range_start: 1,
+        compacted_range_end: 4,
+        checkpoint_id: "ckpt".into(),
+        summary: "a summary that never reaches a row".into(),
+    }
+}
+
+// Given: every kind of compaction event, a failed attempt and a progress event
+// When: the committed rows are built, from the event alone and from the stored index
+// Then: only a manual and an idle success are rows, in order, with the delay the idle one fired
+//       with and the sizes, and nothing of the summary; the index agrees with the event
+#[test]
+fn only_a_manual_and_an_idle_success_are_compaction_rows() {
+    let db = Database::open_in_memory().unwrap();
+    scope(&db, &["run"]);
+    let events = [
+        compacted(CompactionReason::Automatic, 150_000, 20_000),
+        compacted(CompactionReason::Manual, 182_000, 24_000),
+        compacted(CompactionReason::Agent, 1, 1),
+        compacted(CompactionReason::ModelSwitch, 2, 2),
+        compacted(
+            CompactionReason::Idle {
+                delay_minutes: 55,
+                threshold_percent: 40,
+            },
+            90_000,
+            12_000,
+        ),
+    ];
+    for event in &events {
+        append(&db, event.clone());
+    }
+    append(
+        &db,
+        CompactionEvent::Aborted {
+            run_id: "run".into(),
+            operation_id: "op".into(),
+        },
+    );
+    append(
+        &db,
+        CompactionEvent::Progress {
+            run_id: "run".into(),
+            operation_id: "op".into(),
+            mode: event_bus::CompactionMode::Structural,
+            attempt: 1,
+            revision: 1,
+            delta: "partial summary".into(),
+        },
+    );
+
+    let expected = [
+        (
+            Role::Compaction,
+            rows::CompactionRow {
+                origin: rows::CompactionOrigin::Manual,
+                tokens_before: 182_000,
+                tokens_after: 24_000,
+            },
+        ),
+        (
+            Role::Compaction,
+            rows::CompactionRow {
+                origin: rows::CompactionOrigin::Idle { delay_minutes: 55 },
+                tokens_before: 90_000,
+                tokens_after: 12_000,
+            },
+        ),
+    ];
+    let kinds: Vec<EventKind> = events.iter().cloned().map(EventKind::from).collect();
+    let from_events: Vec<_> = kinds
+        .iter()
+        .filter_map(|kind| rows::committed(kind, false, None))
+        .map(|row| (row.role, row.compaction.unwrap()))
+        .collect();
+    assert_eq!(from_events, expected);
+
+    let indexed: Vec<_> = every_descriptor(&db, 50, Direction::Forward)
+        .into_iter()
+        .map(|d| (d.index, d.role, d.parts.len(), d.compaction.unwrap()))
+        .collect();
+    assert_eq!(
+        indexed,
+        [
+            (0, Role::Compaction, 0, expected[0].1),
+            (1, Role::Compaction, 0, expected[1].1),
+        ]
+    );
+    let mut backward: Vec<_> = every_descriptor(&db, 1, Direction::Backward)
+        .into_iter()
+        .map(|d| d.index)
+        .collect();
+    backward.sort_unstable();
+    assert_eq!(backward, [0, 1]);
 }
