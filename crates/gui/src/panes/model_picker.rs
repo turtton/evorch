@@ -40,6 +40,9 @@ pub const DAYBREAK_LABEL: &str = "Daybreak";
 pub const OPTIONS_HEADING: &str = "Options";
 /// The button that makes the options the selection.
 pub const APPLY_LABEL: &str = "Apply";
+/// Said after an Apply that found a chosen value no longer offered.
+pub const STALE_OPTIONS: &str =
+    "The model list changed: an option you chose is no longer offered. Choose again.";
 
 /// How the model button sits in its row.
 #[derive(Clone, Copy, Default)]
@@ -386,6 +389,7 @@ fn options_step(
     if keys.left || keys.right {
         state.step_value(profiles, keys.right);
     }
+    let refused = state.refused;
     let PickerStage::Options {
         draft,
         initial,
@@ -477,6 +481,13 @@ fn options_step(
             *focus = index;
         }
     }
+    if refused {
+        ui.label(
+            egui::RichText::new(STALE_OPTIONS)
+                .size(FONT_SMALL)
+                .color(palette().WARNING_FG),
+        );
+    }
     let mut apply = false;
     ui.horizontal(|ui| {
         ui.label(muted("Applies to next message"));
@@ -489,7 +500,7 @@ fn options_step(
         return None;
     }
     if apply || keys.enter {
-        return state.apply();
+        return state.apply(profiles);
     }
     None
 }

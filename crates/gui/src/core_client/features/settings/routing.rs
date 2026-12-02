@@ -604,6 +604,7 @@ fn candidates(
     let mut movement = None;
     let mut removal = None;
     let mut duplicate = None;
+    let mut retarget = None;
     let mut append = false;
     if let Some(candidates) = model.routes.get_mut(key) {
         egui::Grid::new(("candidates", key))
@@ -630,6 +631,7 @@ fn candidates(
                     if selected != candidate.profile {
                         refit = Some((index, selected));
                     }
+                    let before = candidate.model.clone();
                     let available = &choices[index];
                     let combo = egui::ComboBox::from_id_salt(("model", index))
                         .width(220.0)
@@ -651,6 +653,9 @@ fn candidates(
                             }
                         });
                     named_combo(&combo.response, &format!("{name} model override"));
+                    if candidate.model != before {
+                        retarget = Some(index);
+                    }
                     if candidate.auto {
                         muted_chip(ui, "auto")
                             .on_hover_text("Added automatically for the same models.dev model");
@@ -705,11 +710,18 @@ fn candidates(
             candidates.push(fresh);
         }
     }
+    // A row given another model (a copy is a new row) takes only the values that model offers;
+    // what it does not, or the list cannot confirm, is not carried over to be saved anew.
+    if let Some(index) = retarget {
+        model.keep_offered_attributes(key, index, details);
+    }
     if let Some(index) = duplicate {
         model.duplicate_candidate(key, index);
+        model.keep_offered_attributes(key, index + 1, details);
     }
     if let Some((index, profile)) = refit {
         if model.change_candidate_profile(key, index, &profile) {
+            model.keep_offered_attributes(key, index, details);
             model.validation_error = None;
         } else {
             model.validation_error = Some(format!(
@@ -885,13 +897,17 @@ mod attribute_tests {
     }
 
     /// The route `sol` over a Codex profile whose two models the list says different things of:
-    /// `two` offers fast and Blue only, `unread` is not in the list.
+    /// `two` offers fast and Blue only, `plain` neither, `unread` is not in the list.
     fn screen(candidates: Vec<RouteCandidateView>, listed: bool) -> Harness<'static, Routing> {
         let mut codex = provider(
             "codex",
             ProviderKind::OpenaiCodex,
             "two",
-            &[("two", ModelKind::Chat), ("unread", ModelKind::Chat)],
+            &[
+                ("two", ModelKind::Chat),
+                ("plain", ModelKind::Chat),
+                ("unread", ModelKind::Chat),
+            ],
             false,
         );
         codex.attributes = AttributeReach {
@@ -907,10 +923,13 @@ mod attribute_tests {
         let details = if listed {
             [(
                 "codex".to_owned(),
-                vec![caps(
-                    "two",
-                    [Supported, Unsupported, Supported, Unsupported],
-                )],
+                vec![
+                    caps("two", [Supported, Unsupported, Supported, Unsupported]),
+                    caps(
+                        "plain",
+                        [Unsupported, Unsupported, Unsupported, Unsupported],
+                    ),
+                ],
             )]
             .into()
         } else {
@@ -1061,5 +1080,77 @@ mod attribute_tests {
                 .query_by_label("sol candidate 1 speed Fast")
                 .is_none()
         );
+    }
+
+    /// The candidates the route would be saved with (what Save routing sends as `SaveRoute`).
+    fn saved(
+        harness: &Harness<'static, Routing>,
+    ) -> Vec<(Option<String>, ModelSpeed, DaybreakAccess)> {
+        let (_, candidates) = harness
+            .state()
+            .model
+            .validated_route("sol")
+            .expect("the route can be saved");
+        candidates
+            .iter()
+            .map(|candidate| candidate.to_wire())
+            .map(|wire| (wire.model, wire.speed, wire.daybreak))
+            .collect()
+    }
+
+    fn choose_model(harness: &mut Harness<'static, Routing>, row: usize, model: &str) {
+        harness
+            .get_by_label(&format!("sol candidate {row} model override"))
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label(model).click();
+        harness.run_steps(3);
+    }
+
+    // Given: a row of `two` at Fast and Blue, and a saved row of `unread` at Fast (unconfirmed)
+    // When: the first row is duplicated and the copy given `plain`, which offers neither; the
+    //       rows are then reordered
+    // Then: the copy of `two` keeps Fast and Blue (offered by the same model), the row given
+    //       `plain` drops them and can be chosen again, nothing unoffered is saved anew, and the
+    //       untouched saved row keeps its unconfirmed Fast through every edit and the reorder
+    #[test]
+    fn another_model_takes_only_the_values_it_offers() {
+        let mut harness = screen(
+            vec![
+                with_model("two", ModelSpeed::Fast, DaybreakAccess::Blue),
+                with_model("unread", ModelSpeed::Fast, DaybreakAccess::Off),
+            ],
+            true,
+        );
+        harness.get_by_label("Duplicate candidate 1").click();
+        harness.run_steps(3);
+        let fast_blue = (ModelSpeed::Fast, DaybreakAccess::Blue);
+        let unread = (
+            Some("unread".to_owned()),
+            ModelSpeed::Fast,
+            DaybreakAccess::Off,
+        );
+        let two = (Some("two".to_owned()), fast_blue.0, fast_blue.1);
+        assert_eq!(
+            saved(&harness),
+            vec![two.clone(), two.clone(), unread.clone()]
+        );
+
+        choose_model(&mut harness, 2, "plain");
+        let plain = (
+            Some("plain".to_owned()),
+            ModelSpeed::Standard,
+            DaybreakAccess::Off,
+        );
+        assert_eq!(
+            saved(&harness),
+            vec![two.clone(), plain.clone(), unread.clone()]
+        );
+        assert_eq!(segment(&harness, 2, "speed", "Fast"), (false, true));
+        assert_eq!(segment(&harness, 2, "Daybreak", "Blue"), (false, true));
+
+        harness.get_by_label("Move candidate 2 up").click();
+        harness.run_steps(3);
+        assert_eq!(saved(&harness), vec![plain, two, unread]);
     }
 }

@@ -406,6 +406,18 @@ summarizer = "structural"
             "input-derived cache must reuse the new prefix: {pair:?}"
         );
     }
+    if attributes {
+        // Across a turn that keeps the speed, the next input reuses all the previous turn sent.
+        for i in 1..choices.len() {
+            if choices[i].4 == choices[i - 1].4 {
+                let (previous, first) = (usage[i * 2 - 1], usage[i * 2]);
+                assert!(
+                    first.1 >= previous.0,
+                    "turn {i} reuses the previous turn's prefix: {previous:?} {first:?}"
+                );
+            }
+        }
+    }
     assert_eq!(mock.remaining_scripts(), 0);
     runtime.cancel(run).unwrap();
     runtime.wait(run).await.unwrap();

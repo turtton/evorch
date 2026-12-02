@@ -492,6 +492,32 @@ impl RoutingSettingsModel {
         )
     }
 
+    /// Keeps on candidate `index` of `route` only the speed and Daybreak its own profile and
+    /// model offer by `details`: called when the row is given another model or profile, or is
+    /// a new copy, so that a value of the model it had (or an unconfirmed one) is not saved for
+    /// the new one. The defaults are always offered, so the row can be chosen again.
+    pub fn keep_offered_attributes(
+        &mut self,
+        route: &str,
+        index: usize,
+        details: &BTreeMap<
+            String,
+            Vec<workbench_protocol::namespaces::settings::ModelCapabilities>,
+        >,
+    ) {
+        let Some(candidate) = self.routes.get(route).and_then(|list| list.get(index)) else {
+            return;
+        };
+        let options = self.candidate_options(candidate, details);
+        let candidate = &mut self.routes.get_mut(route).expect("route exists")[index];
+        if !options.speed.offers(candidate.speed) {
+            candidate.speed = Default::default();
+        }
+        if !options.daybreak.offers(candidate.daybreak) {
+            candidate.daybreak = Default::default();
+        }
+    }
+
     /// Puts a copy of candidate `index` right after it, so the copy can be given other
     /// attributes: the same model in two rows is two fallback members when they differ.
     pub fn duplicate_candidate(&mut self, route: &str, index: usize) {

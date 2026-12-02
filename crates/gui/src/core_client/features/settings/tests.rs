@@ -3391,4 +3391,82 @@ mod account {
         // Nothing of it was drawn: the settings stay closed.
         assert!(screen.query_by_label_contains("Daybreak Blue").is_none());
     }
+
+    /// The core announces settings saved at `saved` and applied at `applied`, and the screen
+    /// reads them (the providers unchanged).
+    fn saved_not_applied(screen: &mut Harness<'static, Screen>, saved: char, applied: char) {
+        screen.state_mut().feature.event(&UiEvent::Settings(
+            SettingsEvent::SettingsSnapshotChanged {
+                revision: revision(saved),
+                applied_revision: Some(revision(applied)),
+            },
+        ));
+        screen.run_steps(2);
+        let read = settings_asked(screen);
+        assert_eq!(read.len(), 1);
+        answer(
+            screen,
+            read[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::Settings(Box::new(
+                SettingsSnapshot {
+                    revision: revision(saved),
+                    applied_revision: Some(revision(applied)),
+                    apply_failure: None,
+                    document: DOCUMENT.into(),
+                    providers: work(),
+                    problem: None,
+                    provider_templates: provider_templates(),
+                },
+            ))))),
+        );
+    }
+
+    // Given: the model list of a saved Codex provider read while the saved settings are the
+    //        applied ones
+    // When: a save is not applied yet, and then it is
+    // Then: the chat's model picker is given nothing while the saved settings are not the ones
+    //       that run the next input (Routing still reads the saved lists); once they are applied
+    //       the same list is given again without a new read
+    #[test]
+    fn the_picker_is_given_model_lists_only_for_the_applied_settings() {
+        let mut screen = loaded_with(work());
+        let read = open_settled(
+            &mut screen,
+            &work(),
+            &status(vec![signed_in("work", 1, 100)]),
+        )
+        .remove(0);
+        answered(
+            &mut screen,
+            &read.operation_id,
+            CapabilityState::Supported,
+            CapabilityState::Supported,
+        );
+        assert!(
+            settings(&mut screen)
+                .applied_model_capabilities()
+                .contains_key("work")
+        );
+
+        saved_not_applied(&mut screen, 'b', 'a');
+        assert!(
+            settings(&mut screen)
+                .model_capabilities()
+                .contains_key("work")
+        );
+        assert!(
+            settings(&mut screen)
+                .applied_model_capabilities()
+                .is_empty()
+        );
+
+        saved_not_applied(&mut screen, 'b', 'b');
+        assert!(
+            settings(&mut screen)
+                .applied_model_capabilities()
+                .contains_key("work")
+        );
+        screen.run_steps(4);
+        assert!(fetches(&mut screen).is_empty());
+    }
 }

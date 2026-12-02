@@ -1535,3 +1535,47 @@ fn a_speed_chosen_in_the_picker_is_saved_for_the_next_input_only_on_apply() {
     assert!(chosen.daybreak.is_default() && chosen.reasoning_effort.is_none());
     screen.harness.get_by_label("Role: Worker");
 }
+
+/// Whether the screen asked the core, since the last call, to read the credential status or
+/// the providers again (the settings feature settling the credentials of a model list).
+fn credentials_read(screen: &mut Screen) -> bool {
+    use workbench_protocol::namespaces::auth::{AuthCommand, AuthQuery};
+    let mut read = false;
+    while let Ok(action) = screen.actions.try_recv() {
+        if let Action::Feature(FeatureAction { request, .. }) = action {
+            read |= matches!(
+                request,
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(_)))
+                    | FeatureRequest::Query(workbench_protocol::queries::Query::Auth(
+                        AuthQuery::GetCredentialStatus {}
+                    ))
+            );
+        }
+    }
+    read
+}
+
+// Given: a core whose profile `p` has a model catalog, the settings never opened
+// When: the composer is drawn, then its model picker is opened
+// Then: nothing is read for the model lists until the picker opens; opening it starts the
+//       credential sync that the model list read waits for
+#[test]
+fn opening_the_model_picker_starts_reading_the_model_lists() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    offer_models("fixture/default");
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0].attributes = workbench_protocol::model_attributes::AttributeReach {
+            fast: true,
+            catalog: true,
+        };
+    });
+    screen.settle();
+    screen.harness.run_steps(4);
+    assert!(
+        !credentials_read(&mut screen),
+        "nothing before the picker opens"
+    );
+    screen.harness.get_by_label("fixture/default").click();
+    screen.harness.run_steps(4);
+    assert!(credentials_read(&mut screen));
+}

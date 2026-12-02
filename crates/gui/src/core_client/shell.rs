@@ -615,7 +615,7 @@ impl TabViewer for Viewer<'_, '_> {
                     }),
                     self.pass
                         .settings()
-                        .map(|settings| settings.model_capabilities())
+                        .map(|settings| settings.applied_model_capabilities())
                         .unwrap_or_default(),
                     workspace.and_then(|w| thread.and_then(|t| w.model().details.get(t.as_str()))),
                     workspace.is_some_and(|w| {

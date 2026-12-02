@@ -219,6 +219,25 @@ impl SettingsFeature {
             .collect()
     }
 
+    /// [`Self::model_capabilities`] for what runs the next input (the chat's model picker): the
+    /// models the picker lists are those of the applied settings, and the lists here are read
+    /// for the saved providers. They are the same only while the saved settings are the applied
+    /// ones; until a save is applied nothing is given, so every value reads as unconfirmed
+    /// and cannot be chosen anew from a connection or account that is not in use yet. A
+    /// snapshot known to be outdated (being read again) proves nothing either.
+    pub fn applied_model_capabilities(&self) -> BTreeMap<String, Vec<ModelCapabilities>> {
+        match &self.snapshot {
+            Some(snapshot)
+                if !self.stale
+                    && !self.snapshot_in_flight
+                    && snapshot.applied_revision.as_ref() == Some(&snapshot.revision) =>
+            {
+                self.model_capabilities()
+            }
+            _ => BTreeMap::new(),
+        }
+    }
+
     /// Something that offers speeds and Daybreak (the chat's model picker) shows the profiles
     /// `names`: their model lists are read through the same path as the ACCOUNT card, without
     /// it having been opened, and with the credential status read first.

@@ -83,6 +83,9 @@ pub struct ModelPickerState {
     pub stage: PickerStage,
     /// The search box takes focus on the next frame, right after opening.
     pub focus_query: bool,
+    /// The last Apply found a value chosen in the draft no longer offered (the model list
+    /// changed while the picker was open): it was put back and nothing was chosen.
+    pub refused: bool,
 }
 
 impl ModelPickerState {
@@ -91,6 +94,7 @@ impl ModelPickerState {
         self.open = true;
         self.query.clear();
         self.stage = PickerStage::Models;
+        self.refused = false;
         self.focus_query = true;
         self.selected = picker_rows(profiles, "")
             .iter()
@@ -112,6 +116,7 @@ impl ModelPickerState {
     /// Back or Esc in the options step: the model list again, with nothing chosen.
     pub fn back(&mut self) {
         self.stage = PickerStage::Models;
+        self.refused = false;
         self.focus_query = true;
     }
 
@@ -139,16 +144,42 @@ impl ModelPickerState {
                     initial: model,
                     focus: 0,
                 };
+                self.refused = false;
                 None
             }
         }
     }
 
-    /// Apply or Enter in the options step: the draft is the selection.
-    pub fn apply(&mut self) -> Option<Option<ModelPreference>> {
-        let PickerStage::Options { draft, .. } = &self.stage else {
+    /// Apply or Enter in the options step: the draft is the selection, once each value changed
+    /// in it is still offered by `profiles` (what the picker shows now). A value that is not
+    /// (the model list changed while the picker was open) is put back to what it was, nothing
+    /// is chosen and [`Self::refused`] asks to choose again. A value kept from before (saved,
+    /// perhaps unconfirmed) is not judged: it was not chosen here.
+    pub fn apply(&mut self, profiles: &[ProfileSummary]) -> Option<Option<ModelPreference>> {
+        let PickerStage::Options { draft, initial, .. } = &mut self.stage else {
             return None;
         };
+        let efforts = effort_rows(initial, profiles);
+        let options = attribute_options(initial, profiles);
+        let mut stale = false;
+        if draft.reasoning_effort != initial.reasoning_effort
+            && !efforts.contains(&draft.reasoning_effort)
+        {
+            draft.reasoning_effort.clone_from(&initial.reasoning_effort);
+            stale = true;
+        }
+        if draft.speed != initial.speed && !options.speed.offers(draft.speed) {
+            draft.speed = initial.speed;
+            stale = true;
+        }
+        if draft.daybreak != initial.daybreak && !options.daybreak.offers(draft.daybreak) {
+            draft.daybreak = initial.daybreak;
+            stale = true;
+        }
+        self.refused = stale;
+        if stale {
+            return None;
+        }
         let chosen = draft.clone();
         self.close();
         Some(Some(chosen))
@@ -639,7 +670,7 @@ mod tests {
         // Left to the start is Default effort, which clears it; Apply takes the draft.
         state.step_value(&profiles, false);
         state.step_value(&profiles, false);
-        assert_eq!(state.apply(), Some(Some(preference("p", "deep"))));
+        assert_eq!(state.apply(&profiles), Some(Some(preference("p", "deep"))));
         assert!(!state.open);
         // Automatic routing is final at once.
         state.open(Some(&current), &profiles);
@@ -816,7 +847,7 @@ mod tests {
             state.move_focus(&profiles, true);
             state.step_value(&profiles, true);
             assert_eq!(
-                state.apply(),
+                state.apply(&profiles),
                 Some(Some(ModelPreference {
                     speed: ModelSpeed::Fast,
                     daybreak: DaybreakAccess::Blue,
@@ -888,6 +919,41 @@ mod tests {
                 selection_label(&preference("codex", "unread"), &profiles),
                 "codex / unread"
             );
+        }
+
+        // Given: the options of a model that offers Blue, with Blue chosen in the draft
+        // When: the model list changes while the picker is open (Blue no longer offered) and
+        //       Apply is pressed; then the draft is applied again as it was put back
+        // Then: the first Apply chooses nothing, puts Blue back to the saved Off and asks to
+        //       choose again; the second chooses Off. A saved unconfirmed value is applied as is
+        #[test]
+        fn apply_takes_only_values_the_current_list_still_offers() {
+            let offered = profiles();
+            let mut state = ModelPickerState::default();
+            state.open(None, &offered);
+            assert_eq!(state.choose_row(&row("three"), None, &offered), None);
+            state.draft_mut().unwrap().daybreak = DaybreakAccess::Blue;
+            let changed = codex(vec![
+                caps("two", [Supported, Unsupported, Supported, Unsupported]),
+                caps("three", [Supported, Supported, Unsupported, Unsupported]),
+            ]);
+            assert_eq!(state.apply(&changed), None);
+            assert!(state.open && state.refused);
+            assert_eq!(state.draft_mut().unwrap().daybreak, DaybreakAccess::Off);
+            assert_eq!(
+                state.apply(&changed),
+                Some(Some(preference("codex", "three")))
+            );
+            assert!(!state.refused);
+
+            let saved = ModelPreference {
+                speed: ModelSpeed::Fast,
+                ..preference("codex", "two")
+            };
+            let unread = codex(vec![]);
+            state.open(Some(&saved), &unread);
+            assert_eq!(state.choose_row(&row("two"), Some(&saved), &unread), None);
+            assert_eq!(state.apply(&unread), Some(Some(saved)));
         }
     }
 }
