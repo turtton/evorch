@@ -1775,11 +1775,11 @@ impl LoopState {
 }
 
 /// Paths of one call that select project rules once it succeeds: the `path` of
-/// read, write, edit and grep, and every path an apply_patch input names, as
+/// read, write, edit, grep and code_symbols, and every path an apply_patch input names, as
 /// written and including move sources and deleted files.
 fn call_rule_targets(name: &str, input: &Value) -> Vec<PathBuf> {
     match name {
-        "read" | "write" | "edit" | "grep" => input
+        "read" | "write" | "edit" | "grep" | "code_symbols" => input
             .get("path")
             .and_then(Value::as_str)
             .map(PathBuf::from)
@@ -2115,7 +2115,7 @@ mod tests {
             ]
             .map(PathBuf::from)
         );
-        for name in ["read", "write", "edit", "grep"] {
+        for name in ["read", "write", "edit", "grep", "code_symbols"] {
             assert_eq!(
                 call_rule_targets(name, &serde_json::json!({ "path": "src/lib.rs" })),
                 [PathBuf::from("src/lib.rs")],
@@ -2145,6 +2145,7 @@ mod tests {
         for (name, shared) in [
             ("read", true),
             ("grep", true),
+            ("code_symbols", true),
             ("apply_patch", false),
             ("edit", false),
             ("write", false),

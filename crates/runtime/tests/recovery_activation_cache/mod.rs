@@ -8,6 +8,7 @@ mod apply_patch_description;
 mod ask_user_schema;
 mod category_schema;
 mod child_completion;
+mod code_symbols;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluator_start_description;
@@ -56,6 +57,8 @@ enum SchemaCase {
     ShellWake,
     PlanDescription,
     PlanLink,
+    CodeSymbols,
+    CodeSymbolsUnchanged,
 }
 
 pub(super) fn settings(h: &Harness) -> Config {
@@ -314,6 +317,11 @@ async fn recover_case(
     let wait_liveness = matches!(schema_case, SchemaCase::WaitLiveness);
     let wait_union = matches!(schema_case, SchemaCase::WaitUnion);
     let child_completion = matches!(schema_case, SchemaCase::ChildCompletion);
+    let code_symbols = matches!(schema_case, SchemaCase::CodeSymbols);
+    let code_symbols_registered = matches!(
+        schema_case,
+        SchemaCase::CodeSymbols | SchemaCase::CodeSymbolsUnchanged
+    );
     let output_attachments = matches!(schema_case, SchemaCase::OutputAttachments);
     let review_of = matches!(schema_case, SchemaCase::ReviewOf);
     let plan_review_verdict = matches!(schema_case, SchemaCase::PlanReviewVerdict);
@@ -350,6 +358,7 @@ async fn recover_case(
         || ask_user
         || lane_send
         || categories
+        || code_symbols
         || apply_patch_description_change
         || matches!(schema_case, SchemaCase::Plan | SchemaCase::PlanRetry);
     // lane_send is offered to a lane-external root Orchestrator only, so its unchanged
@@ -363,6 +372,7 @@ async fn recover_case(
                 | SchemaCase::PlanReviewVerdictUnchanged
                 | SchemaCase::ChildCompletionUnchanged
                 | SchemaCase::AskUserUnchanged
+                | SchemaCase::CodeSymbolsUnchanged
         );
     let mut script = if tools_case {
         vec![
@@ -379,6 +389,9 @@ async fn recover_case(
     }
     if shell_poll {
         script.insert(0, shell_poll_schema::legacy_call());
+    }
+    if code_symbols {
+        script.insert(0, code_symbols::sent_call());
     }
     if plan_description {
         script.insert(0, plan_description::sent_call());
@@ -446,6 +459,8 @@ async fn recover_case(
             vec![Arc::new(tools::ApplyPatch::new())]
         } else if shell_poll {
             vec![shell_poll_schema::shell()]
+        } else if code_symbols_registered {
+            vec![Arc::new(tools::CodeSymbols::default())]
         } else {
             Vec::new()
         },
@@ -479,6 +494,7 @@ async fn recover_case(
             wait_liveness,
             wait_union,
             child_completion,
+            code_symbols,
             apply_patch_description,
             apply_patch_description_override: apply_patch_description_change,
             shell_poll: shell_poll && !shell_wake,
@@ -492,6 +508,8 @@ async fn recover_case(
         vec![Arc::new(tools::ApplyPatch::new()) as Arc<dyn Tool>]
     } else if shell_poll {
         vec![shell_poll_schema::shell()]
+    } else if code_symbols_registered {
+        vec![Arc::new(tools::CodeSymbols::default()) as Arc<dyn Tool>]
     } else {
         Vec::new()
     };
@@ -769,6 +787,7 @@ async fn recover_case(
             || wait_liveness
             || wait_union
             || child_completion
+            || code_symbols
             || question_listing
             || ask_user
             || lane_send
@@ -847,6 +866,7 @@ async fn recover_case(
                 || wait_liveness
                 || wait_union
                 || child_completion
+                || code_symbols
                 || question_listing
                 || ask_user
                 || lane_send
@@ -1160,6 +1180,28 @@ async fn recover_case(
                 .lock()
                 .unwrap(),
         );
+    }
+    if code_symbols {
+        code_symbols::assert_transition(
+            h.wire,
+            &requests,
+            after_index,
+            &old_input.request.tools,
+            &predecessor
+                .as_ref()
+                .unwrap()
+                .successor_tools
+                .lock()
+                .unwrap(),
+        );
+    }
+    if matches!(schema_case, SchemaCase::CodeSymbolsUnchanged) {
+        for request in &requests {
+            assert!(
+                request["tools"].to_string().contains("\"code_symbols\""),
+                "the unchanged control must carry code_symbols"
+            );
+        }
     }
     if child_completion {
         child_completion::assert_transition(

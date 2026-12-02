@@ -99,6 +99,7 @@ fn standard_executor_registers_apply_patch_as_seventh_tool() {
         names,
         [
             "apply_patch",
+            "code_symbols",
             "edit",
             "git_diff",
             "grep",

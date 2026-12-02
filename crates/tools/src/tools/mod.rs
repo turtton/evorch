@@ -5,6 +5,7 @@
 
 pub mod apply_patch;
 pub mod browser;
+pub mod code_symbols;
 pub mod edit;
 pub mod file_access;
 mod file_diff;
@@ -24,6 +25,7 @@ pub use self::apply_patch::ApplyPatch;
 pub use browser::{
     BROWSER_TOOL_NAMES, BrowserTool, BrowserToolOptions, GuardPolicy, browser_tools,
 };
+pub use code_symbols::CodeSymbols;
 pub use edit::Edit;
 pub use git_diff::GitDiff;
 pub use grep::Grep;
