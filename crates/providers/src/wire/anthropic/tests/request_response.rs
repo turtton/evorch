@@ -116,6 +116,7 @@ fn canonical_request_converts_to_anthropic_wire_shape() {
         ],
         tools: vec![ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "weather".to_string(),
             description: "天気を取得".to_string(),
             input_schema: json!({"type": "object"}),
@@ -207,6 +208,7 @@ fn top_level_schema_combinators_are_omitted_for_anthropic() {
         messages: vec![],
         tools: vec![ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "wait".to_string(),
             description: "待機".to_string(),
             input_schema: json!({

@@ -174,13 +174,20 @@ pub use runtime::{RecoveryActivationBoundary, TerminalTailLease};
 pub fn compiled_standard_tool_catalog() -> Vec<providers::ToolSpec> {
     tools::compiled_catalog::standard_tools()
         .into_iter()
-        .map(|s| providers::ToolSpec {
-            description_overridden: false,
-            name: s.name,
-            description: s.description,
-            input_schema: s.input_schema,
+        .map(|s| {
+            providers::ToolSpec {
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                name: s.name,
+                description: s.description,
+                input_schema: s.input_schema,
+            }
+            .with_codex_nullable_closed_mark()
         })
         .collect()
 }
 #[doc(hidden)]
 pub use prompt::model_preset::{FrozenModelSystem, InitialPromptSelection, ModelPresetSource};
+
+#[cfg(test)]
+mod codex_nullable_catalog_tests;

@@ -193,7 +193,7 @@ async fn non_handoff(wire: Wire) {
         wire,
         &requests,
         boundary,
-        &super::plan_description::old_tools(&successor),
+        &super::nullable_oracle::predecessor(super::plan_description::old_tools(&successor)),
         &successor,
     );
     assert_due_after_the_boundary(wire, &requests, boundary);

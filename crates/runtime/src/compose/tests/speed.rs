@@ -12,6 +12,7 @@ async fn fast_candidate_sends_the_model_id_unchanged_and_preserves_tools() {
     );
     let tools = vec![ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read_file".into(),
         description: "Read".into(),
         input_schema: serde_json::json!({"type": "object"}),

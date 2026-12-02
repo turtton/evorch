@@ -37,8 +37,10 @@ pub(super) fn assert_transition(
 ) {
     let before = &requests[boundary - 1];
     let after = &requests[boundary];
-    assert_eq!(old, old_tools(new));
-    let old_wait = old.iter().find(|t| t.name == "wait").unwrap();
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    // Only the expectation carries the mark the current build gives these tools.
+    let expected_old = &super::nullable_oracle::expected_all(old);
+    let old_wait = expected_old.iter().find(|t| t.name == "wait").unwrap();
     let new_wait = new.iter().find(|t| t.name == "wait").unwrap();
     // The predecessor really is the exclusive form, and the successor really is the union.
     assert_eq!(old_wait.input_schema["oneOf"].as_array().unwrap().len(), 3);
@@ -58,7 +60,10 @@ pub(super) fn assert_transition(
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
     assert_eq!(
-        old.iter().filter(|t| t.name != "wait").collect::<Vec<_>>(),
+        expected_old
+            .iter()
+            .filter(|t| t.name != "wait")
+            .collect::<Vec<_>>(),
         new.iter().filter(|t| t.name != "wait").collect::<Vec<_>>()
     );
 
@@ -76,7 +81,17 @@ pub(super) fn assert_transition(
             .filter(|(name, tool)| sent_after[*name] != **tool)
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(changed, ["wait"], "only the wait definition changes");
+        // The wait definition changes; so does every definition this build now sends in the
+        // strict-compatible form, which the predecessor build did not.
+        let mut expected_changed: Vec<&str> = expected_old
+            .iter()
+            .filter(|tool| tool.codex_nullable_closed_v1 || tool.name == "wait")
+            .map(|tool| tool.name.as_str())
+            .collect();
+        expected_changed.sort_unstable();
+        let mut changed = changed;
+        changed.sort_unstable();
+        assert_eq!(changed, expected_changed);
         assert_eq!(sent_before["wait"]["description"], old_wait.description);
         assert_eq!(sent_after["wait"]["description"], new_wait.description);
         let parameters = &sent_after["wait"]["parameters"];

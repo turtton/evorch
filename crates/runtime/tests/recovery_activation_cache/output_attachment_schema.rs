@@ -21,7 +21,10 @@ pub(super) fn assert_transition(
     old: &[ToolSpec],
     new: &[ToolSpec],
 ) {
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    let recorded = old;
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
     for name in ["delegate", "run_output"] {
@@ -42,7 +45,7 @@ pub(super) fn assert_transition(
             assert_eq!(a.input_schema, b.input_schema);
         }
     }
-    assert_tools_only(wire, requests, boundary, old, new);
+    assert_tools_only(wire, requests, boundary, recorded, new);
 }
 
 pub(super) fn assert_tools_only(
@@ -204,7 +207,9 @@ pub(super) async fn non_handoff_schema_case_with(
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
-        let old_catalog = before(&predecessor.successor_tools.lock().unwrap());
+        let old_catalog = super::nullable_oracle::predecessor(before(
+            &predecessor.successor_tools.lock().unwrap(),
+        ));
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
         new.resume_chat(

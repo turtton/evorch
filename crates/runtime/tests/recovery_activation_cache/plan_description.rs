@@ -61,6 +61,8 @@ pub(super) fn assert_transition(
     let after = &requests[boundary];
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     assert_eq!(
         wire_description(&before["tools"], READ),
         PREDECESSOR_READ,
@@ -251,7 +253,7 @@ pub(super) async fn non_handoff_with(wire: Wire, which: Predecessor) {
             wire,
             &requests,
             boundary,
-            &super::lane_open_plan_link::old_tools(&successor),
+            &super::nullable_oracle::predecessor(super::lane_open_plan_link::old_tools(&successor)),
             &successor,
         );
     } else if link {
@@ -259,7 +261,7 @@ pub(super) async fn non_handoff_with(wire: Wire, which: Predecessor) {
             wire,
             &requests,
             boundary,
-            &super::plan_link_tools::old_tools(&successor),
+            &super::nullable_oracle::predecessor(super::plan_link_tools::old_tools(&successor)),
             &successor,
         );
     } else {
@@ -267,7 +269,7 @@ pub(super) async fn non_handoff_with(wire: Wire, which: Predecessor) {
             wire,
             &requests,
             boundary,
-            &old_tools(&successor),
+            &super::nullable_oracle::predecessor(old_tools(&successor)),
             &successor,
         );
     }

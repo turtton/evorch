@@ -177,6 +177,7 @@ fn canonical_request_maps_to_chat_completions_json() {
         ],
         tools: vec![ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "weather".to_string(),
             description: "Get weather".to_string(),
             input_schema: json!({"type": "object"}),

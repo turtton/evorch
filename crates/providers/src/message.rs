@@ -255,12 +255,31 @@ pub struct ToolSpec {
     /// an explicit override may equal the canonical JSON description.
     #[serde(default, skip_serializing_if = "description_not_overridden")]
     pub description_overridden: bool,
+    /// Internal mark, never sent: this build owns the tool, reads a `null` in a
+    /// closed record's optional field as omitted, and the Codex projection of
+    /// `input_schema` ([`crate::wire::responses::project_closed_optionals`]) differs
+    /// from it. Only a marked tool is projected for Codex; an absent mark is false.
+    #[serde(default, skip_serializing_if = "description_not_overridden")]
+    pub codex_nullable_closed_v1: bool,
     /// 入力の JSON Schema。
     pub input_schema: serde_json::Value,
 }
 
 fn description_not_overridden(value: &bool) -> bool {
     !value
+}
+
+impl ToolSpec {
+    /// Sets the Codex mark for a build-owned tool whose `null`s the receiving side reads
+    /// as omitted: set exactly when the Codex projection differs from the canonical schema,
+    /// so a tool the projection leaves alone stays unmarked and serializes as before.
+    #[must_use]
+    pub fn with_codex_nullable_closed_mark(mut self) -> Self {
+        self.codex_nullable_closed_v1 =
+            crate::wire::responses::project_closed_optionals(&self.input_schema)
+                != self.input_schema;
+        self
+    }
 }
 
 /// トークン使用量。
@@ -669,6 +688,7 @@ mod tests {
             }],
             tools: vec![ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: "get_weather".to_string(),
                 description: "天気を取得する".to_string(),
                 input_schema: json!({ "type": "object" }),

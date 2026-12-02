@@ -68,6 +68,7 @@ mod tests {
             .into_iter()
             .map(|name| ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: name.into(),
                 description: format!("schema of {name}"),
                 input_schema: serde_json::json!({"const": name}),

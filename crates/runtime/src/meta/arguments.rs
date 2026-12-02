@@ -13,6 +13,198 @@ const EMPTY_IS_A_VALUE: &[(&str, &str)] = &[
     ("inspect_artifact", "text"),
 ];
 
+/// Treats a `null` supplied for a declared, optional property as omitted when that
+/// property's own schema rejects `null`. Codex is shown optional properties of closed
+/// records as required and nullable, and answers with `null` for the ones it has no value
+/// for; any other model may do the same.
+///
+/// The decision comes from the op's published schema only, never from the provider or
+/// from `additionalProperties`. Declared, non-required properties of the object, of
+/// objects reached through `properties` and of objects in arrays are covered. Where the
+/// schema selects between `anyOf` / `oneOf` branches, the branches the value can still
+/// match are found from required `const` / single-`enum` discriminators, required keys and
+/// the keys a closed branch allows. A `null` is removed only when every remaining
+/// branch agrees, so an undeclared key (`category` on the planner branch), a required
+/// property, a property whose schema accepts `null`, a free key of an open record and an
+/// array element itself stay for validation to reject or the handler to interpret.
+pub(super) fn omit_null_optional_arguments(name: &str, input: &mut Value) {
+    if let Some(op) = super::MetaOp::from_name(name) {
+        omit_null_optional(&op.spec().input_schema, input);
+    }
+}
+
+fn omit_null_optional(schema: &Value, value: &mut Value) {
+    match value {
+        Value::Object(object) => omit_null_in_object(schema, object),
+        Value::Array(items) => {
+            if let Some(item_schema) = array_item_schema(schema) {
+                for item in items {
+                    omit_null_optional(item_schema, item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `items` schema of an array value: the schema's own, or the only one among its
+/// `anyOf` / `oneOf` branches.
+fn array_item_schema(schema: &Value) -> Option<&Value> {
+    if let Some(items) = schema.get("items").filter(|items| items.is_object()) {
+        return Some(items);
+    }
+    let mut found = None;
+    for selection in ["anyOf", "oneOf"] {
+        for branch in schema
+            .get(selection)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(items) = array_item_schema(branch) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(items);
+            }
+        }
+    }
+    found
+}
+
+/// The schema nodes that together describe an object: the schema itself plus, for each
+/// `anyOf` / `oneOf` it holds, one branch the value can still match. One list per
+/// combination of branches.
+fn object_combinations<'a>(
+    schema: &'a Value,
+    object: &serde_json::Map<String, Value>,
+) -> Vec<Vec<&'a Value>> {
+    let mut combinations = vec![vec![schema]];
+    for selection in ["anyOf", "oneOf"] {
+        let Some(branches) = schema.get(selection).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut next = Vec::new();
+        for base in &combinations {
+            for branch in branches
+                .iter()
+                .filter(|branch| branch_may_match(branch, object))
+            {
+                for tail in object_combinations(branch, object) {
+                    let mut combination = base.clone();
+                    combination.extend(tail);
+                    next.push(combination);
+                }
+            }
+        }
+        combinations = next;
+    }
+    combinations
+}
+
+fn branch_may_match(branch: &Value, object: &serde_json::Map<String, Value>) -> bool {
+    if let Some(kind) = branch.get("type") {
+        let object_typed = match kind {
+            Value::String(kind) => kind == "object",
+            Value::Array(kinds) => kinds.iter().any(|kind| kind == "object"),
+            _ => true,
+        };
+        if !object_typed {
+            return false;
+        }
+    }
+    let properties = branch.get("properties").and_then(Value::as_object);
+    let required = branch
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    for key in required {
+        let Some(value) = object.get(key) else {
+            return false;
+        };
+        let fixed = properties
+            .and_then(|properties| properties.get(key))
+            .and_then(|property| {
+                property.get("const").or_else(|| {
+                    property
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .filter(|values| values.len() == 1)
+                        .map(|values| &values[0])
+                })
+            });
+        if fixed.is_some_and(|fixed| fixed != value) {
+            return false;
+        }
+    }
+    if branch.get("additionalProperties") == Some(&Value::Bool(false))
+        && let Some(properties) = properties
+        && object.keys().any(|key| !properties.contains_key(key))
+    {
+        return false;
+    }
+    true
+}
+
+fn omit_null_in_object(schema: &Value, object: &mut serde_json::Map<String, Value>) {
+    let combinations = object_combinations(schema, object);
+    let Some(first) = combinations.first() else {
+        return;
+    };
+    let declared = |nodes: &[&Value], key: &str| -> Vec<Value> {
+        nodes
+            .iter()
+            .filter_map(|node| node.get("properties")?.get(key))
+            .cloned()
+            .collect()
+    };
+    let removable = |nodes: &[&Value]| -> std::collections::BTreeSet<String> {
+        object
+            .iter()
+            .filter(|(_, value)| value.is_null())
+            .filter(|(key, _)| {
+                let schemas = declared(nodes, key);
+                !schemas.is_empty()
+                    && schemas
+                        .iter()
+                        .all(|property| !providers::wire::responses::accepts_null(property))
+                    && !nodes.iter().any(|node| {
+                        node.get("required")
+                            .and_then(Value::as_array)
+                            .is_some_and(|required| {
+                                required.iter().any(|name| name == key.as_str())
+                            })
+                    })
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
+    let removals = removable(first);
+    if combinations
+        .iter()
+        .all(|nodes| removable(nodes) == removals)
+    {
+        for key in &removals {
+            object.remove(key);
+        }
+    }
+    for (key, child) in object.iter_mut() {
+        let mut schemas: Vec<Value> = Vec::new();
+        for nodes in &combinations {
+            for schema in declared(nodes, key) {
+                if !schemas.contains(&schema) {
+                    schemas.push(schema);
+                }
+            }
+        }
+        if let [only] = schemas.as_slice() {
+            omit_null_optional(only, child);
+        }
+    }
+}
+
 /// Treats an empty string or empty array supplied for an optional property as
 /// omitted. Models tend to fill every property of a schema, using `""` or `[]`
 /// for the ones they have no value for.
@@ -126,7 +318,6 @@ mod tests {
     #[test]
     fn values_other_than_empty_string_or_array_are_not_touched() {
         for (name, input) in [
-            ("thread_read", json!({"thread":"t","around":null})),
             ("thread_read", json!({"thread":"t","around":" "})),
             ("thread_read", json!({"thread":"t","around":0})),
             ("thread_read", json!({"thread":"t","cursor":{}})),
@@ -181,6 +372,103 @@ mod tests {
         ] {
             assert_eq!(output[required], json!([]), "{required}");
         }
+    }
+
+    // Given: Codex-style calls that fill every optional property with null
+    // When: normalized
+    // Then: the nulls of declared optional properties that reject null are omitted, in
+    // nested records, array elements and the selected anyOf branch; nothing else changes
+    #[test]
+    fn null_optionals_are_omitted_where_the_schema_rejects_null() {
+        let delegate = json!({
+            "target": {"role": "worker", "category": null},
+            "prompt": "p", "review_of": null, "output_attachments": null,
+            "background": null, "interactive": null, "name": null, "plan_task_id": null,
+            "load_skills": null, "task": null
+        });
+        assert_eq!(
+            normalized("delegate", delegate.clone()),
+            json!({"target": {"role": "worker"}, "prompt": "p"})
+        );
+        assert_eq!(
+            normalized(
+                "thread_search",
+                json!({"query": null, "match": null, "kinds": null})
+            ),
+            json!({})
+        );
+        let attachments = json!({
+            "target": {"role": "worker"}, "prompt": "p",
+            "output_attachments": [{"run_id": "run-1", "output_ref": null}]
+        });
+        assert_eq!(normalized("delegate", attachments.clone()), attachments);
+        let ask = json!({"questions": [{"title": "t", "options": null, "blocking": null}]});
+        assert_eq!(
+            normalized("ask_user", ask),
+            json!({"questions": [{"title": "t"}]})
+        );
+        let once = normalized("delegate", delegate);
+        assert_eq!(normalized("delegate", once.clone()), once);
+    }
+
+    // Given: nulls that must stay for validation or the handler
+    // When: normalized
+    // Then: they are untouched: a required property, a property of a branch that does not
+    // declare it, a discriminator, a null the property accepts, an open record's free key,
+    // an array element and a null of another type's slot
+    #[test]
+    fn nulls_that_carry_meaning_or_are_invalid_are_left_alone() {
+        for (name, input) in [
+            (
+                "delegate",
+                json!({"target": {"role": "worker"}, "prompt": null}),
+            ),
+            ("delegate", json!({"target": {"role": null}, "prompt": "p"})),
+            ("delegate", json!({"target": null, "prompt": "p"})),
+            (
+                "delegate",
+                json!({"target": {"role": "planner", "category": null}, "prompt": "p"}),
+            ),
+            (
+                "delegate",
+                json!({"target": {"role": "worker", "unknown": null}, "prompt": "p"}),
+            ),
+            (
+                "delegate",
+                json!({"target": {"role": "worker"}, "prompt": "p", "unknown": null}),
+            ),
+            ("wait", json!({"run_ids": [null]})),
+            ("wait", json!({"mode": "bad", "run_id": "run-1"})),
+            ("lane_list", json!({"unknown": null})),
+        ] {
+            let output = normalized(name, input.clone());
+            let validator = jsonschema::validator_for(&tool_spec(name).input_schema).unwrap();
+            assert_eq!(output, input, "{name} {input}");
+            assert!(!validator.is_valid(&output), "{name} {input} stays invalid");
+        }
+        let open = json!({"run_id": "run-1", "message": "m", "extra": null});
+        assert_eq!(
+            normalized("send", open.clone()),
+            open,
+            "a free key keeps its null"
+        );
+        let reply = normalized(
+            "send",
+            json!({"run_id": "run-1", "message": "m", "kind": "reply", "reply_to": null}),
+        );
+        assert_eq!(
+            reply,
+            json!({"run_id": "run-1", "message": "m", "kind": "reply"})
+        );
+        let validator = jsonschema::validator_for(&tool_spec("send").input_schema).unwrap();
+        assert!(!validator.is_valid(&reply), "reply still needs reply_to");
+        let parent = json!({"expected_revision": 0, "operations": [
+            {"op": "add", "client_ref": "a", "title": "t", "parent": null, "description": null}
+        ]});
+        assert_eq!(
+            normalized("plan_update", parent)["operations"][0],
+            json!({"op": "add", "client_ref": "a", "title": "t", "parent": null})
+        );
     }
 
     #[test]

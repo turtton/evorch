@@ -51,6 +51,7 @@ pub use recovery_activation::{
     RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels,
 };
 pub use restart_handoff::PlannedToolSchemaBoundary;
+pub(crate) use restart_handoff::tools_differ_on_the_wire;
 pub use restart_transaction::{
     RestartAdoptionError, RestartAdoptionFailure, RestartCaptureSession, RestartPreflight,
     RestartRecipeDiagnosticMember, RestartRecipeMember, RestartRecipeObservation,

@@ -963,6 +963,13 @@ impl ToolExecutor {
             .is_some_and(|registered| registered.tool.requires_scope_gate())
     }
 
+    /// 登録済みツールが、型が許さない任意欄の `null` を省略として読むか。未登録・MCP は false。
+    pub fn reads_null_as_omitted(&self, tool_name: &str) -> bool {
+        self.tools
+            .get(tool_name)
+            .is_some_and(|registered| registered.tool.reads_null_as_omitted())
+    }
+
     /// 登録済みツールがこの呼び出しの進捗を結果に添えるかを返す。未登録なら false。
     pub fn reports_progress(&self, tool_name: &str, args: &serde_json::Value) -> bool {
         self.tools

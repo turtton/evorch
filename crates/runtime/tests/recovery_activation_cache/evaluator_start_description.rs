@@ -186,7 +186,7 @@ async fn non_handoff(wire: Wire) {
     );
     assert_eq!(description(definition(after, TOOL)), production);
     assert_ne!(production, PREDECESSOR_DESCRIPTION);
-    let mut expected_tools = before["tools"].clone();
+    let mut expected_tools = super::nullable_oracle::sent_now_all(before["tools"].clone());
     let at = expected_tools
         .as_array()
         .unwrap()

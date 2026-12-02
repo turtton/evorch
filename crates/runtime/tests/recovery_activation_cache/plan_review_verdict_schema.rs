@@ -55,7 +55,10 @@ pub(super) fn assert_transition(
     old: &[ToolSpec],
     new: &[ToolSpec],
 ) {
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    let recorded = old;
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
     let before = old.iter().find(|tool| tool.name == "delegate").unwrap();
@@ -97,7 +100,7 @@ pub(super) fn assert_transition(
             .unwrap()
             .contains("design constraints;")
     );
-    output_attachment_schema::assert_tools_only(wire, requests, boundary, old, new);
+    output_attachment_schema::assert_tools_only(wire, requests, boundary, recorded, new);
 }
 
 #[tokio::test]

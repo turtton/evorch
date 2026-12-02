@@ -262,6 +262,7 @@ mod tests {
         )];
         let tools = [providers::ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "big".into(),
             description: "d".repeat(20_000),
             input_schema: json!({"type": "object"}),
@@ -282,6 +283,7 @@ mod tests {
         )];
         let tools = [providers::ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "read".into(),
             description: "Read a file with bounded output".into(),
             input_schema: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
@@ -460,6 +462,7 @@ mod fresh_measurement_tests {
     fn tools() -> [ToolSpec; 1] {
         [ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "read".into(),
             description: "Read a file".into(),
             input_schema: serde_json::json!({"type": "object"}),

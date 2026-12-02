@@ -25,7 +25,9 @@ pub(super) fn assert_transition(
     let after = &requests[boundary];
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
     for name in ["user_answers", "subagent_questions"] {
@@ -158,7 +160,9 @@ async fn non_handoff_question_listing_catalog_restart_keeps_history_and_reuses_p
         old.stop(run, runtime::StopScope::SelfOnly).unwrap();
         events.extend(through_phase(&mut receiver, run, AgentRunPhase::Stopped).await);
         old.wait(run).await.unwrap();
-        let old_catalog = old_tools(&predecessor.successor_tools.lock().unwrap());
+        let old_catalog = super::nullable_oracle::predecessor(old_tools(
+            &predecessor.successor_tools.lock().unwrap(),
+        ));
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
         new.resume_chat(

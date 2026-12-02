@@ -255,6 +255,7 @@ mod tests {
     fn spec(name: &str) -> ToolSpec {
         ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: name.to_string(),
             description: format!("{name} ツール"),
             input_schema: serde_json::json!({ "type": "object" }),
