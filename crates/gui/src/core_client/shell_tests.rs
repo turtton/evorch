@@ -3647,6 +3647,7 @@ mod lanes;
 mod sidebar_lanes;
 
 mod band;
+mod band_eval;
 mod band_modes;
 mod branching;
 mod composer;

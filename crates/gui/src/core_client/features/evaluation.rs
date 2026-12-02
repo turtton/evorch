@@ -8,11 +8,14 @@
 //!
 //! The screen pages as the legacy Evaluations panel does: the groups, then one
 //! group's threads, then one thread's report, with a breadcrumb back.
+//!
+//! Apart from that screen, [`related`] reads the evaluations that name the selected thread,
+//! for the band of the Subagents tab, with a state of its own.
 use std::collections::BTreeMap;
 
 use super::diagnostics::read::{Phase, Read, phase_label};
 use super::layout::{bounded_list, paged_list};
-use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply};
+use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::panes::evaluation_widgets::{
     UNVERIFIED_HINT, crumb, group_badge, member_badge, member_is_active, problem_line, problem_word,
 };
@@ -20,6 +23,7 @@ use crate::panes::markdown_render::render_markdown;
 use crate::theme::text::{h3, h4, muted};
 use crate::theme::tokens::{SP_2, palette};
 use crate::theme::widgets::empty_state;
+use related::Related;
 use workbench_protocol::{
     events::UiEvent,
     handshake::Capability,
@@ -35,9 +39,18 @@ use workbench_protocol::{
 
 #[derive(Debug, Clone, Copy)]
 enum Pending {
-    List { generation: u64, append: bool },
-    Group { generation: u64 },
-    Report { generation: u64 },
+    List {
+        generation: u64,
+        append: bool,
+    },
+    Group {
+        generation: u64,
+    },
+    Report {
+        generation: u64,
+    },
+    /// A read of the thread's own evaluations ([`related`]), kept apart from the screen's.
+    Related(related::Pending),
 }
 
 pub struct EvaluationFeature {
@@ -62,6 +75,7 @@ pub struct EvaluationFeature {
     report_request: Option<GetEvaluationReport>,
     report: Option<EvaluationReportText>,
     report_due: bool,
+    related: Related,
 }
 
 impl Default for EvaluationFeature {
@@ -88,6 +102,7 @@ impl Default for EvaluationFeature {
             report_request: None,
             report: None,
             report_due: false,
+            related: Related::default(),
         }
     }
 }
@@ -233,6 +248,14 @@ impl Feature for EvaluationFeature {
         }
     }
 
+    fn as_evaluation(&self) -> Option<&EvaluationFeature> {
+        Some(self)
+    }
+
+    fn as_evaluation_mut(&mut self) -> Option<&mut EvaluationFeature> {
+        Some(self)
+    }
+
     fn reset(&mut self) {
         self.pending.clear();
         self.list_read.forget();
@@ -245,6 +268,11 @@ impl Feature for EvaluationFeature {
         self.list_due = true;
         self.group_due = self.selected.is_some();
         self.report_due = self.member.is_some();
+        self.related.reset();
+    }
+
+    fn maintain(&mut self, ctx: &mut FeatureContext<'_>, _visibility: Visibility) {
+        self.maintain_related(ctx);
     }
 
     fn event(&mut self, event: &UiEvent) {
@@ -255,6 +283,7 @@ impl Feature for EvaluationFeature {
         self.list_read.event(view);
         self.group_read.event(view);
         self.report_read.event(view);
+        self.related.event(view);
     }
 
     fn reply(&mut self, tag: u64, reply: FeatureReply) {
@@ -278,11 +307,13 @@ impl Feature for EvaluationFeature {
                     Pending::Report { generation } => {
                         self.report_read.fail(generation, error.message);
                     }
+                    Pending::Related(read) => self.fail_related(read, error.message),
                 }
                 return;
             }
         };
         match (pending, reply) {
+            (Pending::Related(read), reply) => self.accept_related(read, reply),
             (Pending::List { generation, append }, EvaluationReply::List(outcome)) => {
                 if let Some(list) =
                     self.list_read
@@ -603,72 +634,103 @@ impl EvaluationFeature {
     /// The member's page. While its group is re-read (Refresh, a reconnect) the
     /// summary is gone for a moment: the page keeps its place under the member id.
     fn member_page(&self, ui: &mut egui::Ui) {
-        let (Some(group), Some(member_id)) = (self.selected.as_ref(), self.member.as_ref()) else {
+        let (Some(group), Some(member)) = (self.selected.as_ref(), self.member.as_ref()) else {
             return;
         };
-        let shown = self.shown_member();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(h3(
-                shown.map_or_else(|| member_id.as_str().to_owned(), member_title)
-            ));
-            if let Some(member) = shown {
-                member_badge(ui, member.phase);
-            }
-        });
-        if let Some(member) = shown {
-            if member.phase == EvaluationMemberPhase::Unverified {
-                ui.colored_label(palette().WARNING_FG, UNVERIFIED_HINT);
-            }
-            ui.label(progress_text(member));
-            if let Some(failure) = &member.failure {
-                ui.colored_label(palette().ERROR_FG, format!("Failed: {failure}"));
-            }
-        }
-        ui.add_space(SP_2);
-        ui.label(h4("Report"));
-        if let Some(report) = &self.report {
-            match (report.artifact.presence, &report.text) {
-                (ArtifactPresence::Present, Some(text)) => {
-                    if text.truncated {
-                        ui.label(muted(format!(
-                            "Showing the start of report.md ({} of {} bytes).",
-                            text.text.len(),
-                            text.total_bytes
-                        )));
-                    }
-                    let id = format!(
-                        "core-evaluation-report-{}-{}",
-                        group.as_str(),
-                        member_id.as_str()
-                    );
-                    render_markdown(ui, &text.text, &id);
-                }
-                (ArtifactPresence::Problem, _) => {
-                    problem_line(ui, report.problem.map_or("unusable", problem_word));
-                }
-                _ if shown.is_some_and(|member| member_is_active(member.phase)) => {
-                    ui.label(muted(
-                        "The report is not there yet; the evaluation still runs.",
-                    ));
-                }
-                _ => {
-                    ui.label(muted("No report was produced."));
-                }
-            }
-        }
-        match shown.map(|member| member.replay.presence) {
-            Some(ArtifactPresence::Present) => {
-                ui.label(muted(
-                    "Replay: available (opening it needs the core client's replay view)",
-                ));
-            }
-            Some(ArtifactPresence::Problem) => {
-                ui.label(muted("Replay: unusable"));
-            }
-            Some(ArtifactPresence::Missing) | None => {}
-        }
+        member_view(
+            ui,
+            &MemberView {
+                group,
+                member,
+                shown: self.shown_member(),
+                report: self.report.as_ref(),
+                id_prefix: "core-evaluation-report",
+            },
+        );
     }
 }
 
+/// What a member's page is drawn from: the screen's own state and the band's both give it.
+pub(crate) struct MemberView<'a> {
+    pub group: &'a EvaluationGroupId,
+    pub member: &'a EvaluationMemberId,
+    /// The member as its group lists it; none while the group is read again.
+    pub shown: Option<&'a EvaluationMemberSummary>,
+    pub report: Option<&'a EvaluationReportText>,
+    /// What starts the id of the report's text, so that two views of one report do not share it.
+    pub id_prefix: &'a str,
+}
+
+/// A member's page: its progress, its report as it stands, and its replay. While its group
+/// is read again the summary is gone for a moment: the page keeps its place under the member id.
+pub(crate) fn member_view(ui: &mut egui::Ui, view: &MemberView<'_>) {
+    let MemberView {
+        group,
+        member: member_id,
+        shown,
+        report,
+        id_prefix,
+    } = *view;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(h3(
+            shown.map_or_else(|| member_id.as_str().to_owned(), member_title)
+        ));
+        if let Some(member) = shown {
+            member_badge(ui, member.phase);
+        }
+    });
+    if let Some(member) = shown {
+        if member.phase == EvaluationMemberPhase::Unverified {
+            ui.colored_label(palette().WARNING_FG, UNVERIFIED_HINT);
+        }
+        ui.label(progress_text(member));
+        if let Some(failure) = &member.failure {
+            ui.colored_label(palette().ERROR_FG, format!("Failed: {failure}"));
+        }
+    }
+    ui.add_space(SP_2);
+    ui.label(h4("Report"));
+    if let Some(report) = report {
+        match (report.artifact.presence, &report.text) {
+            (ArtifactPresence::Present, Some(text)) => {
+                if text.truncated {
+                    ui.label(muted(format!(
+                        "Showing the start of report.md ({} of {} bytes).",
+                        text.text.len(),
+                        text.total_bytes
+                    )));
+                }
+                let id = format!("{id_prefix}-{}-{}", group.as_str(), member_id.as_str());
+                render_markdown(ui, &text.text, &id);
+            }
+            (ArtifactPresence::Problem, _) => {
+                problem_line(ui, report.problem.map_or("unusable", problem_word));
+            }
+            _ if shown.is_some_and(|member| member_is_active(member.phase)) => {
+                ui.label(muted(
+                    "The report is not there yet; the evaluation still runs.",
+                ));
+            }
+            _ => {
+                ui.label(muted("No report was produced."));
+            }
+        }
+    }
+    match shown.map(|member| member.replay.presence) {
+        Some(ArtifactPresence::Present) => {
+            ui.label(muted(
+                "Replay: available (opening it needs the core client's replay view)",
+            ));
+        }
+        Some(ArtifactPresence::Problem) => {
+            ui.label(muted("Replay: unusable"));
+        }
+        Some(ArtifactPresence::Missing) | None => {}
+    }
+}
+
+pub mod related;
+#[cfg(test)]
+mod related_tests;
 #[cfg(test)]
 mod tests;

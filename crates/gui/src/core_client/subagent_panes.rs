@@ -14,6 +14,7 @@ use workbench_protocol::ids::{RunId, ThreadId};
 use workbench_protocol::views::RunPhase;
 
 use super::cache::Cache;
+use super::features::evaluation::related::EvalKey;
 
 mod band;
 mod browser_mode;
@@ -47,6 +48,9 @@ pub struct SubagentPanes {
     finished: Vec<RunId>,
     /// The finished subagent the band shows the text of.
     open: Option<RunId>,
+    /// The evaluation member the band shows the page of, in the place of a finished run: one
+    /// of the two is open at a time.
+    eval: Option<EvalKey>,
     /// The runs whose history this view keeps in the cache: the stacked ones and the open one.
     held: BTreeSet<RunId>,
     /// Whether the Subagents tab was drawn this frame.
@@ -63,6 +67,7 @@ impl SubagentPanes {
         if self.thread.as_ref() != thread {
             self.thread = thread.cloned();
             self.open = None;
+            self.eval = None;
             self.modes.clear();
         }
         self.running.clear();
@@ -137,17 +142,41 @@ impl SubagentPanes {
         self.open.as_ref().filter(|_| !self.finished.is_empty())
     }
 
+    /// The evaluation member open in the band.
+    pub fn open_eval(&self) -> Option<&EvalKey> {
+        self.eval.as_ref()
+    }
+
+    /// Whether the band shows the text of a finished run or the page of an evaluation.
+    pub fn is_open(&self) -> bool {
+        self.open().is_some() || self.eval.is_some()
+    }
+
     /// Opens the finished `run` in the band, or closes it when it is open already.
     pub fn toggle(&mut self, run: &RunId) {
         if self.open.as_ref() == Some(run) {
             self.open = None;
         } else if self.finished.contains(run) {
             self.open = Some(run.clone());
+            self.eval = None;
         }
+    }
+
+    /// Opens the evaluation member `key` in the band, or closes it when it is open already.
+    /// Returns whether it is open now.
+    pub fn toggle_eval(&mut self, key: &EvalKey) -> bool {
+        if self.eval.as_ref() == Some(key) {
+            self.eval = None;
+            return false;
+        }
+        self.eval = Some(key.clone());
+        self.open = None;
+        true
     }
 
     pub fn close(&mut self) {
         self.open = None;
+        self.eval = None;
     }
 
     fn mark_drawn(&mut self) {

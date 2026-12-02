@@ -627,6 +627,16 @@ pub trait Feature: Send {
         None
     }
 
+    /// The evaluation feature itself, for the evaluations of the selected thread that the
+    /// Subagents tab's band offers.
+    fn as_evaluation(&self) -> Option<&evaluation::EvaluationFeature> {
+        None
+    }
+
+    fn as_evaluation_mut(&mut self) -> Option<&mut evaluation::EvaluationFeature> {
+        None
+    }
+
     /// The browser feature itself, which the window gives its local preview renderer.
     fn as_browser_mut(&mut self) -> Option<&mut browser::BrowserFeature> {
         None
@@ -1386,6 +1396,50 @@ impl<'a> DockPass<'a> {
         if let Some(target) = chosen {
             observation.band_observe(target);
         }
+    }
+
+    /// What was read of the evaluations that name the selected thread, while the evaluation
+    /// feature is available.
+    pub fn related_evaluations(&self) -> Option<&evaluation::related::Related> {
+        self.is_available(FeatureId::Evaluation)
+            .then(|| self.features.iter().find_map(|f| f.as_evaluation()))
+            .flatten()
+            .map(evaluation::EvaluationFeature::related)
+    }
+
+    /// The Subagents tab shows `thread`: the evaluations that name it are read, when this is the
+    /// first time for it, in the evaluation feature's own context.
+    pub fn related_observe(&mut self, thread: &ThreadId) {
+        self.with_evaluation(|evaluation, ctx| evaluation.related_observe(thread, ctx));
+    }
+
+    /// The person asked for the evaluations of the thread to be read again.
+    pub fn related_refresh(&mut self) {
+        self.with_evaluation(|evaluation, ctx| evaluation.related_refresh(ctx));
+    }
+
+    /// The member opened in the band, or none: its report is read once.
+    pub fn related_select(&mut self, key: Option<evaluation::related::EvalKey>) {
+        self.with_evaluation(|evaluation, ctx| evaluation.related_select(key, ctx));
+    }
+
+    fn with_evaluation(
+        &mut self,
+        act: impl FnOnce(&mut evaluation::EvaluationFeature, &mut FeatureContext<'_>),
+    ) {
+        if self.minimized || !self.is_available(FeatureId::Evaluation) {
+            return;
+        }
+        let Some(evaluation) = self.features.iter_mut().find_map(|f| f.as_evaluation_mut()) else {
+            return;
+        };
+        let mut ctx = FeatureContext {
+            feature: FeatureId::Evaluation,
+            view: self.view,
+            frame: &mut self.frame,
+            data: self.data,
+        };
+        act(evaluation, &mut ctx);
     }
 
     /// The workspace feature while it is available.
