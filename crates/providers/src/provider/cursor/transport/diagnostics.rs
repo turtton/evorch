@@ -95,7 +95,7 @@ struct Sink {
     bus: Arc<EventBus>,
     run_id: Option<String>,
     model: String,
-    secret: String,
+    secrets: Vec<String>,
     advertised: Vec<String>,
 }
 impl Sink {
@@ -104,7 +104,10 @@ impl Sink {
         let unsafe_text = value.is_empty()
             || value.len() > MAX_LABEL
             || value.chars().any(|c| c.is_control() || c.is_whitespace())
-            || (!self.secret.is_empty() && value.contains(&self.secret));
+            || self
+                .secrets
+                .iter()
+                .any(|secret| !secret.is_empty() && value.contains(secret));
         if unsafe_text {
             "redacted".into()
         } else {
@@ -116,7 +119,7 @@ impl Sink {
             "kind={} provider=cursor model={} tool={}",
             finding.kind.as_str(),
             self.label(&self.model),
-            finding.tool,
+            self.label(&finding.tool),
         );
         if let Some(fingerprint) = finding.fingerprint {
             detail.push_str(&format!(
@@ -155,7 +158,11 @@ pub(super) struct ToolObservation {
 }
 
 impl ToolObservation {
-    pub(super) fn new(bus: Option<Arc<EventBus>>, request: &ChatRequest, secret: &str) -> Self {
+    pub(super) fn new(
+        bus: Option<Arc<EventBus>>,
+        request: &ChatRequest,
+        credentials: &super::super::CursorTokenBundle,
+    ) -> Self {
         let Some(bus) = bus else {
             return Self::default();
         };
@@ -172,7 +179,15 @@ impl ToolObservation {
                     .as_ref()
                     .map(|observation| observation.run_id.clone()),
                 model: request.model.clone(),
-                secret: secret.to_owned(),
+                secrets: [
+                    Some(&credentials.access_token),
+                    Some(&credentials.refresh_token),
+                    credentials.api_key.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
                 advertised: request.tools.iter().map(|tool| tool.name.clone()).collect(),
             }),
         }

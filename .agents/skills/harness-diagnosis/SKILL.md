@@ -116,7 +116,7 @@ cargo run -q -p evorch -- inspect events --around <unix-ns> [--window-ms 5000]
 - **記録のみの診断は候補にならない。** `ToolArgumentsMalformed`（ストリームで組み立てた tool-call 引数が JSON でなく、ツールは実行していない。detail に provider・model・長さ・sha256 先頭 16 桁。ツール名は載せない）、`CompactionFailed`（要約モデルや provider 側 compaction の失敗、要約サイズ制限）、`EscalationAdmissionFailed`（handoff 先 run を provider が受け付けなかった。ユーザーの停止では出ない）、`ProviderModelRoute`（Cursor が会話の route を決めたとき、role の effort がモデル名で固定された値に負けた（Info）か、アカウントのモデル一覧に無い・取得できずに ID から route を推測した（Warning）。detail に送ったモデル・パラメータ・要求/送信 effort・理由）は一時的・外部要因に分類され、diagnostics にだけ残る。疑うときは `events --run <id>` で直接探す。
 - **`CursorToolObservation`（記録のみ・Warning・候補にならない）。** Cursor の tool call まわりの異常を、実行も再試行もせずに残す。`events --run <id>` で探し、detail の `kind` で読む。`tool` は広告した tool 名か proto の固定名だけで、それ以外は `unknown`（未知名は平文で残さず、`len` と `sha256` 先頭 16 桁（元バイト列）で同じ名前かを照合する）。引数・本文・パス・command・Cursor の各 ID は残らない。
   - `mcp_name_mismatch`: 広告していない MCP 名が来て、従来どおり not-found を返した（名前のハッシュ）。
-  - `unsupported_native_exec`: native の read/shell など evorch が拒否した exec（throw と streamClose の送信後。引数部のハッシュ）。
+  - `unsupported_native_exec`: native の read/shell など evorch が拒否した exec（throw の送信が成功した時点で確定。引数部のハッシュ）。
   - `notification_without_exec`: 開始・完了の通知はあったが、**evorch が実行要求を受信しないまま**ストリームが正常終了した。Cursor 内部で実行されたかは分からない。正常終了時にだけ出て、エラー・中断では出ない。通知と実行要求は tool-call ID で突き合わせ、ID が読めず対応を決められないときは出さない。evorch が拒否した InteractionQuery 側の tool（web search など）でも出うる。
   - `serialized_call_in_text`: 最終の Text に `call:<namespace>:<tool>{` の形があった（`default_api` か広告した tool。コードフェンス・インラインコード・引用行は除く）。本文にあったことだけを示し、モデルが実行を意図したかは区別できない。ターンに 1 件。
   - `observed_model_calls_lower_bound`: その Run で見えた異なる model-call ID の数。本文だけの呼び出しは数えられないので**下限**で、ID が無ければ省略する。

@@ -26,6 +26,15 @@ struct Observed {
 }
 
 async fn run(frames: Vec<Proto>, with_bus: bool) -> Observed {
+    run_request(frames, with_bus, request(), token()).await
+}
+
+async fn run_request(
+    frames: Vec<Proto>,
+    with_bus: bool,
+    request: ChatRequest,
+    credentials: CursorTokenBundle,
+) -> Observed {
     let server = MockServer::start().await;
     Mock::given(path("/agent.v1.AgentService/RunSSE"))
         .respond_with(response(frames))
@@ -36,7 +45,7 @@ async fn run(frames: Vec<Proto>, with_bus: bool) -> Observed {
         .mount(&server)
         .await;
     let store = Arc::new(InMemoryCursorTokenStore::new());
-    store.save(&token()).unwrap();
+    store.save(&credentials).unwrap();
     let bus = Arc::new(event_bus::EventBus::new(256));
     let mut receiver = bus.subscribe();
     let client = CursorClient::new(
@@ -47,7 +56,7 @@ async fn run(frames: Vec<Proto>, with_bus: bool) -> Observed {
         store,
     )
     .unwrap();
-    let result = client.send(&ProviderAuth::new(""), &request()).await;
+    let result = client.send(&ProviderAuth::new(""), &request).await;
     let mut diagnostics = Vec::new();
     while let Some(Ok(event)) = receiver.recv().now_or_never() {
         if let event_bus::EventKind::Diagnostic(diagnostic) = event.kind
@@ -185,11 +194,15 @@ fn kinds(diagnostics: &[DiagnosticEvent]) -> Vec<String> {
 
 #[tokio::test]
 async fn unknown_mcp_names_are_recorded_by_hash_and_still_answered_not_found() {
-    // Given: one name in field 5 and one that only field 1 carries, neither advertised.
+    // Given: field 5 overrides an advertised field 1; another name only has field 1.
+    let preferred = Proto::new()
+        .string(1, "lookup")
+        .string(3, "c1")
+        .string(5, "NAME-SECRET");
     let fallback = Proto::new().string(1, "fallback-name").string(3, "c2");
     let observed = run(
         vec![
-            exec_mcp(1, "NAME-SECRET", "c1", false),
+            exec(1, Proto::new().message(11, preferred)),
             exec(2, Proto::new().message(11, fallback)),
             end(),
         ],
@@ -256,7 +269,10 @@ async fn native_exec_is_recorded_after_the_unchanged_throw_and_close() {
         .iter()
         .filter_map(|m| wire::nested(m, 5).unwrap())
         .map(|m| match wire::nested(m, 2).unwrap() {
-            Some(throw) => (wire::integer(throw, 1).unwrap().unwrap(), "throw"),
+            Some(throw) => {
+                assert_eq!(wire::string(throw, 4).unwrap(), "UNSUPPORTED_EXEC");
+                (wire::integer(throw, 1).unwrap().unwrap(), "throw")
+            }
             None => (wire::integer(child(m, 1), 1).unwrap().unwrap(), "close"),
         })
         .collect();
@@ -610,6 +626,37 @@ async fn diagnostics_carry_only_fixed_keys_and_no_wire_content() {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
+    }
+}
+
+#[tokio::test]
+async fn known_credentials_in_advertised_tool_and_model_labels_are_redacted() {
+    // Given: each credential is embedded in an advertised name and requested model.
+    let mut credentials = token();
+    credentials.api_key = Some("synthetic-api-secret".into());
+    for secret in [
+        &credentials.access_token,
+        &credentials.refresh_token,
+        credentials.api_key.as_ref().unwrap(),
+    ] {
+        let name = format!("mcp_{secret}");
+        let mut request = request();
+        request.model = format!("model_{secret}");
+        request.tools[0].name = name.clone();
+        let observed = run_request(
+            vec![notice(2, "e1", mcp_call(&name, "c1"), ""), end()],
+            true,
+            request,
+            credentials.clone(),
+        )
+        .await;
+        observed.result.unwrap();
+        assert_eq!(kinds(&observed.diagnostics), ["notification_without_exec"]);
+        let fields = fields(&observed.diagnostics[0]);
+        assert_eq!(fields["model"], "redacted");
+        assert_eq!(fields["tool"], "redacted");
+        // Then: no part of the new diagnostic event exposes the credential.
+        assert!(!format!("{:?}", observed.diagnostics).contains(secret));
     }
 }
 

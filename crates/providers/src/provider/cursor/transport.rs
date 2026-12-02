@@ -85,11 +85,14 @@ pub(super) async fn start(
     http: reqwest::Client,
     config: CursorConfig,
     profile: Option<String>,
-    token: String,
+    credentials: super::CursorTokenBundle,
     request: ChatRequest,
     mut conversation: tokio::sync::OwnedMutexGuard<Conversation>,
     route: super::models::ModelRoute,
 ) -> Result<DeltaStream, ProviderError> {
+    let diagnostics =
+        diagnostics::ToolObservation::new(config.event_bus.clone(), &request, &credentials);
+    let token = credentials.access_token;
     let body = history::build_run(&request, &mut conversation, &route)?;
     let mut observer = AttemptObserver::new(
         config.event_bus.clone(),
@@ -147,11 +150,6 @@ pub(super) async fn start(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
-    let diagnostics = diagnostics::ToolObservation::new(
-        transport.config.event_bus.clone(),
-        &request,
-        &transport.token,
-    );
     let run = Run {
         transport,
         bytes: Box::pin(response.bytes_stream()),
