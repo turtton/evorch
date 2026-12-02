@@ -61,6 +61,28 @@ The target must be a self-contained leaf role, with an optional public category
 owned by that role. Changes must be confined to the exact files in
 `allowed_changed_paths`.
 
+## Evaluating an unreleased build
+
+To evaluate a new build against real APIs without restarting the running core,
+create a worktree under `.worktrees/` and use its benchmark CLI; see [Usage](#usage)
+for record/replay commands. From that worktree, build `evorch`, `evorch-offline`
+and `evorch-js-worker` with the [sandbox-build wrapper](../.agents/skills/sandbox-build/SKILL.md).
+Follow the `guard-artifact.sh` prepare/bind sequence above, using a separate bundle
+directory for each build, and run with that build's `EVORCH_PROCESS_GUARD_BUNDLE`
+set (`process guard bundle validation failed` if unset).
+
+Point `--user-config` at a directory (for example, under `$TMPDIR`) containing a
+`config.toml` with the provider, routes and role chain. For Codex, reference an
+existing keyring entry as `credential = { type = "keyring", service = "evorch",
+account = "<existing account>" }`; do not copy credentials, and run outside the
+sandbox so Secret Service is reachable. A fixture `.agents/evorch/` is a later
+project layer and overrides user config. Keep Worker `review_models` routes out
+of the base chain or Reviewer delegation fails. Include `Cargo.lock` in Rust
+fixtures; otherwise Worker `cargo test` may change files and the trusted verifier
+rejects the trial. First use a low-budget, one-trial run to check authentication
+and recording, then start the main trial. Always use a new output directory;
+existing output directories cannot be reused.
+
 ## What the comparison measures
 
 A baseline completes the task and records a selected delegation's initial
