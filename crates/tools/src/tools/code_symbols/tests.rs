@@ -6,6 +6,7 @@ use secret_guard::SecretRedactor;
 
 use super::{CodeSymbols, Limits};
 use crate::error::ToolError;
+use crate::file_scope::FileScope;
 use crate::result::ToolResult;
 use crate::tool::Tool;
 
@@ -782,14 +783,14 @@ fn byte_limit_holds_after_redaction_makes_the_result_longer() {
     };
     let plain = SecretRedactor::with_known_values([]);
     let secret = SecretRedactor::with_known_values(["s3cr3tzz".to_owned()]);
-    let full = super::search(&request, &Limits::default(), &plain).unwrap();
+    let full = search_unrestricted(&request, &Limits::default(), &plain).unwrap();
     let limits = Limits {
         bytes: full.render().len(),
         ..Limits::default()
     };
 
-    let unredacted = super::search(&request, &limits, &plain).unwrap();
-    let report = super::search(&request, &limits, &secret).unwrap();
+    let unredacted = search_unrestricted(&request, &limits, &plain).unwrap();
+    let report = search_unrestricted(&request, &limits, &secret).unwrap();
     let delivered = ToolResult::success(report.render())
         .with_structured_content(true)
         .redacted_for_agent_with(&secret)
@@ -801,4 +802,13 @@ fn byte_limit_holds_after_redaction_makes_the_result_longer() {
     assert!(delivered.len() <= limits.bytes, "{}", delivered.len());
     assert!(!report.items.is_empty() && report.items.len() < 4);
     assert!(report.hits.contains(&super::LimitHit::Bytes));
+}
+
+fn search_unrestricted(
+    request: &super::Request,
+    limits: &Limits,
+    redactor: &SecretRedactor,
+) -> Result<super::Report, ToolError> {
+    let root = super::open_root(&FileScope::Unrestricted, &request.path)?;
+    super::search(request, root, limits, redactor)
 }

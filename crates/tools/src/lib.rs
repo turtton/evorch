@@ -11,6 +11,7 @@
 pub mod error;
 pub mod executor;
 pub mod file_observation;
+pub mod file_scope;
 pub mod image;
 pub mod lsp;
 pub mod mcp;

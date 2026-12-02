@@ -15,6 +15,8 @@ pub mod ledger;
 pub mod minimal;
 pub mod network;
 pub mod owned;
+#[cfg(unix)]
+pub mod pinned;
 pub mod policy;
 #[cfg(not(target_os = "linux"))]
 mod process;
@@ -24,8 +26,8 @@ pub mod session;
 pub use approval::{ApprovalGate, ApprovalOutcome};
 
 pub use boundary::{
-    AllowedRegions, BoundaryRegion, LivePaths, PathAccess, SandboxBoundary, ThreadReadDirectory,
-    region_access,
+    AllowedRegions, BoundaryRegion, LivePaths, PathAccess, RegionIdentity, SandboxBoundary,
+    ThreadReadDirectory, region_access,
 };
 pub use bwrap::{BwrapConfig, BwrapSandbox};
 pub use composition::production_sandbox;

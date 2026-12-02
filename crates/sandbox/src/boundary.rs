@@ -32,11 +32,37 @@ pub enum PathAccess {
     ReadWrite,
 }
 
+/// What a region's root must still be when it is opened: the run-start identity
+/// of a thread-only read directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionIdentity {
+    device: u64,
+    inode: u64,
+    private: bool,
+}
+
+impl RegionIdentity {
+    /// Whether `metadata`, taken from the opened root, is the pinned directory.
+    /// A private directory must also still belong to this user with mode 0700.
+    #[cfg(unix)]
+    pub(crate) fn matches(&self, metadata: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_dir()
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+            && (!self.private
+                || (metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.mode() & 0o7777 == 0o700))
+    }
+}
+
 /// One host path inside the boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundaryRegion {
     pub path: PathBuf,
     pub access: PathAccess,
+    /// Set for a thread-only directory: opening the region verifies it.
+    pub identity: Option<RegionIdentity>,
 }
 
 /// A list of directories that the host may replace while runs use it.
@@ -125,6 +151,16 @@ impl ThreadReadDirectory {
         &self.path
     }
 
+    /// The identity an opened root of this directory must still have.
+    #[cfg(unix)]
+    pub(crate) fn identity(&self) -> RegionIdentity {
+        RegionIdentity {
+            device: self.device,
+            inode: self.inode,
+            private: self.private,
+        }
+    }
+
     /// Attachment mounts must retain both their inode and their privacy.
     pub fn capture_private(path: &Path) -> std::io::Result<Self> {
         #[cfg(unix)]
@@ -210,11 +246,10 @@ impl SandboxBoundary {
         self
     }
 
-    pub(crate) fn current_thread_read_directories(&self) -> impl Iterator<Item = &Path> {
-        self.thread_read_only
-            .iter()
-            .filter(|dir| dir.is_current())
-            .map(ThreadReadDirectory::path)
+    pub(crate) fn current_thread_read_directories(
+        &self,
+    ) -> impl Iterator<Item = &ThreadReadDirectory> {
+        self.thread_read_only.iter().filter(|dir| dir.is_current())
     }
 
     #[must_use]
@@ -284,6 +319,7 @@ impl SandboxBoundary {
             .map(|mount| BoundaryRegion {
                 path: mount.host,
                 access: mount.access,
+                identity: mount.identity,
             })
             .collect()
     }
