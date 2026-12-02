@@ -168,6 +168,26 @@ async fn idle_summary_keeps_the_prefix_on(wire: Wire) {
         completed[6].1 >= completed[5].0,
         "the request after the replacement reuses the whole new prefix: {completed:?}"
     );
+    // The idle commit is a recorded boundary: only the request after the replacement is
+    // explained by it, the summary request and the follow-up are ordinary appends.
+    let diagnoses: Vec<_> = support::agent_diagnoses(&events)
+        .into_iter()
+        .map(|diagnosis| diagnosis.expect("every Agent request is diagnosed"))
+        .collect();
+    let explained: Vec<_> = diagnoses
+        .iter()
+        .enumerate()
+        .filter(|(_, diagnosis)| diagnosis.outcome == event_bus::CacheInputOutcome::Expected)
+        .collect();
+    assert_eq!(explained.len(), 1, "{diagnoses:?}");
+    let (at, replaced) = explained[0];
+    assert_eq!(replaced.boundaries, [event_bus::CacheBoundary::Compaction]);
+    assert_eq!(replaced.changed, [event_bus::CacheInputComponent::History]);
+    assert_eq!(
+        diagnoses[at + 1].outcome,
+        event_bus::CacheInputOutcome::Stable
+    );
+    support::assert_no_unexpected_input(&events);
 }
 
 /// S is A plus exactly two items: the final answer and the summary instruction, in order.

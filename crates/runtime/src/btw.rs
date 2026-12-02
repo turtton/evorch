@@ -154,6 +154,7 @@ impl BtwSnapshot {
             turn,
             run_id: self.source_run_id.clone(),
             purpose: event_bus::RequestPurpose::Compaction,
+            cache_observation: None,
         });
         Some(request)
     }

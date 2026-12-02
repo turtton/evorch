@@ -849,6 +849,17 @@ async fn an_input_during_the_summary_request_discards_it() {
         messages_of(a).len() + 2,
         "A, its final answer and the new question: no checkpoint, no instruction"
     );
+    // The summary lost to the input, so its replacement boundary was never committed: no
+    // request is explained by one, and none is reported as unexpected.
+    let diagnoses = support::agent_diagnoses(&world.events);
+    assert_eq!(diagnoses.len(), ordinary.len());
+    for diagnosis in diagnoses.iter().skip(1) {
+        assert_eq!(
+            diagnosis.as_ref().unwrap().outcome,
+            event_bus::CacheInputOutcome::Stable,
+            "{diagnoses:?}"
+        );
+    }
 }
 
 /// A tool call in the summary is never executed; the failure falls back to the
