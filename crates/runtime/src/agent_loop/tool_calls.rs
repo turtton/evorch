@@ -1813,11 +1813,19 @@ pub(crate) fn standard_tool_specs(executor: &tools::ToolExecutor) -> Vec<ToolSpe
     let mut specs: Vec<_> = executor
         .tool_specs()
         .into_iter()
-        .map(|spec| ToolSpec {
-            description_overridden: false,
-            name: spec.name,
-            description: spec.description,
-            input_schema: spec.input_schema,
+        .map(|spec| {
+            let spec = ToolSpec {
+                description_overridden: false,
+                codex_nullable_closed_v1: false,
+                name: spec.name,
+                description: spec.description,
+                input_schema: spec.input_schema,
+            };
+            if executor.reads_null_as_omitted(&spec.name) {
+                spec.with_codex_nullable_closed_mark()
+            } else {
+                spec
+            }
         })
         .collect();
     specs.extend(META_OPS.iter().map(|name| crate::meta::tool_spec(name)));

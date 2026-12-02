@@ -13,6 +13,7 @@
 //! - encrypted reasoning: scope 付き変換で確定 native item を再送し、SSE の raw done と
 //!   output position から canonical 順序を復元します。
 
+mod nullable;
 mod sse;
 
 use std::collections::BTreeSet;
@@ -25,6 +26,7 @@ use crate::message::{
 };
 use crate::models::CodexModelCapabilities;
 
+pub use nullable::{accepts_null, project_closed_optionals};
 pub use sse::ResponsesStreamInterpreter;
 
 /// Codex backend が reasoning effort 未指定時に要求する既定値。
@@ -428,10 +430,17 @@ impl ResponsesDialect {
     /// 検証用の完全な schema を持つため、送信直前に非対応 keyword を除いた写しを送ります。
     /// この拒否は Lite の namespace tool でしか観測されていないため、top-level `tools` を使う
     /// 要求と他 dialect の schema は変えません (送信済みの cache prefix を保つ)。
-    fn tool_parameters(self, schema: &serde_json::Value, lite: bool) -> serde_json::Value {
-        let mut parameters = schema.clone();
+    ///
+    /// Codex の印付き tool (`ToolSpec::codex_nullable_closed_v1`) だけは、閉じた record の任意欄を
+    /// すべて必須かつ null 許容にした写しを送ります。Lite では非対応 keyword を除いた後の schema を
+    /// 投影するので、除いた条件節は復活しません。
+    fn tool_parameters(self, tool: &ToolSpec, lite: bool) -> serde_json::Value {
+        let mut parameters = tool.input_schema.clone();
         if self == Self::Codex && lite {
             strip_unsupported_keywords(&mut parameters);
+        }
+        if self == Self::Codex && tool.codex_nullable_closed_v1 {
+            parameters = project_closed_optionals(&parameters);
         }
         parameters
     }
@@ -682,7 +691,7 @@ fn to_wire_tool(tool: &ToolSpec, dialect: ResponsesDialect, lite: bool) -> Tool 
     Tool::Function(FunctionTool {
         name: tool.name.clone(),
         description: tool.description.clone(),
-        parameters: dialect.tool_parameters(&tool.input_schema, lite),
+        parameters: dialect.tool_parameters(tool, lite),
         strict: dialect.function_strict(),
     })
 }
@@ -922,3 +931,6 @@ mod tests;
 
 #[cfg(test)]
 mod lite_tests;
+
+#[cfg(test)]
+mod nullable_wire_tests;

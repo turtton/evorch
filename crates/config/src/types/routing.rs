@@ -48,8 +48,8 @@ impl FallbackConfig {
 
 /// 失敗後のクールダウン期間 (ADR 0030)。
 ///
-/// Retry-After などプロバイダが期間を示した場合はそちらを優先する。認証エラーは
-/// 期間を持たず、runtime の再構成 (設定の再読み込み) まで続く。
+/// Retry-After などプロバイダが期間を示した場合はそちらを優先する。一般の認証エラーは
+/// この設定によらず、固定 60 秒プロファイル全体を止める。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CooldownConfig {

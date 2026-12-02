@@ -70,6 +70,7 @@ async fn preferred_unknown_model_preserves_tools_on_the_wire() {
             &[],
             &[providers::ToolSpec {
                 description_overridden: false,
+                codex_nullable_closed_v1: false,
                 name: "read".into(),
                 description: String::new(),
                 input_schema: json!({"type": "object"}),

@@ -56,6 +56,9 @@ impl SettingsFeature {
         let Some(tab) = self.modal_tab() else {
             return;
         };
+        self.compaction_sync();
+        let tab = self.modal_tab().unwrap_or(tab);
+        let tabs = self.modal_tabs();
         let busy = self.running();
         let snapshot = self.snapshot.clone();
         let details = self.model_capabilities();
@@ -64,7 +67,7 @@ impl SettingsFeature {
         let mut reload = false;
         let mut answer = None;
         let mut footer_action = None;
-        let action = settings_modal(egui_ctx, tab, busy, |ui, part| match part {
+        let action = settings_modal(egui_ctx, tab, tabs, busy, |ui, part| match part {
             ModalPart::HeaderRight => {
                 if let Some(modal) = &mut self.modal {
                     save = modal.header_profile(ui, busy).or(save.take());
@@ -75,6 +78,7 @@ impl SettingsFeature {
                 SettingsTab::Providers => {
                     provider_action = self.providers_body(ui, ctx, snapshot.as_ref(), height);
                 }
+                SettingsTab::Compaction => self.compaction_body(ui, busy),
                 _ => {
                     if let Some(modal) = &mut self.modal {
                         save = modal.body(ui, busy, height, &details).or(save.take());
@@ -88,6 +92,14 @@ impl SettingsFeature {
                 provider_action = provider.or(provider_action.take());
             }
         });
+        if tab == SettingsTab::Compaction {
+            match footer_action {
+                Some(FooterAction::Save) => self.compaction_save(ctx),
+                Some(FooterAction::Discard) => self.compaction_discard(),
+                _ => {}
+            }
+            footer_action = None;
+        }
         match (footer_action, &mut self.modal) {
             (Some(FooterAction::Save), Some(modal)) => save = modal.save_selected().or(save),
             (Some(FooterAction::Discard), Some(modal)) => modal.discard_selected(),
@@ -158,7 +170,11 @@ impl SettingsFeature {
             });
             return (answer, None, None);
         }
-        let section = self.modal.as_ref().and_then(Modal::footer_state);
+        let section = if self.modal_tab() == Some(SettingsTab::Compaction) {
+            self.compaction_footer()
+        } else {
+            self.modal.as_ref().and_then(Modal::footer_state)
+        };
         let providers = self.modal_tab() == Some(SettingsTab::Providers) && self.form.is_some();
         let summary = section.as_ref().and_then(|state| state.summary.clone());
         let state = if busy {

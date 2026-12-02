@@ -259,6 +259,7 @@ async fn search_uses_the_chat_fallback_pin_and_its_reasoning_effort() {
     };
     let specs = [ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "web_search".into(),
         description: "search".into(),
         input_schema: serde_json::json!({}),

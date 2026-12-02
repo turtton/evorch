@@ -107,6 +107,7 @@ mod tests {
             role: workbench_protocol::views::RunRole::Worker,
             phase,
             waiting_kind,
+            idle_compact_due_at: None,
             context: None,
             revision: workbench_protocol::wire::Revision(1),
         }

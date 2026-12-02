@@ -104,7 +104,7 @@ pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
         expected_definition(OVERRIDE_DESCRIPTION),
         "the new custom tool text must reach the wire"
     );
-    let mut expected_tools = before["tools"].clone();
+    let mut expected_tools = super::nullable_oracle::sent_now_all(before["tools"].clone());
     let patch = expected_tools
         .as_array_mut()
         .unwrap()
@@ -118,7 +118,7 @@ pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
     );
 }
 
-pub(super) fn assert_unchanged(requests: &[Value], boundary: usize) {
+pub(super) fn assert_unchanged(wire: Wire, requests: &[Value], boundary: usize) {
     let before = &requests[boundary - 1];
     let after = &requests[boundary];
     let expected = expected_definition(OLD_WIRE_DESCRIPTION);
@@ -132,10 +132,20 @@ pub(super) fn assert_unchanged(requests: &[Value], boundary: usize) {
         expected,
         "the unchanged successor must retain the legacy freeform definition"
     );
-    assert_eq!(
-        after["tools"], before["tools"],
-        "the unchanged handoff must not create a tool-schema boundary"
-    );
+    if matches!(wire, Wire::Codex) {
+        // The apply_patch definition is the one it was; the rest is sent in the form of this
+        // build, which is what makes the handoff a boundary on Codex.
+        assert_eq!(
+            after["tools"],
+            super::nullable_oracle::sent_now_all(before["tools"].clone()),
+            "only the strict-compatible Codex schemas change"
+        );
+    } else {
+        assert_eq!(
+            after["tools"], before["tools"],
+            "the unchanged handoff must not create a tool-schema boundary"
+        );
+    }
 }
 
 #[tokio::test]

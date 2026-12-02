@@ -6,6 +6,7 @@ pub(super) fn edit_specs() -> Vec<ToolSpec> {
         .into_iter()
         .map(|name| ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: name.into(),
             description: name.into(),
             input_schema: serde_json::json!({"type": "object"}),

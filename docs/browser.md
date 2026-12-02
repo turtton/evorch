@@ -185,6 +185,19 @@ including the ones runs build for their own sandbox, shares one agent browser.
 - A page that closed keeps its last frame with "The page was closed." The last
   frames of up to eight runs are kept. Pages do not survive a restart, so a
   saved layout does not bring the tab back.
+- The stacked panes of the Subagents tab can show a run's page too (the
+  **Browser** button of a pane, enabled while the core lists a page for that
+  run). It is the same single observation: the pane whose Browser or
+  **Observe this run** button was pressed last is watched, and every other
+  pane keeps its last frame as a still picture with its age ("12s ago") and
+  the same button. A pane whose still was pushed out of the eight kept says
+  "No image". The watch is held only while a pane (or the Browser tab) draws
+  that run's page; a pane scrolled out of view, switched back to its
+  transcript, or a minimized window lets it go, and no other pane takes it
+  over. The list of runs is read while the Subagents tab shows panes and again
+  every 30 seconds, so a page that opens later enables the button at the
+  next read (about 30 seconds in the normal case; the period waits while a read
+  is out and stops after a failed one until Retry list).
 
 The latest actions (every browser tool call, with failures), refused requests
 and closed dialogs are laid over the frame. Typed text is

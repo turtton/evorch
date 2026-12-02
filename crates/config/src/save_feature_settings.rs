@@ -10,8 +10,8 @@
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::{
-    BrowserToolsConfig, Config, ConfigError, PullRequestsConfig, ThreadRetentionConfig,
-    save_agent_features::table_at,
+    BrowserToolsConfig, Config, ConfigError, IdleCompactionConfig, IdleDelay, PullRequestsConfig,
+    ThreadRetentionConfig, save_agent_features::table_at,
 };
 
 /// The sections of the Features screen a save may replace. `None` leaves a section alone.
@@ -22,6 +22,7 @@ pub struct FeatureSettingsEdit {
     pub web_tools_enabled: Option<bool>,
     pub browser: Option<BrowserToolsConfig>,
     pub thread_retention: Option<ThreadRetentionConfig>,
+    pub idle_compaction: Option<IdleCompactionEdit>,
 }
 
 /// A TOML scalar the edit writes.
@@ -243,6 +244,9 @@ pub fn edit_feature_settings_text(
             was.archived_delete_after_days == retention.archived_delete_after_days,
         )?;
     }
+    if let Some(idle) = &edit.idle_compaction {
+        put_idle_compaction(&mut doc, idle, baseline)?;
+    }
     Ok(doc.to_string())
 }
 
@@ -275,6 +279,136 @@ impl FeatureSettingsEdit {
         {
             found.push("storage.thread_retention");
         }
+        if let Some(idle) = &self.idle_compaction {
+            let held = &config.compaction.idle;
+            if idle.enabled.is_some_and(|enabled| enabled != held.enabled) {
+                found.push("compaction.idle.enabled");
+            }
+            if idle
+                .threshold_percent
+                .is_some_and(|percent| percent != held.threshold_percent)
+            {
+                found.push("compaction.idle.threshold_percent");
+            }
+            if idle
+                .delays
+                .iter()
+                .any(|change| change.held_by(held) != change.delay)
+            {
+                found.push("compaction.idle.providers");
+            }
+        }
         found
     }
+}
+
+/// The changes to `[compaction.idle]` a save may make. Only what is named is written: the
+/// switch, the threshold and the delay of the provider or model rows that changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleCompactionEdit {
+    pub enabled: Option<bool>,
+    pub threshold_percent: Option<u32>,
+    pub delays: Vec<IdleDelayEdit>,
+}
+
+/// The delay of one provider profile (`model: None`) or one of its models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleDelayEdit {
+    pub profile: String,
+    pub model: Option<String>,
+    pub delay: IdleDelay,
+}
+
+impl IdleDelayEdit {
+    /// What the configuration holds for this row, with "no entry" as `Inherit`.
+    fn held_by(&self, idle: &IdleCompactionConfig) -> IdleDelay {
+        let entry = idle.providers.get(&self.profile);
+        match &self.model {
+            None => entry.map_or(IdleDelay::Inherit, |entry| entry.delay),
+            Some(model) => entry
+                .and_then(|entry| entry.models.get(model))
+                .copied()
+                .unwrap_or(IdleDelay::Inherit),
+        }
+    }
+}
+
+/// Removes the table at `tables` when it is there and holds nothing any more.
+fn prune_empty(doc: &mut DocumentMut, tables: &[&str]) {
+    let Some((last, parents)) = tables.split_last() else {
+        return;
+    };
+    let mut table = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
+    for name in parents {
+        let Some(next) = table.get_mut(name).and_then(Item::as_table_like_mut) else {
+            return;
+        };
+        table = next;
+    }
+    if table
+        .get(last)
+        .and_then(Item::as_table_like)
+        .is_some_and(toml_edit::TableLike::is_empty)
+    {
+        table.remove(last);
+    }
+}
+
+fn put_idle_delay(
+    doc: &mut DocumentMut,
+    was: &IdleCompactionConfig,
+    change: &IdleDelayEdit,
+) -> Result<(), ConfigError> {
+    if change.held_by(was) == change.delay {
+        return Ok(());
+    }
+    let profile = change.profile.as_str();
+    let row: Vec<&str> = match &change.model {
+        None => vec!["compaction", "idle", "providers", profile],
+        Some(_) => vec!["compaction", "idle", "providers", profile, "models"],
+    };
+    let key = change.model.as_deref().unwrap_or("delay");
+    match change.delay {
+        IdleDelay::Inherit => {
+            remove(doc, &row, key)?;
+            if change.model.is_some() {
+                prune_empty(doc, &row);
+            }
+            prune_empty(doc, &row[..4]);
+            Ok(())
+        }
+        IdleDelay::Minutes(minutes) => put(doc, &row, key, &Scalar::int(minutes)?, false),
+        IdleDelay::Off => put(doc, &row, key, &Scalar::Text("off".to_owned()), false),
+    }
+}
+
+fn put_idle_compaction(
+    doc: &mut DocumentMut,
+    edit: &IdleCompactionEdit,
+    baseline: &Config,
+) -> Result<(), ConfigError> {
+    let was = &baseline.compaction.idle;
+    let table = ["compaction", "idle"];
+    if let Some(enabled) = edit.enabled {
+        put(
+            doc,
+            &table,
+            "enabled",
+            &Scalar::Bool(enabled),
+            was.enabled == enabled,
+        )?;
+    }
+    if let Some(percent) = edit.threshold_percent {
+        put(
+            doc,
+            &table,
+            "threshold_percent",
+            &Scalar::int(percent)?,
+            was.threshold_percent == percent,
+        )?;
+    }
+    for change in &edit.delays {
+        put_idle_delay(doc, was, change)?;
+    }
+    Ok(())
 }

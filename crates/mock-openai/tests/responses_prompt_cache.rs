@@ -152,6 +152,7 @@ fn chat_request(messages: Vec<Message>) -> ChatRequest {
         messages,
         tools: vec![providers::ToolSpec {
             description_overridden: false,
+            codex_nullable_closed_v1: false,
             name: "read".into(),
             description: "Read".into(),
             input_schema: json!({"type": "object"}),

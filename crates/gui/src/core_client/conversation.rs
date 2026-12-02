@@ -220,6 +220,12 @@ impl ConversationPane {
             self.approval_reads.clear();
         }
     }
+
+    /// The bodies already asked of this projection, which the last lines of a pane's run
+    /// ask through as the transcript does: one read per body whoever shows it.
+    pub(super) fn requested_bodies(&mut self) -> &mut BTreeSet<String> {
+        &mut self.requested_bodies
+    }
 }
 
 pub struct ConversationIo<'a> {
@@ -1350,6 +1356,10 @@ fn status_strip(
             NEW_CONVERSATION_WALL.to_owned()
         };
         metric_detailed(ui, &wall_label, THREAD_WALL_HINT, false);
+        crate::core_client::idle_countdown::show(
+            ui,
+            current.and_then(|run| run.idle_compact_due_at),
+        );
         if wall.is_some_and(|wall| wall.running()) {
             ui.ctx().request_repaint_after(WALL_REPAINT);
         }

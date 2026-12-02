@@ -59,8 +59,12 @@ requests are supported.
 
 Authentication, quota, rate limiting, temporary failures and unsupported
 endpoints (404/405) advance the chain. Routing health and Retry-After handling
-are shared with chat: auth pauses the profile until recomposition; quota and
-429 use the existing cooldown policy (including Retry-After for quota).
+are shared with chat: general auth failures (HTTP 401/403, except a Kimi usage
+limit classified as quota) pause the whole profile for a fixed 60 seconds,
+independent of `routing.cooldown` and `Retry-After`. The run-scoped cooldown
+expires at its deadline, making the profile eligible for a future request; it
+does not trigger an automatic retry. Quota and 429 use the existing cooldown
+policy (including Retry-After for quota).
 Other image failures, including server/timeout/transport errors and unsupported
 404/405 endpoints, pause only the image candidate `(profile, model)` for **60
 seconds**. This additional in-memory health registry uses the existing router

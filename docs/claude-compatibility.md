@@ -251,6 +251,56 @@ The WebSearch auxiliary request in the 2.1.322 capture used
 and no thinking. The earlier note about a forced choice comes from static analysis
 of 2.1.295 and was not re-measured here.
 
+## Agent SDK / `claude` CLI migration assessment (deferred)
+
+Keep the current compatibility path; migration through the Agent SDK or official
+`claude` CLI is deferred. Offline wire validation confirmed that migration cannot
+meet the `AGENTS.md` Cache correctness gate without weakening it.
+
+The validation launched Claude Code 2.1.329 with
+`claude -p --input-format stream-json --output-format stream-json`, and observed
+wire requests through a local mock Messages API using fictitious credentials.
+No real account or real service communication was used.
+
+- After `set_model` switches Sonnet to Opus, the first ordinary follow-up rewrites
+  a previously sent message's content from an array to a string. It reproduces
+  with `ENABLE_TOOL_SEARCH=false` and `--resume --model`; Sonnet to Haiku preserves
+  it. This is history mutation on a normal turn.
+- Resuming a host-seeded transcript with native user/assistant frames does not
+  flatten it, but drops the leading reminder already sent, so the prefix differs.
+  Resuming a CLI-generated transcript preserves the prefix.
+- `/compact` issues two summarization requests. With default settings, the
+  `x-anthropic-billing-header` block changes after compaction.
+- The default cache TTL uses a 1h marker. Setting
+  `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` matches the current oracle under the same
+  normalization.
+- `--system-prompt` leaves the SDK's fixed preamble in place.
+  `CLAUDE_CODE_ATTRIBUTION_HEADER=0` removes the billing block.
+
+- Conditional: fixed-model resident sessions work with TTL 5m and attribution disabled.
+- `--tools '' --strict-mcp-config` with stdio MCP supports host-side tool
+  execution with stable `mcp__`-prefixed names. If permission denies a call, the
+  CLI creates an `is_error` result and sends it back to the model.
+- `DISABLE_AUTO_COMPACT=1` suppresses automatic compaction. `stream_event`
+  partials, `cache_read`/`cache_creation` usage, and rate-limit events with 5h/7d
+  utilization and reset times are exposed; a 429 is converted to a synthetic
+  result.
+
+### Prior art and reconsideration
+
+[senpi](https://github.com/code-yeongyu/senpi/tree/210d4b1a2c65a247cdd8cc5666a9a62306c0c94a)
+([issue #1977](https://github.com/code-yeongyu/senpi/issues/1977)) and
+[OpenCode](https://github.com/anomalyco/opencode/tree/c5cc9369c8bd9295b6cc46f099870841c556ef83)
+([PR #58782](https://github.com/anomalyco/opencode/pull/58782)) both use the TypeScript
+Agent SDK for resident sessions, resume, and host-side tool execution through MCP.
+Both flatten or fork history; neither demonstrates compliance with this cache contract.
+
+Reassess only when a new CLI/SDK passes the same offline wire validation and
+shows (a) model switches do not rewrite sent messages on ordinary turns, (b) resume
+from a host-seeded transcript preserves the prefix, and (c) compaction is one
+explicit request boundary. Migration remains deferred while the cache contract
+is unmet.
+
 ## Updating the profile
 
 Use the repository's [Claude Code compatibility skill](../.agents/skills/claude-code-compatibility/SKILL.md)

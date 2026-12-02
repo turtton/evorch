@@ -868,7 +868,7 @@ impl RoutedModel {
             &route.model_id,
             failure,
             retry_after,
-            std::time::Instant::now(),
+            tokio::time::Instant::now().into_std(),
         ) else {
             return;
         };

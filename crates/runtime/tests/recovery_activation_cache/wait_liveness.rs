@@ -26,7 +26,9 @@ pub(super) fn assert_transition(
     let after = &requests[boundary];
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
-    assert_eq!(old, old_tools(new));
+    assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new));
     let old_wait = old.iter().find(|t| t.name == "wait").unwrap();
@@ -151,6 +153,8 @@ pub(super) enum Predecessor {
     ChildCompletion,
     /// The `wait` definition immediately before run_id / run_ids became a union.
     Union,
+    /// The catalog before the Codex tool schemas became strict compatible.
+    CodexNullable,
 }
 
 #[tokio::test]
@@ -161,7 +165,7 @@ async fn non_handoff_wait_liveness_catalog_restart_keeps_history_and_reuses_pref
 /// `lite` runs the Codex wire as Responses Lite, whose tool definitions are the leading
 /// `additional_tools` item of `input` rather than a top-level `tools`.
 pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: bool) {
-    let wires: &[Wire] = if lite {
+    let wires: &[Wire] = if lite || predecessor_kind == Predecessor::CodexNullable {
         &[Wire::Codex]
     } else {
         &[Wire::ChatCompletions, Wire::Responses, Wire::Codex]
@@ -195,6 +199,7 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
             wait_liveness: predecessor_kind == Predecessor::Liveness,
             child_completion: predecessor_kind == Predecessor::ChildCompletion,
             wait_union: predecessor_kind == Predecessor::Union,
+            codex_nullable: predecessor_kind == Predecessor::CodexNullable,
             ..Default::default()
         });
         let (old, _model, mut receiver) = process_with_catalog(
@@ -225,8 +230,11 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
             Predecessor::Liveness => old_tools,
             Predecessor::ChildCompletion => super::child_completion::old_tools,
             Predecessor::Union => super::wait_union::old_tools,
+            Predecessor::CodexNullable => super::codex_nullable_optionals::old_tools,
         };
-        let old_catalog = old_tools(&predecessor.successor_tools.lock().unwrap());
+        let old_catalog = super::nullable_oracle::predecessor(old_tools(
+            &predecessor.successor_tools.lock().unwrap(),
+        ));
         let (new, _model, mut receiver) =
             process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
         new.resume_chat(
@@ -265,6 +273,14 @@ pub(super) async fn non_handoff_catalog(predecessor_kind: Predecessor, lite: boo
                 &new_catalog,
             ),
             Predecessor::Union => super::wait_union::assert_transition(
+                wire,
+                lite,
+                &requests,
+                3,
+                &old_catalog,
+                &new_catalog,
+            ),
+            Predecessor::CodexNullable => super::codex_nullable_optionals::assert_transition(
                 wire,
                 lite,
                 &requests,

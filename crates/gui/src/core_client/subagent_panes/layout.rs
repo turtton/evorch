@@ -70,9 +70,14 @@ impl Metrics {
         rows * self.row + self.gap
     }
 
+    /// The room under a pane's body for `lines` last lines of its run's text.
+    pub fn foot(self, lines: usize) -> f32 {
+        lines as f32 * (self.line + self.gap)
+    }
+
     /// What a pane's text keeps at the least, with `bottom_lines` lines under it.
     pub fn body_min(self, bottom_lines: usize) -> f32 {
-        (MIN_BODY_LINES + bottom_lines) as f32 * self.line
+        MIN_BODY_LINES as f32 * self.line + self.foot(bottom_lines)
     }
 
     /// The least height of a pane: it keeps [`MIN_BODY_LINES`] lines of text.

@@ -687,6 +687,11 @@ impl ExecutionFeature {
                         now,
                         context,
                         notice: ctx.cache().cache_notices.get(id.as_str()),
+                        idle_compact_due_at: ctx
+                            .cache()
+                            .runs
+                            .get(id.as_str())
+                            .and_then(|run| run.idle_compact_due_at),
                     },
                 );
                 if in_view {

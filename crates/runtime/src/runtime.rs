@@ -51,6 +51,7 @@ pub use recovery_activation::{
     RecoveryCleanupHandle, RecoveryCleanupState, RecoveryModels,
 };
 pub use restart_handoff::PlannedToolSchemaBoundary;
+pub(crate) use restart_handoff::tools_differ_on_the_wire;
 pub use restart_transaction::{
     RestartAdoptionError, RestartAdoptionFailure, RestartCaptureSession, RestartPreflight,
     RestartRecipeDiagnosticMember, RestartRecipeMember, RestartRecipeObservation,
@@ -4195,6 +4196,17 @@ impl AgentRuntime {
             .execution
             .publication()
             .context_usage()
+    }
+
+    /// When the current execution's idle compaction is reserved to start, as Unix
+    /// milliseconds. `None` when nothing is reserved. Display only; a client never decides
+    /// from it whether a compaction runs.
+    pub fn run_idle_compact_due(&self, run_id: RunId) -> Option<u64> {
+        self.entry(run_id)
+            .ok()?
+            .execution
+            .publication()
+            .idle_compact_due()
     }
 
     /// 登録済み run の要約を ID 順で返す。

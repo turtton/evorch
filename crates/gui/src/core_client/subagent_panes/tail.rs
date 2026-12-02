@@ -6,11 +6,6 @@
 //! messages: one long reply gives its own last two. A message the transcript draws as a
 //! card gives one summary line, a turn boundary none, and the preview of the reply being
 //! composed comes last. A body that is not read yet is asked for the way the transcript asks.
-// The panes that show a Browser or a Shell body are the next change's; they draw this.
-#![allow(
-    dead_code,
-    reason = "drawn under a Browser or Shell body, which comes with it"
-)]
 use std::collections::BTreeSet;
 
 use egui::Ui;
@@ -73,7 +68,7 @@ pub fn tail(cache: &Cache, thread: &ThreadId, run: &RunId) -> Tail {
                 break;
             }
             match message.role {
-                MessageRole::TurnBoundary => {}
+                MessageRole::TurnBoundary | MessageRole::Compaction => {}
                 MessageRole::Tool => newest_first.extend(card_line(message)),
                 MessageRole::Artifacts => {
                     if message.presentation.is_some() {

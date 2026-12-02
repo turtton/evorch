@@ -176,6 +176,14 @@ pub struct RunSummary {
     /// to `revision` affect the ListRuns paging cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<RunContextUsage>,
+    /// When the core planned to compact this idle conversation while its prompt cache is
+    /// still warm: present only for a live run that waits for its next input and holds a
+    /// reservation the core confirmed. The core, not the client, decides whether and when
+    /// the compaction starts; this is display only, and a change to it moves `revision`
+    /// but not the ListRuns paging cursor. Absent once the plan is spent, withdrawn or
+    /// never made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compact_due_at: Option<UnixMillis>,
     pub revision: Revision,
 }
 
@@ -399,6 +407,31 @@ pub enum MessageRole {
     Artifacts,
     /// Metadata marking a completed, persisted turn; not a message body.
     TurnBoundary,
+    /// A divider marking that the conversation's history was replaced by a summary: a
+    /// manual compaction or an idle one. The row carries a [`CompactionView`] and no content.
+    Compaction,
+}
+
+/// What started a compaction a [`MessageRole::Compaction`] row marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum CompactionOrigin {
+    /// The person asked for it.
+    Manual,
+    /// The core compacted the conversation while it waited for input, before its prompt
+    /// cache expired. `delay_minutes` is the delay that was configured for the route when it
+    /// started, not a measured wait.
+    Idle { delay_minutes: u32 },
+}
+
+/// The facts a compaction divider shows. The summary itself is never part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionView {
+    pub origin: CompactionOrigin,
+    /// Estimated tokens of the context before and after the replacement.
+    pub tokens_before: u64,
+    pub tokens_after: u64,
 }
 
 /// A body stored apart from its message because it is large.
@@ -495,11 +528,45 @@ pub struct CommittedMessage {
     /// Present exactly on `Artifacts` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<Box<ArtifactPresentationView>>,
+    /// Present exactly on `Compaction` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionView>,
 }
 
 impl CommittedMessage {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.content.validate("content")?;
+        match (self.role, &self.compaction) {
+            (MessageRole::Compaction, Some(_)) => {
+                if self.tool.is_some() || self.presentation.is_some() || self.context_len.is_some()
+                {
+                    return Err(ValidationError::Inconsistent {
+                        field: "compaction",
+                        reason: "a compaction row carries nothing else",
+                    });
+                }
+                if !matches!(&self.content, MessageContent::Inline { text } if text.is_empty()) {
+                    return Err(ValidationError::Inconsistent {
+                        field: "content",
+                        reason: "a compaction row has no content",
+                    });
+                }
+                return Ok(());
+            }
+            (MessageRole::Compaction, None) => {
+                return Err(ValidationError::Inconsistent {
+                    field: "compaction",
+                    reason: "a compaction row must describe its compaction",
+                });
+            }
+            (_, Some(_)) => {
+                return Err(ValidationError::Inconsistent {
+                    field: "compaction",
+                    reason: "only a compaction row describes a compaction",
+                });
+            }
+            (_, None) => {}
+        }
         match (self.role, self.context_len) {
             (MessageRole::TurnBoundary, Some(count)) if count.get() > 0 => {
                 if !matches!(&self.content, MessageContent::Inline { text } if text.is_empty()) {

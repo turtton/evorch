@@ -16,8 +16,11 @@ use workbench_protocol::views::RunPhase;
 use super::cache::Cache;
 
 mod band;
+mod browser_mode;
 mod column;
 pub mod layout;
+mod modes;
+mod shell_mode;
 mod tab;
 mod tail;
 
@@ -48,6 +51,8 @@ pub struct SubagentPanes {
     held: BTreeSet<RunId>,
     /// Whether the Subagents tab was drawn this frame.
     drawn: bool,
+    /// What each stacked pane shows.
+    modes: modes::Modes,
 }
 
 impl SubagentPanes {
@@ -58,6 +63,7 @@ impl SubagentPanes {
         if self.thread.as_ref() != thread {
             self.thread = thread.cloned();
             self.open = None;
+            self.modes.clear();
         }
         self.running.clear();
         self.finished.clear();
@@ -83,6 +89,10 @@ impl SubagentPanes {
         {
             self.open = None;
         }
+        // A run that ended or went away takes its choices with it; one that works again
+        // starts from its transcript.
+        let running = &self.running;
+        self.modes.retain(|run| running.contains(run));
         let held: BTreeSet<RunId> = self.running.iter().chain(&self.open).cloned().collect();
         let released = self.held.difference(&held).cloned().collect();
         self.held = held;
@@ -145,5 +155,7 @@ impl SubagentPanes {
     }
 }
 
+#[cfg(test)]
+mod mode_tests;
 #[cfg(test)]
 mod tests;

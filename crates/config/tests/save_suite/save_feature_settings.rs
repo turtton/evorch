@@ -5,8 +5,8 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use config::{
-    BrowserToolsConfig, Config, FeatureSettingsEdit, LoadOptions, PullRequestsConfig,
-    ThreadRetentionConfig, edit_feature_settings_text,
+    BrowserToolsConfig, Config, FeatureSettingsEdit, IdleCompactionEdit, IdleDelay, IdleDelayEdit,
+    LoadOptions, PullRequestsConfig, ThreadRetentionConfig, edit_feature_settings_text,
 };
 
 fn effective(text: &str) -> Config {
@@ -45,6 +45,7 @@ fn full_edit() -> FeatureSettingsEdit {
             archived_delete_after_days: 30,
             ..Default::default()
         }),
+        idle_compaction: None,
     }
 }
 
@@ -94,6 +95,7 @@ fn a_value_that_is_already_effective_and_absent_is_not_written() {
         web_tools_enabled: Some(true),
         browser: Some(baseline.tools.browser.clone()),
         thread_retention: Some(baseline.storage.thread_retention),
+        idle_compaction: None,
     };
 
     // When: it is applied.
@@ -197,4 +199,119 @@ fn the_retention_key_the_screen_does_not_have_stays_as_the_file_has_it() {
         text.replace("auto_archive_after_days = 7", "auto_archive_after_days = 0")
     );
     assert_eq!(edit.differing(&effective(&edited)), Vec::<&str>::new());
+}
+
+fn idle_edit(delays: Vec<IdleDelayEdit>) -> FeatureSettingsEdit {
+    FeatureSettingsEdit {
+        pull_requests: None,
+        web_tools_enabled: None,
+        browser: None,
+        thread_retention: None,
+        idle_compaction: Some(IdleCompactionEdit {
+            enabled: None,
+            threshold_percent: Some(55),
+            delays,
+        }),
+    }
+}
+
+fn delay(profile: &str, model: Option<&str>, delay: IdleDelay) -> IdleDelayEdit {
+    IdleDelayEdit {
+        profile: profile.to_owned(),
+        model: model.map(str::to_owned),
+        delay,
+    }
+}
+
+const PROVIDERS: &str = "version = 3\n# keep me\n[providers.\"claude-api\"]\ntype = \"anthropic\"\nbase_url = \"https://api.anthropic.com\"\nmodels = [\"claude-opus-4-7\", \"claude-haiku-4-5\"]\n\n[providers.\"claude-api\".credential]\ntype = \"env\"\nvar = \"KEY\"\n";
+
+#[test]
+fn idle_compaction_rows_are_written_per_profile_and_model_and_nothing_else_changes() {
+    // Given: a file with a provider and unrelated keys.
+    let text = format!("{PROVIDERS}\n[sandbox]\nweb_tools_enabled = true # keep\n");
+    let baseline = effective(&text);
+
+    // When: the threshold, a provider delay and two model rows are saved.
+    let edit = idle_edit(vec![
+        delay("claude-api", None, IdleDelay::Minutes(30)),
+        delay(
+            "claude-api",
+            Some("claude-opus-4-7"),
+            IdleDelay::Minutes(55),
+        ),
+        delay("claude-api", Some("claude-haiku-4-5"), IdleDelay::Off),
+    ]);
+    let edited = edit_feature_settings_text(&text, &edit, &baseline).unwrap();
+
+    // Then: they are effective, keyed by the profile name and the exact model id, and the
+    // rest of the file, comments included, is as it was.
+    let config = effective(&edited);
+    let idle = &config.compaction.idle;
+    assert_eq!(idle.threshold_percent, 55);
+    assert!(!idle.enabled);
+    let row = &idle.providers["claude-api"];
+    assert_eq!(row.delay, IdleDelay::Minutes(30));
+    assert_eq!(row.models["claude-opus-4-7"], IdleDelay::Minutes(55));
+    assert_eq!(row.models["claude-haiku-4-5"], IdleDelay::Off);
+    assert!(edited.contains("# keep me"), "{edited}");
+    assert!(
+        edited.contains("web_tools_enabled = true # keep"),
+        "{edited}"
+    );
+    assert!(edited.contains("[providers.\"claude-api\"]"), "{edited}");
+}
+
+#[test]
+fn putting_a_row_back_to_inherit_removes_it_and_the_tables_it_leaves_empty() {
+    // Given: a file that holds a model delay and a provider delay.
+    let text = format!(
+        "{PROVIDERS}\n[compaction.idle.providers.\"claude-api\"]\ndelay = 30\n\n[compaction.idle.providers.\"claude-api\".models]\n\"claude-opus-4-7\" = 55\n"
+    );
+    let baseline = effective(&text);
+
+    // When: both go back to inherit.
+    let edit = idle_edit(vec![
+        delay("claude-api", Some("claude-opus-4-7"), IdleDelay::Inherit),
+        delay("claude-api", None, IdleDelay::Inherit),
+    ]);
+    let edited = edit_feature_settings_text(&text, &edit, &baseline).unwrap();
+
+    // Then: the file names no delay and the tables are gone, the provider is untouched.
+    let config = effective(&edited);
+    assert!(config.compaction.idle.providers.is_empty(), "{edited}");
+    assert!(!edited.contains("claude-opus-4-7\" ="), "{edited}");
+    assert!(!edited.contains("compaction.idle.providers"), "{edited}");
+    assert!(edited.contains("[providers.\"claude-api\"]"), "{edited}");
+}
+
+#[test]
+fn an_inherit_row_that_is_already_effective_is_not_written() {
+    // Given: a provider with no delay and an edit that keeps it inheriting.
+    let baseline = effective(PROVIDERS);
+    let mut edit = idle_edit(vec![delay("claude-api", None, IdleDelay::Inherit)]);
+    edit.idle_compaction.as_mut().unwrap().threshold_percent = None;
+
+    // When: it is applied. Then: the text is unchanged.
+    let edited = edit_feature_settings_text(PROVIDERS, &edit, &baseline).unwrap();
+    assert_eq!(edited, PROVIDERS);
+}
+
+#[test]
+fn a_delay_out_of_range_is_refused_by_the_effective_load() {
+    // Given: an edit that asks for more than a day.
+    let baseline = effective(PROVIDERS);
+    let edit = idle_edit(vec![delay("claude-api", None, IdleDelay::Minutes(1441))]);
+
+    // When: it is applied and the result is loaded. Then: the load refuses it.
+    let edited = edit_feature_settings_text(PROVIDERS, &edit, &baseline).unwrap();
+    let loaded = Config::load_unresolved_with_file_text(
+        &LoadOptions {
+            user_config_dir: Some(PathBuf::from("/nonexistent/evorch-feature-edit")),
+            read_env: false,
+            ..Default::default()
+        },
+        &PathBuf::from("/nonexistent/evorch-feature-edit/config.toml"),
+        &edited,
+    );
+    assert!(loaded.is_err());
 }

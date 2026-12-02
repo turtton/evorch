@@ -260,6 +260,7 @@ async fn b3_benchmark_tier_override_is_part_of_resolved_and_sent_scope() {
         .unwrap();
     let tools = [ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: "read".into(),
         description: "read".into(),
         input_schema: serde_json::json!({"type":"object"}),

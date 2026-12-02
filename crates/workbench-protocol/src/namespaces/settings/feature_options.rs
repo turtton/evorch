@@ -27,8 +27,15 @@ pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
 pub const MAX_RETENTION_DAYS: u32 = 36_500;
 /// Most browser tabs a client may ask for.
 pub const MAX_BROWSER_TABS: u32 = 1024;
-/// Sections a Features view can list (there are four).
-pub const MAX_FEATURE_SECTIONS: usize = 4;
+/// Sections a Features view can list (there are five).
+pub const MAX_FEATURE_SECTIONS: usize = 5;
+/// Most delay rows one save may change.
+pub const MAX_IDLE_DELAY_CHANGES: usize = 1024;
+/// The minutes a Custom delay may hold, and the percent of the context window an idle
+/// compaction may start from. The core refuses a value outside them; a screen offers the same.
+pub const IDLE_DELAY_MINUTES: std::ops::RangeInclusive<u32> = 1..=1440;
+pub const IDLE_THRESHOLD_PERCENT: std::ops::RangeInclusive<u32> = 1..=70;
+const MAX_IDLE_NAME_BYTES: usize = 256;
 
 fn invalid(field: &'static str, reason: &'static str) -> ValidationError {
     ValidationError::OutOfRange { field, reason }
@@ -69,7 +76,87 @@ pub struct ThreadCleanupFeature {
     pub archived_delete_after_days: u32,
 }
 
-/// All four sections, as saved or as the running core has them.
+/// The delay of one row of the idle compaction table: how long after the last request the
+/// compaction is planned, as the file holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum IdleDelayChoice {
+    /// The row above decides: the provider for a model, the provider kind's default for a
+    /// provider.
+    Inherit,
+    /// This many minutes.
+    Minutes(u32),
+    /// Never, for this row.
+    Off,
+}
+
+/// A model's own delay inside a provider's row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleModelDelay {
+    pub model: String,
+    pub delay: IdleDelayChoice,
+}
+
+/// The explicit delays of one provider profile. A profile or model without an entry
+/// inherits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleProviderDelay {
+    pub profile: String,
+    pub delay: IdleDelayChoice,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<IdleModelDelay>,
+}
+
+/// `[compaction.idle]`: compacting a conversation that waits for input before its prompt
+/// cache expires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleCompactionFeature {
+    /// The switch of the whole feature.
+    pub enabled: bool,
+    /// Context use (percent of the window) from which an idle conversation is compacted.
+    pub threshold_percent: u32,
+    /// `compaction.enabled`, which this feature cannot override: while it is off nothing is
+    /// compacted, whatever `enabled` says. Read only.
+    pub compaction_enabled: bool,
+    pub providers: Vec<IdleProviderDelay>,
+}
+
+/// The delay a provider profile inherits when it names none: its kind's default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleProfileDefault {
+    pub profile: String,
+    /// `None`: no delay is assumed for this kind of provider, so inheriting means Off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_minutes: Option<u32>,
+}
+
+/// One row's new delay. `model: None` is the provider profile's own delay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleDelayChange {
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub delay: IdleDelayChoice,
+}
+
+/// What a save changes of `[compaction.idle]`; nothing else of it is touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleCompactionPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_percent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delays: Vec<IdleDelayChange>,
+}
+
+/// All five sections, as saved or as the running core has them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeatureValues {
@@ -77,9 +164,10 @@ pub struct FeatureValues {
     pub agent_web_tools: bool,
     pub browser: BrowserFeature,
     pub thread_cleanup: ThreadCleanupFeature,
+    pub idle_compaction: IdleCompactionFeature,
 }
 
-/// One of the four sections.
+/// One of the five sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureSection {
@@ -87,6 +175,7 @@ pub enum FeatureSection {
     AgentWebTools,
     Browser,
     ThreadCleanup,
+    IdleCompaction,
 }
 
 /// The sections a save replaces; `None` leaves a section as it is.
@@ -101,6 +190,8 @@ pub struct FeatureSettingsPatch {
     pub browser: Option<BrowserFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_cleanup: Option<ThreadCleanupFeature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_compaction: Option<IdleCompactionPatch>,
 }
 
 impl FeatureSettingsPatch {
@@ -109,6 +200,9 @@ impl FeatureSettingsPatch {
             && self.agent_web_tools.is_none()
             && self.browser.is_none()
             && self.thread_cleanup.is_none()
+            && self.idle_compaction.as_ref().is_none_or(|idle| {
+                idle.enabled.is_none() && idle.threshold_percent.is_none() && idle.delays.is_empty()
+            })
     }
 
     /// The sections the patch replaces.
@@ -125,6 +219,9 @@ impl FeatureSettingsPatch {
         }
         if self.thread_cleanup.is_some() {
             sections.push(FeatureSection::ThreadCleanup);
+        }
+        if self.idle_compaction.is_some() {
+            sections.push(FeatureSection::IdleCompaction);
         }
         sections
     }
@@ -170,6 +267,33 @@ impl FeatureSettingsPatch {
         {
             return Err(invalid("thread_cleanup", "a number of days is too large"));
         }
+        if let Some(idle) = &self.idle_compaction {
+            if idle.delays.len() > MAX_IDLE_DELAY_CHANGES {
+                return Err(invalid("idle_compaction", "too many delay rows"));
+            }
+            if idle
+                .threshold_percent
+                .is_some_and(|percent| !IDLE_THRESHOLD_PERCENT.contains(&percent))
+            {
+                return Err(invalid("idle_compaction", "the threshold is out of range"));
+            }
+            if idle.delays.iter().any(|change| {
+                matches!(change.delay, IdleDelayChoice::Minutes(minutes) if !IDLE_DELAY_MINUTES.contains(&minutes))
+            }) {
+                return Err(invalid("idle_compaction", "a delay is out of range"));
+            }
+            for change in &idle.delays {
+                check_line(
+                    "idle_compaction.profile",
+                    &change.profile,
+                    MAX_IDLE_NAME_BYTES,
+                    false,
+                )?;
+                if let Some(model) = &change.model {
+                    check_line("idle_compaction.model", model, MAX_IDLE_NAME_BYTES, false)?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -198,6 +322,10 @@ pub struct FeatureSettingsView {
     /// The sections where `saved` and `running` differ: they take effect after
     /// a core restart.
     pub restart_pending: Vec<FeatureSection>,
+    /// The delay each configured provider profile inherits, from its kind: what the
+    /// Effective column shows for a row that names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle_defaults: Vec<IdleProfileDefault>,
     /// Why `saved` is not read from the file (it then repeats `running`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<SettingsProblem>,

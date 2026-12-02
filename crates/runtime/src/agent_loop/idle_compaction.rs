@@ -20,6 +20,7 @@ use crate::compaction;
 use crate::idle_compaction::{
     IdleClock, IdleSettings, MIN_IDLE_WAIT, ThreadArchive, ThreadArchiveAuthority,
 };
+use crate::runtime::PublicationToken;
 
 /// The request that ended the last turn, as the loop saw it settle. The raw history
 /// length and checkpoint count tie the snapshot to the context it was taken from: any
@@ -43,6 +44,10 @@ pub(super) enum IdleEvent {
 struct Reservation {
     delay_minutes: u32,
     threshold_percent: u32,
+    /// Wall-clock time of the planned send (Unix milliseconds), taken once when the
+    /// reservation was made. It is what a client shows; the send itself is decided by the
+    /// monotonic timer and the checks at the deadline.
+    due_unix_ms: u64,
 }
 
 struct ArchiveWatch {
@@ -63,6 +68,18 @@ pub(super) struct IdleWait {
     attempted: bool,
     reservation: Option<Reservation>,
     sleep: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// This execution's display slot and what it holds now.
+    publication: PublicationToken,
+    published: Option<u64>,
+}
+
+impl Drop for IdleWait {
+    /// The wait ends with its execution's turn: nothing is reserved any more.
+    fn drop(&mut self) {
+        if self.published.take().is_some() {
+            self.publication.set_idle_compact_due(None);
+        }
+    }
 }
 
 impl IdleWait {
@@ -166,9 +183,36 @@ impl LoopState {
             attempted: false,
             reservation: None,
             sleep: None,
+            publication: self.task.publication.clone(),
+            published: None,
         };
         self.idle_evaluate(&mut wait);
         Some(wait)
+    }
+
+    /// Shows what the wait holds: the planned send time of its reservation, or nothing.
+    /// Called once the reservation has been decided, never on a timer, so a client is
+    /// told only when the plan changes.
+    pub(super) fn idle_publish(&self, wait: &mut IdleWait) {
+        let due = wait
+            .reservation
+            .as_ref()
+            .map(|reservation| reservation.due_unix_ms);
+        if wait.published == due {
+            return;
+        }
+        wait.published = due;
+        wait.publication.set_idle_compact_due(due);
+        // The run's summary is read again on any non-fragment event; this one carries
+        // the activity the run already has, so it moves nothing else.
+        self.shared.bus.emit(event_bus::Event::new(
+            event_bus::LifecycleEvent::RunProgress {
+                compaction_operation_id: None,
+                run_id: self.task.run_id.to_string(),
+                activity: self.current_activity(),
+                context: None,
+            },
+        ));
     }
 
     fn idle_settled_matches(&self, settled: Settled) -> bool {
@@ -180,6 +224,11 @@ impl LoopState {
     /// request that was sent. A reservation the settings still agree with is kept as it
     /// is, so a re-evaluation never moves or revives a deadline.
     pub(super) fn idle_evaluate(&self, wait: &mut IdleWait) {
+        self.idle_reserve(wait);
+        self.idle_publish(wait);
+    }
+
+    fn idle_reserve(&self, wait: &mut IdleWait) {
         let settings = Arc::clone(&wait.settings.borrow_and_update());
         if wait.attempted {
             wait.sleep = None;
@@ -216,9 +265,17 @@ impl LoopState {
             return;
         }
         wait.sleep = Some(wait.clock.sleep_until(fire_at));
+        let until_fire = fire_at.saturating_sub(wait.clock.monotonic());
+        let due_unix_ms = wait
+            .clock
+            .wall()
+            .checked_add(until_fire)
+            .and_then(|due| due.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |due| u64::try_from(due.as_millis()).unwrap_or(u64::MAX));
         wait.reservation = Some(Reservation {
             delay_minutes,
             threshold_percent,
+            due_unix_ms,
         });
     }
 
@@ -310,6 +367,7 @@ impl LoopState {
             wait.sleep = None;
             wait.reservation = None;
         }
+        self.idle_publish(wait);
     }
 
     /// Everything that is decided without waiting, evaluated right before a send.
@@ -345,6 +403,8 @@ impl LoopState {
             return;
         };
         wait.attempted = true;
+        // Whatever follows, the planned time is spent: a client stops counting down.
+        self.idle_publish(wait);
         if !self.idle_dispatch_ready(wait, &reservation) {
             return;
         }

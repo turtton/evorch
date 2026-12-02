@@ -74,12 +74,15 @@ pub(super) fn assert_transition(requests: &[Value], boundary: usize) {
         100
     );
     assert_ne!(before_definition, after_definition);
-    let mut expected_tools = before["tools"].clone();
+    // The catalog is as the predecessor sent it, except that the current build sends every
+    // tool of it in the strict-compatible form on Codex.
+    let mut expected_tools = super::nullable_oracle::sent_now_all(before["tools"].clone());
+    let before_now = super::nullable_oracle::sent_now(before_definition.clone());
     *expected_tools
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|tool| *tool == before_definition)
+        .find(|tool| **tool == before_now)
         .unwrap() = after_definition.clone();
     assert_eq!(
         after["tools"], expected_tools,
@@ -115,19 +118,23 @@ pub(super) fn assert_wake_transition(requests: &[Value], boundary: usize) {
         parameters["properties"]["yield_ms"]["description"] = Value::Null;
         definition
     };
-    assert_eq!(neutral(before_definition), neutral(after_definition));
+    let before_now = super::nullable_oracle::sent_now(before_definition.clone());
+    assert_eq!(neutral(&before_now), neutral(after_definition));
     let (before_parameters, after_parameters) =
         (parameters(before_definition), parameters(after_definition));
     assert_ne!(
         before_parameters["properties"]["yield_ms"]["description"],
         after_parameters["properties"]["yield_ms"]["description"]
     );
-    let mut expected_tools = before["tools"].clone();
+    // The catalog is as the predecessor sent it, except that the current build sends every
+    // tool of it in the strict-compatible form on Codex.
+    let mut expected_tools = super::nullable_oracle::sent_now_all(before["tools"].clone());
+    let before_now = super::nullable_oracle::sent_now(before_definition.clone());
     *expected_tools
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|tool| *tool == before_definition)
+        .find(|tool| **tool == before_now)
         .unwrap() = after_definition.clone();
     assert_eq!(
         after["tools"], expected_tools,

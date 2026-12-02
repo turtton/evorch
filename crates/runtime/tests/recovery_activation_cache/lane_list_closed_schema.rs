@@ -54,7 +54,13 @@ pub(super) fn assert_transition(
     let after = &requests[boundary];
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
-    assert_eq!(old, old_tools(new), "the old catalog is the recorded one");
+    assert_eq!(
+        old,
+        super::nullable_oracle::predecessor(old_tools(new)),
+        "the old catalog is the recorded one"
+    );
+    // Only the expectation carries the mark the current build gives these tools.
+    let old = &super::nullable_oracle::expected_all(old);
     let find = |tools: &[ToolSpec]| {
         tools
             .iter()

@@ -205,7 +205,9 @@ pub(super) fn settings_asked(
         .filter(|action| {
             !matches!(
                 &action.request,
-                crate::core_client::features::FeatureRequest::Query(Query::Auth(_))
+                crate::core_client::features::FeatureRequest::Query(
+                    Query::Auth(_) | Query::Settings(SettingsQuery::GetFeatureSettings {})
+                )
             )
         })
         .collect()
@@ -1632,7 +1634,10 @@ fn the_footer_opens_the_modal_while_an_operation_runs() {
     assert_eq!(feature.modal_tab(), Some(SettingsTab::Routing));
 }
 
-fn feature_view(revision: char, web_tools: bool) -> FeatureReply {
+pub(in crate::core_client::features) fn feature_view(
+    revision: char,
+    web_tools: bool,
+) -> FeatureReply {
     use workbench_protocol::namespaces::settings::{
         BrowserFeature, FeatureSettingsView, FeatureValues, PullRequestFeature,
         ThreadCleanupFeature,
@@ -1658,6 +1663,12 @@ fn feature_view(revision: char, web_tools: bool) -> FeatureReply {
             auto_archive_after_days: 0,
             archived_delete_after_days: 0,
         },
+        idle_compaction: workbench_protocol::namespaces::settings::IdleCompactionFeature {
+            enabled: false,
+            threshold_percent: 40,
+            compaction_enabled: true,
+            providers: vec![],
+        },
     };
     FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
         Box::new(FeatureSettingsView {
@@ -1665,6 +1676,7 @@ fn feature_view(revision: char, web_tools: bool) -> FeatureReply {
             saved: values.clone(),
             running: values,
             restart_pending: vec![],
+            idle_defaults: vec![],
             problem: None,
         }),
     ))))

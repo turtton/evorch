@@ -30,6 +30,7 @@ pub(crate) fn spec(name: &str) -> ToolSpec {
     };
     ToolSpec {
         description_overridden: false,
+        codex_nullable_closed_v1: false,
         name: name.into(),
         description: description.into(),
         input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),

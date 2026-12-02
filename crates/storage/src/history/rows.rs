@@ -2,8 +2,8 @@
 //! Tool rows join their completion with the start that carried the input; every other
 //! row comes from one event. Shared by the live scanner and the events-only index.
 use event_bus::{
-    AgentRunPhase, EventKind, LifecycleEvent, MessageEvent, ProviderEvent, ProviderFailureKind,
-    ToolEvent,
+    AgentRunPhase, CompactionEvent, CompactionReason, EventKind, LifecycleEvent, MessageEvent,
+    ProviderEvent, ProviderFailureKind, ToolEvent,
 };
 use serde_json::Value;
 
@@ -50,6 +50,26 @@ pub struct ToolRow {
     /// `None` when no start event with arguments precedes the completion.
     pub input: Option<ToolInput>,
     pub detail: Option<Parts>,
+}
+
+/// What started a compaction that has a divider in the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionOrigin {
+    Manual,
+    /// `delay_minutes` is the configured delay the compaction fired with.
+    Idle {
+        delay_minutes: u32,
+    },
+}
+
+/// What a divider shows of a successful compaction: its origin and the estimated size of the
+/// context around it. The summary never enters a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CompactionRow {
+    pub origin: CompactionOrigin,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
 }
 
 /// Public caps of a presentation's text fields in bytes; the protocol bounds a view by the
@@ -109,6 +129,7 @@ pub struct Committed<'a> {
     pub tool: Option<ToolRow>,
     pub presentation: Option<PresentationRow>,
     pub context_len: Option<u64>,
+    pub compaction: Option<CompactionRow>,
 }
 
 /// A `ToolStarted` of a run: `(run, call_id, input)`; the input is absent for old events.
@@ -147,6 +168,7 @@ pub fn committed(
             tool: None,
             presentation: None,
             context_len: None,
+            compaction: None,
         })
     };
     match kind {
@@ -173,6 +195,7 @@ pub fn committed(
             tool: None,
             presentation: None,
             context_len: Some(*context_len),
+            compaction: None,
         }),
         EventKind::Tool(ToolEvent::ToolCompleted {
             tool_name,
@@ -202,6 +225,7 @@ pub fn committed(
             }),
             presentation: None,
             context_len: None,
+            compaction: None,
         }),
         EventKind::Tool(ToolEvent::ArtifactsPresented {
             run_id,
@@ -213,7 +237,38 @@ pub fn committed(
             tool: None,
             presentation: Some(presentation_row(presentation, tokenized)),
             context_len: None,
+            compaction: None,
         }),
+        EventKind::Compaction(CompactionEvent::Compacted {
+            run_id,
+            reason,
+            estimated_tokens_before,
+            estimated_tokens_after,
+            ..
+        }) => {
+            // Only a compaction the person asked for or an idle one is marked: the others
+            // are routine upkeep, and a failed or interrupted attempt is not a Compacted event.
+            let origin = match reason {
+                CompactionReason::Manual => CompactionOrigin::Manual,
+                CompactionReason::Idle { delay_minutes, .. } => CompactionOrigin::Idle {
+                    delay_minutes: *delay_minutes,
+                },
+                _ => return None,
+            };
+            Some(Committed {
+                run: run_id,
+                role: Role::Compaction,
+                parts: vec![],
+                tool: None,
+                presentation: None,
+                context_len: None,
+                compaction: Some(CompactionRow {
+                    origin,
+                    tokens_before: *estimated_tokens_before,
+                    tokens_after: *estimated_tokens_after,
+                }),
+            })
+        }
         _ => notice(kind, tokenized),
     }
 }
@@ -443,6 +498,7 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
             tool: None,
             presentation: None,
             context_len: None,
+            compaction: None,
         })
     };
     match kind {
@@ -529,6 +585,7 @@ fn notice(kind: &EventKind, tokenized: bool) -> Option<Committed<'_>> {
                 tool: None,
                 presentation: None,
                 context_len: None,
+                compaction: None,
             })
         }
         _ => None,
