@@ -6,16 +6,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{ensure_live_thread, read_tx, to_u64};
 use crate::StorageError;
 use crate::conversation_plan::{
-    PlanLeafFollow, PlanLinkKind, PlanOpenLeaf, PlanReminderRead, lane_of_link_source,
-    lane_plan_terminal,
+    PlanLeafFollow, PlanLinkKind, PlanOpenLeaf, PlanReminderDetail, PlanReminderRead,
+    lane_of_link_source, lane_plan_terminal,
 };
 
 /// The plan marker of `thread_id` in one read transaction; with `detail`, also its open leaves
-/// and what follows each. A thread without a plan reads as revision 0 with no tasks.
+/// and what follows each (for `IfCurrent`, only when the plan read here is the one named). A thread without a plan reads as revision 0 with no tasks.
 pub(crate) fn reminder_read(
     conn: &Connection,
     thread_id: &str,
-    detail: bool,
+    detail: &PlanReminderDetail,
 ) -> Result<PlanReminderRead, StorageError> {
     let tx = read_tx(conn)?;
     ensure_live_thread(&tx, thread_id)?;
@@ -40,10 +40,18 @@ pub(crate) fn reminder_read(
             revision: 0,
             node_count: 0,
             plan_bytes: 0,
-            open_leaves: detail.then(Vec::new),
+            open_leaves: matches!(detail, PlanReminderDetail::Always).then(Vec::new),
         });
     };
-    let open_leaves = if detail {
+    let wanted = match detail {
+        PlanReminderDetail::Marker => false,
+        PlanReminderDetail::Always => true,
+        PlanReminderDetail::IfCurrent {
+            plan_id: named,
+            revision: at,
+        } => *named == plan_id && *at == to_u64(revision, "plan revision")?,
+    };
+    let open_leaves = if wanted {
         Some(open_leaves(&tx, &plan_id)?)
     } else {
         None

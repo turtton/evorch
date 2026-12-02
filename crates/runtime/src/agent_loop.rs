@@ -1832,7 +1832,9 @@ impl LoopState {
             };
             self.boundary_context_deferred = false;
             self.plan_notice.response_received();
-            self.plan_reminder.response_accepted();
+            if self.plan_reminder_applies() {
+                self.plan_reminder.response_accepted();
+            }
             // A provider may omit usage (Codex does). The placeholder zero is not a
             // measurement: it must not reach the rules budget, the context baseline or
             // the cumulative budgets as "nothing used". Charge an estimate from the

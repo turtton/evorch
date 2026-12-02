@@ -39,7 +39,8 @@ use crate::agent_loop::LoopState;
 use crate::{AgentRuntime, RunId};
 use serde::{Deserialize, Serialize};
 use storage::conversation_plan::{
-    PLAN_MAX_BYTES, PLAN_MAX_NODES, PlanLeafFollow, PlanReminderRead, plan_id_for_thread,
+    PLAN_MAX_BYTES, PLAN_MAX_NODES, PlanLeafFollow, PlanReminderDetail, PlanReminderRead,
+    plan_id_for_thread,
 };
 
 /// Responses without a change of the plan before the stalled-plan reminder is due.
@@ -165,12 +166,16 @@ impl PlanReminderState {
         }
     }
 
-    /// Whether the next read must also list the unfinished leaves.
-    fn wants_detail(&self) -> bool {
-        self.quiet.as_ref().is_some_and(|quiet| {
-            self.responses.saturating_sub(quiet.since) >= STALLED_AFTER_RESPONSES
-                && self.stalled_given.as_ref() != Some(&quiet.mark)
-        })
+    /// The plan the unfinished leaves are wanted of: the one counted so far, while its reminder
+    /// could be due. The read lists them only if that plan is still at that revision.
+    fn detail_mark(&self) -> Option<&Mark> {
+        self.quiet
+            .as_ref()
+            .filter(|quiet| {
+                self.responses.saturating_sub(quiet.since) >= STALLED_AFTER_RESPONSES
+                    && self.stalled_given.as_ref() != Some(&quiet.mark)
+            })
+            .map(|quiet| &quiet.mark)
     }
 
     /// Takes what a read of the plan shows: a changed mark restarts the count and the empty
@@ -248,8 +253,9 @@ impl AgentRuntime {
     pub(in crate::conversation_plan) fn look_at_plan(
         &self,
         caller: &Caller<'_>,
-        detail: bool,
+        detail: impl Into<PlanReminderDetail>,
     ) -> Result<Look, String> {
+        let detail = detail.into();
         self.with_plan_authority(caller, |store, thread| {
             let read = store
                 .conversation_plan_reminder_read(thread, detail)
@@ -291,7 +297,7 @@ impl AgentRuntime {
 impl LoopState {
     /// Whether this run has a plan to remind about: a conversation root that holds the plan
     /// tools. Read from the tools the model was given, not from its role.
-    fn plan_reminder_applies(&self) -> bool {
+    pub(crate) fn plan_reminder_applies(&self) -> bool {
         super::conversation_root(self)
             && self
                 .tool_specs
@@ -320,7 +326,13 @@ impl LoopState {
         let may_add = !self.boundary_pending
             && !self.boundary_context_deferred
             && !self.plan_reminder.waiting_for_first_response;
-        let detail = may_add && self.plan_reminder.wants_detail();
+        let detail = match self.plan_reminder.detail_mark().filter(|_| may_add) {
+            Some(mark) => PlanReminderDetail::IfCurrent {
+                plan_id: mark.identity.clone(),
+                revision: mark.revision,
+            },
+            None => PlanReminderDetail::Marker,
+        };
         let caller = Caller {
             run: self.caller_run_id(),
             mailbox: &self.task.mailbox,
@@ -436,7 +448,7 @@ mod tests {
         let mut state = PlanReminderState::default();
         assert!(!stalled_at(&mut state, 4));
         respond(&mut state, 30);
-        assert!(state.wants_detail());
+        assert!(state.detail_mark().is_some());
         assert!(stalled_at(&mut state, 4));
         // A leaf that never becomes the root's business means no reminder and no new count.
         let mut waiting = PlanReminderState::default();
@@ -444,7 +456,7 @@ mod tests {
         respond(&mut waiting, 100);
         assert!(waiting.stalled_due(&mark(4)));
         assert!(
-            waiting.wants_detail(),
+            waiting.detail_mark().is_some(),
             "it is asked again at every boundary"
         );
         assert_eq!(waiting.quiet.as_ref().unwrap().since, 0);
@@ -453,14 +465,17 @@ mod tests {
     #[test]
     fn the_detail_is_wanted_only_when_a_reminder_could_be_due() {
         let mut state = PlanReminderState::default();
-        assert!(!state.wants_detail(), "nothing seen yet");
+        assert!(!state.detail_mark().is_some(), "nothing seen yet");
         assert!(!stalled_at(&mut state, 1));
         respond(&mut state, 23);
-        assert!(!state.wants_detail());
+        assert!(!state.detail_mark().is_some());
         respond(&mut state, 1);
-        assert!(state.wants_detail());
+        assert!(state.detail_mark().is_some());
         state.given(Due::Stalled, mark(1));
-        assert!(!state.wants_detail(), "already given for this revision");
+        assert!(
+            !state.detail_mark().is_some(),
+            "already given for this revision"
+        );
     }
 
     fn start(state: &mut PlanReminderState, revision: u64, id: &str) {

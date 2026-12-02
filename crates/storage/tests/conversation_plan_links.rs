@@ -829,3 +829,36 @@ fn the_reminder_read_is_a_marker_and_names_only_the_open_leaves_and_what_follows
     assert!(cleared.plan_id.is_some());
     assert_eq!(cleared.open_leaves, Some(Vec::new()));
 }
+
+#[test]
+fn the_reminder_read_lists_leaves_for_a_named_plan_only_while_it_is_at_that_revision() {
+    use storage::conversation_plan::PlanReminderDetail;
+    let f = Fixture::new();
+    let h = f.handle();
+    leaf(&h, "manual", PlanTaskStatus::Pending);
+    let marker = h.conversation_plan_reminder_read(THREAD, false).unwrap();
+    let named = |revision| PlanReminderDetail::IfCurrent {
+        plan_id: marker.plan_id.clone().unwrap(),
+        revision,
+    };
+    let current = h
+        .conversation_plan_reminder_read(THREAD, named(marker.revision))
+        .unwrap();
+    assert_eq!(current.open_leaves.map(|leaves| leaves.len()), Some(1));
+    // The plan moved on since the count was taken: the marker is read, the leaves are not.
+    let moved = h
+        .conversation_plan_reminder_read(THREAD, named(marker.revision - 1))
+        .unwrap();
+    assert_eq!(moved.revision, marker.revision);
+    assert_eq!(moved.open_leaves, None);
+    let other = PlanReminderDetail::IfCurrent {
+        plan_id: "another-plan".into(),
+        revision: marker.revision,
+    };
+    assert_eq!(
+        h.conversation_plan_reminder_read(THREAD, other)
+            .unwrap()
+            .open_leaves,
+        None
+    );
+}

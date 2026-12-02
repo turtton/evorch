@@ -17,6 +17,24 @@ pub struct PlanReminderRead {
     pub open_leaves: Option<Vec<PlanOpenLeaf>>,
 }
 
+/// How much of the plan a reminder read returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanReminderDetail {
+    /// The marker only.
+    Marker,
+    /// The marker and the open leaves.
+    Always,
+    /// The marker and, when that very plan is at that very revision in the same read, the open
+    /// leaves; otherwise the marker only.
+    IfCurrent { plan_id: String, revision: u64 },
+}
+
+impl From<bool> for PlanReminderDetail {
+    fn from(leaves: bool) -> Self {
+        if leaves { Self::Always } else { Self::Marker }
+    }
+}
+
 /// A leaf without subtasks whose state is not `completed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanOpenLeaf {

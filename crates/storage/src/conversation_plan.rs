@@ -41,7 +41,7 @@ pub use links::{
     ProjectionGuard, lane_link_source_id, lane_of_link_source, lane_plan_status,
     lane_plan_terminal,
 };
-pub use reminder::{PlanLeafFollow, PlanOpenLeaf, PlanReminderRead};
+pub use reminder::{PlanLeafFollow, PlanOpenLeaf, PlanReminderDetail, PlanReminderRead};
 
 /// Most tasks (parents included) in one plan.
 pub const PLAN_MAX_NODES: usize = 128;

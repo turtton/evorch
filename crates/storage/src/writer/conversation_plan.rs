@@ -4,7 +4,7 @@ use super::{Command, StorageHandle};
 use crate::StorageError;
 use crate::conversation_plan::{
     PlanApplied, PlanHistoryPage, PlanLinkBind, PlanLinkKind, PlanLinkProjection, PlanLinkView,
-    PlanReminderRead, PlanSummary, PlanTaskRead, PlanTreePage, PlanUpdate,
+    PlanReminderDetail, PlanReminderRead, PlanSummary, PlanTaskRead, PlanTreePage, PlanUpdate,
 };
 use crate::repo::conversation_plan::{self as repo, WriteRequest};
 
@@ -210,11 +210,12 @@ impl StorageHandle {
     pub fn conversation_plan_reminder_read(
         &self,
         thread_id: &str,
-        detail: bool,
+        detail: impl Into<PlanReminderDetail>,
     ) -> Result<PlanReminderRead, StorageError> {
         let thread = thread_id.to_owned();
+        let detail = detail.into();
         self.lane_job(false, move |conn| {
-            repo::reminder_read(conn, &thread, detail)
+            repo::reminder_read(conn, &thread, &detail)
         })
     }
 
