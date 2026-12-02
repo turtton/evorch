@@ -162,9 +162,12 @@ children, and every way of reaching a record: hits, hit counts, snippets,
 `around` refs and their neighbours, continuation cursors and the existing
 search index. A `ToolResult` whose tool name cannot be determined from its
 call (no matching call, or one call ID used by two different tools) is treated
-the same way, because it may be plan output. So is a `delegate` call that names a
-`plan_task_id` (the ID is the plan's), and the refusal result of such a call; a
-`delegate` call without one reads as before. The check is made when history is
+the same way, because it may be plan output. A `delegate` call is not hidden: its
+prompt and every other field stay readable at their old refs. Only its top-level
+`plan_task_id`, which is an ID of the caller's plan, is left out, and the refusal
+result of a named ID that the plan could not take is treated as plan output. A
+`plan_task_id` written inside the prompt or another object is the caller's own
+text and stays. The check is made when history is
 read, not by who owns the plan, so an owning root also cannot get its plan back
 through these tools; it calls `plan_read`.
 
@@ -176,6 +179,17 @@ through these tools; it calls `plan_read`.
   ordinals and block indexes of the other blocks do not change, so existing refs
   keep pointing at the same records. A search still reads the hidden blocks
   within its scan budget, so a continuation cursor makes progress through them.
+- The field is dropped from a copy of the call, never from the stored one:
+  `thread_read` and `history_read` do it when they read the saved message, and
+  the search index does it before the call's text is cut to its size limit
+  (4096 bytes), so no half-read JSON is ever searched for the key. A `delegate`
+  call is therefore one ordinary block, with its position, call ID and prompt,
+  found by what it says and read in full through its ref. The index rows are a
+  derived copy: raising the extractor version (now 2) makes every row of the
+  earlier version count as not current, so it adds no hit, count or snippet,
+  until the writer extracts the run again from the unchanged saved messages.
+  Saved messages, their revisions and provenance, and existing guarded refs are
+  not touched.
 - Nothing stored changes: the saved messages, the history already sent to the
   provider (including earlier `plan_read` results), the user-facing transcript,
   working notes, ordinary conversation text, text a parent shared on purpose in

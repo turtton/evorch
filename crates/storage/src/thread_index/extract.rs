@@ -274,11 +274,12 @@ fn extract_block(
     // Do not copy/redact opaque image or replay data, even temporarily.
     let (kind, mut structured, tool_name) = match raw["type"].as_str()? {
         "text" => (IndexBlockKind::Text, raw["text"].clone(), None),
-        "tool_use" => (
-            IndexBlockKind::ToolUse,
-            raw["input"].clone(),
-            raw["name"].as_str(),
-        ),
+        "tool_use" => {
+            let name = raw["name"].as_str();
+            let mut input = raw["input"].clone();
+            drop_plan_task_id(name, &mut input);
+            (IndexBlockKind::ToolUse, input, name)
+        }
         "tool_result" => {
             let texts: Vec<_> = raw["content"]
                 .as_array()?
@@ -315,6 +316,17 @@ fn extract_block(
         _ => structured.as_str()?.to_owned(),
     };
     Some(finish_block(locator, role, kind, tool_name, text, redactor))
+}
+
+/// The plan leaf a `delegate` call names is the caller's plan, not part of the call a reader of
+/// the history needs: the index keeps the call without that top-level field. The saved
+/// messages are not changed. Applied before the text is cut, so no JSON is read half-way.
+pub fn drop_plan_task_id(tool_name: Option<&str>, input: &mut Value) {
+    if tool_name == Some("delegate")
+        && let Some(object) = input.as_object_mut()
+    {
+        object.remove("plan_task_id");
+    }
 }
 
 fn finish_block(

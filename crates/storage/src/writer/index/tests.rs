@@ -1052,6 +1052,99 @@ fn obsolete_extractor_is_hidden_without_owner_during_adjustment_and_capacity_pau
     reader.execute_batch("ROLLBACK").unwrap();
 }
 
+fn delegate_write(run_id: &str, leaf: &str, at: i64) -> SnapshotWrite {
+    let mut write = verified(run_id, "unused", at);
+    let messages = json!([{"role": "assistant", "content": [{
+        "type": "tool_use", "id": "d1", "name": "delegate",
+        "input": {"target": {"role": "explorer"}, "prompt": "PUBLICPROMPT", "plan_task_id": leaf},
+    }]}]);
+    write.record.messages_json = messages.to_string();
+    write
+}
+
+fn call_texts(fx: &Fixture, runs: &[String]) -> Vec<String> {
+    fx.db
+        .conversation_scan_chunk(
+            &crate::thread_search::ConversationScan {
+                runs,
+                kinds: &[IndexBlockKind::ToolUse],
+                after: None,
+            },
+            crate::thread_search::ScanLimits {
+                max_blocks: 100,
+                max_bytes: usize::MAX,
+            },
+        )
+        .unwrap()
+        .blocks
+        .into_iter()
+        .map(|candidate| candidate.text)
+        .collect()
+}
+
+#[test]
+fn a_row_of_the_previous_extractor_holding_a_plan_leaf_is_hidden_until_it_is_extracted_again() {
+    const LEAF: &str = "plan-link-leaf-id-77d1";
+    let mut fx = Fixture::new(512 * MIB);
+    let runs = vec!["run-a".to_owned()];
+    fx.save(&delegate_write("run-a", LEAF, 10 * S));
+    let lease = fx.lease(&gui(), S);
+    assert_eq!(fx.drive(&lease, 2 * S), idle());
+    let fresh = call_texts(&fx, &runs);
+    assert_eq!(fresh.len(), 1);
+    assert!(
+        fresh[0].contains("PUBLICPROMPT") && !fresh[0].contains(LEAF),
+        "{fresh:?}"
+    );
+
+    // The state the previous extractor left: the leaf is in the indexed call.
+    fx.conn()
+        .execute_batch(&format!(
+            "UPDATE conversation_blocks SET text = REPLACE(text, '\"prompt\"', '\"plan_task_id\":\"{LEAF}\",\"prompt\"');
+             UPDATE thread_index_runs SET extractor_version = {old}, indexed_extractor_version = {old};
+             UPDATE thread_index_state SET extractor_version = {old};",
+            old = EXTRACTOR_VERSION - 1
+        ))
+        .unwrap();
+    let mut restarted = fx.peer(); // settings accepted, no owner and no step yet
+    let hidden = |fx: &Fixture| {
+        assert!(
+            call_texts(fx, &runs).is_empty(),
+            "the old row must not contribute a hit"
+        );
+        assert!(
+            fx.db
+                .thread_index_coverage(&runs)
+                .unwrap()
+                .iter()
+                .all(|r| r.coverage == crate::thread_search::RunCoverage::Pending)
+        );
+    };
+    hidden(&restarted);
+    let lease = restarted.lease(&gui(), 3 * S);
+    assert_eq!(
+        restarted.control(4 * S).step(&lease, 4 * S).unwrap(),
+        IndexStepResult::Progress
+    );
+    // Stopped half-way, before the run is read again, it is hidden still.
+    hidden(&restarted);
+    assert_eq!(restarted.drive(&lease, 5 * S), idle());
+    let again = call_texts(&restarted, &runs);
+    assert_eq!(again.len(), 1);
+    assert!(
+        again[0].contains("PUBLICPROMPT") && !again[0].contains(LEAF),
+        "{again:?}"
+    );
+    assert!(
+        restarted
+            .db
+            .thread_index_coverage(&runs)
+            .unwrap()
+            .iter()
+            .all(|r| r.coverage == crate::thread_search::RunCoverage::Indexed)
+    );
+}
+
 #[test]
 fn stale_unbounded_replacement_resumes_after_a_smaller_revision_without_settings_reload() {
     let mut fx = Fixture::new(512 * MIB);

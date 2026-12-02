@@ -1123,3 +1123,65 @@ async fn a_child_waiting_for_an_answer_is_blocked_only_while_a_blocking_question
     );
     assert!(!shown.contains("QUESTIONCANARY"), "{shown}");
 }
+
+#[tokio::test]
+async fn a_finished_child_continued_by_an_answer_is_followed_again_without_a_new_delegation() {
+    let mut w = World::new();
+    w.script(
+        "ROOT",
+        vec![
+            delegate(
+                "d1",
+                "CHILD-A work",
+                json!({"background":true,"name":"asked"}),
+            ),
+            done(),
+        ],
+    )
+    .await;
+    w.script("CHILD-A", vec![text_response("first", FinishReason::Stop)])
+        .await;
+    let root = w.start_root();
+    w.runtime.wait(root).await.unwrap();
+    let leaf = World::task_id(1);
+    let child = RunId::new(2);
+    w.runtime.wait(child).await.unwrap();
+    w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
+    let question = w
+        .runtime
+        .request_user_question(child, "Which one?".into(), vec![], false)
+        .unwrap();
+
+    // A new runtime has delegated nothing and keeps the root live: only the answer brings
+    // the saved child back.
+    let (runtime, model, events) = World::runtime(&w.config, &w.storage, true);
+    w.runtime = runtime;
+    w.model = model;
+    w.events = events;
+    w.script("ROOT", vec![done()]).await;
+    w.runtime
+        .resume_chat(
+            root,
+            RunConfig {
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let gate = w.gate("CHILD-A").await;
+    w.script(
+        "CHILD-A",
+        vec![
+            text_response("second", FinishReason::Stop),
+            text_response("third", FinishReason::Stop),
+        ],
+    )
+    .await;
+    w.runtime
+        .answer_subagent_question(root, &question.id, "A")
+        .await
+        .unwrap();
+    w.leaf_is(&leaf, PlanTaskStatus::InProgress).await;
+    gate.notify_one();
+    w.leaf_is(&leaf, PlanTaskStatus::Completed).await;
+}

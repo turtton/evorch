@@ -381,127 +381,265 @@ fn hidden_plan_blocks_are_paid_for_by_the_scan_budget_and_no_public_hit_is_lost(
 
 const LINK_ID: &str = "PLANLINKCANARY-t9";
 
-/// A root that delegated twice: once naming a leaf of its plan (refused, which says what the
-/// plan could not take) and once without. The oversized name pushes the key past the point where
-/// the index cuts a saved call.
+fn delegate_call(id: &str, input: Value) -> ContentBlock {
+    call_use(id, "delegate", input)
+}
+
+fn refusal() -> String {
+    format!(
+        "{} cannot be used: PLANLINKREFUSAL",
+        crate::conversation_plan::link::PLAN_LINK_REFUSAL
+    )
+}
+
+/// A root that delegated five times; every call's prompt is public. Calls 0 and 1 differ only in
+/// the plan leaf the first one names; call 2 was refused for its leaf; call 3's name fills the
+/// 4096 bytes the index keeps of a call, so its prompt is beyond the index; call 4 writes the
+/// field's name into its prompt and into another object.
 fn delegator() -> Vec<Message> {
-    let long_name = "N".repeat(5000);
+    let long_name = format!("LONGNAME-PUBLIC {}", "n".repeat(5000));
+    let target = json!({"role": "explorer"});
     vec![
         user(vec![text("ORDINARYTEXT kickoff delegator")]),
         assistant(vec![
-            call_use(
+            delegate_call(
+                "d0",
+                json!({"target": target, "prompt": "SAMEPROMPT shared", "plan_task_id": LINK_ID}),
+            ),
+            delegate_call(
                 "d1",
-                "delegate",
-                json!({"role":"explorer","prompt":"NAMEDPROMPT","plan_task_id":LINK_ID}),
+                json!({"target": target, "prompt": "SAMEPROMPT shared"}),
             ),
-            call_use(
+            delegate_call(
                 "d2",
-                "delegate",
-                json!({"role":"explorer","prompt":"PLAINPROMPT"}),
+                json!({"target": target, "prompt": "REFUSEDPROMPT shared", "plan_task_id": LINK_ID}),
             ),
-            call_use(
-                "d3",
-                "delegate",
-                json!({"role":"explorer","prompt":"LONGNAMEPROMPT","name":long_name,"plan_task_id":LINK_ID}),
+            delegate_call(
+                "d4",
+                json!({
+                    "target": {"role": "explorer", "plan_task_id": "NESTED-KEEP"},
+                    "prompt": "explain the plan_task_id field",
+                    "plan_task_id": LINK_ID,
+                }),
             ),
         ]),
         user(vec![
-            call_result(
-                "d1",
-                &format!(
-                    "{} cannot be used: PLANLINKREFUSAL {LINK_ID}",
-                    crate::conversation_plan::link::PLAN_LINK_REFUSAL
-                ),
-                true,
-            ),
-            call_result("d2", "PLAINANSWER", false),
-            call_result(
-                "d3",
-                &format!(
-                    "{} cannot be used: LONGNAMEANSWER",
-                    crate::conversation_plan::link::PLAN_LINK_REFUSAL
-                ),
-                true,
-            ),
+            call_result("d0", "OKRESULT-0", false),
+            call_result("d1", "OKRESULT-1", false),
+            call_result("d2", &refusal(), true),
+            call_result("d4", "OKRESULT-4", false),
         ]),
+        assistant(vec![delegate_call(
+            "d3",
+            json!({"target": target, "name": long_name, "prompt": "LONGPROMPT tail", "plan_task_id": LINK_ID}),
+        )]),
+        user(vec![call_result("d3", "OKRESULT-3", false)]),
     ]
 }
 
-#[test]
-fn a_delegate_naming_a_plan_leaf_and_its_refusal_are_hidden_from_every_history_tool() {
-    let f = Fixture::new();
-    f.thread("lead", Some(f.project.path()), "run-400", |_| {});
-    f.native_run("run-400", Some("lead"), None, delegator());
-    f.native_run(
-        "run-401",
-        None,
-        Some("run-400"),
-        vec![user(vec![text("BRIEFTEXT child")])],
-    );
-    f.index("run-400");
-    f.index("run-401");
-    let child = ("run-401", Some("lead"), Some(f.project.path()));
-    let gone = [
-        LINK_ID,
-        "PLANLINKREFUSAL",
-        "plan_task_id",
-        "NAMEDPROMPT",
-        "LONGNAMEPROMPT",
-    ];
-    let read = f
-        .call(
-            child,
-            "thread_read",
-            json!({"thread":"lead","view":"messages"}),
+struct Delegations {
+    f: Fixture,
+}
+
+impl Delegations {
+    fn new() -> Self {
+        let f = Fixture::new();
+        f.thread("lead", Some(f.project.path()), "run-400", |_| {});
+        f.native_run("run-400", Some("lead"), None, delegator());
+        f.native_run(
+            "run-401",
+            None,
+            Some("run-400"),
+            vec![user(vec![text("BRIEFTEXT child")])],
+        );
+        f.index("run-400");
+        f.index("run-401");
+        Self { f }
+    }
+
+    fn child(&self) -> Who<'_> {
+        ("run-401", Some("lead"), Some(self.f.project.path()))
+    }
+
+    fn call(&self, tool: &str, input: Value) -> Value {
+        self.f.call(self.child(), tool, input).unwrap()
+    }
+
+    fn search(&self, query: &str) -> Value {
+        self.call(
+            "thread_search",
+            json!({"query": query, "kinds": ["tool_use", "tool_result"]}),
         )
-        .unwrap()
+    }
+
+    fn snippets(&self, query: &str) -> Vec<(String, String)> {
+        self.search(query)["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|thread| thread["snippets"].as_array().unwrap())
+            .map(|snippet| {
+                (
+                    snippet["ref"].as_str().unwrap().to_owned(),
+                    snippet["text"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_leaf_named_by_a_delegate_is_dropped_from_the_call_and_its_prompt_and_refs_stay() {
+    let d = Delegations::new();
+    // The two calls differ only in the leaf: both are found by their prompt, with equal snippets.
+    let same = d.snippets("SAMEPROMPT");
+    assert_eq!(same.len(), 2, "{same:?}");
+    assert_eq!(same[0].1, same[1].1);
+    let refs: Vec<_> = same
+        .iter()
+        .map(|(reference, _)| reference.as_str())
+        .collect();
+    assert!(refs[0].starts_with("run-400#1.0@") && refs[1].starts_with("run-400#1.1@"));
+    assert_eq!(count(&d.search("SAMEPROMPT")), 2);
+    for query in [LINK_ID, "PLANLINKCANARY", "PLANLINKREFUSAL"] {
+        assert_eq!(count(&d.search(query)), 0, "{query}");
+    }
+    // A prompt or another object that names the field is the caller's own text.
+    assert_eq!(count(&d.search("NESTED-KEEP")), 1);
+    assert_eq!(count(&d.search("plan_task_id")), 1);
+
+    // Guarded and plain refs read the original blocks, in place.
+    for around in [same[0].0.clone(), "run-400#1.0".to_owned()] {
+        let read = d
+            .call(
+                "thread_read",
+                json!({"thread":"lead","view":"messages","around":around,"before":0,"after":0}),
+            )
+            .to_string();
+        assert!(read.contains("SAMEPROMPT shared"), "{around}: {read}");
+        assert!(read.contains(r#""ref":"run-400#1.0""#), "{around}: {read}");
+        assert!(!read.contains(LINK_ID), "{around}: {read}");
+    }
+
+    // Every record keeps its position; the refusal alone is left out.
+    let read = d
+        .call("thread_read", json!({"thread":"lead","view":"messages"}))
         .to_string();
-    for text in gone {
+    for text in [LINK_ID, "PLANLINKREFUSAL"] {
         assert!(!read.contains(text), "{text}: {read}");
     }
-    for kept in ["PLAINPROMPT", "PLAINANSWER", r#""ref":"run-400#1.1""#] {
+    for kept in [
+        "SAMEPROMPT shared",
+        "REFUSEDPROMPT shared",
+        "LONGNAME-PUBLIC",
+        r#""ref":"run-400#1.0""#,
+        r#""ref":"run-400#1.2""#,
+    ] {
         assert!(read.contains(kept), "{kept}: {read}");
     }
-    // The call and result slots stay where they were.
-    assert!(!read.contains(r#""ref":"run-400#1.0""#), "{read}");
-    for pattern in [
-        "PLANLINK",
-        "plan_task_id",
-        "NAMEDPROMPT|LONGNAMEPROMPT",
-        "LONGNAMEANSWER",
+    // The refusal is the one result left out; the successful results around it stay.
+    let refused = d
+        .call(
+            "thread_read",
+            json!({"thread":"lead","view":"messages","around":"run-400#2.2","before":0,"after":0}),
+        )
+        .to_string();
+    assert!(!refused.contains("PLANLINKREFUSAL"), "{refused}");
+    assert!(!refused.contains(r#""ref":"run-400#2.2""#), "{refused}");
+    for (at, kept) in [
+        ("1.3", "explain the plan_task_id field"),
+        ("1.3", "NESTED-KEEP"),
+        ("2.0", "OKRESULT-0"),
+        ("2.1", "OKRESULT-1"),
+        ("4.0", "OKRESULT-3"),
+        ("2.3", "OKRESULT-4"),
     ] {
-        let grep = f
+        let read = d
             .call(
-                child,
-                "thread_grep",
-                json!({"thread":"lead","pattern":pattern,"regex":true}),
+                "thread_read",
+                json!({"thread":"lead","view":"messages","around":format!("run-400#{at}"),"before":0,"after":0}),
             )
-            .unwrap();
+            .to_string();
+        assert!(read.contains(kept), "{at} {kept}: {read}");
+        assert!(
+            read.contains(&format!(r#""ref":"run-400#{at}""#)),
+            "{at}: {read}"
+        );
+        assert!(!read.contains(LINK_ID), "{at}: {read}");
+    }
+}
+
+#[test]
+fn a_prompt_beyond_the_indexed_part_of_a_call_is_found_by_its_name_and_read_in_full() {
+    let d = Delegations::new();
+    let found = d.snippets("LONGNAME-PUBLIC");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0.starts_with("run-400#3.0@"), "{found:?}");
+    assert!(!found[0].1.contains(LINK_ID), "{found:?}");
+    // The index does not hold the prompt; the canonical read does.
+    assert_eq!(count(&d.search("LONGPROMPT")), 0);
+    let around = d
+        .call(
+            "thread_read",
+            json!({"thread":"lead","view":"messages","around":found[0].0,"before":0,"after":0}),
+        )
+        .to_string();
+    assert!(around.contains("LONGPROMPT tail"), "{around}");
+    assert!(!around.contains(LINK_ID), "{around}");
+    let grep = d.call(
+        "thread_grep",
+        json!({"thread":"lead","pattern":"LONGPROMPT"}),
+    );
+    assert_eq!(grep["total_hits"], 1, "{grep}");
+    assert_eq!(grep["hits"][0]["ref"], "run-400#3.0");
+    for pattern in [LINK_ID, "PLANLINKREFUSAL"] {
+        let grep = d.call("thread_grep", json!({"thread":"lead","pattern":pattern}));
         assert_eq!(grep["total_hits"], 0, "{pattern}: {grep}");
     }
-    for query in [
-        "PLANLINKCANARY",
-        "PLANLINKREFUSAL",
-        "NAMEDPROMPT",
-        "LONGNAMEPROMPT",
-        "plan_task_id",
-        "NNNNNNNNNN",
-    ] {
-        let search = f
-            .call(
-                child,
-                "thread_search",
-                json!({"query":query,"kinds":["conversation","tool_use","tool_result"]}),
-            )
-            .unwrap();
-        assert_eq!(count(&search), 0, "{query}: {search}");
+    let named = d.call(
+        "thread_grep",
+        json!({"thread":"lead","pattern":"NESTED-KEEP|plan_task_id","regex":true}),
+    );
+    assert_eq!(named["total_hits"], 1, "{named}");
+}
+
+#[test]
+fn an_index_row_of_the_previous_extractor_holding_a_plan_leaf_adds_nothing_until_it_is_extracted_again()
+ {
+    let d = Delegations::new();
+    let previous = storage::thread_index::EXTRACTOR_VERSION - 1;
+    let conn = rusqlite::Connection::open(&d.f.store().db_path).unwrap();
+    // What the previous extractor left behind: the leaf is in the indexed call.
+    conn.execute(
+        "UPDATE conversation_blocks SET text = REPLACE(text, '\"prompt\"', ?1) \
+         WHERE run_id = 'run-400' AND kind = 'tool_use'",
+        [format!("\"plan_task_id\":\"{LINK_ID}\",\"prompt\"")],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE thread_index_runs SET extractor_version = ?1, indexed_extractor_version = ?1 \
+         WHERE run_id = 'run-400'",
+        [previous],
+    )
+    .unwrap();
+    for query in [LINK_ID, "SAMEPROMPT", "NESTED-KEEP"] {
+        let result = d.search(query);
+        assert_eq!(count(&result), 0, "{query}: {result}");
+        assert!(!result.to_string().contains(LINK_ID), "{query}: {result}");
+        assert_eq!(result["index"]["pending"], 1, "{result}");
     }
-    let plain = f
-        .call(
-            child,
-            "thread_search",
-            json!({"query":"PLAINPROMPT","kinds":["tool_use"]}),
-        )
-        .unwrap();
-    assert_eq!(count(&plain), 1, "{plain}");
+    let grep = d.call("thread_grep", json!({"thread":"lead","pattern":LINK_ID}));
+    assert_eq!(grep["total_hits"], 0, "{grep}");
+
+    // Extracted again at the same source position: the public prompt is found, the leaf is not.
+    conn.execute(
+        "UPDATE thread_index_runs SET extractor_version = ?1 WHERE run_id = 'run-400'",
+        [storage::thread_index::EXTRACTOR_VERSION],
+    )
+    .unwrap();
+    d.f.index("run-400");
+    let found = d.snippets("SAMEPROMPT");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].0.starts_with("run-400#1.0@"), "{found:?}");
+    assert_eq!(count(&d.search(LINK_ID)), 0);
 }

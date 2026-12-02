@@ -26,7 +26,14 @@ fn open(dir: &TempDir) -> Connection {
         })
         .unwrap(),
     );
-    Connection::open(path).unwrap()
+    let conn = Connection::open(path).unwrap();
+    // What the writer publishes when it starts: rows are made for the current extractor.
+    conn.execute(
+        "UPDATE thread_index_state SET extractor_version = ?1 WHERE id = 1",
+        [EXTRACTOR_VERSION],
+    )
+    .unwrap();
+    conn
 }
 
 fn text(role: &str, body: &str) -> Value {

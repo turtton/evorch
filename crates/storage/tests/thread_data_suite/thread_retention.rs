@@ -253,8 +253,8 @@ impl Fixture {
             "INSERT INTO thread_index_runs(run_id, state, source_revision, snapshot_revision, \
              source_context_sha256, extractor_version, accounting_version, source_updated_at_ns, \
              retention_at_ns, text_bytes, block_count, charged_bytes) \
-             VALUES (?1, 'indexed', 1, 1, 'x', 1, 0, 1, 1, 12, 2, 12)",
-            [id],
+             VALUES (?1, 'indexed', 1, 1, 'x', ?2, 0, 1, 1, 12, 2, 12)",
+            params![id, storage::thread_index::EXTRACTOR_VERSION],
         )
         .unwrap();
         for index in 0..2 {
@@ -2152,7 +2152,10 @@ fn inspection_messages_tasks_and_search_do_not_return_a_confirmed_family_before_
         agent_message(&f, "session-1", run, attributed);
     }
     f.sql("UPDATE tasks SET session_id = 'session-1'");
-    f.sql("UPDATE thread_index_runs SET indexed_revision = 1, indexed_extractor_version = 1");
+    f.sql(&format!(
+        "UPDATE thread_index_runs SET indexed_revision = 1, indexed_extractor_version = {}",
+        storage::thread_index::EXTRACTOR_VERSION
+    ));
     let database = confirm_family(&f);
     assert!(family_rows(&f) > 40, "nothing was reclaimed");
 
