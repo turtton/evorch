@@ -6,7 +6,7 @@ use event_bus::{PlanTaskStatus, lane::LaneCloseKind};
 use storage::conversation_plan::{
     LANE_OPENING_RELATION, PlanLinkBind, PlanLinkKind, PlanLinkOutcome, PlanLinkSource,
     PlanLinkTarget, PlanOperation, PlanRejection, PlanUpdate, TaskRef, lane_link_source_id,
-    lane_plan_status,
+    lane_plan_status, lane_plan_terminal,
 };
 use storage::lane_management::*;
 
@@ -1063,4 +1063,134 @@ fn a_stop_before_the_commit_leaves_no_lane_and_no_leaf_and_a_stop_after_it_leave
             (1, 1, 1, 1)
         );
     }
+}
+
+/// The reminder reads whether a lane's work ended from `lane_plan_terminal`; the leaf it reads
+/// it for comes from `lane_plan_status`. Over every combination of their shared inputs, an end
+/// is never shown as a leaf that is still running or already done, and the states the lead is
+/// only to collect or answer (`ready`, `waiting`, `blocked`) are never an end.
+#[test]
+fn the_terminal_reading_of_a_lane_never_disagrees_with_the_state_table() {
+    use LaneStatus as S;
+    use PlanTaskStatus as P;
+    let f = Fixture::new();
+    f.lane(1, LanePolicy::Attached);
+    let unstarted = lane_record(&f);
+    let mut started = unstarted.clone();
+    started.generation = 1;
+    started.root_run_id = Some("run-1".into());
+    let mut blocked_start = unstarted.clone();
+    blocked_start.start_blocked_reason = Some(LANE_START_OPERATOR_STOP.into());
+    let mut summary = started.clone();
+    summary.policy = LanePolicy::Summary;
+    let lanes = [&unstarted, &blocked_start, &started, &summary];
+    let reported = |status: S, lane: &LaneRecord, stale: bool| LaneReport {
+        artifact_revision: None,
+        failure_episode: None,
+        lane_id: lane.lane_id.clone(),
+        report_seq: 1,
+        status,
+        summary: "never copied".into(),
+        artifact_refs: vec![],
+        needs_human: false,
+        question_refs: vec![],
+        reason_code: None,
+        producer: LaneReportProducer::LaneAgent,
+        management_revision: lane.management_revision,
+        brief_revision: lane.brief_revision + u64::from(stale),
+        created_at_ns: 1,
+    };
+    let closes = [
+        None,
+        Some(LaneCloseKind::LeadClosed),
+        Some(LaneCloseKind::HumanClosed),
+        Some(LaneCloseKind::Discarded),
+    ];
+    let mut terminal_cases = 0;
+    for lane in lanes {
+        let mut reports = vec![None];
+        for status in [S::Working, S::Waiting, S::Blocked, S::Ready, S::Failed] {
+            for stale in [false, true] {
+                reports.push(Some(reported(status, lane, stale)));
+            }
+        }
+        for report in &reports {
+            for close in closes {
+                for root_ended in [false, true] {
+                    let leaf = lane_plan_status(lane, report.as_ref(), close, root_ended);
+                    let terminal = lane_plan_terminal(lane, report.as_ref(), close, root_ended);
+                    let label = format!("{lane:?} {report:?} {close:?} {root_ended}");
+                    if terminal {
+                        terminal_cases += 1;
+                        assert!(matches!(leaf, P::Blocked | P::Interrupted), "{label}");
+                    }
+                    if matches!(leaf, P::Pending | P::InProgress | P::Completed) {
+                        assert!(!terminal, "{label}");
+                    }
+                    let current = report.as_ref().is_some_and(|report| {
+                        report.brief_revision == lane.brief_revision
+                            && report.management_revision == lane.management_revision
+                    });
+                    // Without a close, an unstopped started lane ends only by a current failure.
+                    if lane.is_started() && close.is_none() && !root_ended {
+                        let failed =
+                            current && report.as_ref().is_some_and(|r| r.status == S::Failed);
+                        assert_eq!(terminal, failed, "{label}");
+                    }
+                    if let Some(report) = report
+                        && lane.is_started()
+                        && close.is_none()
+                        && !root_ended
+                        && matches!(report.status, S::Waiting | S::Blocked | S::Ready)
+                    {
+                        assert!(!terminal, "{label}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(terminal_cases > 0);
+}
+
+/// What the reminder reads of a lane-followed leaf: an end of the work only for a current
+/// failure, never for a report the lead is to collect or answer, and never for a lane that the
+/// owner no longer manages under the link's relation.
+#[test]
+fn the_reminder_reads_a_lane_leaf_as_ended_only_for_a_current_failure() {
+    use storage::conversation_plan::PlanLeafFollow;
+    let f = Fixture::new();
+    started(&f);
+    bind_after_start(&f);
+    let task = first_task(&f);
+    let follow = |f: &Fixture| {
+        let read = f
+            .h()
+            .conversation_plan_reminder_read(OWNER, true)
+            .unwrap()
+            .open_leaves
+            .unwrap();
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert_eq!(read[0].task_id, task);
+        read[0].follow.clone()
+    };
+    let terminal = |f: &Fixture| matches!(follow(f), PlanLeafFollow::Lane { terminal: true });
+    assert!(!terminal(&f), "started, no report");
+    for status in [LaneStatus::Waiting, LaneStatus::Blocked, LaneStatus::Ready] {
+        say(&f, status);
+        assert!(
+            !terminal(&f),
+            "{status:?} is for the lead to answer or collect"
+        );
+    }
+    say(&f, LaneStatus::Failed);
+    assert!(terminal(&f));
+    // The leaf the sync shows (blocked) is the same for `ready`; only the reading differs.
+    assert_eq!(sync(&f, &task).0, Some(PlanTaskStatus::Blocked));
+    assert!(terminal(&f));
+    say(&f, LaneStatus::Working);
+    assert!(!terminal(&f));
+    // A lane the lead no longer manages is never read as ended: its link is ended by the sync.
+    say(&f, LaneStatus::Failed);
+    manage(&f, 1, LaneManagementAction::Detach);
+    assert!(!terminal(&f), "detached");
 }

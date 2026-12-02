@@ -83,6 +83,12 @@ pub(super) fn assert_transition(
 ) {
     let before = &requests[boundary - 1];
     let after = &requests[boundary];
+    // A tools-only boundary carries no reminder: it is the first request of a restored root.
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains("[Plan reminder]"))
+    );
     assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
     assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
     assert!(old.iter().any(|t| t == &retired_tool()));

@@ -564,6 +564,23 @@ impl AgentRuntime {
         }
     }
 
+    /// Whether the registered start `lane:<id>` is a lane its opener still manages: a detached
+    /// lane, or one handed to another lead, is no assignment of the opener's plan. A lane the
+    /// ledger cannot show is not counted.
+    pub(crate) fn lane_start_is_managed_by_its_origin(&self, start: &str) -> bool {
+        let Some(lane_id) = start.strip_prefix("lane:") else {
+            return true;
+        };
+        self.shared
+            .run_store
+            .get()
+            .and_then(|store| store.handle.lane(lane_id).ok().flatten())
+            .is_some_and(|lane| {
+                lane.policy.is_managed()
+                    && lane.lead_thread_id.as_deref() == Some(lane.origin_thread_id.as_str())
+            })
+    }
+
     fn start_lane_intent(&self, lane: &LaneRecord) -> Result<(RunId, bool), LaneError> {
         let seed: StartSeed = serde_json::from_str(&lane.start_seed)
             .map_err(|e| LaneError::new("restore_failed", e))?;

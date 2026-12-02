@@ -32,6 +32,7 @@ mod model_tool_descriptions_cache;
 mod output_attachments_cache;
 mod plan_boundary_cache;
 mod plan_cache;
+mod plan_reminder_cache;
 #[path = "project_rules_cache/mod.rs"]
 mod project_rules_cache;
 #[path = "read_alias_cache/mod.rs"]

@@ -26,9 +26,11 @@ use crate::repo::event::{EventAccounting, append_event_in_transaction, row_to_ev
 use crate::{HardLimits, StorageError};
 
 mod links;
+mod reminder;
 pub(crate) use links::{
     active_links_of_kind, check_link_target, create_lane_linked, links_of_thread,
 };
+pub(crate) use reminder::reminder_read;
 
 /// What a write asks for.
 pub(crate) enum WriteRequest {
