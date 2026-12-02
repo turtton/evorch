@@ -84,44 +84,42 @@ impl RestoredState {
         record: &RunContextRecord,
         tools_waiting: bool,
     ) -> Result<Self, crate::RuntimeError> {
-        let fail = |reason| crate::RuntimeError::RunRestoreFailed {
+        let fail = |cause: crate::CorruptContextError| crate::RuntimeError::RunRestoreFailed {
             run_id: record.run_id.clone(),
-            reason: crate::RunRestoreFailure::CorruptContext(reason),
+            reason: crate::RunRestoreFailure::CorruptContext(cause),
         };
-        let messages: Vec<providers::Message> =
-            serde_json::from_str(&record.messages_json).map_err(|error| fail(error.to_string()))?;
+        let messages: Vec<providers::Message> = serde_json::from_str(&record.messages_json)
+            .map_err(|error| fail(crate::CorruptContextError::messages_json(error)))?;
         let checkpoints: Vec<crate::CompactionCheckpoint> =
             serde_json::from_str(&record.checkpoints_json)
-                .map_err(|error| fail(error.to_string()))?;
+                .map_err(|error| fail(crate::CorruptContextError::checkpoints_json(error)))?;
         if messages.is_empty()
             || (!tools_waiting && safe_context_end(&messages) != messages.len())
             || checkpoints.iter().any(|checkpoint| {
                 checkpoint.range.0 >= checkpoint.range.1 || checkpoint.range.1 > messages.len()
             })
         {
-            return Err(fail("context range".into()));
+            return Err(fail(crate::CorruptContextError::context_range()));
         }
-        let descriptor: RunRestoreDescriptor =
-            serde_json::from_str(&record.config_json).map_err(|error| fail(error.to_string()))?;
+        let descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
+            .map_err(|error| fail(crate::CorruptContextError::descriptor_json(error)))?;
         if let Some(snapshot) = &descriptor.model_system {
             snapshot
                 .validate(&messages)
-                .map_err(|error| fail(error.into()))?;
+                .map_err(|reason| fail(crate::CorruptContextError::model_system(reason)))?;
         }
         if let Some(snapshot) = &descriptor.tool_descriptions {
             snapshot
                 .validate()
-                .map_err(|_| fail("invalid tool description snapshot".into()))?;
+                .map_err(|_| fail(crate::CorruptContextError::tool_descriptions()))?;
         }
         if !tools_waiting && !descriptor.recovery_waits.is_empty() {
-            return Err(fail(
-                "ToolsWaiting requires the dedicated recovery loader".into(),
-            ));
+            return Err(fail(crate::CorruptContextError::wait_loader_required()));
         }
         let responses_replay = descriptor.responses_replay.clone().unwrap_or_default();
         responses_replay
             .validate(&messages, &checkpoints)
-            .map_err(fail)?;
+            .map_err(|reason| fail(crate::CorruptContextError::responses_replay(reason)))?;
         if descriptor.has_uncertain_effects() {
             return Err(crate::RuntimeError::RunRestoreFailed {
                 run_id: record.run_id.clone(),

@@ -1,6 +1,6 @@
 use super::*;
 use event_bus::{AgentMessageEvent, AgentMessageKind, DeliveryDisposition};
-use runtime::{RunRestoreFailure, RuntimeError};
+use runtime::{CorruptContextKind, RunRestoreFailure, RuntimeError};
 
 async fn pair(runtime: &AgentRuntime) -> (RunId, RunId) {
     let parent =
@@ -202,14 +202,20 @@ async fn restore_of_corrupt_context_returns_typed_error() {
     .unwrap();
     // When: an authorized send attempts restoration.
     let result = runtime.send_agent_message(parent, child, AgentMessageKind::Send, "turn", None);
-    // Then: corrupt history cannot silently become an empty session.
-    assert!(matches!(
-        result,
-        Err(RuntimeError::RunRestoreFailed {
-            reason: RunRestoreFailure::CorruptContext(_),
-            ..
-        })
-    ));
+    // Then: corrupt history cannot silently become an empty session, and the storage
+    // error that refused the read is the cause.
+    let error = result.unwrap_err();
+    let RuntimeError::RunRestoreFailed {
+        reason: RunRestoreFailure::CorruptContext(cause),
+        ..
+    } = &error
+    else {
+        panic!("expected a corrupt context, got {error:?}");
+    };
+    assert_eq!(cause.kind(), CorruptContextKind::SnapshotBundleRead);
+    let source = std::error::Error::source(cause).expect("the storage error is kept");
+    let storage_error = source.downcast_ref::<storage::StorageError>().unwrap();
+    assert_eq!(cause.to_string(), storage_error.to_string());
 }
 
 #[tokio::test]
