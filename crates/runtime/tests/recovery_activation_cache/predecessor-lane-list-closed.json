@@ -1,0 +1,31 @@
+[
+  {
+    "name": "lane_list",
+    "description": "Read currently managed lanes in latest real-activity order (lane ID breaks ties), at most 20 entries/16 KiB. Continue with next_cursor and the same filter; stale_cursor requires a fresh listing. Reports are bounded self-reports, not verified completion. Each entry carries the management_revision and request_revision that lane_close takes as expected_*; a Ready notification carries request_revision as of that report. Pass notifications_after (empty string starts) to read durable notification references instead of lanes, at most 20/16 KiB including acknowledged notices; follow next_notifications_after until empty. Do not combine notification mode with lane cursor/filter. Reads do not update activity or wake anyone.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "filter": {
+          "enum": [
+            "attached",
+            "summary"
+          ]
+        },
+        "limit": {
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "notifications_after": {
+          "maxLength": 256,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    }
+  }
+]

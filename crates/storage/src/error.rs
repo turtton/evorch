@@ -100,7 +100,8 @@ pub enum LaneConflictReason {
 /// Why a `lane_list` cursor cannot continue a listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneCursorError {
-    /// The snapshot the cursor names is no longer kept. List again from the start.
+    /// The snapshot the cursor names is no longer kept, or a lane the next page would
+    /// return was closed since the listing began. List again from the start.
     Stale,
     /// The cursor was issued for another filter.
     FilterMismatch,
@@ -380,7 +381,7 @@ impl fmt::Display for StorageError {
             Self::LaneCursor(reason) => match reason {
                 LaneCursorError::Stale => write!(
                     formatter,
-                    "stale_cursor: the listing it continues is no longer kept; list again"
+                    "stale_cursor: the listing it continues is no longer kept, or a lane in it was closed since; list again"
                 ),
                 LaneCursorError::FilterMismatch => {
                     write!(formatter, "the cursor was issued for a different filter")
