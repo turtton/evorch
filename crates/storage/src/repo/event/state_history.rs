@@ -1,7 +1,7 @@
 //! The state transitions of a run, read for the wall time a usage query adds up.
 //!
 //! Only `AgentRunStateChanged` rows of the asked runs are read, through the partial index
-//! of migration v92, and only their phases and times leave this module. A row that has not
+//! of migration v93, and only their phases and times leave this module. A row that has not
 //! been converted yet (`subkind IS NULL`, before the event backfill reaches it) cannot be
 //! told from a transition of another run, so the reader marks where such a row lies
 //! between two transitions of a run instead of guessing what it was.

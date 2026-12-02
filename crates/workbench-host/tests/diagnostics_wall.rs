@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use event_bus::{Event, EventKind, EventMeta};
 use serde_json::json;
+use storage::usage::{UsageRequestRecord, UsageStatus};
 use storage::{RunContextRecord, threads::ThreadUpsert};
 use support::{World, operation, world};
 use workbench_host::areas::{Areas, diagnostics::DiagnosticsArea};
@@ -236,6 +237,71 @@ fn the_ledger_retention_does_not_bound_the_wall_time_and_a_deleted_run_is_not_co
     // Then: its time leaves the thread, and its card has no time to show.
     assert_eq!(thread_usage(&w, "t2", "t").wall_ms, 13_000);
     assert!(w.read(|| ask_run(&w, "r", "child-1")).data.is_none());
+}
+
+fn old_request(id: &str, run: &str, at_ns: i64) -> UsageRequestRecord {
+    UsageRequestRecord {
+        request_id: id.into(),
+        at_ns,
+        provider: "main".into(),
+        profile: None,
+        model: "model-a".into(),
+        run_id: Some(run.into()),
+        parent_run_id: None,
+        role: Some("Worker".into()),
+        purpose: None,
+        status: UsageStatus::Ok,
+        failure: None,
+        finish_reason: None,
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: None,
+        ttft_ms: None,
+        duration_ms: 5,
+        cost_usd: Some(0.5),
+        usage_reported: true,
+        service_tier: None,
+    }
+}
+
+#[test]
+fn a_ledger_roll_up_that_drops_the_request_rows_leaves_the_finished_intervals_of_the_runs() {
+    // Given: ledger rows of two runs of the thread, older than the 90-day retention, beside
+    // their finished intervals.
+    let w = seeded(90, now_ns());
+    let writer = w.store.handle();
+    let old = now_ns() - 100 * DAY_NS;
+    writer
+        .record_usage_requests(vec![
+            old_request("q-root", "root-1", old),
+            old_request("q-child", "child-1", old),
+        ])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+    let db = rusqlite::Connection::open(w.dir.path().join("host.db")).unwrap();
+    let rows = |table: &str| -> i64 {
+        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(rows("usage_requests"), 2);
+    assert_eq!(thread_usage(&w, "t1", "t").wall_ms, 17_000);
+
+    // When: the maintenance tick rolls the rows up into daily totals.
+    writer.checkpoint_now().unwrap();
+
+    // Then: the request rows are gone, and the thread and each run still have the time of
+    // their finished intervals.
+    assert_eq!(rows("usage_requests"), 0);
+    assert!(rows("usage_daily") > 0);
+    let thread = thread_usage(&w, "t2", "t");
+    assert_eq!(thread.wall_ms, 17_000);
+    assert!(!thread.running);
+    assert_eq!(run_usage(&w, "r1", "root-1").wall_ms, 10_000);
+    assert_eq!(run_usage(&w, "r2", "child-1").wall_ms, 10_000);
 }
 
 #[test]

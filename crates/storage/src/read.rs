@@ -938,8 +938,26 @@ impl Database {
         ),
         StorageError,
     > {
+        self.thread_state_histories_after_membership(thread_id, || {})
+    }
+
+    /// [`Self::thread_state_histories`] with `after_membership` run once the runs of the
+    /// thread are read and before their transitions are: the point a test commits from
+    /// another connection to see that the second read does not move.
+    pub(crate) fn thread_state_histories_after_membership(
+        &self,
+        thread_id: &str,
+        after_membership: impl FnOnce(),
+    ) -> Result<
+        (
+            Vec<crate::threads::ThreadRunRow>,
+            Vec<crate::RunStateHistory>,
+        ),
+        StorageError,
+    > {
         crate::repo::run_messages::read_snapshot(&self.conn, || {
             let runs = crate::repo::threads::runs_of_thread(&self.conn, thread_id)?;
+            after_membership();
             let ids: Vec<String> = runs.iter().map(|run| run.run_id.clone()).collect();
             let histories = event::state_history::state_histories(&self.conn, &ids)?;
             Ok((runs, histories))

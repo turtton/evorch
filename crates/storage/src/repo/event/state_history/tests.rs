@@ -219,26 +219,39 @@ fn a_row_not_converted_yet_between_two_transitions_is_marked_as_a_gap() {
 }
 
 #[test]
-fn the_runs_and_their_transitions_come_from_one_snapshot_even_while_the_writer_moves_on() {
-    // Given: a run with one transition, read through a second connection.
+fn a_transition_committed_after_the_runs_were_read_is_not_in_that_read_but_in_the_next() {
+    // Given: a thread with one run that has one transition, read through a second
+    // connection as the host reads it.
     let (dir, writer) = open();
-    append_at(&writer.conn, &change("run-a", "Pending", "Running"), 10);
+    writer
+        .conn
+        .execute_batch(
+            "INSERT INTO threads(thread_id,root_run_id,created_at_ns,updated_at_ns,source)
+             VALUES ('thread','run-a',0,0,'runtime');
+             INSERT INTO thread_runs VALUES ('run-a','thread','run-a',0);",
+        )
+        .unwrap();
+    let first = append_at(&writer.conn, &change("run-a", "Pending", "Running"), 10);
     let reader = Database::open_read_only(&dir.path().join("events.db")).unwrap();
 
-    // When: the writer commits more transitions between two reads of the same snapshot.
-    let (before, after) = reader
-        .read_snapshot(|reader| {
-            let ids = ["run-a".to_owned()];
-            let before = state_histories(&reader.conn, &ids)?;
-            append_at(&writer.conn, &change("run-a", "Running", "Done"), 20);
-            let after = state_histories(&reader.conn, &ids)?;
-            Ok((before, after))
+    // When: the writer commits the run's next transition right after its membership is read.
+    let mut committed = None;
+    let (runs, histories) = reader
+        .thread_state_histories_after_membership("thread", || {
+            committed = Some(append_at(
+                &writer.conn,
+                &change("run-a", "Running", "Done"),
+                20,
+            ));
         })
         .unwrap();
 
-    // Then: the snapshot did not move, and the next snapshot sees the new transition.
-    assert_eq!(before, after);
-    assert_eq!(before[0].transitions.len(), 1);
-    let later = state_histories(&reader.conn, &["run-a".to_owned()]).unwrap();
-    assert_eq!(later[0].transitions.len(), 2);
+    // Then: that read has the membership and transitions of one moment, without the new one.
+    let committed = committed.expect("the writer committed during the read");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(ids(&histories[0]), [first]);
+
+    // And: the next read sees it.
+    let (_, later) = reader.thread_state_histories("thread").unwrap();
+    assert_eq!(ids(&later[0]), [first, committed]);
 }

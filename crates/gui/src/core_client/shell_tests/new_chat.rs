@@ -57,6 +57,21 @@ fn commands_of(actions: Vec<Action>) -> Vec<Command> {
         .collect()
 }
 
+// Given: the plus button of a project pressed, before anything is sent
+// When: the new conversation's screen is drawn
+// Then: `wall 0s` sits under the composer, and the core was asked for nothing
+#[test]
+fn a_new_conversation_shows_wall_zero_under_its_composer_without_asking_the_core() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let mut asked = commands_of(screen.settle());
+    asked.extend(commands_of(screen.open_new_conversation("evorch")));
+    screen.harness.get_by_label(HEADING);
+    let input = screen.harness.get_by_label("Message").rect();
+    let wall = screen.harness.get_by_label("wall 0s").rect();
+    assert!(wall.min.y >= input.max.y, "{wall:?} under {input:?}");
+    assert!(asked.is_empty(), "the core was asked: {asked:?}");
+}
+
 // Given: the plus button of evorch pressed, "draft A" typed, then website's plus pressed and
 //        "draft B" typed, and an existing thread opened in between
 // When: each project's plus is pressed again

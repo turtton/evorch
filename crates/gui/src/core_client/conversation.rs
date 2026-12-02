@@ -1230,6 +1230,17 @@ struct StatusUsage<'a> {
     now: Instant,
 }
 
+/// The one metric of a conversation the core has not seen yet, under its composer: it has
+/// run for no time, and nothing is asked of the core for it.
+pub(super) fn new_conversation_wall(ui: &mut Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(SP_2);
+        metric_detailed(ui, NEW_CONVERSATION_WALL, THREAD_WALL_HINT, false);
+    });
+}
+
+const NEW_CONVERSATION_WALL: &str = "wall 0s";
+
 fn status_strip(
     ui: &mut Ui,
     cache: &Cache,
@@ -1288,7 +1299,7 @@ fn status_strip(
         let wall_label = if known || wall.is_some() {
             wall_text(wall.as_ref(), now)
         } else {
-            "wall 0s".to_owned()
+            NEW_CONVERSATION_WALL.to_owned()
         };
         metric_detailed(ui, &wall_label, THREAD_WALL_HINT, false);
         if wall.is_some_and(|wall| wall.running()) {

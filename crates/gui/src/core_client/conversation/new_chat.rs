@@ -67,6 +67,7 @@ pub(super) fn new_chat(
                         .response
                         .rect
                         .height();
+                    super::new_conversation_wall(ui);
                     // What /help and a usage error answer, which no transcript is here to show.
                     if let Some(notices) = pane.notices.get(thread.as_str()) {
                         for notice in notices {
