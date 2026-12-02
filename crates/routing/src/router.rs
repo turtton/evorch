@@ -134,7 +134,8 @@ impl Router {
 
     /// メンバーが既知のプロファイルにあり、利用可能で、クールダウン中でないかを返す。
     pub fn is_member_available(&self, target: &ResolvedRoute) -> bool {
-        let now = std::time::Instant::now();
+        // health の期限を記録する側と同じ時計源を使う (テストでは仮想時間で進められる)。
+        let now = tokio::time::Instant::now().into_std();
         let key = target.member_key();
         self.profiles.contains_key(&target.profile)
             && self.is_eligible(&target.model_id)
@@ -345,6 +346,7 @@ mod tests {
         Availability, CatalogCapabilities, CatalogEntry, CatalogSource, LogicalModelId,
         ModelCatalog, ProviderType,
     };
+    use std::time::Duration;
 
     fn profile(name: &str, default_model: &str) -> ProviderProfile {
         let profile_config = config::ProviderProfileConfig {
@@ -996,7 +998,7 @@ mod tests {
             "model-a",
             FailureKind::Quota,
             None,
-            std::time::Instant::now(),
+            tokio::time::Instant::now().into_std(),
         );
 
         let resolved = router
@@ -1018,7 +1020,7 @@ mod tests {
     fn resolve_fails_when_every_candidate_is_cooling() {
         let health = std::sync::Arc::new(crate::ProviderHealth::default());
         let router = cooling_router(&health);
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         for (profile, model) in [
             ("primary", "model-a"),
             ("secondary", "model-b"),
@@ -1036,6 +1038,78 @@ mod tests {
         assert_eq!(
             result,
             Err(RoutingError::NoAvailableCandidate("summary".into()))
+        );
+    }
+
+    // Given: 単一候補へピン済みで、そのプロファイルが認証エラーで止まったセッション
+    // When: 仮想時間を期限の直前・ちょうどまで進めて同じ router・affinity で解決する
+    // Then: 期限直前までは候補なし、期限ちょうどで元の候補を再選択できる
+    #[tokio::test(start_paused = true)]
+    async fn auth_cooldown_lifts_exactly_at_the_deadline_and_reselects() {
+        let health = std::sync::Arc::new(crate::ProviderHealth::default());
+        let routing = routing_config(&[("summary", vec![candidate("primary", None)])]);
+        let catalog = build_catalog(&[("model-a", Availability::Available)], &[]);
+        let router = Router::new(vec![profile("primary", "model-a")], &routing, catalog)
+            .expect("有効な構成で Router を構築できる")
+            .with_health(std::sync::Arc::clone(&health));
+        let mut affinity = SessionAffinity::default();
+        let first = router
+            .resolve(&mut affinity, "session-1", &logical("summary"))
+            .expect("初回は解決できる");
+
+        health.record_failure(
+            "primary",
+            "model-a",
+            FailureKind::Auth,
+            None,
+            tokio::time::Instant::now().into_std(),
+        );
+
+        let stopped = Err(RoutingError::NoAvailableCandidate("summary".into()));
+        assert_eq!(
+            router.resolve(&mut affinity, "session-1", &logical("summary")),
+            stopped
+        );
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(
+            router.resolve(&mut affinity, "session-1", &logical("summary")),
+            stopped
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            router.resolve(&mut affinity, "session-1", &logical("summary")),
+            Ok(first)
+        );
+    }
+
+    // Given: 認証エラーで先頭候補から次の候補へ移ったセッション
+    // When: 先頭の期限が切れた後に解決する
+    // Then: 期限切れだけでは元の候補へ戻らず、移動先のピンを保つ
+    #[tokio::test(start_paused = true)]
+    async fn expired_auth_cooldown_does_not_move_a_fallback_pin_back() {
+        let health = std::sync::Arc::new(crate::ProviderHealth::default());
+        let router = cooling_router(&health);
+        let mut affinity = SessionAffinity::default();
+        router
+            .resolve(&mut affinity, "session-1", &logical("summary"))
+            .expect("初回は先頭に解決できる");
+        health.record_failure(
+            "primary",
+            "model-a",
+            FailureKind::Auth,
+            None,
+            tokio::time::Instant::now().into_std(),
+        );
+        let moved = router
+            .resolve(&mut affinity, "session-1", &logical("summary"))
+            .expect("次の候補へ移れる");
+        assert_eq!(moved, failed_route("secondary", "model-b"));
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+
+        assert_eq!(
+            router.resolve(&mut affinity, "session-1", &logical("summary")),
+            Ok(moved)
         );
     }
 
