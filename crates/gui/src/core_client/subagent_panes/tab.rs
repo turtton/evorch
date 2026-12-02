@@ -153,7 +153,10 @@ fn stack(
                 .show(ui, |ui| {
                     let (rect, _) = ui
                         .allocate_exact_size(vec2(ui.available_width(), pane_min), Sense::hover());
-                    column::fixed(ui, rect, |ui| open_text(viewer, ui, run, metrics));
+                    // Out of the view, the text keeps its room and is not laid out.
+                    if ui.clip_rect().intersects(rect) {
+                        column::fixed(ui, rect, |ui| open_text(viewer, ui, run, metrics));
+                    }
                     if below.running {
                         panes(viewer, ui, metrics, true);
                     }
@@ -228,9 +231,7 @@ fn open_text(viewer: &mut Viewer<'_, '_>, ui: &mut Ui, run: &RunId, metrics: Met
         );
     });
     let focused = ui.input(|input| input.viewport().focused);
-    // Read only once there is text to read: a history still on its way is not read yet.
-    let readable = viewer.io.cache.run_loaded(run.as_str());
-    if visible && readable && viewer.attention.acknowledge(displayed, focused) {
+    if visible && viewer.attention.acknowledge(displayed, focused) {
         ui.ctx().request_repaint();
     }
     if close {

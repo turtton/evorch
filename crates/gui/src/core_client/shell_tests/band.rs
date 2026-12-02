@@ -3,6 +3,7 @@
 //! the dock gives them, and what they ask the core for.
 use super::*;
 use crate::core_client::subagent_panes::layout::{LIST_MIN_HEIGHT, MIN_BODY_LINES, SPLIT_FRACTION};
+use crate::panes::tab_attention::PaneAttention;
 use crate::theme::tokens::SP_1;
 use egui::{Event, MouseWheelUnit, Pos2, Rect, TextStyle, vec2};
 use egui_kittest::kittest::Queryable;
@@ -330,21 +331,37 @@ impl Screen {
     }
 }
 
-fn said(run: &str) -> CommittedMessage {
-    view(json!({
-        "thread": "thr-1", "run": run, "index": "0", "role": "assistant",
-        "content": {"type": "inline", "payload": {"text": "what the subagent said"}},
-    }))
+fn unfocus_window(screen: &mut Screen) {
+    screen
+        .harness
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .focused = Some(false);
+    screen.harness.run_steps(3);
 }
 
+fn pick(screen: &mut Screen, count: usize, unread: usize, id: &str, phase: ThreadRunPhase) {
+    screen
+        .harness
+        .get_by_label(&band_label(count, unread))
+        .click();
+    screen.harness.run_steps(3);
+    let name = candidate_name(id, phase, true);
+    screen.harness.get_by_label(&name).click();
+    screen.harness.run_steps(4);
+}
+
+use crate::theme::tokens::ThreadRunPhase;
+
 // Given: a band of a done, a failed and a cancelled subagent, all unread, the window focused
-// When: the dropdown is opened and left, then a candidate is picked, and its history is
-//       still on its way
-// Then: opening it clears nothing, each candidate's name says how it ended and that it is
-//       unread, and the picked one stays unread while there is nothing to read
+// When: the dropdown is opened and left, then candidates are picked while their histories
+//       are still on their way
+// Then: opening it clears nothing and each name says how it ended and that it is unread; a
+//       pick is read as soon as its pane is shown, answered or not, and how it ended stays
 #[test]
-fn a_candidate_stays_unread_until_its_text_is_there_to_read() {
-    use crate::theme::tokens::ThreadRunPhase;
+fn a_candidate_is_read_when_its_pane_is_shown_whether_or_not_its_history_is_in() {
     let kids = [
         ("run-1-a", "done"),
         ("run-1-b", "failed"),
@@ -367,59 +384,131 @@ fn a_candidate_stays_unread_until_its_text_is_there_to_read() {
     screen.harness.run_steps(3);
     screen.harness.get_by_label(&band_label(3, 3));
 
-    screen.harness.get_by_label(&band_label(3, 3)).click();
-    screen.harness.run_steps(3);
-    let failed = candidate_name("run-1-b", ThreadRunPhase::Error, true);
-    screen.harness.get_by_label(&failed).click();
-    screen.harness.run_steps(4);
+    pick(&mut screen, 3, 3, "run-1-b", ThreadRunPhase::Error);
     screen.harness.get_by_label(&transcript("run-1-b"));
-    screen.harness.get_by_label(&band_label(3, 3));
-}
-
-// Given: the same band with the failed one picked, its history asked for and not answered
-// When: the history comes back empty, and then another candidate's comes back with a message
-// Then: the empty history, which is all there is, reads the failed one: the button counts one
-//       fewer; the next pick is read once its message is in, and not before; the shared
-//       phase of each stays in its name
-#[test]
-fn reading_in_the_band_clears_the_mark_of_that_run_once_its_history_is_in() {
-    use crate::theme::tokens::ThreadRunPhase;
-    let kids = [
-        ("run-1-a", "done"),
-        ("run-1-b", "failed"),
-        ("run-1-c", "cancelled"),
-    ];
-    let mut screen = window(vec2(1440.0, 900.0), &kids);
-    focus_window(&mut screen);
-    screen.harness.get_by_label(&band_label(3, 3)).click();
-    screen.harness.run_steps(3);
-    let failed = candidate_name("run-1-b", ThreadRunPhase::Error, true);
-    screen.harness.get_by_label(&failed).click();
-    screen.harness.run_steps(4);
-    screen.harness.get_by_label(&band_label(3, 3));
-
-    let asked = screen.answer_first_pages(&kids, &|_| Vec::new());
-    assert_eq!(asked, 1, "only the open run's history is read");
-    screen.harness.run_steps(3);
     screen.harness.get_by_label(&band_label(3, 2));
-
-    screen.harness.get_by_label(&band_label(3, 2)).click();
-    screen.harness.run_steps(3);
-    let cancelled = candidate_name("run-1-c", ThreadRunPhase::Stopped, true);
-    screen.harness.get_by_label(&cancelled).click();
-    screen.harness.run_steps(4);
-    screen.harness.get_by_label(&band_label(3, 2));
-    screen.answer_first_pages(&kids, &|run| vec![said(run)]);
-    screen.harness.run_steps(3);
+    pick(&mut screen, 3, 2, "run-1-c", ThreadRunPhase::Stopped);
     screen.harness.get_by_label(&band_label(3, 1));
-    screen
-        .harness
-        .get_by_label_contains("what the subagent said");
     screen.harness.get_by_label(&band_label(3, 1)).click();
     screen.harness.run_steps(3);
     screen
         .harness
         .get_by_label(&candidate_name("run-1-b", ThreadRunPhase::Error, false));
+}
+
+// Given: a band of two unread finished subagents, the window not focused
+// When: one is picked, and then the window gains the focus
+// Then: nothing is read while the window is not focused; the focus reads the shown one
+#[test]
+fn an_unfocused_window_reads_nothing_until_it_is_focused() {
+    let kids = [("run-1-a", "done"), ("run-1-b", "failed")];
+    let mut screen = window(vec2(1440.0, 900.0), &kids);
+    unfocus_window(&mut screen);
+    pick(&mut screen, 2, 2, "run-1-b", ThreadRunPhase::Error);
+    screen.harness.get_by_label(&transcript("run-1-b"));
+    screen.harness.get_by_label(&band_label(2, 2));
+    focus_window(&mut screen);
+    screen.harness.get_by_label(&band_label(2, 1));
+}
+
+// Given: a Subagents tab so short that an opened text lies below the view, the window focused
+// When: a finished subagent is picked, then the part under the band is scrolled to its text
+// Then: out of the view its text is not shown and nothing is read; once it is in view, it is
+#[test]
+fn a_text_below_the_view_is_not_read_until_it_comes_into_view() {
+    let kids = [("run-1-a", "running"), ("run-1-c", "done")];
+    let mut screen = window(vec2(1440.0, 500.0), &kids);
+    focus_window(&mut screen);
+    let tab = screen.rect(TAB);
+    pick(&mut screen, 1, 1, "run-1-c", ThreadRunPhase::Done);
+    let text = screen.rect(&transcript("run-1-c"));
+    assert!(
+        text.top() >= tab.bottom(),
+        "the text {text:?} is in view in {tab:?}"
+    );
+    screen.harness.get_by_label(&band_label(1, 1));
+
+    let band = screen.rect(&band_label(1, 1));
+    let at = Pos2::new(tab.center().x, band.bottom() + 8.0);
+    for _ in 0..60 {
+        if screen.rect(&transcript("run-1-c")).top() < tab.bottom() {
+            break;
+        }
+        wheel(&screen, at, -30.0);
+        screen.harness.run_steps(4);
+    }
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label(&band_label(1, 0));
+}
+
+// Given: a finished subagent opened as a tab with Open pane, behind the Subagents tab
+// When: it is read in the band, then its tab is brought forward; and in another window, the
+//       tab is in front and the window is focused
+// Then: reading in the band leaves the tab's own mark; showing the tab reads its own mark
+//       and the band's of the same run
+#[test]
+fn a_run_tab_and_the_band_read_each_other_only_one_way() {
+    use crate::core_client::features::FeatureId;
+    use crate::core_client::shell::{self, CoreTab};
+    let kids = [("run-1-a", "failed")];
+    let mut screen = window(vec2(1440.0, 900.0), &kids);
+    unfocus_window(&mut screen);
+    screen
+        .harness
+        .get_all_by_label("Open pane")
+        .next()
+        .unwrap()
+        .click();
+    screen.settle_runs();
+    let [tab] = screen.run_tabs()[..] else {
+        panic!("one run tab was expected");
+    };
+    let own = |screen: &Screen| screen.harness.state().attention.of(tab);
+    shell::focus(
+        &mut screen.harness.state_mut().dock,
+        CoreTab::Feature(FeatureId::Execution),
+    );
+    screen.harness.run_steps(3);
+    focus_window(&mut screen);
+    screen.harness.get_by_label(&band_label(1, 1));
+    assert_ne!(own(&screen), PaneAttention::None);
+
+    pick(&mut screen, 1, 1, "run-1-a", ThreadRunPhase::Error);
+    screen.harness.get_by_label(&band_label(1, 0));
+    assert_ne!(
+        own(&screen),
+        PaneAttention::None,
+        "the tab's own mark stays"
+    );
+
+    let mut other = window(vec2(1440.0, 900.0), &kids);
+    unfocus_window(&mut other);
+    other
+        .harness
+        .get_all_by_label("Open pane")
+        .next()
+        .unwrap()
+        .click();
+    other.settle_runs();
+    let unread = |screen: &Screen| {
+        screen
+            .harness
+            .state()
+            .attention
+            .finished("run-1-a")
+            .map(|(_, unread)| unread)
+    };
+    assert_eq!(
+        unread(&other),
+        Some(true),
+        "the tab shown unfocused reads nothing"
+    );
+    focus_window(&mut other);
+    assert_eq!(
+        unread(&other),
+        Some(false),
+        "the tab shown reads the band's mark too"
+    );
 }
 
 fn crowd(count: usize) -> Vec<(String, &'static str)> {
@@ -631,14 +720,20 @@ fn a_short_tab_scrolls_to_the_open_text_and_to_every_pane() {
         assert!(in_reach(&screen, id), "{id}'s four lines were not reached");
         assert_eq!(screen.rect(&band_label(1, 1)), band, "the band stayed");
     }
+    let text_at_start = |screen: &Screen| {
+        screen
+            .harness
+            .query_by_label(&transcript("run-1-c"))
+            .is_some_and(|node| (node.rect().top() - start).abs() <= 1.0)
+    };
     for _ in 0..60 {
-        if screen.rect(&transcript("run-1-c")).top() >= start - 1.0 {
+        if text_at_start(&screen) {
             break;
         }
         wheel(&screen, at, 30.0);
         screen.harness.run_steps(4);
     }
-    assert!((screen.rect(&transcript("run-1-c")).top() - start).abs() <= 1.0);
+    assert!(text_at_start(&screen), "the opened text is back in place");
 }
 
 fn card_tops(screen: &Screen) -> Vec<f32> {
@@ -703,8 +798,19 @@ fn the_list_keeps_its_scroll_position_when_the_tab_splits_and_joins() {
     screen.harness.run_steps(4);
     assert_eq!(card_tops(&screen), before, "a text was opened");
 
+    screen.harness.get_by_label(&band_label(12, 12)).click();
+    screen.harness.run_steps(3);
+    screen.harness.get_by_label(&newest).click();
+    screen.harness.run_steps(4);
+    assert_eq!(card_tops(&screen), before, "the text was closed");
+
     kids.pop();
     kids.push(("run-1-100".to_owned(), "done"));
     relist(&mut screen, &pairs(&kids));
+    let band = screen.rect(&band_label(13, 13));
+    assert!(
+        tab.bottom() - band.bottom() <= 3.0 * SP_1,
+        "the tab is still split: {band:?} in {tab:?}"
+    );
     assert_eq!(card_tops(&screen), before, "the tab joined");
 }

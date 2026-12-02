@@ -134,9 +134,9 @@ impl TabAttention {
     }
 
     /// What `tab` shows, before it is drawn. A run tab also shows the finished subagent
-    /// the Subagents tab lists, so reading it reads that too once its text is there to read
-    /// (`loaded` says so of a run); the other way round does not hold.
-    pub fn displayed(&self, tab: CoreTab, loaded: impl Fn(&str) -> bool) -> Displayed {
+    /// the Subagents tab lists, so showing it reads that too; the other way round does not
+    /// hold.
+    pub fn displayed(&self, tab: CoreTab) -> Displayed {
         let mut shown: Vec<_> = self
             .acks_of(tab)
             .map(|(key, ack)| (key.clone(), ack.revision()))
@@ -145,9 +145,6 @@ impl TabAttention {
             let band: Vec<_> = shown
                 .iter()
                 .filter_map(|((_, run), _)| {
-                    if !loaded(run) {
-                        return None;
-                    }
                     let key = (Surface::FinishedBand, run.clone());
                     self.acks.get(&key).map(|ack| (key, ack.revision()))
                 })
@@ -231,7 +228,7 @@ mod tests {
     }
 
     fn read(attention: &mut TabAttention, tab: CoreTab) -> bool {
-        let displayed = attention.displayed(tab, |_| true);
+        let displayed = attention.displayed(tab);
         attention.acknowledge(displayed, Some(true))
     }
 
@@ -317,12 +314,12 @@ mod tests {
         let mut attention = TabAttention::default();
         attention.observe(Some(&root.thread), Some(&root), &cache, &tabs);
 
-        let displayed = attention.displayed(CoreTab::Conversation, |_| true);
+        let displayed = attention.displayed(CoreTab::Conversation);
         assert!(!attention.acknowledge(displayed, None));
-        let displayed = attention.displayed(CoreTab::Conversation, |_| true);
+        let displayed = attention.displayed(CoreTab::Conversation);
         assert!(!attention.acknowledge(displayed, Some(false)));
 
-        let stale = attention.displayed(CoreTab::Conversation, |_| true);
+        let stale = attention.displayed(CoreTab::Conversation);
         root.phase = RunPhase::Failed;
         cache.runs.insert("run-1".to_owned(), root.clone());
         attention.observe(Some(&root.thread), Some(&root), &cache, &tabs);
@@ -419,33 +416,6 @@ mod tests {
             Some(ThreadRunPhase::Stopped),
             "how it ended stays after it was read"
         );
-    }
-
-    // Given: a finished subagent with a run tab of its own, both unread
-    // When: the tab is read while the run's history is not in (for the band), then once it is
-    // Then: the tab's own mark clears either way, the band's mark only when the history is in
-    #[test]
-    fn a_run_tab_reads_the_band_only_when_the_runs_history_is_in() {
-        let cache = cache(&[run("run-1a", "thr-1", Some("run-1"), RunPhase::Failed)]);
-        let thread = ThreadId::new("thr-1").unwrap();
-        let mut tabs = RunTabs::default();
-        let tab = tabs.open(RunPane {
-            thread: thread.clone(),
-            run: RunId::new("run-1a").unwrap(),
-            name: String::new(),
-            child: true,
-        });
-        let mut attention = TabAttention::default();
-        attention.observe(Some(&thread), None, &cache, &tabs);
-
-        let displayed = attention.displayed(CoreTab::Run(tab), |_| false);
-        assert!(attention.acknowledge(displayed, Some(true)));
-        assert_eq!(attention.of(CoreTab::Run(tab)), PaneAttention::None);
-        assert_eq!(band_view(&attention, &["run-1a"]).1, [true]);
-
-        let displayed = attention.displayed(CoreTab::Run(tab), |_| true);
-        assert!(attention.acknowledge(displayed, Some(true)));
-        assert_eq!(band_view(&attention, &["run-1a"]).1, [false]);
     }
 
     // Given: a failed subagent with a run tab of its own, both unread

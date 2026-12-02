@@ -52,8 +52,6 @@ pub struct Cache {
     run_generations: BTreeMap<String, RunGeneration>,
     /// The wanted runs whose first page could not be read ([`Self::run_failed`]).
     run_failed: std::collections::BTreeSet<String>,
-    /// The wanted runs whose newest page was read, empty or not ([`Self::run_loaded`]).
-    run_first_pages: std::collections::BTreeSet<String>,
     /// The threads and runs (by id) whose next older page was asked for and is not
     /// answered yet, and those whose ask failed ([`Self::older_asked`]).
     older_loading: std::collections::BTreeSet<String>,
@@ -365,16 +363,6 @@ impl Cache {
         true
     }
 
-    /// Whether what the history of `run` holds is all there is to show of its newest end: a
-    /// row is kept, or the newest page came back empty. False while that page is asked for
-    /// or failed, when an empty history means nothing yet.
-    pub fn run_loaded(&self, run: &str) -> bool {
-        self.run_history
-            .get(run)
-            .is_some_and(|rows| !rows.is_empty())
-            || self.run_first_pages.contains(run)
-    }
-
     /// The generation of the history kept for `run`; none when it is not kept.
     pub fn run_generation(&self, run: &str) -> Option<RunGeneration> {
         self.run_generations.get(run).copied()
@@ -389,7 +377,6 @@ impl Cache {
         self.run_history.remove(run);
         self.run_older.remove(run);
         self.run_generations.remove(run);
-        self.run_first_pages.remove(run);
         self.run_failed.remove(run);
         self.older_loading.remove(run);
         self.older_failed.remove(run);
@@ -573,7 +560,6 @@ impl Cache {
             self.run_failed.remove(run);
             self.older_failed.remove(run);
             self.older_loading.remove(run);
-            self.run_first_pages.insert(run.into());
         }
     }
 }
@@ -744,27 +730,6 @@ mod tests {
         assert!(replaced.want_run("run-b"));
         let other = replaced.run_generation("run-b").unwrap();
         assert!(other != first && other != again);
-    }
-
-    // Given: a wanted run-b whose history is still asked for
-    // When: its newest page arrives empty, then it is forgotten and kept again
-    // Then: it is not loaded before the page (an empty history means nothing yet) nor after
-    //       a failure, it is when the page comes back, even empty, and not after forgetting
-    #[test]
-    fn a_run_is_loaded_once_its_newest_page_is_in_even_when_empty() {
-        let mut cache = Cache::default();
-        assert!(!cache.run_loaded("run-b"));
-        cache.want_run("run-b");
-        assert!(!cache.run_loaded("run-b"));
-        cache.run_failed("run-b");
-        assert!(!cache.run_loaded("run-b"));
-        cache.run_history_page("run-b", page(Vec::new(), None), false);
-        assert!(cache.run_loaded("run-b"));
-        cache.forget_run("run-b");
-        cache.want_run("run-b");
-        assert!(!cache.run_loaded("run-b"));
-        cache.run_history_page("run-b", page(vec![message("run-b", 0)], None), true);
-        assert!(cache.run_loaded("run-b"), "a kept row is there to read");
     }
 
     // Given: a wanted run-b and a run-c no tab wants
