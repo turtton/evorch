@@ -3,6 +3,7 @@ mod auth;
 mod cache;
 mod models;
 mod models_admin;
+mod observation;
 mod quota;
 mod streaming;
 

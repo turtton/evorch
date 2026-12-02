@@ -23,9 +23,9 @@ pub fn insert_requests(
             "INSERT OR IGNORE INTO usage_requests (request_id, at_ns, provider, profile, model, \
              run_id, parent_run_id, role, purpose, status, failure, finish_reason, input_tokens, \
              output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, ttft_ms, \
-             duration_ms, cost_usd, service_tier, usage_reported) \
+             duration_ms, cost_usd, service_tier, usage_reported, context_tokens) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22)",
+             ?18, ?19, ?20, ?21, ?22, ?23)",
         )?;
         for record in records {
             statement.execute(params![
@@ -57,6 +57,10 @@ pub fn insert_requests(
                 record.cost_usd.filter(|cost| cost.is_finite()),
                 record.service_tier,
                 record.usage_reported,
+                record
+                    .context_tokens
+                    .map(|value| to_i64(value, "context tokens"))
+                    .transpose()?,
             ])?;
         }
     }
@@ -165,7 +169,7 @@ const REQUEST_COLUMNS: &str = "SELECT r.request_id, r.at_ns, r.provider, r.profi
      r.reasoning_tokens, r.ttft_ms, r.duration_ms, r.cost_usd, r.service_tier, t.thread_id, \
      t.project_id, \
      date(r.at_ns / 1000000000, 'unixepoch', 'localtime'), \
-     time(r.at_ns / 1000000000, 'unixepoch', 'localtime'), r.usage_reported \
+     time(r.at_ns / 1000000000, 'unixepoch', 'localtime'), r.usage_reported, r.context_tokens \
      FROM usage_requests r LEFT JOIN usage_run_threads t ON t.run_id = r.run_id";
 
 /// Requests in `[from_ns, to_ns)` ordered by time, joined with their owner.
@@ -360,6 +364,7 @@ fn request_record(row: &Row<'_>) -> Result<UsageRequestRecord, StorageError> {
         cost_usd: row.get(19)?,
         service_tier: row.get(20)?,
         usage_reported: row.get(25)?,
+        context_tokens: optional(26, "context tokens")?,
     })
 }
 

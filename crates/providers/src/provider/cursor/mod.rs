@@ -3,6 +3,7 @@
 //!
 //! Protocol adapted from can1357/oh-my-pi at 1263bcd. See OMP-LICENSE.
 mod connect_error;
+mod connections;
 mod history;
 mod models;
 mod oauth;
@@ -49,6 +50,7 @@ impl Default for CursorConfig {
 }
 pub struct CursorClient {
     http: reqwest::Client,
+    connections: Arc<connections::ConnectionTracker>,
     config: CursorConfig,
     store: Arc<dyn CursorTokenStore>,
     oauth: CursorOAuthClient,
@@ -62,8 +64,10 @@ impl CursorClient {
         store: Arc<dyn CursorTokenStore>,
     ) -> Result<Self, ProviderError> {
         validate_endpoint(&config.base_url)?;
+        let connections = Arc::new(connections::ConnectionTracker::default());
         Ok(Self {
-            http: http_client(None)?,
+            http: observed_http_client(&connections)?,
+            connections,
             config,
             store,
             oauth: CursorOAuthClient::new(CursorOAuthConfig::default())?,
@@ -197,6 +201,7 @@ impl CursorClient {
         .send()
         .await
         .map_err(map_request_error)?;
+        self.connections.note_response(&response);
         if !response.status().is_success() {
             return Err(status_error(
                 response.status().as_u16(),
@@ -263,7 +268,10 @@ impl ProviderClient for CursorClient {
             }
         };
         transport::start(
-            self.http.clone(),
+            connections::ObservedHttp {
+                client: self.http.clone(),
+                connections: self.connections.clone(),
+            },
             self.config.clone(),
             self.profile.clone(),
             token.access_token,
@@ -311,7 +319,7 @@ fn validate_endpoint(value: &str) -> Result<(), ProviderError> {
     }
     Ok(())
 }
-fn http_client(timeout: Option<std::time::Duration>) -> Result<reqwest::Client, ProviderError> {
+fn client_builder(timeout: Option<std::time::Duration>) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -319,7 +327,20 @@ fn http_client(timeout: Option<std::time::Duration>) -> Result<reqwest::Client, 
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
-    builder.build().map_err(map_request_error)
+    builder
+}
+fn http_client(timeout: Option<std::time::Duration>) -> Result<reqwest::Client, ProviderError> {
+    client_builder(timeout).build().map_err(map_request_error)
+}
+// Only the client shared by the Run and catalog requests is observed: whether a Run reused a
+// connection is known only when every response on that client marks its connection as used.
+fn observed_http_client(
+    connections: &Arc<connections::ConnectionTracker>,
+) -> Result<reqwest::Client, ProviderError> {
+    client_builder(None)
+        .connector_layer(connections::ObserveConnections(connections.clone()))
+        .build()
+        .map_err(map_request_error)
 }
 fn status_error(status: u16, message: &str) -> ProviderError {
     if status == 429 {

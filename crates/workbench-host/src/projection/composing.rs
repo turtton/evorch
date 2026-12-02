@@ -1130,6 +1130,7 @@ mod tests {
             }
             .into(),
             ProviderEvent::RequestFailed {
+                cursor_transport: None,
                 request_id: "request".into(),
                 provider: "provider".into(),
                 profile: None,

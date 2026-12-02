@@ -33,6 +33,7 @@ fn event(kind: impl Into<event_bus::EventKind>, seconds: u64) -> Event {
 
 fn completed(request_id: &str, run_id: Option<&str>) -> ProviderEvent {
     ProviderEvent::RequestCompleted {
+        cursor_transport: None,
         usage_reported: true,
         request_id: request_id.into(),
         provider: "openai".into(),
@@ -56,6 +57,7 @@ fn completed(request_id: &str, run_id: Option<&str>) -> ProviderEvent {
 
 fn record(request_id: &str, at: SystemTime, cost_usd: Option<f64>) -> UsageRequestRecord {
     UsageRequestRecord {
+        context_tokens: None,
         usage_reported: true,
         request_id: request_id.into(),
         at_ns: system_time_to_ns(at).unwrap(),
@@ -146,6 +148,7 @@ fn v14_backfills_requests_from_persisted_provider_events() {
             event(completed("req-a", Some("run-2")), 3),
             event(
                 ProviderEvent::RequestFailed {
+                    cursor_transport: None,
                     detail: None,
                     request_id: "req-b".into(),
                     provider: "openai".into(),

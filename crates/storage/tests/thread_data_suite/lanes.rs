@@ -621,6 +621,8 @@ fn v45_migration_keeps_pending_v44_intents_recoverable() {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v95.sql"),
+                include_str!("../../undo/undo_v94.sql"),
                 include_str!("../../undo/undo_v93.sql"),
                 include_str!("../../undo/undo_v92.sql"),
                 include_str!("../../undo/undo_v91.sql"),

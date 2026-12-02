@@ -291,6 +291,7 @@ async fn final_business_event_and_usage_are_durable_without_periodic_flush() {
         buffered.meta.wall_clock = std::time::UNIX_EPOCH + std::time::Duration::from_secs(125);
         bus.emit(buffered);
         bus.emit(Event::new(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported: true,
             request_id: "final-request".into(),
             provider: "fixture".into(),

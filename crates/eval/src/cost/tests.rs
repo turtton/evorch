@@ -170,6 +170,7 @@ async fn unreported_requests_make_the_cost_incomplete_but_reported_zeros_do_not(
 fn event_and_record_inputs_both_keep_the_unreported_flag() {
     let completed = |usage_reported| {
         EventKind::Provider(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported,
             request_id: "r".into(),
             provider: "openai".into(),
@@ -202,6 +203,7 @@ fn event_and_record_inputs_both_keep_the_unreported_flag() {
     );
 
     let record = |usage_reported| UsageRequestRecord {
+        context_tokens: None,
         usage_reported,
         request_id: "r".into(),
         at_ns: 0,

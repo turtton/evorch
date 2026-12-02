@@ -202,6 +202,7 @@ mod tests {
     fn request(day: &str, at_ns: i64, cost: f64) -> UsageRequestRow {
         UsageRequestRow {
             record: UsageRequestRecord {
+                context_tokens: None,
                 request_id: format!("{day}-{at_ns}"),
                 at_ns,
                 provider: "main".into(),

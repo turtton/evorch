@@ -34,6 +34,7 @@ fn priced() -> crate::pricing::SharedUsagePricing {
 
 fn completed(request_id: &str, model: &str) -> Event {
     Event::new(ProviderEvent::RequestCompleted {
+        cursor_transport: None,
         usage_reported: true,
         request_id: request_id.into(),
         provider: "openai".into(),
@@ -109,6 +110,7 @@ fn unpriced_and_failed_attempts_are_recorded_without_cost() {
     bridge.handle_event(&completed("req-1", "unknown")).unwrap();
     bridge
         .handle_event(&Event::new(ProviderEvent::RequestFailed {
+            cursor_transport: None,
             detail: None,
             request_id: "req-2".into(),
             provider: "openai".into(),
@@ -140,6 +142,7 @@ fn unreported_usage_is_not_booked_as_a_known_zero_cost() {
     let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
     let zero = |request_id: &str, usage_reported| {
         Event::new(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported,
             request_id: request_id.into(),
             provider: "openai".into(),
@@ -231,6 +234,7 @@ fn fast_and_large_requests_are_recorded_at_their_configured_rates() {
     let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(pricing);
     let request = |request_id: &str, input_tokens: u64, service_tier| {
         Event::new(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported: true,
             request_id: request_id.into(),
             provider: "openai".into(),
@@ -281,4 +285,127 @@ fn fast_and_large_requests_are_recorded_at_their_configured_rates() {
             ("fast", Some(0.4), Some("priority")),
         ]
     );
+}
+
+fn cursor_observation(context_tokens: Option<u64>) -> event_bus::CursorTransportObservation {
+    event_bus::CursorTransportObservation {
+        first_body_byte_ms: Some(200),
+        first_reasoning_ms: Some(250),
+        append_count: 2,
+        append_rtt_total_ms: 30,
+        append_rtt_max_ms: Some(20),
+        receive_blocked_on_append_ms: 10,
+        http_version: Some(event_bus::CursorHttpVersion::Http11),
+        connection_reused: Some(false),
+        context_tokens,
+        transport_path: event_bus::CursorTransportPath::RunSse,
+    }
+}
+
+fn cursor_completed(request_id: &str, context_tokens: Option<u64>) -> Event {
+    Event::new(ProviderEvent::RequestCompleted {
+        cursor_transport: Some(cursor_observation(context_tokens)),
+        usage_reported: true,
+        request_id: request_id.into(),
+        provider: "cursor".into(),
+        profile: None,
+        protocol: "cursor-agent".into(),
+        model: "model".into(),
+        streaming: true,
+        duration_ms: 900,
+        // The turn's summed input is not the context the conversation occupies.
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_tokens: 75,
+        cache_write_tokens: 5,
+        finish_reason: "stop".into(),
+        service_tier: None,
+        run_id: None,
+        reasoning_tokens: None,
+        purpose: None,
+        access_program: None,
+    })
+}
+
+#[test]
+fn cursor_context_occupancy_is_recorded_beside_ttft_and_not_replaced_by_input() {
+    // Given: a first token, then a completed Cursor attempt that reported occupancy 31 (input 100),
+    // and another that reported no checkpoint.
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    bridge
+        .handle_event(&Event::new(ProviderEvent::FirstTokenObserved {
+            request_id: "req-1".into(),
+            provider: "cursor".into(),
+            profile: None,
+            protocol: "cursor-agent".into(),
+            model: "model".into(),
+            ttft_ms: 320,
+            run_id: None,
+        }))
+        .unwrap();
+
+    // When: both complete.
+    bridge
+        .handle_event(&cursor_completed("req-1", Some(31)))
+        .unwrap();
+    bridge
+        .handle_event(&cursor_completed("req-2", None))
+        .unwrap();
+
+    // Then: the row keeps ttft and occupancy apart from the billed input; no checkpoint stays NULL.
+    let rows = db.usage_requests_between(0, i64::MAX).unwrap();
+    let row = |id: &str| {
+        &rows
+            .iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap()
+            .record
+    };
+    assert_eq!(row("req-1").ttft_ms, Some(320));
+    assert_eq!(row("req-1").context_tokens, Some(31));
+    assert_eq!(row("req-1").input_tokens, 100);
+    assert_eq!(row("req-2").context_tokens, None);
+}
+
+#[test]
+fn failed_cursor_attempt_keeps_the_occupancy_it_had_observed() {
+    // Given: a Cursor attempt that failed after a checkpoint, and a non-Cursor one.
+    let (_dir, storage, db) = fixture();
+    let mut bridge = StorageBridge::new(storage.handle(), "session").with_usage_ledger(priced());
+    let failed = |request_id: &str, cursor_transport| {
+        Event::new(ProviderEvent::RequestFailed {
+            cursor_transport,
+            detail: None,
+            request_id: request_id.into(),
+            provider: "cursor".into(),
+            profile: None,
+            protocol: "cursor-agent".into(),
+            model: "model".into(),
+            streaming: true,
+            duration_ms: 50,
+            failure: ProviderFailureKind::Transport,
+            run_id: None,
+            purpose: None,
+        })
+    };
+
+    // When: both fail.
+    bridge
+        .handle_event(&failed("cursor", Some(cursor_observation(Some(31)))))
+        .unwrap();
+    bridge.handle_event(&failed("other", None)).unwrap();
+
+    // Then: only the Cursor row has an occupancy.
+    let rows = db.usage_requests_between(0, i64::MAX).unwrap();
+    let row = |id: &str| {
+        &rows
+            .iter()
+            .find(|row| row.record.request_id == id)
+            .unwrap()
+            .record
+    };
+    assert_eq!(row("cursor").status, UsageStatus::Failed);
+    assert_eq!(row("cursor").context_tokens, Some(31));
+    assert_eq!(row("other").context_tokens, None);
 }

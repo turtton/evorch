@@ -200,6 +200,7 @@ fn seed_every_kind(f: &Fixture) {
     save(
         f,
         ProviderEvent::RequestFailed {
+            cursor_transport: None,
             request_id: "r".into(),
             provider: "anthropic".into(),
             profile: None,

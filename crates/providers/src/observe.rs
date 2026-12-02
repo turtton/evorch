@@ -21,7 +21,10 @@ mod cache;
 mod cache_agent_diagnosis_tests;
 #[cfg(test)]
 mod cache_tests;
+mod cursor_telemetry;
 mod tool_arguments;
+
+pub(crate) use cursor_telemetry::CursorTelemetry;
 
 /// プロセス内で一意な request ID を生成する。
 pub(crate) fn next_request_id() -> String {
@@ -64,6 +67,8 @@ pub(crate) struct AttemptObserver {
     cache_input_diagnosis: Option<event_bus::CacheInputDiagnosis>,
     /// 失敗詳細から伏せる、この attempt の credential。
     known_secret: Option<String>,
+    /// Cursor attempt の通信計測。終端イベントへ一度だけ写す。
+    cursor_transport: Option<CursorTelemetry>,
 }
 
 impl AttemptObserver {
@@ -99,6 +104,7 @@ impl AttemptObserver {
             cache_input_candidate: None,
             cache_input_diagnosis: None,
             known_secret: None,
+            cursor_transport: None,
         }
     }
 
@@ -129,6 +135,12 @@ impl AttemptObserver {
     /// wire へ実際に載せる reasoning effort を開始イベントへ記録する。
     pub(crate) fn with_reasoning_effort(mut self, effort: Option<&str>) -> Self {
         self.reasoning_effort = effort.map(str::to_owned);
+        self
+    }
+
+    /// Cursor attempt の通信計測を終端イベントへ載せる。
+    pub(crate) fn with_cursor_transport(mut self, telemetry: CursorTelemetry) -> Self {
+        self.cursor_transport = Some(telemetry);
         self
     }
 
@@ -252,6 +264,7 @@ impl AttemptObserver {
             service_tier: self.service_tier,
             access_program: self.access_program.map(str::to_owned),
             usage_reported: !self.usage_missing,
+            cursor_transport: self.cursor_transport_snapshot(),
         });
         self.terminal_emitted = true;
         if let Some(log) = self.attempt_log() {
@@ -339,6 +352,7 @@ impl AttemptObserver {
             run_id: self.observation_run_id(),
             purpose: self.observation_purpose(),
             detail,
+            cursor_transport: self.cursor_transport_snapshot(),
         });
         self.terminal_emitted = true;
         if let Some(log) = self.attempt_log() {
@@ -355,6 +369,14 @@ impl AttemptObserver {
                     .and_then(|context| context.cache_observation.as_ref())
             })
             .flatten()
+    }
+
+    /// 開始済みの Cursor attempt だけ、終端の時点までの計測を返す。
+    fn cursor_transport_snapshot(&self) -> Option<event_bus::CursorTransportObservation> {
+        self.cursor_transport
+            .as_ref()
+            .filter(|_| self.started_emitted)
+            .map(|telemetry| telemetry.snapshot(self.started_at))
     }
 
     fn attempt_log(&self) -> Option<&AttemptLog> {

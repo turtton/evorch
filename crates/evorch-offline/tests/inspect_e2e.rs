@@ -520,6 +520,7 @@ fn review_manifest(run_id: &str) -> ReviewManifest {
 
 fn usage_request(request_id: &str, run_id: &str, at_ns: i64, purpose: &str) -> UsageRequestRecord {
     UsageRequestRecord {
+        context_tokens: None,
         usage_reported: true,
         request_id: request_id.into(),
         at_ns,
@@ -1450,4 +1451,198 @@ fn stats_never_creates_migrates_or_changes_a_store_and_hides_stored_text_in_erro
             .unwrap_err()
             .contains("conversion command")
     );
+}
+
+fn cursor_observation(
+    context_tokens: Option<u64>,
+    first_reasoning_ms: Option<u64>,
+) -> event_bus::CursorTransportObservation {
+    event_bus::CursorTransportObservation {
+        first_body_byte_ms: Some(210),
+        first_reasoning_ms,
+        append_count: 3,
+        append_rtt_total_ms: 45,
+        append_rtt_max_ms: Some(25),
+        receive_blocked_on_append_ms: 12,
+        http_version: Some(event_bus::CursorHttpVersion::Http11),
+        connection_reused: Some(true),
+        context_tokens,
+        transport_path: event_bus::CursorTransportPath::RunSse,
+    }
+}
+
+fn provider_terminal(
+    request_id: &str,
+    failed: bool,
+    cursor_transport: Option<event_bus::CursorTransportObservation>,
+) -> Event {
+    if failed {
+        Event::new(event_bus::ProviderEvent::RequestFailed {
+            cursor_transport,
+            detail: None,
+            request_id: request_id.into(),
+            provider: "cursor".into(),
+            profile: None,
+            protocol: "cursor-agent".into(),
+            model: "model-1".into(),
+            streaming: true,
+            duration_ms: 80,
+            failure: event_bus::ProviderFailureKind::Transport,
+            run_id: Some("run-cursor".into()),
+            purpose: None,
+        })
+    } else {
+        Event::new(event_bus::ProviderEvent::RequestCompleted {
+            cursor_transport,
+            usage_reported: true,
+            request_id: request_id.into(),
+            provider: "cursor".into(),
+            profile: None,
+            protocol: "cursor-agent".into(),
+            model: "model-1".into(),
+            streaming: true,
+            duration_ms: 900,
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 75,
+            cache_write_tokens: 5,
+            finish_reason: "stop".into(),
+            run_id: Some("run-cursor".into()),
+            reasoning_tokens: None,
+            purpose: None,
+            service_tier: None,
+            access_program: None,
+        })
+    }
+}
+
+#[test]
+fn cursor_transport_is_read_back_from_stored_completed_and_failed_rows() {
+    // Given: a store holding a completed and a failed Cursor attempt, a non-Cursor attempt, and
+    // their usage rows (occupancy 31 beside input 100, and one without a checkpoint).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("evorch-events.db");
+    let storage = Storage::open(StorageConfig {
+        db_path: path.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = storage.handle();
+    for event in [
+        provider_terminal(
+            "req-completed",
+            false,
+            Some(cursor_observation(Some(31), Some(240))),
+        ),
+        provider_terminal("req-other", false, None),
+        provider_terminal("req-failed", true, Some(cursor_observation(None, None))),
+    ] {
+        handle.append_stream_event("evorch-gui", &event).unwrap();
+    }
+    let mut with_context = usage_request("req-completed", "run-cursor", 1_500, "main");
+    with_context.context_tokens = Some(31);
+    with_context.input_tokens = 100;
+    with_context.ttft_ms = Some(320);
+    handle
+        .record_usage_requests(vec![
+            with_context,
+            usage_request("req-failed", "run-cursor", 1_600, "main"),
+        ])
+        .unwrap();
+    storage.close();
+
+    // When: the completed and the failed rows are inspected apart, by the value of their kind.
+    let completed = inspect(
+        &path,
+        &[
+            "events",
+            "--run",
+            "run-cursor",
+            "--contains",
+            "RequestCompleted",
+        ],
+    )
+    .unwrap();
+    let failed = inspect(
+        &path,
+        &[
+            "events",
+            "--run",
+            "run-cursor",
+            "--contains",
+            "RequestFailed",
+        ],
+    )
+    .unwrap();
+    let terminal = |rows: &Value, request_id: &str| -> Value {
+        rows["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["payload"]["payload"]["payload"]["request_id"] == request_id)
+            .unwrap_or_else(|| panic!("{request_id} is listed"))["payload"]["payload"]["payload"]
+            .clone()
+    };
+
+    // Then: the Cursor rows show the observation, the other provider's row has none.
+    assert_eq!(completed["events"].as_array().unwrap().len(), 2);
+    let cursor = terminal(&completed, "req-completed");
+    assert_eq!(
+        cursor["cursor_transport"],
+        serde_json::json!({
+            "first_body_byte_ms": 210,
+            "first_reasoning_ms": 240,
+            "append_count": 3,
+            "append_rtt_total_ms": 45,
+            "append_rtt_max_ms": 25,
+            "receive_blocked_on_append_ms": 12,
+            "http_version": "http/1.1",
+            "connection_reused": true,
+            "context_tokens": 31,
+            "transport_path": "run_sse"
+        })
+    );
+    assert_eq!(cursor["input_tokens"], 100);
+    assert!(
+        terminal(&completed, "req-other")
+            .get("cursor_transport")
+            .is_none()
+    );
+    assert_eq!(failed["events"].as_array().unwrap().len(), 1);
+    let partial = terminal(&failed, "req-failed");
+    assert_eq!(partial["cursor_transport"]["first_body_byte_ms"], 210);
+    assert_eq!(
+        partial["cursor_transport"]["first_reasoning_ms"],
+        Value::Null
+    );
+    assert_eq!(partial["cursor_transport"]["context_tokens"], Value::Null);
+
+    // And: the observation is numbers, booleans, nulls and closed labels only.
+    for observation in [&cursor["cursor_transport"], &partial["cursor_transport"]] {
+        for (key, value) in observation.as_object().unwrap() {
+            let closed_label = matches!(key.as_str(), "http_version" | "transport_path");
+            assert!(
+                value.is_null()
+                    || value.is_number()
+                    || value.is_boolean()
+                    || (closed_label && value.is_string()),
+                "{key}: {value}"
+            );
+        }
+    }
+
+    // And: the usage ledger row keeps the occupancy beside ttft, NULL when none was reported.
+    let run = inspect(&path, &["run", "run-cursor"]).unwrap();
+    let ledger = run["usage_requests"].as_array().unwrap();
+    let row = |id: &str| {
+        ledger
+            .iter()
+            .find(|row| row["request_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("req-completed")["context_tokens"], 31);
+    assert_eq!(row("req-completed")["ttft_ms"], 320);
+    assert_eq!(row("req-completed")["input_tokens"], 100);
+    assert_eq!(row("req-failed")["context_tokens"], Value::Null);
 }

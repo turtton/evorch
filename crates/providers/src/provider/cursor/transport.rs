@@ -1,22 +1,25 @@
 //! HTTP/1 Connect RunSSE + ordered unary BidiAppend; drop cancels all work.
 use super::{
     CursorConfig,
+    connections::{ConnectionTracker, ObservedHttp},
     history::{self, Conversation},
     rpc,
     wire::{self, Proto},
 };
 use crate::http::{UsageEmitter, map_request_error};
-use crate::observe::AttemptObserver;
+use crate::observe::{AttemptObserver, CursorTelemetry};
 use crate::{
     ChatRequest, ChatResponse, ContentBlock, DeltaStream, FinishReason, Message, ProviderError,
     Role, StreamEvent, Usage,
 };
 use bytes::Bytes;
+use event_bus::CursorHttpVersion;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use std::{
     collections::{HashSet, VecDeque},
     pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 mod arguments;
@@ -25,19 +28,34 @@ mod handlers;
 type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 struct Transport {
     http: reqwest::Client,
+    connections: Arc<ConnectionTracker>,
+    telemetry: CursorTelemetry,
     config: CursorConfig,
     token: String,
     request_id: String,
     sequence: u64,
 }
 impl Transport {
+    /// An append the receive loop waits for: nothing is read while it is in flight.
     async fn append(&mut self, message: Proto) -> Result<(), ProviderError> {
+        self.append_with(message, true).await
+    }
+    /// The opening append runs concurrently with the RunSSE headers, so its wait is not
+    /// counted as the reader's until the headers have arrived.
+    async fn append_concurrently(&mut self, message: Proto) -> Result<(), ProviderError> {
+        self.append_with(message, false).await
+    }
+    async fn append_with(
+        &mut self,
+        message: Proto,
+        blocks_reader: bool,
+    ) -> Result<(), ProviderError> {
         let body = Proto::new()
             .message(2, Proto::new().string(1, &self.request_id))
             .integer(3, self.sequence)
             .bytes(4, message.0);
         self.sequence += 1;
-        let response = rpc(
+        let request = rpc(
             &self.http,
             &self.config.base_url,
             &self.token,
@@ -46,10 +64,12 @@ impl Transport {
         )
         .header("x-request-id", &self.request_id)
         .timeout(Duration::from_secs(30))
-        .body(body.0)
-        .send()
-        .await
-        .map_err(map_request_error)?;
+        .body(body.0);
+        let timer = self.telemetry.begin_append(blocks_reader);
+        let response = request.send().await;
+        timer.finish();
+        let response = response.map_err(map_request_error)?;
+        self.connections.note_response(&response);
         if !response.status().is_success() {
             return Err(super::status_error(
                 response.status().as_u16(),
@@ -80,7 +100,10 @@ struct Run {
     emitter: UsageEmitter,
 }
 pub(super) async fn start(
-    http: reqwest::Client,
+    ObservedHttp {
+        client: http,
+        connections,
+    }: ObservedHttp,
     config: CursorConfig,
     profile: Option<String>,
     token: String,
@@ -89,6 +112,7 @@ pub(super) async fn start(
     route: super::models::ModelRoute,
 ) -> Result<DeltaStream, ProviderError> {
     let body = history::build_run(&request, &mut conversation, &route)?;
+    let telemetry = CursorTelemetry::default();
     let mut observer = AttemptObserver::new(
         config.event_bus.clone(),
         "cursor",
@@ -99,6 +123,7 @@ pub(super) async fn start(
         request.observation.clone(),
     )
     .with_known_secret(&token)
+    .with_cursor_transport(telemetry.clone())
     // The effort actually on the wire, which a fixed model variant may override.
     .with_reasoning_effort(route.reasoning());
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -115,6 +140,8 @@ pub(super) async fn start(
     let emitter = UsageEmitter::new(config.event_bus.clone(), "cursor");
     let mut transport = Transport {
         http,
+        connections: connections.clone(),
+        telemetry: telemetry.clone(),
         config,
         token,
         request_id,
@@ -125,18 +152,29 @@ pub(super) async fn start(
     let response = tokio::try_join!(
         async {
             let response = run_request.send().await.map_err(map_request_error)?;
+            let headers_at = tokio::time::Instant::now();
+            telemetry.note_run_response(
+                http_version(response.version()),
+                connections.note_response(&response),
+            );
             if !response.status().is_success() {
                 return Err(super::status_error(
                     response.status().as_u16(),
                     "Cursor RunSSE failed",
                 ));
             }
-            Ok(response)
+            Ok((response, headers_at))
         },
-        transport.append(body)
+        async {
+            transport.append_concurrently(body).await?;
+            Ok(tokio::time::Instant::now())
+        }
     );
     let response = match response {
-        Ok((response, ())) => response,
+        Ok(((response, headers_at), append_done_at)) => {
+            telemetry.note_initial_append_wait(headers_at, append_done_at);
+            response
+        }
         Err(error) => {
             observer.emit_failed(&error);
             return Err(error);
@@ -267,6 +305,7 @@ impl Run {
                 biased;
                 bytes = self.bytes.next() => match bytes {
                     Some(Ok(bytes)) => {
+                        self.transport.telemetry.note_body_chunk(bytes.len());
                         if self.buffer.len().saturating_add(bytes.len()) > wire::MAX_FRAME * 2 { return Err(protocol_error("Cursor stream buffer exceeds size limit")); }
                         self.buffer.extend_from_slice(&bytes);
                     }
@@ -292,6 +331,7 @@ impl Run {
                         let used = wire::integer(tokens, 1)?.unwrap_or(0);
                         if used > 0 {
                             self.usage.context_tokens = Some(used);
+                            self.transport.telemetry.note_context_tokens(used);
                         }
                         if self.usage.input_tokens == 0 {
                             self.usage.input_tokens = used;
@@ -316,6 +356,9 @@ impl Run {
                     let text = wire::string(field.data, 1)?;
                     if !text.is_empty() {
                         let reasoning = field.number == 4;
+                        if reasoning {
+                            self.transport.telemetry.note_reasoning();
+                        }
                         match self.content.last_mut() {
                             Some(ContentBlock::Reasoning { text: previous }) if reasoning => {
                                 previous.push_str(&text)
@@ -364,5 +407,15 @@ impl Run {
 fn protocol_error(detail: &str) -> ProviderError {
     ProviderError::InvalidSse {
         detail: detail.into(),
+    }
+}
+fn http_version(version: reqwest::Version) -> Option<CursorHttpVersion> {
+    match version {
+        reqwest::Version::HTTP_09 => Some(CursorHttpVersion::Http09),
+        reqwest::Version::HTTP_10 => Some(CursorHttpVersion::Http10),
+        reqwest::Version::HTTP_11 => Some(CursorHttpVersion::Http11),
+        reqwest::Version::HTTP_2 => Some(CursorHttpVersion::Http2),
+        reqwest::Version::HTTP_3 => Some(CursorHttpVersion::Http3),
+        _ => None,
     }
 }

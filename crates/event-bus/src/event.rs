@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::cursor_transport::CursorTransportObservation;
 use crate::orchestrator::OrchestratorEvent;
 
 /// イベントスキーマのバージョン。
@@ -1735,6 +1736,9 @@ pub enum ProviderEvent {
             skip_serializing_if = "is_usage_reported"
         )]
         usage_reported: bool,
+        /// Cursor の開始済み attempt の通信計測。他 provider と旧形式ペイロードでは `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor_transport: Option<CursorTransportObservation>,
     },
     /// 完了した attempt の prompt cache 再利用を直近 attempt と比較した。
     ///
@@ -1795,6 +1799,9 @@ pub enum ProviderEvent {
         /// ペイロードでは `None`。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// Cursor の開始済み attempt の、失敗時点までの通信計測。他 provider と旧形式ペイロードでは `None`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor_transport: Option<CursorTransportObservation>,
     },
     /// 失敗によりプロバイダプロファイル (またはその 1 モデル) が一定期間
     /// routing の候補から外された。
@@ -3114,6 +3121,7 @@ mod tests {
             (
                 "RequestCompleted",
                 ProviderEvent::RequestCompleted {
+                    cursor_transport: None,
                     usage_reported: true,
                     request_id: "req-1700000000000-3".into(),
                     provider: "openai-compatible".into(),
@@ -3137,6 +3145,7 @@ mod tests {
             (
                 "RequestFailed",
                 ProviderEvent::RequestFailed {
+                    cursor_transport: None,
                     detail: None,
                     request_id: "req-1700000000000-4".into(),
                     provider: "anthropic".into(),
@@ -3168,6 +3177,7 @@ mod tests {
             (
                 "RequestFailed",
                 ProviderEvent::RequestFailed {
+                    cursor_transport: None,
                     detail: Some("http error (status 403): usage limit reached".into()),
                     request_id: "req-1700000000000-6".into(),
                     provider: "kimi-subscription".into(),
@@ -3214,6 +3224,7 @@ mod tests {
     #[test]
     fn request_completed_round_trips_unreported_usage_and_defaults_old_payloads_to_reported() {
         let completed = |usage_reported| ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported,
             request_id: "req-1".into(),
             provider: "openai-codex".into(),
@@ -3627,6 +3638,7 @@ mod tests {
         assert_eq!(
             restored.kind,
             EventKind::Provider(ProviderEvent::RequestCompleted {
+                cursor_transport: None,
                 usage_reported: true,
                 request_id: "req-1700000000000-3".into(),
                 provider: "openai-compatible".into(),
@@ -3685,6 +3697,7 @@ mod tests {
         assert_eq!(
             restored.kind,
             EventKind::Provider(ProviderEvent::RequestFailed {
+                cursor_transport: None,
                 detail: None,
                 request_id: "req-1700000000000-4".into(),
                 provider: "anthropic".into(),

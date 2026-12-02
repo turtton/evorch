@@ -12,7 +12,7 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 94;
+const LATEST_SCHEMA: u32 = 95;
 
 const EXPECTED_TABLES: [&str; 136] = [
     "history_control",
@@ -1363,6 +1363,8 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v95.sql"),
+                include_str!("../../undo/undo_v94.sql"),
                 include_str!("../../undo/undo_v93.sql"),
                 include_str!("../../undo/undo_v92.sql"),
                 include_str!("../../undo/undo_v91.sql"),
