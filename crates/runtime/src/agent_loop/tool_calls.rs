@@ -2158,21 +2158,10 @@ mod tests {
 
     // Given: every role's policy over the full standard + meta tool definitions
     // When: visible_tool_specs builds what the model sees
-    // Then: Explorer and WebResearcher see none of the common tools, while every other role
-    //       still sees all of them
+    // Then: Explorer and WebResearcher see ask_user and none of the other common tools, while
+    //       every other role still sees all of them
     #[test]
     fn visible_tool_specs_omit_common_tools_only_for_explorer_and_web_researcher() {
-        const COMMON: [&str; 9] = [
-            "working_note_write",
-            "working_note_read",
-            "history_read",
-            "thread_search",
-            "thread_grep",
-            "thread_read",
-            "ask_user",
-            "user_answers",
-            "wait",
-        ];
         for role in [
             Role::Orchestrator,
             Role::Explorer,
@@ -2188,10 +2177,11 @@ mod tests {
             let specs = visible_tool_specs(standard_tool_specs(), &policy, true, false, true);
             let tool_names = names(&specs);
             let investigator = matches!(role, Role::Explorer | Role::WebResearcher);
-            for tool in COMMON {
+            for tool in agents::COMMON_TOOLS {
+                let withheld = investigator && tool != "ask_user";
                 assert_eq!(
                     tool_names.contains(&tool),
-                    !investigator,
+                    !withheld,
                     "{} {tool}",
                     role.name()
                 );

@@ -353,6 +353,7 @@ impl AgentRuntime {
                     old,
                     old_wire,
                     wire_tool_snapshot(&candidate, &catalog, &policy)?,
+                    &role.withheld_common_tools(),
                 )
                 .map_err(error)?,
             );

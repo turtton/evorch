@@ -9,50 +9,81 @@ use super::*;
 use providers::ToolSpec;
 use std::sync::Mutex;
 
-/// The tools every role but Explorer and WebResearcher keeps.
-pub(super) const COMMON: [&str; 9] = [
+/// The common tools Explorer and WebResearcher no longer receive (`ask_user` stays).
+pub(super) const COMMON: [&str; 8] = [
     "working_note_write",
     "working_note_read",
     "history_read",
     "thread_search",
     "thread_grep",
     "thread_read",
-    "ask_user",
     "user_answers",
     "wait",
 ];
 
-/// Only an Orchestrator request carries `wait`: it is the donor of the common definitions.
-/// Any other request is an investigator's, which the predecessor sent with them added.
-pub(super) fn old_tools(successor: &[ToolSpec], donor: &Mutex<Vec<ToolSpec>>) -> Vec<ToolSpec> {
+/// Only an Orchestrator request carries `wait`: it is the donor of the full catalog, in the
+/// compiled order. Any other request is an investigator's, which the predecessor sent with the
+/// common tools added at their catalog places, plus `finish` when `unnamed` asks for one
+/// removal no role grant explains.
+pub(super) fn old_tools(
+    successor: &[ToolSpec],
+    donor: &Mutex<Vec<ToolSpec>>,
+    unnamed: bool,
+) -> Vec<ToolSpec> {
     let mut donor = donor.lock().unwrap();
     if successor.iter().any(|tool| tool.name == "wait") {
-        *donor = successor
-            .iter()
-            .filter(|tool| COMMON.contains(&tool.name.as_str()))
-            .cloned()
-            .collect();
-        assert_eq!(donor.len(), COMMON.len());
+        *donor = successor.to_vec();
         return successor.to_vec();
     }
-    assert_eq!(donor.len(), COMMON.len(), "the donor request comes first");
-    successor.iter().chain(donor.iter()).cloned().collect()
+    assert!(!donor.is_empty(), "the donor request comes first");
+    let old: Vec<ToolSpec> = donor
+        .iter()
+        .filter(|tool| {
+            COMMON.contains(&tool.name.as_str())
+                || (unnamed && tool.name == "finish")
+                || successor.iter().any(|kept| kept.name == tool.name)
+        })
+        .map(|tool| {
+            successor
+                .iter()
+                .find(|kept| kept.name == tool.name)
+                .unwrap_or(tool)
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        old.len(),
+        successor.len() + COMMON.len() + usize::from(unnamed),
+        "every investigator tool and the added ones are in the donor catalog"
+    );
+    old
 }
 
-fn names(tools: &Value, lite: bool) -> Vec<String> {
-    tools_of(tools, lite)
+pub(super) fn donor_common(donor: &Mutex<Vec<ToolSpec>>) -> Vec<ToolSpec> {
+    donor
+        .lock()
+        .unwrap()
         .iter()
-        .map(|tool| {
-            tool["name"]
-                .as_str()
-                .or_else(|| tool["function"]["name"].as_str())
-                .unwrap()
-                .to_owned()
-        })
+        .filter(|tool| COMMON.contains(&tool.name.as_str()))
+        .cloned()
         .collect()
 }
 
-fn tools_of(request: &Value, lite: bool) -> &Vec<Value> {
+pub(super) fn names(tools: &Value, lite: bool) -> Vec<String> {
+    tools_of(tools, lite)
+        .iter()
+        .map(|tool| definition_name(tool).to_owned())
+        .collect()
+}
+
+pub(super) fn definition_name(tool: &Value) -> &str {
+    tool["name"]
+        .as_str()
+        .or_else(|| tool["function"]["name"].as_str())
+        .unwrap()
+}
+
+pub(super) fn tools_of(request: &Value, lite: bool) -> &Vec<Value> {
     wait_liveness::sent_tools(request, lite).as_array().unwrap()
 }
 
@@ -200,10 +231,20 @@ async fn non_handoff(role: Role, wire: Wire, lite: bool) {
         .cloned()
         .collect();
     assert_eq!(new_names, expected, "nothing else changes, order included");
+    let without_removed: Vec<Value> = tools_of(&conversation[boundary - 1], lite)
+        .iter()
+        .filter(|tool| !COMMON.contains(&definition_name(tool)))
+        .cloned()
+        .collect();
+    assert_eq!(
+        *tools_of(&conversation[boundary], lite),
+        without_removed,
+        "the sent definitions lose the removed entries and nothing else, on Lite too"
+    );
     let old_catalog: Vec<ToolSpec> = new_catalog
         .iter()
-        .chain(predecessor.donor.lock().unwrap().iter())
         .cloned()
+        .chain(donor_common(&predecessor.donor))
         .collect();
     assert_eq!(old_catalog.len(), new_catalog.len() + COMMON.len());
     if !lite {

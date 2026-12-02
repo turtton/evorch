@@ -35,13 +35,18 @@ pub(super) struct PredecessorCatalog {
     pub plan_link: bool,
     pub lane_open_plan_link: bool,
     pub investigator_common_tools: bool,
+    pub investigator_unnamed_removal: bool,
     pub donor: Mutex<Vec<ToolSpec>>,
 }
 impl PredecessorCatalog {
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         *self.successor_tools.lock().unwrap() = successor.to_vec();
         if self.investigator_common_tools {
-            return super::investigator_catalog::old_tools(successor, &self.donor);
+            return super::investigator_catalog::old_tools(
+                successor,
+                &self.donor,
+                self.investigator_unnamed_removal,
+            );
         }
         if self.code_symbols {
             return super::code_symbols::old_tools(successor);

@@ -680,6 +680,16 @@ impl AgentRuntime {
             .map_err(error)?
             .ok_or_else(|| error("no predecessor tool snapshot"))?;
         let old_wire = predecessor_wire_snapshot(old.clone(), &old_input)?;
+        let role = store
+            .with_database(|db| db.resume_intent(&run.to_string()))
+            .map_err(error)?
+            .ok_or_else(|| error("tool intent missing"))?;
+        let role = crate::quiesce::ResumeIntent::decode(role)
+            .map_err(error)?
+            .role;
+        let withheld = Role::from_name(&role)
+            .map_err(error)?
+            .withheld_common_tools();
         RestartToolsEvidence::compare_with_old_wire(
             run.to_string(),
             incarnation.into(),
@@ -689,6 +699,7 @@ impl AgentRuntime {
             old,
             old_wire,
             wire_tool_snapshot(new, new_catalog, permissions_fingerprint)?,
+            &withheld,
         )
         .map_err(error)
     }

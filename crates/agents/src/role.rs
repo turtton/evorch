@@ -28,6 +28,19 @@ pub const BROWSER_TOOLS: [&str; 19] = [
     "browser_close",
 ];
 
+/// Tools every role is granted unless its entry in [`Role::capabilities`] withholds some.
+pub const COMMON_TOOLS: [&str; 9] = [
+    "working_note_write",
+    "working_note_read",
+    "history_read",
+    "thread_search",
+    "thread_grep",
+    "thread_read",
+    "ask_user",
+    "user_answers",
+    "wait",
+];
+
 /// The Evaluator's evaluation tools (ADR 0036 §1), provided by the host process.
 pub const EVALUATOR_TOOLS: [&str; 7] = [
     "eval_list_threads",
@@ -46,11 +59,11 @@ pub const EVALUATOR_TOOLS: [&str; 7] = [
 /// | Role | ツール | 委譲 |
 /// |---|---|---|
 /// | Orchestrator | 委譲・調査・skill_load・AgentRun 間メッセージ系 + web_fetch (mutation tool なし) | 可 |
-/// | Explorer | read / grep / run_js | 不可 |
+/// | Explorer | read / grep / code_symbols / run_js | 不可 |
 /// | Worker | read / write / edit / apply_patch / grep / shell / git_diff / skill_load / run_js + AgentRun 間メッセージ系 | 不可 |
 /// | Reviewer | read / grep / shell / git_diff / run_js | 不可 |
 /// | Advisor | read / grep / git_diff / run_js | 不可 |
-/// | WebResearcher | read / grep / web_search / web_fetch / browser_* / run_js | 不可 |
+/// | WebResearcher | read / grep / code_symbols / web_search / web_fetch / browser_* / run_js | 不可 |
 /// | Evaluator | read / grep / eval_* | 不可 |
 ///
 /// # 設計上の決定
@@ -66,10 +79,11 @@ pub const EVALUATOR_TOOLS: [&str; 7] = [
 ///   コードから呼べるツールはそのロールが許可されたものに限られるため、読み取りの
 ///   ロールでは読み取りだけになる。設定 `[tools.run_js]` が有効なときだけモデルに見せる。
 /// - 表のツールに加え、全ロール共通で working_note_* / history_read / thread_* /
-///   ask_user / user_answers / wait を持つ。ただし Explorer と WebResearcher は例外で、
-///   表のツールだけを持つ。委譲先として最終返信で報告するだけの読み取り専用ロールで、
-///   待つ対象 (子 run・shell・lane) も質問の窓口も持たないため、毎リクエストの
-///   ツール定義 (約 13K tokens) を削る。
+///   ask_user / user_answers / wait を持つ ([`COMMON_TOOLS`])。ただし Explorer と
+///   WebResearcher は ask_user だけを持つ。最終返信で報告するだけの読み取り専用ロールで、
+///   待つ対象 (子 run・shell・lane) も、ノートも、履歴の参照も要らないため、毎リクエストの
+///   ツール定義 (共通 9 tool 約 13K tokens のうち 8 tool 分) を削る。質問は ask_user で
+///   親に届き、親が answer_subagent_question で答えれば同じ子 run が続行する。
 ///
 /// # ロール追加時の配線
 ///
@@ -259,26 +273,29 @@ impl Role {
                 false,
             ),
         };
-        // Explorer and WebResearcher are one-shot, read-only investigators that report
-        // in their final reply. They own no children, shells or lanes to `wait` on,
-        // keep no notes across context boundaries, and gain nothing from thread
-        // history or questions, so the common set would only add request context.
-        if !matches!(self, Role::Explorer | Role::WebResearcher) {
-            capabilities.allowed_tools.extend(
-                [
-                    "working_note_write",
-                    "working_note_read",
-                    "history_read",
-                    "thread_search",
-                    "thread_grep",
-                    "thread_read",
-                    "ask_user",
-                    "user_answers",
-                    "wait",
-                ]
-                .map(String::from),
-            );
-        }
+        // Explorer and WebResearcher are one-shot, read-only investigators that report in
+        // their final reply. They own no children, shells or lanes to `wait` on, keep no
+        // notes and read no thread history, so only `ask_user` stays: it lets them put a
+        // question to their parent, whose answer is delivered to them automatically.
+        let common: &[&str] = if matches!(self, Role::Explorer | Role::WebResearcher) {
+            &["ask_user"]
+        } else {
+            &COMMON_TOOLS
+        };
         capabilities
+            .allowed_tools
+            .extend(common.iter().map(|tool| (*tool).to_owned()));
+        capabilities
+    }
+
+    /// The common tools this role is not granted. A build that withholds one from a role
+    /// that used to get it removes it from that role's saved conversations on restart.
+    pub fn withheld_common_tools(&self) -> std::collections::BTreeSet<String> {
+        let granted = self.capabilities().allowed_tools;
+        COMMON_TOOLS
+            .iter()
+            .filter(|tool| !granted.contains(**tool))
+            .map(|tool| (*tool).to_owned())
+            .collect()
     }
 }

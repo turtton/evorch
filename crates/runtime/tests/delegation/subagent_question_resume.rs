@@ -387,6 +387,56 @@ async fn live_waiting_child_reads_parent_answer_once() {
     fixture.runtime.wait(fixture.parent).await.unwrap();
 }
 
+// Explorer and WebResearcher keep ask_user but no wait/user_answers: the question reaches the
+// parent, whose answer is delivered to the same child without the child polling for it.
+#[tokio::test]
+async fn investigator_children_ask_the_parent_and_continue_with_its_answer() {
+    for role in [Role::Explorer, Role::WebResearcher] {
+        for blocking in [true, false] {
+            let fixture = fixture_with_role(blocking, true, None, role).await;
+            let question = waiting_question_or_done(&fixture).await;
+            assert_eq!(question.title, "Which implementation?");
+            assert_eq!(question.blocking, blocking);
+            let before = fixture.model.observed().await;
+            fixture
+                .runtime
+                .answer_subagent_question(fixture.parent, &question.id, "Use A")
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.runtime.wait(fixture.child).await.unwrap(),
+                AgentRunPhase::Done,
+                "{role:?} blocking={blocking}"
+            );
+            let observed = fixture.model.observed().await;
+            let last = serde_json::to_string(observed.last().unwrap()).unwrap();
+            assert_eq!(last.matches("[parent-answer id=").count(), 1);
+            assert!(last.contains("Use A"));
+            assert!(
+                observed.len() > before.len(),
+                "the same child ran a turn on the answer"
+            );
+            fixture.runtime.cancel(fixture.parent).unwrap();
+            fixture.runtime.wait(fixture.parent).await.unwrap();
+        }
+    }
+}
+
+async fn waiting_question_or_done(fixture: &Fixture) -> event_bus::UserQuestion {
+    let mut events = fixture.bus.subscribe();
+    loop {
+        let phase = fixture.runtime.inspect_agent(fixture.child).unwrap().phase;
+        if matches!(phase, AgentRunPhase::Waiting | AgentRunPhase::Done) {
+            return fixture
+                .runtime
+                .user_answers(fixture.child)
+                .unwrap()
+                .remove(0);
+        }
+        events.recv().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn failed_child_restore_reports_error_and_identical_answer_can_retry() {
     for table in ["run_contexts", "resume_intents"] {

@@ -284,15 +284,26 @@ fn web_researcher_allows_exactly_adr_0002_tools() {
 }
 
 #[test]
-fn explorer_and_web_researcher_omit_the_common_tools_that_every_other_role_keeps() {
-    // Given: the tools shared by all roles except the two one-shot investigators
+fn explorer_and_web_researcher_keep_ask_user_but_omit_the_other_common_tools() {
+    // Given: the common tools, of which the two one-shot investigators keep only ask_user
     // When: each role's capabilities are queried for them
-    // Then: Explorer and WebResearcher are denied; every other role still holds all of them
+    // Then: Explorer and WebResearcher are denied the rest; every other role holds all of them
     for role in [Role::Explorer, Role::WebResearcher] {
         let caps = role.capabilities();
-        for &tool in COMMON_TOOLS {
+        assert_eq!(
+            caps.check_tool(role.name(), "ask_user"),
+            CapabilityDecision::Allowed
+        );
+        for &tool in WITHHELD_FROM_INVESTIGATORS {
             assert_denied(caps.check_tool(role.name(), tool), role.name(), tool);
         }
+        assert_eq!(
+            role.withheld_common_tools(),
+            WITHHELD_FROM_INVESTIGATORS
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect()
+        );
     }
     for role in [
         Role::Orchestrator,
@@ -304,7 +315,7 @@ fn explorer_and_web_researcher_omit_the_common_tools_that_every_other_role_keeps
         Role::Evaluator,
     ] {
         let caps = role.capabilities();
-        for &tool in COMMON_TOOLS {
+        for tool in agents::COMMON_TOOLS {
             assert_eq!(
                 caps.check_tool(role.name(), tool),
                 CapabilityDecision::Allowed,
@@ -312,6 +323,7 @@ fn explorer_and_web_researcher_omit_the_common_tools_that_every_other_role_keeps
                 role.name()
             );
         }
+        assert!(role.withheld_common_tools().is_empty(), "{}", role.name());
     }
 }
 
