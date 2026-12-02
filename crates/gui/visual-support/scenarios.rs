@@ -23,6 +23,7 @@ use workbench_protocol::{
     namespaces::{
         ExecutionQuery, ExecutionReply, WorkspaceQuery, WorkspaceReply,
         artifacts::ArtifactsReply,
+        conversation::{ComposingPreview, PreparingTool, ReasoningPreview},
         diagnostics::{
             DiagnosticsQuery, DiagnosticsReply, ProviderQuota, ProviderQuotas, QuotaProvider,
             QuotaState, QuotaWindow,
@@ -43,7 +44,7 @@ use workbench_protocol::{
         ApprovalView, CommittedMessage, Page, ProjectSummary, QuestionView, RunSummary,
         ThreadSummary,
     },
-    wire::Revision,
+    wire::{ReceivedBytes, Revision},
 };
 
 pub const THEME: &str = "graphite";
@@ -98,7 +99,12 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
     },
     ScenarioSpec {
         id: "conversation-composing",
-        required: &["Composing…", COMPOSING_TEXT],
+        required: &[
+            "Composing…",
+            COMPOSING_TEXT,
+            COMPOSING_REASONING,
+            COMPOSING_ARGUMENTS,
+        ],
     },
 ];
 
@@ -1055,11 +1061,26 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
 }
 
 const COMPOSING_TEXT: &str = "I’ll check how the redirect preserves the original destination.";
+const COMPOSING_REASONING: &str = "The redirect target is read before the session is restored.";
+const COMPOSING_ARGUMENTS: &str = "引数 42 B 受信";
 
 fn set_composing_fixture(shared: &mut Shared) {
     shared.cache.replace_composing(
         ThreadId::new("thr-1").expect("a fixture id"),
         RunId::new("run-1").expect("a fixture id"),
-        Some(COMPOSING_TEXT.into()),
+        Some(ComposingPreview {
+            text: Some(COMPOSING_TEXT.into()),
+            reasoning: Some(ReasoningPreview {
+                text: COMPOSING_REASONING.into(),
+                truncated: false,
+            }),
+            tools: vec![PreparingTool {
+                index: 0,
+                call_id: Some("call-1".into()),
+                name: "edit_file".into(),
+                received_bytes: ReceivedBytes(42),
+                arguments_tail: "{\"path\":\"src/auth/redirect.rs\"".into(),
+            }],
+        }),
     );
 }

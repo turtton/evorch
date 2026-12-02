@@ -5,8 +5,12 @@ mod common;
 use common::*;
 use workbench_protocol::events::*;
 use workbench_protocol::ids::BodyId;
-use workbench_protocol::limits::MAX_INLINE_MESSAGE_BYTES;
+use workbench_protocol::limits::{DEFAULT_FRAME_BYTES, MAX_INLINE_MESSAGE_BYTES, MAX_NAME_BYTES};
 use workbench_protocol::namespaces::ConversationEvent;
+use workbench_protocol::namespaces::conversation::{
+    ComposingPreview, MAX_ARGUMENTS_TAIL_BYTES, MAX_PREPARING_TOOLS, PreparingTool,
+    ReasoningPreview,
+};
 use workbench_protocol::validation::ValidationError;
 use workbench_protocol::views::*;
 use workbench_protocol::wire::*;
@@ -57,6 +61,31 @@ fn only_resync_and_close_end_a_subscription() {
     assert_eq!(ending, expected);
 }
 
+fn preview(text: Option<&str>) -> ComposingPreview {
+    ComposingPreview {
+        text: text.map(str::to_owned),
+        ..Default::default()
+    }
+}
+
+fn tool(index: u32, call_id: Option<&str>, received: u64, tail: &str) -> PreparingTool {
+    PreparingTool {
+        index,
+        call_id: call_id.map(str::to_owned),
+        name: format!("tool_{index}"),
+        received_bytes: ReceivedBytes(received),
+        arguments_tail: tail.to_owned(),
+    }
+}
+
+fn composing(preview: Option<ComposingPreview>) -> ConversationEvent {
+    ConversationEvent::ComposingChanged {
+        thread: thread(),
+        run: run(),
+        preview,
+    }
+}
+
 #[test]
 fn composing_replacements_use_the_inline_utf8_byte_limit_and_round_trip() {
     let exact = "🙂".repeat(MAX_INLINE_MESSAGE_BYTES / "🙂".len());
@@ -66,11 +95,7 @@ fn composing_replacements_use_the_inline_utf8_byte_limit_and_round_trip() {
         Some("\n\u{1b}\0".into()),
         Some(exact.clone()),
     ] {
-        let update = ConversationEvent::ComposingChanged {
-            thread: thread(),
-            run: run(),
-            text,
-        };
+        let update = composing(text.map(|text| preview(Some(&text))));
         update.validate().unwrap();
         let event = UiEvent::Conversation(update);
         let json = serde_json::to_vec(&event).unwrap();
@@ -78,14 +103,157 @@ fn composing_replacements_use_the_inline_utf8_byte_limit_and_round_trip() {
         assert!(!event.ends_subscription());
     }
     assert!(
-        ConversationEvent::ComposingChanged {
-            thread: thread(),
-            run: run(),
-            text: Some(exact + "x"),
-        }
-        .validate()
-        .is_err()
+        composing(Some(preview(Some(&(exact + "x")))))
+            .validate()
+            .is_err()
     );
+}
+
+#[test]
+fn a_preview_holds_reasoning_and_prepared_tools_within_their_limits() {
+    let full = ComposingPreview {
+        text: Some(String::new()),
+        reasoning: Some(ReasoningPreview {
+            text: "r".repeat(MAX_INLINE_MESSAGE_BYTES),
+            truncated: true,
+        }),
+        tools: vec![
+            tool(0, Some("call-0"), 0, ""),
+            tool(2, None, u64::MAX, &"é".repeat(MAX_ARGUMENTS_TAIL_BYTES / 2)),
+            tool(5, Some("call-5"), 9, "tail"),
+            tool(9, Some("call-9"), 4, "tail"),
+        ],
+    };
+    composing(Some(full.clone())).validate().unwrap();
+    let event = UiEvent::Conversation(composing(Some(full)));
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        json["payload"]["payload"]["preview"]["tools"][1]["received_bytes"],
+        serde_json::json!(u64::MAX.to_string())
+    );
+    assert_eq!(serde_json::from_value::<UiEvent>(json).unwrap(), event);
+
+    let invalid = |change: &dyn Fn(&mut ComposingPreview)| {
+        let mut preview = ComposingPreview {
+            reasoning: Some(ReasoningPreview {
+                text: "r".into(),
+                truncated: false,
+            }),
+            tools: vec![
+                tool(1, Some("call"), 4, "tail"),
+                tool(3, Some("call-3"), 4, ""),
+            ],
+            ..Default::default()
+        };
+        composing(Some(preview.clone())).validate().unwrap();
+        change(&mut preview);
+        composing(Some(preview)).validate().is_err()
+    };
+    assert!(invalid(&|p| *p = ComposingPreview::default()));
+    assert!(invalid(&|p| p.reasoning.as_mut().unwrap().text.clear()));
+    assert!(invalid(
+        &|p| p.reasoning.as_mut().unwrap().text = "r".repeat(MAX_INLINE_MESSAGE_BYTES + 1)
+    ));
+    assert!(invalid(&|p| {
+        for index in 4..7 {
+            p.tools.push(tool(index, None, 0, ""));
+        }
+    }));
+    assert!(invalid(&|p| p.tools[1].index = 1));
+    assert!(invalid(&|p| p.tools[1].index = 0));
+    assert!(invalid(&|p| p.tools[0].name.clear()));
+    assert!(invalid(
+        &|p| p.tools[0].name = "n".repeat(MAX_NAME_BYTES + 1)
+    ));
+    assert!(invalid(
+        &|p| p.tools[0].call_id = Some("c".repeat(MAX_NAME_BYTES + 1))
+    ));
+    assert!(invalid(&|p| p.tools[0].call_id = Some(String::new())));
+    assert!(invalid(
+        &|p| p.tools[0].arguments_tail = "a".repeat(MAX_ARGUMENTS_TAIL_BYTES + 1)
+    ));
+    // The tail is part of what was received.
+    assert!(invalid(&|p| p.tools[0].received_bytes = ReceivedBytes(3)));
+    assert!(serde_json::from_str::<ComposingPreview>(r#"{"unknown":1}"#).is_err());
+}
+
+#[test]
+fn the_implicit_clears_remove_only_their_own_part() {
+    let full = || {
+        Some(ComposingPreview {
+            text: Some("text".into()),
+            reasoning: Some(ReasoningPreview {
+                text: "reasoning".into(),
+                truncated: false,
+            }),
+            tools: vec![
+                tool(0, Some("a"), 1, "x"),
+                tool(1, Some("b"), 1, "x"),
+                tool(2, None, 1, "x"),
+            ],
+        })
+    };
+    let mut slot = full();
+    ComposingPreview::retire_text(&mut slot);
+    let shown = slot.as_ref().unwrap();
+    assert!(shown.text.is_none() && shown.reasoning.is_some() && shown.tools.len() == 3);
+
+    let mut slot = full();
+    ComposingPreview::retire_reasoning(&mut slot);
+    let shown = slot.as_ref().unwrap();
+    assert!(shown.text.is_some() && shown.reasoning.is_none() && shown.tools.len() == 3);
+
+    let mut slot = full();
+    ComposingPreview::retire_tool(&mut slot, "b");
+    let shown = slot.as_ref().unwrap();
+    let ids: Vec<_> = shown.tools.iter().map(|t| t.call_id.as_deref()).collect();
+    assert_eq!(ids, [Some("a"), None]);
+    assert!(shown.text.is_some() && shown.reasoning.is_some());
+    ComposingPreview::retire_tool(&mut slot, "unknown");
+    ComposingPreview::retire_tool(&mut slot, "");
+    assert_eq!(slot.as_ref().unwrap().tools.len(), 2);
+
+    // The last part to go leaves no preview at all, not an empty one.
+    let mut slot = Some(preview(Some("only")));
+    ComposingPreview::retire_reasoning(&mut slot);
+    ComposingPreview::retire_tool(&mut slot, "a");
+    assert!(slot.is_some());
+    ComposingPreview::retire_text(&mut slot);
+    assert!(slot.is_none());
+    ComposingPreview::retire_text(&mut slot);
+    assert!(slot.is_none());
+}
+
+#[test]
+fn the_largest_preview_fits_the_default_frame_after_json_escaping() {
+    // A control character escapes to six bytes, the worst case a length-only check allows.
+    let worst = |bytes: usize| "\u{1}".repeat(bytes);
+    let full = ComposingPreview {
+        text: Some(worst(MAX_INLINE_MESSAGE_BYTES)),
+        reasoning: Some(ReasoningPreview {
+            text: worst(MAX_INLINE_MESSAGE_BYTES),
+            truncated: true,
+        }),
+        tools: (0..MAX_PREPARING_TOOLS as u32)
+            .map(|index| PreparingTool {
+                index,
+                call_id: Some(worst(MAX_NAME_BYTES)),
+                name: worst(MAX_NAME_BYTES),
+                received_bytes: ReceivedBytes(u64::MAX),
+                arguments_tail: worst(MAX_ARGUMENTS_TAIL_BYTES),
+            })
+            .collect(),
+    };
+    let update = composing(Some(full));
+    update.validate().unwrap();
+    let envelope = EventEnvelope {
+        subscription_id: sub(),
+        cursor: cursor(u64::MAX, u64::MAX),
+        caused_by_request_id: None,
+        event: UiEvent::Conversation(update),
+    };
+    workbench_protocol::framing::encode_frame(&envelope, DEFAULT_FRAME_BYTES)
+        .expect("fits the default frame");
 }
 
 const TEXT: &str = "aé日🙂z"; // 1 + 2 + 3 + 4 + 1 = 11 bytes

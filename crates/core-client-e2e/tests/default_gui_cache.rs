@@ -293,6 +293,11 @@ impl Core {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     const PREVIEW: &str = "preview_only_marker_384";
+    const THINKING: &str = "thinking_only_marker_517";
+    const TOOL: &str = "tool_only_marker_731";
+    // Plain words, so that JSON escaping of a body cannot hide them from a search.
+    const ARGUMENT_MARKER: &str = "arguments_only_marker_902";
+    let arguments = format!("{{\"{ARGUMENT_MARKER}\":");
     let (gate, arrived) = mock_openai::ResponseGate::new();
     let mut core = Core::start(
         vec![
@@ -347,8 +352,35 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
             delta: PREVIEW.into(),
         },
     ));
-    until(&shared, "the draft preview", |s| {
-        s.cache.composing_text(&thread, &run) == Some(PREVIEW)
+    core.bus.emit(event_bus::Event::new(
+        event_bus::MessageEvent::ReasoningDelta {
+            run_id: Some(run.to_string()),
+            delta: THINKING.into(),
+        },
+    ));
+    core.bus.emit(event_bus::Event::new(
+        event_bus::MessageEvent::ToolCallDelta {
+            run_id: Some(run.to_string()),
+            index: 0,
+            call_id: Some("call_marker".into()),
+            tool_name: Some(TOOL.into()),
+            arguments_delta: arguments.clone(),
+        },
+    ));
+    until(&shared, "the draft, reasoning and prepared call", |s| {
+        s.cache
+            .composing_preview(&thread, &run)
+            .is_some_and(|preview| {
+                preview.text.as_deref() == Some(PREVIEW)
+                    && preview
+                        .reasoning
+                        .as_ref()
+                        .is_some_and(|r| r.text == THINKING)
+                    && matches!(&preview.tools[..], [tool] if tool.name == TOOL
+                    && tool.call_id.as_deref() == Some("call_marker")
+                    && tool.received_bytes.get() == arguments.len() as u64
+                    && tool.arguments_tail == arguments)
+            })
     })
     .await;
     assert_eq!(
@@ -363,7 +395,8 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     release.0.release();
     turn_completed(&mut core.turns).await;
     until(&shared, "the finished turn in the history", |s| {
-        s.cache.composing_text(&thread, &run).is_none()
+        // No entry at all: not the text, the reasoning nor the call is left over.
+        s.cache.composing_preview(&thread, &run).is_none()
             && s.cache.history.get(thread.as_str()).is_some_and(|rows| {
                 rows.iter().any(|message| {
                     message.run == run && message.role == MessageRole::Assistant
@@ -448,7 +481,13 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     else {
         panic!("expected committed history");
     };
-    assert!(!serde_json::to_string(&history).unwrap().contains(PREVIEW));
+    let history_json = serde_json::to_string(&history).unwrap();
+    for marker in [PREVIEW, THINKING, TOOL, ARGUMENT_MARKER] {
+        assert!(
+            !history_json.contains(marker),
+            "{marker} is not committed history"
+        );
+    }
     assert_eq!(
         history
             .items
@@ -470,6 +509,14 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
     };
     assert!(contains("hello"), "the committed answer is in the database");
     assert!(!contains(PREVIEW), "the draft must not be persisted");
+    assert!(
+        !contains(TOOL),
+        "a call being prepared must not be persisted"
+    );
+    assert!(
+        !contains(ARGUMENT_MARKER),
+        "the arguments of a call being prepared must not be persisted"
+    );
 
     let requests: Vec<_> = core
         .mock
@@ -478,12 +525,12 @@ async fn a_conversation_typed_in_the_default_window_keeps_the_model_prefix() {
         .filter(|r| r.path.contains("completions"))
         .collect();
     assert_eq!(requests.len(), 4, "one provider request per turn");
-    assert!(
-        requests
+    assert!(requests.iter().skip(1).all(|r| {
+        let body = r.body.to_string();
+        [PREVIEW, THINKING, TOOL, ARGUMENT_MARKER]
             .iter()
-            .skip(1)
-            .all(|r| !r.body.to_string().contains(PREVIEW))
-    );
+            .all(|marker| !body.contains(marker))
+    }));
     for pair in requests.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, &pair[0].body, &pair[1].body).unwrap();
         // Each request is longer than the one before: the check above is about a prefix,

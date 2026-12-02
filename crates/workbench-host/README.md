@@ -31,9 +31,14 @@ user task prompts/followups and tool output; message parts assemble in order).
 Raw deltas are not published. The projection separately publishes coalesced
 `ComposingChanged` previews of the response being written, unmodified: they are
 held only in memory (the replay buffer), never enter committed history, a
-snapshot, storage or a checkpoint, and are cleared by the committed message.
-Each preview shows the most recent part of the response, up to the inline
-message limit.
+snapshot, storage or a checkpoint. One preview per run replaces everything shown
+at once: the reply text and the reasoning (each the most recent part, up to the
+inline message limit; the reasoning says when its beginning is gone) and up to 4
+tool calls still receiving arguments (name, bytes received, the last 2 KiB).
+Each part is taken over by its own successor: the committed reply or reasoning,
+the executing card or the committed row of the call with the same call id. The
+rule is on `ConversationEvent::ComposingChanged`, and the host applies it to what
+it believes is shown under the lock that publishes the event.
 Other read models are compared with their last published DTOs. Host bus **and**
 approval notification lag invalidate the epoch and terminate all old streams;
 there is no silent lag recovery. Deletion (a thread, run, question, approval or

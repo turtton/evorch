@@ -402,7 +402,7 @@ fn a_reply_being_composed_stays_in_the_held_view_and_is_not_carried_into_the_new
     screen.shared.lock().unwrap().cache.composing.replace(
         ThreadId::new("thr-1").unwrap(),
         RunId::new("run-1").unwrap(),
-        Some("half a reply".into()),
+        Some(reply_preview("half a reply")),
     );
     screen.settle();
     assert!(shows(&screen, "Composing…"));
@@ -442,7 +442,7 @@ fn a_reply_being_composed_alone_holds_the_transcript_during_refresh() {
     screen.shared.lock().unwrap().cache.composing.replace(
         ThreadId::new("thr-1").unwrap(),
         RunId::new("run-1").unwrap(),
-        Some("half a reply".into()),
+        Some(reply_preview("half a reply")),
     );
     screen.settle();
     assert!(shows(&screen, "Composing…"));

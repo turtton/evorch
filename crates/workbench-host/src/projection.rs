@@ -827,10 +827,16 @@ impl Projection {
         if result.as_ref().is_ok_and(|rewritten| !*rewritten) {
             for message in messages {
                 if state.models.threads.contains_key(message.thread.as_str()) {
-                    if message.role == MessageRole::Assistant {
-                        state
-                            .composing
-                            .committed(message.run.as_str(), (self.activity_now)());
+                    // The same lock publishes the row and drops its part of the preview, so a
+                    // later flush cannot send what the row has just taken over.
+                    let (run, now) = (message.run.as_str(), (self.activity_now)());
+                    match (message.role, &message.tool) {
+                        (MessageRole::Assistant, _) => state.composing.retire_text(run, now),
+                        (MessageRole::Reasoning, _) => state.composing.retire_reasoning(run, now),
+                        (MessageRole::Tool, Some(tool)) => {
+                            state.composing.retire_tool(run, &tool.call_id)
+                        }
+                        _ => {}
                     }
                     state.publish(
                         UiEvent::Conversation(ConversationEvent::MessageCommitted { message }),

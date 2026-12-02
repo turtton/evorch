@@ -94,6 +94,10 @@ wire_u64!(
     MessageCount
 );
 wire_u64!(
+    /// Bytes of a tool call's arguments received so far, counted before any display cut.
+    ReceivedBytes
+);
+wire_u64!(
     /// Milliseconds since the Unix epoch. Display only; never used for ordering.
     UnixMillis
 );
