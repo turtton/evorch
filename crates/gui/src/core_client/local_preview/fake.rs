@@ -25,8 +25,10 @@ pub(in crate::core_client) enum Served {
         input: Input,
     },
     Close,
+    /// The card snapshot was sent to the helper; it is answered by [`LocalPreview::answer_snapshot`].
     Snapshot {
         tab: TabId,
+        html: Vec<u8>,
     },
 }
 
@@ -41,11 +43,19 @@ impl LocalPreview {
     /// The next thing the worker would do, done as a helper that accepts everything. An action
     /// stays in flight until [`Self::answer`].
     pub(in crate::core_client) fn serve_next(&self) -> Option<Served> {
+        self.serve_next_holding(false)
+    }
+
+    /// [`Self::serve_next`], but an Open is not answered when `hold_open`: its tab stays opening
+    /// until [`Self::open_ready`].
+    pub(in crate::core_client) fn serve_next_holding(&self, hold_open: bool) -> Option<Served> {
         let next = self.shared.state.lock().unwrap().next();
         let (tab, work) = next?;
         Some(match work {
             Work::Open(open) => {
-                commit_update(&self.shared, tab, Update::Opened(open.viewport));
+                if !hold_open {
+                    commit_update(&self.shared, tab, Update::Opened(open.viewport));
+                }
                 Served::Open {
                     tab,
                     html: open.html,
@@ -66,8 +76,21 @@ impl LocalPreview {
             }
             Work::Action(action) => Served::Action { tab, action },
             Work::Input(input) => Served::Input { input },
-            Work::SnapshotCapture => Served::Snapshot { tab },
+            Work::Snapshot(open) => {
+                if let Some(slot) = self.shared.state.lock().unwrap().tabs.get_mut(&tab) {
+                    slot.opened = true;
+                }
+                Served::Snapshot {
+                    tab,
+                    html: open.html,
+                }
+            }
         })
+    }
+
+    /// The helper answers an Open that was held.
+    pub(in crate::core_client) fn open_ready(&self, tab: TabId, viewport: Viewport) {
+        commit_update(&self.shared, tab, Update::Opened(viewport));
     }
 
     pub(in crate::core_client) fn answer(&self, tab: TabId, result: Result<ActionResult, Error>) {
@@ -79,7 +102,7 @@ impl LocalPreview {
         self.shared.state.lock().unwrap().helper_lost = true;
     }
 
-    /// The helper answers the Capture of a card snapshot (its tab is closed in the same step).
+    /// The helper answers a card snapshot (its tab is closed in the same step).
     pub(in crate::core_client) fn answer_snapshot(
         &self,
         tab: TabId,
@@ -145,5 +168,65 @@ mod tests {
             Some(Served::Streaming { enabled: false, .. })
         ));
         assert!(matches!(local.serve_next(), Some(Served::Close)));
+    }
+
+    fn snapshot_scope() -> (LocalPreview, Scope) {
+        let scope = Scope {
+            connection: 1,
+            selection: 1,
+        };
+        let local = LocalPreview::detached();
+        local.set_scope(Some(scope));
+        (local, scope)
+    }
+
+    // Given: a card snapshot the worker has not sent yet
+    // When: the window accepts a pane Open (before its page is read)
+    // Then: the snapshot is not sent and ends as set aside, and no snapshot starts while the Open
+    //       is on its way; one can start again once it is over
+    #[test]
+    fn an_accepted_open_stops_an_unsent_snapshot_and_keeps_others_from_starting() {
+        let (local, scope) = snapshot_scope();
+        let snapshot = local.open_snapshot(scope, b"<p>card</p>".to_vec()).unwrap();
+        local.set_foreground(scope, true);
+        assert!(matches!(
+            snapshot.status(),
+            Status::Ended(Error::Superseded)
+        ));
+        assert!(matches!(local.serve_next(), Some(Served::Close)));
+        assert!(local.serve_next().is_none(), "the snapshot was not sent");
+        assert!(matches!(
+            local.open_snapshot(scope, b"<p>card</p>".to_vec()),
+            Err(Error::Busy)
+        ));
+        assert_eq!(local.snapshot_room(scope), SnapshotRoom::Wait);
+        local.set_foreground(scope, false);
+        assert_eq!(local.snapshot_room(scope), SnapshotRoom::Free);
+        assert!(local.open_snapshot(scope, b"<p>card</p>".to_vec()).is_ok());
+    }
+
+    // Given: a card snapshot that was sent and has not been answered
+    // When: the window accepts a pane Open, and the snapshot is answered afterwards
+    // Then: it is closed at once, without the answer, and the late picture is discarded
+    #[test]
+    fn an_accepted_open_closes_a_sent_snapshot_and_its_late_picture_is_discarded() {
+        let (local, scope) = snapshot_scope();
+        let snapshot = local.open_snapshot(scope, b"<p>card</p>".to_vec()).unwrap();
+        let id = match local.serve_next() {
+            Some(Served::Snapshot { tab, .. }) => tab,
+            _ => panic!("the snapshot is sent first"),
+        };
+        local.set_foreground(scope, true);
+        assert!(matches!(
+            snapshot.status(),
+            Status::Ended(Error::Superseded)
+        ));
+        assert!(matches!(local.serve_next(), Some(Served::Close)));
+        local.answer_snapshot(id, Ok(b"\x89PNG late".to_vec()));
+        assert!(snapshot.take_result().is_none());
+        assert!(matches!(
+            snapshot.status(),
+            Status::Ended(Error::Superseded)
+        ));
     }
 }
