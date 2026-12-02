@@ -144,6 +144,26 @@ impl TargetSelection {
         })
     }
 
+    /// Selects `location` below `root` without resolving `root` again.
+    ///
+    /// For a root the caller already holds as canonical (a benchmark's recorded
+    /// workspace, a store directory it just resolved): the region is that very
+    /// path, so a link that replaced it since cannot move the selection
+    /// elsewhere; opening then refuses the link. `None` when `location` is not
+    /// an absolute path below `root` as written.
+    pub fn select_within(root: &Path, access: PathAccess, location: &Path) -> Option<Self> {
+        if !location.is_absolute() || !root.is_absolute() {
+            return None;
+        }
+        let relative = location.strip_prefix(root).ok()?.to_owned();
+        Some(Self {
+            root: root.to_owned(),
+            relative,
+            access: Some(access),
+            identity: None,
+        })
+    }
+
     /// The access the chosen region grants; `None` outside every region.
     pub fn access(&self) -> Option<PathAccess> {
         self.access
@@ -183,6 +203,34 @@ impl TargetSelection {
             self.check_identity(&fd)?;
         }
         classify(fd, Some((&parent, &name)))
+    }
+
+    /// Opens the selected directory as a pass-through descriptor: it can be the
+    /// parent of `openat`, `mkdirat` and `unlinkat` calls but is not listed, so
+    /// no read permission on it is needed on Linux (`O_PATH`).
+    ///
+    /// # Errors
+    /// As for [`Self::open`]; a target that is not a directory fails.
+    pub fn open_pass_through(&self) -> io::Result<OwnedFd> {
+        self.open_pass_through_observed(&mut |_| {})
+    }
+
+    /// [`Self::open_pass_through`] with the observer of [`Self::open_observed`].
+    pub fn open_pass_through_observed(&self, before: &mut dyn FnMut(&Path)) -> io::Result<OwnedFd> {
+        let (parent, name, mut seen) = self.walk_to_parent(before)?;
+        let Some((parent, name)) = parent.zip(name) else {
+            before(Path::new("/"));
+            return rustix::fs::open("/", TRAVERSE, Mode::empty())
+                .map_err(|error| refusal(error, Path::new("/")));
+        };
+        seen.push(&name);
+        before(&seen);
+        let fd = rustix::fs::openat(&parent, &name, TRAVERSE, Mode::empty())
+            .map_err(|error| refusal(error, &seen))?;
+        if self.relative.as_os_str().is_empty() {
+            self.check_identity(&fd)?;
+        }
+        Ok(fd)
     }
 
     /// Opens the directory that holds the selected entry and returns it with
@@ -347,8 +395,10 @@ pub fn open_child_file(parent: &impl AsFd, name: &OsStr) -> io::Result<File> {
         .map_err(|error| refusal(error, Path::new(name)))
 }
 
-/// Opens the directory `name` below `parent`, creating it first when it is
-/// absent. A link is never followed, and a name that is not a directory fails.
+/// Opens the directory `name` below `parent` as a pass-through descriptor,
+/// creating it first when it is absent. A link is never followed, and a name
+/// that is not a directory fails. The descriptor is not for listing, so a
+/// directory without read permission is still usable on Linux.
 ///
 /// # Errors
 /// The I/O error of the creation or open.
@@ -357,7 +407,8 @@ pub fn open_or_create_child_directory(parent: &impl AsFd, name: &OsStr) -> io::R
         Ok(()) | Err(Errno::EXIST) => {}
         Err(error) => return Err(io::Error::from(error)),
     }
-    open_child_directory(parent, name)
+    rustix::fs::openat(parent, name, TRAVERSE, Mode::empty())
+        .map_err(|error| refusal(error, Path::new(name)))
 }
 
 /// Creates the new file `name` below `parent`, failing when the name exists,

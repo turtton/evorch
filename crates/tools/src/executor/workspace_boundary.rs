@@ -5,7 +5,9 @@ use sandbox::pinned::TargetSelection;
 use sandbox::{BoundaryRegion, PathAccess, SandboxBoundary};
 
 use super::ToolExecutor;
-use crate::file_scope::{AuthorizedFileTargets, FileScope, open_selected};
+use crate::file_scope::{
+    AuthorizedFileTargets, FileScope, open_pass_through_selected, open_selected,
+};
 use crate::tools::file_access::{JUSTIFICATION, SANDBOX_ACCESS};
 use crate::tools::shell_escalation::FileAccessRequest;
 use crate::{Permissions, ToolError, ToolExecutionContext, ToolResult};
@@ -185,21 +187,23 @@ impl ToolExecutor {
                     "benchmark file tools cannot leave the recorded workspace".into(),
                 ));
             }
-            let regions = [BoundaryRegion {
-                path: root,
-                access: PathAccess::ReadWrite,
-                identity: None,
-            }];
             let targets = self.file_boundary_targets(name, args).map_err(deny)?;
+            // The inputs were checked against the recorded root. From here on the
+            // root stays that very path: it is not resolved a second time, so a
+            // link put in its place now cannot choose another workspace.
+            crate::file_scope::before_selection();
             let mut bound = Vec::new();
             for (path, _, entry, location) in
                 resolve_targets(targets).map_err(|path| deny(unresolvable_denial(&path)))?
             {
-                let selection = TargetSelection::select(&regions, &location)
-                    .filter(|selection| selection.access().is_some())
-                    .ok_or_else(|| {
-                        deny("benchmark tool access must stay inside the recorded workspace".into())
-                    })?;
+                let selection =
+                    TargetSelection::select_within(&root, PathAccess::ReadWrite, &location)
+                        .ok_or_else(|| {
+                            deny(
+                                "benchmark tool access must stay inside the recorded workspace"
+                                    .into(),
+                            )
+                        })?;
                 bound.push((path, entry, selection));
             }
             return Ok(FileScope::Bounded(AuthorizedFileTargets::new(bound)));
@@ -497,36 +501,25 @@ fn publish_artifact(shared: &Path, source: &Path, root: &Path) -> Result<PathBuf
     };
 
     const DIRECTORY: &str = ".benchmark-tool-output";
-    let shared_region = [BoundaryRegion {
-        path: shared.to_owned(),
-        access: PathAccess::ReadOnly,
-        identity: None,
-    }];
-    let workspace = [BoundaryRegion {
-        path: root.to_owned(),
-        access: PathAccess::ReadWrite,
-        identity: None,
-    }];
-    let select = |regions: &[BoundaryRegion], location: &Path| {
-        TargetSelection::select(regions, location).ok_or_else(|| ToolError::InvalidArgs {
-            detail: "output artifact location is not absolute".into(),
-        })
+    // Both roots are already canonical here (the store was just resolved, the
+    // workspace was recorded), and neither is resolved again.
+    let not_below = || ToolError::InvalidArgs {
+        detail: "output artifact location is not below its root".into(),
     };
-    let input = open_selected(&select(&shared_region, source)?).map_err(io_error)?;
+    let from = TargetSelection::select_within(shared, PathAccess::ReadOnly, source)
+        .ok_or_else(not_below)?;
+    let input = open_selected(&from).map_err(io_error)?;
     if input.kind() != TargetKind::File {
         return Err(ToolError::InvalidArgs {
             detail: "output artifact is not a regular file".into(),
         });
     }
     let mut input = input.into_file();
-    let workspace = open_selected(&select(&workspace, root)?).map_err(io_error)?;
-    if workspace.kind() != TargetKind::Directory {
-        return Err(ToolError::InvalidArgs {
-            detail: "trial workspace is not a directory".into(),
-        });
-    }
-    let directory = open_or_create_child_directory(&workspace.into_fd(), OsStr::new(DIRECTORY))
-        .map_err(io_error)?;
+    let into =
+        TargetSelection::select_within(root, PathAccess::ReadWrite, root).ok_or_else(not_below)?;
+    let workspace = open_pass_through_selected(&into).map_err(io_error)?;
+    let directory =
+        open_or_create_child_directory(&workspace, OsStr::new(DIRECTORY)).map_err(io_error)?;
     let name = format!("{}.log", uuid::Uuid::new_v4());
     let permissions = input.metadata().map_err(io_error)?.permissions();
     let mut output =

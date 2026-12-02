@@ -366,3 +366,98 @@ fn creation_below_a_parent_refuses_existing_names_and_links() {
     remove_child_file(&made, OsStr::new("log")).unwrap();
     assert!(!layout.workspace.join("made/log").exists());
 }
+
+// Given: a root the caller recorded as canonical and selects below it
+// When: the root is replaced by a link to another directory before the selection
+// Then: the recorded root is not resolved again, so nothing below the link is
+// selected, and a selection made before the replacement still refuses the link
+#[test]
+fn a_recorded_root_is_not_resolved_again_when_a_link_replaces_it() {
+    let layout = layout();
+    let recorded = layout.workspace.clone();
+    let file = recorded.join("dir/file.txt");
+    let selected_before = TargetSelection::select_within(&recorded, PathAccess::ReadWrite, &file)
+        .expect("below the recorded root");
+    std::fs::rename(&recorded, recorded.with_extension("moved")).unwrap();
+    symlink(&layout.outside, &recorded).unwrap();
+
+    assert!(
+        TargetSelection::select_within(
+            &recorded,
+            PathAccess::ReadWrite,
+            &layout.outside.join("dir/file.txt")
+        )
+        .is_none()
+    );
+    let selected_after = TargetSelection::select_within(&recorded, PathAccess::ReadWrite, &file)
+        .expect("below the recorded root as written");
+
+    for selection in [selected_before, selected_after] {
+        assert_eq!(selection.location(), file);
+        assert_refused(selection.open());
+    }
+    let resolving = [region(&recorded, PathAccess::ReadWrite)];
+    assert_eq!(
+        select(&resolving, &layout.outside.join("dir/file.txt")).location(),
+        layout.outside.join("dir/file.txt"),
+        "the resolving selection is the one that would follow the link"
+    );
+}
+
+#[test]
+fn select_within_refuses_locations_that_are_not_below_the_root() {
+    let layout = layout();
+    let root = layout.workspace.clone();
+
+    for location in [
+        layout.outside.join("dir/file.txt"),
+        PathBuf::from("relative"),
+        root.parent().unwrap().to_owned(),
+    ] {
+        assert!(
+            TargetSelection::select_within(&root, PathAccess::ReadWrite, &location).is_none(),
+            "{}",
+            location.display()
+        );
+    }
+    assert!(
+        TargetSelection::select_within(Path::new("relative"), PathAccess::ReadWrite, &root)
+            .is_none()
+    );
+}
+
+// Given: an output directory with write and search permission but none to read
+// When: it is opened as a pass-through parent and a file is created in it
+// Then: that works, although listing it (and so a read-mode open) is not allowed
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_pass_through_directory_needs_no_read_permission() {
+    let layout = layout();
+    let directory = layout.workspace.join("dir");
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let selection =
+        TargetSelection::select_within(&layout.workspace, PathAccess::ReadWrite, &directory)
+            .unwrap();
+    let workspace =
+        TargetSelection::select_within(&layout.workspace, PathAccess::ReadWrite, &layout.workspace)
+            .unwrap()
+            .open_pass_through()
+            .unwrap();
+
+    let by_selection = selection.open_pass_through();
+    let by_name = open_or_create_child_directory(&workspace, OsStr::new("dir"));
+    let created = by_name.as_ref().ok().map(|parent| {
+        create_child_file(
+            parent,
+            OsStr::new("made.log"),
+            &std::fs::Permissions::from_mode(0o600),
+        )
+    });
+    let listed = open_child_directory(&workspace, OsStr::new("dir"));
+
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(by_selection.is_ok(), "{by_selection:?}");
+    assert!(created.is_some_and(|created| created.is_ok()));
+    assert!(layout.workspace.join("dir/made.log").exists());
+    assert!(listed.is_err(), "a read-mode open needs read permission");
+}

@@ -11,7 +11,7 @@ use event_bus::EventBus;
 use sandbox::{DirectSandbox, SandboxBoundary};
 use serde_json::json;
 
-use crate::file_scope::before_open;
+use crate::file_scope::{before_open, before_selection_hook};
 use crate::tool::{Permissions, Tool};
 use crate::{ToolError, ToolExecutionContext, ToolExecutor, ToolResult};
 
@@ -353,4 +353,60 @@ async fn an_artifact_is_copied_into_the_workspace_and_referenced() {
 
 fn failed(result: &Result<ToolResult, ToolError>) -> bool {
     result.as_ref().is_err() || result.as_ref().is_ok_and(|result| result.is_error)
+}
+
+// Given: a benchmark call whose inputs passed the check against the recorded workspace
+// When: the workspace path is replaced by a link to another directory before its targets are selected
+// Then: the recorded path is not resolved again, so the other directory is never selected or read
+#[tokio::test]
+async fn a_benchmark_workspace_replaced_before_selection_is_not_read_from_elsewhere() {
+    for (tool, args) in [
+        ("read", json!({"path": "dir/file.txt"})),
+        ("code_symbols", json!({"path": "dir/lib.rs"})),
+        ("read", json!({"path": "dir/shot.png"})),
+    ] {
+        let fixture = fixture();
+        let executor = benchmark_executor(&fixture.project);
+        let mut swap = swap_for_link(fixture.project.clone(), fixture.outside.clone());
+        let project = fixture.project.clone();
+        let guard = before_selection_hook(move || swap(&project));
+        let mut args = args;
+        let relative = args["path"].as_str().unwrap().to_owned();
+        args["path"] = fixture
+            .project
+            .join(relative)
+            .to_string_lossy()
+            .into_owned()
+            .into();
+
+        let result = call(&executor, tool, args).await;
+
+        drop(guard);
+        assert_refused(&result);
+        assert!(result.map_or(true, |result| result.images.is_empty()));
+    }
+}
+
+// Given: an output directory of the trial that exists with write and search permission only
+// When: an artifact is copied into it
+// Then: the copy is made; no read (listing) permission is asked of the directory
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_artifact_is_copied_into_a_search_only_output_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = fixture();
+    let executor = benchmark_executor(&fixture.project);
+    let output = fixture.project.join(".benchmark-tool-output");
+    std::fs::create_dir(&output).unwrap();
+    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+    let result = call(&executor, "fixture-output", json!({})).await;
+
+    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = result.unwrap().detail.unwrap()["output_artifact"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(Path::new(&path).starts_with(&output));
+    assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 400);
 }

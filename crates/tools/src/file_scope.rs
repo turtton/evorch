@@ -83,7 +83,7 @@ impl FileScope {
 }
 
 /// Opens an approved target. Tests may change the filesystem between the
-/// approval and the open of one component through [`with_before_open`].
+/// approval and the open of one component through the `before_open` test hook.
 pub(crate) fn open_selected(selection: &TargetSelection) -> std::io::Result<OpenedTarget> {
     #[cfg(test)]
     {
@@ -95,8 +95,31 @@ pub(crate) fn open_selected(selection: &TargetSelection) -> std::io::Result<Open
     }
 }
 
+/// Opens an approved directory as a pass-through descriptor, with the same
+/// test observer as [`open_selected`].
+pub(crate) fn open_pass_through_selected(
+    selection: &TargetSelection,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    #[cfg(test)]
+    {
+        selection.open_pass_through_observed(&mut |reached| hook::fire(reached))
+    }
+    #[cfg(not(test))]
+    {
+        selection.open_pass_through()
+    }
+}
+
+/// Marks the point after a benchmark call's inputs were checked and before its
+/// targets are selected. It does nothing, except that a test can change the
+/// filesystem here.
+pub(crate) fn before_selection() {
+    #[cfg(test)]
+    hook::fire_selection();
+}
+
 #[cfg(test)]
-pub(crate) use hook::before_open;
+pub(crate) use hook::{before_open, before_selection_hook};
 
 #[cfg(test)]
 mod hook {
@@ -104,9 +127,11 @@ mod hook {
     use std::path::Path;
 
     type Hook = Box<dyn FnMut(&Path)>;
+    type Once = Box<dyn FnOnce()>;
 
     thread_local! {
         static BEFORE_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_SELECTION: RefCell<Option<Once>> = const { RefCell::new(None) };
     }
 
     pub(super) fn fire(reached: &Path) {
@@ -118,6 +143,12 @@ mod hook {
         }
     }
 
+    pub(super) fn fire_selection() {
+        if let Some(hook) = BEFORE_SELECTION.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
     /// Calls `hook` with the path of each component just before an open made on
     /// this thread opens it, until the guard drops. The tool's open has to run
     /// on this thread, which a current-thread test runtime guarantees.
@@ -126,11 +157,18 @@ mod hook {
         Guard
     }
 
+    /// Runs `hook` once, at the next [`super::before_selection`] on this thread.
+    pub(crate) fn before_selection_hook(hook: impl FnOnce() + 'static) -> Guard {
+        BEFORE_SELECTION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Guard
+    }
+
     pub(crate) struct Guard;
 
     impl Drop for Guard {
         fn drop(&mut self) {
             BEFORE_OPEN.with(|slot| slot.borrow_mut().take());
+            BEFORE_SELECTION.with(|slot| slot.borrow_mut().take());
         }
     }
 }
