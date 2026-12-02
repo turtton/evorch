@@ -939,3 +939,193 @@ async fn browser_uploads_take_only_files_the_run_sandbox_may_read() {
         ]
     );
 }
+
+const SOURCE: &str = "pub fn find_me() {}\n";
+
+async fn symbols(
+    executor: &ToolExecutor,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, ToolError> {
+    let result = executor
+        .execute(&context(), "code_symbols", "c", args)
+        .await?;
+    Ok(serde_json::from_str(&result.content).unwrap())
+}
+
+fn found(result: &serde_json::Value) -> Vec<String> {
+    result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn code_symbols_searches_every_boundary_region_and_denies_the_rest() {
+    // Given: Rust files in each region of the boundary and one outside it.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    for (dir, file) in [
+        (&layout.project, "src/lib.rs"),
+        (&layout.scratch, "lib.rs"),
+        (&layout.cargo, "registry/src/index/dep-1.0.0/lib.rs"),
+        (&layout.readonly, "lib.rs"),
+        (&layout.outside, "lib.rs"),
+    ] {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, SOURCE).unwrap();
+    }
+
+    // When / Then: a workspace-relative path and the allowed regions are searched.
+    let relative = symbols(&executor, json!({"path": "src", "name": "find_me"}))
+        .await
+        .unwrap();
+    assert_eq!(found(&relative), ["lib.rs"]);
+    for path in [
+        layout.scratch.clone(),
+        layout.cargo.join("registry/src"),
+        layout.readonly.join("lib.rs"),
+    ] {
+        let result = symbols(&executor, json!({"path": path, "name": "find_me"}))
+            .await
+            .unwrap();
+        assert_eq!(result["items"].as_array().unwrap().len(), 1, "{path:?}");
+    }
+
+    // Then: outside the boundary it is denied like read, with both remedies and no symbols.
+    for path in [layout.outside.clone(), layout.outside.join("lib.rs")] {
+        let reason = denial(
+            executor
+                .execute(
+                    &context(),
+                    "code_symbols",
+                    "c",
+                    json!({"path": path, "name": "find_me"}),
+                )
+                .await,
+        );
+        assert!(reason.contains("outside the sandbox boundary"), "{reason}");
+        assert!(
+            reason.contains("sandbox_access: \"unsandboxed\""),
+            "{reason}"
+        );
+        assert!(!reason.contains("find_me"), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn code_symbols_outside_the_boundary_needs_a_reviewed_call() {
+    // Given: a Rust file outside the boundary and an approving gate.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    std::fs::write(layout.outside.join("lib.rs"), SOURCE).unwrap();
+    let gate = with_gate(&executor, true);
+    let args = |justification: &str| {
+        json!({
+            "path": layout.outside, "name": "find_me",
+            "sandbox_access": "unsandboxed", "justification": justification,
+        })
+    };
+
+    // When: the justification is empty, then given.
+    let empty = denial(
+        executor
+            .execute(&context(), "code_symbols", "c", args(" "))
+            .await,
+    );
+    let approved = symbols(&executor, args("the user asked for it"))
+        .await
+        .unwrap();
+
+    // Then: only the justified call was reviewed, with the directory as its target.
+    assert!(empty.contains("justification is required"), "{empty}");
+    assert_eq!(found(&approved), ["lib.rs"]);
+    let requests = gate.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].tool, "code_symbols");
+    assert_eq!(requests[0].paths, std::slice::from_ref(&layout.outside));
+    assert!(!requests[0].write);
+}
+
+#[tokio::test]
+async fn code_symbols_does_not_follow_links_out_of_the_boundary() {
+    // Given: links in the project to an outside Rust file and directory.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    std::fs::write(layout.outside.join("secret.rs"), "fn outside_symbol() {}\n").unwrap();
+    std::fs::write(layout.project.join("own.rs"), "fn outside_symbol() {}\n").unwrap();
+    std::os::unix::fs::symlink(
+        layout.outside.join("secret.rs"),
+        layout.project.join("link.rs"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&layout.outside, layout.project.join("linked-dir")).unwrap();
+
+    // When: searching the project, and naming a path through a link.
+    let searched = symbols(
+        &executor,
+        json!({"path": layout.project, "name": "outside_symbol"}),
+    )
+    .await
+    .unwrap();
+    let through_link = denial(
+        executor
+            .execute(
+                &context(),
+                "code_symbols",
+                "c",
+                json!({"path": layout.project.join("linked-dir"), "name": "outside_symbol"}),
+            )
+            .await,
+    );
+
+    // Then: only the project's own file is found, and the link target is outside.
+    assert_eq!(found(&searched), ["own.rs"]);
+    assert_eq!(searched["scanned_files"], 1);
+    assert!(
+        through_link.contains("outside the sandbox boundary"),
+        "{through_link}"
+    );
+}
+
+#[tokio::test]
+async fn code_symbols_never_leaves_the_benchmark_workspace_and_rejects_an_empty_path() {
+    // Given: a benchmark executor with an approving gate.
+    let layout = layout();
+    let (executor, _) = executor(&layout);
+    std::fs::write(layout.project.join("lib.rs"), SOURCE).unwrap();
+    executor
+        .set_workspace_boundary(layout.project.clone())
+        .unwrap();
+    let gate = with_gate(&executor, true);
+
+    // When: it asks for unsandboxed access, and passes an empty path.
+    let reason = denial(
+        executor
+            .execute(
+                &context(),
+                "code_symbols",
+                "c",
+                json!({"path": layout.project, "name": "find_me", "sandbox_access":"unsandboxed", "justification":"x"}),
+            )
+            .await,
+    );
+    let empty = executor
+        .execute(
+            &context(),
+            "code_symbols",
+            "c",
+            json!({"path": "", "name": "find_me"}),
+        )
+        .await;
+
+    // Then: the first is refused without review and the empty path is not the workspace root.
+    assert!(reason.contains("benchmark"), "{reason}");
+    assert!(gate.requests.lock().unwrap().is_empty());
+    assert!(
+        matches!(empty, Err(ToolError::InvalidArgs { .. })),
+        "{empty:?}"
+    );
+}

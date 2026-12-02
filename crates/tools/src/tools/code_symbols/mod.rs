@@ -1,0 +1,407 @@
+//! `code_symbols`: a read-only declaration index for Rust sources.
+//!
+//! One `.rs` file is outlined, or a file or directory is searched for
+//! declarations by exact name. Results carry positions for `read`, never source
+//! text. The result is compact JSON with fixed key order, bounded by fixed
+//! limits that are reported rather than applied silently: the same tree always
+//! yields the same bytes.
+
+mod scan;
+mod syntax;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::error::ToolError;
+use crate::result::ToolResult;
+use crate::tool::{Permissions, Tool, ToolExecutionMode};
+use syntax::Declaration;
+
+const DESCRIPTION: &str = "Rust only: outline one .rs file, or find declarations by exact name in a file or directory. Returns file paths and 1-based line ranges of declarations, not source; use read for source and grep for occurrences. It does not resolve references or calls or rank related files. An empty items list means no match only when complete is true; syntax_error_files counts parsed files with syntax errors, where declarations in the broken parts can be missing.";
+const PATH_DESCRIPTION: &str = "A .rs file to outline or search, or a directory to search recursively (entries starting with a dot, target/ and symlinks are skipped). Each result has a file path. For a directory, join this input path with the result path for read; for a single file, pass this input path directly to read.";
+const NAME_DESCRIPTION: &str = "Declaration name to find: an exact, case-sensitive match (a leading r# is ignored on both sides), not a pattern or a qualified path. Omit it to outline a single .rs file; a directory needs it. Only declarations at file level and inside inline mod, trait and impl blocks are listed, not those inside function bodies or macros.";
+
+/// The fixed bounds of one call. Tests inject smaller values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Items returned.
+    pub items: usize,
+    /// Bytes of the whole result.
+    pub bytes: usize,
+    /// Bytes of one source file.
+    pub file_bytes: u64,
+    /// Bytes of all source files parsed in one call.
+    pub scan_bytes: u64,
+    /// Directory entries listed in one call.
+    pub entries: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            items: 100,
+            bytes: 8 * 1024,
+            file_bytes: 1024 * 1024,
+            scan_bytes: 64 * 1024 * 1024,
+            entries: 16_384,
+        }
+    }
+}
+
+/// A limit that omitted, skipped or cut off something. The derived order is the
+/// order of `limits_hit` in the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LimitHit {
+    Items,
+    Bytes,
+    FileBytes,
+    ScanBytes,
+    Entries,
+}
+
+impl LimitHit {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Items => "items",
+            Self::Bytes => "bytes",
+            Self::FileBytes => "file_bytes",
+            Self::ScanBytes => "scan_bytes",
+            Self::Entries => "entries",
+        }
+    }
+}
+
+/// Outlines Rust files and finds Rust declarations by name.
+#[derive(Debug, Clone, Default)]
+pub struct CodeSymbols {
+    limits: Limits,
+}
+
+#[cfg(test)]
+impl CodeSymbols {
+    fn with_limits(limits: Limits) -> Self {
+        Self { limits }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for CodeSymbols {
+    fn name(&self) -> &'static str {
+        "code_symbols"
+    }
+
+    fn description(&self) -> &str {
+        DESCRIPTION
+    }
+
+    fn schema(&self) -> Value {
+        super::file_access::with_access_arguments(json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "minLength": 1, "description": PATH_DESCRIPTION },
+                "name": { "type": "string", "minLength": 1, "description": NAME_DESCRIPTION }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }))
+    }
+
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Shared
+    }
+
+    async fn execute(&self, args: Value) -> Result<ToolResult, ToolError> {
+        let request = Request::from_args(&args)?;
+        let limits = self.limits;
+        let report = tokio::task::spawn_blocking(move || search(&request, &limits))
+            .await
+            .map_err(|error| ToolError::Io {
+                detail: format!("code_symbols task failed: {error}"),
+            })??;
+        Ok(ToolResult::success(report.render()).with_structured_content(true))
+    }
+}
+
+struct Request {
+    path: PathBuf,
+    name: Option<String>,
+}
+
+impl Request {
+    fn from_args(args: &Value) -> Result<Self, ToolError> {
+        let invalid = |detail: &str| ToolError::InvalidArgs {
+            detail: detail.to_owned(),
+        };
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("path must be a string"))?;
+        if path.is_empty() {
+            return Err(invalid("path must not be empty"));
+        }
+        let name = match args.get("name") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| invalid("name must be a string"))?;
+                if name.is_empty() {
+                    return Err(invalid("name must not be empty"));
+                }
+                Some(name.to_owned())
+            }
+        };
+        Ok(Self {
+            path: PathBuf::from(path),
+            name,
+        })
+    }
+}
+
+struct Item {
+    path: String,
+    declaration: Declaration,
+}
+
+impl Item {
+    fn to_json(&self) -> Value {
+        let declaration = &self.declaration;
+        json!({
+            "path": self.path,
+            "kind": declaration.kind,
+            "name": declaration.name,
+            "start": declaration.start,
+            "end": declaration.end,
+            "parent_line": declaration.parent_line,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    items: Vec<Item>,
+    hits: BTreeSet<LimitHit>,
+    scanned_files: usize,
+    skipped_files: usize,
+    syntax_error_files: usize,
+}
+
+impl Report {
+    /// Complete means that nothing was left out by a limit or a skipped file.
+    /// Files the parser recovered from do not count against it.
+    fn complete(&self) -> bool {
+        self.hits.is_empty() && self.skipped_files == 0
+    }
+
+    /// Keys are listed in sorted order, which is also the order a redacted or
+    /// escaped result is serialized in, so the bytes do not depend on that.
+    fn render(&self) -> String {
+        let mut document = json!({
+            "complete": self.complete(),
+            "items": self.items.iter().map(Item::to_json).collect::<Vec<_>>(),
+            "limits_hit": self.hits.iter().map(|hit| hit.id()).collect::<Vec<_>>(),
+            "scanned_files": self.scanned_files,
+            "skipped_files": self.skipped_files,
+            "syntax_error_files": self.syntax_error_files,
+        });
+        crate::sanitize::escape_structured_body_markers(&mut document);
+        document.to_string()
+    }
+
+    /// Adds the next matching item unless a limit stops it, and says whether
+    /// the scan may go on. The first item that does not fit is left out whole.
+    fn accept(&mut self, item: Item, limits: &Limits) -> bool {
+        let count_reached = self.items.len() >= limits.items;
+        self.items.push(item);
+        let too_large = self.render().len() > limits.bytes;
+        if !count_reached && !too_large {
+            return true;
+        }
+        self.items.pop();
+        if count_reached {
+            self.hits.insert(LimitHit::Items);
+        }
+        if too_large {
+            self.hits.insert(LimitHit::Bytes);
+        }
+        false
+    }
+
+    /// The limit notes and counts that came after the last item was accepted
+    /// can still push the result over its byte limit; drop whole items until it fits.
+    fn fit(&mut self, limits: &Limits) {
+        while self.render().len() > limits.bytes && self.items.pop().is_some() {
+            self.hits.insert(LimitHit::Bytes);
+        }
+    }
+}
+
+fn search(request: &Request, limits: &Limits) -> Result<Report, ToolError> {
+    let metadata =
+        std::fs::metadata(&request.path).map_err(|error| path_error(&request.path, &error))?;
+    let query = request.name.as_deref().map(syntax::bare);
+    let mut report = Report::default();
+    if metadata.is_dir() {
+        if query.is_none() {
+            return Err(ToolError::InvalidArgs {
+                detail: "name is required to search a directory; to outline a file, pass the .rs file as path".into(),
+            });
+        }
+        let root = scan::open_root_directory(&request.path)
+            .map_err(|error| path_error(&request.path, &error))?;
+        match scan::list_rust_files(&root, limits.entries).map_err(io_error)? {
+            scan::Listing::TooManyEntries => {
+                report.hits.insert(LimitHit::Entries);
+            }
+            scan::Listing::Files(files) => scan_files(
+                &mut report,
+                files,
+                |relative| scan::open_listed_file(&root, relative),
+                query,
+                limits,
+                false,
+            )?,
+        }
+    } else if metadata.is_file() {
+        if request.path.extension() != Some("rs".as_ref()) {
+            return Err(ToolError::InvalidArgs {
+                detail: "path must be a .rs file or a directory".into(),
+            });
+        }
+        let shown = request
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        scan_files(
+            &mut report,
+            vec![shown],
+            |_| scan::open_named_file(&request.path),
+            query,
+            limits,
+            true,
+        )?;
+    } else {
+        return Err(ToolError::NotAFile {
+            path: shown_path(&request.path),
+        });
+    }
+    report.fit(limits);
+    Ok(report)
+}
+
+/// Parses `candidates` in order and collects the matching declarations.
+///
+/// `explicit` marks a file the caller named: failing to read it is an error,
+/// whereas a listed file that cannot be read is skipped and counted.
+fn scan_files(
+    report: &mut Report,
+    candidates: Vec<String>,
+    open: impl Fn(&str) -> std::io::Result<File>,
+    query: Option<&str>,
+    limits: &Limits,
+    explicit: bool,
+) -> Result<(), ToolError> {
+    let mut parser = syntax::new_parser()?;
+    let mut parsed_bytes = 0u64;
+    for relative in candidates {
+        let read = open(&relative).and_then(|file| {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+            Ok((file, metadata.len()))
+        });
+        let (mut file, size) = match read {
+            Ok(opened) => opened,
+            Err(error) if explicit => return Err(io_error(error)),
+            Err(_) => {
+                report.skipped_files += 1;
+                continue;
+            }
+        };
+        if size > limits.file_bytes {
+            report.skipped_files += 1;
+            report.hits.insert(LimitHit::FileBytes);
+            continue;
+        }
+        if parsed_bytes.saturating_add(size) > limits.scan_bytes {
+            report.hits.insert(LimitHit::ScanBytes);
+            break;
+        }
+        let mut bytes = Vec::new();
+        let read = (&mut file)
+            .take(limits.file_bytes.saturating_add(1))
+            .read_to_end(&mut bytes);
+        if let Err(error) = read {
+            if explicit {
+                return Err(io_error(error));
+            }
+            report.skipped_files += 1;
+            continue;
+        }
+        if bytes.len() as u64 > limits.file_bytes {
+            report.skipped_files += 1;
+            report.hits.insert(LimitHit::FileBytes);
+            continue;
+        }
+        parsed_bytes += bytes.len() as u64;
+        let Ok(text) = String::from_utf8(bytes) else {
+            if explicit {
+                return Err(ToolError::Io {
+                    detail: "the file is not valid UTF-8".into(),
+                });
+            }
+            report.skipped_files += 1;
+            continue;
+        };
+        report.scanned_files += 1;
+        let analysis = syntax::analyze(&mut parser, &text);
+        if analysis.has_error {
+            report.syntax_error_files += 1;
+        }
+        for declaration in analysis.declarations {
+            if query.is_some_and(|query| declaration.bare_name() != Some(query)) {
+                continue;
+            }
+            let item = Item {
+                path: relative.clone(),
+                declaration,
+            };
+            if !report.accept(item, limits) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shown_path(path: &Path) -> String {
+    path.to_string_lossy().chars().take(512).collect()
+}
+
+fn path_error(path: &Path, error: &std::io::Error) -> ToolError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        ToolError::PathNotFound {
+            path: shown_path(path),
+        }
+    } else {
+        io_error(std::io::Error::new(error.kind(), error.to_string()))
+    }
+}
+
+fn io_error(error: std::io::Error) -> ToolError {
+    ToolError::Io {
+        detail: error.to_string(),
+    }
+}

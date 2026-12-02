@@ -177,6 +177,7 @@ impl Role {
                     "answer_subagent_question",
                     "read",
                     "grep",
+                    "code_symbols",
                     "git_diff",
                     "compact",
                     "finish",
@@ -184,7 +185,9 @@ impl Role {
                 ],
                 true,
             ),
-            Role::Explorer => RoleCapabilities::new(["read", "grep", "run_js"], false),
+            Role::Explorer => {
+                RoleCapabilities::new(["read", "grep", "code_symbols", "run_js"], false)
+            }
             Role::Worker => RoleCapabilities::new(
                 [
                     "read",
@@ -192,6 +195,7 @@ impl Role {
                     "write",
                     "apply_patch",
                     "grep",
+                    "code_symbols",
                     "shell",
                     "skill_load",
                     "git_diff",
@@ -202,19 +206,35 @@ impl Role {
                 ],
                 false,
             ),
-            Role::Reviewer => {
-                RoleCapabilities::new(["read", "grep", "shell", "git_diff", "run_js"], false)
-            }
+            Role::Reviewer => RoleCapabilities::new(
+                [
+                    "read",
+                    "grep",
+                    "code_symbols",
+                    "shell",
+                    "git_diff",
+                    "run_js",
+                ],
+                false,
+            ),
             Role::WebResearcher => RoleCapabilities::new(
-                ["read", "grep", "web_search", "web_fetch", "run_js"]
-                    .into_iter()
-                    .chain(BROWSER_TOOLS),
+                [
+                    "read",
+                    "grep",
+                    "code_symbols",
+                    "web_search",
+                    "web_fetch",
+                    "run_js",
+                ]
+                .into_iter()
+                .chain(BROWSER_TOOLS),
                 false,
             ),
             Role::Planner => RoleCapabilities::new(
                 [
                     "read",
                     "grep",
+                    "code_symbols",
                     "git_diff",
                     "skill_load",
                     "web_fetch",
@@ -222,11 +242,17 @@ impl Role {
                 ],
                 false,
             ),
-            Role::Advisor => RoleCapabilities::new(["read", "grep", "git_diff", "run_js"], false),
+            Role::Advisor => RoleCapabilities::new(
+                ["read", "grep", "code_symbols", "git_diff", "run_js"],
+                false,
+            ),
             Role::MultimodalLooker => RoleCapabilities::new(["read"], false),
-            Role::Evaluator => {
-                RoleCapabilities::new(["read", "grep"].into_iter().chain(EVALUATOR_TOOLS), false)
-            }
+            Role::Evaluator => RoleCapabilities::new(
+                ["read", "grep", "code_symbols"]
+                    .into_iter()
+                    .chain(EVALUATOR_TOOLS),
+                false,
+            ),
         };
         capabilities.allowed_tools.extend(
             [

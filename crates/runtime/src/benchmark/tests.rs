@@ -482,7 +482,12 @@ async fn local_replay_preserves_input_and_settings_before_real_tool_writes() {
     let file_tools = checkpoint
         .tools
         .iter()
-        .filter(|tool| matches!(tool.name.as_str(), "read" | "grep" | "write" | "edit"))
+        .filter(|tool| {
+            matches!(
+                tool.name.as_str(),
+                "read" | "grep" | "code_symbols" | "write" | "edit"
+            )
+        })
         .collect::<Vec<_>>();
     assert!(!file_tools.is_empty(), "{:?}", checkpoint.tools);
     for tool in file_tools {

@@ -1,7 +1,7 @@
 //! Metadata only: no executor, browser, network, process, file or lease is opened.
 //! [`standard_tools`] lists the standard tools only; the host/runtime tools are not in this
 //! module, and the optional browser, web and LSP tools are in [`optional_tools`].
-use crate::{ApplyPatch, Edit, GitDiff, Grep, Read, RunJs, Shell, Tool, Write};
+use crate::{ApplyPatch, CodeSymbols, Edit, GitDiff, Grep, Read, RunJs, Shell, Tool, Write};
 use std::sync::Arc;
 
 struct MetadataOnly;
@@ -17,12 +17,13 @@ impl sandbox::Sandbox for MetadataOnly {
 /// metadata is read without registering tools or configuring any sandbox.
 pub fn standard_tools() -> Vec<crate::executor::ToolSpec> {
     let sandbox = Arc::new(MetadataOnly);
-    let tools: [Arc<dyn Tool>; 8] = [
+    let tools: [Arc<dyn Tool>; 9] = [
         Arc::new(Read),
         Arc::new(Edit::default()),
         Arc::new(Write::default()),
         Arc::new(ApplyPatch::new()),
         Arc::new(Grep::default()),
+        Arc::new(CodeSymbols::default()),
         Arc::new(Shell::new(sandbox.clone())),
         Arc::new(GitDiff::new(sandbox)),
         Arc::new(RunJs::new()),

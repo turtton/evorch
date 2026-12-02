@@ -55,6 +55,8 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "rt", "time"] }
 tracing = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Normal-exit cleanup for process-wide unit-test shell handle state.

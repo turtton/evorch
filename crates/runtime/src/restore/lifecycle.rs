@@ -409,7 +409,7 @@ impl ShutdownDispatchJoin {
                     }
                     ShutdownOperation::FileOperation => matches!(
                         name.as_str(),
-                        "read" | "write" | "edit" | "grep" | "apply_patch"
+                        "read" | "write" | "edit" | "grep" | "code_symbols" | "apply_patch"
                     ),
                     ShutdownOperation::ExecutorBody => true,
                     ShutdownOperation::EvalStart => name == "eval_start",
