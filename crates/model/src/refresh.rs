@@ -63,9 +63,11 @@ impl ModelCatalog {
     /// 3. 取得に失敗すれば、TTL を無視したキャッシュ
     ///    ([`CatalogCache::load_ignoring_ttl`]) へフォールバックします。
     ///    項目があればマージし、供給源 `cache-stale` として、詳細に取得
-    ///    エラーを含めて履歴に記録します。
+    ///    エラーの固定分類 ([`ModelError::kind`]) を含めて履歴に記録します。
     /// 4. キャッシュもなければ既存カタログを維持し、供給源
-    ///    `unavailable` として、詳細に取得エラーを含めて履歴に記録します。
+    ///    `unavailable` として、詳細に取得エラーの固定分類を含めて履歴に記録します。
+    ///    履歴にはエラーの `Display`・`Debug` 由来の自由文 (URL・レスポンス・
+    ///    モデル ID を含み得る) を保存しません。
     ///
     /// 履歴の記録は `handle.record_catalog_update` (型付き writer API) のみを
     /// 使い、このクレートは SQL を直接扱いません。`model_count` にはマージ
@@ -101,13 +103,15 @@ impl ModelCatalog {
                 if let Some(stale_entries) = cache.load_ignoring_ttl() {
                     self.merge_models_dev(stale_entries);
                     let detail = format!(
-                        "外部カタログの取得に失敗したため期限切れのキャッシュを利用しました: {fetch_error}"
+                        "外部カタログの取得に失敗したため期限切れのキャッシュを利用しました: {}",
+                        fetch_error.kind().as_str()
                     );
                     return self.record_refresh(handle, RefreshSource::CacheStale, detail);
                 }
                 // 4. キャッシュもなければ、既存カタログを維持する。
                 let detail = format!(
-                    "外部カタログの取得とキャッシュのいずれも利用できません: {fetch_error}"
+                    "外部カタログの取得とキャッシュのいずれも利用できません: {}",
+                    fetch_error.kind().as_str()
                 );
                 return self.record_refresh(handle, RefreshSource::Unavailable, detail);
             }

@@ -15,7 +15,9 @@ pub mod types;
 pub use cache::CatalogCache;
 pub use capabilities::{CapabilitySupport, ModelCapabilities};
 pub use catalog::{Capability, ModelCatalog};
-pub use error::ModelError;
+pub use error::{
+    CatalogFetchCause, CatalogParseCause, CatalogShapeProblem, ModelError, ModelErrorKind,
+};
 pub use fetch::{CatalogFetcher, ReqwestModelsDevFetcher};
 pub use refresh::{RefreshOutcome, RefreshSource};
 pub use types::{
