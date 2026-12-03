@@ -459,16 +459,7 @@ pub(crate) fn persist_prepared_context_gated(
     gate: Arc<dyn storage::thread_index::SnapshotCommitGate>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     let end = safe_context_end(&context.messages);
-    write_snapshot_gated(
-        state,
-        context,
-        "Checkpoint",
-        end,
-        &[],
-        None,
-        None,
-        Some(gate),
-    )
+    write_snapshot_gated(state, context, "Checkpoint", end, &[], None, Some(gate))
 }
 
 /// Record uncertain tool effects before dispatch. A failed write must prevent dispatch.
@@ -578,11 +569,11 @@ pub(crate) fn persist_lane_delivery(
         "Checkpoint",
         context.messages.len(),
         &[],
-        Some((
+        Some(Adoption::Outbox((
             &crate::lane_delivery::outbox::DeliveryClaim::Lane(claim.clone()),
             now,
             None,
-        )),
+        ))),
     )
 }
 
@@ -598,11 +589,11 @@ pub(crate) fn persist_pr_delivery(
         "Checkpoint",
         context.messages.len(),
         &[],
-        Some((
+        Some(Adoption::Outbox((
             &crate::lane_delivery::outbox::DeliveryClaim::PullRequest(claim.clone()),
             now,
             None,
-        )),
+        ))),
     )
 }
 
@@ -618,8 +609,7 @@ pub(crate) fn persist_discord_delivery(
         "Checkpoint",
         context.messages.len(),
         &[],
-        None,
-        Some((claim, now)),
+        Some(Adoption::Discord(claim, now)),
         None,
     )
 }
@@ -637,11 +627,11 @@ pub(crate) fn persist_reminder_delivery(
         "Checkpoint",
         context.messages.len(),
         &[],
-        Some((
+        Some(Adoption::Outbox((
             &crate::lane_delivery::outbox::DeliveryClaim::Reminder(claim.clone()),
             now,
             Some(archive),
-        )),
+        ))),
     )
 }
 
@@ -653,6 +643,19 @@ fn write_snapshot(
     write_snapshot_with_context(state, &state.context, terminal_phase, end, &[], None)
 }
 
+/// What a snapshot commits together with its receipts: an outbox source's claim (lane, pull
+/// request, reminder) or a batch of Discord notices.
+enum Adoption<'a> {
+    Outbox(
+        (
+            &'a crate::lane_delivery::outbox::DeliveryClaim,
+            i64,
+            Option<storage::reminders::ReminderArchiveFence>,
+        ),
+    ),
+    Discord(&'a storage::discord_notice::DiscordNoticeClaim, i64),
+}
+
 /// Every snapshot delivers the tracked host inputs it holds for the first time;
 /// `settled` adds the final receipt changes of a terminal snapshot.
 fn write_snapshot_with_context(
@@ -661,22 +664,9 @@ fn write_snapshot_with_context(
     terminal_phase: &str,
     end: usize,
     settled: &[storage::HostInputTransition],
-    lane: Option<(
-        &crate::lane_delivery::outbox::DeliveryClaim,
-        i64,
-        Option<storage::reminders::ReminderArchiveFence>,
-    )>,
+    adoption: Option<Adoption<'_>>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
-    write_snapshot_gated(
-        state,
-        context,
-        terminal_phase,
-        end,
-        settled,
-        lane,
-        None,
-        None,
-    )
+    write_snapshot_gated(state, context, terminal_phase, end, settled, adoption, None)
 }
 
 /// [`write_snapshot_with_context`] whose writer asks `gate` right before the last durable
@@ -687,12 +677,7 @@ fn write_snapshot_gated(
     terminal_phase: &str,
     end: usize,
     settled: &[storage::HostInputTransition],
-    lane: Option<(
-        &crate::lane_delivery::outbox::DeliveryClaim,
-        i64,
-        Option<storage::reminders::ReminderArchiveFence>,
-    )>,
-    discord: Option<(&storage::discord_notice::DiscordNoticeClaim, i64)>,
+    adoption: Option<Adoption<'_>>,
     gate: Option<Arc<dyn storage::thread_index::SnapshotCommitGate>>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     context
@@ -911,13 +896,13 @@ fn write_snapshot_gated(
         .ok_or(SnapshotError::RevisionUnknown)?;
     let write = context.provenance.write(record, expected)?;
     let _commit = runtime.shared.quiesce.begin_snapshot_commit();
-    let (saved, applied) = if let Some((claim, now)) = discord {
+    let (saved, applied) = if let Some(Adoption::Discord(claim, now)) = adoption {
         let saved = store
             .handle
             .adopt_discord_notices(claim.clone(), write, now)?
             .ok_or(SnapshotError::RevisionUnknown)?;
         (saved, Vec::new())
-    } else if let Some((claim, now, archive)) = lane {
+    } else if let Some(Adoption::Outbox((claim, now, archive))) = adoption {
         use crate::lane_delivery::outbox::DeliveryClaim;
         let saved = match claim {
             DeliveryClaim::Lane(claim) => {

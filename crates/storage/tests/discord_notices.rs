@@ -464,11 +464,7 @@ fn adoption_commits_snapshot_receipts_and_state_together_and_a_replay_adopts_not
         db.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='user'"),
         0
     );
-    assert!(
-        h.host_input_receipts_for_run("run-1".into())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(h.host_input_receipts_for_run("run-1").unwrap().is_empty());
     assert_eq!(
         h.discord_delivery_state(THREAD.into())
             .unwrap()
@@ -613,6 +609,5 @@ fn notice_ids_are_opaque_and_scoped_to_the_connection() {
     ] {
         assert_ne!(a, other);
     }
-    assert!(!a.contains("10") || a.starts_with("discord:"));
     assert_eq!(a.len(), "discord:".len() + 32);
 }

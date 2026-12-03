@@ -64,6 +64,13 @@ impl StorageHandle {
         self.lane_job(false, move |c| repo::delivery_state(c, &thread))
     }
 
+    pub fn adopted_discord_notice_ids(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>, StorageError> {
+        self.lane_job(false, move |c| repo::adopted_ids(c, &ids))
+    }
+
     pub fn pending_discord_destinations(&self, after: String) -> Result<Vec<String>, StorageError> {
         self.lane_job(false, move |c| repo::pending_destinations(c, &after))
     }

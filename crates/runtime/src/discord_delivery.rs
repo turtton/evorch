@@ -460,7 +460,20 @@ impl crate::agent_loop::LoopState {
             .discord_notice(&candidate.messages, index, &ids);
         let previous = self.turn.clone();
         self.begin_internal_input();
-        if crate::restore::persist_discord_delivery(self, &candidate, claim, now).is_err() {
+        let committed = match crate::restore::persist_discord_delivery(self, &candidate, claim, now)
+        {
+            Ok(_) => true,
+            // The commit may have succeeded and only its acknowledgement failed. The notices
+            // are then adopted in storage and must be in the conversation too, or they
+            // would be lost for good.
+            Err(_) => runtime.delivery_store().is_ok_and(|store| {
+                store
+                    .handle
+                    .adopted_discord_notice_ids(ids.clone())
+                    .is_ok_and(|adopted| adopted.len() == ids.len())
+            }),
+        };
+        if !committed {
             self.turn = previous;
             // A refused or failed commit adopts nothing: the notices stay pending and are
             // judged again at the next delivery.
