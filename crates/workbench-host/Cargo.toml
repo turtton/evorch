@@ -38,6 +38,8 @@ catalog = { path = "../catalog" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
+# The Discord adapter's HTTP client (already a workspace dependency of providers).
+reqwest = { workspace = true }
 secret-guard = { path = "../secret-guard" }
 issue-report = { path = "../issue-report" }
 sha2 = { workspace = true }
