@@ -102,6 +102,25 @@ impl Config {
         dedup(problems)
     }
 
+    /// Review routes that are also in the Worker chain, in the top-level scope and every
+    /// role profile, as `(scope prefix, overlap)`. These are warnings, never errors: the
+    /// configuration is used as written.
+    pub fn review_route_overlap_warnings(&self) -> Vec<(String, super::ReviewRouteOverlap)> {
+        std::iter::once((String::new(), &self.agents))
+            .chain(
+                self.role_profiles
+                    .iter()
+                    .map(|(name, profile)| (format!("role_profiles.{name}."), &profile.agents)),
+            )
+            .flat_map(|(prefix, agents)| {
+                agents
+                    .review_route_overlaps()
+                    .into_iter()
+                    .map(move |overlap| (prefix.clone(), overlap))
+            })
+            .collect()
+    }
+
     /// Provider defaults, route homogeneity and chain kind/provider constraints across
     /// all role profiles, independently of unresolved route references during editing.
     pub fn model_kind_problems(&self) -> Vec<crate::ConfigError> {
@@ -250,18 +269,6 @@ pub fn chain_kind_problems(
             .into_iter()
             .map(move |address| (address, route.clone(), true))
     });
-    for category in std::iter::once(None)
-        .chain(crate::agent_categories::public_worker_categories().map(|c| Some(c.id.as_str())))
-    {
-        if let Err(crate::ConfigError::InvalidField { path, message }) =
-            agents.review_chain_overlap(category)
-        {
-            problems.push(crate::ConfigError::InvalidField {
-                path: format!("{prefix}{path}"),
-                message,
-            });
-        }
-    }
     for (address, route, implicit) in explicit.chain(implicit) {
         let Some(candidates) = routing.routes.get(&route) else {
             continue;

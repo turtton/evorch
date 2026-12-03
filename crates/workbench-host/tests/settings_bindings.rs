@@ -1210,7 +1210,7 @@ async fn a_tiny_temperature_round_trips_through_save_view_and_resend() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn settings_save_and_rename_worker_review_models_without_allowing_overlap() {
+async fn settings_save_and_rename_worker_review_models_accepting_overlap() {
     let mut f = Fixture::new(TWO_ROUTES);
     f.refresh("refresh-review-chains").await;
     let mut worker = role(&f.binding_view(None).unwrap(), "worker").clone();
@@ -1225,6 +1225,13 @@ async fn settings_save_and_rename_worker_review_models_without_allowing_overlap(
         .categories
         .iter_mut()
         .find(|c| c.category == "wide")
+        .unwrap()
+        .binding
+        .review_models = chain(&["slow"]).models;
+    worker
+        .categories
+        .iter_mut()
+        .find(|c| c.category == "quick")
         .unwrap()
         .binding
         .review_models = chain(&["slow"]).models;
@@ -1243,13 +1250,6 @@ async fn settings_save_and_rename_worker_review_models_without_allowing_overlap(
     let before = f.state();
     let (state, message) = f
         .delete_route("delete-used-review", "default", "spare")
-        .await;
-    assert_eq!(state, invalid(), "{message}");
-    assert!(message.contains("review_models"), "{message}");
-    assert_eq!(f.state(), before);
-    worker.binding.review_models = chain(&["slow"]).models;
-    let (state, message) = f
-        .save_role("save-overlap", "worker", worker.binding, worker.categories)
         .await;
     assert_eq!(state, invalid(), "{message}");
     assert!(message.contains("review_models"), "{message}");
@@ -1274,4 +1274,20 @@ async fn settings_save_and_rename_worker_review_models_without_allowing_overlap(
     );
     assert_eq!(saved.models[0].preset.as_deref(), Some("role-worker"));
     assert_eq!(saved.family_presets["gpt"], "family-gpt");
+
+    worker.binding.review_models = chain(&["slow"]).models;
+    let (state, message) = f
+        .save_role(
+            "save-overlap",
+            "worker",
+            worker.binding.clone(),
+            worker.categories.clone(),
+        )
+        .await;
+    assert_eq!(state, OperationState::Ready, "{message}");
+    let view = f.binding_view(None).unwrap();
+    let saved = role(&view, "worker");
+    assert_eq!(saved.binding.models[0].route, "slow");
+    assert_eq!(saved.binding.review_models[0].route, "slow");
+    assert_eq!(saved, &worker);
 }

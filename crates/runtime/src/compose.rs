@@ -1964,22 +1964,26 @@ impl AgentModel for RoutedModel {
     fn review_models(
         &self,
         category: Option<&str>,
-    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
+    ) -> Result<crate::ReviewCandidates, RuntimeError> {
         let (models, address) = self.agents.worker.review_chain(category);
         if models.is_empty() {
             return Err(model_error(format!(
                 "no final-review candidates; configure agents.{address}"
             )));
         }
-        self.agents
-            .review_chain_overlap(category)
+        let overlap = self
+            .agents
+            .review_route_overlap(category)
             .map_err(model_error)?;
         let chain = self
             .tool_router
             .chain(&address, models)
             .map_err(model_error)?;
         self.ensure_chat_chain(&chain)?;
-        Ok(models.to_vec())
+        Ok(crate::ReviewCandidates {
+            models: models.to_vec(),
+            overlap,
+        })
     }
 
     fn selected_model_for_run(&self, run_id: &str, role: Role, category: Option<&str>) -> String {

@@ -2321,3 +2321,73 @@ fn the_same_model_in_two_rows_with_other_speeds_is_saved_and_shown_again() {
         "the save is confirmed"
     );
 }
+
+fn worker_review_view(models: &[&str], review: &[&str]) -> BindingSettingsView {
+    let mut view = bindings_view('a');
+    let worker = view
+        .roles
+        .iter_mut()
+        .find(|role| role.role == "worker")
+        .expect("the worker role");
+    worker.binding = view_role("worker", models).binding;
+    worker.binding.review_models = view_role("worker", review).binding.models;
+    view
+}
+
+// Given: a Worker whose final-review chain shares the route `fast` with its model chain
+// When: the Worker is picked, edited and saved
+// Then: the screen warns about the shared route without blocking anything, and the save sends
+//       both chains exactly as they are
+#[test]
+fn a_review_route_shared_with_the_worker_chain_warns_without_blocking_the_save() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(
+        &mut screen,
+        "Agent roles",
+        worker_review_view(&["fast"], &["fast"]),
+    );
+    pick_role(&mut screen, "Worker");
+    screen.get_by_label_contains("is also in this Worker's model chain");
+    assert!(
+        screen
+            .query_all_by_label_contains("Review route shared")
+            .count()
+            >= 1,
+        "the shared route is flagged"
+    );
+
+    edit_selected_role(&mut screen);
+    assert!(!disabled(&screen, "Save role"));
+    click(&mut screen, "Save role");
+    let SettingsCommand::SaveRoleBinding(sent) = typed_save(&mut screen) else {
+        panic!("a role save was expected");
+    };
+    assert_eq!(sent.role, "worker");
+    assert_eq!(sent.binding.models[0].route, "fast");
+    assert_eq!(sent.binding.review_models[0].route, "fast");
+}
+
+// Given: a Worker whose final-review chain names another route than its model chain
+// When: the Worker is picked
+// Then: no shared-route warning is shown
+#[test]
+fn a_distinct_review_route_shows_no_warning() {
+    let mut screen = loaded_with(DOCUMENT, None);
+    open_with(
+        &mut screen,
+        "Agent roles",
+        worker_review_view(&["fast"], &["slow"]),
+    );
+    pick_role(&mut screen, "Worker");
+    assert!(
+        screen
+            .query_by_label_contains("is also in this Worker's model chain")
+            .is_none()
+    );
+    assert_eq!(
+        screen
+            .query_all_by_label_contains("Review route shared")
+            .count(),
+        0
+    );
+}

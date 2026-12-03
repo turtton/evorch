@@ -284,3 +284,147 @@ async fn unavailable_candidates(configured: bool) {
         assert!(wires[3].to_string().contains("no final-review candidates"));
     }
 }
+
+fn overlap_diagnostics(events: &[Event]) -> Vec<&event_bus::DiagnosticEvent> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Diagnostic(diagnostic)
+                if diagnostic.code == event_bus::event::diagnostic_codes::REVIEW_ROUTE_OVERLAP =>
+            {
+                Some(diagnostic)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs Orchestrator -> wide Worker -> final Reviewer where the Worker's `wide` chain is
+/// [`worker`, `reviewer`], the `wide` review chain is `candidates`, and the `opposing`
+/// route (when a candidate names it) is served by a mock of its own that answers the review.
+/// Returns the events, the main mock's wires and the opposing mock's wires.
+async fn run_final_review(
+    candidates: Vec<ChainEntryConfig>,
+) -> (Vec<Event>, Vec<Value>, Vec<Value>) {
+    let opposing = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![ScriptedResponse::text_stream(
+            "verdict",
+            OPPOSING_MODEL,
+            ["Reviewed by the opposing route"],
+        )],
+        vec![OPPOSING_MODEL.into()],
+    );
+    let uses_opposing = candidates.iter().any(|entry| entry.route == "opposing");
+    let mut script = vec![worker(), text_response("Implementation complete"), review()];
+    if !uses_opposing {
+        script.push(text_response("Reviewed by the shared route"));
+    }
+    script.push(text_response("Recorded results"));
+    let mut h = harness_with_wire(
+        Wire::ChatCompletions,
+        script,
+        1_000_000,
+        Arc::new(BulkRead),
+        vec![],
+        None,
+        0.9,
+        |cfg| {
+            opposing_route(cfg, &opposing);
+            let wide = cfg
+                .agents
+                .worker
+                .categories
+                .entry("wide".into())
+                .or_default();
+            wide.models = vec![
+                ChainEntryConfig::route("worker"),
+                ChainEntryConfig::route("reviewer"),
+            ];
+            review_models(cfg, candidates);
+        },
+    );
+    let parent = h.runtime.delegate_background(
+        Role::Orchestrator,
+        "Implement, then review".into(),
+        RunConfig::default(),
+    );
+    let events = through_phase(&mut h.receiver, parent, AgentRunPhase::Done).await;
+    assert_eq!(h.mock.remaining_scripts(), 0);
+    let opposing_wires = opposing
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.body)
+        .collect();
+    (events, chat_requests(&h), opposing_wires)
+}
+
+// Given: a wide Worker chain [worker, reviewer] and a final-review chain that is only [reviewer]
+// When: the Worker finishes and the final Reviewer is delegated with review_of
+// Then: the review runs on the configured route and effort instead of being refused, the caller
+//       gets exactly one Warning naming the route, and the parent's wire stays append-only
+#[tokio::test]
+async fn a_review_route_shared_with_the_worker_chain_still_runs_and_warns_once() {
+    let (events, wires, opposing) =
+        run_final_review(vec![ChainEntryConfig::with_effort("reviewer", "medium")]).await;
+
+    assert!(opposing.is_empty());
+    assert_eq!(wires.len(), 5);
+    assert_eq!(wires[3]["model"], MODEL);
+    assert_eq!(wires[3]["reasoning_effort"], "medium");
+    assert!(wires[3].to_string().contains("Review the implementation"));
+    let warnings = overlap_diagnostics(&events);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].severity, event_bus::DiagnosticSeverity::Warning);
+    assert_eq!(warnings[0].run_id.as_deref(), Some("run-1"));
+    assert!(warnings[0].detail.contains("`reviewer`"));
+    assert!(warnings[0].detail.contains("wide"));
+    assert!(
+        warnings[0]
+            .detail
+            .contains("agents.worker.categories.wide.review_models")
+    );
+    assert!(
+        !wires
+            .iter()
+            .any(|wire| wire.to_string().contains("ReviewRouteOverlap"))
+    );
+    assert_append_only(CacheProtocol::OpenAi, &wires[0], &wires[2]).unwrap();
+    assert_append_only(CacheProtocol::OpenAi, &wires[2], &wires[4]).unwrap();
+}
+
+// Given: a final-review chain [opposing, reviewer] where only the second route is also in the
+//        Worker chain
+// When: the final Reviewer is delegated
+// Then: the candidates keep their order, so the first one receives the review at its own
+//       effort, and the overlap is still reported once
+#[tokio::test]
+async fn a_partly_shared_review_chain_keeps_its_order() {
+    let (events, wires, opposing) = run_final_review(vec![
+        ChainEntryConfig::with_effort("opposing", "low"),
+        ChainEntryConfig::with_effort("reviewer", "medium"),
+    ])
+    .await;
+
+    assert_eq!(wires.len(), 4);
+    assert_eq!(opposing.len(), 1);
+    assert_eq!(opposing[0]["model"], OPPOSING_MODEL);
+    assert_eq!(opposing[0]["reasoning_effort"], "low");
+    let warnings = overlap_diagnostics(&events);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].detail.contains("`reviewer`"));
+    assert_append_only(CacheProtocol::OpenAi, &wires[0], &wires[2]).unwrap();
+}
+
+// Given: a final-review chain [opposing] that shares no route with the Worker chain
+// When: the final Reviewer is delegated
+// Then: no overlap diagnostic is emitted
+#[tokio::test]
+async fn a_distinct_review_route_emits_no_overlap_diagnostic() {
+    let (events, wires, opposing) =
+        run_final_review(vec![ChainEntryConfig::with_effort("opposing", "low")]).await;
+
+    assert_eq!(wires.len(), 4);
+    assert_eq!(opposing.len(), 1);
+    assert!(overlap_diagnostics(&events).is_empty());
+}
