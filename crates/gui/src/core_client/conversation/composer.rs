@@ -1,5 +1,5 @@
 //! The composer at the bottom of the conversation, laid out and keyed as the embedded
-//! workbench's: slash command and `@` file completions above the role and team
+//! workbench's: slash command and `@` file completions above the role and model
 //! selectors, the attached files as chips, and the input with the attach "+" on its
 //! left and Stop, Queue and Send on its right.
 use egui::Ui;
@@ -244,11 +244,8 @@ pub(super) fn composer(
                 // the current root is not known) and waits for a new conversation.
                 let role = activity.role(pane.composer_role);
                 let can_switch_role = !activity.started;
-                // The core refuses a goal in a branch before its first message, so the team
-                // objective is not offered there and the message goes as a chat.
-                let team_allowed = !super::super::branches::is_unsent(io.cache, thread);
                 if let Some(choice) =
-                    selectors(ui, pane, (role, can_switch_role, team_allowed), picker, |ui| {
+                    selectors(ui, pane, (role, can_switch_role), picker, |ui| {
                         escalation_shield(ui, &io.escalation, io.connected, effects);
                     })
                 {
@@ -459,12 +456,12 @@ fn completions(
     items
 }
 
-/// The role, the model and the team objective in one wrapping row, in that order;
-/// returns the model chosen in this frame.
+/// The role and model in one wrapping row, in that order; returns the model chosen
+/// in this frame.
 fn selectors(
     ui: &mut Ui,
     pane: &mut ConversationPane,
-    (role, can_switch_role, team_allowed): (ComposerRole, bool, bool),
+    (role, can_switch_role): (ComposerRole, bool),
     picker: PickerAvailability,
     shield: impl FnOnce(&mut Ui),
 ) -> Option<ModelChoice> {
@@ -498,20 +495,6 @@ fn selectors(
             role == ComposerRole::Orchestrator,
             picker,
         );
-        let mut team = pane.team && team_allowed;
-        ui.add_enabled_ui(team_allowed, |ui| {
-            ui.toggle_value(
-                &mut team,
-                icons::with_icon(icons::USERS_THREE, "Team objective"),
-            )
-            .on_hover_text(
-                "Send the message as an objective for a team. Attachments are not supported.",
-            )
-            .on_disabled_hover_text("A branch starts with a message, not a team objective");
-        });
-        if team_allowed {
-            pane.team = team;
-        }
         shield(ui);
         chosen
     })
@@ -759,8 +742,7 @@ pub(in crate::core_client) fn explain(
     start_btw(pane, thread, ask.question, None, effects);
 }
 
-/// Carries out a slash command, or sends the draft as a message (or, with Team
-/// objective on, as a team's objective).
+/// Carries out a slash command, or sends the draft as a message.
 fn submit(
     pane: &mut ConversationPane,
     io: &mut ConversationIo<'_>,
@@ -850,79 +832,48 @@ fn submit(
         .flatten()
         .filter_map(|i| i.reference.as_ref().map(|reference| reference.id.clone()))
         .collect();
-    // A branch that has not had its first message takes it as a chat whatever the toggle
-    // says (the core refuses a goal there).
-    let team = pane.team && !super::super::branches::is_unsent(io.cache, thread);
-    if team && !attachments.is_empty() {
-        effects.push(Effect::Status(
-            "A team objective cannot carry attachments".into(),
-        ));
-        return;
-    }
     let mut unlisted = false;
-    let skills = if team {
-        Vec::new()
-    } else {
-        let known = pane.skills.project.as_ref() == Some(project);
-        let state = pane.skills.state.as_ref().filter(|_| known);
-        let fetching = known && pane.skills.fetching;
-        match skills::resolve(&draft.text, state, fetching) {
-            SkillSend::Send(names) => names,
-            SkillSend::Unlisted => {
-                unlisted = true;
-                Vec::new()
-            }
-            SkillSend::Wait => {
-                effects.push(Effect::RefreshSkills(project.clone()));
-                pane.notice(thread, WAITING_FOR_SKILLS.into());
-                return;
-            }
-            SkillSend::TooMany => {
-                pane.notice(thread, TOO_MANY_SKILLS.into());
-                return;
-            }
+    let known = pane.skills.project.as_ref() == Some(project);
+    let state = pane.skills.state.as_ref().filter(|_| known);
+    let fetching = known && pane.skills.fetching;
+    let skills = match skills::resolve(&draft.text, state, fetching) {
+        SkillSend::Send(names) => names,
+        SkillSend::Unlisted => {
+            unlisted = true;
+            Vec::new()
+        }
+        SkillSend::Wait => {
+            effects.push(Effect::RefreshSkills(project.clone()));
+            pane.notice(thread, WAITING_FOR_SKILLS.into());
+            return;
+        }
+        SkillSend::TooMany => {
+            pane.notice(thread, TOO_MANY_SKILLS.into());
+            return;
         }
     };
-    let command = if team {
-        let goal = SubmitGoal {
-            project: project.clone(),
-            thread: thread.clone(),
-            objective: draft.text.clone(),
-            references: vec![],
-            constraints: vec![],
-            delegation: Some(Delegation::Team {
-                value: draft.text.clone(),
-            }),
-        };
-        if exists {
-            Command::Execution(ExecutionCommand::SubmitGoal(goal))
+    let chat = SendChat {
+        project: project.clone(),
+        thread: thread.clone(),
+        submission_id: SubmissionId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        composer_role: role,
+        text: draft.text.clone(),
+        skills,
+        attachments,
+        model_preference: if exists {
+            None
         } else {
-            Command::Conversation(ConversationCommand::CreateGoal(goal))
-        }
+            match &pane.model_choice {
+                ModelChoice::RoleDefault => None,
+                ModelChoice::Explicit(p) => Some(p.clone()),
+            }
+        },
+        fork_seed: None,
+    };
+    let command = if exists {
+        Command::Conversation(ConversationCommand::SendChat(chat))
     } else {
-        let chat = SendChat {
-            project: project.clone(),
-            thread: thread.clone(),
-            submission_id: SubmissionId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
-            composer_role: role,
-            text: draft.text.clone(),
-            skills,
-            attachments,
-            model_preference: if exists {
-                None
-            } else {
-                match &pane.model_choice {
-                    ModelChoice::RoleDefault => None,
-                    ModelChoice::Explicit(p) => Some(p.clone()),
-                }
-            },
-            fork_seed: None,
-        };
-        if exists {
-            Command::Conversation(ConversationCommand::SendChat(chat))
-        } else {
-            Command::Conversation(ConversationCommand::CreateExecution(chat))
-        }
+        Command::Conversation(ConversationCommand::CreateExecution(chat))
     };
     effects.push(Effect::send(Action::Command {
         command,
