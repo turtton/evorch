@@ -339,5 +339,19 @@ fn an_unreadable_snapshot_stales_only_its_own_ref_and_leaves_the_fence_alone() {
             Claim::Acquired
         );
         assert_eq!(count(&conn, "issue_submissions"), 1);
+        let held = fences();
+        assert_eq!(held.len(), 1, "a live fence now stands for the problem");
+        assert!(
+            !matches!(
+                w.claim_issue(claim_request(&old, EPOCH, Some(proof(&bound, &live)))),
+                Ok(Claim::Acquired)
+            ),
+            "the unreadable ref still cannot take the standing fence"
+        );
+        assert_eq!(
+            fences(),
+            held,
+            "a non-empty fence is left exactly as it was"
+        );
     }
 }

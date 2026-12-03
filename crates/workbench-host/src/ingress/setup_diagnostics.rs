@@ -434,8 +434,12 @@ impl SetupHandle {
     /// `None` unless the summary's settings reading and its selected failure
     /// are exactly as they were when the summary was issued.
     fn assess(&self, actor: &VerifiedConnection, summary: Arc<Summary>) -> Option<SetupGrant> {
+        // The file may have been saved elsewhere since the snapshot was read, so the
+        // bytes on disk now are compared too. This runs outside any ledger transaction.
         if !matches(&summary.owner, actor)
             || self.settings.setup_evidence() != *summary.evidence.settings()
+            || self.settings.saved_revision_on_disk().as_deref()
+                != summary.evidence.settings().saved_revision()
         {
             return None;
         }

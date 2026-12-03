@@ -65,6 +65,11 @@ impl Default for SettingsEvidence {
 }
 
 impl SettingsEvidence {
+    /// The saved revision this reading quoted.
+    pub(crate) fn saved_revision(&self) -> Option<&str> {
+        self.revisions.as_ref().map(|(saved, _)| saved.as_str())
+    }
+
     pub(crate) fn from_snapshot(snapshot: &SettingsSnapshot, routes: Routes) -> Self {
         let load = match snapshot.problem {
             None => Load::Loaded,

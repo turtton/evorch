@@ -387,5 +387,56 @@ async fn setup_issue_prepare_on_a_real_host_is_confirmation_only_and_follows_its
         core.spawn_ledger.child_stats().registered,
         children.registered
     );
+
+    // Another editor saves the file, leaving the reporting settings alone, and
+    // the core is not asked to re-read it. The reading the summary quoted is
+    // gone, so neither status nor confirm can carry the draft any further.
+    let digest = awaiting_digest(state_of(
+        submission(&caller, "evorch-support", "settings-only").unwrap(),
+    ));
+    std::fs::write(
+        config_dir.join("config.toml"),
+        config.replace("retention_days = 0", "retention_days = 1"),
+    )
+    .unwrap();
+    assert_eq!(
+        state_of(submission(&caller, "evorch-support", "settings-only").unwrap()),
+        Some(SubmissionState::Stale)
+    );
+    let confirm_edited = command(
+        &caller,
+        "setup-confirm-edited",
+        ImprovementCommand::ConfirmIssueSubmission(ConfirmIssueSubmission {
+            operation_id: OperationId::new("setup-confirm-edited").unwrap(),
+            project: reserved.clone(),
+            draft_ref: OperationId::new("settings-only").unwrap(),
+            expected_digest: digest,
+        }),
+    );
+    assert_eq!(stale(confirm_edited), Some(SubmissionState::Stale));
+    prepare(&caller, "after-edit", &unselected.summary_ref).unwrap();
+    wait_for(&mut events, "after-edit").await;
+    assert!(!matches!(
+        state_of(submission(&caller, "evorch-support", "after-edit").unwrap()),
+        Some(SubmissionState::AwaitingConfirmation { .. })
+    ));
+    assert_eq!(count("issue_submission_drafts"), 2);
+    assert_eq!(others(), before);
+    assert!(mock.recorded_requests().is_empty());
+    assert_eq!(
+        core.spawn_ledger.child_stats().registered,
+        children.registered,
+        "no gh was started for any of it"
+    );
     core.shutdown().await.unwrap();
+}
+
+fn awaiting_digest(
+    state: Option<workbench_protocol::namespaces::improvement::submission::SubmissionState>,
+) -> String {
+    use workbench_protocol::namespaces::improvement::submission::SubmissionState;
+    let Some(SubmissionState::AwaitingConfirmation { preview }) = state else {
+        panic!("a confirmation preview");
+    };
+    preview.digest
 }

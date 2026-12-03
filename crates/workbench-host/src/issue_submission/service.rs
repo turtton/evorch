@@ -381,6 +381,17 @@ impl IssueSubmission {
             }
             return match &view.result {
                 Some(Ok(SubmissionState::Sending)) => Ok(stored),
+                // A setup preview is only what the ledger holds and the check above
+                // just re-established; a transient result is not evidence.
+                Some(Ok(SubmissionState::AwaitingConfirmation { .. }))
+                    if scope.project == crate::setup::PROJECT =>
+                {
+                    Ok(stored.or(Some(SubmissionView {
+                        draft_ref: reference.clone(),
+                        state: None,
+                        resolution: None,
+                    })))
+                }
                 result => Ok(Some(SubmissionView {
                     draft_ref: reference.clone(),
                     state: result.clone().transpose()?,
@@ -995,7 +1006,12 @@ impl Shared {
         let deadline = tokio::time::Instant::now() + gh::SEND_SAFETY_LIMIT;
         let reference = OperationId::new(draft.draft_ref.clone()).map_err(|_| unavailable())?;
         self.announce(reference.clone());
-        let result = if !live(&actor) || stop.is_stopped() {
+        let setup_stale = if setup.is_some() {
+            !matches!(self.check(&draft, &actor, &setup).await, Ok(Some(_)))
+        } else {
+            false
+        };
+        let result = if !live(&actor) || stop.is_stopped() || setup_stale {
             Finish::NotSent(NotSentReason::Stale)
         } else if let Err(reason) = gh::auth(&*self.runner, deadline, stop.watch()).await {
             Finish::NotSent(reason)

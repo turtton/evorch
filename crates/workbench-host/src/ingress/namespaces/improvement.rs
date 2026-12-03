@@ -36,15 +36,18 @@ impl CommandHost {
 
     /// The reserved setup scope is addressed without a project root: asking for
     /// it must never create the setup workspace. An existing registration that
-    /// contradicts the reserved root is refused.
+    /// contradicts the reserved root, or a host that cannot establish it, is refused.
     fn setup_scope_available(&self) -> Result<(), WorkbenchError> {
-        if let (Some(sidebar), Some(root)) = (
+        let (Some(sidebar), Some(root)) = (
             &self.lane_sidebar_path,
             self.service.runtime().setup_workspace(),
-        ) {
-            crate::setup::check_project(sidebar, root)?;
-        }
-        Ok(())
+        ) else {
+            return Err(error(
+                ErrorCode::UnsupportedCapability,
+                "The setup assistant's identity cannot be established on this host",
+            ));
+        };
+        crate::setup::check_project(sidebar, root)
     }
 
     pub(in crate::ingress) fn improvement_command(
