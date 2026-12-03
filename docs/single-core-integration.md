@@ -788,6 +788,10 @@ implementation:
   - GUI: ⚙ →「Core」→「Restart / Stop core…」の「Restart」節で登録済み target ID を選び、「Restart core…」→「Restart now」で確認する（`--interrupt-on-timeout` は GUI では有効化しない）。
   - 待ちが終わらないとき・取消時は、`RestartDiagnostic`（stage・reason・最大 16 件の blocker 一覧）と事前拒否理由（`InvocationsRunning`、`ApprovalsPending`、`ArchivedChildWithoutAuthority`、`ChildReapUnconfirmed` 等）が表示される。実行中の shell で止まっている場合は、通常の操作で対象 run の shell job を終了させてから再要求する（待機中なら完了次第そのまま進む）。`evorch core restart interrupt`（GUI「Interrupt this shell…」）で listed な shell を個別中断でき、capture 前なら `evorch core restart cancel`（GUI「Cancel restart」）で取り消せる。なお、再起動準備中（`RestartBusy`）に個別の Stop を行うと `StopUnconfirmed` となり、既に入っていた Stop は有効のまま残るため対象 run と `restart status` を確認する。
   - **`HANDOFF_FORMAT_VERSION`、`RESTART_FORMAT_VERSION`、`SNAPSHOT_FORMAT_VERSION`、または Workbench の `ProtocolVersion::CURRENT` を上げる PR は、PR 本文に「cold 再起動が必要（稼働中の core を clean stop し、完全終了後に対象ビルドを cold 起動する）」と明記する。**
+- **`StorageDrained` で未保存の stream event を扱う方針（#1321 対応ビルド）**:
+  - 非 escalation audit の event が append 時に **1 件の `EventSize` 上限を超過**、または **event の secret guard で拒否**された場合、その event は未保存のまま、他の必須処理が成功すれば planned restart を続行する。非監査の secret 拒否も許容し、clean stop と判定を統一するのは lead の明示決定（`question-8f4a37442f6dfb2391a5cb60a4481239`）による。
+  - subscriber の join と writer barrier が成功した場合だけ、旧コアの `core-<pid>.log` の `evorch_core::restart_diagnostic` に未保存の件数と先頭サンプルの固定 kind/subkind を理由ごとに WARN 1 行で記録する。上限超過は実際のバイト数と上限、secret 拒否は guard の field と rule を添える。本文や run・thread・call ID は記録しない。この WARN は exec や引き継ぎの成功を意味しない。
+  - escalation audit の拒否、その他の書き込み失敗、usage flush の失敗、barrier の失敗・ACK 不明、join の失敗では続行しない。復元の正本の保存と引き継ぎ前の検証は引き続き必須。通常 shutdown と cleanup が新たに開始する drain は従来の厳格な判定のまま。
 - **`--interrupt-on-timeout`（planned force）の効く範囲**:
   - 既定は off（`--yes` は確認省略のみでこのフラグを有効化しない）。自然待ち期限に **+30 秒**（`ForcedSafePoints`）を追加する。
   - **未送信（not dispatched）と証明できた tool call（承認ゲート待ち等）を元の call ID で 1 回だけ中断決済するに留まり、実行中の shell / PTY / MCP / `run_js` を止めるフラグではない。**承認待ちも自然期限で取り消される。
