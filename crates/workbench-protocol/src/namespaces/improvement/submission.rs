@@ -30,6 +30,34 @@ pub struct ConfirmIssueSubmission {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ResolveIssueSubmission {
+    pub operation_id: OperationId,
+    pub project: ProjectId,
+    pub draft_ref: OperationId,
+    pub expected_attempt_id: OperationId,
+    pub decision: ResolutionDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResolutionDecision {
+    Created { issue_url: String },
+    NotCreated,
+}
+
+impl ResolveIssueSubmission {
+    pub(super) fn validate(&self) -> Result<(), ValidationError> {
+        match &self.decision {
+            ResolutionDecision::Created { issue_url } => {
+                check_line("issue_url", issue_url, 200, false)
+            }
+            ResolutionDecision::NotCreated => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetIssueSubmission {
     pub project: ProjectId,
     pub draft_ref: OperationId,
@@ -66,6 +94,15 @@ pub struct SubmissionView {
     /// No outcome while the core prepares or confirms the draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<SubmissionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<ResolutionTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolutionTarget {
+    pub attempt_id: OperationId,
+    pub repository: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +136,9 @@ pub struct IssuePreview {
 
 impl SubmissionView {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(target) = &self.resolution {
+            check_line("repository", &target.repository, 160, false)?;
+        }
         match &self.state {
             Some(SubmissionState::AwaitingConfirmation { preview }) => {
                 check_line("repository", &preview.repository, 160, false)?;

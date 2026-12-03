@@ -23,8 +23,8 @@
 pub mod submission;
 
 use submission::{
-    ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, ReportImprovement, SubmissionView,
-    validate_digest,
+    ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, ReportImprovement,
+    ResolveIssueSubmission, SubmissionView, validate_digest,
 };
 
 use super::diagnostics::{BoundedText, OperationTarget, ReadOutcome};
@@ -49,6 +49,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "triage_improvement",
     "report_improvement",
     "confirm_issue_submission",
+    "resolve_issue_submission",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "list_improvement",
@@ -103,6 +104,7 @@ pub enum ImprovementCommand {
     TriageImprovement(TriageImprovement),
     ReportImprovement(ReportImprovement),
     ConfirmIssueSubmission(ConfirmIssueSubmission),
+    ResolveIssueSubmission(ResolveIssueSubmission),
 }
 
 impl ImprovementCommand {
@@ -115,6 +117,7 @@ impl ImprovementCommand {
             Self::ReportImprovement(report) => {
                 validate_digest("expected_settings", &report.expected_settings)
             }
+            Self::ResolveIssueSubmission(resolve) => resolve.validate(),
             Self::ConfirmIssueSubmission(confirm) => {
                 validate_digest("expected_digest", &confirm.expected_digest)
             }
@@ -130,6 +133,7 @@ impl ImprovementCommand {
             Self::TriageImprovement(triage) => &triage.operation_id,
             Self::ReportImprovement(report) => &report.operation_id,
             Self::ConfirmIssueSubmission(confirm) => &confirm.operation_id,
+            Self::ResolveIssueSubmission(resolve) => &resolve.operation_id,
         }
     }
 

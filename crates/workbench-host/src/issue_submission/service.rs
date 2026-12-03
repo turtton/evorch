@@ -22,7 +22,8 @@ use workbench_protocol::{
         ImprovementEvent,
         submission::{
             ConfirmIssueSubmission, GetIssueSubmission, IssuePreview, IssueReporting,
-            ReportImprovement, ReportingMode, SubmissionState, SubmissionView,
+            ReportImprovement, ReportingMode, ResolutionDecision, ResolutionTarget,
+            ResolveIssueSubmission, SubmissionState, SubmissionView,
         },
     },
 };
@@ -183,22 +184,80 @@ impl IssueSubmission {
         let actor = require_live(actor)?;
         let scope = scope(&actor, &confirm.project);
         let draft_ref = confirm.draft_ref.clone();
-        let (draft, state) = self.0.load(&scope, &draft_ref)?.ok_or_else(not_found)?;
-        let state = self.0.wire_state(&draft, state);
-        if !matches!(state, SubmissionState::AwaitingConfirmation { .. }) {
-            return Ok(SubmissionView {
-                draft_ref,
-                state: Some(state),
-            });
-        }
+        let stored = self.0.load(&scope, &draft_ref)?.ok_or_else(not_found)?;
+        let Some(draft) = stored.draft else {
+            return self.0.stored_view(draft_ref, *stored);
+        };
         if draft.snapshot.mode != DraftMode::Confirm || confirm.expected_digest != draft.digest {
             return Ok(SubmissionView {
                 draft_ref,
                 state: Some(SubmissionState::Stale),
+                resolution: None,
             });
         }
         self.start(scope, draft_ref, permit, move |shared, stop| async move {
             shared.send(draft, actor, stop).await
+        })
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        resolve: ResolveIssueSubmission,
+        actor: Option<VerifiedLocal>,
+        permit: HostCommandPermit,
+    ) -> Result<SubmissionView, WorkbenchError> {
+        let actor = require_live(actor)?;
+        let reference = resolve.draft_ref;
+        let scope = scope(&actor, &resolve.project);
+        let request = ledger::ResolveRequest {
+            operation_id: resolve.operation_id.as_str().into(),
+            scope: scope.clone(),
+            draft_ref: reference.as_str().into(),
+            expected_attempt_id: resolve.expected_attempt_id.as_str().into(),
+            decision: match resolve.decision {
+                ResolutionDecision::Created { issue_url } => {
+                    ledger::Decision::Created { issue_url }
+                }
+                ResolutionDecision::NotCreated => ledger::Decision::NotCreated,
+            },
+            epoch: self.0.epoch.clone(),
+        };
+        match self
+            .0
+            .db()?
+            .check_issue_resolution(&request)
+            .map_err(|_| unavailable())?
+        {
+            ledger::ResolveCheck::Eligible => {}
+            ledger::ResolveCheck::Replayed => {
+                return self.lookup(&scope, &reference)?.ok_or_else(not_found);
+            }
+            ledger::ResolveCheck::Rejected(reason) => return Err(resolve_rejection(reason)),
+        }
+        let draft_ref = reference.clone();
+        let shared = self.0.clone();
+        self.0
+            .tasks
+            .spawn_counted_tracked(
+                "issue-submission-resolution",
+                Some(permit),
+                move |_| async move {
+                    let storage = shared.storage.clone();
+                    let resolved =
+                        blocking(move || live(&actor).then(|| storage.resolve_issue(request)))
+                            .await;
+                    if matches!(resolved, Err(_) | Ok(Some(Err(_)))) {
+                        tracing::warn!("Issue submission resolution could not be persisted");
+                    }
+                    shared.announce(draft_ref);
+                    Ok(())
+                },
+            )
+            .map_err(|_| error(ErrorCode::Busy, "Issue reporting is not accepting new work"))?;
+        Ok(SubmissionView {
+            draft_ref: reference,
+            state: None,
+            resolution: None,
         })
     }
 
@@ -218,35 +277,30 @@ impl IssueSubmission {
         reference: &OperationId,
     ) -> Result<Option<SubmissionView>, WorkbenchError> {
         let stored = self.0.load(scope, reference)?;
-        let (stored, ledger_changed) = match stored {
-            Some((draft, state)) => {
-                let changed = state != DraftState::Ready;
-                (Some(self.0.wire_state(&draft, state)), changed)
-            }
-            None => (None, false),
-        };
-        {
-            let transient = self.0.transient.lock().unwrap();
-            if let Some(view) = transient.by_ref.get(reference) {
-                if view.scope != *scope {
-                    return Err(not_found());
-                }
-                let state = match (&view.result, ledger_changed) {
-                    (_, true) => stored,
-                    (Some(Ok(SubmissionState::Sending)), false) => stored,
-                    (Some(result), false) => Some(result.clone()?),
-                    (None, false) => None,
-                };
-                return Ok(Some(SubmissionView {
-                    draft_ref: reference.clone(),
-                    state,
-                }));
-            }
+        let ledger_changed = stored
+            .as_ref()
+            .is_some_and(|stored| stored.state != DraftState::Ready);
+        let stored = stored
+            .map(|stored| self.0.stored_view(reference.clone(), *stored))
+            .transpose()?;
+        if ledger_changed {
+            return Ok(stored);
         }
-        Ok(stored.map(|state| SubmissionView {
-            draft_ref: reference.clone(),
-            state: Some(state),
-        }))
+        let transient = self.0.transient.lock().unwrap();
+        if let Some(view) = transient.by_ref.get(reference) {
+            if view.scope != *scope {
+                return Err(not_found());
+            }
+            return match &view.result {
+                Some(Ok(SubmissionState::Sending)) => Ok(stored),
+                result => Ok(Some(SubmissionView {
+                    draft_ref: reference.clone(),
+                    state: result.clone().transpose()?,
+                    resolution: None,
+                })),
+            };
+        }
+        Ok(stored)
     }
 
     fn start<F, Fut>(
@@ -269,6 +323,7 @@ impl IssueSubmission {
                 return Ok(SubmissionView {
                     draft_ref: reference,
                     state: None,
+                    resolution: None,
                 });
             }
         }
@@ -313,6 +368,7 @@ impl IssueSubmission {
         Ok(SubmissionView {
             draft_ref: reference,
             state: None,
+            resolution: None,
         })
     }
 }
@@ -323,6 +379,20 @@ fn not_found() -> WorkbenchError {
         "Issue submission or candidate not found",
     )
 }
+fn resolve_rejection(reason: ledger::ResolveRejection) -> WorkbenchError {
+    match reason {
+        ledger::ResolveRejection::NotFound => not_found(),
+        ledger::ResolveRejection::Conflict => error(
+            ErrorCode::Conflict,
+            "This issue attempt can no longer be resolved with this operation",
+        ),
+        ledger::ResolveRejection::InvalidUrl => error(
+            ErrorCode::InvalidRequest,
+            "Enter a GitHub issue URL for the original destination",
+        ),
+    }
+}
+
 fn unavailable() -> WorkbenchError {
     error(
         ErrorCode::Internal,
@@ -399,10 +469,16 @@ impl Shared {
         &self,
         scope: &ledger::IssueScope,
         draft_ref: &OperationId,
-    ) -> Result<Option<(ledger::DraftRecord, DraftState)>, WorkbenchError> {
-        self.db()?
+    ) -> Result<Option<Box<ledger::StoredSubmission>>, WorkbenchError> {
+        match self
+            .db()?
             .issue_submission(scope, draft_ref.as_str(), &self.epoch)
-            .map_err(|_| unavailable())
+            .map_err(|_| unavailable())?
+        {
+            ledger::Lookup::Found(stored) => Ok(Some(stored)),
+            ledger::Lookup::Missing => Ok(None),
+            ledger::Lookup::NotFound => Err(not_found()),
+        }
     }
 
     fn prepare(
@@ -473,19 +549,59 @@ impl Shared {
             digest: digest(&snapshot),
             snapshot,
         };
-        let state = self
+        let state = match self
             .storage
             .save_issue_draft(draft.clone(), self.epoch.clone())
-            .map_err(|_| unavailable())?;
+            .map_err(|_| unavailable())?
+        {
+            ledger::SaveDraft::Saved(state) => state,
+            ledger::SaveDraft::Replay => {
+                let stored = self.load(scope, draft_ref)?.ok_or_else(not_found)?;
+                return Ok(Prepare::Done(
+                    self.wire_state(stored.draft.as_ref(), stored.state),
+                ));
+            }
+            ledger::SaveDraft::NotFound => return Err(not_found()),
+            ledger::SaveDraft::Stale => return Ok(Prepare::Done(SubmissionState::Stale)),
+        };
         if state == DraftState::Ready && mode == DraftMode::Auto {
             return Ok(Prepare::Auto(Box::new(draft)));
         }
-        Ok(Prepare::Done(self.wire_state(&draft, state)))
+        Ok(Prepare::Done(self.wire_state(Some(&draft), state)))
     }
 
-    fn wire_state(&self, draft: &ledger::DraftRecord, state: DraftState) -> SubmissionState {
+    fn stored_view(
+        &self,
+        draft_ref: OperationId,
+        stored: ledger::StoredSubmission,
+    ) -> Result<SubmissionView, WorkbenchError> {
+        let resolution = stored
+            .resolution
+            .map(|target| {
+                Ok::<_, WorkbenchError>(ResolutionTarget {
+                    attempt_id: OperationId::new(target.attempt_id).map_err(|_| unavailable())?,
+                    repository: format!("github.com/{}", target.repository),
+                })
+            })
+            .transpose()?;
+        Ok(SubmissionView {
+            draft_ref,
+            state: Some(self.wire_state(stored.draft.as_ref(), stored.state)),
+            resolution,
+        })
+    }
+
+    fn wire_state(
+        &self,
+        draft: Option<&ledger::DraftRecord>,
+        state: DraftState,
+    ) -> SubmissionState {
         match state {
-            DraftState::Ready if draft.snapshot.mode == DraftMode::Confirm => {
+            DraftState::Ready => {
+                let Some(draft) = draft.filter(|draft| draft.snapshot.mode == DraftMode::Confirm)
+                else {
+                    return SubmissionState::Stale;
+                };
                 SubmissionState::AwaitingConfirmation {
                     preview: IssuePreview {
                         repository: format!("github.com/{}", draft.snapshot.repository),
@@ -495,7 +611,6 @@ impl Shared {
                     },
                 }
             }
-            DraftState::Ready => SubmissionState::Stale,
             DraftState::Sending { attempt_id }
                 if self.active.lock().unwrap().contains(&attempt_id) =>
             {
@@ -588,7 +703,7 @@ impl Shared {
             .map_err(|_| unavailable())?
         {
             ledger::Claim::NotFound => return Err(not_found()),
-            ledger::Claim::Refused(state) => return Ok(self.wire_state(&draft, state)),
+            ledger::Claim::Refused(state) => return Ok(self.wire_state(Some(&draft), state)),
             ledger::Claim::Acquired => {}
         }
         let deadline = tokio::time::Instant::now() + gh::SEND_SAFETY_LIMIT;
@@ -614,7 +729,7 @@ impl Shared {
         let finish = ledger::FinishRequest {
             producer: draft.producer.clone(),
             problem_key: draft.problem_key.clone(),
-            attempt,
+            attempt: attempt.clone(),
             result,
         };
         let storage = self.storage.clone();
@@ -622,11 +737,20 @@ impl Shared {
             blocking(move || storage.finish_issue(finish)).await,
             Ok(Ok(true))
         ) {
-            return Ok(unknown());
+            let storage = self.storage.clone();
+            let fallback = ledger::FinishRequest {
+                producer: draft.producer.clone(),
+                problem_key: draft.problem_key.clone(),
+                attempt,
+                result: Finish::Unknown,
+            };
+            let _ = blocking(move || storage.finish_issue(fallback)).await;
         }
         Ok(self
             .load(&draft.scope, &reference)?
-            .map_or_else(unknown, |(draft, state)| self.wire_state(&draft, state)))
+            .map_or_else(unknown, |stored| {
+                self.wire_state(stored.draft.as_ref(), stored.state)
+            }))
     }
 
     async fn check(self: &Arc<Self>, draft: &ledger::DraftRecord) -> Result<bool, WorkbenchError> {

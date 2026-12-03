@@ -437,7 +437,12 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     (
         "issue_submission_drafts",
         Keep,
-        "scope-bound previews and receipts are retrievable after reconnect",
+        "scope-bound report refs outlive their bounded previews and threads",
+    ),
+    (
+        "issue_submission_resolutions",
+        Keep,
+        "human resolution audit outlives send attempts and threads",
     ),
     (
         "improvement_observations",

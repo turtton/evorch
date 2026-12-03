@@ -261,17 +261,10 @@ fn receipt(repo: &str, stdout: &[u8]) -> Option<Finish> {
         .strip_suffix("\r\n")
         .or_else(|| line.strip_suffix('\n'))
         .unwrap_or(line);
-    let path = line.strip_prefix("https://github.com/")?;
-    let (output_repo, number) = path.rsplit_once("/issues/")?;
-    if !output_repo.eq_ignore_ascii_case(repo)
-        || number.starts_with('0')
-        || !number.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
+    let receipt = storage::issue_submissions::issue_receipt(repo, line)?;
     Some(Finish::Sent {
-        issue_number: number.parse().ok()?,
-        issue_url: line.to_owned(),
+        issue_number: receipt.issue_number,
+        issue_url: receipt.issue_url,
     })
 }
 
