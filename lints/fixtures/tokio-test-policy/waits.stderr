@@ -1,0 +1,61 @@
+warning: a Tokio sleep waits on the wall clock in a test
+  --> waits.rs:10:5
+   |
+10 |     nap(ONE).await;
+   |     ^^^^^^^^
+   |
+   = help: await an explicit completion event, or use paused virtual time to test a timer
+   = note: evorch-item: fixed_wait
+   = note: evorch-site: arg: nap(ONE) [in closure]
+   = note: `#[warn(evorch_tokio_real_time_sleep)]` on by default
+
+warning: a Tokio sleep waits on the wall clock in a test
+  --> waits.rs:16:9
+   |
+16 |         tokio::time::sleep(ONE).await;
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: await an explicit completion event, or use paused virtual time to test a timer
+   = note: evorch-item: polling_wait
+   = note: evorch-site: arg: tokio::time::sleep(ONE) [in closure > loop (exits: break in if std::hint::black_box(true): then)]
+
+warning: a Tokio sleep waits on the wall clock in a test
+  --> waits.rs:33:5
+   |
+33 |     nap(ONE).await;
+   |     ^^^^^^^^
+   |
+   = help: await an explicit completion event, or use paused virtual time to test a timer
+   = note: evorch-item: explicit_real_time
+   = note: evorch-site: arg: nap(ONE) [in closure]
+
+warning: a fixed Tokio timeout makes completion depend on the wall clock in a test
+   --> waits.rs:160:5
+    |
+160 |     timeout(ONE, task())
+    |     ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: await the completion future directly; leave hang detection to the test runner
+    = note: evorch-item: fixed_completion_wait
+    = note: evorch-site: arg: timeout(ONE, task()) [in closure]
+    = note: `#[warn(evorch_tokio_fixed_completion_timeout)]` on by default
+
+warning: a fixed Tokio timeout makes completion depend on the wall clock in a test
+   --> waits.rs:169:5
+    |
+169 |     timeout(bound, task()).await.unwrap().unwrap();
+    |     ^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: await the completion future directly; leave hang detection to the test runner
+    = note: evorch-item: local_fixed_duration
+    = note: evorch-site: arg: timeout(bound, task()) [in closure]
+
+warning: a fixed Tokio timeout makes completion depend on the wall clock in a test
+   --> waits.rs:193:5
+    |
+193 |     timeout(ONE, runtime::AgentRuntime.wait()).await.unwrap();
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: await the completion future directly; leave hang detection to the test runner
+    = note: evorch-item: local_agent_runtime_wait
+    = note: evorch-site: arg: timeout(ONE, runtime::AgentRuntime.wait()) [in closure]

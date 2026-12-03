@@ -8,6 +8,7 @@
 
 dylint_linting::dylint_library!();
 
+extern crate rustc_ast;
 extern crate rustc_hir;
 extern crate rustc_lint;
 extern crate rustc_middle;
@@ -18,6 +19,7 @@ mod driver_probe;
 mod site;
 mod std_thread_sleep;
 mod suppression;
+mod tokio_test_policy;
 
 #[unsafe(no_mangle)]
 pub fn register_lints(_sess: &rustc_session::Session, lint_store: &mut rustc_lint::LintStore) {
@@ -25,7 +27,10 @@ pub fn register_lints(_sess: &rustc_session::Session, lint_store: &mut rustc_lin
         driver_probe::EVORCH_DRIVER_PROBE,
         std_thread_sleep::EVORCH_STD_THREAD_SLEEP,
         suppression::EVORCH_UNJUSTIFIED_SUPPRESSION,
+        tokio_test_policy::EVORCH_TOKIO_FIXED_COMPLETION_TIMEOUT,
+        tokio_test_policy::EVORCH_TOKIO_REAL_TIME_SLEEP,
     ]);
     lint_store.register_late_lint_pass(Box::new(|_| Box::new(driver_probe::DriverProbe)));
     lint_store.register_late_lint_pass(Box::new(|_| Box::<std_thread_sleep::StdThreadSleep>::default()));
+    lint_store.register_late_lint_pass(Box::new(|_| Box::<tokio_test_policy::TokioTestPolicy>::default()));
 }
