@@ -4,6 +4,7 @@
 use super::*;
 mod holds;
 pub use holds::RestartTransactionGuard;
+use recorder::storage_bridge::DrainReport;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -217,20 +218,9 @@ impl CleanStopExit {
             .and_then(|r| r.map_err(|e| e.to_string()));
         let mut bridge = self.0.bridge.take().ok_or("clean storage bridge missing")?;
         let subscriber = tokio::task::spawn_blocking(move || {
-            let eligible = |report: std::io::Result<recorder::storage_bridge::DrainReport>| {
-                let report = report.map_err(|e| e.to_string())?;
-                match report.fatal_error() {
-                    Some(error) => Err(error.to_owned()),
-                    None => Ok(report),
-                }
-            };
-            let flushed = eligible(bridge.flush_report());
-            let joined = eligible(bridge.shutdown_report());
+            let result = drain_restart_bridge(&mut bridge);
             // Keep the owning writer alive until the commit/abandon decision.
-            (
-                bridge,
-                flushed.and_then(|flushed| joined.map(|tail| (flushed, tail))),
-            )
+            (bridge, result)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -252,9 +242,40 @@ impl CleanStopExit {
                 "clean stop proceeding after oversized stream events were rejected"
             );
         }
+        if let Some(sample) = flushed.first_secret().or_else(|| tail.first_secret()) {
+            let rejected = flushed
+                .rejected_secret()
+                .saturating_add(tail.rejected_secret());
+            tracing::warn!(
+                target: "clean_stop",
+                rejected,
+                kind = sample.kind,
+                subkind = sample.subkind,
+                field = sample.field,
+                rule = %sample.rule,
+                "clean stop proceeding after secret guard rejected stream events"
+            );
+        }
         Ok(())
     }
 }
+
+fn drain_restart_bridge(
+    bridge: &mut OwnedStorageBridge,
+) -> Result<(DrainReport, DrainReport), String> {
+    // Always join the subscriber, even when the flush report or ACK failed.
+    let flushed = bridge.flush_report();
+    let tail = bridge.shutdown_report();
+    let checked = |report: std::io::Result<DrainReport>| {
+        let report = report.map_err(|e| e.to_string())?;
+        match report.fatal_error() {
+            Some(error) => Err(error.to_owned()),
+            None => Ok(report),
+        }
+    };
+    Ok((checked(flushed)?, checked(tail)?))
+}
+
 impl PlannedExit {
     pub fn scratch_archive(&self) -> Arc<runtime::scratch::archive::ArchiveService> {
         self.scratch_archive.clone()

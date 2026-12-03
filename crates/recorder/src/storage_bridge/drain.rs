@@ -1,6 +1,7 @@
 //! Bounded write evidence for one FIFO barrier interval (or the shutdown tail).
 
 use event_bus::{Event, EventKind};
+use secret_guard::SecretRule;
 use storage::{LimitKind, StorageError};
 
 /// Metadata only. It must be safe to keep after discarding the rejected event.
@@ -15,23 +16,8 @@ pub struct OversizeSample {
 
 impl OversizeSample {
     pub(super) fn new(event: &Event, actual: u64, max: u64) -> Self {
-        let kind = match &event.kind {
-            EventKind::Lifecycle(_) => "Lifecycle",
-            EventKind::Message(_) => "Message",
-            EventKind::Tool(_) => "Tool",
-            EventKind::Usage(_) => "Usage",
-            EventKind::Provider(_) => "Provider",
-            EventKind::Fault(_) => "Fault",
-            EventKind::AgentMessage(_) => "AgentMessage",
-            EventKind::Compaction(_) => "Compaction",
-            EventKind::Orchestrator(_) => "Orchestrator",
-            EventKind::Diagnostic(_) => "Diagnostic",
-            EventKind::Ledger(_) => "Ledger",
-            EventKind::PullRequest(_) => "PullRequest",
-            EventKind::ConversationPlan(_) => "ConversationPlan",
-        };
         Self {
-            kind,
+            kind: kind_name(&event.kind),
             subkind: event.kind.subkind_name(),
             run_id: event
                 .primary_run_id()
@@ -50,20 +36,77 @@ impl OversizeSample {
     }
 }
 
-/// A completed bridge interval. Oversize rejections here are specifically
-/// non-audit events; an audit rejection is a fatal error.
-#[derive(Clone, Debug, Default)]
-pub struct DrainReport {
-    rejected_oversize: u64,
-    first_oversize: Option<OversizeSample>,
-    first_fatal: Option<FatalFailure>,
+/// A secret rejection contains only static classifications, never event values.
+#[derive(Clone, Debug)]
+pub struct SecretRejectionSample {
+    pub kind: &'static str,
+    pub subkind: &'static str,
+    pub field: &'static str,
+    pub rule: SecretRule,
 }
 
-#[derive(Clone, Debug)]
-struct FatalFailure {
-    message: String,
-    // Strict callers still get the first write failure in FIFO order.
-    preceded_by_oversize: bool,
+impl SecretRejectionSample {
+    pub(super) fn new(kind: &EventKind, field: &'static str, rule: SecretRule) -> Self {
+        Self {
+            kind: kind_name(kind),
+            subkind: kind.subkind_name(),
+            field,
+            rule,
+        }
+    }
+
+    pub(super) fn storage_error(&self) -> StorageError {
+        StorageError::SecretDetected {
+            entity: "event",
+            field: self.field,
+            rule: self.rule,
+        }
+    }
+
+    pub(super) fn bridge_warning(&self) -> String {
+        format!(
+            "stream event rejected by secret guard: kind={} subkind={} field={} rule={}",
+            self.kind, self.subkind, self.field, self.rule
+        )
+    }
+}
+
+fn kind_name(kind: &EventKind) -> &'static str {
+    match kind {
+        EventKind::Lifecycle(_) => "Lifecycle",
+        EventKind::Message(_) => "Message",
+        EventKind::Tool(_) => "Tool",
+        EventKind::Usage(_) => "Usage",
+        EventKind::Provider(_) => "Provider",
+        EventKind::Fault(_) => "Fault",
+        EventKind::AgentMessage(_) => "AgentMessage",
+        EventKind::Compaction(_) => "Compaction",
+        EventKind::Orchestrator(_) => "Orchestrator",
+        EventKind::Diagnostic(_) => "Diagnostic",
+        EventKind::Ledger(_) => "Ledger",
+        EventKind::PullRequest(_) => "PullRequest",
+        EventKind::ConversationPlan(_) => "ConversationPlan",
+    }
+}
+
+/// A completed bridge interval. Oversize and secret rejections recorded
+/// separately here are non-audit events; an audit rejection is fatal.
+#[derive(Clone, Debug, Default)]
+pub struct DrainReport {
+    first_failure: Option<FailureKind>,
+    rejected_oversize: u64,
+    first_oversize: Option<OversizeSample>,
+    rejected_secret: u64,
+    first_secret: Option<SecretRejectionSample>,
+    first_fatal: Option<String>,
+}
+
+// Keep FIFO order for strict callers without losing a later fatal error.
+#[derive(Clone, Copy, Debug)]
+enum FailureKind {
+    Oversize,
+    Secret,
+    Fatal,
 }
 
 impl DrainReport {
@@ -75,34 +118,53 @@ impl DrainReport {
         self.first_oversize.as_ref()
     }
 
+    pub fn rejected_secret(&self) -> u64 {
+        self.rejected_secret
+    }
+
+    pub fn first_secret(&self) -> Option<&SecretRejectionSample> {
+        self.first_secret.as_ref()
+    }
+
     pub fn fatal_error(&self) -> Option<&str> {
-        self.first_fatal
-            .as_ref()
-            .map(|failure| failure.message.as_str())
+        self.first_fatal.as_deref()
     }
 
     pub(super) fn record_oversize(&mut self, sample: OversizeSample) {
+        self.first_failure.get_or_insert(FailureKind::Oversize);
         self.rejected_oversize = self.rejected_oversize.saturating_add(1);
         self.first_oversize.get_or_insert(sample);
     }
 
+    pub(super) fn record_secret(&mut self, sample: SecretRejectionSample) {
+        self.first_failure.get_or_insert(FailureKind::Secret);
+        self.rejected_secret = self.rejected_secret.saturating_add(1);
+        self.first_secret.get_or_insert(sample);
+    }
+
     pub(super) fn record_fatal(&mut self, message: String) {
-        self.first_fatal.get_or_insert(FatalFailure {
-            message,
-            preceded_by_oversize: self.first_oversize.is_some(),
-        });
+        self.first_failure.get_or_insert(FailureKind::Fatal);
+        self.first_fatal.get_or_insert(message);
     }
 
     pub(super) fn is_clean(&self) -> bool {
-        self.first_oversize.is_none() && self.first_fatal.is_none()
+        self.first_failure.is_none()
     }
 
     pub(super) fn into_strict_result(self) -> std::io::Result<()> {
-        let message = match (self.first_oversize, self.first_fatal) {
-            (_, Some(fatal)) if !fatal.preceded_by_oversize => fatal.message,
-            (Some(sample), _) => sample.storage_error().to_string(),
-            (None, Some(fatal)) => fatal.message,
-            (None, None) => return Ok(()),
+        let message = match self.first_failure {
+            Some(FailureKind::Oversize) => self
+                .first_oversize
+                .expect("first oversize sample")
+                .storage_error()
+                .to_string(),
+            Some(FailureKind::Secret) => self
+                .first_secret
+                .expect("first secret sample")
+                .storage_error()
+                .to_string(),
+            Some(FailureKind::Fatal) => self.first_fatal.expect("first fatal error"),
+            None => return Ok(()),
         };
         Err(std::io::Error::other(message))
     }
