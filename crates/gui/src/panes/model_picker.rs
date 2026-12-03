@@ -222,28 +222,34 @@ fn models_step(
     if rows.is_empty() {
         ui.label(muted("No matching models"));
     }
-    egui::ScrollArea::vertical()
-        .max_height(picker_list_height(ui.ctx().viewport_rect().height()))
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for (index, row) in rows.iter().enumerate() {
-                let (text, detail, current) = row_texts(row, context.preference);
-                let response = picker_row(ui, index == state.selected, &text, &detail, current);
-                if response.hovered()
-                    && response
-                        .ctx
-                        .input(|i| i.pointer.delta() != egui::Vec2::ZERO)
-                {
-                    state.selected = index;
+    // A modal's available height is its previous size (400 px at first), so the list's own
+    // height has to be given to its scope; `max_height` alone is cut down to that.
+    let list_height = picker_list_height(ui.ctx().viewport_rect().height());
+    ui.scope(|ui| {
+        ui.set_max_height(list_height);
+        egui::ScrollArea::vertical()
+            .max_height(list_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (index, row) in rows.iter().enumerate() {
+                    let (text, detail, current) = row_texts(row, context.preference);
+                    let response = picker_row(ui, index == state.selected, &text, &detail, current);
+                    if response.hovered()
+                        && response
+                            .ctx
+                            .input(|i| i.pointer.delta() != egui::Vec2::ZERO)
+                    {
+                        state.selected = index;
+                    }
+                    if moved && index == state.selected {
+                        response.scroll_to_me(None);
+                    }
+                    if response.clicked() {
+                        chosen = Some(index);
+                    }
                 }
-                if moved && index == state.selected {
-                    response.scroll_to_me(None);
-                }
-                if response.clicked() {
-                    chosen = Some(index);
-                }
-            }
-        });
+            });
+    });
     if keys.enter && chosen.is_none() && !rows.is_empty() {
         chosen = Some(state.selected);
     }
@@ -635,7 +641,7 @@ const SLIDER_WIDTH: f32 = 160.0;
 /// Modal content width limit; the modal is narrower on small windows.
 const PICKER_MAX_WIDTH: f32 = 560.0;
 /// The model list's visible height before it scrolls grows with the window, between these.
-const PICKER_LIST_MIN_HEIGHT: f32 = 360.0;
+pub(crate) const PICKER_LIST_MIN_HEIGHT: f32 = 360.0;
 const PICKER_LIST_MAX_HEIGHT: f32 = 720.0;
 /// Share of the window's height the list may take; the title, the search box and the
 /// modal's padding use the rest.

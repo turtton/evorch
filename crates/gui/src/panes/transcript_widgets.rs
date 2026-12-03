@@ -135,11 +135,11 @@ pub fn event_line(ui: &mut egui::Ui, icon: &str, text: &str, color: Color32, hov
     });
 }
 
-pub fn request_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+pub fn request_card(ui: &mut Ui, title: &str, radius: u8, body: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(palette().SURFACE)
         .stroke(egui::Stroke::new(STATUS_STROKE, attention_color()))
-        .corner_radius(R_LG)
+        .corner_radius(radius)
         .inner_margin(SP_2)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

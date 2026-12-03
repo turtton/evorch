@@ -1052,7 +1052,7 @@ fn question_card(
     effects: &mut Vec<Effect>,
 ) {
     ui.push_id(("question", question.id.as_str()), |ui| {
-        request_card(ui, "Question for you", |ui| {
+        request_card(ui, "Question for you", R_LG, |ui| {
             ui.add(egui::Label::new(RichText::new(&question.title).strong()).wrap());
             ui.add(
                 egui::Label::new(
@@ -1123,7 +1123,7 @@ fn approval_card(
         effects.push(Effect::send(Action::ApprovalInput(approval.clone())));
     }
     ui.push_id(("approval", approval.id.as_str()), |ui| {
-        request_card(ui, "Tool approval needed", |ui| {
+        request_card(ui, "Tool approval needed", R_SM, |ui| {
             ui.add(egui::Label::new(RichText::new(&approval.tool_name).strong()).wrap());
             match input {
                 Some(input) => {

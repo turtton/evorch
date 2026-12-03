@@ -1579,3 +1579,42 @@ fn opening_the_model_picker_starts_reading_the_model_lists() {
     screen.harness.run_steps(4);
     assert!(credentials_read(&mut screen));
 }
+
+// Given: more models than fit, in a window of the smallest size and in a much taller one
+// When: the composer's model picker is opened and its last model is brought into view
+// Then: the list takes more of the taller window than of the small one, and the whole
+//       modal stays inside both
+#[test]
+fn the_model_list_is_taller_in_a_taller_window_and_stays_inside_it() {
+    use crate::panes::model_picker::SEARCH_LABEL;
+    let list_height = |size: egui::Vec2| {
+        let mut screen = screen(size);
+        offer_models("fixture/default");
+        MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+            profiles[0].models = (0..60).map(|n| format!("model-{n:02}")).collect();
+        });
+        screen.settle();
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("fixture/default").click();
+        screen.harness.run_steps(8);
+        let search = screen.harness.get_by_label(SEARCH_LABEL).rect();
+        // Up from the first row wraps to the last, which scrolls the list to its end.
+        screen.press(Key::ArrowUp);
+        screen.harness.run_steps(8);
+        let last = screen.harness.get_by_label_contains("model-59").rect();
+        screen.capture(&format!("model-picker-{}x{}", size.x, size.y));
+        assert!(last.max.y < size.y, "{size:?}: the list ends in the window");
+        assert!(
+            search.min.y > 0.0,
+            "{size:?}: the modal starts in the window"
+        );
+        last.max.y - search.max.y
+    };
+    let small = list_height(egui::vec2(960.0, 600.0));
+    let tall = list_height(egui::vec2(1440.0, 1300.0));
+    assert!(
+        small >= crate::panes::model_picker::PICKER_LIST_MIN_HEIGHT,
+        "{small}"
+    );
+    assert!(tall > small + 200.0, "small {small}, tall {tall}");
+}
