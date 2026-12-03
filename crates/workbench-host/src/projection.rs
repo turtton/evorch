@@ -376,6 +376,9 @@ struct BodyCursor {
 #[derive(Default)]
 struct ModelRefresh {
     reader: Option<storage::Database>,
+    /// The rows the last refresh that read the whole database left out, so a later one tells
+    /// the user only what is new. A refresh that fails leaves it as it was.
+    skips: queries::ReadSkips,
 }
 /// Transport-independent host read service. All adapters may share this instance.
 pub struct Projection {
@@ -873,8 +876,18 @@ impl Projection {
                 .transpose()
                 .map_err(queries::storage_error)?;
         }
-        let mut next = queries::collect(&self.runtime, refresh.reader.as_ref(), &projects, &names)
-            .map_err(queries::storage_error)?;
+        let (mut next, skips) =
+            queries::collect(&self.runtime, refresh.reader.as_ref(), &projects, &names)
+                .map_err(queries::storage_error)?;
+        // Compared and remembered before anything is sent, and sent outside the state lock:
+        // the diagnostic itself wakes this projection for one more refresh, which finds the
+        // same rows and says nothing.
+        let announcements = skips.announcements_after(&refresh.skips);
+        refresh.skips = skips;
+        let bus = self.runtime.event_bus();
+        for announcement in announcements {
+            bus.emit(event_bus::Event::new(announcement));
+        }
         #[cfg(test)]
         {
             let hook = self.state.lock().unwrap().refresh_hook.take();

@@ -2,6 +2,7 @@ use rusqlite::{Connection, params};
 
 use crate::StorageError;
 use crate::host_input::{HostInputReceipt, HostInputStatus, HostInputTransition, HostInputWrite};
+use crate::lenient::{Lenient, Skipped};
 
 const COLUMNS: &str = "prompt_id, run_id, root_run_id, text, image_count, status, reason, \
                        accepted_at_ns, status_at_ns, evidence_id, provenance_json";
@@ -395,4 +396,55 @@ pub(crate) fn headers_for_run(
         })
     })
     .collect()
+}
+
+/// [`headers_for_run`] that leaves out, and counts, a receipt whose columns do not decode.
+/// A provenance that is not valid JSON cannot be compared with `'user'`, which would fail
+/// the statement at the row, so `json_valid` tells it apart in SQL: such a receipt is
+/// listed by the statement (it may be a person's) and counted here, not returned. A valid
+/// provenance of another kind is not listed, as in [`headers_for_run`]. The text column
+/// is not selected.
+pub(crate) fn headers_for_run_lenient(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Lenient<Vec<crate::host_input::HostInputReceiptHeader>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut headers = Vec::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT prompt_id, run_id, status, json_valid(provenance_json) \
+         FROM host_input_receipts WHERE run_id=?1
+        AND CASE WHEN json_valid(provenance_json) \
+                 THEN json_extract(provenance_json,'$.kind')='user' ELSE 1 END
+        AND run_id NOT IN (SELECT run_id FROM run_tombstones)
+        AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
+        ORDER BY accepted_at_ns, prompt_id",
+    )?;
+    let mut rows = statement.query([run_id])?;
+    while let Some(row) = rows.next()? {
+        let columns: rusqlite::Result<(String, String, String, bool)> =
+            (|| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))();
+        let Some((prompt_id, run_id, status, valid)) =
+            skipped.row(columns.map_err(StorageError::from))?
+        else {
+            continue;
+        };
+        let header = (|| {
+            if !valid {
+                return Err(StorageError::Serialization(
+                    "host input provenance is not JSON".into(),
+                ));
+            }
+            let status = HostInputStatus::parse(&status)
+                .ok_or_else(|| StorageError::Serialization("invalid host input status".into()))?;
+            Ok(crate::host_input::HostInputReceiptHeader {
+                prompt_id,
+                run_id,
+                status,
+            })
+        })();
+        if let Some(header) = skipped.row(header)? {
+            headers.push(header);
+        }
+    }
+    Ok(skipped.finish(headers))
 }

@@ -1,4 +1,5 @@
-use super::{protected_text, revision};
+use super::skips::{Lookup, SkipKind, lookup};
+use super::{ReadSkips, protected_text, revision};
 use event_bus::{AgentRunPhase, UserQuestion};
 use runtime::AgentRuntime;
 use sandbox::approval::{ApprovalSnapshot, ApprovalState as RegistryState};
@@ -65,13 +66,17 @@ fn saved_phase(value: &str) -> RunPhase {
         _ => RunPhase::Failed,
     }
 }
+/// The models as stored, and what could not be read. A stored row whose value does not
+/// decode hides only what depends on it, and is counted in the returned [`ReadSkips`];
+/// any other storage failure fails the whole collection.
 pub(crate) fn collect(
     runtime: &AgentRuntime,
     reader: Option<&storage::Database>,
     projects: &[(ProjectId, PathBuf)],
     names: &BTreeMap<String, String>,
-) -> Result<Models, storage::StorageError> {
+) -> Result<(Models, ReadSkips), storage::StorageError> {
     let mut m = Models::default();
+    let mut skips = ReadSkips::default();
     let live = runtime.list_agents();
     // Each query finishes its own read. Do not wrap the full collection in a
     // transaction: an old WAL snapshot can block the writer's FULL checkpoint.
@@ -79,13 +84,18 @@ pub(crate) fn collect(
         for (project, root) in projects {
             let mut cursor = None;
             loop {
-                let page = db.threads_in_project(&root.to_string_lossy(), cursor.as_ref(), 200)?;
+                let page =
+                    db.threads_in_project_lenient(&root.to_string_lossy(), cursor.as_ref(), 200)?;
+                skips.add(SkipKind::Thread, None, page.skipped);
+                let page = page.value;
                 let page_ids: Vec<String> = page
                     .threads
                     .iter()
                     .map(|row| row.thread_id.clone())
                     .collect();
-                let plan_counts = db.conversation_plan_leaf_counts(&page_ids)?;
+                let plan_counts = db.conversation_plan_leaf_counts_lenient(&page_ids)?;
+                skips.add(SkipKind::PlanProgress, None, plan_counts.skipped);
+                let plan_counts = plan_counts.value;
                 for row in page.threads {
                     let Some(project_id) = row
                         .project_id
@@ -98,12 +108,25 @@ pub(crate) fn collect(
                     let Ok(id) = ThreadId::new(&row.thread_id) else {
                         continue;
                     };
-                    let lane = db.lane_by_thread(&row.thread_id)?;
-                    let lead_thread = lane
-                        .as_ref()
-                        .and_then(|l| l.lead_thread_id.as_deref())
-                        .and_then(|id| ThreadId::new(id).ok());
-                    let is_lane = crate::lane::belongs_to_lane(lane.is_some(), row.lineage_kind);
+                    let thread_key = row.thread_id.as_str();
+                    // A lane row that exists but cannot be read still makes the thread a
+                    // lane; only its lead, which the row names, is unknown.
+                    let (in_ledger, lead_thread) = match lookup(
+                        db.lane_by_thread(thread_key),
+                        &mut skips,
+                        SkipKind::Lane,
+                        Some(thread_key),
+                    )? {
+                        Lookup::Found(lane) => (
+                            true,
+                            lane.lead_thread_id
+                                .as_deref()
+                                .and_then(|id| ThreadId::new(id).ok()),
+                        ),
+                        Lookup::Absent => (false, None),
+                        Lookup::Unreadable => (true, None),
+                    };
+                    let is_lane = crate::lane::belongs_to_lane(in_ledger, row.lineage_kind);
                     let branch_origin = (|| {
                         if row.lineage_kind != Some(storage::threads::ThreadLineageKind::Fork)
                             || is_lane
@@ -155,9 +178,17 @@ pub(crate) fn collect(
                             queued_follow_ups: 0,
                         },
                     );
-                    for run in db.runs_of_thread(&row.thread_id)? {
-                        if let Some(meta) = db.run_context_meta(&run.run_id)?
-                            && let Ok(id) = RunId::new(&run.run_id)
+                    let runs = db.runs_of_thread_lenient(thread_key)?;
+                    skips.add(SkipKind::ThreadRuns, Some(thread_key), runs.skipped);
+                    for run in runs.value {
+                        // A run whose saved row cannot be read has no stored summary; its
+                        // questions and inputs are read on their own.
+                        if let Lookup::Found(meta) = lookup(
+                            db.run_context_meta(&run.run_id),
+                            &mut skips,
+                            SkipKind::RunContext,
+                            Some(thread_key),
+                        )? && let Ok(id) = RunId::new(&run.run_id)
                         {
                             let mut summary = RunSummary {
                                 id,
@@ -173,18 +204,25 @@ pub(crate) fn collect(
                             summary.revision = revision(&summary);
                             m.runs.insert(run.run_id.clone(), summary);
                         }
-                        for (sequence, question) in
-                            db.user_questions_with_order_for_run(&run.run_id)?
-                        {
+                        let questions =
+                            db.user_questions_with_order_for_run_lenient(&run.run_id)?;
+                        skips.add(SkipKind::Question, Some(thread_key), questions.skipped);
+                        for (sequence, question) in questions.value {
                             if let Some(view) =
-                                question_view(db, &question, sequence, &row.thread_id)?
+                                question_view(db, &question, sequence, thread_key, &mut skips)?
                             {
                                 m.questions.insert(question.id, view);
                             }
                         }
-                        let receipts = db.host_input_receipt_headers(&run.run_id)?;
+                        let receipts = db.host_input_receipt_headers_lenient(&run.run_id)?;
+                        skips.add(SkipKind::Receipt, Some(thread_key), receipts.skipped);
+                        let receipts = receipts.value;
                         let ids: Vec<_> = receipts.iter().map(|r| r.prompt_id.clone()).collect();
-                        let submissions = db.host_chat_submissions(&ids)?;
+                        // A submission that cannot be read leaves its receipt without the
+                        // provenance it is shown with, so the receipt is not shown.
+                        let submissions = db.host_chat_submissions_lenient(&ids)?;
+                        skips.add(SkipKind::Submission, Some(thread_key), submissions.skipped);
+                        let submissions = submissions.value;
                         // Only inputs a person can still edit or restore show a preview;
                         // no other state, and no word of any input, is selected here.
                         let queued: Vec<_> = receipts
@@ -192,7 +230,9 @@ pub(crate) fn collect(
                             .filter(|r| super::input_draft::is_queued(r.status))
                             .map(|r| r.prompt_id.clone())
                             .collect();
-                        let previews = db.host_input_previews(&queued)?;
+                        let previews = db.host_input_previews_lenient(&queued)?;
+                        skips.add(SkipKind::Preview, Some(thread_key), previews.skipped);
+                        let previews = previews.value;
                         for receipt in receipts {
                             let Some(sent_by) = submissions.iter().find_map(|s| match s {
                                 storage::HostChatSubmissionState::Live(s)
@@ -256,9 +296,15 @@ pub(crate) fn collect(
             if !db.tombstoned_runs(std::slice::from_ref(&id))?.is_empty() {
                 continue;
             }
-            let thread = db.thread_of_run(&id)?.map(|r| r.thread_id).or_else(|| {
-                storage::threads::parse_chat_run_name(&agent.name).map(|(_, t)| t.to_owned())
-            });
+            // A binding that cannot be read is not "no binding": the run's thread is
+            // unknown, so its overlay is left out and not placed by its name.
+            let thread =
+                match lookup(db.thread_of_run(&id), &mut skips, SkipKind::RunThread, None)? {
+                    Lookup::Found(bound) => Some(bound.thread_id),
+                    Lookup::Absent => storage::threads::parse_chat_run_name(&agent.name)
+                        .map(|(_, t)| t.to_owned()),
+                    Lookup::Unreadable => continue,
+                };
             if let Some(thread) = thread.filter(|t| m.threads.contains_key(t)) {
                 let mut summary = RunSummary {
                     id: RunId::new(&id).unwrap(),
@@ -347,7 +393,7 @@ pub(crate) fn collect(
         thread.summary.revision = Revision(0);
         thread.summary.revision = revision(&thread.summary);
     }
-    Ok(m)
+    Ok((m, skips))
 }
 fn role(value: &str) -> RunRole {
     match value.to_ascii_lowercase().as_str() {
@@ -364,6 +410,7 @@ fn question_view(
     q: &UserQuestion,
     sequence: u64,
     thread: &str,
+    skips: &mut ReadSkips,
 ) -> Result<Option<QuestionView>, storage::StorageError> {
     if !db
         .tombstoned_runs(&[q.run_id.clone(), q.root_run_id.clone()])?
@@ -371,13 +418,20 @@ fn question_view(
     {
         return Ok(None);
     }
+    // A lead or requester that cannot be read is left out with its question, never
+    // replaced by the user or by the thread the question was listed under.
     let target = match &q.responder {
         Some(event_bus::lane::QuestionResponder::Lead { thread_id }) => {
-            let Some(lead_run) = db
-                .thread(thread_id)?
-                .and_then(|t| t.root_run_id)
-                .and_then(|id| RunId::new(id).ok())
+            let Lookup::Found(lead) = lookup(
+                db.thread(thread_id),
+                skips,
+                SkipKind::LeadThread,
+                Some(thread),
+            )?
             else {
+                return Ok(None);
+            };
+            let Some(lead_run) = lead.root_run_id.and_then(|id| RunId::new(id).ok()) else {
                 return Ok(None);
             };
             QuestionTarget::Lead {
@@ -391,10 +445,16 @@ fn question_view(
         _ if q.is_user_visible() => QuestionTarget::User,
         _ => return Ok(None),
     };
-    let requester_thread = db
-        .thread_of_run(&q.run_id)?
-        .map(|r| r.thread_id)
-        .unwrap_or_else(|| thread.to_owned());
+    let requester_thread = match lookup(
+        db.thread_of_run(&q.run_id),
+        skips,
+        SkipKind::RunThread,
+        Some(thread),
+    )? {
+        Lookup::Found(bound) => bound.thread_id,
+        Lookup::Absent => thread.to_owned(),
+        Lookup::Unreadable => return Ok(None),
+    };
     let (Ok(id), Ok(run), Ok(root_run), Ok(thread)) = (
         QuestionId::new(&q.id),
         RunId::new(&q.run_id),

@@ -1317,3 +1317,58 @@ async fn a_destination_whose_claims_keep_failing_is_stalled_for_every_client_unt
     assert!(core.saw(lead, REPORT), "the stalled report was delivered");
     core.boot.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stall_is_reported_beside_a_stored_row_that_does_not_decode() {
+    let mut core = Core::open().await;
+    let lead = core.start_lead();
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let lane = core
+        .boot
+        .runtime
+        .open_lane(lead, "stalled-lane", brief())
+        .unwrap();
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    core.finish(lead).await;
+    // A saved run of the lead's thread whose name is a BLOB. No client has seen it, and
+    // reading its summary fails; that must not take the other threads' state with it.
+    core.sql(&format!(
+        "INSERT INTO run_contexts(run_id,role,name,config_json,checkpoints_json,terminal_phase,\
+         restorable,updated_at_ns) VALUES('damaged-run','worker',x'ff00fe','{{}}','[]','done',0,0); \
+         INSERT INTO thread_runs(run_id,thread_id,root_run_id,depth) \
+         VALUES('damaged-run','{LEAD}','damaged-run',0);"
+    ));
+    let mut watcher = core.client();
+
+    core.sql(
+        "CREATE TRIGGER fail_lead_claim BEFORE INSERT ON lane_delivery_destinations \
+         WHEN NEW.thread_id = 'lead' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+    core.script(
+        lane.root_run_id,
+        tool(
+            "report",
+            "lane_report",
+            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":["artifact:one"]}),
+        ),
+        "report the milestone",
+    );
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    core.quiesce_deliveries().await;
+    for _ in 0..3 {
+        core.drive_failing(LEAD).await;
+    }
+
+    // The client that was already connected sees the stall, and so does one that connects now.
+    watcher.thread_stalled(LEAD, true).await;
+    let stalled: Vec<_> = core
+        .thread_summaries()
+        .iter()
+        .filter(|summary| summary.lane_delivery_scan_stalled)
+        .map(|summary| summary.id.as_str().to_owned())
+        .collect();
+    assert_eq!(stalled, [LEAD]);
+    core.boot.shutdown().await.unwrap();
+}

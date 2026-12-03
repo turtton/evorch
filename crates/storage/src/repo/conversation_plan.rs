@@ -22,6 +22,7 @@ use crate::conversation_plan::{
     PlanTaskRead, PlanTree, PlanTreePage, PlanUpdate, operation_texts, plan_id_for_thread,
 };
 use crate::entity::SecretGuard;
+use crate::lenient::{Lenient, Skipped};
 use crate::repo::event::{EventAccounting, append_event_in_transaction, row_to_event};
 use crate::{HardLimits, StorageError};
 
@@ -550,6 +551,25 @@ pub(crate) fn leaf_counts_for_threads(
     conn: &Connection,
     thread_ids: &[String],
 ) -> Result<HashMap<String, PlanLeafCounts>, StorageError> {
+    leaf_counts(conn, thread_ids, None)
+}
+
+/// [`leaf_counts_for_threads`] that also leaves out, and counts, a row whose columns do not
+/// decode, instead of failing the read.
+pub(crate) fn leaf_counts_for_threads_lenient(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<Lenient<HashMap<String, PlanLeafCounts>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let counts = leaf_counts(conn, thread_ids, Some(&mut skipped))?;
+    Ok(skipped.finish(counts))
+}
+
+fn leaf_counts(
+    conn: &Connection,
+    thread_ids: &[String],
+    mut skipped: Option<&mut Skipped>,
+) -> Result<HashMap<String, PlanLeafCounts>, StorageError> {
     if thread_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -560,10 +580,18 @@ pub(crate) fn leaf_counts_for_threads(
          WHERE thread_id IN (SELECT value FROM json_each(?1))",
     )?;
     let mut counts = HashMap::new();
-    for row in query.query_map([ids], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (thread_id, json) = row?;
+    let mut rows = query.query([ids])?;
+    while let Some(row) = rows.next()? {
+        let columns: rusqlite::Result<(String, String)> =
+            row.get(0).and_then(|id| row.get(1).map(|json| (id, json)));
+        let columns = match skipped.as_deref_mut() {
+            Some(skipped) => match skipped.row(columns.map_err(StorageError::from))? {
+                Some(columns) => columns,
+                None => continue,
+            },
+            None => columns?,
+        };
+        let (thread_id, json) = columns;
         let progress = match serde_json::from_str::<PlanProgress>(&json) {
             Ok(progress) => progress,
             Err(error) => {
