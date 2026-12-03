@@ -182,7 +182,7 @@ async fn web_fetch_auto_review_audits_actual_url_and_verdict() {
             )),
             Ok(text_response(
                 &format!(
-                    r#"{{"approve":{approve},"reason":"reviewed","risk_level":"low","authorization_level":"medium"}}"#
+                    r#"{{"approve":{approve},"reason":"reviewed","risk_level":"low","scope_match":"full"}}"#
                 ),
                 FinishReason::Stop,
             )),
@@ -238,7 +238,7 @@ async fn web_fetch_auto_review_audits_actual_url_and_verdict() {
 // Given: per-call automatic review / When: the reviewer approves at critical risk /
 // Then: the user decides through the approval gate, and only their answer is audited.
 #[tokio::test]
-async fn web_fetch_critical_approval_is_handed_to_the_user() {
+async fn web_fetch_critical_verdict_is_handed_to_the_user_only_with_fallback() {
     for approved in [true, false] {
         let bus = Arc::new(EventBus::new(128));
         let executor = ToolExecutor::with_standard_tools(
@@ -254,12 +254,13 @@ async fn web_fetch_critical_approval_is_handed_to_the_user() {
                 json!({"url":"http://127.0.0.1/"}),
             )),
             Ok(text_response(
-                r#"{"approve":true,"reason":"sends private data","risk_level":"critical","authorization_level":"high"}"#,
+                r#"{"approve":true,"reason":"sends private data","risk_level":"critical","scope_match":"full"}"#,
                 FinishReason::Stop,
             )),
             Ok(text_response("finished", FinishReason::Stop)),
         ]));
         let runtime = AgentRuntime::new(Arc::clone(&bus), Arc::new(executor), model.clone());
+        runtime.set_sandbox_escalation(config::EscalationApproval::Auto, true);
         let mut events = bus.subscribe();
         let responder = spawn_approval_responder(Arc::clone(&bus), bus.subscribe(), approved);
         let run_id = runtime
@@ -270,16 +271,8 @@ async fn web_fetch_critical_approval_is_handed_to_the_user() {
                 RunConfig::default(),
             )
             .unwrap();
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(10), runtime.wait(run_id))
-                .await
-                .expect("critical approval run timed out"),
-            Ok(AgentRunPhase::Done)
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(5), responder)
-            .await
-            .expect("critical approval responder timed out")
-            .expect("responder");
+        assert_eq!(runtime.wait(run_id).await, Ok(AgentRunPhase::Done));
+        responder.await.expect("responder");
         let events = drain_events(&mut events).await;
         assert!(events.iter().any(|event| matches!(
             &event.kind,
@@ -305,10 +298,17 @@ async fn web_fetch_critical_approval_is_handed_to_the_user() {
                 _ => None,
             })
             .collect();
-        assert_eq!(audits.len(), 1, "{audits:?}");
-        assert_eq!(audits[0]["reviewer"], "user_review");
+        assert_eq!(audits.len(), 2, "{audits:?}");
+        assert_eq!(audits[0]["reviewer"], "auto_review");
+        assert!(
+            audits[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("sends private data")
+        );
+        assert_eq!(audits[1]["reviewer"], "user_review");
         assert_eq!(
-            audits[0]["decision"],
+            audits[1]["decision"],
             if approved { "allow" } else { "deny" }
         );
     }
@@ -651,8 +651,10 @@ impl browser::agent::PageProvider for OnePage {
 
 #[tokio::test]
 async fn browser_upload_runs_only_after_its_review_approves() {
-    let approve = r#"{"approve":true,"reason":"requested","risk_level":"medium","authorization_level":"high"}"#;
-    let deny = r#"{"approve":false,"reason":"unrelated site","risk_level":"high","authorization_level":"none"}"#;
+    let approve =
+        r#"{"approve":true,"reason":"requested","risk_level":"medium","scope_match":"full"}"#;
+    let deny =
+        r#"{"approve":false,"reason":"unrelated site","risk_level":"high","scope_match":"full"}"#;
     for (verdict, uploads) in [(approve, true), (deny, false), ("not a verdict", false)] {
         // Given: a run whose page shows a file input and a workspace file to
         // upload, with a reviewer that answers `verdict`.

@@ -26,7 +26,7 @@ impl AgentModel for PausedReviewer {
         self.entered.wait().await;
         self.release.wait().await;
         Ok(support::text_response(
-            r#"{"approve":true,"reason":"requested action","risk_level":"low","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high"}"#,
+            r#"{"approve":true,"reason":"requested action","risk_level":"low","scope_match":"full"}"#,
             FinishReason::Stop,
         ))
     }
@@ -46,7 +46,7 @@ impl Sandbox for ProbeSandbox {
     }
 }
 
-async fn review_with_settings(next: (EscalationApproval, bool)) {
+async fn review_with_settings(next: (EscalationApproval, bool), round_trip: bool) {
     // Given: a shell executor whose approving reviewer pauses after taking the settings snapshot.
     let bus = Arc::new(EventBus::new(32));
     let mut events = bus.subscribe();
@@ -78,12 +78,15 @@ async fn review_with_settings(next: (EscalationApproval, bool)) {
     let update = async {
         model.entered.wait().await;
         runtime.set_sandbox_escalation(next.0, next.1);
+        if round_trip {
+            runtime.set_sandbox_escalation(EscalationApproval::Auto, false);
+        }
         model.release.wait().await;
     };
     let (result, ()) = async { tokio::join!(execution, update) }.await;
     let result = result.expect("execute");
     // Then: only an unchanged snapshot may reach unsandboxed execution.
-    let changed = next != (EscalationApproval::Auto, false);
+    let changed = round_trip || next != (EscalationApproval::Auto, false);
     assert_eq!(result.is_error, changed);
     assert_eq!(*host.0.lock().expect("probe"), usize::from(!changed));
     let diagnostic = async {
@@ -111,22 +114,27 @@ async fn review_with_settings(next: (EscalationApproval, bool)) {
 
 #[tokio::test]
 async fn escalation_approved_but_settings_flipped_to_off_during_review_is_denied() {
-    review_with_settings((EscalationApproval::Off, false)).await;
+    review_with_settings((EscalationApproval::Off, false), false).await;
 }
 
 #[tokio::test]
 async fn escalation_approved_with_mode_changed_during_review_is_denied() {
-    review_with_settings((EscalationApproval::User, false)).await;
+    review_with_settings((EscalationApproval::User, false), false).await;
 }
 
 #[tokio::test]
 async fn escalation_approve_with_unchanged_settings_still_approves() {
-    review_with_settings((EscalationApproval::Auto, false)).await;
+    review_with_settings((EscalationApproval::Auto, false), false).await;
 }
 
 #[tokio::test]
 async fn escalation_approved_with_fallback_changed_during_review_is_denied() {
-    review_with_settings((EscalationApproval::Auto, true)).await;
+    review_with_settings((EscalationApproval::Auto, true), false).await;
+}
+
+#[tokio::test]
+async fn escalation_approval_does_not_revive_after_round_trip() {
+    review_with_settings((EscalationApproval::User, false), true).await;
 }
 
 #[tokio::test]

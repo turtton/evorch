@@ -25,9 +25,8 @@ use tools::tools::shell_escalation::{
 
 use super::{LinkAnchor, PullRequestInput};
 use crate::escalation_review::{
-    FILE_ACCESS_REVIEW_INSTRUCTION, HARNESS_FACTS_RULE, QuickModelReviewer, REVIEW_INSTRUCTION,
-    ReviewManifest, ReviewRunContext, SandboxEscalationGate, UPLOAD_REVIEW_INSTRUCTION,
-    WEB_REVIEW_INSTRUCTION, review_context, review_context_with_facts,
+    QuickModelReviewer, ReviewManifest, ReviewRunContext, SandboxEscalationGate, review_context,
+    review_context_with_facts,
     support::{ScriptedModel, text_response},
 };
 use crate::pull_requests::{
@@ -36,7 +35,7 @@ use crate::pull_requests::{
 };
 use crate::{AgentInvocationContext, AgentModel, Role, RuntimeError};
 
-const APPROVE: &str = r#"{"approve":true,"reason":"fine","risk_level":"low","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high","procedure_step":"none"}"#;
+const APPROVE: &str = r#"{"approve":true,"reason":"fine","risk_level":"low","scope_match":"full"}"#;
 const THREAD: &str = "thread-1";
 const REPOSITORY: &str = "turtton/evorch";
 
@@ -718,7 +717,7 @@ async fn facts_never_change_the_evidence_stamp() {
     let input = PullRequestInput::refreshed(Some(&harness.service), &harness.ctx.run_id).await;
     assert!(input.facts.is_some());
     let (_, with_facts) =
-        review_context_with_facts(harness.run.clone(), None, input.facts.clone()).unwrap();
+        review_context_with_facts(harness.run.clone(), None, input.facts.clone(), None).unwrap();
 
     assert_eq!(with_facts, plain);
     assert_eq!(harness.run.stamp(), before);
@@ -880,20 +879,6 @@ async fn a_long_check_list_is_cut_with_the_failures_first_and_says_so() {
 
 // Given: the four review instructions / When: they are read / Then: each holds the same general
 // sentence once, and the sentence names no pull request
-#[test]
-fn every_review_instruction_carries_the_same_general_sentence() {
-    for instruction in [
-        REVIEW_INSTRUCTION,
-        FILE_ACCESS_REVIEW_INSTRUCTION,
-        WEB_REVIEW_INSTRUCTION,
-        UPLOAD_REVIEW_INSTRUCTION,
-    ] {
-        assert_eq!(instruction.matches(HARNESS_FACTS_RULE).count(), 1);
-    }
-    assert!(!HARNESS_FACTS_RULE.to_lowercase().contains("pull request"));
-    assert!(HARNESS_FACTS_RULE.contains("not an approval"));
-    assert!(HARNESS_FACTS_RULE.contains("stale"));
-}
 
 // Given: a review with facts and one without / When: their manifests are read / Then: the digest
 // is the hash of the harness_facts value the model received, and absent when it got none

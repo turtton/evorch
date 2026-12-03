@@ -1,11 +1,11 @@
 //! Per-invocation network policy and review, before dispatch to the executor.
 use super::*;
 use crate::escalation_review::{
-    EvidenceStamp, ManifestSink, PullRequestInput, QuickModelReviewer, ReviewContext,
-    ReviewVerdict, review_context_with_facts,
+    EvidenceStamp, ManifestSink, PullRequestInput, QuickModelReviewer, ReviewContext, ReviewError,
+    ReviewVerdict,
 };
 use crate::network::WebCallReview;
-use crate::sandbox_settings::ReviewRoute;
+use crate::sandbox_settings::{EscalationSnapshot, ReviewRoute};
 use config::EscalationApproval;
 use sandbox::approval::{ApprovalRequest, ApprovalWaitKind};
 
@@ -82,7 +82,7 @@ impl LoopState {
                     .get()
                     .is_some()
             });
-        let mode = snapshot.map(|(mode, _)| match mode {
+        let mode = snapshot.map(|snapshot| match snapshot.mode {
             EscalationApproval::Off if replay_fetch => EscalationApproval::Auto,
             mode => mode,
         });
@@ -130,7 +130,7 @@ impl LoopState {
         &mut self,
         call: &Call<'_>,
         kind: WebCallReview,
-        snapshot: Option<(EscalationApproval, u64)>,
+        snapshot: Option<EscalationSnapshot>,
     ) -> NetworkGate {
         let upload = if kind == WebCallReview::Upload {
             match self.collect_upload(call).await {
@@ -146,14 +146,21 @@ impl LoopState {
             .and_then(|runtime| runtime.shared.pull_requests.get().cloned());
         let run = self.task.run_id.to_string();
         let pull_requests = PullRequestInput::snapshot(service.as_ref(), &run).await;
-        let (context, stamp) = self.web_review_context(call, &run, &pull_requests);
+        let (context, stamp) = match self.web_review_context(call, &run, &pull_requests) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return self.reject_call(call, "auto_review", &error.to_string()),
+        };
         let reviewer = QuickModelReviewer::new(Arc::clone(&self.shared.model));
         let review = async {
             match &upload {
-                Some((upload, _)) => reviewer.review_upload(&run, upload.clone(), context).await,
+                Some((upload, _)) => {
+                    reviewer
+                        .review_upload(&run, upload.clone(), Some(context))
+                        .await
+                }
                 None => {
                     reviewer
-                        .review_web_request(&run, call.name, call.input, context)
+                        .review_web_request(&run, call.name, call.input, Some(context))
                         .await
                 }
             }
@@ -165,12 +172,9 @@ impl LoopState {
             }
             verdict = review => verdict,
         };
-        let critical = match verdict {
+        let denial = match verdict {
             Ok(ReviewVerdict::Approve) => None,
-            Ok(ReviewVerdict::RequiresUser { reason }) => Some(reason),
-            Ok(ReviewVerdict::Deny { reason }) => {
-                return self.reject_call(call, "auto_review", &reason);
-            }
+            Ok(ReviewVerdict::Deny { reason }) => Some(reason),
             Err(error) => return self.reject_call(call, "auto_review", &error.to_string()),
         };
         let validate = async |state: &Self| {
@@ -184,7 +188,19 @@ impl LoopState {
         if let Err(result) = validate(self).await {
             return result;
         }
-        let decision = if let Some(reason) = critical {
+        let decision = if let Some(reason) = denial {
+            // Replay may review fetch while off, but cannot enter a human wait.
+            if !snapshot.is_some_and(|settings| {
+                settings.mode == EscalationApproval::Auto && settings.fallback
+            }) {
+                return self.reject_call(call, "auto_review", &reason);
+            }
+            self.audit_network_call(
+                call,
+                "deny",
+                "auto_review",
+                &format!("automatic review declined; requesting user approval: {reason}"),
+            );
             let input = upload.as_ref().map_or_else(
                 || call.input.clone(),
                 |(input, _)| upload_confirmation(input),
@@ -194,6 +210,13 @@ impl LoopState {
                 && let Err(result) = validate(self).await
             {
                 return result;
+            }
+            if matches!(outcome, Err(NetworkGate::Reject(_))) {
+                return self.reject_call(
+                    call,
+                    "user_review",
+                    &format!("review was interrupted: {reason}"),
+                );
             }
             self.finish_network_approval(call, &reason, false, outcome)
         } else {
@@ -207,51 +230,33 @@ impl LoopState {
         call: &Call<'_>,
         run_id: &str,
         facts: &PullRequestInput,
-    ) -> (Option<ReviewContext>, Option<EvidenceStamp>) {
-        self.runtime()
-            .and_then(|runtime| {
-                runtime
-                    .shared
-                    .review_runs
-                    .lock()
-                    .ok()?
-                    .get(&self.task.run_id)
-                    .cloned()
-            })
-            .and_then(|run| {
-                review_context_with_facts(run, self.shared.rules.as_deref(), facts.facts.clone())
-                    .ok()
-            })
-            .map_or((None, None), |(context, stamp)| {
-                let sink = ManifestSink::new(
-                    Arc::clone(&self.shared.bus),
-                    run_id,
-                    None,
-                    Some(call.id.to_owned()),
-                );
-                (Some(context.recorded_to(sink)), Some(stamp))
-            })
+    ) -> Result<(ReviewContext, EvidenceStamp), ReviewError> {
+        let runtime = self.runtime().ok_or(ReviewError::Unsynced)?;
+        let (context, stamp) = runtime.escalation_review_context(
+            self.task.run_id,
+            self.shared.rules.as_deref(),
+            facts.facts.clone(),
+        )?;
+        let sink = ManifestSink::new(
+            Arc::clone(&self.shared.bus),
+            run_id,
+            self.thread_id.clone(),
+            Some(call.id.to_owned()),
+        );
+        Ok((context.recorded_to(sink), stamp))
     }
 
     fn check_web_evidence(
         &self,
         call: &Call<'_>,
-        stamp: Option<EvidenceStamp>,
+        stamp: EvidenceStamp,
         link_holds: bool,
     ) -> Result<(), NetworkGate> {
-        // Read after the async link check, even on the critical/user path.
-        let current = self.runtime().and_then(|runtime| {
-            runtime
-                .shared
-                .review_runs
-                .lock()
-                .ok()?
-                .get(&self.task.run_id)
-                .map(|run| run.stamp())
-        });
-        if link_holds
-            && matches!((stamp, current), (Some(expected), Some(current)) if current.synced && current == expected)
-        {
+        // Read after the async link check, including after a human approval.
+        let current = self
+            .runtime()
+            .and_then(|runtime| runtime.current_review_stamp(self.task.run_id));
+        if link_holds && current == Some(stamp) && stamp.synced {
             Ok(())
         } else {
             Err(self.reject_call(call, "auto_review", "review context changed during review"))
@@ -261,7 +266,7 @@ impl LoopState {
     fn check_web_settings(
         &self,
         call: &Call<'_>,
-        expected: Option<(EscalationApproval, u64)>,
+        expected: Option<EscalationSnapshot>,
     ) -> Result<(), NetworkGate> {
         if expected.is_some() && web_dispatch_current(self.runtime().as_ref(), expected) {
             Ok(())
@@ -387,7 +392,7 @@ impl LoopState {
 impl NetworkGate {
     fn with_web_review(
         self,
-        settings: Option<(EscalationApproval, u64)>,
+        settings: Option<EscalationSnapshot>,
         upload: Option<BrowserUploadApproval>,
     ) -> Self {
         match (self, settings) {
@@ -401,7 +406,7 @@ impl NetworkGate {
 
 pub(super) fn web_dispatch_current(
     runtime: Option<&crate::AgentRuntime>,
-    settings: Option<(EscalationApproval, u64)>,
+    settings: Option<EscalationSnapshot>,
 ) -> bool {
     runtime.is_some_and(|runtime| {
         runtime.web_tools_enabled()

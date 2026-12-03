@@ -106,6 +106,7 @@ impl PageProvider for Page {
 enum DuringApproval {
     Keep,
     SwitchOff,
+    RoundTrip,
     ReplaceDocument,
     UpdateSource,
 }
@@ -131,7 +132,7 @@ impl Execution {
         let (runtime, mut state, cancel) = fixture();
         let effects = Arc::new(AtomicUsize::new(0));
         let model = Arc::new(ScriptedModel::new(verdict.map(|approve| Ok(text_response(
-            &json!({"approve":approve,"reason":"test verdict","risk_level":"low","authorization_level":"high"}).to_string(),
+            &json!({"approve":approve,"reason":"test verdict","risk_level":"low","scope_match":"full"}).to_string(),
             FinishReason::Stop,
         )))));
         state.shared.model = model.clone();
@@ -214,6 +215,10 @@ impl Execution {
                                 match pending_action {
                                     DuringApproval::Keep => {}
                                     DuringApproval::SwitchOff => self.runtime.set_sandbox_escalation(Off, false),
+                                    DuringApproval::RoundTrip => {
+                                        self.runtime.set_sandbox_escalation(Off, false);
+                                        self.runtime.set_sandbox_escalation(Auto, true);
+                                    }
                                     DuringApproval::ReplaceDocument => { self.target.document.fetch_add(1, Ordering::SeqCst); }
                                     DuringApproval::UpdateSource => {
                                         std::fs::write(self.workspace.path().join("report.txt"), "a later revision").unwrap();
@@ -274,7 +279,7 @@ async fn one_web_call_uses_only_its_selected_route() {
         ] {
             let mut fixture =
                 Execution::new(verdict, true, true, ApprovalPolicy::allow_all()).await;
-            fixture.runtime.set_sandbox_escalation(mode, true);
+            fixture.runtime.set_sandbox_escalation(mode, false);
             let input = if name == "browser_upload_file" {
                 json!({"ref":"e7","paths":[fixture.workspace.path().join("report.txt")]})
             } else {
@@ -580,6 +585,103 @@ async fn yolo_cannot_override_web_or_upload_safeguards() {
         assert!(!ok, "{case}: {events:?}");
         assert_eq!(fixture.effects.load(Ordering::SeqCst), 0, "{case}");
         assert!(fixture.model.observed().await.is_empty());
+        assert!(!events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::Tool(ToolEvent::ApprovalRequested { .. })
+        )));
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn web_and_upload_policy_denial_handoffs_follow_fallback_and_keep_the_reason() {
+    for name in ["web_fetch", "browser_upload_file"] {
+        for (approve, risk, scope) in [
+            (true, "critical", "full"),
+            (false, "low", "unknown"),
+            (false, "high", "partial"),
+        ] {
+            for (fallback, human, pending_action, expected) in [
+                (false, None, DuringApproval::Keep, false),
+                (true, Some(false), DuringApproval::Keep, false),
+                (true, Some(true), DuringApproval::Keep, true),
+                (true, Some(true), DuringApproval::RoundTrip, false),
+                (true, None, DuringApproval::Keep, false),
+            ] {
+                let mut fixture =
+                    Execution::new(None, true, true, ApprovalPolicy::allow_all()).await;
+                fixture.model = Arc::new(ScriptedModel::new([Ok(text_response(&json!({
+                    "approve":approve,"reason":"effect on the selected target","risk_level":risk,"scope_match":scope,
+                }).to_string(),FinishReason::Stop))]));
+                fixture.state.shared.model = fixture.model.clone();
+                fixture.runtime.set_sandbox_escalation(Auto, fallback);
+                let input = if name == "browser_upload_file" {
+                    json!({"ref":"e7","paths":[fixture.workspace.path().join("report.txt")]})
+                } else {
+                    json!({"url":URL})
+                };
+                let (ok, events) = fixture.invoke(name, input, human, pending_action).await;
+                assert_eq!(ok, expected, "{name}/{risk}/{scope}/{human:?}");
+                assert_eq!(
+                    fixture.effects.load(Ordering::SeqCst),
+                    usize::from(expected)
+                );
+                assert_eq!(fixture.model.observed().await.len(), 1);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(
+                            event.kind,
+                            EventKind::Tool(ToolEvent::ApprovalRequested { .. })
+                        ))
+                        .count(),
+                    usize::from(fallback)
+                );
+                // The original refusal is observable even when it hands off or its snapshot goes stale.
+                assert!(events.iter().any(|event| matches!(&event.kind,EventKind::Diagnostic(d) if d.code == diagnostic_codes::TOOL_CALL_ACCESS && d.detail.contains("effect on the selected target"))));
+                fixture.finish().await;
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_off_fetch_and_model_errors_never_handoff() {
+    for (name, replay_off) in [
+        ("web_fetch", true),
+        ("web_fetch", false),
+        ("browser_upload_file", false),
+    ] {
+        let mut fixture = Execution::new(None, true, true, ApprovalPolicy::allow_all()).await;
+        let review = if replay_off {
+            let _ = fixture
+                .runtime
+                .clone()
+                .with_thread_replay_web_fetch_review();
+            fixture.runtime.set_sandbox_escalation(Off, true);
+            Ok(text_response(
+                r#"{"approve":true,"reason":"critical effect","risk_level":"critical","scope_match":"full"}"#,
+                FinishReason::Stop,
+            ))
+        } else {
+            fixture.runtime.set_sandbox_escalation(Auto, true);
+            Err(crate::RuntimeError::Model {
+                reason: "provider unavailable".into(),
+            })
+        };
+        fixture.model = Arc::new(ScriptedModel::new([review]));
+        fixture.state.shared.model = fixture.model.clone();
+        let input = if name == "browser_upload_file" {
+            json!({"ref":"e7","paths":[fixture.workspace.path().join("report.txt")]})
+        } else {
+            json!({"url":URL})
+        };
+        let (ok, events) = fixture
+            .invoke(name, input, None, DuringApproval::Keep)
+            .await;
+        assert!(!ok);
+        assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.model.observed().await.len(), 1);
         assert!(!events.iter().any(|event| matches!(
             event.kind,
             EventKind::Tool(ToolEvent::ApprovalRequested { .. })

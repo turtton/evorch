@@ -18,10 +18,13 @@ use tools::{
 
 use super::{
     CONSECUTIVE_DENIAL_LIMIT, HarnessFacts, LinkAnchor, PullRequestInput, QuickModelReviewer,
-    ReviewContext, ReviewError, ReviewVerdict, review_context_with_facts,
+    ReviewContext, ReviewError, ReviewVerdict,
 };
 use crate::{
-    RunId, pull_requests::PullRequestService, runtime::Shared, sandbox_settings::ReviewRoute,
+    RunId,
+    pull_requests::PullRequestService,
+    runtime::Shared,
+    sandbox_settings::{EscalationSnapshot, ReviewRoute},
 };
 
 const HUMAN_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -31,23 +34,24 @@ const HUMAN_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct EvidenceStamp {
     pub revision: u64,
     pub synced: bool,
+    pub(crate) lane: Option<(u64, u64)>,
 }
 
-/// The pull request link an automatic review used, noted once the review has a verdict so the
-/// final check can tell that the link changed while the review ran. Facts that are merely newer
-/// do not change it: only the link's own lifecycle does.
+/// The link and context snapshot used by an automatic review. A provider failure
+/// after a snapshot was taken cannot reopen a stale call via human fallback.
+/// Newer facts do not change the link; only its lifecycle does.
 #[derive(Default)]
-struct LinkWatch(Mutex<Option<LinkAnchor>>);
+struct LinkWatch(Mutex<Option<(LinkAnchor, EvidenceStamp)>>);
 
 impl LinkWatch {
-    fn note(&self, anchor: LinkAnchor) {
+    fn note(&self, anchor: LinkAnchor, stamp: EvidenceStamp) {
         *self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anchor);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((anchor, stamp));
     }
 
-    fn noted(&self) -> Option<LinkAnchor> {
+    fn noted(&self) -> Option<(LinkAnchor, EvidenceStamp)> {
         *self
             .0
             .lock()
@@ -183,20 +187,16 @@ impl SandboxEscalationGate {
         ctx: &ToolExecutionContext,
         harness_facts: Option<HarnessFacts>,
     ) -> Option<(ReviewContext, EvidenceStamp)> {
-        let shared = self.runtime.as_ref().and_then(Weak::upgrade)?;
-        let run_id = ctx.run_id.parse::<crate::RunId>().ok()?;
-        let run = shared
-            .review_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&run_id)
-            .cloned()?;
+        let runtime = crate::AgentRuntime::from_weak(self.runtime.as_ref()?)?;
+        let shared = &runtime.shared;
+        let run_id = ctx.run_id.parse::<RunId>().ok()?;
         let rules = match shared.project_of(run_id) {
             Some(project) => project.rules.clone(),
             None => shared.rules(),
         };
-        let (context, stamp) =
-            review_context_with_facts(run, rules.as_deref(), harness_facts).ok()?;
+        let (context, stamp) = runtime
+            .escalation_review_context(run_id, rules.as_deref(), harness_facts)
+            .ok()?;
         let sink = super::ManifestSink::new(
             self.bus.clone(),
             &ctx.run_id,
@@ -206,7 +206,7 @@ impl SandboxEscalationGate {
         Some((context.recorded_to(sink), stamp))
     }
 
-    fn current_stamp(&self, ctx: &ToolExecutionContext) -> Option<EvidenceStamp> {
+    fn input_stamp(&self, ctx: &ToolExecutionContext) -> Option<EvidenceStamp> {
         let shared = self.runtime.as_ref()?.upgrade()?;
         let run_id = ctx.run_id.parse::<crate::RunId>().ok()?;
         shared
@@ -215,6 +215,52 @@ impl SandboxEscalationGate {
             .ok()?
             .get(&run_id)
             .map(|run| run.stamp())
+    }
+
+    fn settings_snapshot(&self) -> Option<EscalationSnapshot> {
+        let shared = self.runtime.as_ref().and_then(Weak::upgrade);
+        EscalationSnapshot::read(
+            &self.settings,
+            shared
+                .as_ref()
+                .map(|shared| &shared.sandbox_escalation_revision),
+        )
+    }
+
+    async fn invalidation(
+        &self,
+        ctx: &ToolExecutionContext,
+        settings: Option<EscalationSnapshot>,
+        starting_stamp: Option<EvidenceStamp>,
+        reviewed_stamp: Option<EvidenceStamp>,
+        watch: &LinkWatch,
+    ) -> Option<&'static str> {
+        let watched = watch.noted();
+        let link_changed = if let Some((anchor, _)) = watched {
+            !anchor
+                .still_holds(self.pull_request_service().as_ref(), &ctx.run_id)
+                .await
+        } else {
+            false
+        };
+        let stamp = reviewed_stamp.or(watched.map(|(_, stamp)| stamp));
+        let review_changed = stamp.is_some_and(|expected| {
+            self.runtime
+                .as_ref()
+                .and_then(crate::AgentRuntime::from_weak)
+                .and_then(|runtime| runtime.current_review_stamp(ctx.run_id.parse().ok()?))
+                != Some(expected)
+        });
+        if link_changed
+            || review_changed
+            || starting_stamp.is_some_and(|stamp| self.input_stamp(ctx) != Some(stamp))
+        {
+            Some("review context changed during review")
+        } else if settings.is_none() || self.settings_snapshot() != settings {
+            Some("settings changed during review")
+        } else {
+            None
+        }
     }
 
     /// The run's breaker state: the shared streaks, the run, and how many real
@@ -297,8 +343,8 @@ impl SandboxEscalationGate {
         H: FnOnce() -> HF,
         HF: Future<Output = EscalationDecision>,
     {
-        let settings = self.settings.lock().ok().map(|settings| *settings);
-        let route = ReviewRoute::from_mode(settings.map(|(mode, _)| mode));
+        let settings = self.settings_snapshot();
+        let route = ReviewRoute::from_mode(settings.map(|settings| settings.mode));
         if route == ReviewRoute::Unreviewed {
             // Neither reviewer nor user is consulted, nothing is pending that
             // settings or context could invalidate, and the denial breaker is
@@ -306,7 +352,7 @@ impl SandboxEscalationGate {
             self.diagnose(ctx, DiagnosticSeverity::Info, ESCALATION_VERDICT_YOLO);
             return EscalationDecision::Approve;
         }
-        let starting_stamp = self.current_stamp(ctx);
+        let starting_stamp = self.input_stamp(ctx);
         let mut reviewed_stamp = None;
         // Capture the input generation in every mode: a valid human approval
         // in User mode resets the same run-local streak as an Auto approval.
@@ -324,31 +370,65 @@ impl SandboxEscalationGate {
             ReviewRoute::Unreviewed => unreachable!("handled without a pending review"),
             ReviewRoute::User => human().await,
             ReviewRoute::Reviewer => {
-                let fallback = settings.is_some_and(|(_, fallback)| fallback);
+                let fallback = settings.is_some_and(|settings| settings.fallback);
                 if let Some(decision) = self.suspended_decision(ctx, label, &streak) {
                     // Neither the reviewer nor the user is asked, even with fallback.
                     decision
                 } else {
-                    self.review_automatically(
-                        review,
-                        |handoff| {
-                            let streak = &streak;
-                            async move {
-                                // Admission is ordered against concurrent denials
-                                // by suspension's mutex, not by dialog emission.
-                                if let Some(decision) = self.suspended_decision(ctx, label, streak)
-                                {
-                                    return decision;
+                    let verdict = match &self.reviewer {
+                        Some(reviewer) => review(Arc::clone(reviewer)).await,
+                        None => Err(ReviewError::Model),
+                    };
+                    if let Ok((_, stamp)) = &verdict {
+                        reviewed_stamp = *stamp;
+                    }
+                    let review_status = if verdict.is_err() {
+                        "failed"
+                    } else {
+                        "declined"
+                    };
+                    let denial = match verdict {
+                        Ok((ReviewVerdict::Approve, _)) => None,
+                        Ok((ReviewVerdict::Deny { reason }, _)) => {
+                            counted = Some(reason.clone());
+                            Some(reason)
+                        }
+                        Err(error) => Some(error.to_string()),
+                    };
+                    match denial {
+                        None => EscalationDecision::Approve,
+                        Some(reason) if fallback => {
+                            // Do not hand off an invalid snapshot or bypass the breaker.
+                            if let Some(stale) = self
+                                .invalidation(ctx, settings, starting_stamp, reviewed_stamp, watch)
+                                .await
+                            {
+                                counted = None;
+                                EscalationDecision::Deny {
+                                    reason: format!("{stale}: {reason}"),
                                 }
-                                self.diagnose(ctx, DiagnosticSeverity::Info, &handoff);
-                                human().await
+                            } else if let Some(decision) =
+                                self.suspended_decision(ctx, label, &streak)
+                            {
+                                decision
+                            } else {
+                                self.diagnose(ctx, DiagnosticSeverity::Info, &format!(
+                                    "automatic review {review_status}; requesting user approval: {reason}"
+                                ));
+                                match human().await {
+                                    EscalationDecision::Deny {
+                                        reason: human_reason,
+                                    } => EscalationDecision::Deny {
+                                        reason: format!(
+                                            "{human_reason}; automatic review: {reason}"
+                                        ),
+                                    },
+                                    other => other,
+                                }
                             }
-                        },
-                        fallback,
-                        &mut reviewed_stamp,
-                        &mut counted,
-                    )
-                    .await
+                        }
+                        Some(reason) => EscalationDecision::Deny { reason },
+                    }
                 }
             }
         };
@@ -357,33 +437,17 @@ impl SandboxEscalationGate {
         }
         // Environmental invalidation neither counts a denial nor resets the
         // streak, regardless of the model's or human's final answer.
-        let link_changed = match watch.noted() {
-            Some(anchor) => {
-                !anchor
-                    .still_holds(self.pull_request_service().as_ref(), &ctx.run_id)
-                    .await
-            }
-            None => false,
-        };
-        let current = self.settings.lock().ok().map(|settings| *settings);
-        let current_stamp = self.current_stamp(ctx);
-        // An initially unsynced snapshot still permits a human decision when
-        // unchanged. Automatic review rejects unsynced evidence at its entry.
-        let context_changed = link_changed
-            || [starting_stamp, reviewed_stamp]
-                .into_iter()
-                .flatten()
-                .any(|stamp| current_stamp != Some(stamp));
-        let settings_changed = current.is_none() || current != settings;
-        let decision = if context_changed || settings_changed {
-            counted = None;
+        let invalidation = self
+            .invalidation(ctx, settings, starting_stamp, reviewed_stamp, watch)
+            .await;
+        let decision = if let Some(reason) = invalidation {
+            let original = counted.take();
             if matches!(decision, EscalationDecision::Approve) {
                 EscalationDecision::Deny {
-                    reason: if context_changed {
-                        "review context changed during review".into()
-                    } else {
-                        format!("{label} settings changed during review")
-                    },
+                    reason: original.map_or_else(
+                        || reason.to_owned(),
+                        |original| format!("{reason}; automatic review: {original}"),
+                    ),
                 }
             } else {
                 decision
@@ -412,7 +476,7 @@ impl SandboxEscalationGate {
                         .escalation_denials
                         .record_denial(*run_id, *user_inputs, reason);
                 }
-                // Environment failures, critical handoffs, and approvals voided
+                // Environment failures and approvals voided
                 // by a context change neither count nor reset.
                 (EscalationDecision::Deny { .. } | EscalationDecision::Suspended { .. }, None) => {}
                 (EscalationDecision::Shutdown(_), _) => {}
@@ -429,55 +493,6 @@ impl SandboxEscalationGate {
             EscalationDecision::Shutdown(_) => {}
         }
         decision
-    }
-
-    /// One automatic review: the reviewer's verdict, then the user when the
-    /// model approved a critical action or declined with fallback enabled.
-    /// `counted` receives the reviewer's denial reason. The human callback
-    /// receives a diagnostic and rechecks suspension before opening a dialog.
-    async fn review_automatically<R, RF, H, HF>(
-        &self,
-        review: R,
-        human: H,
-        fallback: bool,
-        reviewed_stamp: &mut Option<EvidenceStamp>,
-        counted: &mut Option<String>,
-    ) -> EscalationDecision
-    where
-        R: FnOnce(Arc<QuickModelReviewer>) -> RF,
-        RF: Future<Output = Result<(ReviewVerdict, Option<EvidenceStamp>), ReviewError>>,
-        H: FnOnce(String) -> HF,
-        HF: Future<Output = EscalationDecision>,
-    {
-        let verdict = match &self.reviewer {
-            Some(reviewer) => review(Arc::clone(reviewer)).await,
-            None => Err(ReviewError::Model),
-        };
-        if let Ok((_, stamp)) = &verdict {
-            *reviewed_stamp = *stamp;
-        }
-        let (reason, requires_user) = match verdict {
-            Ok((ReviewVerdict::Approve, _)) => (None, false),
-            Ok((ReviewVerdict::RequiresUser { reason }, _)) => (Some(reason), true),
-            Ok((ReviewVerdict::Deny { reason }, _)) => {
-                *counted = Some(reason.clone());
-                (Some(reason), false)
-            }
-            Err(error) => (Some(error.to_string()), false),
-        };
-        match reason {
-            None => EscalationDecision::Approve,
-            Some(reason) if requires_user => {
-                human(format!("automatic review requires user approval: {reason}")).await
-            }
-            Some(reason) if fallback => {
-                human(format!(
-                    "automatic review declined; requesting user approval: {reason}"
-                ))
-                .await
-            }
-            Some(reason) => EscalationDecision::Deny { reason },
-        }
     }
 }
 
@@ -550,6 +565,9 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
                     (Some(context), Some(stamp))
                 });
+                if let Some(stamp) = stamp {
+                    watch.note(input.anchor, stamp);
+                }
                 let verdict = reviewer
                     .review_execution_with_context(
                         &ctx.run_id,
@@ -559,9 +577,6 @@ impl ShellEscalationGate for SandboxEscalationGate {
                         execution,
                     )
                     .await;
-                if verdict.is_ok() {
-                    watch.note(input.anchor);
-                }
                 verdict.map(|verdict| (verdict, stamp))
             },
             || self.human(ctx, command, justification, access, execution.operation),
@@ -590,12 +605,12 @@ impl ShellEscalationGate for SandboxEscalationGate {
                 let (context, stamp) = snapshot.map_or((None, None), |(context, stamp)| {
                     (Some(context), Some(stamp))
                 });
+                if let Some(stamp) = stamp {
+                    watch.note(input.anchor, stamp);
+                }
                 let verdict = reviewer
                     .review_file_access(&ctx.run_id, request, context)
                     .await;
-                if verdict.is_ok() {
-                    watch.note(input.anchor);
-                }
                 verdict.map(|verdict| (verdict, stamp))
             },
             || self.human_file_access(ctx, request),
@@ -652,40 +667,6 @@ mod evidence_tests {
             },
             run,
         )
-    }
-
-    #[tokio::test]
-    async fn requires_user_verdict_asks_user_even_without_deny_fallback() {
-        for approved in [false, true] {
-            let (_runtime, gate, ctx, _run) = fixture();
-            let asked = std::sync::atomic::AtomicBool::new(false);
-            let decision = gate
-                .arbitrate(
-                    &ctx,
-                    "test",
-                    |_| async {
-                        Ok((
-                            ReviewVerdict::RequiresUser {
-                                reason: "forced push".into(),
-                            },
-                            None,
-                        ))
-                    },
-                    || async {
-                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
-                        if approved {
-                            EscalationDecision::Approve
-                        } else {
-                            EscalationDecision::Deny {
-                                reason: "shell escalation denied by user".into(),
-                            }
-                        }
-                    },
-                )
-                .await;
-            assert!(asked.load(std::sync::atomic::Ordering::SeqCst));
-            assert_eq!(matches!(decision, EscalationDecision::Approve), approved);
-        }
     }
 
     #[tokio::test]

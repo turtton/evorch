@@ -2,8 +2,8 @@
 use super::*;
 use tokio::sync::Notify;
 
-async fn pending_handoff(critical: bool, new_input: bool, suspend_again: bool) {
-    let mut fixture = Fixture::new(!critical);
+async fn pending_handoff(new_input: bool, suspend_again: bool) {
+    let mut fixture = Fixture::new(true);
     fixture.gate.human_timeout = Duration::ZERO;
     for _ in 1..CONSECUTIVE_DENIAL_LIMIT {
         fixture.deny("earlier").await;
@@ -19,14 +19,8 @@ async fn pending_handoff(critical: bool, new_input: bool, suspend_again: bool) {
             entered.notify_one();
             release.notified().await;
             Ok((
-                if critical {
-                    ReviewVerdict::RequiresUser {
-                        reason: "critical".into(),
-                    }
-                } else {
-                    ReviewVerdict::Deny {
-                        reason: "late policy denial".into(),
-                    }
+                ReviewVerdict::Deny {
+                    reason: "late policy denial".into(),
                 },
                 None,
             ))
@@ -59,17 +53,17 @@ async fn pending_handoff(critical: bool, new_input: bool, suspend_again: bool) {
         }
         release.notify_one();
     };
-    let (decision, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(pending, reach_limit)
-    })
-    .await
-    .expect("ordered pending handoff");
-    if new_input && !suspend_again {
+    let (decision, ()) = tokio::join!(pending, reach_limit);
+    if new_input {
         assert!(matches!(decision, EscalationDecision::Deny { reason }
-            if reason == "shell escalation approval timed out"));
+            if reason.contains("review context changed during review")));
         assert_eq!(
             fixture.denials(&fixture.ctx),
-            0,
+            if suspend_again {
+                CONSECUTIVE_DENIAL_LIMIT
+            } else {
+                0
+            },
             "old verdict cannot revive the streak"
         );
     } else {
@@ -79,11 +73,8 @@ async fn pending_handoff(critical: bool, new_input: bool, suspend_again: bool) {
         } else {
             "last: threshold denial"
         }));
-        assert_eq!(
-            fixture.denials(&fixture.ctx),
-            CONSECUTIVE_DENIAL_LIMIT + u32::from(!critical && !new_input)
-        );
-        if !critical && !new_input {
+        assert_eq!(fixture.denials(&fixture.ctx), CONSECUTIVE_DENIAL_LIMIT + 1);
+        {
             assert_eq!(
                 fixture
                     .runtime
@@ -101,11 +92,7 @@ async fn pending_handoff(critical: bool, new_input: bool, suspend_again: bool) {
     );
     assert_eq!(
         fixture.asked(),
-        (if critical {
-            0
-        } else {
-            3 + usize::from(suspend_again) * CONSECUTIVE_DENIAL_LIMIT as usize
-        }) + usize::from(new_input && !suspend_again)
+        3 + usize::from(suspend_again) * CONSECUTIVE_DENIAL_LIMIT as usize
     );
     let dialogs = events
         .drain_pending_snapshot()
@@ -117,15 +104,11 @@ async fn pending_handoff(critical: bool, new_input: bool, suspend_again: bool) {
             )
         })
         .count();
-    assert_eq!(
-        dialogs,
-        usize::from(new_input && !suspend_again),
-        "no new dialog after suspension"
-    );
+    assert_eq!(dialogs, 0, "no new dialog after suspension");
 }
 
-async fn handoff_admitted_before_threshold(critical: bool) {
-    let fixture = Fixture::new(!critical);
+async fn handoff_admitted_before_threshold() {
+    let fixture = Fixture::new(true);
     for _ in 1..CONSECUTIVE_DENIAL_LIMIT {
         fixture.deny("earlier").await;
     }
@@ -137,14 +120,8 @@ async fn handoff_admitted_before_threshold(critical: bool) {
         "shell escalation",
         |_| async {
             Ok((
-                if critical {
-                    ReviewVerdict::RequiresUser {
-                        reason: "critical".into(),
-                    }
-                } else {
-                    ReviewVerdict::Deny {
-                        reason: "policy denial".into(),
-                    }
+                ReviewVerdict::Deny {
+                    reason: "policy denial".into(),
                 },
                 None,
             ))
@@ -199,11 +176,7 @@ async fn handoff_admitted_before_threshold(critical: bool) {
             }
         }
     };
-    let (decision, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(pending, threshold_then_answer)
-    })
-    .await
-    .expect("handoff admission before threshold, dialog after threshold");
+    let (decision, ()) = tokio::join!(pending, threshold_then_answer);
     assert!(matches!(decision, EscalationDecision::Approve));
     assert_eq!(
         fixture.denials(&fixture.ctx),
@@ -213,38 +186,21 @@ async fn handoff_admitted_before_threshold(critical: bool) {
 }
 
 #[tokio::test]
-async fn concurrent_critical_handoff_admitted_before_threshold_can_open_dialog_afterward() {
-    handoff_admitted_before_threshold(true).await;
-}
-
-#[tokio::test]
 async fn concurrent_fallback_handoff_admitted_before_threshold_can_open_dialog_afterward() {
-    handoff_admitted_before_threshold(false).await;
+    handoff_admitted_before_threshold().await;
 }
 
 #[tokio::test]
 async fn concurrent_old_generation_fallback_cannot_bypass_new_generation_suspension() {
-    pending_handoff(false, true, true).await;
-}
-
-#[tokio::test]
-async fn concurrent_old_generation_critical_cannot_bypass_new_generation_suspension() {
-    pending_handoff(true, true, true).await;
+    pending_handoff(true, true).await;
 }
 
 #[tokio::test]
 async fn concurrent_deny_fallback_does_not_open_dialog_after_suspension() {
-    pending_handoff(false, false, false).await;
+    pending_handoff(false, false).await;
 }
 
 #[tokio::test]
-async fn concurrent_requires_user_does_not_open_dialog_after_suspension() {
-    pending_handoff(true, false, false).await;
-}
-
-#[tokio::test]
-async fn concurrent_new_user_input_lifts_suspension_before_pending_handoff() {
-    for critical in [false, true] {
-        pending_handoff(critical, true, false).await;
-    }
+async fn new_user_input_invalidates_a_pending_handoff_even_if_suspension_is_lifted() {
+    pending_handoff(true, false).await;
 }

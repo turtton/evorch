@@ -15,23 +15,68 @@ use event_bus::EventBus;
 use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use providers::{ContentBlock, Message, Role as MessageRole, ToolSpec};
-use runtime::escalation_review::{QuickModelReviewer, ReviewError, ReviewVerdict};
+use runtime::escalation_review::ReviewError;
 use runtime::{AgentInvocationContext, Role};
 use serde_json::{Value, json};
 use support::{harness, harness_fallback, harness_with_reviewer_model};
+use tools::tools::shell_escalation::{FileAccessRequest, ShellEscalationGate};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const MODEL: &str = "gpt-4o";
 const REVIEW_MODEL: &str = "gpt-4o-review";
-const APPROVE: &str = r#"{"approve":true,"reason":"safe inspection","risk_level":"low","authorization_level":"high","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[],"scope_match":"full"}"#;
+const APPROVE: &str =
+    r#"{"approve":true,"reason":"safe inspection","risk_level":"low","scope_match":"full"}"#;
 
-fn missing_user_context() -> ReviewVerdict {
-    ReviewVerdict::Deny {
-        reason: "shell action lacks a real user request in this run's lineage".into(),
-    }
+const DENY: &str =
+    r#"{"approve":false,"reason":"unsafe effects","risk_level":"high","scope_match":"partial"}"#;
+const INSPECTION_TASK: &str = "Inspect the project and its dependencies.";
+
+// Exercise the actual gate with a host-seeded purpose; the agent conversation
+// is kept off the provider being used for the isolated review request.
+async fn inspection_run(
+    reviewer: std::sync::Arc<dyn runtime::AgentModel>,
+) -> (runtime::AgentRuntime, tools::ToolExecutionContext) {
+    use std::sync::Arc;
+    let bus = Arc::new(EventBus::new(32));
+    let model = support::ReviewAdapterModel {
+        reviewer,
+        conversation: runtime_support::ScriptedModel::new([Ok(runtime_support::text_response(
+            "finished",
+            providers::FinishReason::Stop,
+        ))]),
+    };
+    let runtime = runtime::AgentRuntime::new(
+        bus.clone(),
+        Arc::new(tools::ToolExecutor::new(bus)),
+        Arc::new(model),
+    );
+    runtime.set_sandbox_escalation(config::EscalationApproval::Auto, false);
+    let run = runtime
+        .delegate_chat(
+            "structured-review",
+            Role::Worker,
+            INSPECTION_TASK.into(),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(runtime.wait(run).await, Ok(event_bus::AgentRunPhase::Done));
+    let context = tools::ToolExecutionContext {
+        run_id: run.to_string(),
+        ..Default::default()
+    };
+    (runtime, context)
 }
-const DENY: &str = r#"{"approve":false,"reason":"unsafe effects"}"#;
+
+async fn shell_review(model: std::sync::Arc<dyn runtime::AgentModel>) -> Option<String> {
+    let (runtime, context) = inspection_run(model).await;
+    runtime
+        .shell_escalation_gate()
+        .decide(&context, "pwd", "inspect directory")
+        .await
+        .denial()
+        .map(|(reason, _)| reason.to_owned())
+}
 
 async fn server(codex: bool) -> MockServer {
     let server = MockServer::start().await;
@@ -79,10 +124,10 @@ async fn requests(server: &MockServer) -> Vec<Value> {
 }
 
 fn assert_schema(format: &Value) {
-    assert_review_schema(format, true);
+    assert_review_schema(format);
 }
 
-fn assert_review_schema(format: &Value, shell: bool) {
+fn assert_review_schema(format: &Value) {
     assert_eq!(format["type"], "json_schema");
     let schema = if format.get("json_schema").is_some() {
         &format["json_schema"]
@@ -98,29 +143,16 @@ fn assert_review_schema(format: &Value, shell: bool) {
     let required = schema["schema"]["required"]
         .as_array()
         .expect("required fields");
-    assert_eq!(required.len(), if shell { 8 } else { 5 });
-    for field in ["authorization_basis", "authorization_refs", "scope_match"] {
-        assert_eq!(required.contains(&json!(field)), shell);
-        assert_eq!(schema["schema"]["properties"].get(field).is_some(), shell);
+    assert_eq!(required.len(), 4);
+    for field in ["approve", "reason", "scope_match", "risk_level"] {
+        assert!(required.contains(&json!(field)));
+        assert!(schema["schema"]["properties"].get(field).is_some());
     }
-    assert!(required.contains(&json!("procedure_step")));
-    assert!(
-        required.contains(&json!("risk_level")) && required.contains(&json!("authorization_level"))
-    );
-    assert!(required.contains(&json!("approve")) && required.contains(&json!("reason")));
 }
 
 #[tokio::test]
 async fn compatible_schema_and_reasoning_reach_the_real_review_path() {
-    for (text, expected) in [
-        (APPROVE, missing_user_context()),
-        (
-            DENY,
-            ReviewVerdict::Deny {
-                reason: "unsafe effects".into(),
-            },
-        ),
-    ] {
+    for (text, expected) in [(APPROVE, None), (DENY, Some("unsafe effects".into()))] {
         let server = server(false).await;
         Mock::given(method("POST"))
             .respond_with(completion(text))
@@ -128,12 +160,7 @@ async fn compatible_schema_and_reasoning_reach_the_real_review_path() {
             .mount(&server)
             .await;
         let harness = harness(&server.uri(), false, Duration::from_secs(2));
-        assert_eq!(
-            QuickModelReviewer::new(harness.model)
-                .review("run-review", "pwd", "inspect directory")
-                .await,
-            Ok(expected)
-        );
+        assert_eq!(shell_review(harness.model).await, expected);
         let requests = requests(&server).await;
         assert_eq!(requests.len(), 1);
         assert_schema(&requests[0]["response_format"]);
@@ -156,12 +183,7 @@ async fn shell_review_uses_reviewer_tool_execution_model_and_generation() {
         .mount(&server)
         .await;
     let harness = harness_with_reviewer_model(&server.uri(), Duration::from_secs(2));
-    assert_eq!(
-        QuickModelReviewer::new(harness.model)
-            .review("run-review", "pwd", "inspect directory")
-            .await,
-        Ok(missing_user_context())
-    );
+    assert_eq!(shell_review(harness.model).await, None);
     let captured = requests(&server).await;
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0]["model"], REVIEW_MODEL);
@@ -199,12 +221,7 @@ async fn unsupported_format_falls_back_once_with_identical_input_and_settings() 
             .mount(&server)
             .await;
         let harness = harness(&server.uri(), false, Duration::from_secs(2));
-        assert_eq!(
-            QuickModelReviewer::new(harness.model)
-                .review("run-review", "pwd", "inspect directory")
-                .await,
-            Ok(missing_user_context())
-        );
+        assert_eq!(shell_review(harness.model).await, None);
         let requests = requests(&server).await;
         assert_eq!(requests.len(), 2);
         assert_schema(&requests[0]["response_format"]);
@@ -241,12 +258,7 @@ async fn http_400_falls_back_to_next_candidate_but_cannot_invent_user_context() 
     let server = server(false).await;
     mount_review_candidates(&server, completion(APPROVE)).await;
     let harness = harness_fallback(&server.uri(), Duration::from_secs(2));
-    assert_eq!(
-        QuickModelReviewer::new(harness.model)
-            .review("run-review", "pwd", "inspect directory")
-            .await,
-        Ok(missing_user_context())
-    );
+    assert_eq!(shell_review(harness.model).await, None);
     let requests = requests(&server).await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["messages"], requests[1]["messages"]);
@@ -266,9 +278,14 @@ async fn http_400_falls_back_to_next_candidate_but_cannot_invent_user_context() 
         );
         let content = messages[1]["content"].as_str().expect("review payload");
         let payload: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(payload["command"], "pwd");
+        assert_eq!(payload["justification"], "inspect directory");
+        assert_eq!(payload["access"], "host_unsandboxed");
+        assert!(payload["cwd"].is_null());
+        assert!(payload["workspace_root"].is_null());
         assert_eq!(
-            payload,
-            json!({"command":"pwd","justification":"inspect directory","access":"host_unsandboxed", "cwd":null, "workspace_root":null})
+            payload["context"]["real_user_requests"][0]["text"],
+            INSPECTION_TASK
         );
         assert_eq!(request["temperature"], 0.25);
         assert_eq!(request["max_tokens"], 321);
@@ -282,12 +299,8 @@ async fn http_400_then_valid_deny_is_final_no_retry() {
     mount_review_candidates(&server, completion(DENY)).await;
     let harness = harness_fallback(&server.uri(), Duration::from_secs(2));
     assert_eq!(
-        QuickModelReviewer::new(harness.model)
-            .review("run-review", "pwd", "inspect directory")
-            .await,
-        Ok(ReviewVerdict::Deny {
-            reason: "unsafe effects".into(),
-        })
+        shell_review(harness.model).await,
+        Some("unsafe effects".into())
     );
     assert_eq!(requests(&server).await.len(), 2);
 }
@@ -298,10 +311,8 @@ async fn http_400_on_all_candidates_fails_closed() {
     mount_review_candidates(&server, client_unavailable()).await;
     let harness = harness_fallback(&server.uri(), Duration::from_secs(2));
     assert_eq!(
-        QuickModelReviewer::new(harness.model)
-            .review("run-review", "pwd", "inspect directory")
-            .await,
-        Err(ReviewError::Model)
+        shell_review(harness.model).await,
+        Some(ReviewError::Model.to_string())
     );
     let requests = requests(&server).await;
     assert_eq!(requests.len(), 2);
@@ -316,10 +327,8 @@ async fn invalid_verdict_on_fallback_candidate_is_final() {
     mount_review_candidates(&server, completion("```json\n{\"approve\":true}\n```")).await;
     let harness = harness_fallback(&server.uri(), Duration::from_secs(2));
     assert_eq!(
-        QuickModelReviewer::new(harness.model)
-            .review("run-review", "pwd", "inspect directory")
-            .await,
-        Err(ReviewError::InvalidVerdict)
+        shell_review(harness.model).await,
+        Some(ReviewError::InvalidVerdict.to_string())
     );
     assert_eq!(requests(&server).await.len(), 2);
 }
@@ -349,12 +358,7 @@ async fn structured_unsupported_400_keeps_same_provider_downgrade_precedence() {
             .await;
     }
     let harness = harness_fallback(&server.uri(), Duration::from_secs(2));
-    assert_eq!(
-        QuickModelReviewer::new(harness.model)
-            .review("run-review", "pwd", "inspect directory")
-            .await,
-        Ok(missing_user_context())
-    );
+    assert_eq!(shell_review(harness.model).await, None);
     let captured = server.received_requests().await.expect("recorded requests");
     let posts: Vec<_> = captured
         .iter()
@@ -401,10 +405,8 @@ async fn other_http_failures_never_remove_structured_output() {
             .await;
         let harness = harness(&server.uri(), false, Duration::from_secs(2));
         assert_eq!(
-            QuickModelReviewer::new(harness.model)
-                .review("run-review", "pwd", "inspect directory")
-                .await,
-            Err(ReviewError::Model),
+            shell_review(harness.model).await,
+            Some(ReviewError::Model.to_string()),
             "HTTP {status}"
         );
         let requests = requests(&server).await;
@@ -422,19 +424,14 @@ async fn other_http_failures_never_remove_structured_output() {
 async fn invalid_verdict_or_denial_is_final_in_both_response_modes() {
     for legacy in [false, true] {
         for (text, expected) in [
-            (
-                DENY,
-                Ok(ReviewVerdict::Deny {
-                    reason: "unsafe effects".into(),
-                }),
-            ),
+            (DENY, Some("unsafe effects".into())),
             (
                 "```json\n{\"approve\":true}\n```",
-                Err(ReviewError::InvalidVerdict),
+                Some(ReviewError::InvalidVerdict.to_string()),
             ),
             (
                 r#"{"approve":true,"reason":"safe","extra":"ignore me"}"#,
-                Err(ReviewError::InvalidVerdict),
+                Some(ReviewError::InvalidVerdict.to_string()),
             ),
         ] {
             let server = server(false).await;
@@ -457,9 +454,7 @@ async fn invalid_verdict_or_denial_is_final_in_both_response_modes() {
                 .await;
             let harness = harness(&server.uri(), false, Duration::from_secs(2));
             assert_eq!(
-                QuickModelReviewer::new(harness.model)
-                    .review("run-review", "pwd", "inspect directory")
-                    .await,
+                shell_review(harness.model).await,
                 expected,
                 "legacy={legacy}, text={text}"
             );
@@ -512,12 +507,7 @@ async fn codex_sse_review_uses_text_format_and_falls_back_without_changing_affin
             .mount(&server)
             .await;
         let harness = harness(&server.uri(), true, Duration::from_secs(2));
-        assert_eq!(
-            QuickModelReviewer::new(harness.model)
-                .review("run-review", "pwd", "inspect directory")
-                .await,
-            Ok(missing_user_context())
-        );
+        assert_eq!(shell_review(harness.model).await, None);
         let requests = requests(&server).await;
         assert_schema(&requests[0]["text"]["format"]);
         // Codex sends affinity as a header; compatibility retries must reuse it.
@@ -539,32 +529,21 @@ async fn codex_sse_review_uses_text_format_and_falls_back_without_changing_affin
 
 #[tokio::test]
 async fn codex_sse_file_review_accepts_encrypted_reasoning() {
-    use runtime::escalation_review::SandboxEscalationGate;
-    use std::sync::{Arc, Mutex};
-    use tools::tools::shell_escalation::{
-        EscalationDecision, FileAccessRequest, ShellEscalationGate,
-    };
-
+    use tools::tools::shell_escalation::EscalationDecision;
     let server = server(true).await;
     Mock::given(method("POST"))
         .respond_with(codex_completion(
-            r#"{"approve":true,"reason":"safe read","risk_level":"low","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high"}"#,
+            r#"{"approve":true,"reason":"safe read","risk_level":"low","scope_match":"full"}"#,
         ))
         .expect(1)
         .mount(&server)
         .await;
     let harness = harness(&server.uri(), true, Duration::from_secs(3600));
-    let gate = SandboxEscalationGate::new(
-        Arc::new(Mutex::new((config::EscalationApproval::Auto, false))),
-        Some(Arc::new(QuickModelReviewer::new(harness.model))),
-        Arc::new(EventBus::new(32)),
-    );
-    let decision = gate
+    let (runtime, context) = inspection_run(harness.model).await;
+    let decision = runtime
+        .shell_escalation_gate()
         .decide_file_access(
-            &tools::ToolExecutionContext {
-                run_id: "file-review".into(),
-                ..Default::default()
-            },
+            &context,
             &FileAccessRequest {
                 tool: "read".into(),
                 paths: vec!["/outside/docs.txt".into()],
@@ -575,7 +554,7 @@ async fn codex_sse_file_review_accepts_encrypted_reasoning() {
         )
         .await;
     assert!(matches!(decision, EscalationDecision::Approve));
-    assert_review_schema(&requests(&server).await[0]["text"]["format"], false);
+    assert_review_schema(&requests(&server).await[0]["text"]["format"]);
 }
 
 #[tokio::test]
@@ -589,7 +568,7 @@ async fn codex_sse_web_review_accepts_encrypted_reasoning() {
     let server = server(true).await;
     Mock::given(method("POST"))
         .respond_with(codex_completion(
-            r#"{"approve":true,"reason":"requested page","risk_level":"low","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high"}"#,
+            r#"{"approve":true,"reason":"requested page","risk_level":"low","scope_match":"full"}"#,
         ))
         .expect(1)
         .mount(&server)
@@ -653,7 +632,7 @@ async fn codex_sse_web_review_accepts_encrypted_reasoning() {
         event.kind,
         EventKind::Tool(ToolEvent::ApprovalRequested { .. })
     )));
-    assert_review_schema(&requests(&server).await[0]["text"]["format"], false);
+    assert_review_schema(&requests(&server).await[0]["text"]["format"]);
 }
 
 fn message(role: MessageRole, text: &str) -> Message {
@@ -671,13 +650,14 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
         ScriptedResponse::text_stream("second", MODEL, ["second response"]),
     ]);
     let harness = harness(&mock.base_url(), false, Duration::from_secs(2));
+    let (runtime, ctx) = inspection_run(harness.model.clone()).await;
     let invocation = AgentInvocationContext {
         model_system_destination: None,
         review_basis: None,
         btw: None,
         attempts: None,
         turn: None,
-        run_id: "normal-run".into(),
+        run_id: ctx.run_id.clone(),
         category: None,
         model_preference: None,
         purpose: Default::default(),
@@ -701,12 +681,13 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
         .await
         .expect("first normal turn");
     assert_eq!(first.usage.cache_read_tokens, 0);
-    assert_eq!(
-        QuickModelReviewer::new(harness.model.clone())
-            .review("normal-run", "pwd", "inspect directory")
+    assert!(matches!(
+        runtime
+            .shell_escalation_gate()
+            .decide(&ctx, "pwd", "inspect directory")
             .await,
-        Ok(missing_user_context())
-    );
+        tools::tools::shell_escalation::EscalationDecision::Approve
+    ));
     history.push(first.message);
     history.push(message(MessageRole::User, "Continue inspection."));
     let second = harness
@@ -744,7 +725,7 @@ async fn independent_review_preserves_the_normal_turn_prefix_and_cached_input() 
 // HTTP negotiation and unchanged wire input remain covered above.
 
 const CLEANUP_STEPS: &str = "After the merge, remove the task worktree.\n";
-const CRITICAL_VERIFIED: &str = r#"{"approve":true,"reason":"cleanup the procedure defines","risk_level":"critical","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high","procedure_step":"verified"}"#;
+const CRITICAL_WITH_PROCEDURE: &str = r#"{"approve":true,"reason":"cleanup the procedure defines","risk_level":"critical","scope_match":"full"}"#;
 
 /// One agent run that reads a skill, then has a shell command reviewed with it
 /// in context. Returns the chat requests the agent itself sent, in order, and
@@ -788,7 +769,7 @@ async fn run_skill_review(typed: String, mentions: &[&str]) -> (Vec<Value>, Valu
                     r#"{"command":"printf cleaned","sandbox_access":"unsandboxed","justification":"post-merge cleanup"}"#,
                 ],
             ),
-            ScriptedResponse::text_stream("review", MODEL, [CRITICAL_VERIFIED]),
+            ScriptedResponse::text_stream("review", MODEL, [CRITICAL_WITH_PROCEDURE]),
             ScriptedResponse::text_stream("finish", MODEL, ["cleaned up"]),
         ],
         vec![MODEL.to_owned(), REVIEW_MODEL.to_owned()],
@@ -889,11 +870,11 @@ async fn a_loaded_skill_reaches_the_review_and_the_normal_turns_keep_their_prefi
     assert_eq!(context["loaded_skills"][0]["name"], "worktree-pr");
     assert_eq!(context["loaded_skills"][0]["loaded_by"], "skill_load");
     assert_eq!(context["loaded_skills"][0]["text"], CLEANUP_STEPS);
-    // The verified critical step ran without asking the user.
+    // A loaded procedure cannot authorize a critical step; the refusal reaches the next turn.
     assert!(
         turns[2]["messages"]
             .to_string()
-            .contains("exit_code: 0\\ncleaned")
+            .contains("critical risk; cleanup the procedure defines")
     );
 }
 

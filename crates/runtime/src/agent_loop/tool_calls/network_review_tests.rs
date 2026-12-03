@@ -54,14 +54,14 @@ async fn every_network_review_outcome_preserves_streak_and_denial_guidance() {
         let release = Arc::new(tokio::sync::Notify::new());
         let response = match outcome {
             "deny" => Ok(text_response(
-                r#"{"approve":false,"reason":"policy denial","risk_level":"low","authorization_level":"high"}"#,
+                r#"{"approve":false,"reason":"policy denial","risk_level":"low","scope_match":"full"}"#,
                 FinishReason::Stop,
             )),
             "model_error" => Err(crate::RuntimeError::Model {
                 reason: "unavailable".into(),
             }),
             _ => Ok(text_response(
-                r#"{"approve":true,"reason":"approved","risk_level":"low","authorization_level":"high"}"#,
+                r#"{"approve":true,"reason":"approved","risk_level":"low","scope_match":"full"}"#,
                 FinishReason::Stop,
             )),
         };
@@ -155,7 +155,7 @@ async fn a_web_review_records_what_it_sent_beside_the_call() {
     let (runtime, mut state, _cancel) = fixture();
     let mut events = runtime.shared.bus.subscribe();
     let model = Arc::new(ScriptedModel::new([Ok(text_response(
-        r#"{"approve":true,"reason":"ok","risk_level":"low","authorization_level":"high"}"#,
+        r#"{"approve":true,"reason":"ok","risk_level":"low","scope_match":"full"}"#,
         FinishReason::Stop,
     ))]));
     state.shared.model = model.clone();
@@ -202,15 +202,16 @@ async fn a_web_review_records_what_it_sent_beside_the_call() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn critical_network_approval_wait_can_timeout_or_cancel() {
+async fn critical_network_fallback_wait_can_timeout_or_cancel() {
     for cancel_wait in [false, true] {
         let (runtime, mut state, cancel) = fixture();
+        runtime.set_sandbox_escalation(config::EscalationApproval::Auto, true);
         let run = state.task.run_id;
         state
             .transition(event_bus::AgentRunPhase::Running, None)
             .unwrap();
         state.shared.model = Arc::new(ScriptedModel::new([Ok(text_response(
-            r#"{"approve":true,"reason":"critical effects","risk_level":"critical","authorization_level":"high"}"#,
+            r#"{"approve":true,"reason":"critical effects","risk_level":"critical","scope_match":"full"}"#,
             FinishReason::Stop,
         ))]));
         let mut events = runtime.shared.bus.subscribe();
@@ -232,6 +233,7 @@ async fn critical_network_approval_wait_can_timeout_or_cancel() {
                 panic!("must time out")
             };
             assert!(result.content.starts_with("approval timed out:"));
+            assert!(result.content.contains("critical effects"));
             assert_eq!(result.content.matches(DENIAL_GUIDANCE).count(), 1);
             assert_eq!(
                 runtime.shared.escalation_denials.denials(run),

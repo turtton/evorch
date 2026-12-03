@@ -130,7 +130,8 @@ fn assert_guided_denial(output: &str) {
     assert!(!output.contains(SECRET), "{output}");
 }
 
-const LOW_RISK: &str = r#"{"approve":true,"reason":"the user asked","risk_level":"low","authorization_level":"medium"}"#;
+const LOW_RISK: &str =
+    r#"{"approve":true,"reason":"the user asked","risk_level":"low","scope_match":"full"}"#;
 
 // Given: a Worker in a production-shaped run with automatic review
 // When: it uses file tools inside, outside and on read-only parts of the boundary
@@ -161,7 +162,7 @@ async fn worker_file_tools_follow_the_sandbox_boundary_and_reviewed_escalation()
             json!({"path": denied_outside, "content": "x", "sandbox_access": "unsandboxed", "justification": "store notes"}),
         )),
         Ok(text_response(
-            r#"{"approve":false,"reason":"not requested by the user","risk_level":"medium","authorization_level":"none"}"#,
+            r#"{"approve":false,"reason":"not requested by the user","risk_level":"medium","scope_match":"full"}"#,
             FinishReason::Stop,
         )),
         Ok(tool_response(

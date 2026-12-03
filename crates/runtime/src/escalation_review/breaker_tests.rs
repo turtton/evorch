@@ -5,10 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use event_bus::{AgentRunPhase, EventKind, LifecycleEvent};
 
 use super::*;
-use crate::escalation_review::{
-    DENIAL_GUIDANCE, ReviewRunContext, review_context,
-    support::{self, ScriptedModel},
-};
+use crate::escalation_review::{DENIAL_GUIDANCE, ReviewRunContext, support::ScriptedModel};
 
 #[path = "denial_result_tests.rs"]
 mod denial_result_tests;
@@ -287,7 +284,7 @@ async fn settings_change_during_fallback_approval_neither_counts_nor_resets() {
     fixture.deny("existing").await;
     let model = Arc::new(ScriptedModel::new([Ok(
         super::super::support::text_response(
-            r#"{"approve":false,"reason":"pending","risk_level":"low","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high"}"#,
+            r#"{"approve":false,"reason":"pending","risk_level":"low","scope_match":"full"}"#,
             providers::FinishReason::Stop,
         ),
     )]));
@@ -309,7 +306,7 @@ async fn settings_change_during_fallback_approval_neither_counts_nor_resets() {
     };
     let (decision, ()) = async { tokio::join!(decision, change) }.await;
     assert!(matches!(decision, EscalationDecision::Deny { reason }
-        if reason == "shell escalation settings changed during review"));
+        if reason == "settings changed during review; automatic review: pending"));
     assert_eq!(fixture.denials(&fixture.ctx), 1);
 }
 
@@ -324,9 +321,9 @@ async fn parallel_old_generation_completions_cannot_change_current_streak() {
                 .add_user_request(&fixture.ctx.run_id, "old request");
             let release = Arc::new(tokio::sync::Notify::new());
             let response = if approve {
-                r#"{"approve":true,"reason":"old critical","risk_level":"critical","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high"}"#
+                r#"{"approve":true,"reason":"old approval","risk_level":"low","scope_match":"full"}"#
             } else {
-                r#"{"approve":false,"reason":"old denial","risk_level":"low","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high"}"#
+                r#"{"approve":false,"reason":"old denial","risk_level":"low","scope_match":"full"}"#
             };
             let model = Arc::new(ScriptedModel::gated(
                 [Ok(super::super::support::text_response(
@@ -358,38 +355,16 @@ async fn parallel_old_generation_completions_cannot_change_current_streak() {
                     }
                 }
                 release.notify_one();
-                if approve && current_denials != CONSECUTIVE_DENIAL_LIMIT {
-                    loop {
-                        if let EventKind::Tool(event_bus::ToolEvent::ApprovalRequested {
-                            call_id,
-                            ..
-                        }) = events.recv().await.unwrap().kind
-                        {
-                            sandbox::approval::ApprovalRegistry::for_bus(&fixture.gate.bus)
-                                .resolve_presented(
-                                    &call_id,
-                                    true,
-                                    sandbox::approval::ApprovalProvenance::CLI,
-                                )
-                                .expect("resolve live approval");
-                            break;
-                        }
-                    }
-                }
             };
             let (decision, ()) = async { tokio::join!(old, newer) }.await;
-            // New input invalidates the old evidence, even when its human
-            // handoff is allowed because the newer generation is not suspended.
+            // Old results cannot approve, prompt or change the newer streak.
             assert!(!matches!(decision, EscalationDecision::Approve));
-            if approve && current_denials == CONSECUTIVE_DENIAL_LIMIT {
-                assert!(refused_without_review(&decision));
-                assert!(
-                    !events.drain_pending_snapshot().iter().any(|event| matches!(
-                        event.kind,
-                        EventKind::Tool(event_bus::ToolEvent::ApprovalRequested { .. })
-                    ))
-                );
-            }
+            assert!(
+                !events.drain_pending_snapshot().iter().any(|event| matches!(
+                    event.kind,
+                    EventKind::Tool(event_bus::ToolEvent::ApprovalRequested { .. })
+                ))
+            );
             assert_eq!(
                 fixture.denials(&fixture.ctx),
                 current_denials,
@@ -445,7 +420,7 @@ async fn authorization_and_missing_user_request_policy_denials_count() {
     for missing_request in [false, true] {
         let mut fixture = Fixture::new(false);
         let model = Arc::new(ScriptedModel::new((0..3).map(|_| Ok(text_response(
-            r#"{"approve":true,"reason":"insufficient authority","risk_level":"high","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"low"}"#,
+            r#"{"approve":true,"reason":"unknown targets","risk_level":"high","scope_match":"unknown"}"#,
             FinishReason::Stop,
         )))));
         fixture.gate.reviewer = Some(Arc::new(QuickModelReviewer::new(model.clone())));
@@ -474,52 +449,6 @@ async fn authorization_and_missing_user_request_policy_denials_count() {
             model.observed().await.len(),
             if missing_request { 0 } else { 3 }
         );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn critical_human_timeout_or_cancel_does_not_change_streak() {
-    for cancel in [false, true] {
-        let fixture = Fixture::new(false);
-        fixture.deny("existing").await;
-        let mut events = fixture.gate.bus.subscribe();
-        let mut decision = Box::pin(fixture.gate.arbitrate(
-            &fixture.ctx,
-            "shell escalation",
-            |_| async {
-                Ok((
-                    ReviewVerdict::RequiresUser {
-                        reason: "critical".into(),
-                    },
-                    None,
-                ))
-            },
-            || {
-                fixture.gate.human(
-                    &fixture.ctx,
-                    "critical operation",
-                    "requested",
-                    ShellAccess::Host,
-                    tools::tools::shell_escalation::ShellOperation::Start,
-                )
-            },
-        ));
-        loop {
-            tokio::select! {
-                result = &mut decision => panic!("approval must be pending: {}", describe(&result)),
-                event = events.recv() => if matches!(event.unwrap().kind,
-                    EventKind::Tool(event_bus::ToolEvent::ApprovalRequested { .. })) { break; }
-            }
-        }
-        if cancel {
-            // The caller cancels by dropping the in-flight gate future.
-            drop(decision);
-        } else {
-            tokio::time::advance(HUMAN_APPROVAL_TIMEOUT).await;
-            assert!(matches!(decision.await, EscalationDecision::Deny { reason }
-                if reason.contains("approval timed out") && !reason.contains(DENIAL_GUIDANCE)));
-        }
-        assert_eq!(fixture.denials(&fixture.ctx), 1);
     }
 }
 
@@ -610,7 +539,7 @@ async fn shutdown_during_auto_review_preserves_real_outcome() {
 }
 
 #[tokio::test]
-async fn environment_failures_and_requires_user_do_not_count() {
+async fn environment_failures_do_not_count() {
     let fixture = Fixture::new(false);
     fixture.deny("counted").await;
     for error in [
@@ -624,22 +553,11 @@ async fn environment_failures_and_requires_user_do_not_count() {
             EscalationDecision::Deny { .. }
         ));
     }
-    // The user declining a critical approval is their decision, not the reviewer's.
-    assert!(matches!(
-        fixture
-            .decide(
-                Ok(ReviewVerdict::RequiresUser {
-                    reason: "critical".into()
-                }),
-                false,
-            )
-            .await,
-        EscalationDecision::Deny { .. }
-    ));
     // An approval voided by a context change neither counts nor resets.
     let stale = EvidenceStamp {
         revision: u64::MAX,
         synced: true,
+        lane: None,
     };
     let decision = fixture
         .decide_for(
@@ -654,51 +572,6 @@ async fn environment_failures_and_requires_user_do_not_count() {
         describe(&decision)
     );
     assert_eq!(fixture.denials(&fixture.ctx), 1);
-}
-
-#[tokio::test]
-async fn uncertain_nonapproval_prompts_without_fallback_and_does_not_count() {
-    let fixture = Fixture::new(false);
-    fixture
-        .run
-        .add_user_request(&fixture.ctx.run_id, "Tidy up the work area.");
-    fixture.deny("a definite denial").await;
-    for response in crate::escalation_review::authorization_tests::uncertain_responses() {
-        let reviewer = QuickModelReviewer::new(Arc::new(ScriptedModel::new([Ok(
-            support::text_response(&response.to_string(), providers::FinishReason::Stop),
-        )])));
-        let context = review_context(fixture.run.clone(), None).unwrap().0;
-        let verdict = reviewer
-            .review_with_context(
-                &fixture.ctx.run_id,
-                "rm -rf worktrees",
-                "cleanup",
-                Some(context),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(verdict, ReviewVerdict::RequiresUser { .. }));
-        assert!(matches!(fixture.decide(Ok(verdict), false).await,
-            EscalationDecision::Deny { reason } if reason == "shell escalation denied by user"));
-        assert_eq!(fixture.denials(&fixture.ctx), 1);
-    }
-    assert_eq!(
-        fixture.asked(),
-        3,
-        "uncertainty must prompt even without denial fallback"
-    );
-    assert_eq!(
-        fixture.reviewed(),
-        4,
-        "uncertainty must not suspend subsequent reviews"
-    );
-    fixture.deny("another definite denial").await;
-    assert_eq!(fixture.denials(&fixture.ctx), 2);
-    assert_eq!(
-        fixture.asked(),
-        3,
-        "a definite denial must not prompt without fallback"
-    );
 }
 
 #[tokio::test]

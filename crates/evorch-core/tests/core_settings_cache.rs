@@ -884,6 +884,18 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
         sent[1]["input"]
     );
 
+    // Change only the running review settings. This must not replace the
+    // provider prefix or change affinity; the same wire checks below cover this
+    // continuation and every following turn, independently of mock cache usage.
+    core.runtime
+        .set_sandbox_escalation(config::EscalationApproval::User, true);
+    mock.enqueue([answer("after-audit-setting")]);
+    core.runtime
+        .send_message(run, "Continue after the audit setting changed".into())
+        .unwrap();
+    cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
+    assert_eq!(responses().len(), 3);
+
     let query = |core: &BootstrappedHost, query: SettingsQuery| -> SettingsReply {
         match core
             .host
@@ -1010,7 +1022,7 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
     cache::through(&mut h.receiver, run, AgentRunPhase::Waiting).await;
 
     let requests = responses();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
     // Tool definitions and their order, and the history, stay as sent: each request extends the
     // one before.
     for pair in requests.windows(2) {
@@ -1051,7 +1063,7 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
         assert_eq!(request["instructions"], requests[0]["instructions"]);
     }
     let mut completions = Vec::new();
-    while completions.len() < 5 {
+    while completions.len() < 6 {
         let event = provider_events.recv().await.unwrap();
         if matches!(
             event.kind,
@@ -1060,7 +1072,7 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
             completions.push(event);
         }
     }
-    cache::assert_usage_reuse(&completions, 5);
+    cache::assert_usage_reuse(&completions, 6);
     assert_eq!(mock.remaining_scripts(), 0);
     core.runtime
         .stop(run, runtime::StopScope::SelfOnly)

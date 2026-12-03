@@ -694,7 +694,7 @@ async fn replay_keeps_reviewed_fetch_but_not_shell_file_or_browser_escape() {
             vec![
                 tool("web_fetch", json!({"url":URL})),
                 text(
-                    r#"{"approve":true,"reason":"test fetch","risk_level":"low","authorization_level":"high"}"#,
+                    r#"{"approve":true,"reason":"test fetch","risk_level":"low","scope_match":"full"}"#,
                 ),
                 tool(
                     "read",

@@ -52,7 +52,7 @@ async fn initially_unsynced_evidence_allows_stable_human_approval_and_resets_str
                         match events.recv().await.unwrap().kind {
                             EventKind::Diagnostic(diagnostic)
                                 if diagnostic.detail
-                                    == "automatic review declined; requesting user approval: review evidence is not synchronized" =>
+                                    == "automatic review failed; requesting user approval: review evidence is not synchronized" =>
                             {
                                 unsynced_fallback = true;
                             }
@@ -104,7 +104,7 @@ async fn concurrent_settings_change_during_human_denial_or_timeout_preserves_str
             fixture.gate.human_timeout = Duration::from_millis(10);
             fixture.gate.reviewer = Some(Arc::new(QuickModelReviewer::new(Arc::new(
                 ScriptedModel::new([Ok(super::super::super::support::text_response(
-                    r#"{"approve":false,"reason":"pending denial","risk_level":"low","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high"}"#,
+                    r#"{"approve":false,"reason":"pending denial","risk_level":"low","scope_match":"full"}"#,
                     providers::FinishReason::Stop,
                 ))]),
             ))));
@@ -144,7 +144,9 @@ async fn concurrent_settings_change_during_human_denial_or_timeout_preserves_str
             } else {
                 "shell escalation denied by user"
             };
-            assert!(matches!(decision, EscalationDecision::Deny { reason } if reason == expected));
+            assert!(
+                matches!(decision, EscalationDecision::Deny { reason } if reason == format!("{expected}; automatic review: pending denial"))
+            );
             assert_eq!(
                 fixture.denials(&fixture.ctx),
                 1,

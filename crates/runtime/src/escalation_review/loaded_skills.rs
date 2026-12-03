@@ -79,11 +79,6 @@ impl LoadedSkillView {
             attached_to_evidence_id: self.attached_to.clone(),
         }
     }
-
-    /// Whether the body says anything.
-    pub(super) fn has_text(&self) -> bool {
-        !self.text.trim().is_empty()
-    }
 }
 
 impl ReviewRunContext {

@@ -1,6 +1,9 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use config::EscalationApproval;
@@ -24,6 +27,28 @@ impl ReviewRoute {
             Some(EscalationApproval::User) => Self::User,
             Some(EscalationApproval::Auto) => Self::Reviewer,
         }
+    }
+}
+
+/// One coherent read of the global sandbox review settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EscalationSnapshot {
+    pub mode: EscalationApproval,
+    pub fallback: bool,
+    revision: u64,
+}
+
+impl EscalationSnapshot {
+    pub(crate) fn read(
+        settings: &Mutex<(EscalationApproval, bool)>,
+        revision: Option<&AtomicU64>,
+    ) -> Option<Self> {
+        let settings = settings.lock().ok()?;
+        Some(Self {
+            mode: settings.0,
+            fallback: settings.1,
+            revision: revision.map_or(0, |revision| revision.load(Ordering::Relaxed)),
+        })
     }
 }
 
@@ -148,14 +173,11 @@ impl AgentRuntime {
         self
     }
 
-    pub(crate) fn escalation_snapshot(&self) -> Option<(EscalationApproval, u64)> {
-        let settings = self.shared.sandbox_escalation.lock().ok()?;
-        Some((
-            settings.0,
-            self.shared
-                .sandbox_escalation_revision
-                .load(Ordering::Relaxed),
-        ))
+    pub(crate) fn escalation_snapshot(&self) -> Option<EscalationSnapshot> {
+        EscalationSnapshot::read(
+            &self.shared.sandbox_escalation,
+            Some(&self.shared.sandbox_escalation_revision),
+        )
     }
 
     /// New runs see the configured Web tools; calls from existing runs are gated too.

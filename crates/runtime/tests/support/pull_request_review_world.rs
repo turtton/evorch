@@ -27,7 +27,8 @@ use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
 
 pub const THREAD: &str = "thread-pr-review";
 pub const REPOSITORY: &str = "turtton/evorch";
-pub const DENY: &str = r#"{"approve":false,"reason":"not now","risk_level":"low","authorization_level":"none","procedure_step":"none"}"#;
+pub const DENY: &str =
+    r#"{"approve":false,"reason":"not now","risk_level":"low","scope_match":"full"}"#;
 
 pub fn key() -> PullRequestKey {
     PullRequestKey::github(REPOSITORY, 7).unwrap()

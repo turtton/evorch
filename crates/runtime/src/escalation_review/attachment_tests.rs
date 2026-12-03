@@ -140,10 +140,10 @@ fn an_attached_body_is_bounded_for_the_reviewer() {
 }
 
 #[tokio::test]
-async fn an_attached_skill_is_a_procedure_source_for_a_verified_step() {
+async fn an_attached_skill_never_exempts_critical_risk() {
     let context = context_for(TYPED, &[("worktree-pr", BODY)], vec![]);
     let model = Arc::new(ScriptedModel::new([Ok(text_response(
-        r#"{"approve":true,"reason":"cleanup","risk_level":"critical","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high","procedure_step":"verified"}"#,
+        r#"{"approve":true,"reason":"cleanup","risk_level":"critical","scope_match":"full"}"#,
         FinishReason::Stop,
     ))]));
     let verdict = QuickModelReviewer::new(model.clone())
@@ -155,7 +155,9 @@ async fn an_attached_skill_is_a_procedure_source_for_a_verified_step() {
             ShellAccess::Host,
         )
         .await;
-    assert_eq!(verdict, Ok(ReviewVerdict::Approve));
+    assert!(
+        matches!(verdict, Ok(ReviewVerdict::Deny { reason }) if reason.contains("critical risk"))
+    );
     let observed = model.observed().await;
     let [ContentBlock::Text { text }] = observed[0][1].content.as_slice() else {
         panic!("expected one text block");
