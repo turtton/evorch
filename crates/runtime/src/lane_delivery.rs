@@ -276,6 +276,7 @@ pub(crate) struct DeliveryRuntime {
     #[cfg(test)]
     pub worker_steps: Mutex<Option<tokio::sync::mpsc::UnboundedSender<WorkerStep>>>,
     pub(crate) monitor: Mutex<crate::lane_monitor::LaneMonitor>,
+    pub(crate) discord: crate::discord_delivery::DiscordDelivery,
     host: Mutex<Option<Arc<dyn LaneDeliveryHost>>>,
     flying: Mutex<HashSet<String>>,
     /// Consecutive failed attempts per destination thread (process-local, saturating at
@@ -290,6 +291,7 @@ impl Default for DeliveryRuntime {
         Self {
             wait_lanes: Default::default(),
             monitor: Mutex::new(Default::default()),
+            discord: Default::default(),
             #[cfg(test)]
             worker_steps: Mutex::new(None),
             host: Mutex::new(None),
@@ -440,6 +442,7 @@ impl AgentRuntime {
                         &error.to_string(),
                     );
                 }
+                runtime.schedule_pending_discord_deliveries();
                 if let Err(error) = runtime.drive_pending_lane_deliveries().await {
                     runtime.lane_delivery_diagnostic(
                         None,
@@ -1878,6 +1881,7 @@ impl AgentRuntime {
         }
         self.pr_user_progress(thread, &signal)?;
         self.schedule_lane_deliveries(thread);
+        self.discord_owner_acted(thread);
         Ok(())
     }
     pub(crate) fn record_lane_user_intervention(
@@ -1913,6 +1917,7 @@ impl AgentRuntime {
             );
         }
         self.schedule_lane_deliveries(&thread);
+        self.discord_owner_acted(&thread);
         Ok(())
     }
     pub(crate) fn persist_lane_delivery_stop(&self, run: RunId) -> Result<(), crate::RuntimeError> {
@@ -2288,6 +2293,10 @@ impl crate::agent_loop::LoopState {
     /// Called only at a post-tools boundary. Candidate history is published only
     /// after snapshot+receipt commit. Previously sent messages are never rewritten.
     pub(crate) fn flush_lane_deliveries(&mut self) -> Result<bool, String> {
+        let lane = self.flush_outbox_deliveries()?;
+        Ok(self.flush_discord_notices() || lane)
+    }
+    fn flush_outbox_deliveries(&mut self) -> Result<bool, String> {
         let Some(runtime) = self.runtime() else {
             return Ok(false);
         };

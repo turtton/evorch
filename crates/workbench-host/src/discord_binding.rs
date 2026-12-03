@@ -195,10 +195,21 @@ where
     F: Fn() -> Vec<ResolvedBinding> + Send + Sync + 'static,
 {
     fn is_current(&self, claim: IntakeClaim<'_>) -> bool {
-        let Some(root) = canonical(claim.project_root) else {
-            return false;
-        };
-        (self.resolve)().iter().any(|binding| {
+        self.current(claim).is_some()
+    }
+
+    fn current_policy(&self, claim: IntakeClaim<'_>) -> Option<PolicyVersion> {
+        self.current(claim).map(|binding| binding.policy)
+    }
+}
+
+impl<F> BindingAuthority<F>
+where
+    F: Fn() -> Vec<ResolvedBinding> + Send + Sync + 'static,
+{
+    fn current(&self, claim: IntakeClaim<'_>) -> Option<ResolvedBinding> {
+        let root = canonical(claim.project_root)?;
+        (self.resolve)().into_iter().find(|binding| {
             binding.root == root
                 && binding.generation == claim.generation
                 && binding.thread == claim.thread

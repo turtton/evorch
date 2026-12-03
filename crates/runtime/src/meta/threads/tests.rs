@@ -1465,3 +1465,262 @@ fn overlong_thread_arguments_fail_without_echoing_or_probing() {
 
 #[path = "search_tests.rs"]
 mod search_phase_b;
+
+/// Save an intake conversation whose messages at `notices` (raw indexes) are Discord
+/// notices according to the stored provenance.
+fn save_intake(f: &Fixture, run: &str, thread: &str, messages: &[Message], notices: &[usize]) {
+    use storage::thread_index::{
+        BlockOrigin, BlockProvenance, ExcludedReason, MessageProvenance, PROVENANCE_FORMAT_VERSION,
+        ProvenanceEvidence, ProvenanceMap, ProvenanceStatus, SnapshotWrite,
+    };
+    let entry = |(ordinal, raw_index): (usize, usize)| {
+        let notice = notices.contains(&raw_index);
+        MessageProvenance {
+            raw_index,
+            ordinal,
+            blocks: vec![BlockProvenance {
+                block_index: 0,
+                origin: if notice {
+                    BlockOrigin::DiscordNotice {
+                        notification_ids: vec![format!("discord:{raw_index}")],
+                    }
+                } else {
+                    BlockOrigin::Native
+                },
+                excluded_reason: notice.then_some(ExcludedReason::GeneratedBoundary),
+            }],
+        }
+    };
+    let write = SnapshotWrite {
+        record: RunContextRecord {
+            run_id: run.into(),
+            role: "Orchestrator".into(),
+            name: "intake".into(),
+            parent_run_id: None,
+            config_json: json!({"thread_id": thread, "discord_intake": 1}).to_string(),
+            messages_json: serde_json::to_string(messages).unwrap(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Checkpoint".into(),
+            restorable: false,
+            updated_at_ns: crate::run_store::review_time_ns(),
+            host_inputs_json: "[]".into(),
+        },
+        expected_snapshot_revision: None,
+        binding: None,
+        status: ProvenanceStatus::Verified {
+            evidence: ProvenanceEvidence::CompletePositionMap,
+        },
+        map: ProvenanceMap {
+            version: PROVENANCE_FORMAT_VERSION,
+            raw_message_count: messages.len(),
+            checkpoint_count: 0,
+            messages: (0..messages.len())
+                .filter(|index| messages[*index].role != MessageRole::System)
+                .enumerate()
+                .map(entry)
+                .collect(),
+        },
+    };
+    f.store().handle.save_snapshot_bundle(&write).unwrap();
+}
+
+#[test]
+fn a_saved_discord_notice_is_never_shown_as_something_the_user_said() {
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("intake", Some(f.project.path()), "run-300", |_| {});
+    save_intake(
+        &f,
+        "run-300",
+        "intake",
+        &[
+            user(vec![text("hello owner-words")]),
+            user(vec![text(
+                "[Discord notification] NOTICE-MARKER discord:abc",
+            )]),
+            assistant(vec![text("handled")]),
+            user(vec![text("second owner-words")]),
+        ],
+        &[1],
+    );
+    let grepped = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "NOTICE-MARKER"}),
+        )
+        .unwrap();
+    assert_eq!(grepped["hits"], json!([]), "{grepped}");
+    let owner = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "owner-words", "kinds": ["user"]}),
+        )
+        .unwrap();
+    assert_eq!(owner["hits"].as_array().unwrap().len(), 2, "{owner}");
+    let overview = f
+        .call(own, "thread_read", json!({"thread": "intake"}))
+        .unwrap();
+    assert!(
+        !overview.to_string().contains("NOTICE-MARKER"),
+        "{overview}"
+    );
+    // "hello" got no answer before the notice, and the response after it answers the notice.
+    let exchanges = overview["last_exchanges"].as_array().unwrap();
+    assert_eq!(exchanges.len(), 2, "{overview}");
+    assert!(exchanges[0]["assistant"].is_null(), "{overview}");
+    assert!(exchanges[0]["assistant_ref"].is_null(), "{overview}");
+    assert_eq!(exchanges[1]["user_ref"], "run-300#3.0", "{overview}");
+    let around = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread": "intake", "view": "messages", "around": "run-300#1.0"}),
+        )
+        .unwrap();
+    let shown = around["messages"].as_array().unwrap();
+    assert_eq!(shown.len(), 4, "{around}");
+    assert_eq!(shown[1]["role"], "discord_notice");
+    assert_eq!(shown[1]["blocks"], json!([]));
+    assert_eq!(shown[2]["ordinal"], 2);
+    assert!(!around.to_string().contains("NOTICE-MARKER"), "{around}");
+}
+
+#[test]
+fn a_response_to_a_notice_is_not_the_answer_to_the_users_last_turn() {
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("intake", Some(f.project.path()), "run-300", |_| {});
+    save_intake(
+        &f,
+        "run-300",
+        "intake",
+        &[
+            user(vec![text("owner question")]),
+            assistant(vec![text("answer to the owner")]),
+            user(vec![text("[Discord notification] discord:2")]),
+            assistant(vec![text("response to the notice")]),
+        ],
+        &[2],
+    );
+    let overview = f
+        .call(own, "thread_read", json!({"thread": "intake"}))
+        .unwrap();
+    let exchanges = overview["last_exchanges"].as_array().unwrap();
+    assert_eq!(exchanges.len(), 1, "{overview}");
+    assert_eq!(exchanges[0]["user_ref"], "run-300#0.0");
+    assert_eq!(exchanges[0]["user"], "owner question");
+    assert_eq!(exchanges[0]["assistant_ref"], "run-300#1.0");
+    assert_eq!(exchanges[0]["assistant"], "answer to the owner");
+    // The response stays an ordinary assistant message that can be read and found.
+    let found = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "response to the notice", "kinds": ["assistant"]}),
+        )
+        .unwrap();
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1, "{found}");
+}
+
+#[test]
+fn an_intake_history_without_usable_provenance_is_refused_not_shown_as_user_text() {
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("intake", Some(f.project.path()), "run-300", |_| {});
+    f.run(
+        "run-300",
+        Some("intake"),
+        None,
+        vec![user(vec![text("[Discord notification] unprovenanced")])],
+    );
+    // A conversation that is not an intake one has nothing to hide: it reads as before.
+    assert!(
+        f.call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "unprovenanced"})
+        )
+        .is_ok()
+    );
+    f.thread("intake2", Some(f.project.path()), "run-310", |_| {});
+    f.store()
+        .handle
+        .upsert_run_context(&RunContextRecord {
+            run_id: "run-310".into(),
+            role: "Orchestrator".into(),
+            name: "intake".into(),
+            parent_run_id: None,
+            config_json: json!({"thread_id": "intake2", "discord_intake": 1}).to_string(),
+            messages_json: serde_json::to_string(&[user(vec![text("[Discord notification] x")])])
+                .unwrap(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Done".into(),
+            restorable: false,
+            updated_at_ns: crate::run_store::review_time_ns(),
+            host_inputs_json: "[]".into(),
+        })
+        .unwrap();
+    let refused = f.call(
+        own,
+        "thread_grep",
+        json!({"thread": "intake2", "pattern": "Discord"}),
+    );
+    let shown = format!("{refused:?}");
+    assert!(!shown.contains("[Discord notification] x"), "{shown}");
+    if let Ok(value) = &refused {
+        assert_eq!(value["hits"], json!([]), "{shown}");
+    }
+}
+
+#[test]
+fn notice_positions_follow_raw_indexes_past_a_system_message_and_typed_look_alikes_stay_user_text()
+{
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("intake", Some(f.project.path()), "run-300", |_| {});
+    let system = Message {
+        role: MessageRole::System,
+        content: vec![text("system prompt")],
+    };
+    save_intake(
+        &f,
+        "run-300",
+        "intake",
+        &[
+            system,
+            user(vec![text("[Discord notification] typed-by-owner")]),
+            user(vec![text("[Discord notification] NOTICE-MARKER discord:2")]),
+            assistant(vec![text("response")]),
+        ],
+        &[2],
+    );
+    // Raw index 2 is ordinal 1 (the system message has none); a look-alike the owner typed
+    // is ordinal 0 and stays an ordinary user message.
+    let user_hits = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "Discord notification", "kinds": ["user"]}),
+        )
+        .unwrap();
+    let hits = user_hits["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{user_hits}");
+    assert_eq!(hits[0]["ref"], "run-300#0.0");
+    let messages = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread": "intake", "view": "messages"}),
+        )
+        .unwrap();
+    let shown = messages["messages"].as_array().unwrap();
+    assert_eq!(shown[0]["role"], "user");
+    assert_eq!(shown[1]["role"], "discord_notice");
+    assert_eq!(shown[2]["role"], "assistant");
+    assert!(
+        !messages.to_string().contains("NOTICE-MARKER"),
+        "{messages}"
+    );
+}

@@ -56,6 +56,7 @@ pub use runtime::{
 pub mod benchmark;
 mod cache_boot;
 mod conversation_plan;
+pub mod discord_delivery;
 pub mod discord_intake;
 pub mod mailbox;
 pub mod mcp;

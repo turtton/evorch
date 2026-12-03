@@ -1,0 +1,840 @@
+use storage::discord_notice::*;
+use storage::thread_index::*;
+use storage::{Storage, StorageConfig, StorageError, StorageHandle};
+
+const CHANNEL: &str = "200";
+const THREAD: &str = "thread-intake";
+
+struct Db {
+    _dir: tempfile::TempDir,
+    config: StorageConfig,
+}
+
+impl Db {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            db_path: dir.path().join("discord.db"),
+            ..Default::default()
+        };
+        Self { _dir: dir, config }
+    }
+    fn open(&self) -> Storage {
+        Storage::open(self.config.clone()).unwrap()
+    }
+    fn sql(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.config.db_path).unwrap()
+    }
+    fn count(&self, sql: &str) -> i64 {
+        self.sql().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+}
+
+fn input(id: &str) -> DiscordNoticeInput {
+    DiscordNoticeInput {
+        message_id: id.into(),
+        standing: DiscordNoticeStanding::General,
+        direct_mention: false,
+    }
+}
+
+fn commit(
+    generation: u64,
+    policy: u64,
+    ids: &[&str],
+    progress: DiscordPageProgress,
+) -> DiscordPageCommit {
+    DiscordPageCommit {
+        channel_id: CHANNEL.into(),
+        destination_thread_id: THREAD.into(),
+        generation,
+        policy,
+        notices: ids.iter().map(|id| input(id)).collect(),
+        progress,
+    }
+}
+
+fn baseline(h: &StorageHandle, generation: u64, latest: Option<&str>) {
+    h.commit_discord_page(commit(
+        generation,
+        1,
+        &[],
+        DiscordPageProgress::Baseline {
+            latest: latest.map(String::from),
+        },
+    ))
+    .unwrap();
+}
+
+fn complete(upper: &str) -> DiscordPageProgress {
+    DiscordPageProgress::Complete {
+        upper: upper.into(),
+    }
+}
+
+fn pending(h: &StorageHandle, generation: u64, policy: u64) -> Vec<DiscordNotice> {
+    h.pending_discord_notices(THREAD.into(), generation, policy, 100)
+        .unwrap()
+}
+
+fn claim(notices: Vec<DiscordNotice>, generation: u64, policy: u64) -> DiscordNoticeClaim {
+    DiscordNoticeClaim {
+        run_id: "run-1".into(),
+        destination_thread_id: THREAD.into(),
+        generation,
+        policy,
+        notices,
+    }
+}
+
+fn write(expected: Option<u64>, claim: &DiscordNoticeClaim) -> SnapshotWrite {
+    SnapshotWrite {
+        record: storage::RunContextRecord {
+            run_id: claim.run_id.clone(),
+            role: "Orchestrator".into(),
+            name: "intake".into(),
+            parent_run_id: None,
+            config_json: serde_json::json!({"thread_id":THREAD}).to_string(),
+            messages_json: r#"[{"role":"user","content":[{"type":"text","text":"notice"}]}]"#
+                .into(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Checkpoint".into(),
+            restorable: false,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        },
+        expected_snapshot_revision: expected,
+        binding: None,
+        status: ProvenanceStatus::Verified {
+            evidence: ProvenanceEvidence::CompletePositionMap,
+        },
+        map: ProvenanceMap {
+            version: PROVENANCE_FORMAT_VERSION,
+            raw_message_count: 1,
+            checkpoint_count: 0,
+            messages: vec![MessageProvenance {
+                raw_index: 0,
+                ordinal: 0,
+                blocks: vec![BlockProvenance {
+                    block_index: 0,
+                    origin: BlockOrigin::DiscordNotice {
+                        notification_ids: claim
+                            .notices
+                            .iter()
+                            .map(|n| n.notification_id.clone())
+                            .collect(),
+                    },
+                    excluded_reason: Some(ExcludedReason::GeneratedBoundary),
+                }],
+            }],
+        },
+    }
+}
+
+#[test]
+fn the_tables_have_no_column_that_could_hold_message_content() {
+    let db = Db::new();
+    let _storage = db.open();
+    let columns = |table: &str| -> Vec<String> {
+        let sql = db.sql();
+        let mut statement = sql
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        columns("discord_notices"),
+        [
+            "notification_id",
+            "channel_id",
+            "generation",
+            "policy",
+            "message_id",
+            "standing",
+            "direct_mention",
+            "destination_thread_id",
+            "state",
+            "receipt_prompt_id"
+        ]
+    );
+    assert_eq!(
+        columns("discord_scan_state"),
+        [
+            "channel_id",
+            "destination_thread_id",
+            "generation",
+            "policy",
+            "initialized",
+            "cursor_message_id",
+            "scan_upper_message_id",
+            "scan_before_message_id",
+            "sync_incomplete",
+            "unattended_batches"
+        ]
+    );
+}
+
+#[test]
+fn a_baseline_on_an_empty_channel_is_told_apart_from_no_scan_and_nothing_before_it_notifies() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    assert_eq!(h.discord_scan_state(CHANNEL.into()).unwrap(), None);
+    baseline(&h, 1, None);
+    let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+    assert!(state.initialized);
+    assert_eq!(state.cursor, None);
+    // A page before the baseline cannot exist: a sweep needs the baseline first, and a
+    // second baseline does not move it.
+    baseline(&h, 1, Some("500"));
+    assert_eq!(
+        h.discord_scan_state(CHANNEL.into())
+            .unwrap()
+            .unwrap()
+            .cursor,
+        None
+    );
+    assert!(pending(&h, 1, 1).is_empty());
+    let uninitialized = DiscordPageCommit {
+        channel_id: "201".into(),
+        ..commit(1, 1, &["600"], complete("600"))
+    };
+    assert_eq!(
+        h.commit_discord_page(uninitialized),
+        Err(StorageError::LaneDeliveryConflict("not_initialized"))
+    );
+}
+
+#[test]
+fn a_sweep_keeps_its_position_per_page_and_the_cursor_moves_only_when_it_completes() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("100"));
+    // Newest page first. A crash after it leaves the notices and the position together.
+    let first = h
+        .commit_discord_page(commit(
+            1,
+            1,
+            &["900", "800"],
+            DiscordPageProgress::Continue {
+                upper: "900".into(),
+                before: "800".into(),
+            },
+        ))
+        .unwrap();
+    assert_eq!((first.inserted, first.duplicates), (2, 0));
+    let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+    assert_eq!(state.cursor.as_deref(), Some("100"));
+    assert_eq!(state.scan_upper.as_deref(), Some("900"));
+    assert_eq!(state.scan_before.as_deref(), Some("800"));
+    // After a restart the same page can be committed again: nothing is doubled and
+    // the sweep may not move backwards or change its upper bound.
+    let replay = h
+        .commit_discord_page(commit(
+            1,
+            1,
+            &["900", "800"],
+            DiscordPageProgress::Continue {
+                upper: "900".into(),
+                before: "800".into(),
+            },
+        ))
+        .unwrap();
+    assert_eq!((replay.inserted, replay.duplicates), (0, 2));
+    assert_eq!(
+        h.commit_discord_page(commit(
+            1,
+            1,
+            &["950"],
+            DiscordPageProgress::Continue {
+                upper: "950".into(),
+                before: "900".into()
+            }
+        )),
+        Err(StorageError::LaneDeliveryConflict("sweep_mismatch"))
+    );
+    assert_eq!(
+        h.commit_discord_page(commit(
+            1,
+            1,
+            &[],
+            DiscordPageProgress::Continue {
+                upper: "900".into(),
+                before: "850".into()
+            }
+        )),
+        Err(StorageError::LaneDeliveryConflict("sweep_regressed"))
+    );
+    assert_eq!(
+        h.commit_discord_page(commit(1, 1, &["901"], complete("900"))),
+        Err(StorageError::LaneDeliveryConflict("message_above_sweep"))
+    );
+    h.commit_discord_page(commit(1, 1, &["700", "100"], complete("900")))
+        .unwrap();
+    let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+    assert_eq!(state.cursor.as_deref(), Some("900"));
+    assert_eq!((state.scan_upper, state.scan_before), (None, None));
+    // The notice at the old cursor was not new, and the rest are ordered oldest first.
+    let ids: Vec<_> = pending(&h, 1, 1)
+        .into_iter()
+        .map(|n| n.message_id)
+        .collect();
+    assert_eq!(ids, ["700", "800", "900"]);
+    // A message at or below the cursor is never notified again, however it is offered.
+    let late = h
+        .commit_discord_page(commit(1, 1, &["850"], complete("900")))
+        .unwrap();
+    assert_eq!((late.inserted, late.duplicates), (0, 1));
+}
+
+#[test]
+fn ids_compare_as_numbers_not_as_text() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("99"));
+    h.commit_discord_page(commit(1, 1, &["1000", "100"], complete("1000")))
+        .unwrap();
+    let ids: Vec<_> = pending(&h, 1, 1)
+        .into_iter()
+        .map(|n| n.message_id)
+        .collect();
+    assert_eq!(ids, ["100", "1000"]);
+}
+
+#[test]
+fn a_new_connection_retires_what_was_pending_and_the_old_one_can_never_come_back() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("100"));
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
+        .unwrap();
+    assert_eq!(pending(&h, 1, 1).len(), 1);
+    // Generation 2 (the destination changed): the pending notice is not carried over.
+    let moved = DiscordPageCommit {
+        destination_thread_id: "thread-other".into(),
+        ..commit(
+            2,
+            2,
+            &[],
+            DiscordPageProgress::Baseline {
+                latest: Some("300".into()),
+            },
+        )
+    };
+    let outcome = h.commit_discord_page(moved).unwrap();
+    assert!(outcome.restarted);
+    assert!(pending(&h, 1, 1).is_empty());
+    assert_eq!(
+        h.pending_discord_notices("thread-other".into(), 2, 2, 10)
+            .unwrap(),
+        []
+    );
+    let state = h.discord_scan_state(CHANNEL.into()).unwrap().unwrap();
+    assert_eq!(state.generation, 2);
+    assert_eq!(state.cursor.as_deref(), Some("300"));
+    assert_eq!(state.unattended_batches, 0);
+    // A scanner that still holds generation 1 (A -> B -> A: the ledger issues 3 for the
+    // second A, never 1 again) is refused and writes nothing.
+    assert_eq!(
+        h.commit_discord_page(commit(1, 1, &["400"], complete("400"))),
+        Err(StorageError::LaneDeliveryConflict("stale_generation"))
+    );
+    // Same generation, another destination is also refused.
+    assert_eq!(
+        h.commit_discord_page(commit(2, 2, &[], complete("300"))),
+        Err(StorageError::LaneDeliveryConflict("destination_mismatch"))
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
+        0
+    );
+}
+
+#[test]
+fn the_pending_cap_drops_the_rest_and_records_an_incomplete_sync_until_the_owner_acts() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("1"));
+    let ids: Vec<String> = (2..=(DISCORD_MAX_PENDING as u64 + 6))
+        .map(|n| n.to_string())
+        .collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let upper = ids.last().unwrap().clone();
+    let outcome = h
+        .commit_discord_page(commit(1, 1, &refs, complete(&upper)))
+        .unwrap();
+    assert_eq!(outcome.inserted, DISCORD_MAX_PENDING);
+    assert_eq!(outcome.dropped, 5);
+    let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
+    assert!(state.sync_incomplete);
+    assert_eq!(state.pending, DISCORD_MAX_PENDING as u64);
+    // Another notice does not clear the flag; only the owner's action does.
+    assert!(h.reset_discord_attention(THREAD.into()).unwrap());
+    assert!(
+        !h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .sync_incomplete
+    );
+    assert!(!h.reset_discord_attention(THREAD.into()).unwrap());
+    h.mark_discord_sync_incomplete(CHANNEL.into(), 1).unwrap();
+    assert!(
+        h.mark_discord_sync_incomplete(CHANNEL.into(), 9).is_err(),
+        "a stale generation cannot mark another connection"
+    );
+}
+
+#[test]
+fn stale_notices_are_retired_by_connection_and_policy_and_never_claimed() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 3, Some("1"));
+    h.commit_discord_page(commit(3, 5, &["10"], complete("10")))
+        .unwrap();
+    // Another policy version (a block rule may have hidden the author since).
+    assert!(pending(&h, 3, 6).is_empty());
+    assert_eq!(
+        h.obsolete_stale_discord_notices(THREAD.into(), 3, 6)
+            .unwrap(),
+        1
+    );
+    assert!(pending(&h, 3, 5).is_empty());
+    h.commit_discord_page(commit(3, 6, &["11"], complete("11")))
+        .unwrap();
+    assert_eq!(
+        h.obsolete_stale_discord_notices(THREAD.into(), 3, 6)
+            .unwrap(),
+        0
+    );
+    // An older connection is retired for a newer current one.
+    assert_eq!(
+        h.obsolete_stale_discord_notices(THREAD.into(), 4, 9)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn adoption_commits_snapshot_receipts_and_state_together_and_a_replay_adopts_nothing() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("1"));
+    h.commit_discord_page(commit(1, 1, &["10", "11"], complete("11")))
+        .unwrap();
+    let notices = pending(&h, 1, 1);
+    let batch = claim(notices.clone(), 1, 1);
+    // A snapshot that cannot commit (wrong revision) adopts nothing at all.
+    assert!(
+        h.adopt_discord_notices(batch.clone(), write(Some(99), &batch), 5)
+            .is_err()
+    );
+    assert_eq!(pending(&h, 1, 1).len(), 2);
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .unattended_batches,
+        0
+    );
+    let saved = h
+        .adopt_discord_notices(batch.clone(), write(None, &batch), 6)
+        .unwrap();
+    assert!(saved.is_some());
+    assert!(pending(&h, 1, 1).is_empty());
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM discord_notices WHERE state='adopted' AND receipt_prompt_id IS NOT NULL"),
+        2
+    );
+    // The receipts are Discord notices: not the owner's input, no text, no evidence.
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice' AND text='' AND evidence_id IS NULL AND status='delivered'"),
+        2
+    );
+    assert_eq!(
+        db.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='user'"),
+        0
+    );
+    assert!(h.host_input_receipts_for_run("run-1").unwrap().is_empty());
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .unattended_batches,
+        1
+    );
+    // A replay (the ack was lost, the claim was queued twice) adopts nothing again and
+    // does not overwrite the snapshot.
+    assert_eq!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 7)
+            .unwrap(),
+        None
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 2);
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .unattended_batches,
+        1
+    );
+}
+
+#[test]
+fn adoption_refuses_another_connection_policy_destination_or_obsolete_notice() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 2, Some("1"));
+    h.commit_discord_page(commit(2, 4, &["10"], complete("10")))
+        .unwrap();
+    let notices = pending(&h, 2, 4);
+    let refused = |batch: DiscordNoticeClaim| {
+        let result = h.adopt_discord_notices(batch.clone(), write(None, &batch), 5);
+        assert!(
+            matches!(result, Err(StorageError::LaneDeliveryConflict(_))),
+            "{result:?}"
+        );
+    };
+    refused(claim(notices.clone(), 1, 4));
+    refused(claim(notices.clone(), 2, 5));
+    refused(DiscordNoticeClaim {
+        destination_thread_id: "thread-other".into(),
+        ..claim(notices.clone(), 2, 4)
+    });
+    refused(DiscordNoticeClaim {
+        notices: vec![],
+        ..claim(notices.clone(), 2, 4)
+    });
+    let mut forged = notices.clone();
+    forged[0].notification_id = "discord:forged".into();
+    refused(claim(forged, 2, 4));
+    h.obsolete_stale_discord_notices(THREAD.into(), 2, 5)
+        .unwrap();
+    refused(claim(notices, 2, 4));
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+}
+
+#[test]
+fn only_the_owner_lifts_the_unattended_limit_and_new_messages_never_do() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("1"));
+    let mut next = 10_u64;
+    for round in 0..DISCORD_MAX_UNATTENDED_BATCHES {
+        let id = next.to_string();
+        h.commit_discord_page(commit(1, 1, &[&id], complete(&id)))
+            .unwrap();
+        next += 1;
+        let batch = claim(pending(&h, 1, 1), 1, 1);
+        assert!(
+            h.adopt_discord_notices(batch.clone(), write(None, &batch), 5)
+                .unwrap()
+                .is_some(),
+            "round {round}"
+        );
+    }
+    let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
+    assert!(state.paused());
+    let id = next.to_string();
+    h.commit_discord_page(commit(1, 1, &[&id], complete(&id)))
+        .unwrap();
+    let batch = claim(pending(&h, 1, 1), 1, 1);
+    assert_eq!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 5),
+        Err(StorageError::LaneDeliveryConflict("unattended_limit"))
+    );
+    assert!(h.reset_discord_attention(THREAD.into()).unwrap());
+    assert!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 6)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn pending_destinations_list_only_threads_with_pending_notices() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    assert!(
+        h.pending_discord_destinations(String::new())
+            .unwrap()
+            .is_empty()
+    );
+    baseline(&h, 1, Some("1"));
+    assert!(
+        h.pending_discord_destinations(String::new())
+            .unwrap()
+            .is_empty()
+    );
+    h.commit_discord_page(commit(1, 1, &["10"], complete("10")))
+        .unwrap();
+    assert_eq!(
+        h.pending_discord_destinations(String::new()).unwrap(),
+        [THREAD]
+    );
+    assert!(
+        h.pending_discord_destinations(THREAD.into())
+            .unwrap()
+            .is_empty()
+    );
+    h.obsolete_stale_discord_notices(THREAD.into(), 2, 1)
+        .unwrap();
+    assert!(
+        h.pending_discord_destinations(String::new())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn notice_ids_are_opaque_and_scoped_to_the_connection() {
+    let a = discord_notification_id("200", 1, "10");
+    assert_eq!(a, discord_notification_id("200", 1, "10"));
+    for other in [
+        discord_notification_id("200", 2, "10"),
+        discord_notification_id("201", 1, "10"),
+        discord_notification_id("200", 1, "11"),
+    ] {
+        assert_ne!(a, other);
+    }
+    assert_eq!(a.len(), "discord:".len() + 32);
+}
+
+fn commit_to(
+    channel: &str,
+    generation: u64,
+    policy: u64,
+    ids: &[&str],
+    progress: DiscordPageProgress,
+) -> DiscordPageCommit {
+    DiscordPageCommit {
+        channel_id: channel.into(),
+        ..commit(generation, policy, ids, progress)
+    }
+}
+
+#[test]
+fn moving_the_intake_to_another_channel_delivers_the_new_channels_notices() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("100"));
+    h.commit_discord_page(commit(1, 1, &["200"], complete("200")))
+        .unwrap();
+    // The same intake thread is bound to channel 201 as connection 2.
+    h.commit_discord_page(commit_to(
+        "201",
+        2,
+        2,
+        &[],
+        DiscordPageProgress::Baseline {
+            latest: Some("10".into()),
+        },
+    ))
+    .unwrap();
+    h.commit_discord_page(commit_to("201", 2, 2, &["20"], complete("20")))
+        .unwrap();
+    // Delivery sees the newest connection, never the first row of an older channel.
+    let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
+    assert_eq!((state.generation, state.pending), (2, 1));
+    assert_eq!(
+        h.pending_discord_destinations(String::new()).unwrap(),
+        [THREAD]
+    );
+    let notices = h.pending_discord_notices(THREAD.into(), 2, 2, 10).unwrap();
+    assert_eq!(notices.len(), 1);
+    let batch = claim(notices, 2, 2);
+    assert!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 5)
+            .unwrap()
+            .is_some()
+    );
+    // The budget moved on the new connection only, and the old channel cannot come back.
+    assert_eq!(
+        db.count("SELECT unattended_batches FROM discord_scan_state WHERE channel_id='201'"),
+        1
+    );
+    assert_eq!(
+        db.count("SELECT unattended_batches FROM discord_scan_state WHERE channel_id='200'"),
+        0
+    );
+    assert_eq!(
+        h.commit_discord_page(commit(1, 1, &["300"], complete("300"))),
+        Err(StorageError::LaneDeliveryConflict("stale_generation"))
+    );
+    // Binding the first channel again is a third connection (the ledger never reissues 1).
+    h.commit_discord_page(commit(
+        3,
+        3,
+        &[],
+        DiscordPageProgress::Baseline {
+            latest: Some("400".into()),
+        },
+    ))
+    .unwrap();
+    let state = h.discord_delivery_state(THREAD.into()).unwrap().unwrap();
+    assert_eq!(state.generation, 3);
+    assert_eq!(
+        h.commit_discord_page(commit_to("201", 2, 2, &["30"], complete("30"))),
+        Err(StorageError::LaneDeliveryConflict("stale_generation"))
+    );
+}
+
+#[test]
+fn an_older_policys_pending_notices_take_no_room_and_an_older_scan_cannot_roll_back() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    baseline(&h, 1, Some("1"));
+    let ids: Vec<String> = (2..2 + DISCORD_MAX_PENDING as u64)
+        .map(|n| n.to_string())
+        .collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let upper = ids.last().unwrap().clone();
+    h.commit_discord_page(commit(1, 1, &refs, complete(&upper)))
+        .unwrap();
+    assert_eq!(pending(&h, 1, 1).len(), DISCORD_MAX_PENDING);
+    // The owner changed the policy; the next page is judged under it and finds room.
+    let next = (upper.parse::<u64>().unwrap() + 1).to_string();
+    let outcome = h
+        .commit_discord_page(commit(1, 2, &[&next], complete(&next)))
+        .unwrap();
+    assert_eq!((outcome.inserted, outcome.dropped), (1, 0));
+    assert!(
+        !h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .sync_incomplete
+    );
+    assert!(pending(&h, 1, 1).is_empty());
+    assert_eq!(pending(&h, 1, 2).len(), 1);
+    assert_eq!(db.count("SELECT COUNT(*) FROM discord_notices"), 1);
+    // A scanner still holding the older policy neither inserts nor moves the policy back.
+    let later = (upper.parse::<u64>().unwrap() + 2).to_string();
+    assert_eq!(
+        h.commit_discord_page(commit(1, 1, &[&later], complete(&later))),
+        Err(StorageError::LaneDeliveryConflict("stale_policy"))
+    );
+    assert_eq!(
+        h.discord_scan_state(CHANNEL.into())
+            .unwrap()
+            .unwrap()
+            .policy,
+        2
+    );
+}
+
+#[test]
+fn a_failure_before_or_after_either_commit_loses_and_doubles_nothing_across_a_reopen() {
+    let db = Db::new();
+    {
+        let storage = db.open();
+        let h = storage.handle();
+        baseline(&h, 1, Some("1"));
+        // The page commit fails after its notices were written: nothing stays.
+        db.sql()
+            .execute_batch(
+                "CREATE TRIGGER fail_sweep BEFORE UPDATE OF cursor_message_id ON discord_scan_state
+                 BEGIN SELECT RAISE(ABORT,'injected'); END;",
+            )
+            .unwrap();
+        assert!(
+            h.commit_discord_page(commit(1, 1, &["10", "11"], complete("11")))
+                .is_err()
+        );
+        assert_eq!(db.count("SELECT COUNT(*) FROM discord_notices"), 0);
+        assert_eq!(
+            h.discord_scan_state(CHANNEL.into())
+                .unwrap()
+                .unwrap()
+                .cursor
+                .as_deref(),
+            Some("1")
+        );
+        storage.close();
+    }
+    db.sql().execute_batch("DROP TRIGGER fail_sweep").unwrap();
+    {
+        // The restarted scanner sweeps the same range again and finds everything once.
+        let storage = db.open();
+        let h = storage.handle();
+        let outcome = h
+            .commit_discord_page(commit(1, 1, &["10", "11"], complete("11")))
+            .unwrap();
+        assert_eq!((outcome.inserted, outcome.duplicates), (2, 0));
+        // The acknowledgement of that commit is lost and the scanner repeats it after another
+        // restart: it adds nothing.
+        storage.close();
+    }
+    {
+        let storage = db.open();
+        let h = storage.handle();
+        let outcome = h
+            .commit_discord_page(commit(1, 1, &["10", "11"], complete("11")))
+            .unwrap();
+        assert_eq!((outcome.inserted, outcome.duplicates), (0, 2));
+        let batch = claim(pending(&h, 1, 1), 1, 1);
+        // Adoption fails after the receipts were written: no notice, receipt, snapshot or
+        // budget change stays.
+        db.sql()
+            .execute_batch(
+                "CREATE TRIGGER fail_adopt BEFORE UPDATE OF unattended_batches ON discord_scan_state
+                 BEGIN SELECT RAISE(ABORT,'injected'); END;",
+            )
+            .unwrap();
+        assert!(
+            h.adopt_discord_notices(batch.clone(), write(None, &batch), 5)
+                .is_err()
+        );
+        assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 0);
+        assert_eq!(db.count("SELECT COUNT(*) FROM run_contexts"), 0);
+        assert_eq!(pending(&h, 1, 1).len(), 2);
+        storage.close();
+    }
+    db.sql().execute_batch("DROP TRIGGER fail_adopt").unwrap();
+    let storage = db.open();
+    let h = storage.handle();
+    let batch = claim(pending(&h, 1, 1), 1, 1);
+    assert!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 6)
+            .unwrap()
+            .is_some()
+    );
+    storage.close();
+    // The acknowledgement is lost: after a reopen storage still says both are adopted, and a
+    // second delivery of the same batch adopts nothing.
+    let storage = db.open();
+    let h = storage.handle();
+    let ids: Vec<String> = batch
+        .notices
+        .iter()
+        .map(|notice| notice.notification_id.clone())
+        .collect();
+    assert_eq!(h.adopted_discord_notice_ids(ids).unwrap().len(), 2);
+    assert_eq!(
+        h.adopt_discord_notices(batch.clone(), write(None, &batch), 7)
+            .unwrap(),
+        None
+    );
+    assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts"), 2);
+    assert_eq!(
+        h.discord_delivery_state(THREAD.into())
+            .unwrap()
+            .unwrap()
+            .unattended_batches,
+        1
+    );
+}

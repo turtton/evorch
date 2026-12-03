@@ -1,0 +1,896 @@
+//! Cache and delivery contract of Discord notices (ADR 0047 §2, §6; AGENTS.md cache gate).
+//!
+//! The HTTP mock computes cache hits from the request inputs; the assertions compare the
+//! sent wire bytes independently. The two intake tools are test doubles here: registering
+//! the real ones is a later change.
+use config::{
+    AuthorKind, ConnectionGeneration, DetectedMessage, DiscordBinding, DiscordCredentialKind,
+    DiscordCredentialRef, DiscordEpochs, DiscordId, DiscordRule, DiscordStanding,
+    DiscordVisibility, MessageMentions, PolicyVersion,
+};
+use event_bus::{AgentRunPhase, EventBus, EventKind, EventReceiver, LifecycleEvent, ProviderEvent};
+use mock_openai::{
+    ScriptedResponse, StreamingMockOpenAi,
+    cache_contract::{CacheProtocol, assert_append_only},
+};
+use runtime::discord_delivery::{
+    DISCORD_NOTICE_SENTENCE, DiscordDeliveryOutcome, DiscordHold, DiscordNack, ScannedMessage,
+};
+use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim};
+use runtime::{
+    AgentRuntime, ModelSource, Role, RunConfig, RunId, RunPurpose, RuntimeComposition, StopScope,
+    compose_runtime,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use storage::discord_notice::{DISCORD_MAX_UNATTENDED_BATCHES, DiscordPageProgress};
+use tokio::sync::{Notify, watch};
+use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
+
+const MODEL: &str = "mock-model";
+const THREAD: &str = "discord-intake";
+const CHANNEL: &str = "200";
+const OWNER_AUTHOR: &str = "42";
+
+#[derive(Default)]
+struct Gate {
+    started: Notify,
+    release: Notify,
+}
+
+#[async_trait::async_trait]
+impl Tool for Gate {
+    fn name(&self) -> &'static str {
+        "discord_read"
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object","properties":{}})
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(ToolResult::success("unchanged tool result"))
+    }
+}
+
+struct Unused;
+
+#[async_trait::async_trait]
+impl Tool for Unused {
+    fn name(&self) -> &'static str {
+        "discord_reply"
+    }
+    fn schema(&self) -> Value {
+        json!({"type":"object","properties":{}})
+    }
+    fn permissions(&self) -> Permissions {
+        Permissions::read_only()
+    }
+    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::success("not used"))
+    }
+}
+
+/// The host's answer about the binding, changeable mid-test.
+struct Authority {
+    epochs: Mutex<(u64, u64)>,
+    asked: watch::Sender<usize>,
+}
+
+impl DiscordIntakeAuthority for Authority {
+    fn is_current(&self, claim: IntakeClaim<'_>) -> bool {
+        claim.thread == THREAD && claim.generation.get() == self.epochs.lock().unwrap().0
+    }
+    fn current_policy(&self, claim: IntakeClaim<'_>) -> Option<PolicyVersion> {
+        self.asked.send_modify(|n| *n += 1);
+        self.is_current(claim)
+            .then(|| PolicyVersion::from_u64(self.epochs.lock().unwrap().1))
+    }
+}
+
+fn rule(visibility: DiscordVisibility, standing: Option<DiscordStanding>) -> DiscordRule {
+    DiscordRule {
+        visibility,
+        standing,
+        note: None,
+    }
+}
+
+fn id(text: &str) -> DiscordId {
+    DiscordId::try_from(text).unwrap()
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    runtime: AgentRuntime,
+    mock: StreamingMockOpenAi,
+    receiver: EventReceiver,
+    store: storage::Storage,
+    config: storage::StorageConfig,
+    cached: Vec<u64>,
+    gate: Arc<Gate>,
+    run: RunId,
+    authority: Arc<Authority>,
+    asked: watch::Receiver<usize>,
+    binding: DiscordBinding,
+}
+
+fn text(s: &str) -> ScriptedResponse {
+    ScriptedResponse::text_stream("response", MODEL, [s])
+}
+
+impl World {
+    fn compose(dir: &std::path::Path) -> (AgentRuntime, EventReceiver, Arc<Gate>) {
+        let loaded = config::Config::load(&config::LoadOptions {
+            project_dir: Some(dir.into()),
+            user_config_dir: Some(dir.join(config::PROJECT_CONFIG_DIR)),
+            read_env: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let bus = Arc::new(EventBus::new(4096));
+        let receiver = bus.subscribe();
+        let gate = Arc::new(Gate::default());
+        let mut executor = ToolExecutor::new(bus.clone());
+        executor.register(gate.clone()).unwrap();
+        executor.register(Arc::new(Unused)).unwrap();
+        let runtime = compose_runtime(RuntimeComposition {
+            config: &loaded,
+            bus,
+            executor: Arc::new(executor),
+            workspace: None,
+            credential_store: Arc::new(
+                sandbox::credential::FileCredentialStore::open(dir.join("credentials")).unwrap(),
+            ),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "DISCORD_CACHE_TEST_KEY",
+                "offline-test",
+            )])),
+            model_source: ModelSource::Configured,
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+            user_config_dir: Some(dir.join("empty-user")),
+        })
+        .unwrap()
+        .runtime;
+        (runtime, receiver, gate)
+    }
+
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+            vec![text("initial answer")],
+            vec![MODEL.into()],
+        );
+        std::fs::create_dir_all(dir.path().join(config::PROJECT_CONFIG_DIR)).unwrap();
+        std::fs::write(
+            config::project_main_config_path(dir.path()),
+            format!(
+                r#"
+[providers.local]
+type="openai-compatible"
+base_url="{}"
+api_key_env="DISCORD_CACHE_TEST_KEY"
+models=["{MODEL}"]
+default_model="{MODEL}"
+[[routing.routes.orchestrator]]
+profile="local"
+[compaction]
+context_window_tokens=1000000
+threshold=0.95
+"#,
+                mock.base_url()
+            ),
+        )
+        .unwrap();
+        let (runtime, receiver, gate) = Self::compose(dir.path());
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("cache.db"),
+            ..Default::default()
+        };
+        let store = storage::Storage::open(config.clone()).unwrap();
+        let runtime =
+            runtime.with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+        let (asked_tx, asked) = watch::channel(0);
+        let authority = Arc::new(Authority {
+            epochs: Mutex::new((1, 1)),
+            asked: asked_tx,
+        });
+        runtime.declare_discord_intake(authority.clone());
+        let project = dir.path().canonicalize().unwrap();
+        let run = runtime
+            .delegate_chat(
+                THREAD,
+                Role::Orchestrator,
+                "coordinate and keep the immutable prefix. ".repeat(1000),
+                Self::intake_config(project.clone()),
+            )
+            .unwrap();
+        let binding = DiscordBinding {
+            enabled: true,
+            project_root: project,
+            guild_id: id("100"),
+            channel_id: id(CHANNEL),
+            bot_user_id: id("300"),
+            intake_thread: THREAD.into(),
+            credential: DiscordCredentialRef {
+                kind: DiscordCredentialKind::Keyring,
+                service: "evorch".into(),
+                account: "discord".into(),
+            },
+            content_disclosure_confirmed: true,
+            auto_reply: false,
+            users: BTreeMap::from([
+                (
+                    id(OWNER_AUTHOR),
+                    rule(DiscordVisibility::Normal, Some(DiscordStanding::Owner)),
+                ),
+                (id("43"), rule(DiscordVisibility::Blocked, None)),
+                (id("44"), rule(DiscordVisibility::Ignore, None)),
+            ]),
+            roles: BTreeMap::from([(id("900"), rule(DiscordVisibility::Blocked, None))]),
+        };
+        let mut w = Self {
+            dir,
+            runtime,
+            mock,
+            receiver,
+            store,
+            config,
+            cached: Vec::new(),
+            gate,
+            run,
+            authority,
+            asked,
+            binding,
+        };
+        w.phase(AgentRunPhase::Waiting).await;
+        w
+    }
+
+    async fn phase(&mut self, expected: AgentRunPhase) {
+        loop {
+            let e = self.receiver.recv().await.unwrap();
+            match e.kind {
+                EventKind::Provider(ProviderEvent::RequestCompleted {
+                    run_id: Some(id),
+                    cache_read_tokens,
+                    ..
+                }) if id == self.run.to_string() => self.cached.push(cache_read_tokens),
+                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                    run_id,
+                    to,
+                    reason,
+                    ..
+                }) if run_id == self.run.to_string() => {
+                    assert_ne!(to, AgentRunPhase::Error, "{reason:?}");
+                    if to == expected {
+                        return;
+                    }
+                }
+                EventKind::Diagnostic(d) => assert_ne!(d.code, "CacheRegression", "{d:?}"),
+                EventKind::Lifecycle(LifecycleEvent::RootWakeRequested { .. }) => {
+                    panic!("a Discord notice must not use RootWakeRequested")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn epochs(&self) -> DiscordEpochs {
+        let (generation, policy) = *self.authority.epochs.lock().unwrap();
+        DiscordEpochs {
+            generation: ConnectionGeneration::from_u64(generation),
+            policy: PolicyVersion::from_u64(policy),
+        }
+    }
+
+    fn baseline(&self) {
+        self.runtime
+            .commit_discord_page(
+                &self.binding,
+                self.epochs(),
+                &[],
+                DiscordPageProgress::Baseline {
+                    latest: Some("1000".into()),
+                },
+            )
+            .unwrap();
+    }
+
+    fn scanned(
+        message: &str,
+        author: &str,
+        kind: AuthorKind,
+        roles: Option<Vec<DiscordId>>,
+    ) -> ScannedMessage {
+        ScannedMessage {
+            message: DetectedMessage {
+                id: id(message),
+                author: id(author),
+                kind,
+                mentions: MessageMentions::default(),
+            },
+            roles,
+        }
+    }
+
+    fn sweep(&self, messages: &[ScannedMessage], upper: &str) -> usize {
+        self.runtime
+            .commit_discord_page(
+                &self.binding,
+                self.epochs(),
+                messages,
+                DiscordPageProgress::Complete {
+                    upper: upper.into(),
+                },
+            )
+            .unwrap()
+            .inserted
+    }
+
+    /// One complete sweep whose only page holds `ids`, all from the configured owner.
+    fn arrive(&self, ids: &[&str], upper: &str) -> usize {
+        let messages: Vec<ScannedMessage> = ids
+            .iter()
+            .map(|message| ScannedMessage {
+                message: DetectedMessage {
+                    id: id(message),
+                    author: id(OWNER_AUTHOR),
+                    kind: AuthorKind::Human,
+                    mentions: MessageMentions {
+                        users: vec![id("300")],
+                        roles: vec![],
+                        everyone: false,
+                    },
+                },
+                roles: Some(vec![]),
+            })
+            .collect();
+        self.runtime
+            .commit_discord_page(
+                &self.binding,
+                self.epochs(),
+                &messages,
+                DiscordPageProgress::Complete {
+                    upper: upper.into(),
+                },
+            )
+            .unwrap()
+            .inserted
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .map(|r| r.body)
+            .collect()
+    }
+
+    fn sql(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.config.db_path).unwrap()
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.sql().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn mentions_notice(request: &Value) -> bool {
+        request.to_string().contains(DISCORD_NOTICE_SENTENCE)
+    }
+
+    /// Append-only wire, independent of the mock's own cache arithmetic: every request
+    /// keeps the previous one as an exact prefix, with the same tools, model and cache
+    /// key; the notice is one tail append that carries no outside text.
+    fn verify(&self, message_ids: &[&str]) {
+        let requests = self.requests();
+        assert!(requests.len() >= 3, "{}", requests.len());
+        for pair in requests.windows(2) {
+            assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+            let old = pair[0]["messages"].as_array().unwrap();
+            let new = pair[1]["messages"].as_array().unwrap();
+            assert_eq!(&new[..old.len()], old);
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+            assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+            assert_eq!(pair[0]["model"], pair[1]["model"]);
+        }
+        let first = requests
+            .iter()
+            .position(Self::mentions_notice)
+            .expect("the notice must reach the provider");
+        let tail = requests[first]["messages"].as_array().unwrap();
+        assert!(
+            tail.last()
+                .unwrap()
+                .to_string()
+                .contains(DISCORD_NOTICE_SENTENCE),
+            "the new notice is appended at the tail"
+        );
+        for request in requests.iter().skip(first) {
+            let messages = request["messages"].as_array().unwrap();
+            let notices = messages
+                .iter()
+                .filter(|m| m.to_string().contains(DISCORD_NOTICE_SENTENCE))
+                .count();
+            assert_eq!(notices, 1, "one append, repeated in every later prefix");
+        }
+        for request in &requests {
+            let wire = request.to_string();
+            for message in message_ids {
+                assert!(!wire.contains(message), "a message ID reached the provider");
+            }
+        }
+        let wire = requests[first]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(wire.contains("discord:") && wire.contains("\"standing\":\"owner\""));
+        assert!(wire.contains("\"direct_mention\":true"));
+        assert!(wire.len() < 1024, "{wire}");
+        assert_eq!(self.cached.len(), requests.len());
+        assert_eq!(self.cached[0], 0);
+        assert!(
+            self.cached.iter().skip(1).all(|n| *n > 0),
+            "input-derived cache must reuse every old prefix: {:?}",
+            self.cached
+        );
+    }
+
+    async fn wait_for_claim(&mut self) {
+        let before = *self.asked.borrow_and_update();
+        self.asked.wait_for(|asked| *asked > before).await.unwrap();
+    }
+
+    fn drive(
+        &self,
+    ) -> tokio::task::JoinHandle<Result<DiscordDeliveryOutcome, runtime::lanes::LaneError>> {
+        let runtime = self.runtime.clone();
+        tokio::spawn(async move { runtime.drive_discord_delivery(THREAD).await })
+    }
+
+    /// A new core process on the same database: nothing of the old runtime is live.
+    fn restart(self) -> Self {
+        let Self {
+            dir,
+            runtime,
+            mock,
+            store,
+            config,
+            cached,
+            run,
+            authority,
+            asked,
+            binding,
+            ..
+        } = self;
+        drop(runtime);
+        store.close();
+        let store = storage::Storage::open(config.clone()).unwrap();
+        let (runtime, receiver, gate) = Self::compose(dir.path());
+        let runtime =
+            runtime.with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+        runtime.declare_discord_intake(authority.clone());
+        Self {
+            dir,
+            runtime,
+            mock,
+            receiver,
+            store,
+            config,
+            cached,
+            gate,
+            run,
+            authority,
+            asked,
+            binding,
+        }
+    }
+
+    fn intake_config(project_root: std::path::PathBuf) -> RunConfig {
+        RunConfig {
+            project_root: Some(project_root),
+            purpose: RunPurpose::DiscordIntake {
+                generation: ConnectionGeneration::from_u64(1),
+            },
+            interactive: true,
+            keep_alive: true,
+            conversation: true,
+            ..Default::default()
+        }
+    }
+
+    /// The owner explicitly resumes the saved intake conversation: the same run, restored
+    /// from its snapshot under the current authority, with no new input.
+    fn resume_intake(&self) {
+        let config = Self::intake_config(self.binding.project_root.clone());
+        assert_eq!(
+            self.runtime.resume_chat(self.run, config).unwrap(),
+            self.run
+        );
+    }
+
+    async fn finish(self) {
+        let _ = self.runtime.cancel(self.run);
+        let _ = self.runtime.wait(self.run).await;
+        assert!(self.dir.path().is_dir());
+    }
+}
+
+#[tokio::test]
+async fn a_notice_at_a_running_tool_boundary_is_one_tail_append_and_the_prefix_is_reused() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-gate", "discord_read", ["{}"]),
+        text("handled notice"),
+    ]);
+    w.runtime
+        .send_message(w.run, "look at the channel when you can".into())
+        .unwrap();
+    w.gate.started.notified().await;
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
+    let delivery = w.drive();
+    w.wait_for_claim().await;
+    w.gate.release.notify_one();
+    assert_eq!(
+        delivery.await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    // Recorded as an outside notice: no text, no evidence, never the owner's message.
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice' AND text='' AND evidence_id IS NULL"),
+        1
+    );
+    let human = w
+        .store
+        .handle()
+        .host_input_receipts_for_run(&w.run.to_string())
+        .unwrap();
+    assert!(
+        human.iter().all(|r| r.text != DISCORD_NOTICE_SENTENCE),
+        "{human:?}"
+    );
+    w.mock.enqueue(vec![text("next real turn")]);
+    w.runtime
+        .send_message(w.run, "new human followup".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    // The saved history keeps the notice as outside activity, not native human text, after
+    // the later turn rewrote the snapshot.
+    assert_eq!(
+        w.count(&format!(
+            "SELECT COUNT(*) FROM run_message_provenance WHERE run_id='{}' AND entry_json LIKE '%discord_notice%' AND entry_json LIKE '%generated_boundary%'",
+            w.run
+        )),
+        1
+    );
+    w.verify(&["2001"]);
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn a_notice_to_a_waiting_root_wakes_it_once_and_the_prefix_is_reused() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    // The same notice is never adopted twice, however often delivery runs again.
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    w.mock.enqueue(vec![text("next real turn")]);
+    w.runtime
+        .send_message(w.run, "new human followup".into())
+        .unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    w.verify(&["2001"]);
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn nothing_wakes_or_starts_a_root_that_is_not_live_and_the_notice_waits_for_the_owner() {
+    for stopped in [false, true] {
+        let mut w = World::new().await;
+        w.baseline();
+        if stopped {
+            w.runtime.stop(w.run, StopScope::SelfOnly).unwrap();
+        } else {
+            w.runtime.cancel(w.run).unwrap();
+        }
+        let _ = w.runtime.wait(w.run).await;
+        let agents = w.runtime.list_agents().len();
+        let requests = w.requests().len();
+        assert_eq!(w.arrive(&["2001"], "2001"), 1);
+        assert_eq!(
+            w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+            DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake),
+            "stopped={stopped}"
+        );
+        w.runtime.drive_pending_lane_deliveries().await.unwrap();
+        assert_eq!(w.requests().len(), requests, "no provider request");
+        assert_eq!(w.runtime.list_agents().len(), agents, "no run was started");
+        assert_eq!(
+            w.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
+            1
+        );
+        assert_eq!(w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice'"), 0);
+        let _ = &mut w;
+    }
+}
+
+#[tokio::test]
+async fn a_policy_or_connection_change_before_adoption_adopts_nothing() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-gate", "discord_read", ["{}"]),
+        text("handled"),
+    ]);
+    w.runtime
+        .send_message(w.run, "look at the channel".into())
+        .unwrap();
+    w.gate.started.notified().await;
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
+    let delivery = w.drive();
+    w.wait_for_claim().await;
+    // The owner changes the policy (say, blocks the author) while the claim waits for the
+    // boundary: the boundary asks the host again and adopts nothing.
+    w.authority.epochs.lock().unwrap().1 = 2;
+    w.gate.release.notify_one();
+    assert_eq!(
+        delivery.await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Nacked(DiscordNack::Stale)
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty,
+        "the notice judged under the old policy is retired, not delivered"
+    );
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM discord_notices WHERE state='obsolete'"),
+        1
+    );
+    // A new connection: the run of the old one is no longer current, so a notice of the new
+    // generation is held for an intake run that belongs to it.
+    w.authority.epochs.lock().unwrap().0 = 2;
+    w.baseline();
+    assert_eq!(w.arrive(&["3001"], "3001"), 1);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
+    );
+    assert!(w.requests().iter().all(|r| !World::mentions_notice(r)));
+    assert_eq!(w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice'"), 0);
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn outside_notices_never_lift_the_unattended_limit_and_only_the_owner_does() {
+    let mut w = World::new().await;
+    w.baseline();
+    let mut next = 2000_u64;
+    for _ in 0..DISCORD_MAX_UNATTENDED_BATCHES {
+        next += 1;
+        let message = next.to_string();
+        w.mock.enqueue(vec![text("handled notice")]);
+        assert_eq!(w.arrive(&[&message], &message), 1);
+        assert_eq!(
+            w.drive().await.unwrap().unwrap(),
+            DiscordDeliveryOutcome::Delivered { notices: 1 }
+        );
+        w.phase(AgentRunPhase::Waiting).await;
+    }
+    let requests = w.requests().len();
+    next += 1;
+    let message = next.to_string();
+    assert_eq!(w.arrive(&[&message], &message), 1);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Held(DiscordHold::Paused)
+    );
+    assert_eq!(w.requests().len(), requests, "a paused intake is not woken");
+    // The owner speaks in the intake thread: the limit is lifted and the pending notice
+    // can be adopted.
+    w.mock.enqueue(vec![text("owner is back")]);
+    w.runtime.send_message(w.run, "I am here".into()).unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn suppressed_authors_leave_no_row_no_count_and_no_wake() {
+    let mut w = World::new().await;
+    w.baseline();
+    let none = Some(vec![]);
+    let messages = [
+        World::scanned("3001", "43", AuthorKind::Human, none.clone()),
+        World::scanned("3002", "44", AuthorKind::Human, none.clone()),
+        World::scanned("3003", "50", AuthorKind::Bot, none.clone()),
+        World::scanned("3004", "51", AuthorKind::Webhook, none.clone()),
+        World::scanned("3005", "52", AuthorKind::System, none.clone()),
+        World::scanned("3006", "300", AuthorKind::Human, none.clone()),
+        World::scanned("3007", "45", AuthorKind::Human, None),
+        World::scanned("3008", "46", AuthorKind::Human, Some(vec![id("900")])),
+    ];
+    assert_eq!(w.sweep(&messages, "3008"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) FROM discord_notices"), 0);
+    let requests = w.requests().len();
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    assert_eq!(
+        w.requests().len(),
+        requests,
+        "nothing suppressed wakes the root"
+    );
+    // Next to them one message that may notify: only it is counted, stored and delivered.
+    let mixed = [
+        World::scanned("3009", "43", AuthorKind::Human, none.clone()),
+        World::scanned("3010", OWNER_AUTHOR, AuthorKind::Human, none),
+    ];
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(w.sweep(&mixed, "3010"), 1);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    let notice = w
+        .requests()
+        .into_iter()
+        .find(World::mentions_notice)
+        .unwrap();
+    assert_eq!(notice.to_string().matches("\\\"notice\\\":").count(), 1);
+    assert_eq!(w.count("SELECT COUNT(*) FROM discord_notices"), 1);
+    w.finish().await;
+}
+
+fn assert_prefix_chain(requests: &[Value]) {
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+        assert_eq!(pair[0]["model"], pair[1]["model"]);
+    }
+}
+
+fn notice_receipts(w: &World, message: &str) -> i64 {
+    let notification = storage::discord_notice::discord_notification_id(CHANNEL, 1, message);
+    w.sql()
+        .query_row(
+            "SELECT COUNT(*) FROM host_input_receipts WHERE run_id=?1 AND prompt_id=?2
+               AND json_extract(provenance_json,'$.kind')='discord_notice'",
+            [w.run.to_string(), format!("discord-notice:{notification}")],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn occurrences(request: &Value, needle: &str) -> usize {
+    request.to_string().matches(needle).count()
+}
+
+/// After a restart the saved intake is resumed by the owner (same run ID, no input), and
+/// only then is the pending notice adopted, once, behind the same prefix.
+async fn resume_after_restart(exhausted: bool) {
+    let mut w = World::new().await;
+    w.baseline();
+    let mut next = 2000_u64;
+    let adopt_rounds = if exhausted {
+        DISCORD_MAX_UNATTENDED_BATCHES
+    } else {
+        0
+    };
+    for _ in 0..adopt_rounds {
+        next += 1;
+        let message = next.to_string();
+        w.mock.enqueue(vec![text("handled notice")]);
+        assert_eq!(w.arrive(&[&message], &message), 1);
+        assert_eq!(
+            w.drive().await.unwrap().unwrap(),
+            DiscordDeliveryOutcome::Delivered { notices: 1 }
+        );
+        w.phase(AgentRunPhase::Waiting).await;
+    }
+    next += 1;
+    let message = next.to_string();
+    assert_eq!(w.arrive(&[&message], &message), 1);
+    if exhausted {
+        assert_eq!(
+            w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+            DiscordDeliveryOutcome::Held(DiscordHold::Paused)
+        );
+    }
+    let before = w.requests();
+    let saved_run = w.run;
+    let mut w = w.restart();
+    assert_eq!(w.run, saved_run);
+    let state = w
+        .store
+        .handle()
+        .discord_delivery_state(THREAD.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.pending, 1);
+    assert_eq!(state.paused(), exhausted);
+    // The backlog is intact, but nothing starts or wakes anything: not a budget effect, not
+    // a restored run, not a provider request.
+    for _ in 0..3 {
+        assert_eq!(
+            w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+            DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
+        );
+        w.runtime.drive_pending_lane_deliveries().await.unwrap();
+    }
+    assert_eq!(w.requests().len(), before.len());
+    assert!(w.runtime.list_agents().is_empty(), "no run was restored");
+    assert_eq!(notice_receipts(&w, &message), 0);
+    // The owner resumes the same conversation. Nothing is sent to the provider, and the
+    // resume is what lifts the limit.
+    w.resume_intake();
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.requests().len(),
+        before.len(),
+        "a completed turn is not re-run"
+    );
+    let state = w
+        .store
+        .handle()
+        .discord_delivery_state(THREAD.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!((state.unattended_batches, state.pending), (0, 1));
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    let after = w.requests();
+    assert_eq!(after.len(), before.len() + 1);
+    let notification = storage::discord_notice::discord_notification_id(CHANNEL, 1, &message);
+    assert_eq!(occurrences(after.last().unwrap(), &notification), 1);
+    assert_eq!(occurrences(before.last().unwrap(), &notification), 0);
+    assert_eq!(notice_receipts(&w, &message), 1);
+    assert_prefix_chain(&after);
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_core_holds_notices_until_the_owner_resumes_the_saved_intake() {
+    resume_after_restart(false).await;
+}
+
+#[tokio::test]
+async fn resuming_the_saved_intake_after_a_restart_lifts_an_exhausted_limit() {
+    resume_after_restart(true).await;
+}

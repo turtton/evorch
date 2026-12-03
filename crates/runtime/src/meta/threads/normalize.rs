@@ -1,6 +1,10 @@
 //! Stable, redacted projections; provider replay/hidden blocks are never exposed.
 
-use std::{collections::HashMap, fmt, str::FromStr};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    str::FromStr,
+};
 
 use providers::{ContentBlock, Message, Role};
 use secret_guard::SecretRedactor;
@@ -25,6 +29,10 @@ pub(crate) struct NormalizedMessage {
     pub(crate) ordinal: usize,
     pub(crate) role: Role,
     pub(crate) blocks: Vec<Block>,
+    /// Outside activity the stored provenance names as a Discord notice. Its content is
+    /// hidden; it still ends the span an answer is looked for in.
+    #[serde(skip)]
+    pub(crate) discord_notice: bool,
 }
 
 /// Safe searchable block types, independent of provider replay representations.
@@ -112,11 +120,12 @@ pub(crate) fn is_plan_refusal(tool_name: Option<&str>, text: &str) -> bool {
 /// and Compaction are excluded; image bytes are replaced before redaction.
 /// Plan tool input and output are excluded too, keeping every other block's
 /// ordinal and index.
-pub(crate) fn normalize(
+pub(crate) fn normalize_hiding(
     record: &RunContextRecord,
     redactor: &SecretRedactor,
+    hidden: &BTreeSet<usize>,
 ) -> Result<NormalizedRun, String> {
-    let mut run = decode(record, redactor)?;
+    let mut run = decode(record, redactor, hidden)?;
     for message in &mut run.messages {
         message.blocks.retain(|block| match block.kind {
             BlockKind::ToolUse => !is_plan_io(false, block.tool_name.as_deref()),
@@ -130,8 +139,21 @@ pub(crate) fn normalize(
     Ok(run)
 }
 
-/// [`normalize`] before the plan exclusion, for comparison with the index.
-fn decode(record: &RunContextRecord, redactor: &SecretRedactor) -> Result<NormalizedRun, String> {
+/// [`normalize_hiding`] without hidden messages.
+#[cfg(test)]
+pub(crate) fn normalize(
+    record: &RunContextRecord,
+    redactor: &SecretRedactor,
+) -> Result<NormalizedRun, String> {
+    normalize_hiding(record, redactor, &BTreeSet::new())
+}
+
+/// [`normalize_hiding`] before the plan exclusion, for comparison with the index.
+fn decode(
+    record: &RunContextRecord,
+    redactor: &SecretRedactor,
+    hidden: &BTreeSet<usize>,
+) -> Result<NormalizedRun, String> {
     let run_id = record
         .run_id
         .parse()
@@ -139,12 +161,13 @@ fn decode(record: &RunContextRecord, redactor: &SecretRedactor) -> Result<Normal
     // Do not include serde diagnostics: they may echo a secret-bearing input.
     let messages: Vec<Message> = serde_json::from_str(&record.messages_json)
         .map_err(|_| "invalid saved messages".to_owned())?;
-    let visible: Vec<_> = messages
+    let visible: Vec<(usize, &Message)> = messages
         .iter()
-        .filter(|message| message.role != Role::System)
+        .enumerate()
+        .filter(|(_, message)| message.role != Role::System)
         .collect();
     let mut tools: HashMap<&str, Option<&str>> = HashMap::new();
-    for message in &visible {
+    for (_, message) in &visible {
         for block in &message.content {
             if let ContentBlock::ToolUse { id, name, .. } = block {
                 // Conflicting duplicate IDs cannot safely name a tool result.
@@ -162,17 +185,23 @@ fn decode(record: &RunContextRecord, redactor: &SecretRedactor) -> Result<Normal
     let messages = visible
         .into_iter()
         .enumerate()
-        .map(|(ordinal, message)| {
-            let blocks = message
-                .content
-                .iter()
-                .enumerate()
-                .filter_map(|(index, block)| project(index, block, &tools, redactor))
-                .collect();
+        .map(|(ordinal, (raw_index, message))| {
+            // A hidden message keeps its ordinal so every other reference stays valid.
+            let blocks = if hidden.contains(&raw_index) {
+                Vec::new()
+            } else {
+                message
+                    .content
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, block)| project(index, block, &tools, redactor))
+                    .collect()
+            };
             NormalizedMessage {
                 ordinal,
                 role: message.role,
                 blocks,
+                discord_notice: hidden.contains(&raw_index),
             }
         })
         .collect();
@@ -460,6 +489,7 @@ mod tests {
                 ),
             ]),
             &SecretRedactor::with_known_values([]),
+            &BTreeSet::new(),
         )
         .unwrap();
         collapse_repeats(&mut run);
@@ -529,7 +559,7 @@ mod tests {
             ),
         ];
         let redactor = SecretRedactor::with_known_values([]);
-        let run = decode(&record(messages.clone()), &redactor).unwrap();
+        let run = decode(&record(messages.clone()), &redactor, &BTreeSet::new()).unwrap();
         assert_eq!(run.messages[1].blocks[0].tool_name, None);
         // Its origin is unknown, so the history tools do not show the result.
         let shown = normalize(&record(messages), &redactor).unwrap();

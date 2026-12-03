@@ -4,7 +4,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use config::ConnectionGeneration;
+use config::{ConnectionGeneration, PolicyVersion};
 
 use crate::{AgentRuntime, Role, RunConfig, RunId, RunPurpose, runtime::lock_runs};
 
@@ -29,6 +29,13 @@ pub trait DiscordIntakeAuthority: Send + Sync {
     /// Whether the user's current, enabled binding for this project root names this
     /// connection and this thread as its intake, and the thread holds no work history.
     fn is_current(&self, claim: IntakeClaim<'_>) -> bool;
+
+    /// The policy version the current binding issues for this connection, under the same
+    /// conditions as [`Self::is_current`]. `None` fails closed: nothing judged under an
+    /// older policy is delivered, so a hidden author never reaches the conversation.
+    fn current_policy(&self, _claim: IntakeClaim<'_>) -> Option<PolicyVersion> {
+        None
+    }
 }
 
 impl RunPurpose {
@@ -128,6 +135,28 @@ impl AgentRuntime {
                 generation,
             }))
         .then_some(generation)
+    }
+
+    /// [`Self::discord_intake_caller`] together with the policy version the host issues
+    /// for that connection right now.
+    pub(crate) fn discord_intake_epochs(
+        &self,
+        run: RunId,
+        thread: &str,
+    ) -> Option<(ConnectionGeneration, PolicyVersion)> {
+        let generation = self.discord_intake_caller(run, thread)?;
+        let authority = self.shared.discord_intake.get()?;
+        let root = lock_runs(&self.shared.runs)
+            .get(&run)?
+            .config
+            .project_root
+            .clone()?;
+        let policy = authority.current_policy(IntakeClaim {
+            project_root: &root,
+            thread,
+            generation,
+        })?;
+        Some((generation, policy))
     }
 
     /// A saved intake marker identifies which authority must be renewed; it is not

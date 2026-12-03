@@ -17,6 +17,7 @@ pub(crate) mod admin_audit;
 mod admission;
 mod cleanup;
 mod conversation_plan;
+mod discord_notices;
 mod index;
 mod lane_control;
 mod lane_delivery;

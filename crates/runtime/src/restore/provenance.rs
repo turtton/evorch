@@ -163,6 +163,30 @@ impl ConversationProvenance {
         self.messages = mapped.messages;
     }
 
+    /// A Discord notice is external activity at the append position: it keeps that identity
+    /// through restore, summaries and search, and never counts as human text.
+    pub(crate) fn discord_notice(
+        &mut self,
+        messages: &[Message],
+        raw_index: usize,
+        ids: &[String],
+    ) {
+        let mut mapped = self.map(messages, 0);
+        if let Some(message) = mapped
+            .messages
+            .iter_mut()
+            .find(|m| m.raw_index == raw_index)
+        {
+            for block in &mut message.blocks {
+                block.origin = BlockOrigin::DiscordNotice {
+                    notification_ids: ids.to_vec(),
+                };
+                block.excluded_reason = Some(ExcludedReason::GeneratedBoundary);
+            }
+        }
+        self.messages = mapped.messages;
+    }
+
     pub(crate) fn generated_since(&mut self, messages: &[Message], raw_start: usize) {
         let mut mapped = self.map(messages, 0);
         for message in mapped
