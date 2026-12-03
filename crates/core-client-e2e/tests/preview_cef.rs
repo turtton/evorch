@@ -486,6 +486,9 @@ async fn a_window_process() {
             open_from_the_card(&mut window).await;
             picture_on_screen(&mut window).await;
             inspect_until(&mut window, |w| reported_width(w).is_some()).await;
+            // Keep a marker in the live document so reloading it cannot pass the resize check.
+            click_page(&mut window);
+            inspect_until(&mut window, |w| shows(w, "click=yes")).await;
             say(format!(
                 "opened {}",
                 reported_width(&window).expect("the page reports its width")
@@ -516,6 +519,7 @@ async fn a_window_process() {
                     reported_width(w).is_some_and(|reported| reported != before)
                 })
                 .await;
+                assert!(shows(&window, "click=yes"), "the preview reloaded");
                 window.until(|w| w.frames_shown() > frames).await;
                 say(format!(
                     "resized {}",
@@ -713,12 +717,17 @@ impl GuiProcess {
 
     /// The processes below this one, as they are now.
     fn descendants(&self) -> Vec<i32> {
-        descendants(self.child.id() as i32)
+        let mut found = Vec::new();
+        walk_descendants(self.child.id() as i32, |pid| {
+            found.push(pid);
+            true
+        });
+        found
     }
 }
 
-fn descendants(pid: i32) -> Vec<i32> {
-    let mut found = Vec::new();
+/// `visit` returns false to stop at a process without visiting its children.
+fn walk_descendants(pid: i32, mut visit: impl FnMut(i32) -> bool) {
     let mut pending = vec![pid];
     while let Some(pid) = pending.pop() {
         for task in std::fs::read_dir(format!("/proc/{pid}/task"))
@@ -732,12 +741,12 @@ fn descendants(pid: i32) -> Vec<i32> {
                 .split_whitespace()
                 .filter_map(|value| value.parse::<i32>().ok())
             {
-                found.push(child);
-                pending.push(child);
+                if visit(child) {
+                    pending.push(child);
+                }
             }
         }
     }
-    found
 }
 
 /// A handle on the process, or none when it has already ended.
@@ -758,23 +767,34 @@ fn pidfd(pid: i32) -> Option<OwnedFd> {
     }
 }
 
-/// Handles on the processes of a window's tree. A process of the engine may end by itself
-/// between the listing and the handle (it is then not one to wait for); the renderer the window
-/// started is the one that must be there.
-fn observe(tree: Vec<i32>) -> Vec<OwnedFd> {
+enum Observe {
+    WholeTree,
+    ThroughRenderer,
+}
+
+/// The target must lose its entire tree. For the bystander, the guard and the same renderer
+/// instance must stay alive. Descendants of the renderer have a different lifecycle: Chromium
+/// can exit them independently, and `/proc` can still list their zombies before the kill.
+fn observe(window: &GuiProcess, scope: Observe) -> Vec<(i32, OwnedFd)> {
+    let executable = std::env::var_os("EVORCH_RENDERER_EXE").unwrap();
     let mut handles = Vec::new();
     let mut renderer = false;
-    for pid in tree {
-        let is_renderer = std::fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|cmdline| String::from_utf8_lossy(&cmdline).contains("evorch-renderer"));
+    walk_descendants(window.child.id() as i32, |pid| {
+        let is_renderer = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+            cmdline.split(|byte| *byte == 0).next() == Some(executable.as_encoded_bytes())
+        });
         match pidfd(pid) {
             Some(fd) => {
-                renderer |= is_renderer;
-                handles.push(fd);
+                if is_renderer {
+                    assert!(!has_exited(&fd), "the window's renderer {pid} ended");
+                    renderer = true;
+                }
+                handles.push((pid, fd));
             }
-            None => assert!(!is_renderer, "the window's renderer ended by itself"),
+            None => assert!(!is_renderer, "the window's renderer {pid} ended"),
         }
-    }
+        !is_renderer || matches!(scope, Observe::WholeTree)
+    });
     assert!(
         renderer,
         "the window's renderer is among the processes observed"
@@ -1124,15 +1144,20 @@ async fn a_killed_window_takes_only_its_own_helper_with_it() {
         GuiProcess::start(&env, &tap, &copy, "hold", &dir.path().join("cfg-b"), &[]);
     target.line_after("opened ").await;
     let width: u32 = bystander.line_after("opened ").await.parse().unwrap();
-    let target_fds = observe(target.descendants());
-    let bystander_fds = observe(bystander.descendants());
+    let target_fds = observe(&target, Observe::WholeTree);
+    let bystander_fds = observe(&bystander, Observe::ThroughRenderer);
+    let assert_bystander_running = || {
+        for (pid, fd) in &bystander_fds {
+            assert!(!has_exited(fd), "bystander process {pid} exited");
+        }
+    };
 
     target.child.kill().unwrap();
     target.child.wait().unwrap();
-    for fd in target_fds {
+    for (_, fd) in target_fds {
         exits(fd).await;
     }
-    assert!(bystander_fds.iter().all(|fd| !has_exited(fd)));
+    assert_bystander_running();
     agent
         .agent()
         .snapshot()
@@ -1145,7 +1170,7 @@ async fn a_killed_window_takes_only_its_own_helper_with_it() {
     bystander.tell("resize 900");
     let resized: u32 = bystander.line_after("resized ").await.parse().unwrap();
     assert_ne!(resized, width);
-    assert!(bystander_fds.iter().all(|fd| !has_exited(fd)));
+    assert_bystander_running();
     agent
         .agent()
         .snapshot()
