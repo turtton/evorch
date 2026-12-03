@@ -429,8 +429,7 @@ pub(crate) fn reset_attention(conn: &Connection, thread: &str) -> Result<bool, S
 /// Which of `ids` are adopted. After a commit whose acknowledgement was lost this tells
 /// the caller that the snapshot, the receipts and the state did commit.
 pub(crate) fn adopted_ids(conn: &Connection, ids: &[String]) -> Result<Vec<String>, StorageError> {
-    let json = serde_json::to_string(ids)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    let json = serde_json::Value::from(ids.to_vec()).to_string();
     let mut statement = conn.prepare(
         "SELECT notification_id FROM discord_notices
          WHERE state='adopted' AND notification_id IN (SELECT value FROM json_each(?1))",
