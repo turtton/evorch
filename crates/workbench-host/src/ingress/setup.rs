@@ -387,7 +387,8 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "dismiss_improvement"
             | "triage_improvement"
             | "report_improvement"
-            | "confirm_issue_submission",
+            | "confirm_issue_submission"
+            | "resolve_issue_submission",
         ) => Some(false),
         ("lanes", "manage_lane" | "close_lane" | "resume_lane_deliveries") => Some(false),
         ("lifecycle", "restart" | "quarantine" | "owned_graphs") => Some(false),

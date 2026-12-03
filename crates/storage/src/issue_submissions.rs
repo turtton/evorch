@@ -160,20 +160,91 @@ pub struct FinishRequest {
     pub result: Finish,
 }
 
+/// The nullable preview is independent of the persistent ref and send fence.
+/// Keep at most 16 previews per (producer, principal method, subject, project),
+/// valid for 24 hours. A new save clears expired previews, replaces same-problem
+/// previews and then evicts oldest first. Reads and claims never perform cleanup.
+const PREVIEW_LIMIT: i64 = 16;
+const PREVIEW_TTL_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveDraft {
+    Saved(DraftState),
+    Replay,
+    NotFound,
+    Stale,
+}
+
+pub enum Lookup {
+    Found(Box<StoredSubmission>),
+    Missing,
+    NotFound,
+}
+
+pub struct StoredSubmission {
+    /// Present only while a preview can still be claimed.
+    pub draft: Option<DraftRecord>,
+    pub state: DraftState,
+    pub resolution: Option<ResolutionTarget>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolutionTarget {
+    pub attempt_id: String,
+    pub repository: String,
+}
+
+fn now_ns() -> Result<i64, StorageError> {
+    crate::system_time_to_ns(std::time::SystemTime::now())
+}
+
 impl Database {
     pub fn issue_submission(
         &self,
         scope: &IssueScope,
         draft_ref: &str,
         epoch: &str,
-    ) -> Result<Option<(DraftRecord, DraftState)>, StorageError> {
+    ) -> Result<Lookup, StorageError> {
+        self.issue_submission_at(scope, draft_ref, epoch, now_ns()?)
+    }
+
+    fn issue_submission_at(
+        &self,
+        scope: &IssueScope,
+        draft_ref: &str,
+        epoch: &str,
+        now: i64,
+    ) -> Result<Lookup, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
-        load(&tx, scope, draft_ref)?
-            .map(|(draft, attempted)| {
-                let state = state(&tx, &draft, attempted, epoch)?;
-                Ok((draft, state))
-            })
-            .transpose()
+        let Some(reference) = load_ref(&tx, draft_ref)? else {
+            return Ok(Lookup::Missing);
+        };
+        if reference.scope != *scope {
+            return Ok(Lookup::NotFound);
+        }
+        let fence = load_fence(&tx, &reference)?;
+        let draft = load_preview(&tx, &reference, draft_ref, now)?;
+        let state = state(
+            fence.as_ref(),
+            draft_ref,
+            reference.attempted || draft.is_none(),
+            epoch,
+        )?;
+        let resolution = fence
+            .filter(|f| f.same_scope && f.resolvable(epoch))
+            .map(|f| ResolutionTarget {
+                attempt_id: f.attempt_id,
+                repository: f.repository,
+            });
+        Ok(Lookup::Found(Box::new(StoredSubmission {
+            draft: if state == DraftState::Ready {
+                draft
+            } else {
+                None
+            },
+            state,
+            resolution,
+        })))
     }
 }
 
@@ -181,97 +252,120 @@ fn invalid_record() -> StorageError {
     StorageError::Serialization("invalid stored issue submission".into())
 }
 
-fn load(
+struct DraftRef {
+    scope: IssueScope,
+    producer: String,
+    problem_key: String,
+    attempted: bool,
+}
+
+fn load_ref(conn: &Connection, draft_ref: &str) -> Result<Option<DraftRef>, StorageError> {
+    Ok(conn.query_row(
+        "SELECT principal_method, principal_subject, project_scope, producer, problem_key, attempted
+         FROM issue_submission_drafts WHERE draft_ref=?1",
+        [draft_ref],
+        |row| Ok(DraftRef {
+            scope: IssueScope {
+                principal_method: row.get(0)?, principal_subject: row.get(1)?, project: row.get(2)?,
+            },
+            producer: row.get(3)?, problem_key: row.get(4)?, attempted: row.get(5)?,
+        }),
+    ).optional()?)
+}
+
+fn load_preview(
     conn: &Connection,
-    scope: &IssueScope,
+    reference: &DraftRef,
     draft_ref: &str,
-) -> Result<Option<(DraftRecord, bool)>, StorageError> {
+    now: i64,
+) -> Result<Option<DraftRecord>, StorageError> {
     let row = conn
         .query_row(
-            "SELECT producer, problem_key, digest, snapshot, attempted FROM issue_submission_drafts
-         WHERE draft_ref=?1 AND principal_method=?2 AND principal_subject=?3 AND project_scope=?4",
-            params![
-                draft_ref,
-                scope.principal_method,
-                scope.principal_subject,
-                scope.project
-            ],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get(4)?,
-                ))
-            },
+            "SELECT digest, snapshot FROM issue_submission_drafts
+         WHERE draft_ref=?1 AND created_at_ns>?2",
+            params![draft_ref, now.saturating_sub(PREVIEW_TTL_NS)],
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
-    row.map(|(producer, problem_key, digest, snapshot, attempted)| {
-        let snapshot = serde_json::from_str(&snapshot).map_err(|_| invalid_record())?;
-        Ok((
-            DraftRecord {
-                draft_ref: draft_ref.into(),
-                scope: scope.clone(),
-                producer,
-                problem_key,
-                digest,
-                snapshot,
-            },
-            attempted,
-        ))
+    row.map(|(digest, snapshot)| {
+        Ok(DraftRecord {
+            draft_ref: draft_ref.into(),
+            scope: reference.scope.clone(),
+            producer: reference.producer.clone(),
+            problem_key: reference.problem_key.clone(),
+            digest,
+            snapshot: serde_json::from_str(&snapshot).map_err(|_| invalid_record())?,
+        })
     })
     .transpose()
 }
 
+struct Fence {
+    status: String,
+    draft_ref: String,
+    epoch: String,
+    repository: String,
+    number: Option<String>,
+    url: Option<String>,
+    failure: Option<String>,
+    attempt_id: String,
+    same_scope: bool,
+}
+
+impl Fence {
+    fn resolvable(&self, epoch: &str) -> bool {
+        self.status == "unknown" || (self.status == "sending" && self.epoch != epoch)
+    }
+}
+
+fn load_fence(conn: &Connection, reference: &DraftRef) -> Result<Option<Fence>, StorageError> {
+    Ok(conn.query_row(
+        "SELECT f.status, f.draft_ref, f.core_epoch, f.repository, f.issue_number, f.issue_url,
+                f.failure, f.attempt_id,
+                EXISTS(SELECT 1 FROM issue_submission_drafts AS owner WHERE owner.draft_ref=f.draft_ref
+                       AND owner.producer=f.producer AND owner.problem_key=f.problem_key
+                       AND owner.principal_method=?3 AND owner.principal_subject=?4 AND owner.project_scope=?5)
+         FROM issue_submissions AS f WHERE f.producer=?1 AND f.problem_key=?2",
+        params![reference.producer, reference.problem_key, reference.scope.principal_method,
+                reference.scope.principal_subject, reference.scope.project],
+        |row| Ok(Fence {
+            status: row.get(0)?, draft_ref: row.get(1)?, epoch: row.get(2)?, repository: row.get(3)?,
+            number: row.get(4)?, url: row.get(5)?, failure: row.get(6)?, attempt_id: row.get(7)?,
+            same_scope: row.get(8)?,
+        }),
+    ).optional()?)
+}
+
 fn state(
-    conn: &Connection,
-    draft: &DraftRecord,
-    attempted: bool,
+    fence: Option<&Fence>,
+    draft_ref: &str,
+    stale: bool,
     epoch: &str,
 ) -> Result<DraftState, StorageError> {
-    let row = conn
-        .query_row(
-            "SELECT status, draft_ref, core_epoch, repository, issue_number, issue_url, failure, attempt_id
-         FROM issue_submissions WHERE producer=?1 AND problem_key=?2",
-            params![draft.producer, draft.problem_key],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            },
-        )
-        .optional()?;
-    let empty = if attempted {
+    let empty = if stale {
         DraftState::Stale
     } else {
         DraftState::Ready
     };
-    let Some((status, sent_draft, owner_epoch, repository, number, url, failure, attempt_id)) = row
-    else {
-        return Ok(empty);
-    };
-    let own = sent_draft == draft.draft_ref;
-    Ok(match status.as_str() {
-        "sending" if owner_epoch == epoch => DraftState::Sending { attempt_id },
+    let Some(fence) = fence else { return Ok(empty) };
+    let own = fence.draft_ref == draft_ref;
+    Ok(match fence.status.as_str() {
+        "sending" if fence.epoch == epoch => DraftState::Sending {
+            attempt_id: fence.attempt_id.clone(),
+        },
         "sending" | "unknown" => DraftState::Unknown,
-        "not_sent" if own => DraftState::NotSent(NotSentReason::parse(failure.as_deref())?),
+        "not_sent" if own => DraftState::NotSent(NotSentReason::parse(fence.failure.as_deref())?),
         "not_sent" => empty,
         "sent" => {
             let receipt = Receipt {
-                repository,
-                issue_number: number
+                repository: fence.repository.clone(),
+                issue_number: fence
+                    .number
+                    .as_deref()
                     .and_then(|s| s.parse().ok())
                     .filter(|n| *n > 0)
                     .ok_or_else(invalid_record)?,
-                issue_url: url.ok_or_else(invalid_record)?,
+                issue_url: fence.url.clone().ok_or_else(invalid_record)?,
             };
             if own {
                 DraftState::Sent(receipt)
@@ -287,50 +381,120 @@ pub(crate) fn save_draft(
     conn: &Connection,
     draft: &DraftRecord,
     epoch: &str,
-) -> Result<DraftState, StorageError> {
+) -> Result<SaveDraft, StorageError> {
+    save_draft_with_clock(conn, draft, epoch, now_ns)
+}
+
+fn save_draft_with_clock(
+    conn: &Connection,
+    draft: &DraftRecord,
+    epoch: &str,
+    clock: impl FnOnce() -> Result<i64, StorageError>,
+) -> Result<SaveDraft, StorageError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if !draft.snapshot.binding.current(&tx)? {
-        return Ok(DraftState::Stale);
+    if let Some(existing) = load_ref(&tx, &draft.draft_ref)? {
+        return Ok(if existing.scope == draft.scope {
+            SaveDraft::Replay
+        } else {
+            SaveDraft::NotFound
+        });
     }
-    let state = state(&tx, draft, false, epoch)?;
+    if !draft.snapshot.binding.current(&tx)? {
+        return Ok(SaveDraft::Stale);
+    }
+    let reference = DraftRef {
+        scope: draft.scope.clone(),
+        producer: draft.producer.clone(),
+        problem_key: draft.problem_key.clone(),
+        attempted: false,
+    };
+    let fence = load_fence(&tx, &reference)?;
+    let state = state(fence.as_ref(), &draft.draft_ref, false, epoch)?;
     let snapshot = serde_json::to_string(&draft.snapshot).map_err(|_| invalid_record())?;
+    let now = clock()?;
     tx.execute(
-        "INSERT INTO issue_submission_drafts (draft_ref, principal_method, principal_subject,
-          project_scope, producer, problem_key, digest, snapshot) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        "UPDATE issue_submission_drafts SET snapshot=NULL, digest=NULL, created_at_ns=NULL
+         WHERE producer=?1 AND principal_method=?2 AND principal_subject=?3 AND project_scope=?4
+           AND snapshot IS NOT NULL AND created_at_ns<=?5",
         params![
-            draft.draft_ref,
+            draft.producer,
             draft.scope.principal_method,
             draft.scope.principal_subject,
             draft.scope.project,
+            now.saturating_sub(PREVIEW_TTL_NS)
+        ],
+    )?;
+    tx.execute(
+        "UPDATE issue_submission_drafts SET snapshot=NULL, digest=NULL, created_at_ns=NULL
+         WHERE producer=?1 AND principal_method=?2 AND principal_subject=?3 AND project_scope=?4
+           AND snapshot IS NOT NULL AND problem_key=?5",
+        params![
             draft.producer,
-            draft.problem_key,
-            draft.digest,
-            snapshot
+            draft.scope.principal_method,
+            draft.scope.principal_subject,
+            draft.scope.project,
+            draft.problem_key
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO issue_submission_drafts (draft_ref, principal_method, principal_subject,
+          project_scope, producer, problem_key, digest, snapshot, created_at_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![draft.draft_ref, draft.scope.principal_method, draft.scope.principal_subject,
+                draft.scope.project, draft.producer, draft.problem_key, draft.digest, snapshot, now],
+    )?;
+    tx.execute(
+        "UPDATE issue_submission_drafts SET snapshot=NULL, digest=NULL, created_at_ns=NULL
+         WHERE creation_order IN (SELECT creation_order FROM issue_submission_drafts
+           WHERE producer=?1 AND principal_method=?2 AND principal_subject=?3 AND project_scope=?4
+             AND snapshot IS NOT NULL ORDER BY creation_order DESC LIMIT -1 OFFSET ?5)",
+        params![
+            draft.producer,
+            draft.scope.principal_method,
+            draft.scope.principal_subject,
+            draft.scope.project,
+            PREVIEW_LIMIT
         ],
     )?;
     tx.commit()?;
-    Ok(state)
+    Ok(SaveDraft::Saved(state))
 }
 
 pub(crate) fn claim(conn: &Connection, request: &ClaimRequest) -> Result<Claim, StorageError> {
+    claim_with_clock(conn, request, now_ns)
+}
+
+fn claim_with_clock(
+    conn: &Connection,
+    request: &ClaimRequest,
+    clock: impl FnOnce() -> Result<i64, StorageError>,
+) -> Result<Claim, StorageError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let Some((draft, attempted)) = load(&tx, &request.scope, &request.draft_ref)? else {
+    let Some(reference) = load_ref(&tx, &request.draft_ref)?.filter(|r| r.scope == request.scope)
+    else {
         return Ok(Claim::NotFound);
+    };
+    let Some(draft) = load_preview(&tx, &reference, &request.draft_ref, clock()?)? else {
+        return Ok(Claim::Refused(DraftState::Stale));
     };
     if request.digest != draft.digest || !draft.snapshot.binding.current(&tx)? {
         return Ok(Claim::Refused(DraftState::Stale));
     }
-    // Old in-flight work is not permission to create a new issue. Convert it
-    // to a permanent fence when a subsequent claimant encounters the row.
+    // Preserve the existing old-epoch send fence. A claimant cannot acquire it.
     tx.execute(
         "UPDATE issue_submissions SET status='unknown' WHERE producer=?1 AND problem_key=?2
          AND status='sending' AND core_epoch<>?3",
         params![draft.producer, draft.problem_key, request.attempt.epoch],
     )?;
-    let state = state(&tx, &draft, attempted, &request.attempt.epoch)?;
-    if state != DraftState::Ready {
+    let fence = load_fence(&tx, &reference)?;
+    let current = state(
+        fence.as_ref(),
+        &draft.draft_ref,
+        reference.attempted,
+        &request.attempt.epoch,
+    )?;
+    if current != DraftState::Ready {
         tx.commit()?;
-        return Ok(Claim::Refused(state));
+        return Ok(Claim::Refused(current));
     }
     tx.execute(
         "INSERT INTO issue_submissions (producer, problem_key, draft_ref, attempt_id, core_epoch, status, repository)
@@ -348,6 +512,13 @@ pub(crate) fn claim(conn: &Connection, request: &ClaimRequest) -> Result<Claim, 
     tx.commit()?;
     Ok(Claim::Acquired)
 }
+
+#[path = "issue_submissions/resolve.rs"]
+mod resolve;
+pub(crate) use resolve::resolve;
+pub use resolve::{
+    Decision, ResolveCheck, ResolveOutcome, ResolveRejection, ResolveRequest, issue_receipt,
+};
 
 pub(crate) fn finish(conn: &Connection, request: &FinishRequest) -> Result<bool, StorageError> {
     let (status, number, url, failure) = match &request.result {

@@ -697,6 +697,9 @@ pub(super) fn run_writer_with_index(
             Ok(Command::FinishIssue(request, reply)) => {
                 let _ = reply.send(crate::issue_submissions::finish(&state.conn, &request));
             }
+            Ok(Command::ResolveIssue(request, reply)) => {
+                let _ = reply.send(crate::issue_submissions::resolve(&state.conn, &request));
+            }
             Ok(Command::SetImprovementStatus(id, status, reply)) => {
                 let result = crate::improvement::set_status(&state.conn, &id, status);
                 let _ = reply.send(result);

@@ -2285,7 +2285,20 @@ mod tests {
             minimized: false,
         };
         feature.maintain(&mut ctx, hidden);
-        assert!(frame.actions.is_empty(), "noting unread sends nothing");
+        // The composer's reminder summary for the shown thread is the only read a pass may
+        // ask for; noting a thread unread sends nothing of its own.
+        assert!(
+            frame.actions.iter().all(|action| matches!(
+                &action.request,
+                super::super::FeatureRequest::Query(
+                    workbench_protocol::queries::Query::Conversation(
+                        workbench_protocol::conversation::ConversationQuery::ListReminders(_)
+                    )
+                )
+            )),
+            "noting unread sends nothing: {:?}",
+            frame.actions
+        );
     }
 
     // Given: two running threads while "a" is shown

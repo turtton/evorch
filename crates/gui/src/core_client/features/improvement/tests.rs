@@ -548,6 +548,7 @@ fn issue_submission_cancel_and_disconnect_do_not_send_and_confirm_quotes_server_
         sent[0].tag,
         FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
             ImprovementResult::Submission(SubmissionView {
+                resolution: None,
                 draft_ref: draft_ref.clone(),
                 state: Some(SubmissionState::AwaitingConfirmation {
                     preview: preview.clone(),
@@ -611,6 +612,7 @@ fn issue_submission_late_reply_only_updates_its_original_candidate_and_draft() {
     let preview = |draft_ref, title: &str| {
         FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
             ImprovementResult::Submission(SubmissionView {
+                resolution: None,
                 draft_ref,
                 state: Some(SubmissionState::AwaitingConfirmation {
                     preview: IssuePreview {
@@ -683,4 +685,121 @@ fn issue_submission_auto_names_the_repository_before_any_command() {
         Command::Improvement(ImprovementCommand::ReportImprovement(_))
     ));
     assert!(screen.query_by_label("Send this content").is_none());
+}
+
+#[test]
+fn issue_submission_resolution_requires_a_fresh_explicit_choice_and_reconnect_only_checks() {
+    use egui::accesskit::Role;
+    use workbench_protocol::{
+        commands::CommandReply,
+        namespaces::improvement::submission::{ResolutionDecision, ResolutionTarget},
+    };
+
+    let settings = IssueReporting {
+        mode: ReportingMode::Confirm,
+        repository: "github.com/changed/repo".into(),
+        settings_digest: "a".repeat(64),
+    };
+    let mut screen = screen_with_reporting(Some(settings.clone()));
+    screen.get_by_label("Report to GitHub…").click();
+    let requests = asked(&mut screen);
+    let Command::Improvement(ImprovementCommand::ReportImprovement(report)) =
+        command_of(&requests[0])
+    else {
+        panic!("expected report");
+    };
+    let draft_ref = report.operation_id.clone();
+    let target_view = |attempt: &str| SubmissionView {
+        draft_ref: draft_ref.clone(),
+        state: Some(SubmissionState::NeedsAttention {
+            message: "Uncertain".into(),
+        }),
+        resolution: Some(ResolutionTarget {
+            attempt_id: OperationId::new(attempt).unwrap(),
+            repository: "github.com/original/repo".into(),
+        }),
+    };
+    answer(
+        &mut screen,
+        requests[0].tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::Submission(target_view("first-attempt")),
+        )))),
+    );
+    assert!(asked(&mut screen).is_empty());
+    screen.get_by_label("Resolve GitHub submission…").click();
+    screen.run();
+    screen.get_by_label("Original destination: github.com/original/repo");
+    let input = screen.get_by_role(Role::TextInput);
+    input.click();
+    input.type_text("https://github.com/original/repo/issues/123");
+    screen.run();
+    screen.get_by_label("Cancel").click();
+    assert!(asked(&mut screen).is_empty());
+    assert!(screen.query_by_label("Confirmed not created").is_none());
+
+    screen.get_by_label("Check report status").click();
+    let status = asked(&mut screen);
+    assert_eq!(status.len(), 1);
+    assert!(matches!(
+        query_of(&status[0]),
+        Query::Improvement(ImprovementQuery::GetIssueSubmission(_))
+    ));
+    open_candidate(&mut screen, "cand-b", Some(settings.clone()));
+    answer(
+        &mut screen,
+        status[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Submission(
+            target_view("current-attempt"),
+        )))),
+    );
+    assert!(
+        screen
+            .query_by_label("Resolve GitHub submission…")
+            .is_none()
+    );
+    assert!(asked(&mut screen).is_empty());
+    open_candidate(&mut screen, "cand-a", Some(settings));
+    screen.get_by_label("Resolve GitHub submission…").click();
+    screen.run();
+    assert!(asked(&mut screen).is_empty());
+    screen.get_by_label("Confirmed not created").click();
+    let sent = asked(&mut screen);
+    assert_eq!(sent.len(), 1);
+    let Command::Improvement(ImprovementCommand::ResolveIssueSubmission(resolve)) =
+        command_of(&sent[0])
+    else {
+        panic!("expected resolve only");
+    };
+    assert_eq!(resolve.project, report.project);
+    assert_eq!(resolve.draft_ref, draft_ref);
+    assert_eq!(resolve.expected_attempt_id.as_str(), "current-attempt");
+    assert_eq!(resolve.decision, ResolutionDecision::NotCreated);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
+    );
+    let requests = asked(&mut screen);
+    assert_eq!(requests.len(), 1);
+    let Query::Improvement(ImprovementQuery::GetIssueSubmission(get)) = query_of(&requests[0])
+    else {
+        panic!("expected scoped status only");
+    };
+    assert_eq!(get.draft_ref, draft_ref);
+    answer(
+        &mut screen,
+        requests[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Submission(
+            SubmissionView {
+                draft_ref,
+                state: Some(SubmissionState::Stale),
+                resolution: None,
+            },
+        )))),
+    );
+    screen.get_by_label("This report preview has expired or changed. Review the candidate and create a new preview.");
+    for req in asked(&mut screen) {
+        assert!(matches!(req.request, FeatureRequest::Query(_)));
+    }
 }

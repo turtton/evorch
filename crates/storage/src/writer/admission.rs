@@ -52,6 +52,7 @@ pub(super) fn scope(command: &Command) -> Option<Option<String>> {
         | Command::SaveIssueDraft(..)
         | Command::ClaimIssue(..)
         | Command::FinishIssue(..)
+        | Command::ResolveIssue(..)
         | Command::SetImprovementStatus(..)
         | Command::AttachImprovementDraft(..)
         | Command::UpdateMemory(..)

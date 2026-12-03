@@ -12,11 +12,12 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 98;
+const LATEST_SCHEMA: u32 = 99;
 
-const EXPECTED_TABLES: [&str; 138] = [
+const EXPECTED_TABLES: [&str; 139] = [
     "reminders",
     "issue_submission_drafts",
+    "issue_submission_resolutions",
     "issue_submissions",
     "history_control",
     "history_run_state",
@@ -155,7 +156,9 @@ const EXPECTED_TABLES: [&str; 138] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 127] = [
+const EXPECTED_INDICES: [&str; 129] = [
+    "idx_issue_submission_previews",
+    "idx_issue_submission_problem",
     "reminder_creation",
     "reminder_due",
     "reminder_history",
@@ -473,7 +476,7 @@ fn newer_schema_version_is_rejected() {
     let path = database_path(&temp_dir);
     let connection = Connection::open(&path).expect("raw database must open");
     connection
-        .pragma_update(None, "user_version", 99_u32)
+        .pragma_update(None, "user_version", LATEST_SCHEMA + 1)
         .expect("user_version must be writable");
     drop(connection);
 
@@ -484,7 +487,7 @@ fn newer_schema_version_is_rejected() {
     assert_eq!(
         error,
         StorageError::SchemaTooNew {
-            found: 99,
+            found: LATEST_SCHEMA + 1,
             supported: LATEST_SCHEMA,
         }
     );
@@ -1372,6 +1375,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v99.sql"),
                 include_str!("../../undo/undo_v98.sql"),
                 include_str!("../../src/migrations/v5.sql"),
                 include_str!("../../undo/undo_v96.sql"),
@@ -1534,6 +1538,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v99.sql"),
         include_str!("../../undo/undo_v98.sql"),
         include_str!("../../src/migrations/v5.sql"),
     ))
