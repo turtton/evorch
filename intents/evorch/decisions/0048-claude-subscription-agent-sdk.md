@@ -1,0 +1,79 @@
+# ADR 0048: Claude サブスクリプションの推論を Claude Agent SDK に移し、tool の実行権限は evorch に残す
+
+## Status
+
+**Proposed。** ユーザー決定 `question-c09e3aac154f6de585d547e18c56cf25` は「SDK backend に限って cache 契約を緩め、現行方式の廃止を目指す」という方向を承認したもの。plan-review の条件付き承認の範囲は、本 ADR を Proposed として記録することと、段階1を offline で始めることまでである。実アカウントの使用、認証境界の変更、第三者への配布、既定の切替、native の撤去は未承認である。
+
+## Context
+
+現在の `anthropic-subscription` は、Rust の `ClaudeClient` が OAuth 認証を扱い、Claude Code 互換の Messages 通信を組み立てる。tool 名の変換だけでなく、billing block・checksum・TLS/HTTP の形・session identity も evorch が追従している。一方、API key を使う `AnthropicClient` は通常の Messages API を使う別経路である。置き換えるのは前者だけである（`docs/claude-compatibility.md:3–5,44–58`、`crates/routing/src/factory.rs::build_claude`）。
+
+従来の移行見送りには理由がある。Claude Code **2.1.329 の CLI** とローカル mock による観測では、Sonnet → Opus 後の通常ターンで過去の content が配列から文字列に変わり、host が作った transcript の resume では先頭の reminder が落ちた。CLI 自身が生成した transcript の resume は同じ結果ではない。`/compact` は要約を2回要求し、その後 billing block が変わった。独自 system prompt を指定しても固定 preamble は残った。一方、常駐時の MCP 名、部分 stream、cache read/creation、5h/7d 利用率・reset の取得は観測できた。これは候補 TS SDK での製品試験でも、実サービスの cache hit の証明でもない（同 doc `:254–297`）。
+
+[OpenCode PR #58782](https://github.com/anomalyco/opencode/pull/58782) と [senpi issue #1977](https://github.com/code-yeongyu/senpi/issues/1977) は常駐 SDK と host tool を組み合わせる先例である。特に senpi の再送で tool 結果の画像が新しい user 入力として現れた報告は、**wire 表現の違いと、発言者・tool 結果の意味の違いを同じ例外にしてはいけない**理由になる。両者の実装・利用条件をそのまま evorch に移植しない。
+
+## Decision
+
+### 1. 推論は SDK、会話と実行の正本は host
+
+- `anthropic-subscription` の実効 backend として `native | agent-sdk` を設ける。移行中は subscription profile だけの選択とし、`anthropic` API-key profile その他での指定は設定エラーにする。provider 全体の SDK 化、新しい外部サービス、全 provider 共通の session 基盤は作らない。
+- Rust core が **活動中の evorch run ごとに** TS bridge を所有する。bridge はピンした `@anthropic-ai/claude-agent-sdk` の `query()` と入力ストリームを同一 Node プロセス内に保ち、同一 session の次の入力だけを渡す。毎ターンの CLI 起動、全履歴の貼り直し、アカウント単位の会話共有はしない。既存 provider client が profile 単位で共有されても、子 run・lane・補助推論が親の session を使うことはない。
+- Rust–TS 間は専用 pipe 上の小さな版付きフレームとする。開始時に backend、bridge/SDK/CLI の版、session と catalog を照合し、以後は turn 入力、イベント、MCP call/result、割込み、終了だけを扱う。フレームのサイズ・通信待ちを制限する。tool の正当な長時間待機は、壊れた pipe の待ち時間とは区別する。stdout の診断文を protocol として解釈しない。
+- `RunContext`、checkpoint、ToolUse/ToolResult、承認・実行記録は evorch が正本。SDK が生成した transcript は**再開用の副本**であって、tool を再実行する命令でも、過去の権限を復活させる証拠でもない。run・profile・実アカウント・SDK session ID・版・最後に双方で確定した会話位置と fingerprint を結び付けて保存する。再開時は現在の所有権で照合し、一致すれば SDK 自身の transcript を優先して resume する。
+- transcript 欠落・版差・native からの切替では、理由を表示した上で、確定した host 履歴を **role と content block を保つ構造化 frames** として新 session に seed できる場合だけ再開する。画像は元の ToolResult に残す。非互換な署名付き・opaque block は捏造せず、既存の明示的な model-switch/checkpoint 処理に従う。無言の flatten、通常ターンでの再 seed、別アカウントへの transcript 引渡し、成否不明な tool の再 dispatch は禁止。照合不能な一件は理由と回復手段を lead/ユーザーに出し、他の thread・lane・claim を止めない。有効な既存 run の継続手段を確保できなければ既定化・撤去しない。
+- 取消・core 停止では bridge の子孫まで回収する。**再開予定の停止・handoff と run の終端を区別する。** 前者では再開に必要な副本だけを残し、後者では子プロセスと当該 run の SDK 副本を回収する。thread 削除後にも配下の子プロセス・副本を残さない。host の正本や他の run の副本、本人の profile 認証を巻き込まない。常駐数上限と入力待ち時の解放方針は、段階1の実測後に決める。
+
+### 2. MCP と既存 agent loop を二重に回さない
+
+SDK に与える MCP server は evorch bridge 一つだけとする。`tools/list` はその run に提示済みの有効 catalog から作る。`mcp__evorch__…` と canonical 名を一対一に対応させ、schema・説明・順序を固定し、名前衝突や表現できない schema を起動時に拒否する。bridge 自身はファイルや shell を操作しない。
+
+既存実装では `ToolCallDelta` は表示用で、`Completed` の完全な応答だけが実行対象である。`crates/runtime/src/agent_loop.rs` は assistant 記録 → `persist_tool_intent` → `execute_tools` → checkpoint → 予算判定の順に進む。SDK の MCP handler で別の `ToolExecutor` を呼ぶ設計は採らない。
+
+1. SDK の確定した assistant tool-use batch を単位とし、個々の MCP 呼出しと ID・名前・引数を照合する。同名・同引数の別 call を到着順で対応させない。SDK が同じ batch の MCP 呼出しを1件ずつしか発行しない場合でも、host には batch 全体を**一回の `Completed(ToolUse)`** で渡せることを、採用版で確認する。全 MCP 呼出しの同時到着を待って deadlock する実装や、1件ずつ別の assistant 応答にする実装は不可。
+2. MCP 応答は保留する。実行は既存 agent loop でのみ行い、host が intent を永続化できなければ dispatch しない。SDK/CLI の MCP timeout を特定し、`wait` や `ToolsWaiting` がそれを超えても、合成エラーで SDK が次の推論に進まないことを確認する。自動 continuation が起きる構成では、**次の推論が送信される前に**検出して session を閉じ、host の待機と確定済みの位置を保てることが必要である。
+3. 次の推論を host が許可して初めて、確定した各 ToolResult を対応する MCP 呼出しに一度返し、SDK の continuation を進める。新しい user 入力や内部配送があれば host の確定順序を守る。SDK の echo は新しい ToolUse や ToolResult として記録しない。承認待ち、停止、予算切れ、handoff 中に SDK だけが次の推論を先行させてはならない。
+
+この同期は既存の `ProviderClient::{send,stream}` と `ChatRequest`/`ChatResponse` の境界に載せる。**長時間保留と逐次 MCP 発行を含む実 SDK の検証が、配布・製品 sandbox を作り込む前の最初の技術ゲート**である。成立しなければ SDK 内で先に実行して帳尻を合わせず、SDK 専用の runtime 接続案を改めて plan-review に出す。
+
+| SDK 側の入力 | evorch 側の扱い |
+|---|---|
+| `stream_event` の本文・公開された thinking・tool 引数の断片 | `StreamEvent::{TextDelta,ReasoningDelta,ToolCallDelta}`。index/ID を維持し、UI の途中表示にのみ使う。 |
+| 確定 assistant message、正常な終端 | canonical `Message`、対応する `FinishReason`、各 host 推論ステップにつき `Completed { response }` 一回。部分イベント、確定 message、SDK の最終 `result` を三重計上しない。 |
+| モデル呼出しごとの usage | 既存 `Usage` に従い、Anthropic の未 cache 入力＋read＋creation を一度だけ総入力にし、read/write はその内数にする。累積 `result.usage` を各ステップに加算しない。欠測は欠測として表示し、架空の cache hit を記録しない。 |
+| 制限通知、5h/7d utilization/reset、合成された 429 | 通知は profile の quota 観測に、失敗は `ProviderError::RateLimited { retry_after }` 等から既存 routing の cooldown に流す。本文の文字列だけで 429 とみなさず、reset 不明は不明。認証失効、取消、timeout、異常 EOF は正常 `Stop` と区別する。 |
+
+TTFT は最初の意味のある出力 delta で測り、SDK の init や rate-limit event では時計を止めない。副作用があり得る送信以後は SDK と `ProviderClient::send_streaming` の retry を重ねない。途中 crash は ADR 0027 の outcome-unknown 処理で会話を継続し、同じ操作を再実行しない。
+
+### 3. Cache correctness gate の変更範囲
+
+例外の判定には**その request が実際に使った backend** を用いる。モデル名、`anthropic` というラベル、role、ユーザー設定の希望値から推測しない。SDK から OpenAI へ切り替えた後の OpenAI request には例外はない。
+
+| 現行 gate | SDK backend に限って緩めるもの | 引き続き守るもの／最低条件 |
+|---|---|---|
+| **Normal turns** | SDK 所有の固定 preamble、reminder、billing/TTL、message の wire 表現、非公開の provider affinity key のバイト同一性は保証しない。 | host の instructions・model/settings・MCP catalog と順序・論理 affinity は固定。同じ session に差分だけを送る。既定化前の実測では、固定モデルの独立2 session **それぞれで、通常 follow-up の cache read が同じ session の直前ターンの総入力以上**であることを確かめる。計数差の許容案は **32 tokens**、すなわち `read_followup ≥ total_input_previous − 32`。各 session の初回入力に同じ token 長の一意な識別子を置き、共通の preamble/catalog だけの hit では合格できない構成にする。 |
+| **Tool results** | MCP envelope の wire 表現が native と同じであることは求めない。**結果を短くし直す例外は設けない。** | 作成時に出力を制限し artifact ref を発行する。ID・内容・画像・`is_error`・順序・由来を保持し、過去結果を件数や年齢で書き換えない。拒否も同じ ID の error result 一回で、実行はゼロ。 |
+| **Compaction** | 一つの論理 compaction が複数の SDK 内部要求を使うこと、その前後の SDK 管理 block が変わることを許す。 | host が認めた成功一回のみ checkpoint を確定する。自動 compact は無効化・検証し、文字列 `/compact` や checkpoint らしい入力を権限にしない。失敗時は旧履歴から回復。host system/tools は固定し、境界で確立した新 prefix の再利用を**次の通常ターン**で確認する。 |
+| **Role-chain model switch** | 新 member とその最初の follow-up で SDK が旧 message の表現を変えること、新 session が必要な場合の provider 側 cache loss を許す。 | 実際の member 切替一回だけを記録する。host 側で許される system 再選択は開始時に固定した family baseline と model preset のみ。必要な再要約も同じ論理境界で一回。元履歴・結果・tool・論理 affinity を勝手に編集しない。**最初の follow-up の次の通常ターンから**新 prefix の再利用を確認する。 |
+| **Verified planned core handoff** | 正当な resume/reseed の境界で SDK 所有の prefix が冷える可能性は許す。 | 旧新 build ID、SDK/CLI 版、schema fingerprint を記録。host catalog の変更は実効 schema/順序が変わった別 build の初回のみ。履歴置換、モデル・権限変更は不可。変更なし／同 build は host の境界ではない。resume 境界の**次の通常ターン**で再利用を確認する。 |
+| **Non-handoff restart after build update** | SDK transcript の再開・照合済み構造化 seed の境界で wire バイト一致は要求しない。 | 現 build の catalog で継続し、旧版との差だけ初回に適用する。履歴・結果・instructions・設定・論理 affinity は維持。同一 catalog での無理由の再構築は禁止。resume/seed 理由を表示し、restart 境界の**次の通常ターン**で再利用を確認する。 |
+| **Tests & enforcement** | SDK 管理部分を含む全 wire の厳密一致だけを SDK の必須 oracle から外す。 | host→SDK 入力と実 MCP schema/result を独立に検査し、隔離した実 SDK＋入力由来 mock cache で通常ターン、各境界、上記の確認ターンを検査する。検査可能な wire の role・内容・tool 対応も確認する。固定の高い cached-token fixture のみでは不可。実 hit は別途、小規模な承認済み実測で確認する。 |
+
+これは ADR 0003 の cache を correctness として扱う決定を取り消すものではない。**host が変更した prefix を「SDK の都合」として免責しない。** native が存在する間は native の既存 gate もそのまま残す。
+
+### 4. Sandbox、認証、配布
+
+- SDK の組み込み tool は空集合。`tools: []`、`strictMcpConfig: true`、host 指定の `mcpServers` のみ、`settingSources: []` 等を候補 pin で検証する。`allowedTools` だけを安全境界にしない。Bash、Read/Write、WebSearch、Agent、外部 MCP、hook、plugin、skill、project/user settings から tool や実行経路が増えてはならない。管理 policy と両立しなければ SDK 利用を停止し、組織 policy を迂回しない。SDK の permission callback は host 承認の代替ではない。
+- core が bridge と Claude Code 子孫を既存の process guard・spawn ledger の管理下で起動する。Linux では専用 bwrap 境界に、固定済み runtime の read-only closure、空の作業場所、private tmp、当該 run の transcript と必要最小限の認証面だけを見せる。host の workspace、通常 home、keyring/SSH/core 管理 socket、他 session は見せない。host tool 実行はこの子の外で、その時点の role・所有権・approval・sandbox を再検査する。
+- 推論子の外向き通信と、モデルが tool として行う通信は別権限。推論子は直接 egress を閉じ、必要性を確認した公式宛先だけへの制限付き中継を使う。TLS/hostname 検証は維持する。`crates/sandbox/src/network.rs` の allowlist はそれ自体では OS の宛先制限にならない。未許可宛先・直接接続が実際に失敗することを製品構成で検証できなければ起動しない。隔離なし・ホストネットワーク全開への fallback は作らない。
+- 認証は、許諾が確認できた場合に限り、**本人による公式ログインと専用 profile** を推奨する。evorch の旧 refresh token をコピーせず、API key・Console・他アカウント・有料 overflow に無言で切り替えない。資格情報を argv・ログ・IPC trace・ToolResult に出さない。SDK 推論子に専用の認証状態を見せること自体、ADR 0008/0021 の「子プロセスへの credential 非注入」との整理を要する。**cache の例外でこの権限を承認したことにしない。** 承認範囲が決まるまでは dummy 認証の offline 実装のみとする。
+- Node/SDK/Claude Code は一つの検証単位とする。初期候補は [npm manifest](https://registry.npmjs.org/@anthropic-ai%2fclaude-agent-sdk/0.3.329) で `claudeCodeVersion: 2.1.329` を確認できる **Agent SDK 0.3.329 / Claude Code 2.1.329**。既存互換文書の「SDK 0.128.0」は TS Agent SDK の pin として流用しない。Node は `flake.lock` の nixpkgs から対応する LTS の系列・実 version を確定し、SDK・peer/optional platform package は npm lock と integrity、CLI 実体は別途 SHA-256 で固定する。
+- Nix では bridge を別 derivation にし、製品・dev・CI が同じ Node と closure を絶対パスで使う。`npx`、起動時 download、自動更新、`PATH` 上で偶然見つかった `node`/`claude` は使わない。非 Nix 配布は許諾済みの同じ組を同梱、再配布不可なら利用者が公式に取得した**検証済みの同一版**を指定する方式に限る。どちらも検証できなければその配布物は非対応と明示する。SDK 不在で API-key 等の起動を妨げない。
+- 更新は pin/lock/hash の変更、隔離 mock で event・MCP・resume・境界の再検証、clean 環境での package 起動試験、cache gate の順。SDK・CLI の挙動変更が cache/認証に影響する場合は限定実測も再承認の範囲内で行う。稼働中の session に別版を挿し替えない。
+
+## Alternatives and consequences
+
+native 継続は厳密な wire 制御に有利だが、互換 fingerprint と transport を維持し続ける必要がある。毎ターン `claude -p` を新規起動する案は実装が小さくても、常駐による TTFT・resume・cache の利点を失う。SDK に組み込み tool と権限判断を任せる案は evorch の role/approval 境界を失う。よって **常駐 SDK＋host MCP** を選び、厳密な wire 制御を失う代わりに、意味の保存、実測、復旧可能性を受入条件にする。
+
+既存の hosted `web_search`、model discovery、reasoning/output 上限、quota 手動更新・追加使用料金表示などは、自動的に SDK 同等機能になるわけではない。SDK で安全に提供できない機能は capability を「利用不可／最終観測のみ」とし、既存の明示された host fallback のみ認める。裏で旧 OAuth Messages や別課金経路を呼ばない。利用者に見える差は既定化前に確認する。
+
+**Related：** ADR 0003、0004、0008、0015、0020、0021、0027、0030、0045。採択時に `docs/claude-compatibility.md` の *deferred* を従来の判断・測定条件として残し、本 ADR を現在の方針としてリンクする。
