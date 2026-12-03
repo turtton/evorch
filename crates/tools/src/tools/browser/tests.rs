@@ -761,6 +761,118 @@ async fn executor_upload_refuses_a_target_removed_before_open() {
     assert_no_copies(base.path());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn executor_upload_refuses_a_file_swapped_for_outside_symlink_before_open() {
+    let work = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let input = work.path().canonicalize().unwrap().join("report.txt");
+    let moved = input.with_extension("moved");
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&input, "approved").unwrap();
+    std::fs::write(&secret, "outside-secret-marker").unwrap();
+
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let executor = upload_executor(
+        provider.clone(),
+        &sandbox::SandboxBoundary::new(work.path().to_owned()),
+        base.path(),
+    );
+    let hook_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached = hook_reached.clone();
+    let selected = input.clone();
+    let target = secret.clone();
+    let mut swapped = false;
+    let _guard = crate::file_scope::before_open(move |path| {
+        if !swapped && path == selected {
+            swapped = true;
+            reached.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::fs::rename(&selected, &moved).unwrap();
+            std::os::unix::fs::symlink(&target, &selected).unwrap();
+        }
+    });
+
+    let result = execute_upload(&executor, json!([input])).await.unwrap();
+
+    assert!(result.is_error, "{}", result.content);
+    assert!(
+        !result.content.contains("outside-secret-marker"),
+        "{}",
+        result.content
+    );
+    assert!(
+        hook_reached.load(std::sync::atomic::Ordering::SeqCst),
+        "the before_open hook was not reached"
+    );
+    assert!(provider.uploaded("run-a").await.is_empty());
+    assert_no_copies(base.path());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn executor_upload_refuses_a_directory_swapped_for_outside_symlink_before_open() {
+    let work = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let input_dir = work.path().canonicalize().unwrap().join("dir");
+    let moved_dir = input_dir.with_extension("moved");
+    let input = input_dir.join("report.txt");
+    let secret_dir = outside.path().join("dir");
+    let secret = secret_dir.join("report.txt");
+    std::fs::create_dir(&input_dir).unwrap();
+    std::fs::create_dir(&secret_dir).unwrap();
+    std::fs::write(&input, "approved").unwrap();
+    std::fs::write(&secret, "outside-secret-marker").unwrap();
+
+    let provider = Arc::new(FakeProvider::default());
+    provider
+        .page("run-a")
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let executor = upload_executor(
+        provider.clone(),
+        &sandbox::SandboxBoundary::new(work.path().to_owned()),
+        base.path(),
+    );
+    let hook_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reached = hook_reached.clone();
+    let selected_dir = input_dir.clone();
+    let target_dir = secret_dir.clone();
+    let mut swapped = false;
+    let _guard = crate::file_scope::before_open(move |path| {
+        if !swapped && path == selected_dir {
+            swapped = true;
+            reached.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::fs::rename(&selected_dir, &moved_dir).unwrap();
+            std::os::unix::fs::symlink(&target_dir, &selected_dir).unwrap();
+        }
+    });
+
+    let result = execute_upload(&executor, json!([input])).await.unwrap();
+
+    assert!(result.is_error, "{}", result.content);
+    assert!(
+        !result.content.contains("outside-secret-marker"),
+        "{}",
+        result.content
+    );
+    assert!(
+        hook_reached.load(std::sync::atomic::Ordering::SeqCst),
+        "the before_open hook was not reached"
+    );
+    assert!(provider.uploaded("run-a").await.is_empty());
+    assert_no_copies(base.path());
+}
+
 #[tokio::test]
 async fn upload_size_limit_accepts_exactly_32_mib() {
     let work = tempfile::tempdir().unwrap();
