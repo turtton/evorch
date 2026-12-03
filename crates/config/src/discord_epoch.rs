@@ -9,7 +9,7 @@
 //! A policy change moves the policy version only. The generation, and with it anything
 //! keyed by it such as a read position or a send budget, is kept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -78,9 +78,10 @@ struct Entry {
     policy_version: u64,
 }
 
-/// The persisted record of what was issued. The counters run across all channels, so a
-/// value is never issued twice even when a binding moves to another channel, and a
-/// channel keeps its entry when its binding is removed.
+/// The persisted record of what was issued. It has a row for each channel of the last
+/// observed configuration. The two counters run across all channels and survive the removal
+/// of any row, so a value is never issued twice, not even to a binding that moves to
+/// another channel or is removed and registered again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscordEpochLedger {
@@ -90,12 +91,20 @@ pub struct DiscordEpochLedger {
 }
 
 impl DiscordEpochLedger {
-    /// Record what `config` holds now. Returns whether anything must be saved.
+    /// Record the whole effective configuration (user main file and drop-ins, merged and
+    /// validated). Returns whether anything must be saved.
     ///
-    /// A new channel and a changed connection are issued a new generation and a new policy
-    /// version; a changed policy only a new policy version. A counter that cannot move
-    /// forward leaves the entry stale, so [`Self::epochs`] answers `None`: failing closed,
-    /// never reusing a value.
+    /// The ledger then holds exactly the channels `config` holds: a binding that is gone
+    /// loses its row, and saving that removal is part of what makes a later re-registration
+    /// a new connection. A new or re-registered channel and a changed connection are issued
+    /// a new generation and a new policy version; a changed policy only a new policy
+    /// version; identical content nothing. Both counters only ever move forward and are kept
+    /// across removals, so no value is issued twice. A counter that cannot move forward
+    /// drops the row, so [`Self::epochs`] answers `None`: failing closed, never rewinding.
+    ///
+    /// What this guarantees is the sequence of effective configurations that were saved
+    /// and observed. A state that was edited and edited back without ever being observed
+    /// (for example by hand while evorch was stopped) leaves no trace to detect.
     pub fn observe(&mut self, config: &DiscordConfig) -> bool {
         fn issue(counter: &mut u64) -> Option<u64> {
             let next = counter.checked_add(1)?;
@@ -107,39 +116,50 @@ impl DiscordEpochLedger {
             last_generation,
             last_policy_version,
         } = self;
-        let mut changed = false;
+        let present: BTreeSet<&str> = config
+            .bindings
+            .values()
+            .map(|binding| binding.channel_id.as_str())
+            .collect();
+        let rows = entries.len();
+        entries.retain(|channel, _| present.contains(channel.as_str()));
+        let mut changed = entries.len() != rows;
         for binding in config.bindings.values() {
             let connection = binding.connection_fingerprint();
             let policy = binding.policy_fingerprint();
             let key = binding.channel_id.as_str();
-            match entries.get_mut(key) {
-                Some(entry) if entry.connection == connection && entry.policy == policy => {}
-                Some(entry) if entry.connection == connection => {
-                    if let Some(policy_version) = issue(last_policy_version) {
-                        entry.policy = policy;
-                        entry.policy_version = policy_version;
-                        changed = true;
+            let new_connection = match entries.get(key) {
+                Some(entry) if entry.connection == connection && entry.policy == policy => {
+                    continue;
+                }
+                Some(entry) => entry.connection != connection,
+                None => true,
+            };
+            changed = true;
+            if new_connection {
+                match (issue(last_generation), issue(last_policy_version)) {
+                    (Some(generation), Some(policy_version)) => {
+                        entries.insert(
+                            key.to_owned(),
+                            Entry {
+                                connection,
+                                policy,
+                                generation,
+                                policy_version,
+                            },
+                        );
+                    }
+                    _ => {
+                        entries.remove(key);
                     }
                 }
-                found => {
-                    if let (Some(generation), Some(policy_version)) =
-                        (issue(last_generation), issue(last_policy_version))
-                    {
-                        let entry = Entry {
-                            connection,
-                            policy,
-                            generation,
-                            policy_version,
-                        };
-                        match found {
-                            Some(existing) => *existing = entry,
-                            None => {
-                                entries.insert(key.to_owned(), entry);
-                            }
-                        }
-                        changed = true;
-                    }
+            } else if let Some(policy_version) = issue(last_policy_version) {
+                if let Some(entry) = entries.get_mut(key) {
+                    entry.policy = policy;
+                    entry.policy_version = policy_version;
                 }
+            } else {
+                entries.remove(key);
             }
         }
         changed
@@ -282,20 +302,114 @@ mod tests {
         assert!(edited.policy > elsewhere.policy);
     }
 
+    fn reopened(ledger: &DiscordEpochLedger) -> DiscordEpochLedger {
+        serde_json::from_str(&serde_json::to_string(ledger).unwrap()).unwrap()
+    }
+
+    fn config_with(bindings: &[(&str, &DiscordBinding)]) -> DiscordConfig {
+        let mut config = DiscordConfig::default();
+        for (name, binding) in bindings {
+            config.bindings.insert((*name).into(), (*binding).clone());
+        }
+        config
+    }
+
     #[test]
-    fn an_unobserved_change_has_no_epochs_and_a_removed_binding_keeps_its_counters() {
+    fn an_unobserved_change_has_no_epochs() {
         let mut ledger = DiscordEpochLedger::default();
-        let first = observed(&mut ledger, &binding());
+        observed(&mut ledger, &binding());
         let mut edited = binding();
         edited.auto_reply = false;
         assert_eq!(ledger.epochs(&edited), None);
+    }
+
+    #[test]
+    fn a_removed_binding_loses_its_row_and_registers_again_as_a_new_connection() {
+        let mut ledger = DiscordEpochLedger::default();
+        let first = observed(&mut ledger, &binding());
+        // The removal itself must be saved, or a reopened ledger would still hold the row.
+        assert!(ledger.observe(&DiscordConfig::default()));
+        assert_eq!(ledger.epochs(&binding()), None);
         assert!(!ledger.observe(&DiscordConfig::default()));
-        let mut moved = binding();
-        moved.intake_thread = "thread-other".into();
-        observed(&mut ledger, &moved);
-        ledger.observe(&DiscordConfig::default());
+        let mut ledger = reopened(&ledger);
+        assert_eq!(ledger.epochs(&binding()), None);
         let back = observed(&mut ledger, &binding());
         assert!(back.generation > first.generation);
+        assert!(back.policy > first.policy);
+    }
+
+    #[test]
+    fn a_binding_on_another_channel_and_back_is_a_new_connection() {
+        let mut ledger = DiscordEpochLedger::default();
+        let first = observed(&mut ledger, &binding());
+        let mut elsewhere = binding();
+        elsewhere.channel_id = id("999");
+        let between = observed(&mut ledger, &elsewhere);
+        assert_eq!(ledger.epochs(&binding()), None);
+        let mut ledger = reopened(&ledger);
+        let back = observed(&mut ledger, &binding());
+        assert!(back.generation > between.generation);
+        assert!(back.policy > between.policy);
+        assert_ne!(back.generation, first.generation);
+        assert_ne!(back.policy, first.policy);
+    }
+
+    #[test]
+    fn a_policy_only_round_trip_keeps_the_connection_but_never_the_old_policy_version() {
+        let mut ledger = DiscordEpochLedger::default();
+        let a = binding();
+        let mut b = binding();
+        b.auto_reply = false;
+        let first = observed(&mut ledger, &a);
+        let second = observed(&mut ledger, &b);
+        let mut ledger = reopened(&ledger);
+        let third = observed(&mut ledger, &a);
+        assert_eq!(first.generation, second.generation);
+        assert_eq!(second.generation, third.generation);
+        assert!(first.policy < second.policy && second.policy < third.policy);
+        // Observing again, even after a reopen, issues nothing.
+        let mut ledger = reopened(&ledger);
+        assert!(!ledger.observe(&config_of(&a)));
+        assert_eq!(ledger.epochs(&a), Some(third));
+    }
+
+    #[test]
+    fn an_unrelated_binding_keeps_its_values_while_another_is_removed_and_registered_again() {
+        let mut ledger = DiscordEpochLedger::default();
+        let a = binding();
+        let mut c = binding();
+        c.channel_id = id("400");
+        c.intake_thread = "thread-c".into();
+        c.project_root = "/work/other".into();
+        ledger.observe(&config_with(&[("a", &a), ("c", &c)]));
+        let (a_first, c_first) = (ledger.epochs(&a).unwrap(), ledger.epochs(&c).unwrap());
+        ledger.observe(&config_with(&[("c", &c)]));
+        let mut ledger = reopened(&ledger);
+        assert_eq!(ledger.epochs(&a), None);
+        assert_eq!(ledger.epochs(&c), Some(c_first));
+        ledger.observe(&config_with(&[("a", &a), ("c", &c)]));
+        let a_back = ledger.epochs(&a).unwrap();
+        assert!(a_back.generation > c_first.generation && a_back.generation > a_first.generation);
+        assert_eq!(ledger.epochs(&c), Some(c_first));
+    }
+
+    #[test]
+    fn a_counter_that_cannot_move_forward_drops_the_row_instead_of_rewinding() {
+        let mut ledger = DiscordEpochLedger::default();
+        let a = binding();
+        observed(&mut ledger, &a);
+        let mut worn: serde_json::Value = serde_json::to_value(&ledger).unwrap();
+        worn["last_policy_version"] = serde_json::json!(u64::MAX);
+        let mut ledger: DiscordEpochLedger = serde_json::from_value(worn).unwrap();
+        let mut b = binding();
+        b.auto_reply = false;
+        assert!(ledger.observe(&config_of(&b)));
+        assert_eq!(ledger.epochs(&b), None);
+        assert_eq!(ledger.epochs(&a), None);
+        assert_eq!(ledger.last_policy_version, u64::MAX);
+        // Nothing is issued once the counter is exhausted.
+        assert!(ledger.observe(&config_of(&a)));
+        assert_eq!(ledger.epochs(&a), None);
     }
 
     #[test]

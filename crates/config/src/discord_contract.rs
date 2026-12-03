@@ -535,6 +535,52 @@ mod tests {
     }
 
     #[test]
+    fn nothing_issued_before_a_channel_move_or_a_removal_opens_after_the_binding_returns() {
+        let reopen = |ledger: &DiscordEpochLedger| -> DiscordEpochLedger {
+            serde_json::from_str(&serde_json::to_string(ledger).unwrap()).unwrap()
+        };
+        let a = binding();
+        let mut elsewhere = binding();
+        elsewhere.channel_id = id("201");
+        for removed_by in ["another channel", "no binding at all"] {
+            let mut ledger = DiscordEpochLedger::default();
+            let first = epochs_in(&mut ledger, &a);
+            let message_ref = ScopedRef::issue(RefKind::Message, &a, &first, id("900"));
+            let cursor = ScopedRef::issue(RefKind::Cursor, &a, &first, id("900"));
+            let reply = ConfirmedReply::new(&a, &first, &message_ref, "Thanks.".into()).unwrap();
+
+            if removed_by == "another channel" {
+                epochs_in(&mut ledger, &elsewhere);
+            } else {
+                ledger.observe(&crate::types::discord::DiscordConfig::default());
+            }
+            let mut ledger = reopen(&ledger);
+            let back = epochs_in(&mut ledger, &a);
+
+            assert_ne!(back.generation, first.generation, "{removed_by}");
+            assert_ne!(back.policy, first.policy, "{removed_by}");
+            assert_eq!(
+                message_ref.open(RefKind::Message, &a, &back),
+                Err(RefUnavailable),
+                "{removed_by}"
+            );
+            assert_eq!(
+                cursor.open(RefKind::Cursor, &a, &back),
+                Err(RefUnavailable),
+                "{removed_by}"
+            );
+            assert!(!reply.is_current(&a, &back), "{removed_by}");
+            // What is issued after the return is the only thing that opens.
+            let fresh = ScopedRef::issue(RefKind::Message, &a, &back, id("900"));
+            assert_eq!(
+                fresh.open(RefKind::Message, &a, &back),
+                Ok(&id("900")),
+                "{removed_by}"
+            );
+        }
+    }
+
+    #[test]
     fn a_confirmed_reply_has_one_fixed_payload_and_a_digest_bound_to_all_of_it() {
         let base = binding();
         let issued = epochs(&base);

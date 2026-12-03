@@ -148,6 +148,38 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_is_saved_so_the_same_binding_registered_again_is_new_after_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("discord-epochs.json");
+        let a = binding("thread-a");
+        let first = {
+            let store = DiscordEpochStore::open(path.clone()).unwrap();
+            store.observe(&config_of(&a)).unwrap();
+            let first = store.epochs(&a).unwrap();
+            store.observe(&DiscordConfig::default()).unwrap();
+            assert_eq!(store.epochs(&a), None);
+            first
+        };
+        let store = DiscordEpochStore::open(path.clone()).unwrap();
+        assert_eq!(store.epochs(&a), None);
+        store.observe(&config_of(&a)).unwrap();
+        let again = store.epochs(&a).unwrap();
+        assert!(again.generation > first.generation);
+        assert!(again.policy > first.policy);
+
+        // The same holds when the binding only moved to another channel and came back.
+        let mut elsewhere = binding("thread-a");
+        elsewhere.channel_id = DiscordId::try_from("999").unwrap();
+        store.observe(&config_of(&elsewhere)).unwrap();
+        drop(store);
+        let store = DiscordEpochStore::open(path).unwrap();
+        store.observe(&config_of(&a)).unwrap();
+        let back = store.epochs(&a).unwrap();
+        assert!(back.generation > again.generation);
+        assert!(back.policy > again.policy);
+    }
+
+    #[test]
     fn an_unusable_file_is_an_error_not_an_empty_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("discord-epochs.json");
