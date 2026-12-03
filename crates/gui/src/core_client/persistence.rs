@@ -17,7 +17,7 @@
 //! embedded workbench keeps its file viewers. A run tab is kept out of the tree, by its
 //! thread and run, and comes back beside Execution when its thread is selected again.
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -195,6 +195,8 @@ pub struct SavedState {
     pub folded_threads: Vec<ThreadId>,
     /// The threads whose lane list the person hid in the sidebar; the others show theirs.
     pub closed_lanes: Vec<ThreadId>,
+    pub collapsed_projects: BTreeSet<ProjectId>,
+    pub hidden_projects: BTreeSet<ProjectId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +315,10 @@ struct SavedFile {
     folded_threads: Value,
     #[serde(default)]
     closed_lanes: Value,
+    #[serde(default)]
+    collapsed_projects: Value,
+    #[serde(default)]
+    hidden_projects: Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,6 +332,17 @@ struct SavedRun {
 }
 
 impl SavedState {
+    const MAX_PROJECTS_PER_SECTION: usize = 4096;
+
+    fn decode_projects(section: Value) -> BTreeSet<ProjectId> {
+        serde_json::from_value::<Vec<Value>>(section)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|project| serde_json::from_value::<ProjectId>(project).ok())
+            .take(Self::MAX_PROJECTS_PER_SECTION)
+            .collect()
+    }
+
     fn decode(bytes: &[u8]) -> Result<Self, PersistError> {
         let file: SavedFile = serde_json::from_slice(bytes)?;
         if file.version != VERSION {
@@ -373,6 +390,8 @@ impl SavedState {
             selection,
             folded_threads,
             closed_lanes,
+            collapsed_projects: Self::decode_projects(file.collapsed_projects),
+            hidden_projects: Self::decode_projects(file.hidden_projects),
         })
     }
 
@@ -394,6 +413,8 @@ impl SavedState {
             selection: serde_json::to_value(&self.selection)?,
             folded_threads: serde_json::to_value(&self.folded_threads)?,
             closed_lanes: serde_json::to_value(&self.closed_lanes)?,
+            collapsed_projects: serde_json::to_value(&self.collapsed_projects)?,
+            hidden_projects: serde_json::to_value(&self.hidden_projects)?,
         })
     }
 }
@@ -841,6 +862,8 @@ mod tests {
                 selection: Some(selection.clone()),
                 folded_threads: vec![ThreadId::new("thr-2").unwrap()],
                 closed_lanes: vec![ThreadId::new("thr-3").unwrap()],
+                collapsed_projects: [ProjectId::new("proj-1").unwrap()].into(),
+                hidden_projects: [ProjectId::new("proj-2").unwrap()].into(),
             })
             .unwrap();
 
@@ -849,6 +872,14 @@ mod tests {
         let restored = restore_dock(loaded.layout.as_ref(), &mut fresh);
 
         assert_eq!(extract(&restored, &fresh, &no_rects()), Some(layout));
+        assert_eq!(
+            loaded.collapsed_projects,
+            [ProjectId::new("proj-1").unwrap()].into()
+        );
+        assert_eq!(
+            loaded.hidden_projects,
+            [ProjectId::new("proj-2").unwrap()].into()
+        );
         assert_eq!(
             (
                 loaded.run_tabs,
@@ -1070,6 +1101,42 @@ mod tests {
                 .folded_threads
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn project_sections_drop_bad_entries_independently_and_bound_the_list() {
+        let bytes = serde_json::to_vec(&json!({
+            "version": VERSION,
+            "collapsed_projects": ["proj-1", "", 7, "proj-\n2", "proj-3", "proj-1"],
+            "hidden_projects": "not an array",
+        }))
+        .unwrap();
+        let state = SavedState::decode(&bytes).unwrap();
+        assert_eq!(
+            state.collapsed_projects,
+            [
+                ProjectId::new("proj-1").unwrap(),
+                ProjectId::new("proj-3").unwrap()
+            ]
+            .into()
+        );
+        assert!(state.hidden_projects.is_empty());
+
+        let ids: Vec<_> = (0..=SavedState::MAX_PROJECTS_PER_SECTION)
+            .map(|i| ProjectId::new(format!("p-{i}")).unwrap())
+            .collect();
+        let bytes = serde_json::to_vec(&json!({
+            "version": VERSION,
+            "hidden_projects": ids,
+        }))
+        .unwrap();
+        let state = SavedState::decode(&bytes).unwrap();
+        assert_eq!(
+            state.hidden_projects.len(),
+            SavedState::MAX_PROJECTS_PER_SECTION
+        );
+        assert!(!state.hidden_projects.contains(ids.last().unwrap()));
+        assert!(state.collapsed_projects.is_empty());
     }
 
     // Given: the default dock with its splits dragged to the edges, at fraction 0 and 1
