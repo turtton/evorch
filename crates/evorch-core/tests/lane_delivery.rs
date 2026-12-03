@@ -442,10 +442,30 @@ impl Client {
     /// stored, so a read made once this returns already sees the change.
     async fn until<T>(
         &mut self,
+        waiting_for: &str,
         wanted: impl Fn(&workbench_protocol::events::UiEvent) -> Option<T>,
     ) -> T {
+        let subscription_id = self.0.started.subscription_id.clone();
+        let start_cursor = self.0.started.high_water;
+        let mut last_cursor = start_cursor;
         loop {
-            let envelope = self.0.recv().await.expect("the subscription stays open");
+            let Some(envelope) = self.0.recv().await else {
+                panic!(
+                    "subscription {subscription_id:?} ended while waiting for {waiting_for}; \
+                     start cursor {start_cursor:?}, last cursor {last_cursor:?}"
+                );
+            };
+            last_cursor = envelope.cursor;
+            if let workbench_protocol::events::UiEvent::Projection(
+                workbench_protocol::namespaces::ProjectionEvent::ResyncRequired { reason },
+            ) = &envelope.event
+            {
+                panic!(
+                    "subscription {subscription_id:?} required resync while waiting for \
+                     {waiting_for}: {reason:?}; start cursor {start_cursor:?}, \
+                     resync cursor {last_cursor:?}"
+                );
+            }
             if let Some(found) = wanted(&envelope.event) {
                 return found;
             }
@@ -453,7 +473,8 @@ impl Client {
     }
 
     async fn lane_changed(&mut self, lane_id: &str) {
-        self.until(|event| match event {
+        let waiting_for = format!("lane {lane_id:?} change");
+        self.until(&waiting_for, |event| match event {
             workbench_protocol::events::UiEvent::Lanes(
                 workbench_protocol::namespaces::LanesEvent::LaneChanged { lane, .. },
             ) if lane.lane_id.as_str() == lane_id => Some(()),
@@ -463,7 +484,8 @@ impl Client {
     }
 
     async fn execution_changed(&mut self, thread: &str) {
-        self.until(|event| match event {
+        let waiting_for = format!("execution change for thread {thread:?}");
+        self.until(&waiting_for, |event| match event {
             workbench_protocol::events::UiEvent::Execution(
                 workbench_protocol::namespaces::ExecutionEvent::ThreadExecutionChanged {
                     thread: changed,
@@ -728,9 +750,10 @@ async fn a_detach_reaches_the_lead_that_detached_the_lane_and_the_lane_thread_wh
         panic!("expected a command reply");
     };
     // The lane has no lead now, yet the lead that managed it hears of the detach.
+    let waiting_for = format!("detach update for lane {:?}", lane.lane_id);
     for client in [&mut of_lead, &mut of_lane] {
         let detached = client
-            .until(|event| match event {
+            .until(&waiting_for, |event| match event {
                 workbench_protocol::events::UiEvent::Lanes(
                     workbench_protocol::namespaces::LanesEvent::LaneChanged {
                         lane: changed, ..
@@ -781,7 +804,8 @@ impl Client {
         use workbench_protocol::events::UiEvent;
         use workbench_protocol::namespaces::LanesEvent;
 
-        self.until(|event| match event {
+        let waiting_for = format!("lane {lane_id:?} close standing={standing}");
+        self.until(&waiting_for, |event| match event {
             UiEvent::Lanes(LanesEvent::LaneChanged { lane, .. })
                 if lane.lane_id.as_str() == lane_id && lane.current_close.is_some() == standing =>
             {
@@ -805,7 +829,9 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
         .unwrap();
     core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
         .await;
-    let mut client = core.client();
+    // Only lane-thread events matter here; an all-events subscription can
+    // overflow its bounded queue while this test synchronously drives updates.
+    let mut client = core.client_of(&lane.thread_id);
 
     // A message through the conversation command.
     core.close_by_hand(&lane.lane_id, "close-1");
