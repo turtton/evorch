@@ -207,9 +207,8 @@ impl Screen {
 //       and folded, and the Teams tab is pressed near its start
 // Then: no subagent opens a dock tab, every one is stacked in the Subagents tab and its
 //       history is kept, its title counts them and every one comes to be named, the
-//       client's queue never fills nor refuses
-//       a request, the goal's criteria show, Teams comes forward although the wider title
-//       pushes its centre past the tab bar's edge and lists its tasks, and the
+//       client's queue never fills nor refuses a request, the goal's criteria show,
+//       Teams comes forward from the clipped tab and lists its tasks, and the
 //       conversation's Stop, Message and Queue stay in the window
 #[test]
 fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas_usable() {
@@ -256,21 +255,33 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
     screen.harness.get_by_label("Hide goal details").click();
 
     let teams = CoreTab::Feature(FeatureId::Teams);
-    // The Shell jobs and Working note tabs sit between Subagents and Teams, so the tab bar
-    // is scrolled until only the start of Teams, a third of it, shows at the window's edge.
+    // Move the splitter so only the first third of the tab is visible, regardless of
+    // the width of its current title.
     let rect = screen.harness.get_by_label("Teams tab").rect();
-    let window_right = 1024.0;
-    let shown = rect.width() / 3.0;
+    let ctx = &screen.harness.ctx;
+    let margin = crate::theme::dock::dock_style(&ctx.style_of(ctx.theme()))
+        .tab_bar
+        .inner_margin;
     let dock = &mut screen.harness.state_mut().dock;
-    let path = dock.find_tab(&teams).unwrap();
-    dock.leaf_mut(path.node_path()).unwrap().scroll -= rect.left() - (window_right - shown);
+    let path = dock.find_tab(&teams).unwrap().node_path();
+    let clip = dock.leaf(path).unwrap().rect - margin;
+    let split = std::iter::successors(path.node.parent(), |node| node.parent())
+        .map(|node| egui_dock::NodePath::new(path.surface, node))
+        .find(|path| matches!(dock.node(*path), Ok(egui_dock::Node::Horizontal(_))))
+        .unwrap();
+    let egui_dock::Node::Horizontal(split) = dock.node_mut(split).unwrap() else {
+        unreachable!()
+    };
+    split.fraction += (clip.right() - (rect.left() + rect.width() / 3.0)) / split.rect.width();
     screen.harness.run_steps(2);
     let rect = screen.harness.get_by_label("Teams tab").rect();
+    let clip = screen.harness.state().dock.leaf(path).unwrap().rect - margin;
+    let shown = rect.intersect(clip);
     assert!(
-        rect.left() < window_right - 10.0 && rect.center().x > window_right,
-        "only the start of Teams shows: {rect:?}"
+        shown.is_positive() && !clip.contains(rect.center()),
+        "only the start of Teams should show: {rect:?} clipped to {clip:?}"
     );
-    let pos = egui::pos2(rect.left() + 10.0, rect.center().y);
+    let pos = shown.center();
     screen.harness.hover_at(pos);
     for pressed in [true, false] {
         screen.harness.event(egui::Event::PointerButton {

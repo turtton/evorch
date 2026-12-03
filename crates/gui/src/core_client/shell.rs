@@ -334,8 +334,8 @@ pub fn feature_icon(feature: FeatureId) -> &'static str {
 /// The gap before a compact tab; the others keep the theme's `TAB_GAP`.
 const COMPACT_TAB_GAP: f32 = 1.0;
 
-/// The four tabs of the right-hand top leaf. They are drawn without their icon, and with
-/// a × only while in front, so that all of them fit the default width of that column.
+/// The execution tabs use icon-only titles behind the active tab so they fit the
+/// default width of their column.
 fn is_compact(tab: CoreTab) -> bool {
     matches!(
         tab,
@@ -573,9 +573,11 @@ impl TabViewer for Viewer<'_, '_> {
     fn title(&mut self, tab: &mut CoreTab) -> egui::WidgetText {
         let (icon, title) = self.label(*tab);
         if is_compact(*tab) {
-            // No icon and no "• " prefix: attention never reaches these tabs, and the
-            // prefix would widen the tab past the column.
-            return title.into_owned().into();
+            return if self.fronts.contains(tab) {
+                icons::with_icon(icon, title).into()
+            } else {
+                icon.into()
+            };
         }
         let title = icons::with_icon(icon, &*title);
         // egui_dock paints the title without a widget, so the prefix never reaches the
@@ -592,8 +594,6 @@ impl TabViewer for Viewer<'_, '_> {
         if !is_compact(*tab) {
             return style;
         }
-        // The tab drawn after another leaves this gap before it: one pixel less than the
-        // others keeps the four tabs' titles, with a count, in the column.
         let mut style = style.unwrap_or_else(|| global_style.clone());
         style.spacing = COMPACT_TAB_GAP;
         Some(style)
@@ -604,7 +604,7 @@ impl TabViewer for Viewer<'_, '_> {
         let name = self.name(*tab);
         let label = format!("{name} tab");
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
-        if name != self.label(*tab).1 {
+        if (is_compact(*tab) && !self.fronts.contains(tab)) || name != self.label(*tab).1 {
             response.clone().on_hover_text(name);
         }
     }
