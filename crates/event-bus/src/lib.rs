@@ -19,7 +19,9 @@ pub use conversation_plan::{
     PlanWeightRange,
 };
 pub mod cursor_transport;
-pub use cursor_transport::{CursorHttpVersion, CursorTransportObservation, CursorTransportPath};
+pub use cursor_transport::{
+    CursorHttpVersion, CursorRunSseReason, CursorTransportObservation, CursorTransportPath,
+};
 pub mod event;
 pub mod lane;
 #[cfg(test)]

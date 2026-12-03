@@ -4,7 +4,7 @@ use super::*;
 use std::collections::HashMap;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Mutex, mpsc},
 };
 
@@ -18,6 +18,7 @@ struct ServerState {
     mailboxes: Mutex<HashMap<String, Mailbox>>,
     cache: Mutex<HashMap<Vec<u8>, Vec<Vec<u8>>>>,
     inputs: Mutex<Vec<ObservedInput>>,
+    refused_opening: Mutex<Option<Vec<u8>>>,
 }
 impl ServerState {
     async fn sender(&self, id: &str) -> mpsc::Sender<Vec<u8>> {
@@ -72,14 +73,22 @@ impl Harness {
         Self { url, state, task }
     }
 }
-async fn read_request(socket: &mut TcpStream) -> (String, Vec<u8>) {
+pub(super) async fn read_request(
+    socket: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Option<(String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     let offset = loop {
         if let Some(offset) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
             break offset + 4;
         }
-        let n = socket.read(&mut buffer).await.unwrap();
+        let n = match socket.read(&mut buffer).await {
+            Ok(0) if bytes.is_empty() => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && bytes.is_empty() => {
+                return None;
+            }
+            result => result.unwrap(),
+        };
         assert_ne!(n, 0);
         bytes.extend_from_slice(&buffer[..n]);
         assert!(bytes.len() < 1024 * 1024);
@@ -106,13 +115,13 @@ async fn read_request(socket: &mut TcpStream) -> (String, Vec<u8>) {
         assert_ne!(n, 0);
         bytes.extend_from_slice(&buffer[..n]);
     }
-    (path, bytes[offset..offset + size].to_vec())
+    Some((path, bytes[offset..offset + size].to_vec()))
 }
-async fn send_frame(socket: &mut TcpStream, message: Proto) {
+pub(super) async fn send_frame(socket: &mut (impl tokio::io::AsyncWrite + Unpin), message: Proto) {
     let bytes = wire::frame(&message.0);
     send_chunk(socket, &bytes).await;
 }
-async fn send_chunk(socket: &mut TcpStream, bytes: &[u8]) {
+pub(super) async fn send_chunk(socket: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) {
     socket
         .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
         .await
@@ -120,8 +129,13 @@ async fn send_chunk(socket: &mut TcpStream, bytes: &[u8]) {
     socket.write_all(bytes).await.unwrap();
     socket.write_all(b"\r\n").await.unwrap();
 }
-async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
-    let (path, body) = read_request(&mut socket).await;
+async fn handle(
+    mut socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    state: Arc<ServerState>,
+) {
+    let Some((path, body)) = read_request(&mut socket).await else {
+        return;
+    };
     if path.ends_with("/GetUsableModels") || path.ends_with("/AvailableModels") {
         socket
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -141,22 +155,106 @@ async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
     }
     assert!(path.ends_with("/RunSSE"));
     let id = wire::string(&body[5..], 1).unwrap();
-    let mut rx = state.receiver(&id).await;
+    let rx = state.receiver(&id).await;
     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
-    let initial = rx.recv().await.unwrap();
-    let run = child(&initial, 1);
+    let mut io = H1Exchange {
+        socket: &mut socket,
+        rx,
+    };
+    let initial = io.recv().await;
+    if let Some(rejected) = state.refused_opening.lock().await.take() {
+        assert_eq!(
+            initial, rejected,
+            "fallback sends the original opening protobuf bytes"
+        );
+    }
+    serve(&initial, &mut io, &state).await;
+    send_chunk(&mut socket, super::tls::CONNECT_END).await;
+    socket.write_all(b"0\r\n\r\n").await.unwrap();
+    let _ = socket.shutdown().await;
+}
+
+trait TurnExchange {
+    fn send(&mut self, message: Proto) -> impl Future<Output = ()> + Send;
+    fn recv(&mut self) -> impl Future<Output = Vec<u8>> + Send;
+}
+
+struct H1Exchange<'a, S> {
+    socket: &'a mut S,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin + Send> TurnExchange for H1Exchange<'_, S> {
+    async fn send(&mut self, message: Proto) {
+        send_frame(self.socket, message).await;
+    }
+
+    async fn recv(&mut self) -> Vec<u8> {
+        loop {
+            let message = self.rx.recv().await.unwrap();
+            if wire::nested(&message, 7).unwrap().is_none() {
+                return message;
+            }
+        }
+    }
+}
+
+impl TurnExchange for super::tls::Exchange {
+    async fn send(&mut self, message: Proto) {
+        super::tls::send_data(&mut self.send, &wire::frame(&message.0)).await;
+    }
+
+    async fn recv(&mut self) -> Vec<u8> {
+        self.recv.next().await.unwrap()
+    }
+}
+
+async fn serve(initial: &[u8], io: &mut impl TurnExchange, state: &ServerState) {
+    let run = child(initial, 1);
     let conversation = wire::string(run, 5).unwrap();
+    assert!(!conversation.is_empty());
+    let model = child(run, 9);
+    assert_eq!(wire::string(model, 1).unwrap(), "gpt-5");
+    let parameter = child(model, 3);
+    assert_eq!(wire::string(parameter, 1).unwrap(), "reasoning");
+    assert_eq!(wire::string(parameter, 2).unwrap(), "medium");
     let mut identity = conversation.as_bytes().to_vec();
     identity.extend_from_slice(child(run, 3));
     identity.extend_from_slice(child(run, 9));
-    send_frame(
-        &mut socket,
-        Proto::new().message(2, Proto::new().integer(1, 1).message(10, Proto::new())),
-    )
-    .await;
-    let context = rx.recv().await.unwrap();
+    io.send(Proto::new().message(2, Proto::new().integer(1, 1).message(10, Proto::new())))
+        .await;
+    let context = io.recv().await;
     let context = child(child(&context, 2), 10);
     identity.extend_from_slice(context);
+    let rules = child(child(context, 1), 1);
+    assert_eq!(
+        wire::string(child(rules, 2), 2).unwrap(),
+        "System instructions"
+    );
+    let tools: Vec<_> = wire::fields(rules)
+        .unwrap()
+        .into_iter()
+        .filter(|field| field.number == 7)
+        .map(|field| {
+            let name = wire::string(field.data, 1).unwrap();
+            let schema =
+                serde_json::from_str::<Value>(&wire::string(field.data, 6).unwrap()).unwrap();
+            (name, schema)
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            (
+                "lookup".into(),
+                json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]})
+            ),
+            (
+                "second_tool".into(),
+                json!({"type":"object","properties":{}})
+            ),
+        ]
+    );
     let root_ids: Vec<_> = wire::fields(child(run, 1))
         .unwrap()
         .into_iter()
@@ -165,8 +263,7 @@ async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
         .collect();
     let mut input = Vec::new();
     for (index, blob_id) in root_ids.iter().enumerate() {
-        send_frame(
-            &mut socket,
+        io.send(
             Proto::new().message(
                 4,
                 Proto::new()
@@ -175,7 +272,7 @@ async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
             ),
         )
         .await;
-        let blob = rx.recv().await.unwrap();
+        let blob = io.recv().await;
         input.push(child(child(child(&blob, 3), 2), 1).to_vec());
     }
     let mut native = Vec::new();
@@ -184,16 +281,16 @@ async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
         .into_iter()
         .filter(|f| f.number == 8)
     {
-        let turn = fetch_blob(&mut socket, &mut rx, field.data).await;
+        let turn = fetch_blob(io, field.data).await;
         let turn = child(&turn, 1);
-        let user = fetch_blob(&mut socket, &mut rx, child(turn, 1)).await;
+        let user = fetch_blob(io, child(turn, 1)).await;
         let mut steps = Vec::new();
         for step in wire::fields(turn)
             .unwrap()
             .into_iter()
             .filter(|f| f.number == 2)
         {
-            steps.push(fetch_blob(&mut socket, &mut rx, step.data).await);
+            steps.push(fetch_blob(io, step.data).await);
         }
         native.push((user, steps));
     }
@@ -238,6 +335,10 @@ async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
         inputs.push((identity, input.clone(), cached));
         round
     };
+    let checkpoint = child(run, 1);
+    if round != 0 {
+        assert_eq!(wire::integer(child(checkpoint, 5), 1).unwrap(), Some(31));
+    }
     if round == 0 {
         let args = Proto::new()
             .string(1, "lookup")
@@ -249,38 +350,31 @@ async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
                     .string(1, "query")
                     .message(2, wire::encode_value(&json!("cache"))),
             );
-        send_frame(
-            &mut socket,
-            Proto::new().message(2, Proto::new().integer(1, 2).message(11, args)),
-        )
-        .await;
-        let handoff = rx.recv().await.unwrap();
+        io.send(Proto::new().message(2, Proto::new().integer(1, 2).message(11, args)))
+            .await;
+        let handoff = io.recv().await;
         assert!(wire::nested(child(&handoff, 2), 11).unwrap().is_some());
     } else {
-        send_frame(
-            &mut socket,
-            Proto::new().message(
-                1,
-                Proto::new().message(1, Proto::new().string(1, "Complete")),
-            ),
-        )
+        io.send(Proto::new().message(
+            1,
+            Proto::new().message(1, Proto::new().string(1, "Complete")),
+        ))
         .await;
     }
     // Server checkpoints intentionally use placeholders. Canonical history must
     // still reconstruct the next request's immutable prompt prefix.
-    send_frame(
-        &mut socket,
+    io.send(
         Proto::new().message(
             3,
             Proto::new()
                 .bytes(1, b"server-placeholder")
-                .string(4, "old tool call"),
+                .string(4, "old tool call")
+                .message(5, Proto::new().integer(1, 31)),
         ),
     )
     .await;
     let used = input.iter().map(|v| v.len() as u64).sum();
-    send_frame(
-        &mut socket,
+    io.send(
         Proto::new().message(
             1,
             Proto::new().message(
@@ -293,17 +387,10 @@ async fn handle(mut socket: TcpStream, state: Arc<ServerState>) {
         ),
     )
     .await;
-    send_chunk(&mut socket, &[2, 0, 0, 0, 2, b'{', b'}']).await;
-    socket.write_all(b"0\r\n\r\n").await.unwrap();
 }
 
-async fn fetch_blob(
-    socket: &mut TcpStream,
-    rx: &mut mpsc::Receiver<Vec<u8>>,
-    id: &[u8],
-) -> Vec<u8> {
-    send_frame(
-        socket,
+async fn fetch_blob(io: &mut impl TurnExchange, id: &[u8]) -> Vec<u8> {
+    io.send(
         Proto::new().message(
             4,
             Proto::new()
@@ -312,7 +399,7 @@ async fn fetch_blob(
         ),
     )
     .await;
-    let blob = rx.recv().await.unwrap();
+    let blob = io.recv().await;
     child(child(child(&blob, 3), 2), 1).to_vec()
 }
 
@@ -326,6 +413,47 @@ async fn cursor_cache_prefix_survives_tool_handoff_and_later_user_turn() {
 async fn ac12_cursor_preview_survives_native_handoff_and_cache_prefix() {
     assert_cursor_cache_prefix(false, true).await;
     assert_cursor_cache_prefix(true, true).await;
+}
+
+#[tokio::test]
+async fn cursor_cache_prefix_survives_h2_tool_handoff_and_h1_fallback() {
+    use super::tls::{CONNECT_END, Close, LoopbackTls, RequestFrames, send_data};
+    let state = Arc::new(ServerState::default());
+    let h1 = state.clone();
+    let h2 = state.clone();
+    let harness = LoopbackTls::start(
+        false,
+        false,
+        move |socket| handle(socket, h1.clone()),
+        move |mut incoming| {
+            let state = h2.clone();
+            async move {
+                if !state.inputs.lock().await.is_empty() {
+                    let mut reader = RequestFrames::new(incoming.request.into_body());
+                    *state.refused_opening.lock().await = Some(reader.next().await.unwrap());
+                    incoming
+                        .respond
+                        .send_response(
+                            http::Response::builder().status(405).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                    return Close::Flush;
+                }
+                let mut io = incoming.split();
+                let initial = io.recv().await;
+                serve(&initial, &mut io, &state).await;
+                send_data(&mut io.send, CONNECT_END).await;
+                assert!(io.recv.next().await.is_none());
+                io.send.send_data(bytes::Bytes::new(), true).unwrap();
+                Close::Flush
+            }
+        },
+    )
+    .await;
+    exercise_prefix(&harness.client(None, None), &state, true).await;
+    assert_eq!(harness.counts(), (2, 2));
+    assert!(state.refused_opening.lock().await.is_none());
 }
 
 async fn assert_cursor_cache_prefix(api_key: bool, image: bool) {
@@ -357,7 +485,18 @@ async fn assert_cursor_cache_prefix(api_key: bool, image: bool) {
         store,
     )
     .unwrap();
+    exercise_prefix(&client, &harness.state, image).await;
+}
+
+async fn exercise_prefix(client: &CursorClient, state: &ServerState, image: bool) {
     let mut request = request();
+    request.model = "gpt-5".into();
+    request.reasoning_effort = Some("medium".into());
+    request.tools.push(ToolSpec {
+        name: "second_tool".into(),
+        input_schema: json!({"type":"object","properties":{}}),
+        ..request.tools[0].clone()
+    });
     if image {
         request.messages[1].content.push(ContentBlock::Image {
             media_type: "image/jpeg".into(),
@@ -425,7 +564,7 @@ async fn assert_cursor_cache_prefix(api_key: bool, image: bool) {
             }],
         });
         client.send(&ProviderAuth::new(""), &request).await.unwrap();
-        let native = harness.state.native.lock().await;
+        let native = state.native.lock().await;
         assert_eq!(native.len(), 4);
         assert_eq!(
             native[0].1.as_ref().unwrap(),
@@ -460,7 +599,7 @@ async fn assert_cursor_cache_prefix(api_key: bool, image: bool) {
             "later user message ID is stable after expanded image turns"
         );
     }
-    let inputs = harness.state.inputs.lock().await;
+    let inputs = state.inputs.lock().await;
     assert_eq!(inputs.len(), if image { 4 } else { 3 });
     for pair in inputs.windows(2) {
         assert_eq!(

@@ -591,12 +591,17 @@ async fn observation_never_carries_content_or_credentials() {
     }
     for observation in observed.completed.iter().chain(&observed.failed) {
         let value = serde_json::to_value(observation).unwrap();
+        assert_eq!(value["run_sse_reason"], "plain_http");
         for (key, field) in value.as_object().unwrap() {
+            let closed_label = matches!(
+                key.as_str(),
+                "http_version" | "transport_path" | "run_sse_reason"
+            );
             assert!(
                 field.is_null()
                     || field.is_number()
                     || field.is_boolean()
-                    || (key == "http_version" || key == "transport_path") && field.is_string(),
+                    || (closed_label && field.is_string()),
                 "{key} must be a number, a boolean or a closed label: {field}"
             );
         }

@@ -1,6 +1,6 @@
-//! HTTP/1 Connect RunSSE + ordered unary BidiAppend; drop cancels all work.
+//! Shared Cursor Run framing, message handling, and attempt lifetime.
 use super::{
-    CursorConfig,
+    CursorClient,
     connections::ObservedHttp,
     history::{self, Conversation},
     wire::{self, Proto},
@@ -12,6 +12,7 @@ use crate::{
     Role, StreamEvent, Usage,
 };
 use bytes::Bytes;
+use event_bus::CursorRunSseReason;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use std::{
@@ -23,14 +24,123 @@ mod arguments;
 mod diagnostics;
 mod handlers;
 mod http1;
+pub(super) mod http2;
+mod outbound;
+mod selection;
 
-use http1::Outbound;
+use outbound::Outbound;
+pub(super) use selection::Selection;
+use selection::{FailureAction, Lease};
 
-type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+type H1Bytes = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+enum Inbound {
+    H1(H1Bytes),
+    H2 {
+        body: Box<http2::Body>,
+        _lease: Lease,
+    },
+}
+
+impl Inbound {
+    async fn next(&mut self) -> Result<Option<Bytes>, ProviderError> {
+        match self {
+            Self::H1(body) => body.next().await.transpose().map_err(map_request_error),
+            Self::H2 { body, .. } => body.next().await,
+        }
+    }
+
+    async fn finish(self, outbound: &mut Outbound) -> Result<(), ProviderError> {
+        match self {
+            Self::H1(body) => {
+                drop(body);
+                outbound.finish().await
+            }
+            Self::H2 { body, _lease } => {
+                let start = tokio::time::Instant::now();
+                outbound.finish().await?;
+                body.finish(outbound::DRAIN_TIMEOUT.saturating_sub(start.elapsed()))
+                    .await
+            }
+        }
+    }
+}
+
+fn run_rpc(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    path: &str,
+    request_id: &str,
+) -> reqwest::RequestBuilder {
+    super::rpc(http, base, token, path, "application/connect+proto")
+        .header("x-request-id", request_id)
+        .header("connect-accept-encoding", "identity")
+}
+
+async fn open(
+    client: &CursorClient,
+    token: String,
+    body: Proto,
+    telemetry: &CursorTelemetry,
+) -> Result<(Inbound, Outbound), ProviderError> {
+    let reason = match &client.run_transport {
+        Selection::H1(reason) => *reason,
+        Selection::H2(target) => match target.acquire() {
+            Err(reason) => reason,
+            Ok(mut lease) => {
+                telemetry.select_transport(None);
+                let tls = None;
+                #[cfg(test)]
+                let tls = client.h2_tls.clone().or(tls);
+                match http2::start(
+                    &client.http,
+                    target,
+                    &mut lease,
+                    &token,
+                    &body,
+                    telemetry,
+                    tls,
+                )
+                .await
+                {
+                    Ok((body, outbound)) => {
+                        return Ok((
+                            Inbound::H2 {
+                                body: Box::new(body),
+                                _lease: lease,
+                            },
+                            outbound,
+                        ));
+                    }
+                    Err(failure) => {
+                        let fallback = failure.action() == FailureAction::Fallback;
+                        let error = target.fail(failure);
+                        if !fallback {
+                            return Err(error);
+                        }
+                        CursorRunSseReason::Unsupported
+                    }
+                }
+            }
+        },
+    };
+    // There is no transition back into `open`: reuse the original build_run
+    // output and the existing H1 start, once, with the same attempt observer.
+    telemetry.select_transport(Some(reason));
+    let http = ObservedHttp {
+        client: client.http.clone(),
+        connections: client.connections.clone(),
+    };
+    let (response, outbound) =
+        http1::start(http, client.config.base_url.clone(), token, body, telemetry).await?;
+    Ok((Inbound::H1(Box::pin(response.bytes_stream())), outbound))
+}
+
 struct Run {
     outbound: Outbound,
     telemetry: CursorTelemetry,
-    bytes: Option<ByteStream>,
+    inbound: Option<Inbound>,
     buffer: Vec<u8>,
     events: VecDeque<StreamEvent>,
     request: ChatRequest,
@@ -50,23 +160,21 @@ struct Run {
     emitter: UsageEmitter,
 }
 pub(super) async fn start(
-    http: ObservedHttp,
-    config: CursorConfig,
-    profile: Option<String>,
+    client: &CursorClient,
     credentials: super::CursorTokenBundle,
     request: ChatRequest,
     mut conversation: tokio::sync::OwnedMutexGuard<Conversation>,
     route: super::models::ModelRoute,
 ) -> Result<DeltaStream, ProviderError> {
-    let diagnostics =
-        diagnostics::ToolObservation::new(config.event_bus.clone(), &request, &credentials);
+    let bus = &client.config.event_bus;
+    let diagnostics = diagnostics::ToolObservation::new(bus.clone(), &request, &credentials);
     let token = credentials.access_token;
     let body = history::build_run(&request, &mut conversation, &route)?;
     let telemetry = CursorTelemetry::default();
     let mut observer = AttemptObserver::new(
-        config.event_bus.clone(),
+        bus.clone(),
         "cursor",
-        profile,
+        client.profile.clone(),
         "cursor-agent",
         &request.model,
         true,
@@ -76,23 +184,22 @@ pub(super) async fn start(
     .with_cursor_transport(telemetry.clone())
     // The effort actually on the wire, which a fixed model variant may override.
     .with_reasoning_effort(route.reasoning());
-    let emitter = UsageEmitter::new(config.event_bus.clone(), "cursor");
+    let emitter = UsageEmitter::new(bus.clone(), "cursor");
     observer.emit_started();
-    let (response, outbound) =
-        match http1::start(http, config.base_url, token, body, &telemetry).await {
-            Ok(transport) => transport,
-            Err(error) => {
-                observer.emit_failed(&error);
-                return Err(error);
-            }
-        };
+    let (inbound, outbound) = match open(client, token, body, &telemetry).await {
+        Ok(transport) => transport,
+        Err(error) => {
+            observer.emit_failed(&error);
+            return Err(error);
+        }
+    };
     let period = Duration::from_secs(5);
     let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let run = Run {
         outbound,
         telemetry,
-        bytes: Some(Box::pin(response.bytes_stream())),
+        inbound: Some(inbound),
         buffer: Vec::new(),
         events: VecDeque::new(),
         request,
@@ -158,9 +265,11 @@ impl Run {
                             });
                         }
                     }
-                    // The protocol is done; don't retain the reading connection during drain.
-                    drop(self.bytes.take());
-                    self.outbound.finish().await?;
+                    self.inbound
+                        .take()
+                        .expect("finish once")
+                        .finish(&mut self.outbound)
+                        .await?;
                     self.arguments_finalized = true;
                     if !self.events.is_empty() {
                         continue;
@@ -218,13 +327,12 @@ impl Run {
             tokio::select! {
                 biased;
                 error = self.outbound.failure() => return Err(error),
-                bytes = self.bytes.as_mut().expect("body available before end").next() => match bytes {
-                    Some(Ok(bytes)) => {
+                bytes = self.inbound.as_mut().expect("body available before end").next() => match bytes? {
+                    Some(bytes) => {
                         self.telemetry.note_body_chunk(bytes.len());
                         if self.buffer.len().saturating_add(bytes.len()) > wire::MAX_FRAME * 2 { return Err(protocol_error("Cursor stream buffer exceeds size limit")); }
                         self.buffer.extend_from_slice(&bytes);
                     }
-                    Some(Err(error)) => return Err(map_request_error(error)),
                     None => { if !self.buffer.is_empty() { return Err(protocol_error("Truncated Cursor Connect frame")); } self.ended = true; }
                 },
                 _ = self.heartbeat.tick() => self.outbound.heartbeat(),
