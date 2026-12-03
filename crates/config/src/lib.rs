@@ -76,9 +76,9 @@ pub use types::{
     EditToolSelection, EscalationApproval, EvalBudgetConfig, EvalConfig, FallbackConfig,
     GenerationOverridesConfig, MetadataSource, MetricsConfig, ModelEntryConfig, ModelKind,
     ModelPresetConfig, PanelConfig, PermissionConfig, ProviderProfileConfig, ProviderTypeConfig,
-    ResolvedAgentBinding, RoleBindingConfig, RouteCandidateConfig, RoutingConfig, RulesConfig,
-    SandboxConfig, SelfImprovementConfig, SummarizerKind, WorkerBindingConfig,
-    WorkerCategoryBindingConfig, gpt_generation,
+    ResolvedAgentBinding, ReviewRouteOverlap, RoleBindingConfig, RouteCandidateConfig,
+    RoutingConfig, RulesConfig, SandboxConfig, SelfImprovementConfig, SummarizerKind,
+    WorkerBindingConfig, WorkerCategoryBindingConfig, gpt_generation,
 };
 pub use types::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,

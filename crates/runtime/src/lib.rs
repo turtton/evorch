@@ -125,7 +125,7 @@ pub use mailbox::{MAILBOX_CAPACITY, RunMailbox};
 pub use meta::{HOST_SEARCH_MAX_LIMIT, HostSearchIndex, HostThreadHit, HostThreadSearch};
 pub use model::{
     AgentInvocationContext, AgentModel, ModelPreference, ModelPreferenceUpdate,
-    RecoveryModelSnapshot, RoutePinRecord,
+    RecoveryModelSnapshot, ReviewCandidates, RoutePinRecord,
 };
 pub use network::{NetworkAccessDecision, build_sandbox, judge_web_network_access};
 pub use policy::{ExecutionPolicy, META_OPS, is_meta_op};

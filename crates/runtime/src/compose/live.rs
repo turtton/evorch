@@ -333,7 +333,7 @@ impl AgentModel for SwitchableModel {
     fn review_models(
         &self,
         category: Option<&str>,
-    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
+    ) -> Result<crate::ReviewCandidates, RuntimeError> {
         self.current().review_models(category)
     }
 

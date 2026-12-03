@@ -398,11 +398,10 @@ impl AgentModel for WithReviewModels {
         self.0.selected_model(role, hint)
     }
 
-    fn review_models(
-        &self,
-        _: Option<&str>,
-    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
-        Ok(vec![config::ChainEntryConfig::route("reviewer")])
+    fn review_models(&self, _: Option<&str>) -> Result<runtime::ReviewCandidates, RuntimeError> {
+        Ok(runtime::ReviewCandidates::new(vec![
+            config::ChainEntryConfig::route("reviewer"),
+        ]))
     }
 
     async fn complete(

@@ -301,3 +301,58 @@ review_models = [{route = "opposing", reasoning_effort = "low"}]
         [config::ChainEntryConfig::with_effort("alternate", "low")]
     );
 }
+
+// Given: a saved file and a role profile whose Worker chain and final-review chain share a route
+// When: they are written with the combined and the role-profile saves
+// Then: both writes succeed, and a strict reload keeps the chains as written
+#[test]
+fn a_review_route_shared_with_the_worker_chain_is_saved_and_reloaded() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".agents/evorch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "{UNRELATED_PREFIX}\n{}",
+            r#"
+[[routing.routes.opposing]]
+profile = "local"
+[[routing.routes.primary]]
+profile = "local"
+[[role_profiles.named.routing.routes.opposing]]
+profile = "local"
+"#
+        ),
+    )
+    .unwrap();
+    let options = LoadOptions {
+        user_config_dir: Some(dir),
+        read_env: false,
+        ..Default::default()
+    };
+    let config = Config::load_strict(&options).unwrap();
+    let mut agents = config.agents.clone();
+    agents.worker.base.models = vec![
+        config::ChainEntryConfig::route("primary"),
+        config::ChainEntryConfig::route("opposing"),
+    ];
+    agents.worker.review_models = vec![config::ChainEntryConfig::with_effort("opposing", "high")];
+    assert!(agents.review_route_overlap(None).unwrap().is_some());
+    save_routing_and_agents(&path, &config.routing, &agents).unwrap();
+    let mut profile = config.role_profiles["named"].clone();
+    profile.agents.worker.base.models = vec![config::ChainEntryConfig::route("opposing")];
+    profile.agents.worker.review_models = vec![config::ChainEntryConfig::route("opposing")];
+    config::save_role_profile(&path, "named", &profile).unwrap();
+
+    let loaded = Config::load_strict(&options).unwrap();
+    assert_eq!(loaded.agents.worker.models, agents.worker.models);
+    assert_eq!(
+        loaded.agents.worker.review_chain(None).0,
+        [config::ChainEntryConfig::with_effort("opposing", "high")]
+    );
+    assert_eq!(
+        loaded.role_profiles["named"].agents.worker.review_models,
+        [config::ChainEntryConfig::route("opposing")]
+    );
+}
