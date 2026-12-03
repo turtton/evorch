@@ -13,7 +13,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("evorch_lints"))'] }
 
 [[test]]
-name = "waits"
+# Compiler definition paths must be identical when AgentRuntime is local.
+name = "runtime"
 path = "waits.rs"
 
 [workspace]

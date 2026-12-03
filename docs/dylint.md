@@ -85,10 +85,11 @@ not immediately awaited are outside the gate.
 
 The timeout lint recognises positive integer literals passed to
 `Duration::from_secs`, `from_millis`, `from_micros` or `from_nanos`, including
-a local constant with that initializer. It does not flag zero-duration probes,
-timeouts whose result is only observed, expiry tests (`unwrap_err` or
-`#[should_panic]`), or arbitrary futures and duration expressions. The broad
-timeout rule was not adopted: e.g. the fake pull-request source uses a timeout
+a same-crate constant or an immutable local binding with that initializer.
+It does not flag zero-duration probes, timeouts whose result is only observed,
+expiry tests (`unwrap_err` or `#[should_panic]`), or arbitrary futures and
+duration expressions. The broad timeout rule was not adopted: e.g. the fake
+pull-request source uses a timeout
 to model expiry and the provider image-limit test uses both clocks. The
 limited rule catches real completion waits in the CLI, recorder and runtime
 tests without treating those counterexamples as violations.
@@ -104,24 +105,53 @@ calls were deduplicated by source path and span; a grep of lines matching
 | Tokio sleep | 95 | 65 | 1 | 4 | 0 | 28 | 32 |
 | Tokio timeout | 329 | 282 | 3 | 124 | 4 | 81 | 70 |
 
-The helper/unknown column includes deliberately unreported cases. The
-`SlowStream` trait method and renderer's spawned reader are two more
-known-virtual sleeps. The fake pull-request source's scripted hang is a
-known-virtual timeout via a helper. The three user-question timeouts and one
-provider image-limit timeout use a mixed clock (before `pause()` or after
-`resume()`). For sites with no visible virtual-time setup, see the sleeps in
-`host_input_tests` and `git_diff_tool`, and the timeouts in `compaction_budget`
-and the multi-thread CLI tests. A helper can contain a legitimate measurement
-or an external wait; neither the API nor a missing pause tells why it waits.
+The helper/unknown sleep sites split into 20 outside a recognized Tokio test
+body (including helpers and measurements) and 8 in nested futures or tasks.
+`SlowStream` and the renderer's spawned reader are two known-virtual examples
+in that column. The fake pull-request source's scripted hang is a known-virtual
+timeout via a helper. The three user-question timeouts and one provider
+image-limit timeout are mixed-clock sites (before `pause()` or after
+`resume()`). Absence of a visible pause is not evidence about the helper's clock.
+
+The plan's numbers were lower bounds on source candidates, not on violations.
+The same files gave these results in the typed census:
+
+| Sample from the plan | Typed sites | Gated | Why the others stay out |
+|---|---:|---:|---|
+| Sleep: six core integration sites, two recorder sites, two `git_diff_tool`, two `delegation_progress`, two `host_input_tests`, one `admission_retry` | 15 | 2 | 11 outside a recognized test body (e.g. `host_input_tests` helpers and renderer measurements); 2 in nested async blocks (recorder and `admission_retry`). The two gated sites are in `shell_cpu_quota` and `storage_bridge`; the other two frozen sleeps are in `eval`. |
+| Timeout: `compaction_budget` | 23 | 3 | 14 helper/unknown sites and 6 other futures, e.g. `started.notified()` and polling for a model request. |
+| Timeout: `core-client-e2e/tests/run_cli.rs` | 12 | 6 | 1 helper (`Core::reached`) and 5 other futures (client `execute`, `Notify`, or a ticket wait). |
+| Timeout: `recorder/tests/storage_bridge.rs` | 4 | 2 | 1 helper and 1 polling future; the plan counted only the 3 test-body sites. |
+
+Of the 124 direct wall-clock timeouts, the limited rule reports 25. Of the other
+99, 69 use a different future (including the CLI calls and `Notify` above),
+21 don't apply a method to the outer result immediately (e.g. `while let Ok`
+in `eval/src/evaluator/tests/apply.rs`), and 9 call a method other than
+`expect` or `unwrap` (e.g. `is_err()` in `providers/src/http/stream/tests.rs`).
+These exclusions describe the gate, not permission to add fixed timeout
+assertions. The first version gated 20: it missed four `AgentRuntime::wait`
+calls in the `runtime` crate's own unit tests because the printed definition
+path omitted the local crate name, and one Tokio task join in
+`evorch/src/cli/run.rs` because the fixed duration was an immutable `let`.
 
 Product-code time budgets stay a review concern. A fixed retry interval and
 attempt cap in `evorch-core/src/restart/preparing.rs` can decide whether
-observation succeeds; `BootWatchdog` (`core-instance/src/handoff_boot.rs`)
-uses Ready to tell when boot succeeds and bounds only the failure path.
+observation succeeds. In contrast, the independent OS watchdog for clean
+stop (`evorch-core/src/restart/README.md`, D-3a2-A) forces a last-resort exit
+when the ordinary shutdown cannot finish; it does not detect successful
+shutdown.
 The timer and its consumer can be resolved statically, but not in general
 whether the time is part of correctness, whether it is a sufficient last-resort
 bound, or whether a completion event could replace it. This PR applies
-neither Tokio lint to product code and adds no `Instant` rule.
+neither Tokio lint to product code.
+
+An `Instant` ban would also catch valid uses, e.g. `runtime/src/compose/tests/chains.rs`
+asserts elapsed time on a paused Tokio clock. A narrower check could resolve
+`std::time::Instant::elapsed` inside an assertion, as in
+`core-launcher/tests/preflight_regression.rs`, but the assertion there
+distinguishes a process-death event from a probe's own fallback deadline. The
+type and comparison alone cannot establish that distinction. No `Instant`
+lint is added by this PR.
 
 ## Baseline
 
@@ -136,8 +166,8 @@ has a baseline, `lints/baselines/<lint>.tsv`, that freezes the existing sites:
 
 The Tokio ledgers are `evorch_tokio_real_time_sleep.tsv` (4 sites: evaluation,
 recorder, and two external-process/OS polling cases) and
-`evorch_tokio_fixed_completion_timeout.tsv` (20 sites: 12 lifecycle waits and
-8 task joins). All are direct wall-clock sites; no virtual, mixed, or
+`evorch_tokio_fixed_completion_timeout.tsv` (25 sites: 16 lifecycle waits and
+9 task joins). All are direct wall-clock sites; no virtual, mixed, or
 unknown-clock site is frozen. Existing tests are unchanged. New exceptions
 use the existing reasoned `allow` spelling with the appropriate lint name.
 

@@ -40,7 +40,7 @@ baseline bootstrap before --lint "$sleep_lint"
 baseline bootstrap before --lint "$timeout_lint"
 baseline compare before
 compile warm
-jq -es 'any(.[]; .reason == "compiler-artifact" and .target.name == "waits" and .fresh)' "$work/warm.json" >/dev/null
+jq -es 'any(.[]; .reason == "compiler-artifact" and .target.name == "runtime" and .fresh)' "$work/warm.json" >/dev/null
 baseline compare warm
 
 # Identical calls in the same items must not be hidden by the frozen entries.
@@ -57,3 +57,13 @@ if [[ "$status" -ne 1 ]] \
   exit 1
 fi
 echo "ok: the baseline gate rejected both new Tokio waits in existing items"
+
+sed -i '/^async fn local_fixed_duration() {/i #[cfg_attr(dylint_lib = "evorch_lints", allow(evorch_tokio_fixed_completion_timeout))]' "$work/pkg/waits.rs"
+if compile no_reason > "$work/no_reason.out" 2>&1 \
+  || ! jq -es 'any(.[]; .reason == "compiler-message" and .message.code.code == "evorch_unjustified_suppression")' \
+    "$work/no_reason.json" >/dev/null; then
+  cat "$work/no_reason.out" >&2
+  echo "FAIL: the Tokio timeout lint accepted a reasonless exception" >&2
+  exit 1
+fi
+echo "ok: the Tokio timeout lint rejected a reasonless exception"

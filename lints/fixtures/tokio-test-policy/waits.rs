@@ -163,6 +163,48 @@ async fn fixed_completion_wait() {
         .unwrap();
 }
 
+#[async_test]
+async fn local_fixed_duration() {
+    let bound = Duration::from_secs(30);
+    timeout(bound, task()).await.unwrap().unwrap();
+}
+
+#[async_test]
+async fn mutable_duration_is_not_fixed() {
+    let mut bound = Duration::from_secs(30);
+    if std::hint::black_box(true) {
+        bound = Duration::ZERO;
+    }
+    timeout(bound, task()).await.unwrap().unwrap();
+}
+
+// Same definition path as the type in the runtime unit-test target. The
+// workspace check also tests against the actual AgentRuntime in that crate.
+mod runtime {
+    pub struct AgentRuntime;
+
+    impl AgentRuntime {
+        pub async fn wait(&self) {}
+    }
+}
+
+#[async_test]
+async fn local_agent_runtime_wait() {
+    timeout(ONE, runtime::AgentRuntime.wait()).await.unwrap();
+}
+
+#[async_test]
+#[cfg_attr(
+    dylint_lib = "evorch_lints",
+    allow(
+        evorch_tokio_fixed_completion_timeout,
+        reason = "this fixture simulates an external process that cannot signal readiness"
+    )
+)]
+async fn justified_completion_deadline() {
+    timeout(ONE, task()).await.unwrap().unwrap();
+}
+
 #[async_test(start_paused = true)]
 async fn virtual_completion_wait() {
     timeout(ONE, task()).await.unwrap().unwrap();

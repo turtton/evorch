@@ -250,8 +250,12 @@ fn operation(tcx: TyCtxt<'_>, typeck: &TypeckResults<'_>, expr: &Expr<'_>) -> Op
 }
 
 fn definition_path(tcx: TyCtxt<'_>, def: DefId) -> String {
-    rustc_middle::ty::print::with_no_visible_paths!(
-        rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(def))
+    // AgentRuntime is local in runtime's unit tests and external in the
+    // integration targets; neither case should depend on diagnostic spelling.
+    rustc_middle::ty::print::with_resolve_crate_name!(
+        rustc_middle::ty::print::with_no_visible_paths!(
+            rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(def))
+        )
     )
 }
 
@@ -349,7 +353,10 @@ fn fixed_completion(cx: &LateContext<'_>, call: &Expr<'_>, await_expr: &Expr<'_>
         tcx.item_name(def).as_str() == "wait"
             && impl_type_path(tcx, def).as_deref() == Some("runtime::runtime::AgentRuntime")
     });
-    (join_handle || run_wait) && positive_duration(tcx, cx_typeck, duration)
+    // Follow immutable local bindings, but not mutable bindings or arbitrary
+    // expressions; their initializer does not prove a fixed deadline here.
+    (join_handle || run_wait)
+        && positive_duration(tcx, cx_typeck, clippy_utils::expr_or_init(cx, duration))
 }
 
 fn positive_duration<'tcx>(
