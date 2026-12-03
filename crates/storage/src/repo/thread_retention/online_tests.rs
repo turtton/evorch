@@ -479,3 +479,36 @@ fn excluded_escalation_lane_rows_are_metered_before_closure_filters() {
         "VM steps: {measurements:?}"
     );
 }
+
+#[test]
+fn future_reminder_on_family_member_blocks_online_confirmation_after_preflight() {
+    use crate::reminders::*;
+    let (db, mut req) = fixture();
+    db.conn.execute("INSERT INTO threads(thread_id,parent_thread_id,archived,created_at_ns,updated_at_ns,source) VALUES('b','a',1,0,0,'host')",[]).unwrap();
+    req.expected.threads.push("b".into());
+    let mut member = req.input.threads[0].clone();
+    member.thread_id = "b".into();
+    req.input.threads.push(member);
+    assert!(matches!(
+        db.retention_online_prepare(&req, OnlineBudget::default())
+            .unwrap(),
+        OnlineOutcome::Ready(_)
+    ));
+    let request = NewReminder {
+        project_id: "p".into(),
+        thread_id: "b".into(),
+        creator: ReminderCreator::Human,
+        creation_key: "operation".into(),
+        time: ReminderTime::Absolute(180 * NANOS_PER_DAY),
+        body: "later".into(),
+    };
+    let r = crate::repo::reminders::create(&db.conn, &request, 0).unwrap();
+    assert_hold(&db, &req, OnlineBudget::default(), "UndeliveredReminder");
+    crate::repo::reminders::cancel(&db.conn, "p", "b", &r.id, true).unwrap();
+    assert!(matches!(
+        confirm(&db.conn, &req, OnlineBudget::default(), &Fence::default()).unwrap(),
+        OnlineOutcome::Confirmed(_)
+    ));
+    // A second registration can't resurrect a tombstoned family member.
+    assert!(crate::repo::reminders::create(&db.conn, &request, 0).is_err());
+}

@@ -125,6 +125,10 @@ impl HostInputReceipt {
         | HostInputProvenance::HarnessNotice {
             notification_id,
             destination_thread_id,
+        }
+        | HostInputProvenance::Reminder {
+            notification_id,
+            destination_thread_id,
         } = &self.provenance
             && (notification_id.is_empty()
                 || destination_thread_id.is_empty()
@@ -212,6 +216,10 @@ pub enum HostInputProvenance {
     #[default]
     User,
     HarnessNotice {
+        notification_id: String,
+        destination_thread_id: String,
+    },
+    Reminder {
         notification_id: String,
         destination_thread_id: String,
     },

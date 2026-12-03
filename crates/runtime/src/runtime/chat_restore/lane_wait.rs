@@ -61,14 +61,15 @@ impl AgentRuntime {
         {
             return Ok(false);
         }
-        let Some(lane) = store.handle.lane_by_thread(&scope.thread)? else {
-            return Ok(false);
-        };
-        if lane.root_run_id.as_deref() != Some(run.as_str())
-            || lane.generation != scope.owner.generation
-            || lane.is_operator_stopped()
-        {
-            return Ok(false);
+        match store.handle.lane_by_thread(&scope.thread)? {
+            Some(lane)
+                if lane.root_run_id.as_deref() == Some(run.as_str())
+                    && lane.generation == scope.owner.generation
+                    && !lane.is_operator_stopped() => {}
+            None if scope.reminder
+                && scope.owner.generation == 0
+                && self.current_thread_root(&scope.thread) == Some(run_id) => {}
+            _ => return Ok(false),
         }
         let paused = self
             .shared

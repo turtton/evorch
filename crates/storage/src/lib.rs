@@ -92,6 +92,7 @@ pub mod pull_request_auto_fix;
 pub mod pull_requests;
 mod read;
 pub mod recovery;
+pub mod reminders;
 mod replay_secrets;
 pub use replay_secrets::scan_tool_input;
 mod repo;

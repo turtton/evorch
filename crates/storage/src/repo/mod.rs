@@ -23,6 +23,7 @@ pub mod message;
 pub mod metrics;
 pub(crate) mod pull_request_auto_fix;
 pub(crate) mod pull_requests;
+pub(crate) mod reminders;
 pub(crate) mod review_evidence;
 pub(crate) mod review_lineage;
 pub mod run_context;

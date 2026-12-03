@@ -52,6 +52,26 @@ impl Fixture {
             storage,
         }
     }
+    fn migrate_previous_outbox(self) -> Self {
+        let Self {
+            _dir,
+            config,
+            storage,
+        } = self;
+        storage.close();
+        let conn = Connection::open(&config.db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch(include_str!("../undo/undo_v97.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 96).unwrap();
+        drop(conn);
+        let storage = Storage::open(config.clone()).unwrap();
+        Self {
+            _dir,
+            config,
+            storage,
+        }
+    }
     fn h(&self) -> StorageHandle {
         self.storage.handle()
     }
@@ -408,6 +428,7 @@ fn snapshot_receipt_rollback_and_crash_ack_repair_are_idempotent() {
     let mut f = Fixture::new();
     f.lane(1, LanePolicy::Attached);
     f.create(1, 0, LaneDeliveryBinding::Bound);
+    f = f.migrate_previous_outbox();
     let old = claim(&f.h(), 10);
     assert!(matches!(
         f.h().ack_lane_delivery(old.clone(), 11),
@@ -473,7 +494,7 @@ fn snapshot_receipt_rollback_and_crash_ack_repair_are_idempotent() {
         "[]"
     );
     // An expired claimant is repaired from receipts without re-waking/re-appending.
-    f = f.reopen();
+    f = f.migrate_previous_outbox();
     assert!(matches!(
         f.h().claim_lane_deliveries(request(110)).unwrap(),
         LaneClaimResult::Empty
@@ -688,6 +709,7 @@ fn v46_upgrade_does_not_route_existing_questions_or_backfill_terminal_reports() 
     drop(storage);
     let conn = Connection::open(&config.db_path).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../undo/undo_v97.sql"),
         include_str!("../undo/undo_v96.sql"),
         include_str!("../undo/undo_v95.sql"),
         include_str!("../undo/undo_v94.sql"),

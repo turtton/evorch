@@ -88,6 +88,8 @@ pub(crate) fn schedule(
             RetentionStatus::Blocked(reason.clone())
         } else if let Some(reason) = unresolved_reason(conn, &thread.thread_id)? {
             RetentionStatus::Blocked(BlockReason::FamilyUnresolved(reason))
+        } else if crate::repo::reminders::has_undelivered(conn, &thread.thread_id)? {
+            RetentionStatus::Blocked(BlockReason::UndeliveredReminder)
         } else if has_eval_sample(conn, &thread.thread_id)? {
             RetentionStatus::Blocked(BlockReason::EvalSample)
         } else {
@@ -237,6 +239,9 @@ pub(super) fn family_blocked(
         }
         if thread.pinned {
             return Ok(Some(BlockReason::Pinned));
+        }
+        if crate::repo::reminders::has_undelivered(conn, thread_id)? {
+            return Ok(Some(BlockReason::UndeliveredReminder));
         }
         if has_eval_sample(conn, thread_id)? {
             return Ok(Some(BlockReason::EvalSample));

@@ -586,6 +586,7 @@ pub(crate) fn persist_lane_delivery(
         Some((
             &crate::lane_delivery::outbox::DeliveryClaim::Lane(claim.clone()),
             now,
+            None,
         )),
     )
 }
@@ -605,6 +606,28 @@ pub(crate) fn persist_pr_delivery(
         Some((
             &crate::lane_delivery::outbox::DeliveryClaim::PullRequest(claim.clone()),
             now,
+            None,
+        )),
+    )
+}
+
+pub(crate) fn persist_reminder_delivery(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    claim: &storage::reminders::ReminderClaim,
+    now: i64,
+    archive: storage::reminders::ReminderArchiveFence,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    write_snapshot_with_context(
+        state,
+        context,
+        "Checkpoint",
+        context.messages.len(),
+        &[],
+        Some((
+            &crate::lane_delivery::outbox::DeliveryClaim::Reminder(claim.clone()),
+            now,
+            Some(archive),
         )),
     )
 }
@@ -625,7 +648,11 @@ fn write_snapshot_with_context(
     terminal_phase: &str,
     end: usize,
     settled: &[storage::HostInputTransition],
-    lane: Option<(&crate::lane_delivery::outbox::DeliveryClaim, i64)>,
+    lane: Option<(
+        &crate::lane_delivery::outbox::DeliveryClaim,
+        i64,
+        Option<storage::reminders::ReminderArchiveFence>,
+    )>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     write_snapshot_gated(state, context, terminal_phase, end, settled, lane, None)
 }
@@ -638,7 +665,11 @@ fn write_snapshot_gated(
     terminal_phase: &str,
     end: usize,
     settled: &[storage::HostInputTransition],
-    lane: Option<(&crate::lane_delivery::outbox::DeliveryClaim, i64)>,
+    lane: Option<(
+        &crate::lane_delivery::outbox::DeliveryClaim,
+        i64,
+        Option<storage::reminders::ReminderArchiveFence>,
+    )>,
     gate: Option<Arc<dyn storage::thread_index::SnapshotCommitGate>>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     context
@@ -896,7 +927,7 @@ fn write_snapshot_gated(
         .ok_or(SnapshotError::RevisionUnknown)?;
     let write = context.provenance.write(record, expected)?;
     let _commit = runtime.shared.quiesce.begin_snapshot_commit();
-    let (saved, applied) = if let Some((claim, now)) = lane {
+    let (saved, applied) = if let Some((claim, now, archive)) = lane {
         use crate::lane_delivery::outbox::DeliveryClaim;
         let saved = match claim {
             DeliveryClaim::Lane(claim) => {
@@ -912,6 +943,12 @@ fn write_snapshot_gated(
                     config::PullRequestsConfig::default().auto_fix_enabled,
                     |s| s.settings().auto_fix_enabled,
                 ),
+            )?,
+            DeliveryClaim::Reminder(claim) => store.handle.accept_reminder(
+                claim.clone(),
+                write,
+                now,
+                archive.ok_or(SnapshotError::RevisionUnknown)?,
             )?,
         }
         .ok_or(SnapshotError::RevisionUnknown)?;

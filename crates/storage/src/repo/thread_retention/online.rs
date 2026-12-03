@@ -267,6 +267,9 @@ fn check(
         return held("MembershipProjectionPending");
     }
     for id in &actual.threads {
+        if crate::repo::reminders::has_undelivered(conn, id)? {
+            return held("UndeliveredReminder");
+        }
         let Some(t) = sidebar.get(id.as_str()) else {
             return held("SidebarMemberMissing");
         };

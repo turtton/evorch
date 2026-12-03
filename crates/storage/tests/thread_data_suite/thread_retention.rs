@@ -4107,3 +4107,41 @@ fn a_lane_attached_after_exploration_makes_the_family_stale() {
     );
     assert_eq!(f.tombstones(), 0);
 }
+
+#[test]
+fn scheduled_reminder_holds_the_whole_family_in_startup_retention() {
+    use storage::reminders::*;
+    let f = Fixture::new();
+    f.thread("P", None, None, None);
+    f.thread("C", Some("P"), None, None);
+    let db = f.database();
+    let input = sidebar(&["P", "C"], &[]);
+    let _ = settle(&db, &input, &policy(), BIG);
+    let storage = Storage::open(config(&f.path)).unwrap();
+    let h = storage.handle();
+    let reminder = h
+        .create_reminder(
+            NewReminder {
+                project_id: "p".into(),
+                thread_id: "C".into(),
+                creator: ReminderCreator::Human,
+                creation_key: "operation".into(),
+                time: ReminderTime::Absolute(REMINDER_MAX_DELAY_NS),
+                body: "later".into(),
+            },
+            0,
+            h.observe_reminder_archive().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        finalize(&db, "C", &input),
+        FinalizeOutcome::Blocked(storage::thread_retention::BlockReason::UndeliveredReminder)
+    ));
+    assert!(db.tombstones().unwrap().is_empty());
+    h.cancel_reminder("p".into(), "C".into(), reminder.id, true)
+        .unwrap();
+    assert!(matches!(
+        finalize(&db, "C", &input),
+        FinalizeOutcome::Confirmed(_)
+    ));
+}

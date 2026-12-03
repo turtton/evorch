@@ -442,3 +442,35 @@ async fn a_cli_invocation_retains_until_it_is_released_and_only_then() {
     assert!(!host.busy(), "nothing left: the idle grace may start");
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_scheduled_reminder_alone_does_not_retain_the_core() {
+    use storage::reminders::*;
+    let dir = test_socket_dir::SplitDir::new();
+    let mut host = open(&dir, Arc::new(Model::default())).await;
+    let h = host.storage_writer.clone();
+    h.upsert_threads_host(&[storage::threads::ThreadUpsert {
+        thread_id: "thread".into(),
+        ..Default::default()
+    }])
+    .unwrap();
+    // Far enough in the future that a test or CI load can't make the worker
+    // pass the deadline. This assertion is not about elapsed time.
+    let now = 2_000_000_000_000_000_000;
+    h.create_reminder(
+        NewReminder {
+            project_id: "p".into(),
+            thread_id: "thread".into(),
+            creator: ReminderCreator::Human,
+            creation_key: "human-op".into(),
+            time: ReminderTime::Absolute(now + REMINDER_MAX_DELAY_NS),
+            body: "later".into(),
+        },
+        now,
+        h.observe_reminder_archive().unwrap(),
+    )
+    .unwrap();
+    assert!(h.has_undelivered_reminder("thread".into()).unwrap());
+    assert!(!host.busy());
+    host.shutdown().await.unwrap();
+}

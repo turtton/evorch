@@ -11,6 +11,7 @@ use workbench_protocol::{
 };
 
 mod branch;
+mod scheduled_reminders;
 
 use crate::commands::{ContinueInput, HostCommand};
 use crate::ingress::{CommandHost, composer_role};
