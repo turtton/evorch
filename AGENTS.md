@@ -21,6 +21,8 @@
 
 While evorch is v0.x, do NOT preserve backward compatibility for internal on-disk formats (persisted layouts, panel registries, event/storage schemas, e.g. new `PanelKind` variants). Do not add downgrade tolerance or migration layers; failing to load on mismatch is acceptable. Revisit before v1.
 
+This covers only the mismatched record itself failing to load. Threads and lanes that were running before an update must still be able to resume and continue their work without a fatal failure: a mismatched record must not block other valid records (batch/queue/claim processing), and a load failure must not be invisible to the lead or the user. If this is hard to guarantee for a change, consult the user on the handling policy before merging it.
+
 ## Development environment
 
 - Build toolchain (`turtton/cargo` fork, shared `~/.cargo/targets` pool, `CARGO_TARGET_DIR`, content-keyed cache rules, `upstream-cargo`/sccache): see `docs/development.md`. For sandbox builds (`LIBCLANG_PATH`, `CEF_PATH`, `LD_LIBRARY_PATH`, guard bundle), use the `sandbox-build` skill; for CEF/browser tests, see `docs/browser.md`.
