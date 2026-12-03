@@ -510,8 +510,8 @@ mod tests {
             (icons::CURRENCY_DOLLAR, "0.414", "Cost")
         );
         assert_eq!(
-            metric_parts("gen — tok/s"),
-            (icons::LIGHTNING, "gen — tok/s", "Generation speed")
+            metric_parts("— tok/s"),
+            (icons::LIGHTNING, "— tok/s", "Generation speed")
         );
         assert_eq!(metric_parts("wall 12s"), (icons::CLOCK, "12s", "Wall time"));
     }

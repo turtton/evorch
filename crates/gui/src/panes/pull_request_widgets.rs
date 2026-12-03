@@ -791,6 +791,7 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
     let frame = egui::Frame::new()
         .fill(palette().SURFACE)
         .stroke(egui::Stroke::new(1.0, palette().BORDER))
+        .corner_radius(egui::CornerRadius::same(R_LG))
         .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_1 as i8));
     egui::Panel::bottom(ui.id().with("pull-request-bar"))
         .resizable(false)

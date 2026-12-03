@@ -19,7 +19,7 @@ use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
     RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-    context_metric, generation_rate_text, rate_text, ttft_text, wall_text,
+    context_metric, rate_text, ttft_text, wall_text,
 };
 use super::features::diagnostics::{WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -1052,7 +1052,7 @@ fn question_card(
     effects: &mut Vec<Effect>,
 ) {
     ui.push_id(("question", question.id.as_str()), |ui| {
-        request_card(ui, "Question for you", |ui| {
+        request_card(ui, "Question for you", R_LG, |ui| {
             ui.add(egui::Label::new(RichText::new(&question.title).strong()).wrap());
             ui.add(
                 egui::Label::new(
@@ -1123,7 +1123,7 @@ fn approval_card(
         effects.push(Effect::send(Action::ApprovalInput(approval.clone())));
     }
     ui.push_id(("approval", approval.id.as_str()), |ui| {
-        request_card(ui, "Tool approval needed", |ui| {
+        request_card(ui, "Tool approval needed", R_SM, |ui| {
             ui.add(egui::Label::new(RichText::new(&approval.tool_name).strong()).wrap());
             match input {
                 Some(input) => {
@@ -1329,7 +1329,7 @@ fn status_strip(
             ui,
             &format!(
                 "{} (avg {})",
-                generation_rate_text(latest.tokens_per_second_x10),
+                rate_text(latest.tokens_per_second_x10),
                 rate_text(average.tokens_per_second_x10),
             ),
             RATE_HINT,
@@ -1441,7 +1441,7 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("gen — tok/s (avg 50.0 tok/s)");
+        harness.get_by_label("— tok/s (avg 50.0 tok/s)");
         harness.get_by_label("TTFT — (avg 1.2s)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());

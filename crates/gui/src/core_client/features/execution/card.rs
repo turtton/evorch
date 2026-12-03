@@ -6,7 +6,7 @@ use crate::core_client::features::diagnostics::{
     WallSample, cost_hint, cost_text,
     metrics::{
         RATE_HINT, RUN_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-        context_metric, generation_rate_text, rate_text, ttft_text, wall_text,
+        context_metric, rate_text, ttft_text, wall_text,
     },
 };
 use crate::panes::phase_glyph::Glyph;
@@ -71,7 +71,7 @@ fn metrics(ui: &mut egui::Ui, shown: CardMetrics<'_>) {
         }
         show(
             ui,
-            &generation_rate_text(average.tokens_per_second_x10),
+            &rate_text(average.tokens_per_second_x10),
             &format!(
                 "{RATE_HINT}\nShown: average of the run's retained requests. Latest request: {}",
                 rate_text(latest.tokens_per_second_x10)
@@ -314,9 +314,9 @@ mod tests {
         harness.get_by_label("cache 75.0%");
         harness.get_by_label("TTFT 1.2s");
         harness.get_by_label("ctx 25%");
-        assert!(harness.query_by_label("gen 33.3 tok/s").is_none());
+        assert!(harness.query_by_label("33.3 tok/s").is_none());
         assert!(harness.query_by_label("TTFT 840ms").is_none());
-        harness.get_by_label("gen 50.0 tok/s").hover();
+        harness.get_by_label("50.0 tok/s").hover();
         harness.run();
         harness.get_by_label_contains("Latest request: 33.3 tok/s");
         assert!(harness.query_by_label("cache 30.0%").is_none());

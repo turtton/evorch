@@ -1075,7 +1075,7 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
 
 const COMPOSING_TEXT: &str = "I’ll check how the redirect preserves the original destination.";
 const COMPOSING_REASONING: &str = "The redirect target is read before the session is restored.";
-const COMPOSING_ARGUMENTS: &str = "引数 42 B 受信";
+const COMPOSING_ARGUMENTS: &str = "{\"path\":\"src/auth/redirect.rs\"";
 
 fn set_composing_fixture(shared: &mut Shared) {
     shared.cache.replace_composing(
@@ -1091,8 +1091,8 @@ fn set_composing_fixture(shared: &mut Shared) {
                 index: 0,
                 call_id: Some("call-1".into()),
                 name: "edit_file".into(),
-                received_bytes: ReceivedBytes(42),
-                arguments_tail: "{\"path\":\"src/auth/redirect.rs\"".into(),
+                received_bytes: ReceivedBytes(COMPOSING_ARGUMENTS.len() as u64),
+                arguments_tail: COMPOSING_ARGUMENTS.into(),
             }],
         }),
     );
