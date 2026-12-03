@@ -818,6 +818,8 @@ implementation:
 ### 3. cold 起動時の自動再開と「要確認」
 
 - **自動再開の条件**: cold 起動時は、**一意で検証済みの完全な clean seal と現在の権限（thread・project・binding・catalog/tool 整合）が揃っているときだけ**自動で再開する（`resume_intent` 単独では再開しない）。
+- **保存形式の更新**: seal の `storage_version` は起動する core の最大対応 schema version と完全に一致する必要がある。DB 自体を新しい schema に更新して起動できても、旧 version の seal は採用しない。#1312 対応ビルドでは、候補外の seal で確認できた不一致を `restart_transactions.failure_reason` と `core-<pid>.log` の `evorch_core::restart_diagnostic` に記録する。たとえば `storage_version mismatch` の `sealed` は保存時、`current` は起動時の version を表す。
+- **復元時に旧形式への読み替えはしない**: 保存済み descriptor が現行形式の必須項目を満たさない場合、復元を拒否する。「保存形式の不一致」は現行型で読み取れないことを示す。データの破損やビルド更新が原因だと断定する表示ではない。
 - **「要確認」は 2 種類ある（処分の手段が違う）**:
   1. **処分できる graph**: quarantine された graph / component。`evorch core quarantine list` や `evorch core graphs list` に **ID が出る**。この ID だけが管理 CLI の処分対象になる。
   2. **ID のない run（`NoCommittedManifest`）**: 復旧記録（recovery manifest）がなく、再開意図だけが残った run。**graph ID がなく、管理 CLI の一覧にも出ない**ため、`quarantine` / `graphs` では処分できない。たとえば停止時に shell が実行中だったため seal から除外された component（「shell active at end of natural wait」）は復旧 manifest を作らないので、これに当たりうる。診断（`core-<pid>.log` と通知の「N run(s) without committed capture evidence」）と該当する会話の状態を確認し、必要なら会話から作業を指示し直す。

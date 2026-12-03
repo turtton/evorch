@@ -34,6 +34,12 @@ API はこの写像としてよい。
   ログ・診断出口には `kind().as_str()` と許可済みの ID だけを出し、`Display`・`Debug`・
   source chain を出さない。
 
+**復元用 descriptor の例（#1312）**: `serde_json::Error::classify()` が `Data` なら、JSON を
+現行の型に当てはめられなかった（例: 必須の `scope` がない）ため「保存形式の不一致」とし、
+固定ログ名は `descriptor_format_mismatch` とする。壊れた JSON 構文（`Syntax`）や途中で
+切れた JSON（`Eof`）、および `Io` は従来の `corrupt_descriptor_json` に分類する。
+人向けの表示には serde の詳細を残すが、保存ログには固定の分類名と許可済み ID だけを出す。
+
 ## ERR-03 複製・等値
 
 - `Clone` のために文字列化しない。可能なら具体型を直接持ち、非 `Clone` の原因には `Arc` を使う。
