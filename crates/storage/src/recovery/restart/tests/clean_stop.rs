@@ -913,3 +913,82 @@ fn clean_inventory_excludes_entire_components_and_rejects_dangling_edges() {
     assert!(seal_with(&db, &tx, authority(), true).is_err());
     assert_eq!(header(&db, "selection").phase, RestartPhase::Committed);
 }
+
+#[test]
+fn exclusion_diagnostics_use_only_the_selected_or_unique_unprocessed_cut() {
+    let db = Database::open_in_memory().unwrap();
+    let mut snapshot = crate::repo::run_messages::fixtures::record("child");
+    snapshot.parent_run_id = Some("parent".into());
+    snapshot.terminal_phase = "Checkpoint".into();
+    crate::repo::run_messages::fixtures::insert(&db.conn, &snapshot, 17);
+    seed(&db, "child");
+
+    let capture = |id, reason: &str| {
+        let tx = create_clean(&db, id, 1);
+        let tx = apply(
+            &db,
+            &tx,
+            RestartMutation::BeginCleanCapture {
+                expected: vec![],
+                inventory: Inventory {
+                    members: vec!["root".into(), "child".into()],
+                    edges: vec![RecoveryEdge {
+                        from: "root".into(),
+                        to: "child".into(),
+                        kind: "parent".into(),
+                    }],
+                    excluded: ["root", "child"]
+                        .into_iter()
+                        .map(|id| ExcludedMember {
+                            run_id: id.into(),
+                            root_run_id: "root".into(),
+                            thread_id: None,
+                            lane_id: None,
+                            component_id: "excluded".into(),
+                            reason: reason.into(),
+                        })
+                        .collect(),
+                },
+            },
+        );
+        apply(&db, &tx, RestartMutation::Commit)
+    };
+    let old = capture("already-processed", "old reason");
+    apply(
+        &db,
+        &old,
+        RestartMutation::Abort {
+            reason: "already dealt with".into(),
+        },
+    );
+    let current = capture("actual-cut", "current reason");
+    let boot = boot(&db, "config", 2);
+    let one = db.cold_excluded_children(&boot, None).unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].snapshot.parent, "parent");
+    assert_eq!(one[0].snapshot.snapshot_revision, 17);
+    assert_eq!(one[0].member.root_run_id, "root");
+    assert_eq!(one[0].member.reason, "current reason");
+    assert_eq!(one[0].incarnation, "old");
+    seal_with(&db, &current, authority(), true).unwrap();
+    let selected = db.read_clean_stop_seal("actual-cut", version()).unwrap();
+    let competing = capture("other-unprocessed-cut", "ambiguous reason");
+    assert!(db.cold_excluded_children(&boot, None).unwrap().is_empty());
+    let selected_only = db.cold_excluded_children(&boot, Some(&selected)).unwrap();
+    assert_eq!(selected_only.len(), 1);
+    assert_eq!(selected_only[0].member.reason, "current reason");
+    apply(
+        &db,
+        &competing,
+        RestartMutation::Abort {
+            reason: "not chosen".into(),
+        },
+    );
+    // An inconsistent exclusion does not masquerade as an old valid cut. The
+    // diagnostic read cannot change either restart's phase or revision.
+    db.conn.execute("UPDATE restart_excluded_members SET reason='corrupt' WHERE restart_id='actual-cut' AND run_id='child'", []).unwrap();
+    let before = db.restart_headers().unwrap();
+    assert!(db.cold_excluded_children(&boot, None).is_err());
+    assert!(db.cold_excluded_children(&boot, Some(&selected)).is_err());
+    assert_eq!(db.restart_headers().unwrap(), before);
+}

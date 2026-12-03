@@ -24,6 +24,7 @@
 //! format is an error. Nothing here substitutes an empty or placeholder text.
 
 use std::collections::HashMap;
+pub(crate) mod saved_children;
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};

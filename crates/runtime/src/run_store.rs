@@ -30,6 +30,8 @@ pub struct RunStore {
     /// Reserved before any send, even if a component is activated much later.
     pub(crate) next_recovery_message_id: u64,
     pub(crate) restore_gate: Mutex<()>,
+    #[cfg(test)]
+    pub(crate) fail_child_snapshot_query: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "test-support")]
@@ -46,6 +48,22 @@ impl crate::AgentRuntime {
 }
 
 impl RunStore {
+    pub(crate) fn direct_child_snapshot_ids(
+        &self,
+        parent: RunId,
+    ) -> Result<Vec<Result<String, StorageError>>, StorageError> {
+        #[cfg(test)]
+        if self
+            .fail_child_snapshot_query
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(StorageError::Io(
+                "injected child header query failure".into(),
+            ));
+        }
+        self.with_database(|db| db.direct_child_snapshot_ids(&parent.to_string()))
+    }
+
     /// One read on the shared connection. Thread search composes its scoped
     /// queries here; callers authorize before reading anything.
     pub(crate) fn with_database<T>(
@@ -347,6 +365,8 @@ impl RunStore {
             latest_run_id,
             next_recovery_message_id,
             restore_gate: Mutex::new(()),
+            #[cfg(test)]
+            fail_child_snapshot_query: Default::default(),
         })
     }
 

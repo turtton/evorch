@@ -9,12 +9,12 @@ impl AgentRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn register_restored(
         &self,
-        runs: &mut HashMap<RunId, RunEntry>,
+        runs: &mut RunRegistry,
         scratch_key: crate::scratch::ScratchKey,
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
         execution: Arc<ExecutionControl>,
         identity: (RunId, Option<RunId>, Role, RunConfig, RunId),
-        restored: RestoredState,
+        mut restored: RestoredState,
         trigger: &AgentMessage,
         durable_parent: Option<(RunId, bool)>,
         intent_admitted: bool,
@@ -144,6 +144,7 @@ impl AgentRuntime {
                 false,
             )?;
         }
+        let saved_children = std::mem::take(&mut restored.saved_children);
         let task = restored.attach_to(RunTask {
             startup_failure: None,
             recovery_model: None,
@@ -204,6 +205,7 @@ impl AgentRuntime {
                 _join: None,
             },
         );
+        runs.publish_saved_children(saved_children);
         if let Some(entry) = runs.get(&run_id) {
             self.release_held_messages(run_id, &entry.mailbox);
         }
@@ -293,6 +295,7 @@ mod review_tests {
                     execution,
                     (run, None, Role::Worker, RunConfig::default(), run),
                     RestoredState {
+                        saved_children: Default::default(),
                         model_system: None,
                         archive_cache_diagnostic: None,
                         input_selection_transition: None,

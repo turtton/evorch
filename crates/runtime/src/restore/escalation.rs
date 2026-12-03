@@ -65,6 +65,7 @@ pub(crate) fn persist_escalation_seed(
         parent_run_id: None,
         interactive: config.interactive,
         keep_alive: config.keep_alive,
+        implementation_worker: false,
         category: None,
         load_skills: vec![],
         input_selection_transition: None,

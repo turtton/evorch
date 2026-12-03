@@ -49,8 +49,8 @@ fn tool(id: &str, name: &str, input: Value) -> ScriptedResponse {
 fn text(id: &str) -> ScriptedResponse {
     ScriptedResponse::text_stream(id, "mock-model", [id])
 }
-struct Router {
-    base: String,
+pub(super) struct Router {
+    pub(super) base: String,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Router {
@@ -59,7 +59,7 @@ impl Drop for Router {
     }
 }
 impl Router {
-    async fn start(lead: String, lane: String, worker: String) -> Self {
+    pub(super) async fn start(lead: String, lane: String, worker: String) -> Self {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());

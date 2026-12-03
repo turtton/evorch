@@ -760,6 +760,11 @@ impl AgentRuntime {
             reconcile_reason: Some("restored".into()),
             ..Default::default()
         };
+        if !matches!(&continuation, ChatContinuation::Retained { .. })
+            && !lock_runs(&self.shared.runs).contains_key(&run_id)
+        {
+            restored.saved_children = self.prepare_saved_children(store, run_id)?;
+        }
         self.reserve_restored_shell_handles(run_id, &restored)?;
         self.shared
             .model

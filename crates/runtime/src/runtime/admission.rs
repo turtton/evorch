@@ -451,6 +451,7 @@ impl AgentRuntime {
                 review_seed,
                 Arc::clone(&execution),
                 intents,
+                &admissions,
             );
         } else {
             self.end_intent(
@@ -637,6 +638,7 @@ impl AgentRuntime {
                     review_seed,
                     Arc::clone(&execution),
                     &intents,
+                    &admissions,
                 );
             } else {
                 if provider_refused

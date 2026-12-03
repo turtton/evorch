@@ -107,3 +107,83 @@ impl AgentRuntime {
         }
     }
 }
+
+impl AgentRuntime {
+    /// Read-only counterpart of individual restore for an observed direct child.
+    /// The send itself still revalidates all guards and fences.
+    pub(super) fn saved_child_continuation_availability(
+        &self,
+        parent: RunId,
+        child: RunId,
+    ) -> Result<(), String> {
+        let run = child.to_string();
+        self.deny_deleted_run(&run)
+            .map_err(|error| error.to_string())?;
+        self.ensure_no_saved_compaction(child)
+            .map_err(|error| error.to_string())?;
+        {
+            let intents = self
+                .shared
+                .spawn_intents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if intents.get(&parent).is_some_and(|i| i.cancelled)
+                || intents.get(&child).is_some_and(|i| i.cancelled)
+            {
+                return Err(RunRestoreFailure::Cancelled.to_string());
+            }
+            if intents
+                .get(&child)
+                .is_some_and(|i| i.paused_recovery.is_some())
+            {
+                return Err("run belongs to a paused recovery component".into());
+            }
+        }
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or_else(|| RunRestoreFailure::StorageNotConfigured.to_string())?;
+        let replay_allowed = store
+            .with_database(|db| {
+                db.resume_intent(&run)?
+                    .as_ref()
+                    .map(storage::resume_intent::validate_replay)
+                    .transpose()
+                    .map(|allowed| allowed.unwrap_or(true))
+            })
+            .map_err(|_| "保存された再開情報を確認できません")?;
+        if !replay_allowed {
+            return Err(storage::resume_intent::REPLAY_SECRET_REASON.into());
+        }
+        if let Some(reason) =
+            self.continuation_refusal(child, lock_runs(&self.shared.runs).get(&child))
+        {
+            return Err(reason.to_string());
+        }
+        let bundle = store
+            .restore_bundle(child)
+            .map_err(|_| "保存された子の履歴を読み込めません")?
+            .ok_or_else(|| RunRestoreFailure::MissingContext.to_string())?;
+        let record = &bundle.record;
+        let descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
+            .map_err(|_| "保存された子の設定を読み込めません")?;
+        if record.parent_run_id.as_deref() != Some(parent.to_string().as_str())
+            || descriptor.parent_run_id != Some(parent)
+            || descriptor.role != record.role
+        {
+            return Err("child belongs to another parent or its identity changed".into());
+        }
+        self.reject_nested_orchestrator(record, &descriptor)
+            .map_err(|error| error.to_string())?;
+        let history = descriptor.conversation_descriptor();
+        if !(record.restorable && history.restorable) && !descriptor.renewable_ownership_only() {
+            return Err(history
+                .non_restorable_reason
+                .unwrap_or_else(|| "実行設定".into()));
+        }
+        RestoredState::for_conversation_bundle(&bundle)
+            .map(|_| ())
+            .map_err(|_| "保存された子の履歴を復元できません".into())
+    }
+}

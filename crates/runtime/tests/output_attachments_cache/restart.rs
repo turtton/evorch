@@ -105,6 +105,12 @@ async fn terminal_output_and_expanded_initial_input_survive_process_restart_with
     h.mock.enqueue([
         read_response(2),
         text_response("Restored review"),
+        call("observe-after-restart", "run_output", json!({"run_id":"run-2"})),
+        call(
+            "attach-after-restart", "delegate",
+            json!({"target":{"role":"reviewer"},"prompt":"NEW_REVIEW","output_attachments":[{"run_id":"run-2","output_ref":version}]}),
+        ),
+        text_response("New reviewer received the original body"),
         text_response("Observed restored review"),
     ]);
     h.runtime
@@ -139,5 +145,33 @@ async fn terminal_output_and_expanded_initial_input_survive_process_restart_with
         );
     }
     super::super::plan_cache::verify_root_prefix(&h, RunId::new(3), &events, &reviewer);
+    let new_review = all
+        .iter()
+        .find(|r| {
+            users(Wire::ChatCompletions, r)
+                .first()
+                .is_some_and(|u| u.starts_with("NEW_REVIEW"))
+        })
+        .unwrap_or_else(|| panic!("missing post-restart reviewer: {:?}", trace(&h)));
+    assert_quote(
+        &users(Wire::ChatCompletions, new_review)[0],
+        "NEW_REVIEW",
+        &version,
+        &body,
+    );
+    let root = all
+        .iter()
+        .filter(|r| {
+            users(Wire::ChatCompletions, r)
+                .first()
+                .is_some_and(|u| u == "RESTART_ROOT")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let latest = root.last().unwrap();
+    let saved = result(Wire::ChatCompletions, latest, "observe-after-restart");
+    assert_eq!(saved["output_ref"], version);
+    assert_eq!(saved["output_bytes"], body.len());
+    super::super::plan_cache::verify_root_prefix(&h, parent, &events, &root);
     assert_eq!(h.mock.remaining_scripts(), 0);
 }

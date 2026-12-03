@@ -97,6 +97,7 @@ mod tests {
     #[test]
     fn compaction_summaries_outside_raw_messages_are_reserved_too() {
         let restored = crate::restore::RestoredState {
+            saved_children: Default::default(),
             model_system: None,
             archive_cache_diagnostic: None,
             input_selection_transition: None,
