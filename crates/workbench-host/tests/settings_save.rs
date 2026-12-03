@@ -1384,3 +1384,6 @@ async fn a_save_does_not_write_a_drop_in_context_window_into_the_file() {
     assert_eq!(state, OperationState::Ready);
     assert!(f.file().contains("context_window = 300000"), "{}", f.file());
 }
+
+#[path = "settings_save/initial_routing.rs"]
+mod initial_routing;

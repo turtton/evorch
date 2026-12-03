@@ -63,6 +63,7 @@ impl SettingsFeature {
         let snapshot = self.snapshot.clone();
         let details = self.model_capabilities();
         let mut provider_action = None;
+        let mut initial_action = None;
         let mut save: Option<ModalSave> = None;
         let mut reload = false;
         let mut answer = None;
@@ -73,10 +74,22 @@ impl SettingsFeature {
                     save = modal.header_profile(ui, busy).or(save.take());
                 }
             }
-            ModalPart::NavFooter => reload = nav_footer(ui, snapshot.as_ref(), busy),
+            ModalPart::NavFooter => {
+                if !self.showing_initial_review() || tab != SettingsTab::Providers {
+                    reload = nav_footer(ui, snapshot.as_ref(), busy);
+                }
+            }
             ModalPart::Body { height } => match tab {
                 SettingsTab::Providers => {
-                    provider_action = self.providers_body(ui, ctx, snapshot.as_ref(), height);
+                    if self.showing_initial_review() {
+                        self.initial_review_body(ui, height, ctx.connected());
+                    } else {
+                        let top = ui.cursor().min.y;
+                        initial_action = self.initial_offer_ui(ui, !busy && ctx.connected());
+                        let remaining = (height - (ui.cursor().min.y - top)).max(0.0);
+                        provider_action =
+                            self.providers_body(ui, ctx, snapshot.as_ref(), remaining);
+                    }
                 }
                 SettingsTab::Compaction => self.compaction_body(ui, busy),
                 _ => {
@@ -86,6 +99,10 @@ impl SettingsFeature {
                 }
             },
             ModalPart::Footer => {
+                if tab == SettingsTab::Providers && self.showing_initial_review() {
+                    initial_action = self.initial_review_footer(ui, ctx, busy);
+                    return;
+                }
                 let (close, footer, provider) = self.footer(ui, busy);
                 answer = close;
                 footer_action = footer;
@@ -136,6 +153,10 @@ impl SettingsFeature {
         }
         if let Some(action) = provider_action.filter(|_| self.modal.is_some()) {
             self.apply_provider_action(ctx, action);
+            egui_ctx.request_repaint();
+        }
+        if let Some(action) = initial_action {
+            self.apply_initial_action(ctx, action);
             egui_ctx.request_repaint();
         }
         if let Some(save) = save {

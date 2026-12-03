@@ -120,6 +120,30 @@ impl From<ConfigError> for SaveError {
     }
 }
 
+fn initial_validation_error(error: ConfigError) -> SaveError {
+    match error {
+        ConfigError::InvalidField { .. } | ConfigError::UnsupportedVersion { .. } => error.into(),
+        ConfigError::Io(_) => error.into(),
+        _ => SaveError::Invalid(
+            "The configuration could not be validated. Check config.toml and config.d locally."
+                .into(),
+        ),
+    }
+}
+
+fn initial_problem(error: SaveError) -> String {
+    super::Failure::from(error).message
+}
+
+fn has_initial_additions(
+    config: &Config,
+    additions: &std::collections::BTreeMap<String, config::RouteCandidateConfig>,
+) -> bool {
+    additions.iter().all(|(role, candidate)| {
+        config.routing.routes.get(role).map(Vec::as_slice) == Some(std::slice::from_ref(candidate))
+    })
+}
+
 pub(super) struct ConfigStore {
     dir: PathBuf,
     /// The configuration the core started with: the restart-target baseline
@@ -280,6 +304,152 @@ impl ConfigStore {
     /// The configuration as the core loads it at start, read again after a write.
     pub(super) fn effective_strict(&self) -> Result<Config, SaveError> {
         Ok(Config::load_strict(&self.options())?)
+    }
+
+    pub(super) fn prepare_initial_routing(
+        &self,
+        command: workbench_protocol::namespaces::settings::PrepareInitialRouting,
+    ) -> Result<super::initial_routing::Prepared, SaveError> {
+        use super::initial_routing::{Draft, Prepared};
+        use workbench_protocol::namespaces::settings::InitialRoutingPreview;
+
+        let before = self.initial_routing_text(&command.expected_revision)?;
+        let path = self.path();
+        let options = self.options();
+        let current = Config::load_unresolved_with_file_text(&options, &path, &before)
+            .map_err(initial_validation_error)?;
+        let local = local_view(&before).map_err(initial_validation_error)?;
+        let seed = InitialRoutingPreview {
+            prepare_id: command.operation_id,
+            revision: command.expected_revision,
+            destination: path.display().to_string(),
+            provider: command.provider,
+            default_model: String::new(),
+            started_without_providers: self.startup().providers.is_empty(),
+            rows: Vec::new(),
+            problems: Vec::new(),
+        };
+        let Draft {
+            mut view,
+            additions,
+        } = Draft::new(seed, &local, &current);
+        if let Err(problem) = self.strict_check_with(&before, initial_validation_error) {
+            view.problems.push(initial_problem(problem));
+        }
+        let change = if view.can_approve() {
+            let candidate = config::LayeredSaveContext::new(&options)
+                .prepare_route_additions(&path, before, &additions)
+                .map_err(initial_validation_error)
+                .and_then(|change| {
+                    if change.text().len() > MAX_DOCUMENT_BYTES {
+                        return Err(SaveError::Invalid(
+                            "The added routes would make config.toml too large for Settings."
+                                .into(),
+                        ));
+                    }
+                    self.strict_check_with(change.text(), initial_validation_error)?;
+                    if !has_initial_additions(change.config(), &additions) {
+                        return Err(SaveError::Invalid(
+                            "config.d overrides the suggested routes.".into(),
+                        ));
+                    }
+                    Ok(change)
+                });
+            match candidate {
+                Ok(change) => Some(change),
+                Err(problem) => {
+                    view.problems.push(initial_problem(problem));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Never approve a partial display or send a potentially sensitive identifier.
+        let encoded = serde_json::to_string(&view).unwrap_or_default();
+        if encoded.len() > 16 * 1024
+            || view.validate().is_err()
+            || secret_guard::SecretRedactor::from_env()
+                .redact(&encoded)
+                .text
+                != encoded
+        {
+            return Err(SaveError::Invalid(
+                "The complete routing preview cannot be displayed safely. Edit the routes locally."
+                    .into(),
+            ));
+        }
+        self.check_revision(&view.revision)?;
+        Ok(Prepared { view, change })
+    }
+
+    pub(super) fn save_initial_routing(
+        &self,
+        prepared: super::initial_routing::Prepared,
+    ) -> Result<SettingsRevision, SaveError> {
+        use super::initial_routing::Draft;
+
+        let view = prepared.view;
+        let change = prepared
+            .change
+            .ok_or_else(|| SaveError::Invalid("This routing preview cannot be approved.".into()))?;
+        let expected = &view.revision;
+        let current = self.initial_routing_text(expected)?;
+        let options = self.options();
+        let path = self.path();
+        let changed = || {
+            SaveError::Invalid(
+                "The effective routing changed. Prepare and review a new preview.".into(),
+            )
+        };
+        let local = local_view(&current).map_err(|_| changed())?;
+        let baseline = Config::load_unresolved_with_file_text(&options, &path, &current)
+            .map_err(|_| changed())?;
+        let mut seed = view.clone();
+        seed.rows.clear();
+        seed.problems.clear();
+        let latest = Draft::new(seed.clone(), &local, &baseline);
+        if latest.view != view || self.strict_check(&current).is_err() {
+            return Err(changed());
+        }
+        let saved_local = local_view(change.text()).map_err(|_| changed())?;
+        let approved_effect = Draft::new(seed.clone(), &saved_local, change.config()).view;
+        change.commit_approved(
+            &config::LayeredSaveContext::new(&options),
+            &current,
+            |_| SaveError::Stale,
+            |_| changed(),
+            |save| {
+                let text = save.text();
+                if !has_initial_additions(save.config(), &latest.additions)
+                    || Draft::new(seed, &saved_local, save.config()).view != approved_effect
+                {
+                    return Err(changed());
+                }
+                self.guard_restart_targets(&current, text, save.config())
+                    .map_err(|error| match error {
+                        SaveError::RestartTargets => error,
+                        _ => changed(),
+                    })?;
+                self.strict_check(text).map_err(|_| changed())?;
+                self.write(text, expected)?;
+                Ok(revision_of(text.as_bytes()))
+            },
+        )
+    }
+
+    fn initial_routing_text(&self, expected: &SettingsRevision) -> Result<String, SaveError> {
+        let before = self.read()?;
+        if &revision_of(&before) != expected {
+            return Err(SaveError::Stale);
+        }
+        if before.len() > MAX_DOCUMENT_BYTES {
+            return Err(SaveError::Invalid(
+                "config.toml is too large for an initial routing preview.".into(),
+            ));
+        }
+        String::from_utf8(before)
+            .map_err(|_| SaveError::Invalid("config.toml is not valid UTF-8.".into()))
     }
 
     /// A typed save made by editing the text of the file.
@@ -551,13 +721,21 @@ impl ConfigStore {
     /// strictly, with the drop-ins and the project layer the real directory
     /// has. Composed in a scratch directory so the file itself is not touched.
     fn strict_check(&self, text: &str) -> Result<(), SaveError> {
+        self.strict_check_with(text, SaveError::from)
+    }
+
+    fn strict_check_with(
+        &self,
+        text: &str,
+        invalid: impl FnOnce(ConfigError) -> SaveError,
+    ) -> Result<(), SaveError> {
         let scratch = Scratch::new()?;
         self.mirror(&scratch, text)?;
         let options = LoadOptions {
             user_config_dir: Some(scratch.path().to_path_buf()),
             ..self.options()
         };
-        Config::load_strict(&options)?;
+        Config::load_strict(&options).map_err(invalid)?;
         Ok(())
     }
 

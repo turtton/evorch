@@ -6,6 +6,7 @@
 //! 列挙型はこのクレート内で独自に定義します (ADR 0004)。
 
 pub mod agent_categories;
+pub mod binding_change;
 mod env;
 pub mod error;
 pub mod load;

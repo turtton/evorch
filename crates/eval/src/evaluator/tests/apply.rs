@@ -129,6 +129,57 @@ async fn an_approved_change_is_saved_and_the_models_are_reloaded() {
     assert_eq!(again["changed"], false);
 }
 
+#[tokio::test]
+async fn apply_refuses_a_main_edit_during_approval() {
+    let fixture = Fixture::new();
+    let mut events = fixture.bus.subscribe();
+    let bus = Arc::clone(&fixture.bus);
+    let path = fixture.user.path().join("config.toml");
+    let edited = format!("{CONFIG}\n# concurrent edit\n");
+    let other_edit = edited.clone();
+    let approve = async move {
+        loop {
+            let event = events.recv().await.unwrap();
+            if let EventKind::Tool(ToolEvent::ApprovalRequested { call_id, .. }) = event.kind {
+                std::fs::write(path, other_edit).unwrap();
+                sandbox::approval::ApprovalRegistry::for_bus(&bus)
+                    .resolve_presented(&call_id, true, sandbox::approval::ApprovalProvenance::CLI)
+                    .unwrap();
+                break;
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(
+        fixture.call_in_run("eval_apply_config", json!({"overlay": ADOPTED})),
+        approve,
+    );
+    assert!(result.is_error);
+    assert!(
+        result
+            .content
+            .contains("changed while waiting for the approval; nothing was written")
+    );
+    assert_eq!(saved(&fixture), edited);
+    assert_eq!(fixture.host.reloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn apply_reports_reload_failure_without_undoing_the_save() {
+    let fixture = Fixture::new();
+    *fixture.host.reload_failure.lock().unwrap() = Some("fixture reload failed".into());
+    let approval = fixture.answer_approval(true);
+    let result = fixture
+        .call_in_run("eval_apply_config", json!({"overlay": ADOPTED}))
+        .await;
+    approval.await.unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    let value: Value = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(value["changed"], true);
+    assert_eq!(value["reload_error"], "fixture reload failed");
+    assert!(reload(&fixture).routing.routes.contains_key("fast"));
+    assert_eq!(fixture.host.reloads.load(Ordering::SeqCst), 1);
+}
+
 const IMAGE_PROVIDER: &str = "[providers.codex]\ntype='openai-codex'\nmodels=['chat',{id='studio',enabled=true,kind='image_generation'}]\ndefault_model='chat'\n";
 const STUDIO_WORKER: &str = "[routing.routes]\npool=[{profile='codex',model='studio'}]\n[agents.worker]\nmodels=[{route='pool'}]\n";
 

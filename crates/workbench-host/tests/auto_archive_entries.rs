@@ -72,6 +72,11 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
         ),
         (
             "bootstrap/mod.rs",
+            "open_with_test_sandbox",
+            "G10 delegated: this test/test-support entry calls open_staged with only a sandbox override. The same DB/root writer authority checks and worker shutdown apply.",
+        ),
+        (
+            "bootstrap/mod.rs",
             "open_adopted_for_core_with_identity open_for_core_with_identity",
             "G10 delegated: give the same core bootstrap a config identity for shell CPU policy. The identity does not grant DB/root writer authority or bypass worker shutdown.",
         ),

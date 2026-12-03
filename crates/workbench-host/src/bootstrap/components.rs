@@ -42,21 +42,32 @@ impl ExecutionComponents {
         config: &config::Config,
         host_tools: Vec<Arc<dyn tools::Tool>>,
         ledger: sandbox::SpawnLedger,
+        #[cfg(any(test, feature = "test-support"))] test_sandbox: Option<Arc<dyn sandbox::Sandbox>>,
     ) -> Result<Self, runtime::RuntimeError> {
         let workspace = WorkspaceSeam::production_owned(root, ledger.clone())?;
         let sandbox_error = |e: sandbox::SandboxError| runtime::RuntimeError::Sandbox {
             detail: e.to_string(),
         };
-        let boundary =
-            runtime::network::sandbox_boundary_for_startup(workspace.project_root().to_path_buf())
-                .map_err(sandbox_error)?;
-        let sandbox = Arc::new(
-            sandbox::BwrapSandbox::detect_owned(
-                sandbox::BwrapConfig::from_boundary(boundary),
-                &ledger,
+        let detect = || -> Result<Arc<dyn sandbox::Sandbox>, runtime::RuntimeError> {
+            let boundary = runtime::network::sandbox_boundary_for_startup(
+                workspace.project_root().to_path_buf(),
             )
-            .map_err(sandbox_error)?,
-        );
+            .map_err(sandbox_error)?;
+            Ok(Arc::new(
+                sandbox::BwrapSandbox::detect_owned(
+                    sandbox::BwrapConfig::from_boundary(boundary),
+                    &ledger,
+                )
+                .map_err(sandbox_error)?,
+            ))
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let sandbox = match test_sandbox {
+            Some(sandbox) => sandbox,
+            None => detect()?,
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let sandbox = detect()?;
         let executor = runtime::production_executor_with_prepared_sandbox_and_ledger(
             bus,
             workspace.project_root().to_path_buf(),

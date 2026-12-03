@@ -31,6 +31,19 @@ fn operation(state: OperationState, kind: SettingsOperationKind) -> SettingsOper
     }
 }
 
+fn saved_initial_routing_failure() -> SettingsOperationView {
+    SettingsOperationView {
+        revision: Some(revision(0x22)),
+        message: Some("The models could not be reloaded.".into()),
+        ..operation(
+            OperationState::Failed {
+                code: workbench_protocol::ErrorCode::Internal,
+            },
+            SettingsOperationKind::ResolveInitialRouting,
+        )
+    }
+}
+
 fn models() -> Vec<ModelInput> {
     vec![
         ModelInput {
@@ -310,6 +323,20 @@ pub fn samples() -> AreaSamples {
                 expected_revision: revision(0x11),
                 provider: "work".into(),
             })),
+            Command::Settings(SettingsCommand::PrepareInitialRouting(
+                PrepareInitialRouting {
+                    operation_id: op("op-prepare"),
+                    expected_revision: revision(0x11),
+                    provider: "work".into(),
+                },
+            )),
+            Command::Settings(SettingsCommand::ResolveInitialRouting(
+                ResolveInitialRouting {
+                    operation_id: op("op-resolve"),
+                    prepare_id: op("op-prepare"),
+                    approved: true,
+                },
+            )),
             Command::Settings(SettingsCommand::SaveRoute(SaveRoute {
                 operation_id: op("op-route"),
                 expected_revision: revision(0x11),
@@ -362,6 +389,9 @@ pub fn samples() -> AreaSamples {
             Query::Settings(SettingsQuery::GetProviderModels {
                 operation_id: op("op-fetch"),
             }),
+            Query::Settings(SettingsQuery::GetInitialRoutingPreview {
+                operation_id: op("op-prepare"),
+            }),
             Query::Settings(SettingsQuery::GetBindingSettings {
                 profile: Some("cheap".into()),
             }),
@@ -372,7 +402,7 @@ pub fn samples() -> AreaSamples {
                 applied_revision: Some(revision(0x11)),
             }),
             UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
-                operation: operation(OperationState::Ready, SettingsOperationKind::SaveDocument),
+                operation: saved_initial_routing_failure(),
             }),
         ],
         query_replies: vec![
@@ -395,10 +425,25 @@ pub fn samples() -> AreaSamples {
             QueryReply::Settings(SettingsReply::Settings(Box::new(snapshot()))),
             QueryReply::Settings(SettingsReply::FeatureSettings(Box::new(feature_settings()))),
             QueryReply::Settings(SettingsReply::BindingSettings(Box::new(binding_settings()))),
-            QueryReply::Settings(SettingsReply::Operation(operation(
-                OperationState::Pending,
-                SettingsOperationKind::ReloadModels,
-            ))),
+            QueryReply::Settings(SettingsReply::Operation(saved_initial_routing_failure())),
+            QueryReply::Settings(SettingsReply::InitialRoutingPreview(
+                InitialRoutingPreview {
+                    prepare_id: op("op-prepare"),
+                    revision: revision(0x11),
+                    destination: "/settings/config.toml".into(),
+                    provider: "work".into(),
+                    default_model: "model-a".into(),
+                    started_without_providers: true,
+                    rows: vec![InitialRoutingRow {
+                        role: "worker".into(),
+                        status: InitialRoutingStatus::Add,
+                        before: "Undefined".into(),
+                        after: "routing.routes.worker = [{ profile = \"work\" }]".into(),
+                        reason: "Uses the provider's default model.".into(),
+                    }],
+                    problems: vec![],
+                },
+            )),
             QueryReply::Settings(SettingsReply::ProviderModels(ProviderModelCandidates {
                 operation_id: op("op-fetch"),
                 provider: "work".into(),
@@ -421,6 +466,8 @@ pub fn samples() -> AreaSamples {
             })),
             QueryReply::Settings(SettingsReply::Operations {
                 operations: vec![
+                    operation(OperationState::Ready, SettingsOperationKind::SaveDocument),
+                    operation(OperationState::Pending, SettingsOperationKind::ReloadModels),
                     operation(
                         OperationState::Failed {
                             code: workbench_protocol::ErrorCode::InvalidRequest,

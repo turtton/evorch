@@ -3484,6 +3484,8 @@ mod account {
     }
 }
 
+mod initial_routing_review;
+
 #[test]
 fn an_unapplied_shield_save_keeps_the_running_mode_and_the_unsaved_config_document() {
     use workbench_protocol::namespaces::settings::{SandboxEscalationMode, SandboxEscalationPatch};

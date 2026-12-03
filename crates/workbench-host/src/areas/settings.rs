@@ -18,6 +18,7 @@
 mod bindings;
 pub(crate) use bindings::claude_subscription_effort_levels;
 pub mod feature_options;
+mod initial_routing;
 pub(in crate::areas) mod operations;
 pub mod provider_models;
 pub(in crate::areas) mod store;
@@ -106,6 +107,7 @@ struct State {
     reads_published: u64,
     /// What finished fetches found, kept while their operation is in the table.
     found: Vec<ProviderModelCandidates>,
+    initial_routing: Option<initial_routing::Prepared>,
 }
 
 /// How an accepted command stands.
@@ -212,6 +214,7 @@ impl SettingsArea {
                     reads_started: 0,
                     reads_published: 0,
                     found: Vec::new(),
+                    initial_routing: None,
                 }),
                 writer: Arc::default(),
                 quota_changed: tokio::sync::watch::channel(0).0,
@@ -286,6 +289,13 @@ impl SettingsArea {
                 message: None,
             };
             state.operations.insert(view.clone(), digest)?;
+            if state
+                .initial_routing
+                .as_ref()
+                .is_some_and(|preview| state.operations.get(&preview.view.prepare_id).is_none())
+            {
+                state.initial_routing = None;
+            }
             view
         };
         let task = inner.clone();
@@ -416,8 +426,16 @@ impl Inner {
         id: OperationId,
         command: SettingsCommand,
     ) -> Result<(), BootstrapError> {
-        let outcome = self.execute(command).await;
-        self.finish(&id, outcome);
+        let (outcome, written) = match command {
+            SettingsCommand::ResolveInitialRouting(resolve) => {
+                match self.resolve_initial_routing(resolve).await {
+                    Ok(done) => (Ok(done), None),
+                    Err((failure, written)) => (Err(failure), written),
+                }
+            }
+            command => (self.execute(command).await, None),
+        };
+        self.finish(&id, outcome, written);
         Ok(())
     }
 
@@ -474,6 +492,10 @@ impl Inner {
                 })
             }
             SettingsCommand::FetchProviderModels(fetch) => self.fetch_provider_models(fetch).await,
+            SettingsCommand::PrepareInitialRouting(prepare) => {
+                self.prepare_initial_routing(prepare).await
+            }
+            SettingsCommand::ResolveInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::DeleteProvider(delete) => {
                 let store = self.store.clone();
                 let guard = self.writer.clone().lock_owned().await;
@@ -567,6 +589,10 @@ impl Inner {
         let revision = Self::blocking(move || store.revision())
             .await?
             .map_err(Failure::from)?;
+        self.reload_revision(revision).await
+    }
+
+    async fn reload_revision(&self, revision: SettingsRevision) -> Result<Done, Failure> {
         let reload = self.reload.clone();
         let composed = match Self::blocking(move || reload()).await {
             Ok(Ok(())) => Ok(()),
@@ -737,7 +763,12 @@ impl Inner {
         })
     }
 
-    fn finish(&self, id: &OperationId, outcome: Result<Done, Failure>) {
+    fn finish(
+        &self,
+        id: &OperationId,
+        outcome: Result<Done, Failure>,
+        written: Option<SettingsRevision>,
+    ) {
         let view = {
             let mut state = lock(&self.state);
             state.operations.update(id, |view| match outcome {
@@ -749,6 +780,7 @@ impl Inner {
                 Err(failure) => {
                     view.operation.state = OperationState::Failed { code: failure.code };
                     view.message = Some(failure.message);
+                    view.revision = written;
                 }
             })
         };

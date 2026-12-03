@@ -28,6 +28,7 @@ models = [{ id = "gpt-test", enabled = true, input_price = 2.0, output_price = 1
 struct RecordingHost {
     notices: tokio::sync::mpsc::UnboundedSender<(String, String)>,
     reloads: AtomicUsize,
+    reload_failure: Mutex<Option<String>>,
 }
 
 impl EvaluatorHost for RecordingHost {
@@ -38,7 +39,11 @@ impl EvaluatorHost for RecordingHost {
 
     fn reload_config(&self) -> Result<(), String> {
         self.reloads.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        self.reload_failure
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -64,6 +69,7 @@ impl Fixture {
         let host = Arc::new(RecordingHost {
             notices: sender,
             reloads: AtomicUsize::new(0),
+            reload_failure: Mutex::new(None),
         });
         let (tools, _, service) = tools_with_service(EvaluatorContext {
             database: recorded.config.db_path.clone(),

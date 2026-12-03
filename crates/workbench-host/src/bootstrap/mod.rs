@@ -15,6 +15,8 @@ pub mod core_startup;
 pub mod evaluation;
 mod host_services;
 mod idle;
+#[cfg(test)]
+mod initial_routing_tests;
 pub mod lane_pr;
 pub mod learning;
 #[cfg(test)]
@@ -301,6 +303,8 @@ impl BootstrappedHost {
             None,
             Some(identity),
             false,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
         )
         .await
     }
@@ -322,6 +326,8 @@ impl BootstrappedHost {
             None,
             Some(identity),
             true,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
         )
         .await
     }
@@ -344,7 +350,17 @@ impl BootstrappedHost {
         recovery: Option<&dyn core_startup::CoreStartupHook>,
     ) -> Result<Self, BootstrapError> {
         Self::open_staged(
-            options, seams, mcp, adapters, observe, recovery, None, None, false,
+            options,
+            seams,
+            mcp,
+            adapters,
+            observe,
+            recovery,
+            None,
+            None,
+            false,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
         )
         .await
     }
@@ -363,6 +379,8 @@ impl BootstrappedHost {
             Some(claimed),
             None,
             false,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
         )
         .await
     }
@@ -382,6 +400,29 @@ impl BootstrappedHost {
             Some(claimed),
             Some(identity),
             false,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        )
+        .await
+    }
+
+    /// Boot the real model and executor, without requiring a production sandbox in the fixture.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_with_test_sandbox(
+        options: BootstrapOptions,
+        sandbox: Arc<dyn sandbox::Sandbox>,
+    ) -> Result<Self, BootstrapError> {
+        Self::open_staged(
+            options,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(sandbox),
         )
         .await
     }
@@ -397,6 +438,7 @@ impl BootstrappedHost {
         claimed: Option<planned::AdoptedBootstrap>,
         cpu_identity: Option<&str>,
         defer_cold: bool,
+        #[cfg(any(test, feature = "test-support"))] test_sandbox: Option<Arc<dyn sandbox::Sandbox>>,
     ) -> Result<Self, BootstrapError> {
         #[cfg(any(test, feature = "test-support"))]
         let manual_retention_fixture = seams.is_some();
@@ -580,6 +622,8 @@ impl BootstrappedHost {
                 &config,
                 evaluation_tools,
                 spawn_ledger.clone(),
+                #[cfg(any(test, feature = "test-support"))]
+                test_sandbox,
             )?
         };
         let workspace = if config.providers.is_empty() {

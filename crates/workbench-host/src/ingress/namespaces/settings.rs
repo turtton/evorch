@@ -121,6 +121,11 @@ impl CommandHost {
             SettingsQuery::GetProviderModels { operation_id } => {
                 SettingsReply::ProviderModels(settings.provider_models(operation_id)?)
             }
+            SettingsQuery::GetInitialRoutingPreview { operation_id } => {
+                SettingsReply::InitialRoutingPreview(
+                    settings.initial_routing_preview(operation_id)?,
+                )
+            }
             SettingsQuery::ListSettingsOperations {} => SettingsReply::Operations {
                 operations: settings.operations()?,
             },
