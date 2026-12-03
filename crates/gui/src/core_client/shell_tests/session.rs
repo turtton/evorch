@@ -143,6 +143,38 @@ fn ctrl_s_saves_the_layout_and_ctrl_shift_r_resets_it() {
     assert!(screen.harness.state().dock.find_tab(&lanes).is_some());
 }
 
+#[test]
+fn restart_is_neither_saved_nor_restored_as_a_dock_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    let restart = CoreTab::Feature(FeatureId::Restart);
+    let mut screen = restored(store.clone(), true);
+    shell::focus(&mut screen.harness.state_mut().dock, restart);
+    assert!(screen.harness.state().dock.find_tab(&restart).is_some());
+    screen.harness.state().save_state();
+
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+    assert!(!saved["layout"].to_string().contains("\"restart\""));
+
+    // A pre-modal layout can contain Restart, even as the active tab of a leaf.
+    saved["layout"] = json!({"main": {"type": "tabs", "active": 3, "tabs": [
+        {"kind": "projects"},
+        {"kind": "conversation"},
+        {"kind": "notifications"},
+        {"kind": "feature", "feature": "restart"},
+        {"kind": "plan"},
+    ]}});
+    std::fs::write(store.path(), serde_json::to_vec(&saved).unwrap()).unwrap();
+    let loaded = store.load().unwrap().layout.expect("the layout is valid");
+    let dock = crate::core_client::persistence::restore_dock(
+        Some(&loaded),
+        &mut crate::core_client::local::files::FileTabs::default(),
+    );
+    assert!(dock.find_tab(&restart).is_none());
+    assert!(dock.find_tab(&CoreTab::Plan).is_some());
+}
+
 // Given: Browser in front of the conversation's leaf, the Terminal folded
 // When: Ctrl+1 is pressed, then Ctrl+2
 // Then: the Conversation comes to the front of its leaf, then the Terminal opens in front

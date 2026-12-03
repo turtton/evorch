@@ -56,7 +56,7 @@ pub enum CoreTab {
 
 /// What a frame asks the screen to do once the dock is drawn and the shared state is free.
 pub enum Effect {
-    CleanStop,
+    CoreLifecycle,
     Send(Box<Action>),
     ModelChoice(ThreadId, workbench_protocol::commands::ModelChoice),
     /// The model picker is open over these profiles: their model lists (labels, speeds and
@@ -937,14 +937,13 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
     {
         effects.push(Effect::Settings(SettingsIntent::ConfigFile));
     }
-    if shown(FeatureId::Restart)
-        && menu_item(ui, feature_icon(FeatureId::Restart), "Restart core", None)
-    {
-        open(effects, FeatureId::Restart);
-    }
-    if state.connected && shown(FeatureId::Restart) && menu_item(ui, icons::STOP, "Stop core", None)
-    {
-        effects.push(Effect::CleanStop);
+    if menu_item(
+        ui,
+        feature_icon(FeatureId::Restart),
+        "Restart / Stop core…",
+        None,
+    ) {
+        effects.push(Effect::CoreLifecycle);
     }
     if shown(FeatureId::Maintenance)
         && menu_item(
@@ -1002,9 +1001,11 @@ fn panels_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>) 
             }
         }
         for (feature, name) in state.titles {
-            // Config file has its own entry in the menu above.
-            if matches!(feature, FeatureId::Workspace | FeatureId::Settings)
-                || state.placeholders.contains(feature)
+            // Config file and Restart / Stop have their own entries above.
+            if matches!(
+                feature,
+                FeatureId::Workspace | FeatureId::Settings | FeatureId::Restart
+            ) || state.placeholders.contains(feature)
             {
                 continue;
             }

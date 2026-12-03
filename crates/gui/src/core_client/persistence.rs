@@ -222,11 +222,13 @@ pub enum SavedTab {
 }
 
 impl SavedTab {
-    /// The workspace feature draws the Projects tab and has no tab of its own, and a
-    /// relative path would resolve against this process's working directory.
+    /// Workspace draws Projects and Restart draws in a modal. Neither has its own tab.
+    /// A relative file path would resolve against this process's working directory.
     fn is_valid(&self) -> bool {
         match self {
-            Self::Feature { feature } => *feature != FeatureId::Workspace,
+            Self::Feature { feature } => {
+                !matches!(feature, FeatureId::Workspace | FeatureId::Restart)
+            }
             Self::File { path } => path.is_absolute(),
             _ => true,
         }
@@ -243,6 +245,7 @@ impl SavedTab {
             CoreTab::Terminal => Self::Terminal,
             CoreTab::ShellJobs => Self::ShellJobs,
             CoreTab::WorkingNote => Self::WorkingNote,
+            CoreTab::Feature(FeatureId::Restart) => return None,
             CoreTab::Feature(feature) => Self::Feature { feature },
             CoreTab::File(id) => Self::File {
                 path: files.get(id)?.path.clone(),

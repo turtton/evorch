@@ -14,10 +14,10 @@ use workbench_protocol::{
             AdminId, LifecycleQuery, LifecycleReply, RestartPhase,
             restart::{
                 AdminAuditDiagnostics, InterruptBinding, NotInterruptibleReason, RestartBlocker,
-                RestartBlockerKind, RestartCause, RestartCauseTool, RestartDiagnostic,
-                RestartFailureReason, RestartManagementStatus, RestartQuery, RestartReply,
-                RestartStage, RestartStatus, RestartTarget, RestartTargets, ShellBlocker,
-                ShellBlockers,
+                RestartBlockerKind, RestartCause, RestartCauseTool, RestartCommand,
+                RestartDiagnostic, RestartFailureReason, RestartManagementStatus, RestartQuery,
+                RestartReply, RestartRequest, RestartStage, RestartStatus, RestartTarget,
+                RestartTargets, ShellBlocker, ShellBlockers, StopTerminal,
             },
         },
         mcp::{
@@ -419,11 +419,14 @@ fn lifecycle(reply: RestartReply) -> FeatureReply {
     FeatureReply::Query(Ok(QueryReply::Lifecycle(LifecycleReply::Restart(reply))))
 }
 
-fn answer_restart(shared: &mut Shared, action: Action) {
-    answer_restart_status(shared, action, false);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartView {
+    Ready,
+    Blocked,
+    Reopened,
 }
 
-fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
+fn answer_restart_status(shared: &mut Shared, action: Action, state: RestartView) {
     let Action::Feature(FeatureAction {
         feature: FeatureId::Restart,
         tag,
@@ -432,6 +435,8 @@ fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
     else {
         return;
     };
+    let blocked = state == RestartView::Blocked;
+    let reopened = state == RestartView::Reopened;
     let admin = |text: &str| AdminId::new(text).unwrap();
     let reply = match query {
         RestartQuery::Targets => RestartReply::Targets(RestartTargets {
@@ -451,27 +456,27 @@ fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
                 audit: AdminAuditDiagnostics::default(),
                 core_epoch: InstanceEpoch(7),
                 status: RestartStatus {
-                    restart_id: (!reopened).then(|| RestartId::new("r1").unwrap()),
-                    phase: if reopened {
-                        RestartPhase::Running
-                    } else {
+                    restart_id: blocked.then(|| RestartId::new("r1").unwrap()),
+                    phase: if blocked {
                         RestartPhase::WaitingSafePoint
+                    } else {
+                        RestartPhase::Running
                     },
                     revision: 4,
-                    blockers: if reopened {
-                        vec![]
-                    } else {
+                    blockers: if blocked {
                         vec![RestartBlocker {
                             run: RunId::new("run-1").unwrap(),
                             kind: RestartBlockerKind::ApprovalPending,
                         }]
+                    } else {
+                        vec![]
                     },
-                    blocker_total: u64::from(!reopened),
+                    blocker_total: u64::from(blocked),
                     blocker_omitted: 0,
                     active_producers: 1,
                     cancel_reason: None,
                 },
-                diagnostic: Some(RestartDiagnostic {
+                diagnostic: (state != RestartView::Ready).then(|| RestartDiagnostic {
                     operation_id: Some(admin("restart-operator")),
                     restart_id: RestartId::new("r1").unwrap(),
                     stage: RestartStage::SafePoints,
@@ -497,7 +502,7 @@ fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
                 refusal: None,
             }))
         }
-        RestartQuery::ShellBlockers if reopened => RestartReply::ShellBlockers(ShellBlockers {
+        RestartQuery::ShellBlockers if !blocked => RestartReply::ShellBlockers(ShellBlockers {
             blockers: vec![],
             total: Revision(0),
             omitted: Revision(0),
@@ -526,25 +531,44 @@ fn answer_restart_status(shared: &mut Shared, action: Action, reopened: bool) {
         .reply(FeatureId::Restart, tag, lifecycle(reply));
 }
 
-// Given: a core that offers safe restart, waiting for a safe point behind an approval
-//        and a running shell
-// When: the Restart tab reads it and the shell's interrupt is asked for
-// Then: the status, the approval warning, the shell row and the confirmation read in English
-#[test]
-fn the_restart_tab_waits_for_a_safe_point_in_english() {
+fn restart_screen(size: egui::Vec2, state: RestartView) -> Screen {
     let local = crate::core_client::local::LocalPanes::new(
         Arc::new(crate::diff::FixtureDiffSource::empty()),
         None,
     );
-    let mut screen = screen_from(egui::vec2(1440.0, 900.0), local, |shared| {
-        shared.capabilities.push(Capability::SafeRestart);
+    let mut screen = screen_from(size, local, |shared| {
+        if !shared.capabilities.contains(&Capability::SafeRestart) {
+            shared.capabilities.push(Capability::SafeRestart);
+        }
         shared.features.begin_session(&[], Vec::new());
     });
-    screen.open_feature(FeatureId::Restart, &mut |shared, action| {
-        if !answer_artifacts(shared, &action) {
-            answer_restart(shared, action);
+    for action in screen.settle() {
+        answer_restart_status(&mut screen.shared.lock().unwrap(), action, state);
+    }
+    screen.open_core_lifecycle();
+    assert!(serve_restart(&mut screen, state).is_empty());
+    screen
+}
+
+fn serve_restart(screen: &mut Screen, state: RestartView) -> Vec<Action> {
+    let mut commands = Vec::new();
+    screen.serve(&mut |shared, action| {
+        if super::footer::is_lifecycle_action(&action) {
+            commands.push(action);
+        } else if !answer_artifacts(shared, &action) {
+            answer_restart_status(shared, action, state);
         }
     });
+    commands
+}
+
+// The approval, shell blocker and explicit interrupt confirmation share the modal with Stop.
+#[test]
+fn the_restart_modal_waits_for_a_safe_point_in_english() {
+    use workbench_protocol::namespaces::lifecycle::LifecycleCommand;
+
+    let state = RestartView::Blocked;
+    let mut screen = restart_screen(egui::vec2(960.0, 600.0), state);
     for label in [
         "Status: Waiting for a safe point (revision 4)",
         "Shells holding up the restart:",
@@ -559,31 +583,50 @@ fn the_restart_tab_waits_for_a_safe_point_in_english() {
         .get_by_label_contains("Run run-1 is waiting for approval");
     screen.harness.get_by_label_contains("3 not listed");
     screen.harness.get_by_label("Interrupt this shell…").click();
-    screen.serve(&mut answer_restart);
+    assert!(serve_restart(&mut screen, state).is_empty());
     screen
         .harness
         .get_by_label_contains("Interrupt the shell of run run-6");
+    // Reach the confirmation below the diagnostics without moving the Stop section.
+    let stop = screen.harness.get_by_label("Confirm core stop").rect();
+    let scroll_from = screen
+        .harness
+        .get_by_label("Status: Waiting for a safe point (revision 4)")
+        .rect()
+        .center();
+    screen.harness.hover_at(scroll_from);
+    screen.harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -1_000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    screen.harness.run_steps(10);
+    assert_eq!(
+        screen.harness.get_by_label("Confirm core stop").rect(),
+        stop
+    );
     screen.harness.get_by_label("Interrupt");
     screen.harness.get_by_label("Cancel");
     assert_english(&screen);
-    screen.capture("restart");
+    screen.harness.event(egui::Event::PointerGone);
+    screen.harness.run_steps(2);
+    screen.capture("restart-blocker");
+    screen.harness.get_by_label("Interrupt").click();
+    assert!(matches!(
+        serve_restart(&mut screen, state).as_slice(),
+        [Action::Feature(FeatureAction {
+            request: FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
+                RestartCommand::Interrupt(request)
+            ))),
+            ..
+        })] if request.confirmed
+    ));
 }
 
 #[test]
-fn the_restart_tab_keeps_the_terminal_diagnostic_after_reopen() {
-    let local = crate::core_client::local::LocalPanes::new(
-        Arc::new(crate::diff::FixtureDiffSource::empty()),
-        None,
-    );
-    let mut screen = screen_from(egui::vec2(1440.0, 900.0), local, |shared| {
-        shared.capabilities.push(Capability::SafeRestart);
-        shared.features.begin_session(&[], Vec::new());
-    });
-    screen.open_feature(FeatureId::Restart, &mut |shared, action| {
-        if !answer_artifacts(shared, &action) {
-            answer_restart_status(shared, action, true);
-        }
-    });
+fn the_restart_modal_keeps_the_terminal_diagnostic_after_reopen() {
+    let mut screen = restart_screen(egui::vec2(1440.0, 900.0), RestartView::Reopened);
     screen.harness.get_by_label("Status: Running (revision 4)");
     screen
         .harness
@@ -596,6 +639,67 @@ fn the_restart_tab_keeps_the_terminal_diagnostic_after_reopen() {
             .is_none()
     );
     screen.capture("restart-reopened");
+}
+
+#[test]
+fn restart_needs_one_confirmation_in_a_narrow_window() {
+    use workbench_protocol::namespaces::lifecycle::LifecycleCommand;
+
+    let state = RestartView::Ready;
+    let mut screen = restart_screen(egui::vec2(960.0, 600.0), state);
+    screen.harness.get_by_label("Status: Running (revision 4)");
+    screen.capture("restart-ready-narrow");
+
+    screen.harness.get_by_label("Restart core…").click();
+    assert!(serve_restart(&mut screen, state).is_empty());
+    screen.harness.get_by_label("Restart now").click();
+    assert!(matches!(
+        serve_restart(&mut screen, state).as_slice(),
+        [Action::Feature(FeatureAction {
+            request: FeatureRequest::Command(Command::Lifecycle(LifecycleCommand::Restart(
+                RestartCommand::Request(RestartRequest::Planned(request))
+            ))),
+            ..
+        })] if request.confirmed && request.binding.expected_core_epoch == InstanceEpoch(7)
+    ));
+    assert!(screen.harness.query_by_label("Restart now").is_none());
+}
+
+#[test]
+fn stop_confirmation_and_result_fit_in_a_narrow_window() {
+    let state = RestartView::Blocked;
+    let mut screen = restart_screen(egui::vec2(960.0, 600.0), state);
+    screen.harness.get_by_label("Confirm core stop").click();
+    assert!(matches!(
+        serve_restart(&mut screen, state).as_slice(),
+        [Action::CleanStop {
+            observation: None,
+            ..
+        }]
+    ));
+    assert!(screen.harness.query_by_label("Confirm core stop").is_none());
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.clean_stop.observe(
+            workbench_client::StopUpdate {
+                decision: None,
+                terminal: Some(StopTerminal::Sealed {
+                    seal_id: AdminId::new("sealed").unwrap(),
+                    seal_revision: Revision(8),
+                }),
+            },
+            false,
+        );
+        shared.disconnect();
+        shared.status =
+            "Automatic core connection is paused. Use Reconnect to connect or start again.".into();
+    }
+    assert!(serve_restart(&mut screen, state).is_empty());
+    screen
+        .harness
+        .get_by_label("Connect to the core to use Restart or Stop.");
+    screen.harness.get_by_label_contains("Seal confirmed.");
+    screen.capture("stop-sealed-narrow");
 }
 
 fn revision() -> McpRevision {

@@ -28,16 +28,23 @@ fn tab_height_id() -> egui::Id {
     egui::Id::new("core-client-feature-tab-height")
 }
 
-/// Draw a feature body as the content of a dock tab: it scrolls as a whole, and its lists
-/// take up to about half of the tab.
-pub(super) fn in_tab<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let height = ui.available_height();
+/// A dock pane fills its tab. A bounded pane in a modal can shrink to leave room for
+/// other sections, but tall content still scrolls instead of displacing those sections.
+pub(super) fn in_pane<R>(
+    ui: &mut egui::Ui,
+    max_height: Option<f32>,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let height = ui
+        .available_height()
+        .min(max_height.unwrap_or(f32::INFINITY));
     let previous = ui.ctx().data(|d| d.get_temp::<TabHeight>(tab_height_id()));
     ui.ctx()
         .data_mut(|d| d.insert_temp(tab_height_id(), TabHeight(height)));
     let inner = egui::ScrollArea::vertical()
         .id_salt("core-feature-tab")
-        .auto_shrink([false, false])
+        .max_height(max_height.unwrap_or(f32::INFINITY))
+        .auto_shrink([false, max_height.is_some()])
         .show(ui, body)
         .inner;
     ui.ctx().data_mut(|d| {
@@ -165,7 +172,7 @@ mod tests {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(800.0, height))
             .build_ui(|ui| {
-                in_tab(ui, |ui| {
+                in_pane(ui, None, |ui| {
                     main_list(ui, "rows", |ui| {
                         bottom.set(ui.clip_rect().max.y);
                         for n in 0..500 {

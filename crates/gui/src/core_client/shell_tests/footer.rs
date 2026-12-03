@@ -8,6 +8,7 @@ use crate::panes::system_footer::{
 };
 use crate::panes::theme_widgets::NO_SETTINGS_PATH;
 use crate::theme::style::{ThemePreset, style_for};
+use egui_kittest::kittest::NodeT;
 use std::time::Duration;
 use workbench_protocol::{
     ids::OperationId,
@@ -427,7 +428,7 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "MCP servers",
         "Appearance",
         "Config file",
-        "Restart core",
+        "Restart / Stop core…",
         "Usage",
         "Evaluations",
         "Panels",
@@ -449,10 +450,104 @@ fn the_settings_menu_has_three_groups_of_named_entries() {
         "Settings",
         "Theme",
         "Authentication",
+        "Restart core",
+        "Stop core",
     ] {
         assert!(screen.harness.query_by_label(gone).is_none(), "{gone}");
     }
     screen.capture("menu");
+}
+
+impl Screen {
+    pub(super) fn open_core_lifecycle(&mut self) {
+        self.harness.get_by_label("⚙").click();
+        self.harness.run_steps(2);
+        self.harness.get_by_label("Restart / Stop core…").click();
+        self.harness.run_steps(3);
+    }
+
+    pub(super) fn dock_fronts(&self) -> Vec<CoreTab> {
+        self.harness
+            .state()
+            .dock
+            .iter_leaves()
+            .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).copied())
+            .collect()
+    }
+}
+
+pub(super) fn is_lifecycle_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::CleanStop { .. }
+            | Action::Feature(FeatureAction {
+                request: FeatureRequest::Command(workbench_protocol::commands::Command::Lifecycle(
+                    _
+                )),
+                ..
+            })
+    )
+}
+
+#[test]
+fn core_lifecycle_is_modal_and_not_a_dock_tab() {
+    let mut screen = screen(egui::vec2(960.0, 600.0));
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .capabilities
+        .retain(|cap| *cap != Capability::SafeRestart);
+    screen.settle();
+    let fronts = screen.dock_fronts();
+
+    screen.harness.get_by_label("⚙").click();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Panels").click();
+    screen.harness.run_steps(2);
+    assert!(screen.harness.query_by_label("Restart").is_none());
+    screen.harness.key_press(egui::Key::Escape);
+    screen.harness.run_steps(2);
+    screen.harness.key_press(egui::Key::Escape);
+    screen.harness.run_steps(2);
+
+    screen.open_core_lifecycle();
+    screen
+        .harness
+        .get_by_label("The connected core does not offer safe restart or clean stop.");
+    let stop = screen.harness.get_by_label("Confirm core stop");
+    assert!(stop.accesskit_node().is_disabled());
+    assert_eq!(screen.dock_fronts(), fronts);
+
+    // Let the backdrop receive a real pointer click at the gear's position.
+    let pos = screen.harness.get_by_label("⚙").rect().center();
+    screen.harness.hover_at(pos);
+    for pressed in [true, false] {
+        screen.harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    screen.harness.run_steps(3);
+    assert!(screen.harness.query_by_label("Core").is_none());
+    assert!(screen.harness.query_by_label("CONFIGURE").is_none());
+    assert!(screen.harness.query_by_label("Confirm core stop").is_none());
+
+    screen.open_core_lifecycle();
+    screen.harness.key_press(egui::Key::Escape);
+    assert!(!screen.settle().iter().any(is_lifecycle_action));
+    assert!(screen.harness.query_by_label("Confirm core stop").is_none());
+    assert_eq!(screen.dock_fronts(), fronts);
+    assert!(
+        screen
+            .harness
+            .state()
+            .dock
+            .find_tab(&CoreTab::Feature(FeatureId::Restart))
+            .is_none()
+    );
 }
 
 // Given: a connected window whose Config file tab is not open

@@ -12,9 +12,13 @@
 mod fake_core;
 
 use core_launcher::{CoreBinary, Launcher};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use fake_core::*;
 use gui::core_client::{
-    Shared,
+    CoreClientScreen, Shared,
     connection::{Action, serve},
     features::{FeatureView, Selection},
 };
@@ -27,7 +31,10 @@ use workbench_client::ClientConfig;
 use workbench_protocol::{
     handshake::{BuildInfo, Capability, LocalSurface},
     ids::{ClientId, RestartId},
-    namespaces::lifecycle::RestartPhase,
+    namespaces::lifecycle::{
+        RestartPhase,
+        restart::{RestartCommand, RestartRequest},
+    },
     wire::InstanceEpoch,
 };
 
@@ -200,6 +207,115 @@ impl Gui {
             .then(|| shared.cache.cursor().map(|c| c.core_epoch.get()))
             .flatten()
     }
+}
+
+fn lifecycle_screen(gui: &Gui) -> Harness<'static, CoreClientScreen> {
+    let screen = CoreClientScreen::new(gui.shared.clone(), gui.actions.clone(), None, None);
+    let mut window = Harness::builder()
+        .with_size(egui::vec2(960.0, 600.0))
+        .build_ui_state(|ui, screen: &mut CoreClientScreen| screen.ui(ui), screen);
+    gui::theme::style::install_preset(&window.ctx, gui::theme::style::ThemePreset::Graphite);
+    window.run_steps(3);
+    window.get_by_label("⚙").click();
+    window.run_steps(3);
+    window.get_by_label("Restart / Stop core…").click();
+    window.run_steps(3);
+    window
+}
+
+async fn until_lifecycle_view(gui: &Gui, window: &mut Harness<'_, CoreClientScreen>, text: &str) {
+    let changed = gui.shared.lock().unwrap().changed.clone();
+    loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        window.run_steps(3);
+        if window.query_by_label_contains(text).is_some() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[tokio::test]
+async fn a_lost_stop_result_reopens_the_dismissed_lifecycle_modal() {
+    let world = world();
+    let core = world.core(7);
+    let gui = Gui::start(world.launcher());
+    gui.until(|s| Gui::epoch(s) == Some(7)).await;
+    let mut window = lifecycle_screen(&gui);
+    assert!(core.restart_commands().is_empty());
+
+    window.get_by_label("Confirm core stop").click();
+    window.run_steps(3);
+    window.get_by_label("Close").click();
+    window.run_steps(3);
+    assert!(window.query_by_label("Restart / Stop core").is_none());
+    core.wait_for(|s| !s.operations.is_empty()).await;
+    assert!(matches!(
+        core.restart_commands().as_slice(),
+        [RestartCommand::Request(RestartRequest::CleanStop(request))]
+            if request.confirmed && request.expected_core_epoch == InstanceEpoch(7)
+    ));
+    core.stop_by_ref();
+    gui.until(|s| !s.connected && s.status.contains("connection is paused"))
+        .await;
+    window.run_steps(3);
+    window.get_by_label("Restart / Stop core");
+    window.get_by_label("Connect to the core to use Restart or Stop.");
+    window.get_by_label(
+        "Clean-stop result unconfirmed. No request was resent and no core was started.",
+    );
+    assert_eq!(core.restart_commands().len(), 1);
+    assert!(!world.marker.exists());
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_lifecycle_modal_survives_a_planned_reconnect_but_the_stop_refusal_does_not() {
+    use workbench_protocol::{ErrorCode, RetryAdvice, WorkbenchError};
+
+    let world = world();
+    let predecessor = world.core(7);
+    predecessor.state().on_request = OnRequest::Reject(WorkbenchError::new(
+        ErrorCode::UnsupportedCapability,
+        "injected stop refusal",
+        RetryAdvice::Never,
+    ));
+    let gui = Gui::start(world.launcher());
+    gui.until(|s| Gui::epoch(s) == Some(7)).await;
+    let mut window = lifecycle_screen(&gui);
+    window.get_by_label("Confirm core stop").click();
+    until_lifecycle_view(&gui, &mut window, "Clean stop refused:").await;
+    assert_eq!(predecessor.restart_commands().len(), 1);
+    announce_restart(&gui, &predecessor).await;
+    predecessor.stop();
+    gui.until(|s| s.status.contains("Restarting")).await;
+    window.run_steps(3);
+    window.get_by_label("Restart / Stop core");
+
+    let successor = world.core(8);
+    gui.until(|s| Gui::epoch(s) == Some(8)).await;
+    window.run_steps(3);
+    window.get_by_label("Restart / Stop core");
+    assert!(
+        window
+            .query_by_label_contains("Clean stop refused:")
+            .is_none()
+    );
+    assert!(
+        !window
+            .get_by_label("Confirm core stop")
+            .accesskit_node()
+            .is_disabled()
+    );
+    until_lifecycle_view(&gui, &mut window, "Status: Running").await;
+    assert!(successor.restart_commands().is_empty());
+    assert!(!world.marker.exists());
+    gui.actions.send(Action::Shutdown).await.unwrap();
+    gui.actor.await.unwrap();
+    successor.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

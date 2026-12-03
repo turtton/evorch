@@ -1444,6 +1444,19 @@ impl CoreClientScreen {
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
             pass.render_overlays(ui.ctx());
+            if !minimized {
+                let available = pass.is_available(features::FeatureId::Restart);
+                s.clean_stop.show_modal(
+                    ui.ctx(),
+                    s.connected,
+                    available,
+                    s.projection,
+                    &self.actions,
+                    |ui, max_height| {
+                        pass.render_modal_section(features::FeatureId::Restart, ui, max_height)
+                    },
+                );
+            }
             pass.finish(ui)
         };
         self.conversation.end_frame();
@@ -1482,6 +1495,7 @@ impl CoreClientScreen {
                     | shell::Effect::PullRequest(_)
                     | shell::Effect::PullRequestChip(_)
                     | shell::Effect::OpenArtifact(_)
+                    | shell::Effect::CoreLifecycle
                     | shell::Effect::Settings(_)
             )
         }) {
@@ -1516,11 +1530,6 @@ impl CoreClientScreen {
                 effect,
             );
         }
-        let connected = shared.connected;
-        let projection = shared.projection;
-        shared
-            .clean_stop
-            .show(ui.ctx(), connected, projection, &self.actions);
         let shared_state: &mut Shared = &mut shared;
         shared_state.branching.settle(&shared_state.cache);
         if let Some(created) = shared.branching.take_created() {
@@ -1817,7 +1826,10 @@ fn apply_effect(
             shell::Effect::Status(status) => shared.status = status,
             // The screen opens its own theme picker; nothing shared changes.
             shell::Effect::ThemeSettings => {}
-            shell::Effect::CleanStop => shared.clean_stop.open(),
+            shell::Effect::CoreLifecycle
+            | shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {
+                shared.clean_stop.open();
+            }
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
             shell::Effect::Settings(features::settings::SettingsIntent::ModelSettings(tab)) => {
                 if let Some(settings) = shared.features.settings_mut() {
@@ -1837,9 +1849,6 @@ fn apply_effect(
                 {
                     settings.queue_escalation(patch);
                 }
-            }
-            shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {
-                shell::focus(dock, shell::CoreTab::Feature(features::FeatureId::Restart));
             }
             shell::Effect::Settings(features::settings::SettingsIntent::ConfigFile) => {
                 shell::focus(dock, shell::CoreTab::Feature(features::FeatureId::Settings));

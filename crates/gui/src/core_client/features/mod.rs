@@ -1500,6 +1500,24 @@ impl<'a> DockPass<'a> {
     /// Draw the body of `feature` in its tab. Returns `false` when nothing was drawn: the
     /// feature is unavailable, the window is minimized, or it was already drawn this pass.
     pub fn render_tab(&mut self, feature: FeatureId, ui: &mut egui::Ui) -> bool {
+        self.render_pane(feature, ui, None)
+    }
+
+    pub fn render_modal_section(
+        &mut self,
+        feature: FeatureId,
+        ui: &mut egui::Ui,
+        max_height: f32,
+    ) -> bool {
+        self.render_pane(feature, ui, Some(max_height))
+    }
+
+    fn render_pane(
+        &mut self,
+        feature: FeatureId,
+        ui: &mut egui::Ui,
+        max_height: Option<f32>,
+    ) -> bool {
         if !self.minimized && !self.fronted.contains(&feature) {
             self.fronted.push(feature);
         }
@@ -1529,7 +1547,7 @@ impl<'a> DockPass<'a> {
             data: self.data,
         };
         maintain_feature(entry.as_mut(), &mut ctx, self.selection_changed, visibility);
-        layout::in_tab(ui, |ui| {
+        layout::in_pane(ui, max_height, |ui| {
             if let Some(execution) = entry.as_execution_mut() {
                 let diagnostics = read_metrics
                     .then(|| {

@@ -209,6 +209,7 @@ fn the_features_modal_shows_four_cards_and_the_restart_band() {
         tracking: Cell::new(true),
         reads: Cell::new(0),
     };
+    let fronts = screen.dock_fronts();
     screen.open_features_from_menu(&core);
     let harness = &screen.harness;
     for title in [
@@ -235,6 +236,25 @@ fn the_features_modal_shows_four_cards_and_the_restart_band() {
     assert!(!screen.enabled("Save"), "nothing to save yet");
     screen.capture("features");
     assert!(screen.serve_features(&core).is_empty());
+
+    screen.harness.get_by_label("Restart core").click();
+    screen.harness.run_steps(3);
+    assert!(
+        !std::iter::from_fn(|| screen.actions.try_recv().ok())
+            .any(|action| super::footer::is_lifecycle_action(&action))
+    );
+    assert!(screen.harness.query_by_label("Agent browser").is_none());
+    screen.harness.get_by_label("Restart / Stop core");
+    screen.harness.get_by_label("Confirm core stop");
+    assert_eq!(screen.dock_fronts(), fronts);
+    assert!(
+        screen
+            .harness
+            .state()
+            .dock
+            .find_tab(&CoreTab::Feature(FeatureId::Restart))
+            .is_none()
+    );
 }
 
 // Given: the Features modal on a view with PR view off
