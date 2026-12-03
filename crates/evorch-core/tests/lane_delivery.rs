@@ -477,12 +477,45 @@ impl EpochLog {
             lines.join("\n")
         }
     }
+
+    fn reason_for(&self, previous_epoch: u64, epoch: u64) -> Option<String> {
+        let captured = self.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&captured);
+        let previous_epoch = format!("previous_epoch={previous_epoch}");
+        let epoch = format!("epoch={epoch}");
+        text.lines().find_map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if !fields.contains(&"event=\"epoch_changed\"")
+                || !fields.contains(&previous_epoch.as_str())
+                || !fields.contains(&epoch.as_str())
+            {
+                return None;
+            }
+            fields.iter().find_map(|field| {
+                field
+                    .strip_prefix("reason=\"")
+                    .and_then(|reason| reason.strip_suffix('"'))
+                    .map(str::to_owned)
+            })
+        })
+    }
 }
 
 /// What a client that subscribed before an action is told about afterwards.
 struct Client {
     subscription: workbench_host::subscriptions::Subscription,
     epoch_log: Option<EpochLog>,
+}
+
+enum WaitResult<T> {
+    Event(T),
+    Resync {
+        reason: workbench_protocol::events::ResyncReason,
+        start_cursor: workbench_protocol::events::EventCursor,
+        resync_cursor: workbench_protocol::events::EventCursor,
+        epoch_diagnostics: String,
+        logged_reason: Option<String>,
+    },
 }
 
 impl Client {
@@ -493,11 +526,11 @@ impl Client {
 
     /// Waits for the next event `wanted` accepts. The core announces what changed after it is
     /// stored, so a read made once this returns already sees the change.
-    async fn until<T>(
+    async fn until_or_resync<T>(
         &mut self,
         waiting_for: &str,
         wanted: impl Fn(&workbench_protocol::events::UiEvent) -> Option<T>,
-    ) -> T {
+    ) -> WaitResult<T> {
         let subscription_id = self.subscription.started.subscription_id.clone();
         let start_cursor = self.subscription.started.high_water;
         let mut last_cursor = start_cursor;
@@ -524,16 +557,40 @@ impl Client {
                     .as_ref()
                     .map(|log| log.changes_from(start_cursor.core_epoch.get()))
                     .unwrap_or_else(|| "not captured".into());
-                panic!(
-                    "subscription {subscription_id:?} required resync while waiting for \
-                     {waiting_for}: {reason:?}; start cursor {start_cursor:?}, \
-                     resync cursor {last_cursor:?}; \
-                     epoch_changed diagnostics: {epoch_diagnostics}"
-                );
+                let logged_reason = self.epoch_log.as_ref().and_then(|log| {
+                    log.reason_for(start_cursor.core_epoch.get(), last_cursor.core_epoch.get())
+                });
+                return WaitResult::Resync {
+                    reason: *reason,
+                    start_cursor,
+                    resync_cursor: last_cursor,
+                    epoch_diagnostics: format!(
+                        "subscription {subscription_id:?} required resync while waiting for \
+                         {waiting_for}: {reason:?}; start cursor {start_cursor:?}, \
+                         resync cursor {last_cursor:?}; epoch_changed diagnostics: \
+                         {epoch_diagnostics}"
+                    ),
+                    logged_reason,
+                };
             }
             if let Some(found) = wanted(&envelope.event) {
-                return found;
+                return WaitResult::Event(found);
             }
+        }
+    }
+
+    /// Waits for the next event `wanted` accepts. The core announces what changed after it is
+    /// stored, so a read made once this returns already sees the change.
+    async fn until<T>(
+        &mut self,
+        waiting_for: &str,
+        wanted: impl Fn(&workbench_protocol::events::UiEvent) -> Option<T>,
+    ) -> T {
+        match self.until_or_resync(waiting_for, wanted).await {
+            WaitResult::Event(found) => found,
+            WaitResult::Resync {
+                epoch_diagnostics, ..
+            } => panic!("{epoch_diagnostics}"),
         }
     }
 
@@ -600,6 +657,55 @@ impl Core {
             ReplyPayload::Query(reply) => reply,
             other => panic!("{other:?}"),
         }
+    }
+
+    fn read_subscription_cut(
+        &self,
+        started: &workbench_protocol::events::SubscriptionStarted,
+    ) -> Vec<workbench_protocol::events::SnapshotItem> {
+        let snapshot_id = started
+            .snapshot_id
+            .as_ref()
+            .expect("a fresh subscription must start with a snapshot");
+        let mut page = started
+            .initial_page
+            .clone()
+            .expect("a snapshot subscription must include its initial page");
+        let mut items = std::mem::take(&mut page.items);
+        let mut visited = HashSet::new();
+        while let Some(cursor) = page.next_cursor.take() {
+            assert!(
+                visited.insert(cursor.to_string()),
+                "snapshot page cursor repeated"
+            );
+            let QueryReply::Projection(
+                workbench_protocol::namespaces::projection::ProjectionReply::Snapshot(next),
+            ) = self.query(
+                "lane-resync-snapshot",
+                Query::Projection(
+                    workbench_protocol::namespaces::projection::ProjectionQuery::ReadSnapshot(
+                        workbench_protocol::queries::ReadSnapshot {
+                            snapshot_id: snapshot_id.clone(),
+                            page: workbench_protocol::queries::PageRequest {
+                                cursor: Some(cursor),
+                                limit: workbench_protocol::limits::MAX_PAGE_SIZE,
+                            },
+                        },
+                    ),
+                ),
+            )
+            else {
+                panic!("expected the next page of the resync snapshot");
+            };
+            assert_eq!(&next.snapshot_id, snapshot_id, "snapshot id changed");
+            assert_eq!(
+                next.high_water, started.high_water,
+                "snapshot cut changed while reading its pages"
+            );
+            page = next.page;
+            items.extend(page.items.iter().cloned());
+        }
+        items
     }
 
     fn lane_detail(&self, lane_id: &str) -> workbench_protocol::namespaces::lanes::LaneDetail {
@@ -869,20 +975,98 @@ impl Core {
 
 impl Client {
     /// Waits for the lane to be announced with its close standing (`true`) or gone (`false`).
-    async fn lane_close(&mut self, stage: &str, lane_id: &str, standing: bool) {
+    async fn lane_close(
+        &mut self,
+        core: &Core,
+        thread: &str,
+        stage: &str,
+        lane_id: &str,
+        standing: bool,
+    ) -> LaneCloseObservation {
         use workbench_protocol::events::UiEvent;
         use workbench_protocol::namespaces::LanesEvent;
 
         let waiting_for = format!("{stage}: lane {lane_id:?} close standing={standing}");
-        self.until(&waiting_for, |event| match event {
-            UiEvent::Lanes(LanesEvent::LaneChanged { lane, .. })
-                if lane.lane_id.as_str() == lane_id && lane.current_close.is_some() == standing =>
-            {
-                Some(())
+        match self
+            .until_or_resync(&waiting_for, |event| match event {
+                UiEvent::Lanes(LanesEvent::LaneChanged { lane, .. })
+                    if lane.lane_id.as_str() == lane_id
+                        && lane.current_close.is_some() == standing =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+            .await
+        {
+            WaitResult::Event(()) => LaneCloseObservation::Event,
+            WaitResult::Resync {
+                reason: workbench_protocol::events::ResyncReason::EpochChanged,
+                start_cursor,
+                resync_cursor,
+                epoch_diagnostics,
+                logged_reason: Some(logged_reason),
+            } if logged_reason == "BodiesRewritten" => {
+                let log = self
+                    .epoch_log
+                    .clone()
+                    .expect("this lane client captures epoch invalidation diagnostics");
+                let resumed = core.client_of(thread).with_epoch_log(log);
+                let started = resumed.subscription.started.clone();
+                let cut = core.read_subscription_cut(&started);
+                let thread_in_cut = cut.iter().any(|item| {
+                    matches!(
+                        item,
+                        workbench_protocol::events::SnapshotItem::Thread(summary)
+                            if summary.id.as_str() == thread && summary.lane
+                    )
+                });
+                // Lane summaries are a separate read model from the generic subscription
+                // snapshot; read the lane's current state after installing that new cut.
+                let actual_standing = core.lane_detail(lane_id).summary.current_close.is_some();
+                assert!(
+                    thread_in_cut && actual_standing == standing,
+                    "{waiting_for} was not present after client resync: \
+                     start cursor {start_cursor:?}, resync cursor {resync_cursor:?}, \
+                     snapshot cut {:?}, lane thread in cut={thread_in_cut}, \
+                     actual close standing={actual_standing}; {epoch_diagnostics}",
+                    started.high_water
+                );
+                self.subscription = resumed.subscription;
+                LaneCloseObservation::ResyncSnapshot {
+                    high_water: started.high_water,
+                }
             }
-            _ => None,
-        })
-        .await;
+            WaitResult::Resync {
+                reason,
+                start_cursor,
+                resync_cursor,
+                epoch_diagnostics,
+                logged_reason,
+            } => panic!(
+                "{waiting_for} got unsupported resync {reason:?} with logged reason \
+                 {logged_reason:?}; start cursor {start_cursor:?}, resync cursor \
+                 {resync_cursor:?}; {epoch_diagnostics}"
+            ),
+        }
+    }
+}
+
+enum LaneCloseObservation {
+    Event,
+    ResyncSnapshot {
+        high_water: workbench_protocol::events::EventCursor,
+    },
+}
+
+impl LaneCloseObservation {
+    fn description(&self) -> String {
+        match self {
+            Self::Event => "LaneChanged event".into(),
+            Self::ResyncSnapshot { high_water } => {
+                format!("resync snapshot at {high_water:?}")
+            }
+        }
     }
 }
 
@@ -899,15 +1083,25 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
         .unwrap();
     core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
         .await;
-    // A thread scope limits unrelated queue pressure, but EpochChanged is global;
-    // capture the epoch_changed log so a resync failure identifies its invalidator.
+    // Match the UI client's snapshot resync only for diagnosed BodiesRewritten epochs;
+    // other resyncs remain failures so queue pressure cannot mask a regression.
     let mut client = core.client_of(&lane.thread_id).with_epoch_log(epoch_log);
 
     // A message through the conversation command.
     core.close_by_hand(&lane.lane_id, "close-1");
-    client
-        .lane_close("after first manual close", &lane.lane_id, true)
+    let observed = client
+        .lane_close(
+            &core,
+            lane.thread_id.as_str(),
+            "after first manual close",
+            &lane.lane_id,
+            true,
+        )
         .await;
+    eprintln!(
+        "first manual close confirmed through {}",
+        observed.description()
+    );
     let ReplyPayload::Command(_) = core.request(
         "reopen",
         RequestBody::Command(Command::Conversation(ConversationCommand::SendChat(
@@ -926,9 +1120,19 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
     ) else {
         panic!("expected a command reply");
     };
-    client
-        .lane_close("after conversation command", &lane.lane_id, false)
+    let observed = client
+        .lane_close(
+            &core,
+            lane.thread_id.as_str(),
+            "after conversation command",
+            &lane.lane_id,
+            false,
+        )
         .await;
+    eprintln!(
+        "conversation command close removal confirmed through {}",
+        observed.description()
+    );
     assert!(
         core.lane_detail(&lane.lane_id)
             .summary
@@ -938,15 +1142,35 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
 
     // A message sent to the live root run itself is the same input.
     core.close_by_hand(&lane.lane_id, "close-2");
-    client
-        .lane_close("after second manual close", &lane.lane_id, true)
+    let observed = client
+        .lane_close(
+            &core,
+            lane.thread_id.as_str(),
+            "after second manual close",
+            &lane.lane_id,
+            true,
+        )
         .await;
+    eprintln!(
+        "second manual close confirmed through {}",
+        observed.description()
+    );
     core.boot
         .runtime
         .send_message(lane.root_run_id, "and once more".into())
         .unwrap();
-    client
-        .lane_close("after direct runtime input", &lane.lane_id, false)
+    let observed = client
+        .lane_close(
+            &core,
+            lane.thread_id.as_str(),
+            "after direct runtime input",
+            &lane.lane_id,
+            false,
+        )
         .await;
+    eprintln!(
+        "direct runtime input close removal confirmed through {}",
+        observed.description()
+    );
     core.boot.shutdown().await.unwrap();
 }
