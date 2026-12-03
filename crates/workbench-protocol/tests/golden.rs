@@ -187,6 +187,12 @@ fn area_samples_golden() {
                 assert!(actual.insert(name, wire).is_none());
             }
         }
+        if area.name == "improvement" {
+            actual.insert(
+                "query_reply/improvement/submission_resolution".into(),
+                areas::improvement::resolution_golden(),
+            );
+        }
         let actual = Value::Object(actual);
         let path = golden_path(&format!("areas/{}", area.name));
         if std::env::var_os("WORKBENCH_UPDATE_GOLDEN").is_some() {

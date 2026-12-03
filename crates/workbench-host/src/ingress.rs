@@ -695,6 +695,7 @@ impl CommandHost {
             Command::Improvement(
                 workbench_protocol::namespaces::improvement::ImprovementCommand::ReportImprovement(_)
                     | workbench_protocol::namespaces::improvement::ImprovementCommand::ConfirmIssueSubmission(_)
+                    | workbench_protocol::namespaces::improvement::ImprovementCommand::ResolveIssueSubmission(_)
             )
         );
         let subject = match &command {

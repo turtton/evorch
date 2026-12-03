@@ -48,6 +48,22 @@
     },
     "type": "improvement"
   },
+  "command/improvement/resolve_issue_submission": {
+    "payload": {
+      "payload": {
+        "decision": {
+          "issue_url": "https://github.com/owner/repo/issues/123",
+          "type": "created"
+        },
+        "draft_ref": "report-1",
+        "expected_attempt_id": "attempt-1",
+        "operation_id": "resolve-1",
+        "project": "project-1"
+      },
+      "type": "resolve_issue_submission"
+    },
+    "type": "improvement"
+  },
   "command/improvement/triage_improvement": {
     "payload": {
       "payload": {
@@ -267,6 +283,23 @@
             "title": "[evorch] A report"
           },
           "status": "awaiting_confirmation"
+        }
+      },
+      "type": "submission"
+    },
+    "type": "improvement"
+  },
+  "query_reply/improvement/submission_resolution": {
+    "payload": {
+      "payload": {
+        "draft_ref": "report-2",
+        "resolution": {
+          "attempt_id": "attempt-1",
+          "repository": "github.com/owner/repo"
+        },
+        "state": {
+          "message": "Confirm the outcome on GitHub",
+          "status": "needs_attention"
         }
       },
       "type": "submission"

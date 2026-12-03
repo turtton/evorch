@@ -60,6 +60,10 @@ pub fn samples() -> AreaSamples {
                 json!({"operation_id": "confirm-1", "project": "project-1", "draft_ref": "report-1", "expected_digest": "b".repeat(64)}),
             ),
             command(
+                "resolve_issue_submission",
+                json!({"operation_id": "resolve-1", "project": "project-1", "draft_ref": "report-1", "expected_attempt_id": "attempt-1", "decision": {"type": "created", "issue_url": "https://github.com/owner/repo/issues/123"}}),
+            ),
+            command(
                 "mark_improvement_reviewed",
                 json!({"operation_id": "op-3", "project": "project-1",
                        "candidate": "cand-1", "expected_revision": "4"}),
@@ -135,4 +139,14 @@ pub fn samples() -> AreaSamples {
             ),
         ],
     }
+}
+
+pub fn resolution_golden() -> Value {
+    let wire = reply(
+        "submission",
+        json!({"draft_ref": "report-2", "state": {"status": "needs_attention", "message": "Confirm the outcome on GitHub"}, "resolution": {"attempt_id": "attempt-1", "repository": "github.com/owner/repo"}}),
+    );
+    let bytes = serde_json::to_value(&wire).expect("resolved target sample");
+    assert_eq!(de::<QueryReply>(bytes.clone()), wire);
+    bytes
 }

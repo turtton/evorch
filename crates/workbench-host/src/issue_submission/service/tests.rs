@@ -102,7 +102,12 @@ fn actor() -> (VerifiedLocal, test_support::Lease) {
 
 impl World {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let world = Self::open(tempfile::tempdir().unwrap(), "epoch-test");
+        world.config(None, None);
+        world
+    }
+
+    fn open(dir: tempfile::TempDir, epoch: &str) -> Self {
         let cfg = storage::StorageConfig {
             db_path: dir.path().join("test.sqlite"),
             ..Default::default()
@@ -123,7 +128,7 @@ impl World {
                 after: None,
             })
             .unwrap();
-        let world = Self {
+        Self {
             service: IssueSubmission(Arc::new(Shared {
                 config_dir: dir.path().into(),
                 collector_enabled: true,
@@ -132,7 +137,7 @@ impl World {
                 slug: Arc::new(|path| path.file_name().unwrap().to_string_lossy().into_owned()),
                 redactor: SecretRedactor::with_known_values([KNOWN.into()]),
                 version: "0.1.0 (linux/x86_64)".into(),
-                epoch: "epoch-test".into(),
+                epoch: epoch.into(),
                 runner: fake.clone(),
                 tasks: AreaTasks::new(handle),
                 projection: projection.source("improvement").unwrap(),
@@ -145,9 +150,7 @@ impl World {
             _projection: projection,
             events,
             dir,
-        };
-        world.config(None, None);
-        world
+        }
     }
 
     fn config(&self, mode: Option<&str>, repository: Option<&str>) {
@@ -239,6 +242,56 @@ impl World {
             actor,
             self.permit(),
         )
+    }
+
+    fn restart(self) -> Self {
+        let Self {
+            dir,
+            _storage,
+            service,
+            ..
+        } = self;
+        drop(service);
+        _storage.close();
+        Self::open(dir, "new-epoch")
+    }
+
+    fn ledger_connection(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.service.0.database).unwrap()
+    }
+
+    fn get(
+        &self,
+        project: &str,
+        reference: &str,
+        actor: Option<VerifiedLocal>,
+    ) -> Result<SubmissionView, WorkbenchError> {
+        self.service.status(
+            &GetIssueSubmission {
+                project: pid(project),
+                draft_ref: id(reference),
+            },
+            actor,
+        )
+    }
+
+    fn resolve(
+        &self,
+        resolve: ResolveIssueSubmission,
+        actor: Option<VerifiedLocal>,
+    ) -> Result<SubmissionView, WorkbenchError> {
+        self.service.resolve(resolve, actor, self.permit())
+    }
+
+    async fn resolution_event(&mut self, reference: &str) {
+        loop {
+            if let UiEvent::Improvement(ImprovementEvent::IssueSubmissionChanged { draft_ref }) =
+                self.events.recv().await.unwrap().event
+                && draft_ref.as_str() == reference
+            {
+                return;
+            }
+        }
     }
 
     async fn event(&mut self, reference: &str) {
@@ -693,5 +746,535 @@ async fn issue_submission_failed_receipt_persistence_is_unknown() {
         .unwrap();
     w.event("again").await;
     assert_eq!(w.status("a", "again", Some(actor)).unwrap(), unknown());
+    assert_eq!(w.fake.seen.lock().unwrap().len(), 2);
+}
+
+fn resolution(
+    project: &str,
+    reference: &str,
+    operation: &str,
+    attempt: &str,
+    decision: ResolutionDecision,
+) -> ResolveIssueSubmission {
+    ResolveIssueSubmission {
+        operation_id: id(operation),
+        project: pid(project),
+        draft_ref: id(reference),
+        expected_attempt_id: id(attempt),
+        decision,
+    }
+}
+
+fn fences(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare("SELECT json_array(producer, problem_key, draft_ref, attempt_id, core_epoch, status, repository, issue_number, issue_url, failure) FROM issue_submissions ORDER BY producer, problem_key").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn audit_count(conn: &rusqlite::Connection) -> usize {
+    conn.query_row(
+        "SELECT count(*) FROM issue_submission_resolutions",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+async fn preview(
+    w: &mut World,
+    project: &str,
+    candidate: &str,
+    reference: &str,
+    actor: &VerifiedLocal,
+) -> IssuePreview {
+    w.report(project, candidate, reference, Some(actor.clone()))
+        .unwrap();
+    w.event(reference).await;
+    let SubmissionState::AwaitingConfirmation { preview } =
+        w.status(project, reference, Some(actor.clone())).unwrap()
+    else {
+        panic!("expected preview")
+    };
+    preview
+}
+
+#[tokio::test]
+async fn issue_submission_replacement_refuses_old_confirm_and_preserves_claimed_attempt() {
+    let mut w = World::new();
+    let (actor, _lease) = actor();
+    w.seed("a", "candidate", "AgentRunPanicked", "local only");
+    let first = preview(&mut w, "a", "candidate", "first", &actor).await;
+    let next = preview(&mut w, "a", "candidate", "next", &actor).await;
+    assert_eq!(
+        w.confirm("a", "first", &first.digest, Some(actor.clone()))
+            .unwrap()
+            .state,
+        Some(SubmissionState::Stale)
+    );
+    assert!(w.fake.seen.lock().unwrap().is_empty());
+    let (entered, created) = tokio::sync::oneshot::channel();
+    let (complete, release) = tokio::sync::oneshot::channel();
+    *w.fake.create_gate.lock().unwrap() = Some(CreateGate { entered, release });
+    w.auth_ok();
+    w.create_response("https://github.com/turtton/evorch/issues/9");
+    w.confirm("a", "next", &next.digest, Some(actor.clone()))
+        .unwrap();
+    created.await.unwrap();
+    let conn = w.ledger_connection();
+    let attempt: String = conn
+        .query_row("SELECT attempt_id FROM issue_submissions", [], |r| r.get(0))
+        .unwrap();
+    let prior = fences(&conn);
+    assert!(
+        w.get("a", "next", Some(actor.clone()))
+            .unwrap()
+            .resolution
+            .is_none()
+    );
+    assert_eq!(
+        w.resolve(
+            resolution(
+                "a",
+                "next",
+                "active",
+                &attempt,
+                ResolutionDecision::NotCreated
+            ),
+            Some(actor.clone())
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(fences(&conn), prior);
+    assert_eq!(audit_count(&conn), 0);
+    assert_eq!(w.fake.seen.lock().unwrap().len(), 2);
+    w.report("a", "candidate", "third", Some(actor.clone()))
+        .unwrap();
+    w.event("third").await;
+    assert!(
+        conn.query_row(
+            "SELECT snapshot IS NULL FROM issue_submission_drafts WHERE draft_ref='next'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert_eq!(fences(&conn), prior);
+    complete.send(()).unwrap();
+    w.event("next").await;
+    assert!(matches!(
+        w.status("a", "next", Some(actor.clone())).unwrap(),
+        SubmissionState::Sent {
+            issue_number: 9,
+            ..
+        }
+    ));
+    assert_eq!(
+        w.status("a", "third", Some(actor)).unwrap(),
+        SubmissionState::AlreadySent
+    );
+    assert_eq!(
+        w.fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|spec| spec.args[0] == "issue")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn issue_submission_reopens_pruned_fences_and_never_recreates_replayed_previews() {
+    let (actor, _lease) = actor();
+    for outcome in ["sending", "unknown", "sent"] {
+        let mut w = World::new();
+        for (project, candidate) in [("a", "candidate-a"), ("b", "candidate-b")] {
+            w.seed(project, candidate, "AgentRunPanicked", "local only");
+        }
+        let original = preview(&mut w, "a", "candidate-a", "original", &actor).await;
+        let conn = w.ledger_connection();
+        conn.execute("INSERT INTO issue_submissions (producer,problem_key,draft_ref,attempt_id,core_epoch,status,repository,issue_number,issue_url) SELECT producer,problem_key,draft_ref,'saved','epoch-test',?1,'turtton/evorch',?2,?3 FROM issue_submission_drafts WHERE draft_ref='original'",
+            rusqlite::params![outcome, (outcome == "sent").then_some("10"), (outcome == "sent").then_some("https://github.com/turtton/evorch/issues/10")]).unwrap();
+        w.report("a", "candidate-a", "replacement", Some(actor.clone()))
+            .unwrap();
+        w.event("replacement").await;
+        assert!(
+            conn.query_row(
+                "SELECT snapshot IS NULL FROM issue_submission_drafts WHERE draft_ref='original'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        let mut w = w.restart();
+        w.config(Some("auto"), Some("changed/repo"));
+        let expected = if outcome == "sent" {
+            SubmissionState::AlreadySent
+        } else {
+            unknown()
+        };
+        for replayed in [
+            w.report("a", "candidate-a", "original", Some(actor.clone())),
+            w.confirm("a", "original", &original.digest, Some(actor.clone())),
+        ] {
+            let state = replayed.unwrap().state.unwrap();
+            assert!(
+                state == unknown()
+                    || matches!(
+                        state,
+                        SubmissionState::Sent {
+                            issue_number: 10,
+                            ..
+                        }
+                    )
+            );
+        }
+        w.report("b", "candidate-b", "cross-scope", Some(actor.clone()))
+            .unwrap();
+        w.event("cross-scope").await;
+        let cross_scope = w.get("b", "cross-scope", Some(actor.clone())).unwrap();
+        assert_eq!(cross_scope.state, Some(expected));
+        assert!(cross_scope.resolution.is_none());
+        assert!(
+            conn.query_row(
+                "SELECT snapshot IS NULL FROM issue_submission_drafts WHERE draft_ref='original'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert!(w.fake.seen.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn issue_submission_migration_preserves_all_fences_scope_and_report_replay() {
+    let w = World::new();
+    let (actor, _lease) = actor();
+    let owner = scope(&actor, &pid("a"));
+    w.seed("a", "candidate", "AgentRunPanicked", "local only");
+    let World {
+        dir,
+        _storage,
+        service,
+        ..
+    } = w;
+    drop(service);
+    _storage.close();
+    let conn = rusqlite::Connection::open(dir.path().join("test.sqlite")).unwrap();
+    conn.execute_batch(include_str!("../../../../storage/undo/undo_v99.sql"))
+        .unwrap();
+    conn.pragma_update(None, "user_version", 98).unwrap();
+    let statuses = ["sending", "unknown", "sent", "not_sent"];
+    for status in statuses {
+        conn.execute("INSERT INTO issue_submission_drafts (draft_ref,principal_method,principal_subject,project_scope,producer,problem_key,digest,snapshot,attempted) VALUES (?1,?2,?3,'a','migration-fixture',?1,'digest','legacy preview',1)", rusqlite::params![status, owner.principal_method, owner.principal_subject]).unwrap();
+        conn.execute("INSERT INTO issue_submissions (producer,problem_key,draft_ref,attempt_id,core_epoch,status,repository,issue_number,issue_url,failure) VALUES ('migration-fixture',?1,?1,?1,'old',?1,'owner/repo',?2,?3,?4)", rusqlite::params![status, (status == "sent").then_some("4"), (status == "sent").then_some("https://github.com/owner/repo/issues/4"), (status == "not_sent").then_some("stale")]).unwrap();
+    }
+    let before = fences(&conn);
+    let w = World::open(dir, "new-epoch");
+    w.config(Some("auto"), None);
+    for (index, status) in statuses.iter().enumerate() {
+        let same = w.get("a", status, Some(actor.clone())).unwrap();
+        let replay = w
+            .report("a", "candidate", status, Some(actor.clone()))
+            .unwrap();
+        assert_eq!(same, replay);
+        assert_ne!(replay.state, None);
+        assert_eq!(
+            w.get("b", status, Some(actor.clone())).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert!(conn.query_row("SELECT snapshot IS NULL AND attempted=1 AND creation_order=?2 FROM issue_submission_drafts WHERE draft_ref=?1", rusqlite::params![status, index + 1], |r| r.get::<_, bool>(0)).unwrap());
+    }
+    assert_eq!(fences(&conn), before);
+    assert!(w.fake.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn issue_submission_resolves_either_old_epoch_outcome_without_claim_or_runner() {
+    let (actor, _lease) = actor();
+    for created in [true, false] {
+        let mut w = World::new();
+        w.seed("a", "candidate", "AgentRunPanicked", "local only");
+        w.seed(
+            "b",
+            "candidate-b",
+            "AgentRunPanicked",
+            "different local detail",
+        );
+        let original = preview(&mut w, "a", "candidate", "original", &actor).await;
+        let other = preview(&mut w, "b", "candidate-b", "other", &actor).await;
+        let conn = w.ledger_connection();
+        let stored = w
+            .service
+            .0
+            .load(&scope(&actor, &pid("a")), &id("original"))
+            .unwrap()
+            .unwrap();
+        let draft = stored.draft.unwrap();
+        assert_eq!(
+            w.service
+                .0
+                .storage
+                .claim_issue(ledger::ClaimRequest {
+                    scope: draft.scope,
+                    draft_ref: draft.draft_ref,
+                    digest: draft.digest,
+                    attempt: ledger::Attempt {
+                        id: "old-attempt".into(),
+                        epoch: w.service.0.epoch.clone()
+                    }
+                })
+                .unwrap(),
+            ledger::Claim::Acquired
+        );
+        w.report("a", "candidate", "replacement", Some(actor.clone()))
+            .unwrap();
+        w.event("replacement").await;
+        assert!(
+            conn.query_row(
+                "SELECT snapshot IS NULL FROM issue_submission_drafts WHERE draft_ref='original'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        let mut w = w.restart();
+        w.config(Some("confirm"), Some("changed/repo"));
+        let target = w
+            .get("a", "original", Some(actor.clone()))
+            .unwrap()
+            .resolution
+            .unwrap();
+        assert_eq!(target.attempt_id, id("old-attempt"));
+        assert_eq!(target.repository, "github.com/turtton/evorch");
+        assert_eq!(
+            w.get("a", "replacement", Some(actor.clone()))
+                .unwrap()
+                .resolution,
+            Some(target)
+        );
+        assert!(
+            w.get("b", "other", Some(actor.clone()))
+                .unwrap()
+                .resolution
+                .is_none()
+        );
+        let decision = if created {
+            ResolutionDecision::Created {
+                issue_url: "https://github.com/turtton/evorch/issues/13".into(),
+            }
+        } else {
+            ResolutionDecision::NotCreated
+        };
+        let command = resolution("a", "replacement", "resolved", "old-attempt", decision);
+        let prior = fences(&conn);
+        let (revoked, lease) = self::actor();
+        lease.revoke();
+        for unverified in [None, Some(revoked)] {
+            assert_eq!(
+                w.resolve(command.clone(), unverified).unwrap_err().code,
+                ErrorCode::PermissionDenied
+            );
+        }
+        let (authority, _lease) = test_support::local();
+        for context in [
+            IngressContext::system(person()),
+            IngressContext::unverified(person()),
+            IngressContext::new(Provenance::agent(RunId::new("agent").unwrap()), authority),
+        ] {
+            assert_eq!(
+                w.resolve(command.clone(), verified_local(&context))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::PermissionDenied
+            );
+        }
+        assert_eq!(
+            w.resolve(
+                resolution(
+                    "b",
+                    "other",
+                    "elsewhere",
+                    "old-attempt",
+                    ResolutionDecision::NotCreated
+                ),
+                Some(actor.clone())
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            w.resolve(
+                resolution(
+                    "a",
+                    "original",
+                    "old-screen",
+                    "obsolete-attempt",
+                    ResolutionDecision::NotCreated
+                ),
+                Some(actor.clone())
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Conflict
+        );
+        for url in [
+            "https://github.com/changed/repo/issues/1",
+            "https://github.com/turtton/evorch/pull/1",
+            "https://github.com/turtton/evorch/issues/2?hello",
+            "https://github.com/turtton/evorch/issues/0",
+        ] {
+            assert_eq!(
+                w.resolve(
+                    resolution(
+                        "a",
+                        "original",
+                        "bad-url",
+                        "old-attempt",
+                        ResolutionDecision::Created {
+                            issue_url: url.into()
+                        }
+                    ),
+                    Some(actor.clone())
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::InvalidRequest
+            );
+        }
+        assert_eq!(fences(&conn), prior);
+        assert_eq!(audit_count(&conn), 0);
+        w.resolve(command.clone(), Some(actor.clone())).unwrap();
+        w.resolution_event("replacement").await;
+        assert_eq!(audit_count(&conn), 1);
+        let state = w.get("a", "replacement", Some(actor.clone())).unwrap();
+        assert!(state.resolution.is_none());
+        assert_eq!(w.resolve(command, Some(actor.clone())).unwrap(), state);
+        if created {
+            assert_eq!(state.state, Some(SubmissionState::AlreadySent));
+            assert!(matches!(
+                w.get("a", "original", Some(actor.clone())).unwrap().state,
+                Some(SubmissionState::Sent {
+                    issue_number: 13,
+                    ..
+                })
+            ));
+            assert_eq!(
+                w.status("b", "other", Some(actor.clone())).unwrap(),
+                SubmissionState::AlreadySent
+            );
+            assert_eq!(
+                w.resolve(
+                    resolution(
+                        "a",
+                        "original",
+                        "already-sent",
+                        "old-attempt",
+                        ResolutionDecision::NotCreated
+                    ),
+                    Some(actor.clone())
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::Conflict
+            );
+            assert!(conn.query_row("SELECT repository='turtton/evorch' AND issue_number='13' AND issue_url='https://github.com/turtton/evorch/issues/13' FROM issue_submission_resolutions", [], |r| r.get::<_, bool>(0)).unwrap());
+        } else {
+            assert_eq!(state.state, Some(SubmissionState::Stale));
+            for (project, candidate, reference, digest) in [
+                ("a", "candidate", "original", &original.digest),
+                ("b", "candidate-b", "other", &other.digest),
+            ] {
+                assert_eq!(
+                    w.report(project, candidate, reference, Some(actor.clone()))
+                        .unwrap()
+                        .state,
+                    Some(SubmissionState::Stale)
+                );
+                assert_eq!(
+                    w.confirm(project, reference, digest, Some(actor.clone()))
+                        .unwrap()
+                        .state,
+                    Some(SubmissionState::Stale)
+                );
+            }
+            assert!(w.fake.seen.lock().unwrap().is_empty());
+            let fresh = preview(&mut w, "a", "candidate", "fresh", &actor).await;
+            assert_eq!(fresh.repository, "github.com/changed/repo");
+            w.auth_ok();
+            w.create_response("https://github.com/changed/repo/issues/14");
+            w.confirm("a", "fresh", &fresh.digest, Some(actor.clone()))
+                .unwrap();
+            w.event("fresh").await;
+            assert!(matches!(
+                w.status("a", "fresh", Some(actor.clone())).unwrap(),
+                SubmissionState::Sent {
+                    issue_number: 14,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            w.fake.seen.lock().unwrap().len(),
+            if created { 0 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue_submission_failed_finish_and_fallback_keep_current_epoch_fence() {
+    let mut w = World::new();
+    let (actor, _lease) = actor();
+    let conn = w.ledger_connection();
+    conn.execute_batch(
+        "CREATE TABLE finish_attempts (status TEXT);
+        CREATE TRIGGER fail_finish BEFORE UPDATE ON issue_submissions BEGIN
+            INSERT INTO finish_attempts VALUES (NEW.status);
+            SELECT RAISE(IGNORE);
+        END",
+    )
+    .unwrap();
+    w.config(Some("auto"), None);
+    w.seed("a", "candidate", "AgentRunPanicked", "local only");
+    w.auth_ok();
+    w.create_response("https://github.com/turtton/evorch/issues/15");
+    w.report("a", "candidate", "faulted", Some(actor.clone()))
+        .unwrap();
+    w.event("faulted").await;
+    let attempts = || {
+        conn.prepare("SELECT status FROM finish_attempts ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(attempts(), ["sent", "unknown"]);
+    let prior = fences(&conn);
+    let attempt: String = conn.query_row("SELECT attempt_id FROM issue_submissions WHERE status='sending' AND core_epoch='epoch-test'", [], |r| r.get(0)).unwrap();
+    let view = w.get("a", "faulted", Some(actor.clone())).unwrap();
+    assert_eq!(view.state, Some(unknown()));
+    assert!(view.resolution.is_none());
+    assert_eq!(
+        w.resolve(
+            resolution(
+                "a",
+                "faulted",
+                "resolve",
+                &attempt,
+                ResolutionDecision::NotCreated
+            ),
+            Some(actor)
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(fences(&conn), prior);
+    assert_eq!(audit_count(&conn), 0);
     assert_eq!(w.fake.seen.lock().unwrap().len(), 2);
 }
