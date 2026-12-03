@@ -6,4 +6,4 @@ pub mod capability;
 pub mod role;
 
 pub use capability::{CapabilityDecision, RoleCapabilities};
-pub use role::{BROWSER_TOOLS, EVALUATOR_TOOLS, Role};
+pub use role::{BROWSER_TOOLS, COMMON_TOOLS, EVALUATOR_TOOLS, Role};

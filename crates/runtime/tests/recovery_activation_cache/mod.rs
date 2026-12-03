@@ -15,6 +15,7 @@ mod codex_nullable_record;
 #[cfg(target_os = "linux")]
 mod cold_chat;
 mod evaluator_start_description;
+mod investigator_catalog;
 mod lane_list_closed_schema;
 mod lane_open_plan_link;
 mod lane_revision_description;

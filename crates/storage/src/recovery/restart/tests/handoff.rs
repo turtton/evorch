@@ -269,6 +269,83 @@ fn tool_attribution_rejects_same_build_external_permissions_and_unexplained_orde
     );
 }
 
+fn snapshot_of(names: &[&str]) -> ToolSnapshot {
+    let tools: Vec<_> = names.iter().map(|name| tool(name, 1)).collect();
+    ToolSnapshot {
+        effective: tools.clone(),
+        builtins: tools,
+        stable_context: "stable".into(),
+    }
+}
+
+// Given: a role whose new build withholds `wait` and `thread_read` from it, with equal compiled
+// catalogs
+// When: the old and new effective lists are compared
+// Then: only the removal of exactly those entries is explained; every other difference, a
+// same-build restart and an unnamed removal stay rejected
+#[test]
+fn a_withheld_role_grant_explains_only_its_own_removal() {
+    let withheld: std::collections::BTreeSet<String> =
+        ["wait", "thread_read"].map(String::from).into();
+    let compare = |old: ToolSnapshot,
+                   new: ToolSnapshot,
+                   old_build: &str,
+                   withheld: &std::collections::BTreeSet<String>| {
+        RestartToolsEvidence::compare_with_old_wire(
+            "run".into(),
+            "old".into(),
+            old_build.into(),
+            "b".into(),
+            old.clone(),
+            old,
+            new,
+            withheld,
+        )
+    };
+    let old = snapshot_of(&["read", "wait", "ask_user", "thread_read"]);
+    let mut new = snapshot_of(&["read", "wait", "ask_user", "thread_read"]);
+    new.effective = vec![tool("read", 1), tool("ask_user", 1)];
+
+    let evidence = compare(old.clone(), new.clone(), "a", &withheld).unwrap();
+    assert!(evidence.boundary);
+    assert_eq!(evidence.withheld, withheld);
+    // The empty set explains nothing, and a same-build restart can never change roles.
+    assert!(compare(old.clone(), new.clone(), "a", &Default::default()).is_err());
+    assert!(compare(old.clone(), new.clone(), "b", &withheld).is_err());
+
+    // A removal the build did not name is a configuration change.
+    let mut config = new.clone();
+    config.effective.remove(0);
+    assert!(compare(old.clone(), config, "a", &withheld).is_err());
+    // Only removal is exempt: an added entry, a changed definition and a reorder are not.
+    let mut added = new.clone();
+    added.effective.push(tool("wait", 1));
+    assert!(compare(old.clone(), added, "a", &withheld).is_err());
+    let mut changed = new.clone();
+    changed.effective[0] = tool("read", 2);
+    assert!(compare(old.clone(), changed, "a", &withheld).is_err());
+    let mut reordered = new.clone();
+    reordered.effective.reverse();
+    assert!(compare(old.clone(), reordered, "a", &withheld).is_err());
+    let mut other_context = new.clone();
+    other_context.stable_context = "permission change".into();
+    assert!(compare(old.clone(), other_context, "a", &withheld).is_err());
+    // Re-adding a withheld tool the old conversation never had is no removal.
+    let with = snapshot_of(&["read", "wait"]);
+    let mut without = with.clone();
+    without.effective.pop();
+    assert!(compare(without, with, "a", &withheld).is_err());
+
+    // The same removal also passes when the compiled catalogs differ, but a configuration
+    // removal of a tool the build still grants does not.
+    let mut changed_catalog = new.clone();
+    changed_catalog.builtins.push(tool("inspect_artifact", 1));
+    changed_catalog.effective.push(tool("inspect_artifact", 1));
+    assert!(compare(old.clone(), changed_catalog.clone(), "a", &withheld).is_ok());
+    changed_catalog.effective.remove(0);
+    assert!(compare(old, changed_catalog, "a", &withheld).is_err());
+}
+
 #[test]
 fn cold_graph_quarantine_does_not_decode_corrupt_learning_members_or_mutate_unknown_jobs() {
     let db = Database::open_in_memory().unwrap();

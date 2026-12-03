@@ -696,6 +696,7 @@ fn prompts_with_baseline(baseline: &str) -> Arc<SystemPromptCatalog> {
     for role in [
         Role::Orchestrator,
         Role::Explorer,
+        Role::WebResearcher,
         Role::Worker,
         Role::Reviewer,
         Role::Planner,

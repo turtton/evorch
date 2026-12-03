@@ -5,20 +5,6 @@ fn additional_roles_have_least_privilege_capabilities() {
     // Given: the closed role names and their capability contracts.
     let cases = [
         (
-            "WebResearcher",
-            [
-                "read",
-                "grep",
-                "code_symbols",
-                "web_search",
-                "web_fetch",
-                "run_js",
-            ]
-            .into_iter()
-            .chain(agents::BROWSER_TOOLS)
-            .collect::<Vec<_>>(),
-        ),
-        (
             "Planner",
             vec![
                 "read",
@@ -72,14 +58,12 @@ fn additional_roles_have_least_privilege_capabilities() {
 }
 
 #[test]
-fn every_role_authorizes_common_meta_ops() {
-    // Given: all roles, including read-only roles.
+fn every_role_but_the_one_shot_investigators_authorizes_common_meta_ops() {
+    // Given: all roles except Explorer and WebResearcher, which omit them.
     for role in [
         Role::Orchestrator,
-        Role::Explorer,
         Role::Worker,
         Role::Reviewer,
-        Role::WebResearcher,
         Role::Planner,
         Role::Advisor,
         Role::MultimodalLooker,

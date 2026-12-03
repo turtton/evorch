@@ -2165,6 +2165,39 @@ mod tests {
         }
     }
 
+    // Given: every role's policy over the full standard + meta tool definitions
+    // When: visible_tool_specs builds what the model sees
+    // Then: Explorer and WebResearcher see ask_user and none of the other common tools, while
+    //       every other role still sees all of them
+    #[test]
+    fn visible_tool_specs_omit_common_tools_only_for_explorer_and_web_researcher() {
+        for role in [
+            Role::Orchestrator,
+            Role::Explorer,
+            Role::Worker,
+            Role::Reviewer,
+            Role::WebResearcher,
+            Role::Planner,
+            Role::Advisor,
+            Role::MultimodalLooker,
+            Role::Evaluator,
+        ] {
+            let policy = ExecutionPolicy::for_role(role);
+            let specs = visible_tool_specs(standard_tool_specs(), &policy, true, false, true);
+            let tool_names = names(&specs);
+            let investigator = matches!(role, Role::Explorer | Role::WebResearcher);
+            for tool in agents::COMMON_TOOLS {
+                let withheld = investigator && tool != "ask_user";
+                assert_eq!(
+                    tool_names.contains(&tool),
+                    !withheld,
+                    "{} {tool}",
+                    role.name()
+                );
+            }
+        }
+    }
+
     // Given: Explorer のポリシー (skill_load は capability 外) と skills 設定あり
     // When: visible_tool_specs を呼ぶ
     // Then: capability filter により skill_load は除去される

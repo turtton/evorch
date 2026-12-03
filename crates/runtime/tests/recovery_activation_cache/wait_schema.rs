@@ -36,15 +36,29 @@ pub(super) struct PredecessorCatalog {
     pub plan_description: bool,
     pub plan_link: bool,
     pub lane_open_plan_link: bool,
+    pub investigator_common_tools: bool,
+    pub investigator_unnamed_removal: bool,
+    pub donor: Mutex<Vec<ToolSpec>>,
     pub codex_nullable: bool,
 }
 impl PredecessorCatalog {
     /// What the build before this change offered: the same catalog without the Codex mark.
     fn tools(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
+        // This fixture isolates role grants, not the independent Codex schema update.
+        if self.investigator_common_tools {
+            return self.catalog_before_the_mark(successor);
+        }
         super::nullable_oracle::predecessor(self.catalog_before_the_mark(successor))
     }
     fn catalog_before_the_mark(&self, successor: &[ToolSpec]) -> Vec<ToolSpec> {
         *self.successor_tools.lock().unwrap() = successor.to_vec();
+        if self.investigator_common_tools {
+            return super::investigator_catalog::old_tools(
+                successor,
+                &self.donor,
+                self.investigator_unnamed_removal,
+            );
+        }
         if self.codex_nullable {
             return super::codex_nullable_optionals::old_tools(successor);
         }

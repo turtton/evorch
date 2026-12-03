@@ -29,6 +29,9 @@ pub struct RestartToolsEvidence {
     pub old_effective_fingerprint: String,
     pub new_effective_fingerprint: String,
     pub boundary: bool,
+    /// Common tools the new build withholds from the run's role; the only removals a
+    /// role grant can explain when the compiled catalogs are equal.
+    pub withheld: BTreeSet<String>,
 }
 fn names(tools: &[Value]) -> Result<Vec<&str>, StorageError> {
     if tools.len() > MAX_BUILTIN_TOOL_NAMES {
@@ -65,9 +68,11 @@ impl RestartToolsEvidence {
             old.clone(),
             old,
             new,
+            &BTreeSet::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compare_with_old_wire(
         run_id: String,
         incarnation: String,
@@ -76,6 +81,7 @@ impl RestartToolsEvidence {
         old: ToolSnapshot,
         old_wire: ToolSnapshot,
         new: ToolSnapshot,
+        withheld: &BTreeSet<String>,
     ) -> Result<Self, StorageError> {
         let old_names = names(&old_wire.effective)?;
         let new_names = names(&new.effective)?;
@@ -88,7 +94,17 @@ impl RestartToolsEvidence {
         }
         let boundary = old_wire.effective != new.effective;
         if boundary {
-            if old_build == new_build || old_wire.builtins == new.builtins {
+            // `withheld` names what the new build no longer grants this run's role. When the
+            // compiled catalogs are equal, dropping exactly those entries from the old
+            // effective list is the only change role grants can explain; anything else
+            // (configuration visibility, reordering, other definitions) stays unexplained.
+            let granted_change = old_build != new_build
+                && old_wire
+                    .effective
+                    .iter()
+                    .filter(|tool| !withheld.contains(tool["name"].as_str().unwrap_or_default()))
+                    .eq(new.effective.iter());
+            if old_build == new_build || (old_wire.builtins == new.builtins && !granted_change) {
                 return Err(invalid("unexplained tool change"));
             }
             // External tools must retain exact schema and relative order. A compiled-name
@@ -142,7 +158,10 @@ impl RestartToolsEvidence {
                 }
             }
             for name in old_builtin.iter().filter(|n| new_builtin.contains(n)) {
-                if old_names.contains(name) != new_names.contains(name) {
+                let withheld_removal = withheld.contains(*name)
+                    && old_names.contains(name)
+                    && !new_names.contains(name);
+                if !withheld_removal && old_names.contains(name) != new_names.contains(name) {
                     return Err(invalid("configuration changed built-in availability"));
                 }
             }
@@ -160,6 +179,7 @@ impl RestartToolsEvidence {
             old_wire,
             new,
             boundary,
+            withheld: withheld.clone(),
         })
     }
 }
@@ -321,6 +341,7 @@ pub(super) fn save(
             e.old.clone(),
             e.old_wire.clone(),
             e.new.clone(),
+            &e.withheld,
         )? != *e
     {
         return Err(invalid("tool evidence does not match adopted capture"));

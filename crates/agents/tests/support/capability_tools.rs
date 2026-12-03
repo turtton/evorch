@@ -28,18 +28,16 @@ pub const ORCHESTRATOR_TOOLS: &[&str] = &[
     "wait",
 ];
 
-pub const EXPLORER_TOOLS: &[&str] = &[
-    "read",
-    "grep",
-    "code_symbols",
-    "run_js",
+pub const EXPLORER_TOOLS: &[&str] = &["read", "grep", "code_symbols", "run_js", "ask_user"];
+
+/// The common tools Explorer and WebResearcher no longer receive.
+pub const WITHHELD_FROM_INVESTIGATORS: &[&str] = &[
     "working_note_write",
     "working_note_read",
     "history_read",
     "thread_search",
     "thread_grep",
     "thread_read",
-    "ask_user",
     "user_answers",
     "wait",
 ];
@@ -113,13 +111,5 @@ pub const LIBRARIAN_TOOLS: &[&str] = &[
     "browser_close_tab",
     "browser_screenshot",
     "browser_close",
-    "working_note_write",
-    "working_note_read",
-    "history_read",
-    "thread_search",
-    "thread_grep",
-    "thread_read",
     "ask_user",
-    "user_answers",
-    "wait",
 ];
