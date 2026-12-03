@@ -14,7 +14,7 @@ use super::features::pull_requests::PullRequestChips;
 use super::find::{FindFrame, Scope as FindScope};
 use super::shell::Effect;
 use super::tool_activity::LiveTool;
-use crate::panes::markdown_render::render_markdown_in_workspace_marked;
+use crate::panes::markdown_render::render_conversation_markdown;
 use crate::panes::transcript_widgets::user_bubble;
 use crate::theme::icons;
 use crate::theme::text::muted;
@@ -848,12 +848,13 @@ fn message_row(
                                 .as_ref()
                                 .map(|marker| |piece: TextPiece<'_>| marker.marks(piece));
                             explain::owned(ui, message, |ui| {
-                                render_markdown_in_workspace_marked(
+                                render_conversation_markdown(
                                     ui,
                                     text,
                                     &format!("msg-{}-{}", message.run, message.index.get()),
                                     base,
                                     marks.as_ref().map(|m| m as &TextMarksFn<'_>),
+                                    &|thread| cache.threads.contains_key(thread),
                                 );
                             });
                         }

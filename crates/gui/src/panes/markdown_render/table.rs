@@ -8,6 +8,7 @@
 use egui::{Align, Layout, Stroke, Ui, epaint::RectShape};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer, RenderLinkMenuFn, TextMarksFn};
 
+use super::conversation_links::{self, Linked};
 use crate::theme::tokens::{SP_1, SP_2, palette};
 
 /// Narrowest column that still reads as text rather than a letter stack.
@@ -19,6 +20,10 @@ const CELL_PAD_Y: f32 = SP_1;
 pub(super) struct Table {
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// What an assistant message draws for a cell that names a conversation, by row
+    /// (the header first) and column. Column widths come from the cell sources above,
+    /// never from this, so linking an id leaves the layout as it was.
+    pub linked: Vec<Vec<Option<Linked>>>,
 }
 
 impl Table {
@@ -29,6 +34,27 @@ impl Table {
             .chain([self.header.len()])
             .max()
             .unwrap_or(0)
+    }
+
+    /// Links the cells that name conversations (an assistant message's table).
+    pub(super) fn link_cells(&mut self) {
+        let link_row = |row: &[String]| -> Vec<Option<Linked>> {
+            row.iter()
+                .map(|cell| conversation_links::linkify(cell))
+                .collect()
+        };
+        let linked: Vec<_> = std::iter::once(link_row(&self.header))
+            .chain(self.rows.iter().map(|row| link_row(row)))
+            .collect();
+        self.linked = if linked.iter().flatten().any(Option::is_some) {
+            linked
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn linked_cell(&self, row: usize, column: usize) -> Option<&Linked> {
+        self.linked.get(row)?.get(column)?.as_ref()
     }
 
     fn cells(&self) -> impl Iterator<Item = &[String]> {
@@ -94,6 +120,7 @@ pub(super) fn show(
     width: f32,
     link_menu: &RenderLinkMenuFn,
     marks: Option<&TextMarksFn<'_>>,
+    known_thread: Option<&dyn Fn(&str) -> bool>,
 ) {
     let columns = table.columns();
     if columns == 0 {
@@ -125,7 +152,19 @@ pub(super) fn show(
                 .horizontal_top(|ui| {
                     for (column, column_width) in widths.iter().enumerate() {
                         let cell = row.get(column).map_or("", String::as_str);
-                        show_cell(ui, cell, *column_width, index == 0, link_menu, marks);
+                        let cell = Cell {
+                            source: cell,
+                            linked: table.linked_cell(index, column),
+                        };
+                        show_cell(
+                            ui,
+                            cell,
+                            *column_width,
+                            index == 0,
+                            link_menu,
+                            marks,
+                            known_thread,
+                        );
                     }
                 })
                 .response;
@@ -167,13 +206,19 @@ pub(super) fn show(
     }
 }
 
+struct Cell<'a> {
+    source: &'a str,
+    linked: Option<&'a Linked>,
+}
+
 fn show_cell(
     ui: &mut Ui,
-    source: &str,
+    cell: Cell<'_>,
     width: f32,
     header: bool,
     link_menu: &RenderLinkMenuFn,
     marks: Option<&TextMarksFn<'_>>,
+    known_thread: Option<&dyn Fn(&str) -> bool>,
 ) {
     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
         ui.set_width(width);
@@ -185,11 +230,18 @@ fn show_cell(
                 if header {
                     ui.visuals_mut().override_text_color = Some(palette().TEXT);
                 }
+                let mut cache = CommonMarkCache::default();
+                let (source, links) = match cell.linked {
+                    Some(linked) => (linked.markdown.as_str(), linked.links.as_slice()),
+                    None => (cell.source, [].as_slice()),
+                };
+                conversation_links::register(&mut cache, links, known_thread);
                 CommonMarkViewer::new()
                     .link_menu_fn(Some(link_menu))
                     .link_filter_fn(Some(&crate::panes::web_link::is_clickable_link))
                     .text_marks_fn(marks)
-                    .show(ui, &mut CommonMarkCache::default(), source);
+                    .show(ui, &mut cache, source);
+                conversation_links::collect(ui.ctx(), &cache, links);
             });
     });
 }

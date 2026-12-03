@@ -11,9 +11,12 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use crate::theme::tokens::palette;
 
 mod cache;
+mod conversation_links;
 mod table;
 
 use cache::PreparedCache;
+use conversation_links::ConversationLink;
+pub use conversation_links::{ConversationTarget, take_conversation_links};
 
 enum Block {
     Code(String),
@@ -30,6 +33,8 @@ struct Prepared {
     blocks: Vec<(String, Block)>,
     images: Vec<ImageLink>,
     image_uris: Vec<String>,
+    /// The conversation links `markdown` holds (an assistant message only).
+    links: Vec<ConversationLink>,
 }
 
 /// An image destination from the source and the path it resolved to.
@@ -76,6 +81,20 @@ impl Prepared {
                         row(&table.header)
                             + (table.rows.capacity() - table.rows.len()) * size_of::<Vec<String>>()
                             + table.rows.iter().map(row).sum::<usize>()
+                            + table
+                                .linked
+                                .iter()
+                                .map(|row| {
+                                    size_of::<Vec<Option<conversation_links::Linked>>>()
+                                        + row.capacity()
+                                            * size_of::<Option<conversation_links::Linked>>()
+                                        + row
+                                            .iter()
+                                            .flatten()
+                                            .map(conversation_links::Linked::bytes)
+                                            .sum::<usize>()
+                                })
+                                .sum::<usize>()
                     }
                 }
         };
@@ -92,6 +111,8 @@ impl Prepared {
             + self.images.iter().map(image).sum::<usize>()
             + self.image_uris.capacity() * size_of::<String>()
             + self.image_uris.iter().map(String::capacity).sum::<usize>()
+            + self.links.capacity() * size_of::<ConversationLink>()
+            + conversation_links::links_bytes(&self.links)
     }
 }
 
@@ -117,7 +138,7 @@ pub fn render_markdown_with_base(
     base: Option<&Path>,
     root: Option<&Path>,
 ) {
-    render(ui, source, id_salt, base, root, false, None);
+    render(ui, source, id_salt, base, root, false, None, None);
 }
 
 fn link_base_id() -> egui::Id {
@@ -164,9 +185,34 @@ pub fn render_markdown_in_workspace_marked(
         workspace,
         workspace.is_none(),
         marks,
+        None,
     );
 }
 
+/// [`render_markdown_in_workspace_marked`] for a settled assistant message: the conversation
+/// ids it names open the conversation when pressed (see [`take_conversation_links`]).
+/// `known_thread` says whether the client holds a thread, which a bare uuid needs to be a link.
+pub fn render_conversation_markdown(
+    ui: &mut Ui,
+    source: &str,
+    id_salt: &str,
+    workspace: Option<&Path>,
+    marks: Option<&TextMarksFn<'_>>,
+    known_thread: &dyn Fn(&str) -> bool,
+) {
+    render(
+        ui,
+        source,
+        id_salt,
+        workspace,
+        workspace,
+        workspace.is_none(),
+        marks,
+        Some(known_thread),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render(
     ui: &mut Ui,
     source: &str,
@@ -175,6 +221,7 @@ fn render(
     root: Option<&Path>,
     missing_workspace: bool,
     marks: Option<&TextMarksFn<'_>>,
+    known_thread: Option<&dyn Fn(&str) -> bool>,
 ) {
     super::file_viewer::install_image_loader(ui.ctx());
     let commands_before = ui.ctx().output(|output| output.commands.len());
@@ -215,8 +262,9 @@ fn render(
         let width = (ui.available_width() - crate::theme::tokens::SP_1).max(0.0);
         ui.set_width(width);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let prepared = prepared_markdown(source, base, known_thread.is_some());
         let mut cache = CommonMarkCache::default();
-        let prepared = prepared_markdown(source, base);
+        conversation_links::register(&mut cache, &prepared.links, known_thread);
         let table_link_menu = link_menu.clone();
         let markdown = prepared.markdown.as_str();
         let html_blocks = Arc::clone(&prepared);
@@ -235,6 +283,7 @@ fn render(
                         ui.available_width().min(width),
                         &table_link_menu,
                         marks,
+                        known_thread,
                     );
                     ui.end_row();
                 } else if let Some((id, Block::Code(block))) =
@@ -286,6 +335,7 @@ fn render(
                 }
             }))
             .show(ui, &mut cache, markdown);
+        conversation_links::collect(ui.ctx(), &cache, &prepared.links);
         for uri in &prepared.image_uris {
             super::agent::async_layout::observe_image(ui.ctx(), uri);
         }
@@ -296,16 +346,16 @@ fn render(
 }
 
 /// Cached [`prepare`] result for `source`, which must be rendered every frame.
-fn prepared_markdown(source: &str, base: Option<&Path>) -> Arc<Prepared> {
+fn prepared_markdown(source: &str, base: Option<&Path>, links: bool) -> Arc<Prepared> {
     PREPARED.with(|cache| {
         cache
             .borrow_mut()
-            .get_or_prepare(source, base, || prepare(source, base))
+            .get_or_prepare(source, base, links, || prepare(source, base, links))
     })
 }
 
 /// Rewrites local images and splits code blocks and tables out of `source`.
-fn prepare(source: &str, base: Option<&Path>) -> Prepared {
+fn prepare(source: &str, base: Option<&Path>, links: bool) -> Prepared {
     #[cfg(test)]
     PREPARE_COUNT.with(|count| count.set(count.get() + 1));
     let (source, images) = prepare_local_images(source, base);
@@ -389,11 +439,24 @@ fn prepare(source: &str, base: Option<&Path>) -> Prepared {
         }
     }
     markdown.push_str(&source[start..]);
+    let mut found = Vec::new();
+    if links {
+        for (_, block) in &mut blocks {
+            if let Block::Table(table) = block {
+                table.link_cells();
+            }
+        }
+        if let Some(linked) = conversation_links::linkify(&markdown) {
+            markdown = linked.markdown;
+            found = linked.links;
+        }
+    }
     Prepared {
         markdown,
         blocks,
         images,
         image_uris,
+        links: found,
     }
 }
 

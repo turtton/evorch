@@ -8,6 +8,7 @@ pub mod cache;
 pub mod card_snapshots;
 mod clean_stop;
 mod composing;
+mod conversation_links;
 mod disconnect_log;
 mod find;
 mod reread;
@@ -1550,6 +1551,17 @@ impl CoreClientScreen {
                 effect,
             );
         }
+        let mut opener = conversation_links::Opener {
+            tx: &self.actions,
+            shared: &mut shared,
+            project: &mut self.project,
+            selected: &mut self.selected,
+            dock: &mut self.dock,
+        };
+        for target in crate::panes::markdown_render::take_conversation_links(ui.ctx()) {
+            opener.open(target);
+        }
+        opener.settle_lane();
         let shared_state: &mut Shared = &mut shared;
         shared_state.branching.settle(&shared_state.cache);
         if let Some(created) = shared.branching.take_created() {
