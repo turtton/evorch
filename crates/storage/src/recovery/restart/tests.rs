@@ -391,6 +391,7 @@ fn restart_cold_quarantine_handles_corrupt_evidence_and_lost_ack() {
             Write::RestartColdQuarantine {
                 id: "restart".into(),
                 expected_revision: tx.revision,
+                rejection: None,
             },
         )
     };

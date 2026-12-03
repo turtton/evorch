@@ -1037,13 +1037,17 @@ pub(super) fn quarantine_cold(
     conn: &Connection,
     id: &str,
     revision: u64,
+    rejection: Option<clean_stop::ColdSealRejection>,
 ) -> Result<(), StorageError> {
-    let changed=conn.execute("UPDATE restart_transactions SET phase=CASE WHEN phase='preparing' THEN 'aborted' ELSE 'invalidated' END,revision=revision+1,failure_reason='cold boot has no inherited proof' WHERE restart_id=?1 AND revision=?2 AND phase != 'completed'",params![id,revision])?;
+    let reason = rejection.map(|reason| reason.to_string());
+    let changed=conn.execute("UPDATE restart_transactions SET phase=CASE WHEN phase='preparing' THEN 'aborted' ELSE 'invalidated' END,revision=revision+1,failure_reason=?3 WHERE restart_id=?1 AND revision=?2 AND phase != 'completed'",params![id,revision,reason.as_deref().unwrap_or(COLD_QUARANTINE_REASON)])?;
     if changed != 1 {
         return Err(invalid("restart cold quarantine revision conflict"));
     }
-    quarantine_pending(conn, id, "cold boot has no inherited proof")
+    quarantine_pending(conn, id, COLD_QUARANTINE_REASON)
 }
+
+const COLD_QUARANTINE_REASON: &str = "cold boot has no inherited proof";
 
 fn quarantine_pending(conn: &Connection, id: &str, reason: &str) -> Result<(), StorageError> {
     conn.execute("UPDATE restart_components SET disposition='quarantined',reason=?2,revision=revision+1 WHERE restart_id=?1 AND disposition='retry_pending'",params![id, reason])?;

@@ -181,8 +181,12 @@ pub(crate) fn validate_recovery_waits(
         run_id: record.run_id.clone(),
         reason: crate::RunRestoreFailure::CorruptContext(cause),
     };
-    let d: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-        .map_err(|error| fail(crate::CorruptContextError::descriptor_json(error)))?;
+    let d: RunRestoreDescriptor = serde_json::from_str(&record.config_json).map_err(|error| {
+        crate::RuntimeError::RunRestoreFailed {
+            run_id: record.run_id.clone(),
+            reason: crate::RunRestoreFailure::from_descriptor_decode(error),
+        }
+    })?;
     let messages: Vec<Message> = serde_json::from_str(&record.messages_json)
         .map_err(|error| fail(crate::CorruptContextError::messages_json(error)))?;
     if (d.recovery_boundary == Some(CheckpointBoundary::ToolsWaiting)) != !waits.is_empty()

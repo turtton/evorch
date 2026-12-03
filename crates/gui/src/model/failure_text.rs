@@ -68,6 +68,10 @@ const RULES: &[(&str, &str)] = &[
     ),
     // RunRestoreFailure
     (
+        "保存形式の不一致のため復元できません（ビルド更新などで保存形式が変わった可能性があります）: {}",
+        "Cannot restore due to a saved format mismatch (the format may have changed, for example after a build update): {0}",
+    ),
+    (
         "run storage が設定されていません",
         "Run storage is not configured",
     ),

@@ -193,6 +193,7 @@ fn cold_learning_is_terminal_and_attempt_limit_cannot_be_reset_by_handoff() {
                 crate::recovery::Write::RestartColdQuarantine {
                     id: "restart".into(),
                     expected_revision: t.revision,
+                    rejection: None,
                 },
             )
             .unwrap();
@@ -368,6 +369,7 @@ fn cold_graph_quarantine_does_not_decode_corrupt_learning_members_or_mutate_unkn
         crate::recovery::Write::RestartColdQuarantine {
             id: "restart".into(),
             expected_revision: t.revision,
+            rejection: None,
         },
     )
     .unwrap();

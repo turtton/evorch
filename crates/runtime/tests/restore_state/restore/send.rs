@@ -219,6 +219,71 @@ async fn restore_of_corrupt_context_returns_typed_error() {
 }
 
 #[tokio::test]
+async fn missing_injection_scope_refuses_restore_without_consuming_saved_context() {
+    for has_scope in [false, true] {
+        let (_dir, config, storage, database) = storage_fixture();
+        let model = model();
+        let (runtime, _) = runtime_with(model.clone());
+        let runtime = runtime.with_run_store(RunStore::open(&config, storage.handle()).unwrap());
+        let (parent, child) = pair(&runtime).await;
+        let child_id = child.to_string();
+        let mut record = database.run_context(&child_id).unwrap().unwrap();
+        let mut descriptor: serde_json::Value = serde_json::from_str(&record.config_json).unwrap();
+        descriptor["project_rule_injections"] = serde_json::json!({
+            "/fixture/AGENTS.md": {
+                "fingerprint": "fixture",
+                "coverage": "full",
+                "scope": "project",
+                "rel_path": "AGENTS.md"
+            }
+        });
+        if !has_scope {
+            descriptor["project_rule_injections"]["/fixture/AGENTS.md"]
+                .as_object_mut()
+                .unwrap()
+                .remove("scope")
+                .unwrap();
+        }
+        record.config_json = serde_json::to_string(&descriptor).unwrap();
+        let len = record.config_json.len();
+        // Use raw SQL to keep the old-format fixture as persisted bytes.
+        rusqlite::Connection::open(&config.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE run_contexts SET config_json=?2,config_len=?3 WHERE run_id=?1",
+                rusqlite::params![child_id, record.config_json, len],
+            )
+            .unwrap();
+        let before = database.snapshot_bundle(&child_id).unwrap().unwrap();
+        let requests = model.observed().await.len();
+
+        let result =
+            runtime.send_agent_message(parent, child, AgentMessageKind::Send, "turn", None);
+        if has_scope {
+            result.unwrap();
+            assert_eq!(terminal(&runtime, child).await, AgentRunPhase::Done);
+            assert_eq!(model.observed().await.len(), requests + 1);
+        } else {
+            let error = result.unwrap_err();
+            let RuntimeError::RunRestoreFailed { run_id, reason } = &error else {
+                panic!("expected a restore failure, got {error:?}");
+            };
+            assert_eq!(run_id, &child_id);
+            assert_eq!(reason.kind().as_str(), "descriptor_format_mismatch");
+            let display = error.to_string();
+            assert!(display.contains("保存形式の不一致"), "{display}");
+            assert!(display.contains("missing field `scope`"), "{display}");
+            assert!(!display.contains("破損"), "{display}");
+            assert_eq!(
+                database.snapshot_bundle(&child_id).unwrap().unwrap(),
+                before
+            );
+            assert_eq!(model.observed().await.len(), requests);
+        }
+    }
+}
+
+#[tokio::test]
 async fn restored_run_id_never_collides_with_future_runs() {
     // Given: storage contains an ID beyond a restarted runtime's counter.
     let (_dir, config, storage, _) = storage_fixture();

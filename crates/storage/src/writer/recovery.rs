@@ -100,9 +100,19 @@ impl StorageHandle {
         id: String,
         expected_revision: u64,
     ) -> Result<(), StorageError> {
+        self.quarantine_cold_restart_with_reason(id, expected_revision, None)
+    }
+    /// Like `quarantine_cold_restart`, with diagnostics bound to the same revision.
+    pub fn quarantine_cold_restart_with_reason(
+        &self,
+        id: String,
+        expected_revision: u64,
+        rejection: Option<restart::clean_stop::ColdSealRejection>,
+    ) -> Result<(), StorageError> {
         self.recovery_write(Write::RestartColdQuarantine {
             id,
             expected_revision,
+            rejection,
         })
         .map(|_| ())
     }

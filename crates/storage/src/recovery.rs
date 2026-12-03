@@ -105,6 +105,7 @@ pub(crate) enum Write {
     RestartColdQuarantine {
         id: String,
         expected_revision: u64,
+        rejection: Option<restart::clean_stop::ColdSealRejection>,
     },
     AmbiguousCleanStopQuarantine {
         boot: restart::clean_stop::ColdBoot,
@@ -472,8 +473,9 @@ pub(crate) fn write_after_barrier(
             Write::RestartColdQuarantine {
                 id,
                 expected_revision,
+                rejection,
             } => {
-                restart::quarantine_cold(&tx, &id, expected_revision)?;
+                restart::quarantine_cold(&tx, &id, expected_revision, rejection)?;
                 Written::Saved
             }
             Write::AmbiguousCleanStopQuarantine { boot, candidates } => {

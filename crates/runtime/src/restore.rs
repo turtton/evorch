@@ -105,8 +105,13 @@ impl RestoredState {
         {
             return Err(fail(crate::CorruptContextError::context_range()));
         }
-        let descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-            .map_err(|error| fail(crate::CorruptContextError::descriptor_json(error)))?;
+        let descriptor: RunRestoreDescriptor =
+            serde_json::from_str(&record.config_json).map_err(|error| {
+                crate::RuntimeError::RunRestoreFailed {
+                    run_id: record.run_id.clone(),
+                    reason: crate::RunRestoreFailure::from_descriptor_decode(error),
+                }
+            })?;
         if let Some(snapshot) = &descriptor.model_system {
             snapshot
                 .validate(&messages)
