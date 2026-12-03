@@ -52,6 +52,14 @@ pub fn samples() -> AreaSamples {
         name: "improvement",
         commands: vec![
             command(
+                "report_improvement",
+                json!({"operation_id": "report-1", "project": "project-1", "candidate": "cand-1", "expected_revision": "4", "expected_settings": "a".repeat(64)}),
+            ),
+            command(
+                "confirm_issue_submission",
+                json!({"operation_id": "confirm-1", "project": "project-1", "draft_ref": "report-1", "expected_digest": "b".repeat(64)}),
+            ),
+            command(
                 "mark_improvement_reviewed",
                 json!({"operation_id": "op-3", "project": "project-1",
                        "candidate": "cand-1", "expected_revision": "4"}),
@@ -78,8 +86,15 @@ pub fn samples() -> AreaSamples {
             ),
             query("get_improvement_operation", json!({"operation_id": "op-1"})),
             query("get_improvement_update", json!({"operation_id": "op-3"})),
+            query(
+                "get_issue_submission",
+                json!({"project": "project-1", "draft_ref": "report-1"}),
+            ),
         ],
         ui_events: vec![
+            de::<UiEvent>(
+                json!({"type": "improvement", "payload": {"type": "issue_submission_changed", "payload": {"draft_ref": "report-1"}}}),
+            ),
             de::<UiEvent>(json!({"type": "improvement", "payload": {
                 "type": "improvement_operation_changed", "payload": {"view": view(json!({"type": "ready"}))}}})),
             de::<UiEvent>(json!({"type": "improvement", "payload": {
@@ -88,6 +103,10 @@ pub fn samples() -> AreaSamples {
                     json!({"revision": "5", "changed": true, "draft_file": "cand-1.issue.md"}))}}})),
         ],
         query_replies: vec![
+            reply(
+                "submission",
+                json!({"draft_ref": "report-1", "state": {"status": "awaiting_confirmation", "preview": {"repository": "github.com/owner/repo", "title": "[evorch] A report", "body": "Unverified observation\n", "digest": "b".repeat(64)}}}),
+            ),
             reply(
                 "list",
                 json!({"operation": view(json!({"type": "ready"})), "data": {
@@ -98,6 +117,7 @@ pub fn samples() -> AreaSamples {
                 "detail",
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "summary": summary(),
+                    "issue_reporting": {"mode": "confirm", "repository": "github.com/owner/repo", "settings_digest": "a".repeat(64)},
                     "evidence": {"text": "{\"busy\":true}", "total_bytes": 13, "truncated": false},
                     "draft_file": "cand-1.md", "run": "run-1", "recent_runs": ["run-1", "run-2"],
                     "created_ms": 1699999000000u64, "reopened_count": 0}}),

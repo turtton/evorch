@@ -9,6 +9,7 @@ pub mod cursor_model;
 pub mod edit_tool;
 pub mod eval;
 pub mod idle_compaction;
+pub mod issue_submission;
 pub mod misc;
 pub mod model_attributes;
 pub mod model_preset;
@@ -48,6 +49,7 @@ pub use idle_compaction::{
     IDLE_THRESHOLD_PERCENT_DEFAULT, IDLE_THRESHOLD_PERCENT_MAX, IDLE_THRESHOLD_PERCENT_MIN,
     IdleCompactionConfig, IdleDelay, IdleProviderConfig, idle_default_delay_minutes,
 };
+pub use issue_submission::{IssueRepository, IssueSubmissionConfig, IssueSubmissionMode};
 pub use misc::{
     DiagnosticPersistence, DiagnosticsConfig, MetricsConfig, PermissionConfig,
     SelfImprovementConfig,
@@ -143,6 +145,8 @@ pub struct Config {
     pub storage: StorageConfig,
     /// スレッドに紐づいた PR の追跡（ADR 0043、既定で無効。信頼済みセクション）。
     pub pull_requests: PullRequestsConfig,
+    /// Explicit GitHub issue reporting (trusted user configuration only).
+    pub issue_submission: IssueSubmissionConfig,
 }
 
 impl Default for Config {
@@ -174,6 +178,7 @@ impl Default for Config {
             eval: EvalConfig::default(),
             storage: StorageConfig::default(),
             pull_requests: PullRequestsConfig::default(),
+            issue_submission: IssueSubmissionConfig::default(),
         }
     }
 }

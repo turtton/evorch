@@ -68,6 +68,7 @@
         "recorder",
         "routing",
         "secret-guard",
+        "issue-report",
         "workbench-authority",
         "workbench-client",
         "workbench-host",

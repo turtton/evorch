@@ -16,6 +16,8 @@ pub enum ChildKind {
     SandboxSession,
     /// A pull request source such as `gh`.
     PullRequestSource,
+    /// Explicit GitHub issue submission.
+    IssueSubmission,
     /// A shell job. Registered by the shell job runtime (07b-3), not here.
     ShellJob,
     /// An evaluation child.
@@ -35,6 +37,7 @@ impl ChildKind {
             Self::McpStdio => "mcp-stdio",
             Self::SandboxSession => "sandbox-session",
             Self::PullRequestSource => "pull-request-source",
+            Self::IssueSubmission => "issue-submission",
             Self::ShellJob => "shell-job",
             Self::Eval => "eval",
             Self::Probe => "probe",

@@ -432,6 +432,7 @@ impl Inner {
     pub(super) async fn save_feature_settings(
         &self,
         save: SaveFeatureSettings,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
     ) -> Result<Done, Failure> {
         // Held to the end: the write, the effective configuration read after it, what is
         // applied from that and the announcement are one step for every other save.
@@ -459,6 +460,7 @@ impl Inner {
             };
             let revision = store.save_edited(
                 &quoted,
+                verified.as_ref(),
                 |text, baseline| {
                     let edit = edit_of(&changes, baseline)?;
                     edit_feature_settings_text(text, &edit, baseline).map_err(SaveError::from)

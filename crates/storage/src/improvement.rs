@@ -561,6 +561,67 @@ pub(crate) fn attach_draft(
     )? > 0)
 }
 
+/// Candidate selected by the human plus the authoritative latest row and a
+/// count of retained observations. Uses the same row order as candidate intake.
+pub struct ImprovementObservation {
+    pub selected: ImprovementCandidate,
+    pub latest_id: String,
+    pub latest_revision: u64,
+    pub latest_status: ImprovementStatus,
+    pub occurrences: u64,
+}
+
+impl Database {
+    pub fn improvement_observation(
+        &self,
+        project: &str,
+        candidate: &str,
+    ) -> Result<Option<ImprovementObservation>, StorageError> {
+        // A read transaction prevents a writer from changing the selected row
+        // between resolving its dedup key and reading the retained group.
+        let tx = self.conn.unchecked_transaction()?;
+        improvement_observation_in(&tx, project, candidate)
+    }
+}
+
+pub(crate) fn improvement_observation_in(
+    conn: &Connection,
+    project: &str,
+    candidate: &str,
+) -> Result<Option<ImprovementObservation>, StorageError> {
+    let Some(selected) = candidate_in(conn, candidate)?.filter(|row| row.project == project) else {
+        return Ok(None);
+    };
+    let mut statement = conn.prepare(
+        "SELECT candidate_id, occurrences FROM improvement_candidates
+         WHERE project = ?1 AND dedup_key = ?2 ORDER BY rowid DESC",
+    )?;
+    let mut rows = statement.query(params![project, selected.dedup_key])?;
+    let mut latest_id: Option<String> = None;
+    let mut occurrences = 0_u64;
+    while let Some(row) = rows.next()? {
+        if latest_id.is_none() {
+            latest_id = Some(row.get(0)?);
+        }
+        occurrences = occurrences
+            .checked_add(row.get(1)?)
+            .ok_or(StorageError::OutOfRange("issue observation count"))?;
+    }
+    let Some(latest_id) = latest_id else {
+        return Ok(None);
+    };
+    let Some(latest) = candidate_in(conn, &latest_id)? else {
+        return Ok(None);
+    };
+    Ok(Some(ImprovementObservation {
+        selected,
+        latest_id,
+        latest_revision: crate::management::improvement_revision(&latest),
+        latest_status: latest.status,
+        occurrences,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

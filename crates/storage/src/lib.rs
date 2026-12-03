@@ -75,6 +75,7 @@ pub mod goal_usage_test_support;
 pub mod host_input;
 pub mod improvement;
 pub mod inspect;
+pub mod issue_submissions;
 pub mod lane_control;
 pub mod lane_delivery;
 pub mod lane_instructions;

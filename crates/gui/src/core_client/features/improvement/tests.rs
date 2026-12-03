@@ -12,7 +12,12 @@ use workbench_protocol::{
     management::{DenialReason, ImprovementState},
     namespaces::{
         diagnostics::{BoundedText, ReadOutcome},
-        improvement::{ImprovementList, ImprovementSeverity, ImprovementSource},
+        improvement::{
+            ImprovementList, ImprovementSeverity, ImprovementSource,
+            submission::{
+                IssuePreview, IssueReporting, ReportingMode, SubmissionState, SubmissionView,
+            },
+        },
     },
     operation::{OperationState, OperationView},
     views::Page,
@@ -103,6 +108,7 @@ fn candidates_the_switch_and_a_detail_follow_what_the_core_answered() {
             Box::new(ReadOutcome {
                 operation: view(&get.operation_id, OperationState::Ready),
                 data: Some(ImprovementDetail {
+                    issue_reporting: None,
                     summary: summary("cand-a", ImprovementStatus::New),
                     evidence: BoundedText {
                         text: "the tool exited 2".into(),
@@ -155,6 +161,12 @@ fn an_answer_for_a_project_no_longer_shown_is_dropped_and_only_queries_are_sent(
 
 fn screen_with_detail()
 -> egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen> {
+    screen_with_reporting(None)
+}
+
+fn screen_with_reporting(
+    issue_reporting: Option<IssueReporting>,
+) -> egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen> {
     let mut screen = screen(Box::<ImprovementFeature>::default(), None);
     let first = asked(&mut screen);
     let list = list_of(&first[0]);
@@ -193,6 +205,7 @@ fn screen_with_detail()
             Box::new(ReadOutcome {
                 operation: view(&get.operation_id, OperationState::Ready),
                 data: Some(ImprovementDetail {
+                    issue_reporting,
                     summary: item,
                     evidence: BoundedText {
                         text: "evidence".into(),
@@ -460,6 +473,7 @@ fn a_failed_further_page_is_retried_from_the_first_page_and_the_detail_retry_rec
             Box::new(ReadOutcome {
                 operation: view(&get.operation_id, OperationState::Ready),
                 data: Some(ImprovementDetail {
+                    issue_reporting: None,
                     summary: summary("cand-b", ImprovementStatus::New),
                     evidence: BoundedText {
                         text: "evidence".into(),
@@ -493,4 +507,93 @@ fn a_time_past_what_chrono_holds_reads_as_unknown_and_an_ordinary_one_as_legacy(
             ("unknown time".into(), "Unknown creation time".into())
         );
     }
+}
+
+#[test]
+fn issue_submission_cancel_and_disconnect_do_not_send_and_confirm_quotes_server_digest() {
+    use workbench_protocol::commands::CommandReply;
+
+    let mut screen = screen_with_reporting(Some(IssueReporting {
+        mode: ReportingMode::Confirm,
+        repository: "github.com/owner/repo".into(),
+        settings_digest: "a".repeat(64),
+    }));
+    assert!(asked(&mut screen).is_empty());
+    screen.get_by_label("Report to GitHub…").click();
+    let sent = asked(&mut screen);
+    let Command::Improvement(ImprovementCommand::ReportImprovement(report)) = command_of(&sent[0])
+    else {
+        panic!("expected report")
+    };
+    assert_eq!(report.expected_revision.0, 5);
+    assert_eq!(report.expected_settings, "a".repeat(64));
+    let draft_ref = report.operation_id.clone();
+    let preview = IssuePreview {
+        repository: "github.com/owner/repo".into(),
+        title: "[evorch] Preview title".into(),
+        body: "Unverified observation\n\nExact full body\n".into(),
+        digest: "b".repeat(64),
+    };
+    answer(
+        &mut screen,
+        sent[0].tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::Submission(SubmissionView {
+                draft_ref: draft_ref.clone(),
+                state: Some(SubmissionState::AwaitingConfirmation {
+                    preview: preview.clone(),
+                }),
+            }),
+        )))),
+    );
+    screen.get_by_label("Destination: github.com/owner/repo");
+    screen.get_by_label("[evorch] Preview title");
+    screen.get_by_label("Cancel").click();
+    assert!(asked(&mut screen).is_empty());
+    assert!(screen.query_by_label("Send this content").is_none());
+    screen.get_by_label("Review GitHub report").click();
+    assert!(asked(&mut screen).is_empty());
+    screen.get_by_label("Send this content").click();
+    let sent = asked(&mut screen);
+    assert_eq!(sent.len(), 1);
+    let Command::Improvement(ImprovementCommand::ConfirmIssueSubmission(confirm)) =
+        command_of(&sent[0])
+    else {
+        panic!("expected confirm")
+    };
+    assert_eq!(confirm.draft_ref, draft_ref);
+    assert_eq!(confirm.expected_digest, preview.digest);
+    answer(
+        &mut screen,
+        sent[0].tag,
+        FeatureReply::Command(Err(FeatureError::outcome_unknown("connection lost"))),
+    );
+    let check = asked(&mut screen);
+    assert_eq!(check.len(), 1);
+    let Query::Improvement(ImprovementQuery::GetIssueSubmission(get)) = query_of(&check[0]) else {
+        panic!("status lookup")
+    };
+    assert_eq!(get.draft_ref, draft_ref);
+    assert_eq!(get.project, confirm.project);
+    assert!(screen.query_by_label("Send this content").is_none());
+}
+
+#[test]
+fn issue_submission_auto_names_the_repository_before_any_command() {
+    let mut screen = screen_with_reporting(Some(IssueReporting {
+        mode: ReportingMode::Auto,
+        repository: "github.com/owner/repo".into(),
+        settings_digest: "a".repeat(64),
+    }));
+    assert!(asked(&mut screen).is_empty());
+    screen
+        .get_by_label("Report to github.com/owner/repo without confirmation")
+        .click();
+    let sent = asked(&mut screen);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        command_of(&sent[0]),
+        Command::Improvement(ImprovementCommand::ReportImprovement(_))
+    ));
+    assert!(screen.query_by_label("Send this content").is_none());
 }

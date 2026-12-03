@@ -425,6 +425,16 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ("improvement_candidates", Keep, "learning is kept"),
     ("improvement_intake", Keep, "learning is kept"),
     (
+        "issue_submissions",
+        Keep,
+        "send fences and receipts outlive candidates and threads",
+    ),
+    (
+        "issue_submission_drafts",
+        Keep,
+        "scope-bound previews and receipts are retrievable after reconnect",
+    ),
+    (
         "improvement_observations",
         Keep,
         "cross-owner replay receipts outlive threads and candidate retention",

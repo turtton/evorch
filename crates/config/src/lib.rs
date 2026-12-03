@@ -102,3 +102,4 @@ pub use types::{
     IDLE_THRESHOLD_PERCENT_DEFAULT, IDLE_THRESHOLD_PERCENT_MAX, IDLE_THRESHOLD_PERCENT_MIN,
     IdleCompactionConfig, IdleDelay, IdleProviderConfig, idle_default_delay_minutes,
 };
+pub use types::{IssueRepository, IssueSubmissionConfig, IssueSubmissionMode};

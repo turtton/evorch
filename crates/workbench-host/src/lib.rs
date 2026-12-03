@@ -25,6 +25,7 @@ pub mod commands;
 pub mod connections;
 pub mod ingress;
 pub mod invocations;
+pub mod issue_submission;
 pub mod lane;
 pub mod lane_delivery;
 pub mod lane_management;
