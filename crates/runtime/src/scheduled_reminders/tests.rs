@@ -99,8 +99,8 @@ fn the_list_preview_is_cut_on_a_character_boundary() {
     let (cut, truncated) = preview(&body);
     assert!(truncated);
     assert!(cut.len() <= PREVIEW_BYTES && body.starts_with(&cut));
-    assert_eq!(preview(&"a".repeat(PREVIEW_BYTES)).1, false);
-    assert_eq!(preview(&"a".repeat(PREVIEW_BYTES + 1)).1, true);
+    assert!(!preview(&"a".repeat(PREVIEW_BYTES)).1);
+    assert!(preview(&"a".repeat(PREVIEW_BYTES + 1)).1);
 }
 
 #[test]

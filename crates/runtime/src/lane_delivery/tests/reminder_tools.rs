@@ -110,7 +110,7 @@ impl Run {
                 )),
                 _ => None,
             })
-            .last()
+            .next_back()
             .expect("the call has a result in the next request");
         let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
         (is_error, body)
