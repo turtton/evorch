@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString};
 
 /// Upper bound on the number of arenas, main arena included.
-pub const ARENA_MAX: i32 = 2;
+pub const ARENA_MAX: i32 = 1;
 
 /// Emitted when glibc rejects the cap. Fixed text: nothing from the environment is echoed.
 pub const WARNING: &str =
@@ -104,10 +104,10 @@ mod tests {
 
     #[test]
     fn an_unconfigured_environment_gets_the_cap_without_a_warning() {
-        assert_eq!(run(&[], true), (Outcome::Applied, Some(ARENA_MAX), None));
+        assert_eq!(run(&[], true), (Outcome::Applied, Some(1), None));
         assert_eq!(
             run(&[("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0")], true),
-            (Outcome::Applied, Some(ARENA_MAX), None)
+            (Outcome::Applied, Some(1), None)
         );
     }
 
@@ -168,6 +168,9 @@ mod tests {
             if std::env::var_os(CASE).is_none() {
                 return;
             }
+            // libtest can allocate another arena before calling this test on its
+            // worker thread. mallopt limits new arenas; it doesn't remove old ones.
+            let before = arena_count();
             let outcome = configure_at_entry();
             let allocated = Arc::new(Barrier::new(THREADS + 1));
             let release = Arc::new(Barrier::new(THREADS + 1));
@@ -188,10 +191,10 @@ mod tests {
             for worker in workers {
                 worker.join().unwrap();
             }
-            println!("\nPROBE outcome={outcome:?} arenas={arenas}");
+            println!("\nPROBE outcome={outcome:?} before={before} arenas={arenas}");
         }
 
-        fn probe(env: &[(&str, &str)]) -> (String, usize) {
+        fn probe(env: &[(&str, &str)]) -> (String, usize, usize) {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -218,41 +221,40 @@ mod tests {
                 .find_map(|w| w.strip_prefix("outcome="))
                 .unwrap()
                 .to_owned();
-            let arenas = line
-                .split_whitespace()
-                .find_map(|w| w.strip_prefix("arenas="))
-                .unwrap()
-                .parse()
-                .unwrap();
-            (outcome, arenas)
+            let count = |key| {
+                line.split_whitespace()
+                    .find_map(|w| w.strip_prefix(key))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            (outcome, count("before="), count("arenas="))
         }
 
         #[test]
-        fn threads_holding_memory_at_once_share_at_most_the_capped_arenas() {
-            let (outcome, arenas) = probe(&[]);
+        fn threads_holding_memory_at_once_do_not_create_more_arenas_by_default() {
+            let (outcome, before, arenas) = probe(&[]);
             assert_eq!(outcome, "Applied");
-            assert!(
-                (1..=ARENA_MAX as usize).contains(&arenas),
-                "arenas={arenas}"
-            );
+            assert_eq!(arenas, before);
         }
 
         #[test]
         fn an_unrelated_tunable_does_not_suppress_the_cap() {
-            let (outcome, arenas) = probe(&[("GLIBC_TUNABLES", "glibc.malloc.tcache_count=1")]);
+            let (outcome, before, arenas) =
+                probe(&[("GLIBC_TUNABLES", "glibc.malloc.tcache_count=1")]);
             assert_eq!(outcome, "Applied");
-            assert!(arenas <= ARENA_MAX as usize, "arenas={arenas}");
+            assert_eq!(arenas, before);
         }
 
         #[test]
         fn an_operator_chosen_limit_is_honoured_and_not_overwritten() {
-            let (outcome, arenas) = probe(&[("MALLOC_ARENA_MAX", "4")]);
+            let (outcome, _, arenas) = probe(&[("MALLOC_ARENA_MAX", "4")]);
             assert_eq!(outcome, "ExternalOverride");
             assert!(arenas <= 4, "arenas={arenas}");
-            let (outcome, arenas) = probe(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=3")]);
+            let (outcome, _, arenas) = probe(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=3")]);
             assert_eq!(outcome, "ExternalOverride");
             assert!(arenas <= 3, "arenas={arenas}");
-            let (outcome, _) = probe(&[("MALLOC_ARENA_MAX", "")]);
+            let (outcome, _, _) = probe(&[("MALLOC_ARENA_MAX", "")]);
             assert_eq!(outcome, "ExternalOverride");
         }
     }
