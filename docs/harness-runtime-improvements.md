@@ -265,11 +265,13 @@ Network-only access does not restore host credentials, configuration files, or
 agent sockets. Request the narrowest scope that supplies the required resources;
 a host dependency already known from the task can justify requesting unsandboxed
 execution directly. Network and unsandboxed commands need a nonempty justification
-and review. Automatic review, user review, or disabled escalation depends on current
-settings. A request does not itself establish approval. On denial, the model must
-use the actual returned reason instead of guessing a GUI prompt or user refusal.
+and follow the current [escalation mode](harness-reliability.md#escalation-modes-and-automatic-review):
+automatic purpose and risk review, user confirmation, refusal, or unreviewed
+execution in `yolo`. A request does not itself establish approval. On denial, the
+model must use the actual returned reason instead of guessing a GUI prompt or
+user refusal.
 
-Reviewed host execution inherits native environment names and values, including
+Host execution inherits native environment names and values, including
 non-UTF-8 values, without copying them into command metadata or Debug output.
 It inherits the evorch process, not an interactive login shell; shell startup
 configuration is not loaded automatically. Unchecked DirectSandbox and delivery
@@ -299,7 +301,7 @@ before/after estimates. Historical progress does not become a live timer on rest
 
 Sandbox preflight checks the actual launch executable and cwd. A missing sandbox
 binary is reported before launch; there is no fallback to an unconfined process.
-Existing per-escalation review and permission policy are retained.
+The configured policy still applies to each escalation.
 
 ## Repeatable checks
 

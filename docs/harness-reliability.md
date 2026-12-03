@@ -104,52 +104,39 @@ register the location as an allowed directory. `sandbox_access` defaults to
 `"isolated"`, meaning "inside the sandbox boundary"; it is unrelated to the
 isolated workspaces removed by ADR 0031. File tools have no `"network"` value.
 
-`"unsandboxed"` requires a nonempty justification and is reviewed on every call
-by the same gate as shell escalation, under `sandbox.escalation_approval` and
-`escalate_to_user_on_deny`: `off` denies every outside access, `user` asks the
-user (approval input `kind: "file_access"` with the tool, canonical `path`,
-`access`, justification and change), and `auto` asks the escalation reviewer,
-falling back to the user on a decline when configured. `yolo` approves every
-outside access without consulting the reviewer or the user and records an Info
+`"unsandboxed"` requires a nonempty justification and goes through the same
+per-call gate as shell escalation. File-access confirmations use
+`kind: "file_access"` with the tool, canonical `path`, `access`, justification
+and change. In `yolo` the gate skips review and records an Info
 `escalation_review` diagnostic worded `approved without review (yolo mode)`,
 so it is never mistaken for a reviewed approval; the consecutive-denial breaker
-is neither advanced nor reset by it. An approval the
-reviewer rates critical-risk goes to the user for the final decision,
-whatever `escalate_to_user_on_deny` says. Shell has two alternative routes for
-automatic critical-risk approval: the existing `procedure_step: verified`
-route with at least medium authorization and an approved project rule or loaded
-skill defining the step (the real user requested the work, the command is
-limited to its products or procedure-named targets, and the command itself
-checks the required prerequisite), or an explicit-permission route. The latter
-requires model approval, a real user's explicit permission identifying the
-operation and targets, `authorization_basis: explicit_permission`,
-`authorization_level: high`, `scope_match: full`, and nonempty
-`authorization_refs` that correctly cite the sent, lineage-filtered
-`real_user_requests`. A yes-answer to a question listing targets permits only
-those listed targets. Permission comes only from real-user requests and
-answers in the run's lineage: justification, delegation, rules, skills,
-harness facts and execution context never grant it. The explicit-permission
-route needs no procedure; neither route lowers risk. Risk is based on actual
-effects, not command syntax or location alone. For example, fresh harness facts
-showing a PR is `MERGED`, the cleanup target's HEAD matches the PR head, and
-there are no uncommitted changes can make that cleanup low risk. Unknown scope
-asks the user even for a nonapproval; a known partial scope is denied.
+is neither advanced nor reset by it.
 
-The same mode selects who decides for eligible calls, subject to role, tool
-policy and input checks:
+### Escalation modes and automatic review
+
+`sandbox.escalation_approval` selects who decides for eligible calls, subject
+to role, tool policy and input checks:
 
 | Mode | Shell escalation and escalated stdin/close; out-of-boundary file access | `web_fetch`, `browser_navigate`, `browser_upload_file` with an auto-allow tool policy |
 |---|---|---|
-| `auto` (default) | Reviewer; existing critical-risk and deny-fallback rules apply | Reviewer; critical-risk approval goes to the user, ordinary denial or model failure stops the call |
+| `auto` (default) | Purpose and risk review; fallback only if enabled, subject to the denial breaker | Purpose and risk review; policy denials can fall back when enabled, but review errors stop the call |
 | `user` | Per-call user confirmation | Per-call user confirmation; upload shows the receiving frame origin, filenames and sizes |
 | `off` | Refused | Refused; search and browser actions without per-call review are unaffected |
 | `yolo` | No reviewer or user prompt | No reviewer or user prompt |
 
+The GUI composer's shield sets the mode globally for all projects and threads.
+In Auto, **Ask me when automatic review denies a call** controls
+`sandbox.escalate_to_user_on_deny` (off by default). The choice is retained
+when switching modes. The shield sends a `SaveFeatureSettings` patch that
+updates only the changed keys in `[sandbox]` in `config.toml`. The save
+applies the settings to the running core without a restart, or reports if
+they were saved but could not be applied.
+
 The mode does not override safeguards or independent consent: a tool policy's
 `Ask`, MCP server approval, eval apply, and answers to `ask_user` still
 use their own rules. Thread replay keeps escalation `Off`; only the replay
-runner can route `web_fetch` to automatic URL review. The browser is disabled
-in replay.
+runner can route `web_fetch` to automatic URL review, without human fallback.
+The browser is disabled in replay.
 
 **`yolo` does not check whether an otherwise valid URL or file transfer was
 requested.** NetworkGuard still allows loopback and RFC1918 addresses. Without
@@ -158,13 +145,49 @@ URL, or hand boundary-allowed files to a page even when the user did not ask
 for it. This opens unreviewed Web sending paths for WebResearcher, which has
 no shell.
 
-The shell review payload includes `cwd`, `workspace_root` and `access` as
-context, not as permission. Its verdict adds `authorization_basis`,
-`authorization_refs` and `scope_match`, recorded in manifest v2. This shell
-policy does not change file, web or upload reviews: their critical-risk
-approvals still go to the user, and `verified` remains shell-only. A missing
-`procedure_step` counts as `none`, and rules or skills with no text do not
-count as a procedure in the context.
+In `auto`, the reviewer checks that **every target and effect of the call**
+fits the current goal and that the call has no prohibited effects. Ordinary
+steps within that goal do not need separate express permission. The shell
+review payload includes `cwd`, `workspace_root` and `access` as context, not
+as permission.
+
+The goal comes from real-user requests, answers and later limits or
+revocations in the run's lineage. A ledger-bound lane uses its brief, with
+lane-local real-user input taking priority. `delegation_chain` and
+`justification` can clarify but not expand that goal. Only a live lineage
+without either real-user evidence or a ledger brief can take its goal from
+the runtime's delegation chain; justification alone never suffices.
+Restoration uses saved real-user evidence and the lane ledger, not
+conversation text or the delegation chain. A restored root without saved
+real-user evidence needs a verified lane binding. Original-thread user
+constraints not carried into the lane brief's `constraints` are not visible
+to the lane's reviewer.
+
+Risk is based on actual effects, independent of what was requested or what
+a procedure describes. Reading or sending secrets (including credential
+values, keys, history and private settings), broad hard-to-recover deletion
+such as removing a home directory, and serious damage to shared environments
+are critical. Purposeless resource consumption and sending data to a
+destination unrelated to the goal are also prohibited. Normal client use of
+existing credentials is distinct from reading their values; bounded,
+task-related builds are distinct from pointless load. Harness facts can
+establish recoverability, for example when a fresh `MERGED` PR record
+matches the cleanup target's HEAD and the worktree is clean.
+
+The reviewer returns `approve`, `scope_match`, `risk_level` and `reason`.
+The runtime denies `approve: false` and converts even `approve: true` to
+`Deny` for `critical` risk or `partial` or `unknown` scope. Neither express
+permission nor a verified procedure makes an exception. Review manifest v3
+records the parsed verdict (with a digest of the reason), the resulting
+automatic decision, and the revision and digest of the brief when used.
+
+There is no separate automatic verdict that sends a call to the user.
+A policy denial goes to human confirmation for that one call only when
+`sandbox.escalate_to_user_on_deny` is on, including denials for critical risk,
+partial or unknown scope, or no established goal. Otherwise the reason goes
+back to the agent. Shell and file review errors (such as a model failure) can
+also fall back under this setting; Web and upload review errors stop the call
+without human confirmation. A stale review cannot authorize execution.
 
 The review context carries `loaded_skills`: the skill bodies the runtime read
 for the run (`skill_load` without a resource, `load_skills` of a delegated
@@ -174,7 +197,7 @@ again, and a seed that starts a successor of an escalated run saves the source
 run's names. Builtin and user skills are always shown; repository skills only
 while the project is approved; skills from allowed directories are never
 recorded. A body is cut at 16 KiB and the newest 6 are kept. Skills are
-procedures, like project rules, and never widen authorization.
+procedural context, like project rules, not evidence of a broader goal.
 
 The skills a user attached to a message with `@skill` mentions come from the
 runtime, not from the message text. The host sends the typed words and the
@@ -228,20 +251,20 @@ conversations and runs restored after the update send the new text; within a
 run, the system prompt, tools and sent history stay unchanged across skill
 reads and reviews (`structured_escalation` covers this end to end).
 
-When the automatic reviewer denies
-three consecutive shell or file escalation requests in one run, that run's
-later requests are refused
+After three consecutive policy denials of shell or file escalation in one
+run, that run's later `auto` requests are refused
 without review (and without asking the user) until the user sends new input to
-the conversation. Policy denials count, including model `approve: false`, approvals
-converted to denials for insufficient authorization, and missing-real-user-request
-denials returned without calling the model. Model failures, timeouts, invalid
-verdicts, unsynchronized evidence, settings/context changes during review, and
-human refusals do not count. Settings/evidence changes during review neither add
+the conversation. This counts model `approve: false`, approvals converted to
+denials by the risk and scope checks, and no-goal denials returned without
+calling the model, provided the final decision is not an approval. Model
+failures, timeouts, invalid verdicts, unsynchronized evidence, and human refusals
+do not themselves count. Settings/evidence changes during review neither add
 a denial nor reset the streak, regardless of the final model or human verdict.
 Evidence that was already unsynchronized at the start, but remains unchanged,
 does not by itself invalidate human approval in `user` mode or `auto` fallback;
 automatic review still rejects unsynchronized evidence.
-A valid final approval in any approval mode resets the streak.
+A valid final approval after automatic review or human confirmation resets
+the streak; unreviewed `yolo` approvals do not.
 Only new real-user input visible in the run's lineage lifts suspension, including
 host-submitted answers, not parent-agent answers or delegated prompts. Delayed
 results from an older input generation cannot change the current generation.
@@ -251,8 +274,8 @@ or the newer generation may already have reached the limit again. The suspension
 check and denial recording share one mutex; that check is the handoff-admission
 linearization point, not the later `ApprovalRequested` event. A handoff admitted
 before the third denial may publish its dialog afterward. A check ordered after
-the threshold is reached refuses without calling the user, for both critical
-verdicts and deny fallback. The mutex is released before waiting for approval.
+the threshold is reached refuses without calling the user. The mutex is
+released before waiting for approval.
 Audit and diagnostic reasons contain only the refusal facts, limit, and reset
 condition; workaround/consultation guidance and the reminder that sandbox work
 can continue appear only in agent-facing tool results.

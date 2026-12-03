@@ -87,12 +87,19 @@ outline cannot name, such as a canvas; refs stay the default.
     a few lines. The agent loses nothing by it: refs it does not show keep
     working, and `browser_snapshot` reads the whole page at any time.
 - `browser_navigate` and `web_fetch` follow `sandbox.escalation_approval` for
-  each URL. `auto` (default) asks the reviewer, `user` asks the user, `off`
-  refuses, and `yolo` skips review. In `off` you cannot open a URL with
-  `browser_navigate`, but click, back and forward on an already open page
-  still work. Back and forward revisit history entries, which load under the same
-  request policy; the back/forward cache is disabled, so every entry loads
-  again.
+  each URL when the tool policy would otherwise allow the call automatically.
+  `auto` (default) reviews whether all targets and effects fit the current
+  goal and whether they are safe. Critical risk and partial or unknown scope
+  are denied even if the reviewer proposes approval. A policy denial returns
+  its reason to the agent unless `sandbox.escalate_to_user_on_deny` is enabled;
+  then the user is asked to approve that one call. Review errors such as a
+  timeout or malformed verdict instead stop the call without asking the user.
+  See [Escalation modes and automatic review](harness-reliability.md#escalation-modes-and-automatic-review).
+  `user` asks the user, `off` refuses, and `yolo` skips review. In `off` you
+  cannot open a URL with `browser_navigate`, but click, back and forward on
+  an already open page still work. Back and forward revisit history entries,
+  which load under the same request policy; the back/forward cache is
+  disabled, so every entry loads again.
 - `browser_wait_for` waits until the active tab shows what the agent names:
   text appearing or disappearing in the outline's names and values, a ref
   appearing or disappearing, no request in flight, the URL containing some
@@ -124,9 +131,10 @@ outline cannot name, such as a canvas; refs stay the default.
   boundary. The ref must be a file input, and the files must be regular files.
   Upload follows the same four modes as navigation. In `auto` the reviewer
   checks the receiving document's URL and origin, the page URL, and the file
-  paths and sizes against the user's request. An ordinary denial or review
-  failure stops the upload. A critical approval goes to the user. In `user`
-  the confirmation shows the receiving frame's origin and filenames and sizes.
+  paths and sizes against the current goal. As with URL review, a policy
+  denial only reaches the user through the enabled deny fallback; a review
+  error stops the upload. Both `user` mode and `auto` fallback show the
+  receiving frame's origin and the filenames and sizes for confirmation.
   Core opens each approved file through its sandbox boundary and gives Chromium
   a private copy of exactly the bytes that passed the credential check. The copy
   keeps the resolved filename. Reviewed uploads send the same snapshot that was

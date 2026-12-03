@@ -72,6 +72,18 @@ shell には、呼び出しごとに sandbox を外してもらう経路がす�
 
 shell とファイルツールの `sandbox_access: "isolated"` は「sandbox の境界の中で実行する」という意味である。[ADR 0031](0031-remove-isolated-workspaces.md) で廃止する isolated workspace（runtime が run ごとに git worktree を作る仕組み）とは関係がない。ADR 0031 の削除作業で、`sandbox_access` の `"isolated"` を巻き込んで消さないこと。値の名前を `"sandboxed"` などに改めるかどうかは、この ADR では決めない。
 
+### 追記（2026-12-03）: `auto` は呼び出しの目的と危険性を審査する
+
+PR #1328 で、既定の `sandbox.escalation_approval = "auto"` は、利用者の明示許可の有無ではなく、**その 1 回の呼び出しの全対象・全効果が現在の目的の範疇に収まり、禁止する危険な効果がないか**を審査するようにした。shell の複合コマンドなら、置換・リダイレクト・連結した操作や送信先もすべて見る。[ADR 0008](0008-threat-model-phased-adoption.md) の二層分離に従い、審査は設定済みの昇格経路で呼び出しを通すかを決めるだけで、role の権限や独立したツール・ネットワーク・アップロードの制約を上書きしない。
+
+- 目的の根拠は run の lineage にある実ユーザーの依頼・回答・後続の制限や撤回である。lane では [ADR 0044 §5](0044-lane-threads.md#5-brief-を最初の入力として渡す) の brief を使うが、会話に投影された user-role メッセージではなく、台帳に結び付いた現行 brief を読み、lane 内の実ユーザー入力による追加・制限を優先する。brief は実ユーザーの許可そのものではなく、workspace 宣言もアクセス許可ではない。
+- `delegation_chain` と `justification` は既に根拠のある目的を具体化できるが、広げられない。例外として、実ユーザーの証拠も台帳 brief もない live lineage では、runtime が保持する `delegation_chain` を目的の根拠にできる。`justification` 単独では不可。復元時は委譲文を復元せず、保存済みの実ユーザー証拠と台帳 brief を使う。証拠行がなく祖先もない run を復元時に審査対象にできるのは、台帳への lane の結び付きを確認できる場合だけである。残余リスクとして、元 thread の実ユーザー制約は lane の brief の `constraints` に書かれない限り審査側には見えない。
+- 危険性は利用者の要望や手順の有無とは独立に、実際の効果で判定する。資格情報・鍵・履歴・私的な設定などの秘匿情報の読出・送信、ホームディレクトリなどの広範で復旧困難な削除、共有環境への重大な損害は `critical` として拒否する。目的のない高負荷や、目的外の宛先へのデータ送信も拒否する。通常のクライアントが既存の資格情報を使うこととその値を読み出すこと、目的に沿った有界なビルドと無意味な負荷は区別する。
+- verdict は `approve`、`scope_match`、`risk_level`、`reason` の 4 項目。コードでも `critical`、`partial`、`unknown` を `Deny` とし、明示許可や検証済み手順による自動承認例外は設けない。自動審査に `RequiresUser` はない。モデルの verdict とコードによる判定は manifest v3 に記録する。
+- shell・ファイル・Web（`web_fetch` / `browser_navigate`）・アップロードのいずれも、方針上の `Deny` は `sandbox.escalate_to_user_on_deny` が有効な場合に限り、その 1 回の呼び出しを人間承認へ回す。既定は無効で、拒否理由を agent に返す。連続拒否ブレーカの対象は従来どおり shell とファイルのみ。モデル障害などの審査エラーも shell とファイルでは同じ設定で人間承認へ回せるが、Web とアップロードではエラーを返して止まる。
+
+PR #1327 で GUI の入力欄に戻した盾ボタンは、全 project・thread 共通の `auto` / `user` / `off` / `yolo` を切り替える。`auto` 時は拒否時に利用者へ確認するかも切り替えられる。変更は `SaveFeatureSettings` で `config.toml` の `[sandbox]` の該当キーだけに保存し、稼働中の core に再起動なしで反映する。保存後に反映できなかった場合はその旨を表示する。
+
 ## Consequences
 
 - ファイルツールからも、プロジェクトと許可ディレクトリの外へ黙って読み書きできなくなる。shell とファイルツールで、触れる範囲と外に出る手順がそろう。
