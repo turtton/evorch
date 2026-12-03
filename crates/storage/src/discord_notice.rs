@@ -95,6 +95,7 @@ pub struct DiscordScanState {
     pub channel_id: String,
     pub destination_thread_id: String,
     pub generation: u64,
+    pub policy: u64,
     pub initialized: bool,
     pub cursor: Option<String>,
     pub scan_upper: Option<String>,

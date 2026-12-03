@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::normalize::{BlockKind, Ref, UNTRUSTED_NOTE, collapse_repeats, normalize};
+use super::normalize::{BlockKind, Ref, UNTRUSTED_NOTE, collapse_repeats};
 use super::{
     MAX_OUTPUT_BYTES, STORE_ERROR, Scope, bounded_notes, expression, fit, kind_label, literal,
     not_in_thread, role_label, snippet,
@@ -114,7 +114,7 @@ pub(super) fn run(scope: &Scope<'_>, args: GrepArgs) -> Result<Value, String> {
     let mut hits = Vec::new();
     let mut result_hits = Vec::new();
     for record in &records {
-        let Ok(mut normalized) = normalize(record, &scope.redactor) else {
+        let Ok(mut normalized) = scope.normalize(record) else {
             notes.push(format!("{} history could not be decoded", record.run_id));
             continue;
         };

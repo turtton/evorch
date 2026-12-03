@@ -124,6 +124,41 @@ fn text(s: &str) -> ScriptedResponse {
 }
 
 impl World {
+    fn compose(dir: &std::path::Path) -> (AgentRuntime, EventReceiver, Arc<Gate>) {
+        let loaded = config::Config::load(&config::LoadOptions {
+            project_dir: Some(dir.into()),
+            user_config_dir: Some(dir.join(config::PROJECT_CONFIG_DIR)),
+            read_env: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let bus = Arc::new(EventBus::new(4096));
+        let receiver = bus.subscribe();
+        let gate = Arc::new(Gate::default());
+        let mut executor = ToolExecutor::new(bus.clone());
+        executor.register(gate.clone()).unwrap();
+        executor.register(Arc::new(Unused)).unwrap();
+        let runtime = compose_runtime(RuntimeComposition {
+            config: &loaded,
+            bus,
+            executor: Arc::new(executor),
+            workspace: None,
+            credential_store: Arc::new(
+                sandbox::credential::FileCredentialStore::open(dir.join("credentials")).unwrap(),
+            ),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "DISCORD_CACHE_TEST_KEY",
+                "offline-test",
+            )])),
+            model_source: ModelSource::Configured,
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+            user_config_dir: Some(dir.join("empty-user")),
+        })
+        .unwrap()
+        .runtime;
+        (runtime, receiver, gate)
+    }
+
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
@@ -151,38 +186,7 @@ threshold=0.95
             ),
         )
         .unwrap();
-        let loaded = config::Config::load(&config::LoadOptions {
-            project_dir: Some(dir.path().into()),
-            user_config_dir: Some(dir.path().join(config::PROJECT_CONFIG_DIR)),
-            read_env: false,
-            ..Default::default()
-        })
-        .unwrap();
-        let bus = Arc::new(EventBus::new(4096));
-        let receiver = bus.subscribe();
-        let gate = Arc::new(Gate::default());
-        let mut executor = ToolExecutor::new(bus.clone());
-        executor.register(gate.clone()).unwrap();
-        executor.register(Arc::new(Unused)).unwrap();
-        let runtime = compose_runtime(RuntimeComposition {
-            config: &loaded,
-            bus,
-            executor: Arc::new(executor),
-            workspace: None,
-            credential_store: Arc::new(
-                sandbox::credential::FileCredentialStore::open(dir.path().join("credentials"))
-                    .unwrap(),
-            ),
-            env: Arc::new(routing::MapEnv::from_iter([(
-                "DISCORD_CACHE_TEST_KEY",
-                "offline-test",
-            )])),
-            model_source: ModelSource::Configured,
-            model_catalog_dir: Some(test_support::model_catalog_dir()),
-            user_config_dir: Some(dir.path().join("empty-user")),
-        })
-        .unwrap()
-        .runtime;
+        let (runtime, receiver, gate) = Self::compose(dir.path());
         let config = storage::StorageConfig {
             db_path: dir.path().join("cache.db"),
             ..Default::default()
@@ -462,6 +466,65 @@ threshold=0.95
         tokio::spawn(async move { runtime.drive_discord_delivery(THREAD).await })
     }
 
+    /// A new core process on the same database: nothing of the old runtime is live.
+    fn restart(self) -> Self {
+        let Self {
+            dir,
+            runtime,
+            mock,
+            store,
+            config,
+            cached,
+            run,
+            authority,
+            asked,
+            binding,
+            ..
+        } = self;
+        drop(runtime);
+        store.close();
+        let store = storage::Storage::open(config.clone()).unwrap();
+        let (runtime, receiver, gate) = Self::compose(dir.path());
+        let runtime =
+            runtime.with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+        runtime.declare_discord_intake(authority.clone());
+        Self {
+            dir,
+            runtime,
+            mock,
+            receiver,
+            store,
+            config,
+            cached,
+            gate,
+            run,
+            authority,
+            asked,
+            binding,
+        }
+    }
+
+    fn start_intake(&mut self) {
+        self.run = self
+            .runtime
+            .delegate_chat(
+                THREAD,
+                Role::Orchestrator,
+                "the owner resumes the intake. ".repeat(1000),
+                RunConfig {
+                    project_root: Some(self.binding.project_root.clone()),
+                    purpose: RunPurpose::DiscordIntake {
+                        generation: ConnectionGeneration::from_u64(1),
+                    },
+                    interactive: true,
+                    keep_alive: true,
+                    conversation: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
     async fn finish(self) {
         let _ = self.runtime.cancel(self.run);
         let _ = self.runtime.wait(self.run).await;
@@ -710,5 +773,60 @@ async fn suppressed_authors_leave_no_row_no_count_and_no_wake() {
         .unwrap();
     assert_eq!(notice.to_string().matches("\\\"notice\\\":").count(), 1);
     assert_eq!(w.count("SELECT COUNT(*) FROM discord_notices"), 1);
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_core_holds_notices_until_the_owner_resumes_the_intake_and_adopts_them_once() {
+    let w = World::new().await;
+    w.baseline();
+    assert_eq!(w.arrive(&["2001"], "2001"), 1);
+    let requests = w.requests().len();
+    let mut w = w.restart();
+    // The backlog survived the restart, but nothing starts or wakes anything on its own.
+    for _ in 0..2 {
+        assert_eq!(
+            w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+            DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
+        );
+        w.runtime.drive_pending_lane_deliveries().await.unwrap();
+    }
+    assert_eq!(
+        w.requests().len(),
+        requests,
+        "no provider request before the owner acts"
+    );
+    assert!(
+        w.runtime.list_agents().is_empty(),
+        "no run was started or restored"
+    );
+    assert_eq!(
+        w.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
+        1
+    );
+    assert_eq!(w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice'"), 0);
+    // The owner starts the intake again: the pending notice is adopted, once.
+    w.mock.enqueue(vec![text("fresh intake")]);
+    w.start_intake();
+    w.phase(AgentRunPhase::Waiting).await;
+    w.mock.enqueue(vec![text("handled notice")]);
+    assert_eq!(
+        w.drive().await.unwrap().unwrap(),
+        DiscordDeliveryOutcome::Delivered { notices: 1 }
+    );
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+        DiscordDeliveryOutcome::Empty
+    );
+    assert_eq!(w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice'"), 1);
+    let last = w.requests().pop().unwrap();
+    let notices = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.to_string().contains(DISCORD_NOTICE_SENTENCE))
+        .count();
+    assert_eq!(notices, 1);
     w.finish().await;
 }

@@ -1465,3 +1465,111 @@ fn overlong_thread_arguments_fail_without_echoing_or_probing() {
 
 #[path = "search_tests.rs"]
 mod search_phase_b;
+
+#[test]
+fn a_saved_discord_notice_is_never_shown_as_something_the_user_said() {
+    use storage::thread_index::{
+        BlockOrigin, BlockProvenance, ExcludedReason, MessageProvenance, PROVENANCE_FORMAT_VERSION,
+        ProvenanceEvidence, ProvenanceMap, ProvenanceStatus, SnapshotWrite,
+    };
+    let f = Fixture::new();
+    let own = f.own();
+    f.thread("intake", Some(f.project.path()), "run-300", |_| {});
+    let notice = "[Discord notification] NOTICE-MARKER discord:abc";
+    let messages = vec![
+        user(vec![text("hello owner-words")]),
+        user(vec![text(notice)]),
+        assistant(vec![text("handled")]),
+        user(vec![text("second owner-words")]),
+    ];
+    let block = |origin, excluded_reason| BlockProvenance {
+        block_index: 0,
+        origin,
+        excluded_reason,
+    };
+    let entry = |raw_index, origin, excluded_reason| MessageProvenance {
+        raw_index,
+        ordinal: raw_index,
+        blocks: vec![block(origin, excluded_reason)],
+    };
+    let write = SnapshotWrite {
+        record: RunContextRecord {
+            run_id: "run-300".into(),
+            role: "Orchestrator".into(),
+            name: "intake".into(),
+            parent_run_id: None,
+            config_json: json!({"thread_id": "intake"}).to_string(),
+            messages_json: serde_json::to_string(&messages).unwrap(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Checkpoint".into(),
+            restorable: false,
+            updated_at_ns: crate::run_store::review_time_ns(),
+            host_inputs_json: "[]".into(),
+        },
+        expected_snapshot_revision: None,
+        binding: None,
+        status: ProvenanceStatus::Verified {
+            evidence: ProvenanceEvidence::CompletePositionMap,
+        },
+        map: ProvenanceMap {
+            version: PROVENANCE_FORMAT_VERSION,
+            raw_message_count: 4,
+            checkpoint_count: 0,
+            messages: vec![
+                entry(0, BlockOrigin::Native, None),
+                entry(
+                    1,
+                    BlockOrigin::DiscordNotice {
+                        notification_ids: vec!["discord:abc".into()],
+                    },
+                    Some(ExcludedReason::GeneratedBoundary),
+                ),
+                entry(2, BlockOrigin::Native, None),
+                entry(3, BlockOrigin::Native, None),
+            ],
+        },
+    };
+    f.store().handle.save_snapshot_bundle(&write).unwrap();
+
+    let grepped = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "NOTICE-MARKER", "kinds": ["user"]}),
+        )
+        .unwrap();
+    assert_eq!(grepped["hits"], json!([]), "{grepped}");
+    let owner = f
+        .call(
+            own,
+            "thread_grep",
+            json!({"thread": "intake", "pattern": "owner-words", "kinds": ["user"]}),
+        )
+        .unwrap();
+    assert_eq!(owner["hits"].as_array().unwrap().len(), 2, "{owner}");
+    // The overview takes the user's last turns from the history and skips the notice, while
+    // the positions of the other messages stay the same.
+    let overview = f
+        .call(own, "thread_read", json!({"thread": "intake"}))
+        .unwrap();
+    assert!(
+        !overview.to_string().contains("NOTICE-MARKER"),
+        "{overview}"
+    );
+    assert!(
+        overview.to_string().contains("second owner-words"),
+        "{overview}"
+    );
+    let messages = f
+        .call(
+            own,
+            "thread_read",
+            json!({"thread": "intake", "view": "messages"}),
+        )
+        .unwrap();
+    assert!(
+        !messages.to_string().contains("NOTICE-MARKER"),
+        "{messages}"
+    );
+    assert!(messages.to_string().contains("run-300#3.0"), "{messages}");
+}

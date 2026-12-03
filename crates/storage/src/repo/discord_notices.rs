@@ -15,7 +15,7 @@ fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
     )?)
 }
 
-const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,unattended_batches";
+const STATE_COLUMNS: &str = "channel_id,destination_thread_id,generation,policy,initialized,cursor_message_id,scan_upper_message_id,scan_before_message_id,sync_incomplete,unattended_batches";
 
 pub(crate) fn scan_state(
     conn: &Connection,
@@ -30,12 +30,13 @@ pub(crate) fn scan_state(
                     channel_id: r.get(0)?,
                     destination_thread_id: r.get(1)?,
                     generation: r.get(2)?,
-                    initialized: r.get(3)?,
-                    cursor: r.get(4)?,
-                    scan_upper: r.get(5)?,
-                    scan_before: r.get(6)?,
-                    sync_incomplete: r.get(7)?,
-                    unattended_batches: r.get(8)?,
+                    policy: r.get(3)?,
+                    initialized: r.get(4)?,
+                    cursor: r.get(5)?,
+                    scan_upper: r.get(6)?,
+                    scan_before: r.get(7)?,
+                    sync_incomplete: r.get(8)?,
+                    unattended_batches: r.get(9)?,
                 })
             },
         )
@@ -62,11 +63,19 @@ pub(crate) fn commit_page(
     let mut outcome = DiscordPageOutcome::default();
     let channel = commit.channel_id.as_str();
     let thread = commit.destination_thread_id.as_str();
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM discord_scan_state WHERE destination_thread_id=?1 AND channel_id<>?2 AND generation>?3)",
+        params![thread, channel, commit.generation],
+        |r| r.get::<_, bool>(0),
+    )? {
+        // The intake moved to a connection newer than this scanner's.
+        return Err(conflict("stale_generation"));
+    }
     let mut state = match scan_state(&tx, channel)? {
         None => {
             tx.execute(
-                "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation) VALUES (?1,?2,?3)",
-                params![channel, thread, commit.generation],
+                "INSERT INTO discord_scan_state(channel_id,destination_thread_id,generation,policy) VALUES (?1,?2,?3,?4)",
+                params![channel, thread, commit.generation, commit.policy],
             )?;
             scan_state(&tx, channel)?.ok_or_else(|| conflict("scan_state_missing"))?
         }
@@ -81,10 +90,10 @@ pub(crate) fn commit_page(
                 [channel],
             )?;
             tx.execute(
-                "UPDATE discord_scan_state SET destination_thread_id=?2,generation=?3,initialized=0,
+                "UPDATE discord_scan_state SET destination_thread_id=?2,generation=?3,policy=?4,initialized=0,
                    cursor_message_id=NULL,scan_upper_message_id=NULL,scan_before_message_id=NULL,
                    sync_incomplete=0,unattended_batches=0 WHERE channel_id=?1",
-                params![channel, thread, commit.generation],
+                params![channel, thread, commit.generation, commit.policy],
             )?;
             outcome.restarted = true;
             scan_state(&tx, channel)?.ok_or_else(|| conflict("scan_state_missing"))?
@@ -93,6 +102,23 @@ pub(crate) fn commit_page(
             if state.destination_thread_id != thread {
                 return Err(conflict("destination_mismatch"));
             }
+            if commit.policy < state.policy {
+                return Err(conflict("stale_policy"));
+            }
+            if commit.policy > state.policy {
+                // Notices judged under an older policy are not deliverable, so they must
+                // not take room from those the new policy lets through.
+                tx.execute(
+                    "UPDATE discord_notices SET state='obsolete' WHERE channel_id=?1 AND state='pending' AND policy<?2",
+                    params![channel, commit.policy],
+                )?;
+                tx.execute(
+                    "UPDATE discord_scan_state SET policy=?2 WHERE channel_id=?1",
+                    params![channel, commit.policy],
+                )?;
+            }
+            let mut state = state;
+            state.policy = commit.policy;
             state
         }
     };
@@ -226,9 +252,12 @@ pub(crate) fn delivery_state(
     Ok(conn
         .query_row(
             "SELECT s.generation,s.unattended_batches,s.sync_incomplete,
-                    (SELECT COUNT(*) FROM discord_notices n WHERE n.destination_thread_id=?1 AND n.state='pending')
+                    (SELECT COUNT(*) FROM discord_notices n WHERE n.channel_id=s.channel_id
+                       AND n.generation=s.generation AND n.policy=s.policy
+                       AND n.destination_thread_id=?1 AND n.state='pending')
              FROM discord_scan_state s WHERE s.destination_thread_id=?1
-               AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)",
+               AND ?1 NOT IN (SELECT thread_id FROM thread_tombstones)
+             ORDER BY s.generation DESC LIMIT 1",
             [thread],
             |r| {
                 Ok(DiscordDeliveryState {
@@ -247,10 +276,14 @@ pub(crate) fn pending_destinations(
     after: &str,
 ) -> Result<Vec<String>, StorageError> {
     let mut statement = conn.prepare(
-        "SELECT DISTINCT destination_thread_id FROM discord_notices
-         WHERE state='pending' AND destination_thread_id>?1
-           AND destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
-         ORDER BY destination_thread_id LIMIT 20",
+        "SELECT DISTINCT n.destination_thread_id FROM discord_notices n
+           JOIN discord_scan_state s ON s.channel_id=n.channel_id AND s.generation=n.generation
+             AND s.policy=n.policy AND s.destination_thread_id=n.destination_thread_id
+         WHERE n.state='pending' AND n.destination_thread_id>?1
+           AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
+           AND NOT EXISTS (SELECT 1 FROM discord_scan_state newer
+             WHERE newer.destination_thread_id=n.destination_thread_id AND newer.generation>s.generation)
+         ORDER BY n.destination_thread_id LIMIT 20",
     )?;
     Ok(statement
         .query_map([after], |r| r.get(0))?
@@ -409,8 +442,9 @@ pub(crate) fn accept(
         )?;
     }
     tx.execute(
-        "UPDATE discord_scan_state SET unattended_batches=unattended_batches+1 WHERE destination_thread_id=?1",
-        [&claim.destination_thread_id],
+        "UPDATE discord_scan_state SET unattended_batches=unattended_batches+1
+         WHERE destination_thread_id=?1 AND generation=?2",
+        params![claim.destination_thread_id, claim.generation],
     )?;
     tx.commit()?;
     Ok(Some(snapshot))

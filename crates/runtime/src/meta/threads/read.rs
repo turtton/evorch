@@ -7,7 +7,7 @@ use storage::thread_index::{GuardedReference, GuardedResolution};
 use storage::threads::{RunTerminalSummary, ThreadRow, ThreadSource};
 
 use super::conversation::{Around, parse_around};
-use super::normalize::{Block, BlockKind, NormalizedRun, Ref, UNTRUSTED_NOTE, normalize};
+use super::normalize::{Block, BlockKind, NormalizedRun, Ref, UNTRUSTED_NOTE};
 use super::search::lineage;
 use super::visibility::Target;
 use super::{
@@ -203,7 +203,7 @@ fn overview(
             let last_error = records
                 .iter()
                 .find(|record| record.run_id == summary.run_id)
-                .and_then(|record| normalize(record, &scope.redactor).ok())
+                .and_then(|record| scope.normalize(record).ok())
                 .and_then(|run| last_tool_error(&run));
             Child {
                 summary: summary.clone(),
@@ -219,10 +219,7 @@ fn overview(
                 .store
                 .run_contexts_for(std::slice::from_ref(id))
                 .map_err(fail)?;
-            match record
-                .first()
-                .map(|record| normalize(record, &scope.redactor))
-            {
+            match record.first().map(|record| scope.normalize(record)) {
                 Some(Ok(run)) => last_exchanges(&run, 2),
                 Some(Err(_)) => {
                     notes.push(format!("{id} history could not be decoded"));
@@ -499,7 +496,8 @@ fn messages(
         Some(Around::Plain(reference)) => (fetch()?, Some(reference)),
         None => (fetch()?, None),
     };
-    let run = normalize(&record, &scope.redactor)
+    let run = scope
+        .normalize(&record)
         .map_err(|_| format!("thread_history_invalid: {run_id} history could not be decoded"))?;
     let count = run.messages.len();
     let (from, to) = match &around {

@@ -4,6 +4,8 @@ CREATE TABLE discord_scan_state (
  channel_id TEXT PRIMARY KEY,
  destination_thread_id TEXT NOT NULL,
  generation INTEGER NOT NULL CHECK(generation >= 1),
+ -- The policy version the channel was last committed under; an older scanner cannot move it back.
+ policy INTEGER NOT NULL CHECK(policy >= 1),
  -- The baseline was taken, so an empty channel is told apart from an unscanned one.
  initialized INTEGER NOT NULL DEFAULT 0 CHECK(initialized IN (0,1)),
  -- Newest message of a sweep whose every page was committed.

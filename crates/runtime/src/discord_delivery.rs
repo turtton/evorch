@@ -344,6 +344,12 @@ impl AgentRuntime {
         let Ok(store) = self.delivery_store() else {
             return;
         };
+        // A sync that is known to be incomplete is shown before the flag is cleared, so a
+        // crash between the page commit and its first diagnostic never hides the gap.
+        if matches!(store.handle.discord_delivery_state(thread.to_owned()), Ok(Some(s)) if s.sync_incomplete)
+        {
+            self.lane_delivery_diagnostic(None, "discord_sync_incomplete", thread);
+        }
         match store.handle.reset_discord_attention(thread.to_owned()) {
             Ok(changed) => {
                 if changed
