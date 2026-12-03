@@ -144,11 +144,25 @@ impl World {
         (runtime, receiver, gate)
     }
     async fn new(done: bool) -> Self {
+        Self::with_seed_tool(done, false).await
+    }
+
+    async fn with_seed_tool(done: bool, seed_tool: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
-            vec![text("initial answer")],
-            vec![MODEL.into()],
-        );
+        let mut responses = Vec::new();
+        if seed_tool {
+            responses.push(ScriptedResponse::tool_call(
+                "seed-work",
+                MODEL,
+                0,
+                "before-reminder-registration",
+                "read",
+                ["{}"],
+            ));
+        }
+        responses.push(text("initial answer"));
+        let mock =
+            StreamingMockOpenAi::spawn_with_prompt_cache_models(responses, vec![MODEL.into()]);
         std::fs::create_dir_all(dir.path().join(config::PROJECT_CONFIG_DIR)).unwrap();
         std::fs::write(
             config::project_main_config_path(dir.path()),
@@ -217,6 +231,10 @@ threshold=0.95
             host,
             authority,
         };
+        if seed_tool {
+            w.gate.started.notified().await;
+            w.gate.release.notify_one();
+        }
         w.phase(if done {
             AgentRunPhase::Done
         } else {
@@ -560,7 +578,7 @@ impl World {
 async fn exercise_scheduled_reminder_cache(route: ReminderRoute) {
     use storage::reminders::*;
     let done = route == ReminderRoute::Restart;
-    let mut w = World::new(done).await;
+    let mut w = World::with_seed_tool(done, true).await;
     if done {
         w.runtime.wait(w.run).await.unwrap();
     }
@@ -571,7 +589,10 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute) {
         .run_context(&w.run.to_string())
         .unwrap()
         .unwrap();
-    assert_eq!(before.len(), 1);
+    assert_eq!(before.len(), 2);
+    let sent_result = before[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(sent_result["role"], "tool");
+    assert_eq!(sent_result["tool_call_id"], "before-reminder-registration");
     if done {
         w = w.restart_for_reminder();
     }
@@ -628,11 +649,7 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute) {
     // worker committing a receipt or publishing a notification.
     w.gate.started.notified().await;
     let during = w.requests();
-    let first = if route == ReminderRoute::Running {
-        2
-    } else {
-        1
-    };
+    let first = before.len() + usize::from(route == ReminderRoute::Running);
     assert_eq!(during.len(), first + 1);
     let messages = during[first]["messages"].as_array().unwrap();
     let text = messages.last().unwrap()["content"].as_str().unwrap();
