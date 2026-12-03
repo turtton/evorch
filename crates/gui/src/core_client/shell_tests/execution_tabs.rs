@@ -9,6 +9,7 @@ use workbench_protocol::namespaces::{
 use super::local_panes::roots;
 use super::*;
 use crate::panes::file_viewer::wait_for_file_for_tests;
+use crate::theme::icons;
 
 fn job(thread: &str, run: &str, uid: &str, command: &str) -> ShellJobView {
     view(
@@ -172,46 +173,77 @@ fn a_tab_behind_the_front_one_can_still_be_moved_to_a_window() {
     );
 }
 
-// Given: the default window on thr-1
-// When: the right-hand top tab bar is read, and each of its tabs is pressed in turn
-// Then: Subagents, Shell jobs, Working note and Teams follow each other under the short
-//       titles Agents, Jobs, Note and Teams (the whole names stay the tabs' accessible
-//       names and their tooltips), all four lie inside the window, each comes to the front
-//       when pressed, and Subagents is in front to begin with
+// Given: the execution tabs with more than nine subagents
+// When: each background tab is hovered and brought to the front
+// Then: only the active tab paints its short title beside its icon, and every background
+//       tab reveals its full name on hover without changing its accessible name
 #[test]
-fn the_right_hand_area_opens_with_subagents_shell_jobs_working_note_and_teams() {
-    let mut screen = screen(egui::vec2(1440.0, 900.0));
-    screen.serve_execution(&|_| None);
-
-    let names = [
-        ("Subagents(0) tab", CoreTab::Feature(FeatureId::Execution)),
-        ("Shell jobs tab", CoreTab::ShellJobs),
-        ("Working note tab", CoreTab::WorkingNote),
-        ("Teams tab", CoreTab::Feature(FeatureId::Teams)),
-    ];
-    assert_eq!(
-        screen.front_of_leaf(CoreTab::Feature(FeatureId::Execution)),
-        CoreTab::Feature(FeatureId::Execution)
-    );
-    let mut previous_right = f32::MIN;
-    for (name, _) in names {
-        let rect = screen.harness.get_by_label(name).rect();
-        assert!(rect.left() > previous_right, "{name} overlaps: {rect:?}");
-        assert!(rect.right() <= 1440.0, "{name} sticks out: {rect:?}");
-        previous_right = rect.right();
-    }
-    for (name, tab) in names.iter().rev() {
-        screen.harness.get_by_label(name).click();
-        screen.harness.run_steps(3);
-        assert_eq!(screen.front_of_leaf(*tab), *tab, "{name} was not opened");
-        for (other, _) in names {
-            let rect = screen.harness.get_by_label(other).rect();
-            assert!(rect.right() <= 1440.0, "{other} sticks out: {rect:?}");
+fn execution_tabs_show_text_only_in_front_and_reveal_background_names_on_hover() {
+    let [width, height] = crate::window::DEFAULT_INNER_SIZE;
+    let mut screen = screen(egui::vec2(width, height));
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        for index in 0..10 {
+            let run: RunSummary = view(json!({"id": format!("run-1-{index}"),
+                "thread": "thr-1", "parent_run": "run-1", "role": "worker",
+                "phase": "done", "revision": "1"}));
+            shared.cache.runs.insert(run.id.as_str().into(), run);
         }
     }
-    screen.harness.get_by_label("Shell jobs tab").hover();
-    screen.harness.run_steps(60);
-    screen.harness.get_by_label("Shell jobs");
+    screen.harness.ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    screen.serve_execution(&|_| None);
+
+    let execution = CoreTab::Feature(FeatureId::Execution);
+    let tabs = [
+        ("Subagents(10)", execution, icons::ROBOT, "Agents 9+"),
+        ("Shell jobs", CoreTab::ShellJobs, icons::TERMINAL, "Jobs"),
+        ("Working note", CoreTab::WorkingNote, icons::NOTEPAD, "Note"),
+        (
+            "Teams",
+            CoreTab::Feature(FeatureId::Teams),
+            icons::USERS_THREE,
+            "Teams",
+        ),
+    ];
+    assert_eq!(screen.front_of_leaf(execution), execution);
+    screen.capture("agents-front");
+    for (name, front, _, _) in tabs.iter().cycle().skip(1).take(tabs.len()) {
+        let label = format!("{name} tab");
+        assert!(screen.harness.query_by_label(name).is_none());
+        screen.harness.get_by_label(&label).hover();
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label(name);
+        assert_ne!(screen.front_of_leaf(*front), *front);
+        screen.harness.get_by_label(&label).click();
+        screen.harness.hover_at(egui::pos2(0.0, height));
+        screen.harness.run_steps(3);
+        assert_eq!(screen.front_of_leaf(*front), *front);
+
+        let shapes = &screen.harness.output().shapes;
+        for (name, tab, icon, short) in tabs {
+            let rect = screen.harness.get_by_label(&format!("{name} tab")).rect();
+            let expected = if tab == *front {
+                icons::with_icon(icon, short)
+            } else {
+                icon.to_owned()
+            };
+            let title = shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if rect.contains(text.pos) => Some(text.galley.text()),
+                _ => None,
+            });
+            assert_eq!(
+                title,
+                Some(expected.as_str()),
+                "{name} with {front:?} active"
+            );
+        }
+        if *front == CoreTab::ShellJobs {
+            screen.capture("jobs-front");
+        }
+    }
 }
 
 // Given: thr-1 has a shell job and thr-2 another, and the core has not listed any run
