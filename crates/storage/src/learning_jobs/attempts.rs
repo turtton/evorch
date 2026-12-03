@@ -441,9 +441,13 @@ fn replacement_ok(new: &Lesson, job: &LearningJob, slot: usize) -> bool {
         && new.scope != crate::memory::LessonScope::Harness
 }
 
-/// Applies each approved operation in its own savepoint, so a source that changed after the
-/// extractor read it makes only that operation stale. Anything else that goes wrong is an
-/// error, which fails the whole publication exactly as it does for the lessons.
+/// Applies each approved operation, so a source that changed after the extractor read it makes
+/// only that operation stale (its stale check precedes every write). Anything else that goes
+/// wrong, including a secret in any text this publication would store, is an error, which
+/// fails the whole publication exactly as it does for the lessons.
+///
+/// The audit keeps a replacement body only for an operation that was applied: a rejected or
+/// stale one stores its reason and the reviewer's rationale, never the body it proposed.
 fn publish_operations(
     tx: &Connection,
     job: &LearningJob,
@@ -452,11 +456,7 @@ fn publish_operations(
 ) -> Result<Vec<OperationAudit>, StorageError> {
     let mut audit = Vec::with_capacity(operations.len());
     for (operation, review) in operations.iter().zip(reviews) {
-        crate::entity::SecretGuard::from_env().check_text(
-            "memory",
-            "operation",
-            &operation.reason,
-        )?;
+        check_operation_text(operation, review)?;
         let outcome = if review.status != MemoryStatus::Promoted {
             OperationOutcome::NotApproved
         } else if let Some(reason) = stale_reason(tx, job, operation)? {
@@ -485,13 +485,48 @@ fn publish_operations(
             }
             OperationOutcome::Applied
         };
+        let kept = if outcome == OperationOutcome::Applied {
+            operation.clone()
+        } else {
+            LessonOperation {
+                replacement: None,
+                ..operation.clone()
+            }
+        };
         audit.push(OperationAudit {
-            operation: operation.clone(),
+            operation: kept,
             review_rationale: review.rationale.clone(),
             outcome,
         });
     }
     Ok(audit)
+}
+
+/// Every text this publication would store for an operation, whatever its verdict, goes through
+/// the guard the lessons use: the reviewer's free text, the reason, the source ids and the whole
+/// replacement.
+fn check_operation_text(
+    operation: &LessonOperation,
+    review: &LearningReviewDecision,
+) -> Result<(), StorageError> {
+    let guard = crate::entity::SecretGuard::from_env();
+    guard.check_text("memory", "review", &review.rationale)?;
+    guard.check_text("memory", "operation", &operation.reason)?;
+    for source in &operation.sources {
+        guard.check_text("memory", "operation", &source.id)?;
+    }
+    if let Some(new) = &operation.replacement {
+        for text in [
+            &new.id,
+            &new.project,
+            &new.task_id,
+            &new.content,
+            &new.evidence,
+        ] {
+            guard.check_text("memory", "lesson", text)?;
+        }
+    }
+    Ok(())
 }
 
 /// Why an operation can no longer apply, judged against the rows this transaction sees.

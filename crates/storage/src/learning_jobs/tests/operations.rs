@@ -465,3 +465,135 @@ fn a_retired_lesson_is_settled_for_every_management_action() {
     }
     assert!(f.storage.handle().set_lesson_favorite("s1", true).is_err());
 }
+
+fn secret() -> String {
+    format!("sk-{}", "a".repeat(32))
+}
+
+fn publication_json(f: &Fixture) -> String {
+    f.db()
+        .conn
+        .query_row(
+            "SELECT COALESCE(reviews_json,'') || COALESCE(operations_json,'') \
+             FROM learning_job_publications WHERE task_id='job'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_secret_in_any_text_an_operation_would_store_fails_the_publication_whatever_the_verdict() {
+    // (verdict, secret placed in the reviewer's rationale, the reason, or the replacement body)
+    for (status, place) in [
+        (MemoryStatus::Rejected, "rationale"),
+        (MemoryStatus::Candidate, "rationale"),
+        (MemoryStatus::Promoted, "rationale"),
+        (MemoryStatus::Rejected, "reason"),
+        (MemoryStatus::Rejected, "body"),
+        (MemoryStatus::Candidate, "evidence"),
+    ] {
+        let f = Fixture::new();
+        seed(&f, "s1", LessonScope::Project, "project", false);
+        let mut op = operation(
+            LessonOperationKind::Replace,
+            vec![source(&f, "s1")],
+            Some(replacement(1, LessonScope::Project)),
+        );
+        let mut verdict = decision(status);
+        match place {
+            "rationale" => verdict.rationale = secret(),
+            "reason" => op.reason = secret(),
+            "body" => op.replacement.as_mut().unwrap().content = secret(),
+            _ => op.replacement.as_mut().unwrap().evidence = secret(),
+        }
+        staged(&f, vec![op]);
+        reviewed(&f, vec![verdict]);
+        let before = f.job();
+        let key = f.job().key();
+        assert!(
+            f.storage
+                .handle()
+                .write_learning_attempt(
+                    LearningAttemptWrite {
+                        key,
+                        change: C::Publish
+                    },
+                    day(2)
+                )
+                .is_err(),
+            "{status:?} {place}"
+        );
+        assert_eq!(f.job(), before, "{status:?} {place}: nothing was committed");
+        assert_eq!(status_of(&f, "s1"), MemoryStatus::Promoted);
+        // The job fails cleanly; no secret reaches a publication row.
+        f.change(C::Fail(LearningEndReason::PipelineFailed));
+        assert!(
+            !publication_json(&f).contains("sk-aaaa"),
+            "{status:?} {place}"
+        );
+        assert!(
+            f.db()
+                .learning_publication_operations("job")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_rejected_or_stale_operation_keeps_its_reason_but_not_the_body_it_proposed() {
+    let f = Fixture::new();
+    seed(&f, "s1", LessonScope::Project, "project", false);
+    seed(&f, "s2", LessonScope::Project, "project", false);
+    seed(&f, "s3", LessonScope::Project, "project", false);
+    staged(
+        &f,
+        vec![
+            operation(
+                LessonOperationKind::Replace,
+                vec![source(&f, "s1")],
+                Some(replacement(1, LessonScope::Project)),
+            ),
+            operation(
+                LessonOperationKind::Replace,
+                vec![source(&f, "s2")],
+                Some(replacement(2, LessonScope::Project)),
+            ),
+            operation(
+                LessonOperationKind::Replace,
+                vec![source(&f, "s3")],
+                Some(replacement(3, LessonScope::Project)),
+            ),
+        ],
+    );
+    reviewed(
+        &f,
+        vec![
+            decision(MemoryStatus::Rejected),
+            decision(MemoryStatus::Promoted),
+            decision(MemoryStatus::Promoted),
+        ],
+    );
+    f.storage.handle().set_lesson_favorite("s2", true).unwrap();
+    assert!(publish(&f));
+    let audit = f
+        .db()
+        .learning_publication_operations("job")
+        .unwrap()
+        .unwrap();
+    assert_eq!(audit[0].outcome, OperationOutcome::NotApproved);
+    assert!(matches!(audit[1].outcome, OperationOutcome::Stale { .. }));
+    assert_eq!(audit[2].outcome, OperationOutcome::Applied);
+    assert!(audit[0].operation.replacement.is_none());
+    assert!(audit[1].operation.replacement.is_none());
+    assert!(audit[2].operation.replacement.is_some());
+    assert!(!audit[0].operation.reason.is_empty());
+    let stored = publication_json(&f);
+    assert!(!stored.contains("current guidance 1"), "{stored}");
+    assert!(!stored.contains("current guidance 2"), "{stored}");
+    assert!(
+        stored.contains("current guidance 3"),
+        "the applied body is the lesson itself"
+    );
+}
