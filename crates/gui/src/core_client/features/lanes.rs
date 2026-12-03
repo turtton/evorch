@@ -101,6 +101,10 @@ enum Pending {
     CardDetail {
         thread: ThreadId,
     },
+    /// The read of the lane a conversation link named (`link_seq`).
+    LinkLane {
+        seq: u64,
+    },
     CardCommand {
         thread: ThreadId,
         label: &'static str,
@@ -309,6 +313,69 @@ pub struct LanesFeature {
     card: Option<Card>,
     intents: Vec<LaneIntent>,
     card_actions: Vec<LaneCardAction>,
+    /// The lane the latest conversation link named, until the ledger has answered.
+    link: Option<LinkAsk>,
+    link_seq: u64,
+    /// What that ask came to: the selection epoch it was made at, and the lane's thread
+    /// (`None`: the ledger has no such lane, or could not say).
+    link_outcome: Option<(u64, Option<ThreadId>)>,
+}
+
+struct LinkAsk {
+    lane: LaneId,
+    epoch: u64,
+    seq: u64,
+    sent: bool,
+}
+
+impl LanesFeature {
+    /// The thread of `lane`, when the lane was listed or announced.
+    pub fn thread_of_lane(&self, lane: &LaneId) -> Option<&ThreadId> {
+        self.directory
+            .values()
+            .find(|summary| &summary.lane_id == lane)
+            .map(|summary| &summary.thread_id)
+    }
+
+    /// A conversation link named `lane`, which the directory does not know: ask the ledger at
+    /// the next pass. The latest ask wins; `epoch` is the selection it was pressed at.
+    pub fn ask_lane_link(&mut self, lane: LaneId, epoch: u64) {
+        self.link_seq += 1;
+        self.link_outcome = None;
+        self.link = Some(LinkAsk {
+            lane,
+            epoch,
+            seq: self.link_seq,
+            sent: false,
+        });
+    }
+
+    /// A newer conversation link supersedes an ask still waiting for the ledger.
+    pub fn drop_lane_link(&mut self) {
+        self.link = None;
+        self.link_outcome = None;
+    }
+
+    /// The answer to the latest [`Self::ask_lane_link`], once there is one.
+    pub fn take_lane_link_outcome(&mut self) -> Option<(u64, Option<ThreadId>)> {
+        self.link_outcome.take()
+    }
+
+    fn read_link(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(ask) = self.link.as_mut().filter(|ask| !ask.sent) else {
+            return;
+        };
+        ask.sent = true;
+        let (lane, seq) = (ask.lane.clone(), ask.seq);
+        let tag = self.tag(Pending::LinkLane { seq });
+        ctx.query(tag, Query::Lanes(LanesQuery::GetLane { lane_id: lane }));
+    }
+
+    fn finish_link(&mut self, seq: u64, thread: Option<ThreadId>) {
+        if let Some(ask) = self.link.take_if(|ask| ask.seq == seq) {
+            self.link_outcome = Some((ask.epoch, thread));
+        }
+    }
 }
 
 impl LanesFeature {
@@ -1039,6 +1106,10 @@ impl Feature for LanesFeature {
         self.missing.clear();
         self.unreadable.clear();
         self.lookups.clear();
+        self.link = None;
+        self.link_outcome = None;
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::LinkLane { .. }));
         if let Some(card) = &mut self.card {
             card.detail = None;
             card.detail_stale = true;
@@ -1217,6 +1288,14 @@ impl Feature for LanesFeature {
             ) => self.lookup_answered(lead, Some((page.items, page.next_cursor))),
             (Pending::Lookup { lead }, FeatureReply::Query(_)) => self.lookup_answered(lead, None),
             (
+                Pending::LinkLane { seq },
+                FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::Lane(detail)))),
+            ) => {
+                self.remember(std::slice::from_ref(&detail.summary));
+                self.finish_link(seq, Some(detail.summary.thread_id));
+            }
+            (Pending::LinkLane { seq }, _) => self.finish_link(seq, None),
+            (
                 Pending::CardDetail { thread },
                 FeatureReply::Query(Ok(QueryReply::Lanes(LanesReply::Lane(detail)))),
             ) => {
@@ -1327,8 +1406,12 @@ impl Feature for LanesFeature {
         if !visibility.available {
             self.intents.clear();
             self.card_actions.clear();
+            if let Some(seq) = self.link.as_ref().map(|ask| ask.seq) {
+                self.finish_link(seq, None);
+            }
             return;
         }
+        self.read_link(ctx);
         for intent in std::mem::take(&mut self.intents) {
             self.apply_intent(ctx, intent);
         }

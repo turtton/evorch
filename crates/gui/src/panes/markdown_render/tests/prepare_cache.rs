@@ -12,7 +12,7 @@ fn prepare_count() -> usize {
 }
 
 fn cached(cache: &mut PreparedCache, source: &str, base: Option<&Path>) {
-    cache.get_or_prepare(source, base, || prepare(source, base));
+    cache.get_or_prepare(source, base, false, || prepare(source, base, false));
 }
 
 #[test]
@@ -123,7 +123,9 @@ fn retargeted_image_symlink_is_not_served_from_a_stale_entry() {
         |name: &str| crate::panes::file_viewer::image_uri(&root.join(name)).expect("file uri");
     let markdown = |cache: &mut PreparedCache| {
         cache
-            .get_or_prepare(source, Some(&root), || prepare(source, Some(&root)))
+            .get_or_prepare(source, Some(&root), false, || {
+                prepare(source, Some(&root), false)
+            })
             .markdown
             .clone()
     };
