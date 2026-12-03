@@ -1,0 +1,11 @@
+error[E0453]: allow(evorch_unjustified_suppression) incompatible with previous forbid
+  --> $DIR/suppression_forbid.rs:8:34
+   |
+LL | #[allow(evorch_std_thread_sleep, evorch_unjustified_suppression)]
+   |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ overruled by previous forbid
+   |
+   = note: `forbid` lint level is the default for evorch_unjustified_suppression
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0453`.

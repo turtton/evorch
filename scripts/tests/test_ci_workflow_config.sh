@@ -340,7 +340,8 @@ check_scheduling() { # <ci.yml>
   # docs-schema starts after the producer, browser-e2e after quick-checks; every
   # other job keeps the needs it had.
   declare -A expected=(
-    [ci]='docs-schema lint otel product-artifact quick-checks release-expiry scope-gate tests '
+    [ci]='docs-schema dylint lint otel product-artifact quick-checks release-expiry scope-gate tests '
+    [dylint]=''
     [release-expiry]='scope-gate '
     [docs-schema]='product-artifact '
     [browser-e2e]='quick-checks scope-gate '
@@ -1072,10 +1073,14 @@ mutate ci-browser-quick.yml 's/needs: \[scope-gate, quick-checks\]/needs: scope-
 rejects "browser-e2e without quick-checks" check_scheduling "$work/ci-browser-quick.yml"
 awk '/^  tests:/ { on = 1 } on && /^    needs: scope-gate$/ && !done { print "    needs: [scope-gate, quick-checks]"; done = 1; next } { print }' "$ci" > "$work/ci-tests-needs.yml"
 rejects "another job gaining a needs" check_scheduling "$work/ci-tests-needs.yml"
-mutate ci-agg-needs.yml 's/needs: \[quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, release-expiry]/' "$ci"
+mutate ci-agg-needs.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, release-expiry]/' "$ci"
 rejects "an aggregate that stops needing tests" check_scheduling "$work/ci-agg-needs.yml"
-mutate ci-agg-expiry.yml 's/needs: \[quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests]/' "$ci"
+mutate ci-agg-expiry.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests]/' "$ci"
 rejects "an aggregate that stops needing release-expiry" check_scheduling "$work/ci-agg-expiry.yml"
+mutate ci-agg-dylint.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema/needs: [quick-checks, scope-gate, lint, docs-schema/' "$ci"
+rejects "an aggregate that stops needing dylint" check_scheduling "$work/ci-agg-dylint.yml"
+awk '/^  dylint:/ { on = 1 } on && /^    runs-on: / && !done { print "    needs: scope-gate"; done = 1 } { print }' "$ci" > "$work/ci-dylint-needs.yml"
+rejects "a dylint job that waits for another job" check_scheduling "$work/ci-dylint-needs.yml"
 rejects "an aggregate that stops needing release-expiry (job check)" check_release_expiry "$work/ci-agg-expiry.yml"
 
 # release-expiry: one job, one prepare, the groups, the CEF environment, the gate.
@@ -1303,7 +1308,7 @@ mutate ci-sc-save-extra.yml "s/if: \${{ steps.sccache-gate.outputs.save == 'true
 rejects "a save condition widened with ||" check_sccache_workflow "$work/ci-sc-save-extra.yml"
 mutate ci-sc-prune-ref.yml 's|^          persist-credentials: false$|          persist-credentials: false\n          ref: ${{ github.event.pull_request.head.sha }}|' "$ci"
 rejects "a retirement job that checks out another ref" check_sccache_workflow "$work/ci-sc-prune-ref.yml"
-mutate ci-sc-prune-needs.yml 's/needs: \[quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry, sccache-prune]/' "$ci"
+mutate ci-sc-prune-needs.yml 's/needs: \[quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry\]/needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry, sccache-prune]/' "$ci"
 rejects "the ci gate needing the retirement job" check_sccache_workflow "$work/ci-sc-prune-needs.yml"
 rejects "the ci gate needing the retirement job (scheduling)" check_scheduling "$work/ci-sc-prune-needs.yml"
 mutate ci-sc-prune-run.yml 's|run: scripts/sccache-generations.sh prune|run: gh cache delete --all|' "$ci"

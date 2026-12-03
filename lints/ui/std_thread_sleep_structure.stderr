@@ -1,0 +1,263 @@
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:22:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: stmt: sleep(ms(1)) [in if flag: then]
+   = note: `#[warn(evorch_std_thread_sleep)]` on by default
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:24:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: stmt: sleep(ms(1)) [in if flag: else]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:28:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: stmt: sleep(ms(1)) [in if n > 2: then]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:32:14
+   |
+LL |         0 => sleep(ms(1)),
+   |              ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: other: sleep(ms(1)) [in arm 0]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:33:18
+   |
+LL |         1 | 2 => sleep(ms(1)),
+   |                  ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: other: sleep(ms(1)) [in arm 1 | 2]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:38:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: stmt: sleep(ms(1)) [in for _ in 0..n]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:42:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: stmt: sleep(ms(1)) [in while black_box(n) > 100 > if black_box(n) > 100: then]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:46:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: stmt: sleep(ms(1)) [in loop (exits: break)]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:50:20
+   |
+LL |     let later = || sleep(ms(1));
+   |                    ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: arg: sleep(ms(1)) [in closure]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:53:5
+   |
+LL |     sleep(ms(1));
+   |     ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: branches
+   = note: evorch-site: stmt: sleep(ms(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:63:20
+   |
+LL |     let first = || sleep(ms(1));
+   |                    ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: arg: sleep(ms(1)) [in closure]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:64:21
+   |
+LL |     let second = || sleep(ms(1));
+   |                     ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: arg: sleep(ms(1)) [in closure #2]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:69:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in if n > 2: then]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:72:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in if n > 2: then #2]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:76:14
+   |
+LL |         0 => sleep(ms(1)),
+   |              ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: other: sleep(ms(1)) [in arm 0]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:80:14
+   |
+LL |         0 => sleep(ms(1)),
+   |              ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: other: sleep(ms(1)) [in arm 0 #2]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:84:23
+   |
+LL |         1 if n > 5 => sleep(ms(1)),
+   |                       ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: other: sleep(ms(1)) [in arm 1 if n > 5]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:85:14
+   |
+LL |         1 => sleep(ms(1)),
+   |              ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: other: sleep(ms(1)) [in arm 1]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:93:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in for _ in 0..2000 (exits: break in if black_box(true): then)]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:99:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in for _ in 0..2000 (exits: break in if black_box(false): then)]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:102:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in for _ in 0..2000]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:105:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in for _ in 0..2000 #2]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:109:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in loop (exits: break)]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:116:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: siblings
+   = note: evorch-site: stmt: sleep(ms(1)) [in loop (exits: return in if black_box(true): then)]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:135:9
+   |
+LL |         sleep(ms(1));
+   |         ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: only_exits_of_this_loop
+   = note: evorch-site: stmt: sleep(ms(1)) [in 'outer: for _ in 0..10 (exits: break in loop (exits: break) > if black_box(true): then)]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep_structure.rs:146:13
+   |
+LL |             sleep(ms(1));
+   |             ^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: desugared_exits
+   = note: evorch-site: stmt: sleep(ms(1)) [in closure > for _ in 0..10]
+
+warning: 26 warnings emitted
+

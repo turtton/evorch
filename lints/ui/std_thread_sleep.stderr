@@ -1,0 +1,195 @@
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:24:5
+   |
+LL |     std::thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: full_path
+   = note: evorch-site: stmt: std::thread::sleep(ms(1))
+   = note: `#[warn(evorch_std_thread_sleep)]` on by default
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:29:5
+   |
+LL |     thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: module_path
+   = note: evorch-site: stmt: thread::sleep(ms(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:34:5
+   |
+LL |     nap(ms(1));
+   |     ^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: alias
+   = note: evorch-site: stmt: nap(ms(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:39:38
+   |
+LL |     Some(ms(1)).into_iter().for_each(std::thread::sleep);
+   |                                      ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: as_fn_value
+   = note: evorch-site: arg: std::thread::sleep
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:46:9
+   |
+LL |         std::thread::sleep(ms(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: in_closure
+   = note: evorch-site: stmt: std::thread::sleep(ms(1)) [in closure]
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:54:5
+   |
+LL |     std::thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: in_paused_test
+   = note: evorch-site: stmt: std::thread::sleep(ms(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:60:9
+   |
+LL |         std::thread::sleep(ms(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: nested_item::helper
+   = note: evorch-site: stmt: std::thread::sleep(ms(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:67:5
+   |
+LL |     std::thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: same_statement_twice
+   = note: evorch-site: stmt: std::thread::sleep(ms(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:68:5
+   |
+LL |     std::thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: same_statement_twice
+   = note: evorch-site: stmt: std::thread::sleep(ms(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:74:9
+   |
+LL |         std::thread::sleep(std::time::Duration::from_millis(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: helpers::wait_a_bit
+   = note: evorch-site: stmt: std::thread::sleep(std::time::Duration::from_millis(1))
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/std_thread_sleep.rs:117:5
+   |
+LL |     std::thread::sleep(ms(2));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: excepted_statement
+   = note: evorch-site: stmt: std::thread::sleep(ms(2))
+
+error: an evorch lint is suppressed here, but the exception has no reason
+  --> $DIR/std_thread_sleep.rs:133:5
+   |
+LL |     std::thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+note: suppressed by this attribute
+  --> $DIR/std_thread_sleep.rs:131:9
+   |
+LL | #[allow(evorch_std_thread_sleep)]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
+   = note: `#[forbid(evorch_unjustified_suppression)]` on by default
+
+error: an evorch lint is suppressed here, but the exception has no reason
+  --> $DIR/std_thread_sleep.rs:139:5
+   |
+LL |     std::thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+note: suppressed by this attribute
+  --> $DIR/std_thread_sleep.rs:137:9
+   |
+LL | #[allow(evorch_std_thread_sleep, reason = "   ")]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
+
+error: an evorch lint is suppressed here, but the exception has no reason
+  --> $DIR/std_thread_sleep.rs:145:5
+   |
+LL |     std::thread::sleep(ms(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+note: suppressed by this attribute
+  --> $DIR/std_thread_sleep.rs:143:10
+   |
+LL | #[expect(evorch_std_thread_sleep)]
+   |          ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
+
+error: an evorch lint is suppressed here, but the exception covers a whole module or crate; put it on the item or statement
+  --> $DIR/std_thread_sleep.rs:152:9
+   |
+LL |         std::thread::sleep(std::time::Duration::from_millis(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+note: suppressed by this attribute
+  --> $DIR/std_thread_sleep.rs:148:9
+   |
+LL | #[allow(evorch_std_thread_sleep, reason = "a module-wide allow lets every later site through")]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
+
+error: an evorch lint is suppressed here, but the exception covers a whole module or crate; put it on the item or statement
+  --> $DIR/std_thread_sleep.rs:160:9
+   |
+LL |         std::thread::sleep(std::time::Duration::from_millis(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+note: suppressed by this attribute
+  --> $DIR/std_thread_sleep.rs:156:10
+   |
+LL | #[expect(evorch_std_thread_sleep, reason = "a module-wide expect lets every later site through")]
+   |          ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: write `#[cfg_attr(dylint_lib = "evorch_lints", allow(<lint>, reason = "..."))]` on the item or statement
+
+warning: this lint expectation is unfulfilled
+  --> $DIR/std_thread_sleep.rs:143:10
+   |
+LL | #[expect(evorch_std_thread_sleep)]
+   |          ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unfulfilled_lint_expectations)]` on by default
+
+warning: this lint expectation is unfulfilled
+  --> $DIR/std_thread_sleep.rs:156:10
+   |
+LL | #[expect(evorch_std_thread_sleep, reason = "a module-wide expect lets every later site through")]
+   |          ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: a module-wide expect lets every later site through
+
+error: aborting due to 5 previous errors; 13 warnings emitted
+

@@ -1,0 +1,23 @@
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/integration_test_with_harness.rs:12:5
+   |
+LL |     std::thread::sleep(Duration::from_millis(1));
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: wait_for_the_server
+   = note: evorch-site: stmt: std::thread::sleep(Duration::from_millis(1))
+   = note: `#[warn(evorch_std_thread_sleep)]` on by default
+
+warning: `std::thread::sleep` in test code waits for a fixed time
+  --> $DIR/integration_test_with_harness.rs:17:9
+   |
+LL |         std::thread::sleep(std::time::Duration::from_millis(1));
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+   = help: wait for an event the code under test announces (a channel, `Notify`, a lifecycle `wait`)
+   = note: evorch-item: support::settle
+   = note: evorch-site: stmt: std::thread::sleep(std::time::Duration::from_millis(1))
+
+warning: 2 warnings emitted
+

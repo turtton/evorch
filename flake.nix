@@ -34,6 +34,13 @@
           file = ./rust-toolchain.toml;
           sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         };
+        # The nightly of the dylint lints (lints/, docs/dylint.md): a separate
+        # toolchain pinned by lints/rust-toolchain.toml and the SHA-256 of that
+        # day's dist manifest. Only devShells.dylint reads it.
+        dylintToolchain = fenixPkgs.fromToolchainFile {
+          file = ./lints/rust-toolchain.toml;
+          sha256 = "8ccaced09f209becc9c732ff86e5ec3373cc4b45e3ccd80c1cfb06bbabd88807";
+        };
         lefthookHooked = pkgs.writeShellScriptBin "lefthook" ''
           export TERM=dumb
           exec ${pkgs.lefthook}/bin/lefthook "$@"
@@ -138,7 +145,18 @@
         commonArgs = {
           pname = "evorch";
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-          src = pkgs.lib.cleanSource ./.;
+          # lints/ is an independent workspace on another toolchain (docs/dylint.md):
+          # keeping it out of the product source keeps its lockfile, its git
+          # dependency and its UI fixtures out of the deps vendoring, and a change
+          # to a lint from rebuilding the product.
+          src = pkgs.lib.cleanSourceWith {
+            src = pkgs.lib.cleanSource ./.;
+            filter = path: _type:
+              let
+                lints = "${toString ./.}/lints";
+              in
+              path != lints && !(pkgs.lib.hasPrefix "${lints}/" path);
+          };
           cargoExtraArgs = "--workspace";
           strictDeps = true;
           # reproducible-builds.sh derives -frandom-seed from each derivation's
@@ -707,6 +725,39 @@
             (mkCargoDevShell "").overrideAttrs (old: {
               nativeBuildInputs = [ cargoFork ] ++ old.nativeBuildInputs;
             });
+        # The dylint lints (lints/, docs/dylint.md): a dev shell of its own, not
+        # derived from mkCargoDevShell, so it carries neither the turtton/cargo
+        # fork (whose shared pool must not hold nightly artifacts), nor sccache,
+        # nor the lefthook install hook. scripts/check-dylint.sh builds
+        # everything else (cargo-dylint, the driver) in a private prefix.
+        dylintDevShell = pkgs.mkShell ({
+          nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
+          packages = [
+            pkgs.bashInteractive
+            # cargo-dylint drives the toolchain through rustup (it runs
+            # `rustup show active-toolchain` and builds libraries and the
+            # driver through the `cargo` proxy), so the `cargo`/`rustc` on PATH
+            # are rustup's proxies. The nightly itself is not on PATH:
+            # scripts/check-dylint.sh links it into a private RUSTUP_HOME.
+            pkgs.rustup
+            pkgs.pkg-config
+            pkgs.cmake
+            pkgs.perl
+            pkgs.git
+            pkgs.jq
+            pkgs.cacert
+            pkgs.wayland-protocols
+          ] ++ devShellGuiLibraries ++ runtimeLibraries;
+          shellHook = ''
+            export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath (devShellGuiLibraries ++ runtimeLibraries)}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+            ${pkgs.lib.optionalString isCefSystem ''
+              export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:${cefDist}"
+            ''}
+            export EVORCH_DYLINT_TOOLCHAIN_DIR=${dylintToolchain}
+            export SSL_CERT_FILE="''${SSL_CERT_FILE:-${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt}"
+            export GIT_SSL_CAINFO="''${GIT_SSL_CAINFO:-$SSL_CERT_FILE}"
+          '';
+        } // pkgs.lib.optionalAttrs isCefSystem { CEF_PATH = cefDist; });
       in
       {
         packages = {
@@ -749,6 +800,7 @@
         devShells = {
           default = devShell;
           upstream-cargo = upstreamCargoDevShell;
+          dylint = dylintDevShell;
         } // pkgs.lib.optionalAttrs isCefSystem {
           # The default shell builds CEF too now; this name stays for scripts
           # that entered `nix develop .#cef`.

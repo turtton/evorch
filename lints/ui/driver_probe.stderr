@@ -1,0 +1,14 @@
+warning: `Duration` matched by `clippy_utils::sym::Duration`
+  --> $DIR/driver_probe.rs:12:14
+   |
+LL |     let _d = std::time::Duration::from_millis(1);
+   |              ^^^^^^^^^^^^^^^^^^^
+   |
+note: the lint level is defined here
+  --> $DIR/driver_probe.rs:5:9
+   |
+LL | #![warn(evorch_driver_probe)]
+   |         ^^^^^^^^^^^^^^^^^^^
+
+warning: 1 warning emitted
+

@@ -21,7 +21,7 @@ jobs:
   # checks configured today.
   ci:
     if: always()
-    needs: [quick-checks, scope-gate, lint, docs-schema, otel, product-artifact, tests, release-expiry]
+    needs: [quick-checks, scope-gate, lint, dylint, docs-schema, otel, product-artifact, tests, release-expiry]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -210,6 +210,24 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           cargo check --target aarch64-apple-darwin -p sandbox --lib --locked
+
+  # The dylint lints (docs/dylint.md): a pinned nightly, a driver and a lint
+  # library that nothing else in CI shares. The toolchain comes from the flake's
+  # `dylint` dev shell (fenix, verified by the SHA-256 of that day's dist
+  # manifest), so no rust-toolchain action and no rust-cache: the nightly's
+  # target, rustup, cargo home and driver live under ~/.cache/evorch-dylint and
+  # never touch target/ci-shared, the workspace rust-cache or sccache. Unlike the
+  # other Nix jobs it needs neither Tailscale nor attic: nothing is pushed and
+  # the flake's attic substituter is left unused. Nothing is cached between runs
+  # (docs/dylint.md, "Cost"): the tools are rebuilt each time.
+  dylint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - name: Lints, UI tests, baseline gate
+        run: nix develop .#dylint -c scripts/check-dylint.sh all
 
   # Doctests and the generated config schema artifact: both build the library
   # crates of the whole workspace.
