@@ -199,6 +199,9 @@ async fn a_core_that_says_goodbye_while_the_first_snapshot_is_paged_leaves_no_pr
         gui.shared.lock().unwrap().launch.headline().is_some(),
         "the session is being read"
     );
+    // Match the real shutdown order: stop admitting clients before delivering
+    // the goodbye to the established connection.
+    std::fs::remove_file(&world.socket).unwrap();
     core.push(workbench_protocol::events::UiEvent::Projection(
         workbench_protocol::namespaces::ProjectionEvent::SubscriptionClosed {
             reason: workbench_protocol::events::CloseReason::CoreShuttingDown,
@@ -207,6 +210,11 @@ async fn a_core_that_says_goodbye_while_the_first_snapshot_is_paged_leaves_no_pr
     core.stop_after_flush();
     gui.until(|s| s.status.contains("announced its shutdown"))
         .await;
+    assert_eq!(
+        core.state().subscribes.len(),
+        1,
+        "goodbye did not establish a second connection"
+    );
     {
         let shared = gui.shared.lock().unwrap();
         assert_eq!(shared.projection, 0);
