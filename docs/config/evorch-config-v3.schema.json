@@ -111,6 +111,13 @@
         "retain_terminal_task_progress": true
       }
     },
+    "discord": {
+      "description": "Project Discord intake bindings (ADR 0047). Trusted user configuration only,\nand off until a binding is enabled.",
+      "$ref": "#/$defs/DiscordConfig",
+      "default": {
+        "bindings": {}
+      }
+    },
     "eval": {
       "description": "Thread replay evaluation (ADR 0036).",
       "$ref": "#/$defs/EvalConfig",
@@ -1108,6 +1115,180 @@
       },
       "additionalProperties": false
     },
+    "DiscordBinding": {
+      "description": "The connection of one project to one guild text channel (ADR 0047 §1).",
+      "type": "object",
+      "properties": {
+        "auto_reply": {
+          "description": "Reply in this channel without asking each time. Reading never implies it.",
+          "type": "boolean",
+          "default": false
+        },
+        "bot_user_id": {
+          "description": "The bot's own user ID: the author to exclude and the user a direct mention names.",
+          "$ref": "#/$defs/DiscordId"
+        },
+        "channel_id": {
+          "$ref": "#/$defs/DiscordId"
+        },
+        "content_disclosure_confirmed": {
+          "description": "The owner confirms the channel is announced, the `MESSAGE_CONTENT` intent is\nenabled on purpose, and what `discord_read` discloses is acceptable (ADR 0047 §5).",
+          "type": "boolean",
+          "default": false
+        },
+        "credential": {
+          "$ref": "#/$defs/DiscordCredentialRef"
+        },
+        "enabled": {
+          "description": "Off until the owner turns it on. A disabled binding connects to nothing.",
+          "type": "boolean",
+          "default": false
+        },
+        "guild_id": {
+          "$ref": "#/$defs/DiscordId"
+        },
+        "intake_thread": {
+          "description": "The dedicated evorch thread that receives notices. Not a Discord thread.",
+          "type": "string"
+        },
+        "project_root": {
+          "description": "Absolute path of the registered project's repository root. The host matches it\nagainst the registered project's canonical root; a name or `ProjectId` is not\naccepted here.",
+          "type": "string"
+        },
+        "roles": {
+          "description": "Rules by guild role ID, applied to authors who hold the role.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DiscordRule"
+          }
+        },
+        "users": {
+          "description": "Rules by author user ID.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DiscordRule"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project_root",
+        "guild_id",
+        "channel_id",
+        "bot_user_id",
+        "intake_thread",
+        "credential"
+      ]
+    },
+    "DiscordConfig": {
+      "description": "Project Discord bindings, by a short name the owner chooses. Maps merge by key,\nso a drop-in can add a binding without restating the others.",
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/DiscordBinding"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiscordCredentialKind": {
+      "type": "string",
+      "enum": [
+        "keyring"
+      ]
+    },
+    "DiscordCredentialRef": {
+      "description": "A reference to the bot token in the OS keyring. There is no environment or file\nform, and no field that could hold the token itself.",
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/DiscordCredentialKind"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "service",
+        "account"
+      ]
+    },
+    "DiscordId": {
+      "description": "A Discord snowflake (guild, channel, user, role or message ID) in its canonical\ndecimal form. Always a string: a TOML integer cannot hold every snowflake.",
+      "type": "string"
+    },
+    "DiscordRule": {
+      "description": "A rule for one user or one role. An unset `standing` or `note` states no opinion.",
+      "type": "object",
+      "properties": {
+        "note": {
+          "description": "A short description of who this is, shown to the intake agent as configuration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "standing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiscordStanding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visibility": {
+          "$ref": "#/$defs/DiscordVisibility",
+          "default": "normal"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiscordStanding": {
+      "description": "The priority the owner gives an author. It is not evorch's user and grants no\nauthority to send anything.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "general"
+          ]
+        },
+        {
+          "description": "Someone the owner wants looked at first.",
+          "type": "string",
+          "const": "owner"
+        }
+      ]
+    },
+    "DiscordVisibility": {
+      "description": "How the author of a message is treated. Ordered from the weakest to the strongest\nrestriction, so the effective value of several rules is their maximum (ADR 0047 §4).",
+      "oneOf": [
+        {
+          "description": "Notified and readable.",
+          "type": "string",
+          "const": "normal"
+        },
+        {
+          "description": "Never notified or counted, still readable through `discord_read`.",
+          "type": "string",
+          "const": "ignore"
+        },
+        {
+          "description": "Never notified, read, referenced or replied to; its existence is not disclosed.",
+          "type": "string",
+          "const": "blocked"
+        }
+      ]
+    },
     "EditToolConfig": {
       "description": "モデルへ提示するファイル編集ツール (設定ファイル上の表現)。\n\nシリアライズ識別子はケバブケース (`apply-patch` / `edit`) です。",
       "oneOf": [
@@ -1337,7 +1518,7 @@
       "type": "object",
       "properties": {
         "mode": {
-          "description": "`confirm` (default) requires a preview and explicit consent. `auto` sends\non manual activation without a preview. `disabled` forbids sending.",
+          "description": "`confirm` (default) requires a preview and explicit consent. `auto` sends\na manual self-improvement report without a preview; setup reports always\nrequire a preview and consent. `disabled` forbids sending.",
           "$ref": "#/$defs/IssueSubmissionMode",
           "default": "confirm"
         },

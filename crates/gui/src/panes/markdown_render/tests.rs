@@ -4,6 +4,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 use super::render_markdown;
 use crate::theme::tokens::palette;
 
+mod conversation_links;
 mod link_menu;
 mod marks;
 mod nested;

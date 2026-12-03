@@ -7,8 +7,12 @@ pub mod bwrap;
 pub mod composition;
 mod cpu_budget;
 pub mod credential;
+#[cfg(unix)]
+pub mod egress;
 pub mod error;
 pub mod exec;
+#[cfg(target_os = "linux")]
+pub mod inference;
 #[cfg(feature = "keychain")]
 pub mod keychain;
 pub mod ledger;

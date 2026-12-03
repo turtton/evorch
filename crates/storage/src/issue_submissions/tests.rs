@@ -64,7 +64,7 @@ fn draft(
         problem_key: "one-registered-problem".into(),
         digest: "quoted".into(),
         snapshot: DraftSnapshot {
-            binding: CandidateBinding::from_observation(&obs),
+            binding: DraftBinding::Candidate(CandidateBinding::from_observation(&obs)),
             mode,
             repository: repo.into(),
             title: "Title".into(),
@@ -82,6 +82,7 @@ fn request(draft: &DraftRecord, id: &str, epoch: &str) -> ClaimRequest {
             id: id.into(),
             epoch: epoch.into(),
         },
+        setup: None,
     }
 }
 
@@ -325,8 +326,9 @@ fn issue_submission_retention_replaces_expires_and_evicts_only_within_scope() {
         DraftMode::Confirm,
         "owner/repo",
     );
-    let save =
-        |draft: &DraftRecord, at| save_draft_with_clock(&conn, draft, "epoch", || Ok(at)).unwrap();
+    let save = |draft: &DraftRecord, at| {
+        save_draft_with_clock(&conn, draft, "epoch", None, || Ok(at)).unwrap()
+    };
     let start = 10;
     save(&first, start);
     let isolated: Vec<_> = (0..4)
@@ -405,7 +407,7 @@ fn issue_submission_retention_replaces_expires_and_evicts_only_within_scope() {
     let mut fresh = first.clone();
     fresh.draft_ref = "fresh".into();
     conn.execute_batch("CREATE TRIGGER fail_preview BEFORE INSERT ON issue_submission_drafts WHEN NEW.draft_ref='fresh' BEGIN SELECT RAISE(ABORT, 'fixture'); END").unwrap();
-    assert!(save_draft_with_clock(&conn, &fresh, "epoch", || Ok(at_expiry)).is_err());
+    assert!(save_draft_with_clock(&conn, &fresh, "epoch", None, || Ok(at_expiry)).is_err());
     assert_eq!(count(), PREVIEW_LIMIT + 4);
     conn.execute_batch("DROP TRIGGER fail_preview").unwrap();
     save(&fresh, at_expiry);

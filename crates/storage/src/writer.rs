@@ -95,7 +95,11 @@ enum Command {
         ReplyTx<crate::improvement::ImprovementRecordOutcome>,
     ),
     SaveIssueDraft(
-        Box<(crate::issue_submissions::DraftRecord, String)>,
+        Box<(
+            crate::issue_submissions::DraftRecord,
+            String,
+            Option<crate::issue_submissions::SetupProof>,
+        )>,
         ReplyTx<crate::issue_submissions::SaveDraft>,
     ),
     ClaimIssue(
@@ -1404,7 +1408,18 @@ impl StorageHandle {
         draft: crate::issue_submissions::DraftRecord,
         epoch: String,
     ) -> Result<crate::issue_submissions::SaveDraft, StorageError> {
-        self.request(|reply| Command::SaveIssueDraft(Box::new((draft, epoch)), reply))
+        self.request(|reply| Command::SaveIssueDraft(Box::new((draft, epoch, None)), reply))
+    }
+
+    /// Save a setup draft. The proof is checked inside the writer transaction
+    /// and is not stored.
+    pub fn save_setup_issue_draft(
+        &self,
+        draft: crate::issue_submissions::DraftRecord,
+        epoch: String,
+        proof: crate::issue_submissions::SetupProof,
+    ) -> Result<crate::issue_submissions::SaveDraft, StorageError> {
+        self.request(|reply| Command::SaveIssueDraft(Box::new((draft, epoch, Some(proof))), reply))
     }
 
     pub fn claim_issue(

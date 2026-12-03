@@ -130,6 +130,90 @@
           bash ${./scripts/guard-artifact.sh} verify "${manifest}"
           bash ${./scripts/guard-artifact.sh} smoke "${manifest}"
         '';
+        # The resident Claude Agent SDK bridge of ADR 0048 (sidecars/claude-agent-sdk):
+        # one verification unit of Node (nixpkgs), the SDK and the Claude Code CLI it
+        # pins. The tarballs come from package-lock.json (resolved URL + integrity);
+        # the CLI's own SHA-256 and the SDK entry point's are checked against
+        # pin.json, so a changed upstream artifact fails the build. Nothing is
+        # installed, downloaded or updated at run time and no `node`/`claude` is
+        # looked up on PATH: bundle.json names absolute store paths. The CLI ELF is
+        # deliberately left unpatched (its hash is the pinned one); it runs through
+        # the store's glibc loader bound by the sandbox launcher.
+        claudeAgentSdkBridge =
+          let
+            dir = ./sidecars/claude-agent-sdk;
+            lock = builtins.fromJSON (builtins.readFile (dir + "/package-lock.json"));
+            pin = builtins.fromJSON (builtins.readFile (dir + "/pin.json"));
+            platform = pin.platforms.${system};
+            tarball = name: pkgs.fetchurl {
+              url = lock.packages."node_modules/${name}".resolved;
+              hash = lock.packages."node_modules/${name}".integrity;
+            };
+            node = pkgs.nodejs-slim_24;
+            closure = pkgs.closureInfo { rootPaths = [ node pkgs.glibc ]; };
+          in
+          pkgs.stdenvNoCC.mkDerivation {
+            pname = "evorch-claude-agent-sdk-bridge";
+            version = pin.sdk.version;
+            src = pkgs.lib.fileset.toSource {
+              root = dir;
+              fileset = pkgs.lib.fileset.unions [
+                (dir + "/bridge.mjs")
+                (dir + "/frames.mjs")
+                (dir + "/mcp.mjs")
+                (dir + "/isolation.mjs")
+                (dir + "/egress-forwarder.mjs")
+                (dir + "/pin.json")
+                (dir + "/test")
+              ];
+            };
+            nativeBuildInputs = [ pkgs.jq ];
+            # The CLI must stay byte-identical to the pinned artifact: no RPATH shrinking or patching.
+            dontFixup = true;
+            doCheck = true;
+            checkPhase = ''
+              ${node}/bin/node --test test/*.test.mjs
+            '';
+            installPhase = ''
+              runHook preInstall
+              bridge=$out/bridge
+              mkdir -p $bridge/node_modules/@anthropic-ai/claude-agent-sdk \
+                       $bridge/node_modules/${platform.package}
+              cp bridge.mjs frames.mjs mcp.mjs isolation.mjs egress-forwarder.mjs $bridge/
+              cp pin.json $out/pin.json
+              tar -xzf ${tarball "@anthropic-ai/claude-agent-sdk"} --strip-components=1 \
+                -C $bridge/node_modules/@anthropic-ai/claude-agent-sdk
+              tar -xzf ${tarball platform.package} --strip-components=1 \
+                -C $bridge/node_modules/${platform.package}
+              sdk=$bridge/node_modules/@anthropic-ai/claude-agent-sdk
+              cli=$bridge/node_modules/${platform.package}/claude
+              test "$(jq -r .version $sdk/package.json)" = ${pin.sdk.version}
+              test "$(jq -r .claudeCodeVersion $sdk/package.json)" = ${pin.sdk.claudeCodeVersion}
+              echo "${pin.sdk.sdkMjsSha256}  $sdk/sdk.mjs" | sha256sum -c -
+              echo "${platform.cliSha256}  $cli" | sha256sum -c -
+              test -x "$cli"
+              jq -n \
+                --arg entry "$bridge/bridge.mjs" \
+                --arg node "${node}/bin/node" \
+                --arg nodeVersion "${node.version}" \
+                --arg cli "$cli" \
+                --arg loader "${pkgs.glibc}/lib/${platform.loader}" \
+                --arg libraryPath "${pkgs.glibc}/lib" \
+                --arg bundle "$out" \
+                --arg sdkVersion ${pin.sdk.version} \
+                --arg claudeCodeVersion ${pin.sdk.claudeCodeVersion} \
+                --arg cliSha256 ${platform.cliSha256} \
+                --rawfile closure ${closure}/store-paths \
+                '{schema: 1, entry: $entry, node: $node, node_version: $nodeVersion, cli: $cli,
+                  loader: $loader, library_path: $libraryPath,
+                  sdk_version: $sdkVersion, claude_code_version: $claudeCodeVersion,
+                  cli_sha256: $cliSha256,
+                  ro_paths: (($closure | split("\n") | map(select(. != ""))) + [$bundle])}' \
+                > $out/bundle.json
+              runHook postInstall
+            '';
+            meta.platforms = [ "x86_64-linux" ];
+          };
         # scripts/product-artifact.sh seals through scripts/guard-artifact.sh in
         # the same scripts/ directory, and runs it directly, so the two sit in
         # one tree with their shebangs resolved (the Nix sandbox has no
@@ -768,6 +852,9 @@
           # Cargo manifests/config、lockfile、toolchain とビルド設定が同じなら
           # 再利用できる。製品ソース本文の変更だけでは deps を再ビルドしない。
           evorch-deps = cargoArtifacts;
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # ADR 0048: the pinned Node + Claude Agent SDK + Claude Code bridge.
+          claude-agent-sdk-bridge = claudeAgentSdkBridge;
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # CI only: the attic client for the push step (see atticClient).
           attic-client = atticClient;

@@ -20,11 +20,23 @@ use super::{
     Pending, Phase, new_operation,
 };
 
+mod setup;
+
+pub use setup::{SETUP_DISABLED, SetupReport};
+
 pub(super) type CandidateKey = (ProjectId, ImprovementCandidateId);
+
+/// What a submission is tracked for: a candidate of the selected project, or a
+/// setup report whose draft lives in the reserved setup scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Target {
+    Candidate(CandidateKey),
+    Setup,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct Request {
-    candidate: CandidateKey,
+    target: Target,
     reference: OperationId,
 }
 
@@ -61,6 +73,13 @@ impl ImprovementFeature {
     }
 
     pub(super) fn submission_changed(&mut self, reference: &OperationId) {
+        if let Some(report) = self
+            .setup_report
+            .as_mut()
+            .filter(|report| report.reference == *reference || report.waiting())
+        {
+            report.check = true;
+        }
         for report in self
             .reports
             .values_mut()
@@ -71,12 +90,14 @@ impl ImprovementFeature {
     }
 
     pub(super) fn submission_reply(&mut self, request: Request, reply: FeatureReply) {
-        let selected = self.reporting_selection().as_ref() == Some(&request.candidate);
-        let Some(report) = self
-            .reports
-            .get_mut(&request.candidate)
-            .filter(|r| r.reference == request.reference)
-        else {
+        let (selected, report) = match &request.target {
+            Target::Candidate(candidate) => (
+                self.reporting_selection().as_ref() == Some(candidate),
+                self.reports.get_mut(candidate),
+            ),
+            Target::Setup => (false, self.setup_report.as_mut()),
+        };
+        let Some(report) = report.filter(|r| r.reference == request.reference) else {
             return;
         };
         let result = match reply {
@@ -114,7 +135,7 @@ impl ImprovementFeature {
                     if report.resolution != resolution || !selected {
                         report.resolution_url = None;
                     }
-                    report.resolution = resolution;
+                    report.resolution = resolution.filter(|_| request.target != Target::Setup);
                     if state == SubmissionState::Stale && selected {
                         self.detail_due = true;
                     }
@@ -186,7 +207,7 @@ impl ImprovementFeature {
                 },
             );
             let tag = self.tag(Pending::Submission(Request {
-                candidate: candidate.clone(),
+                target: Target::Candidate(candidate.clone()),
                 reference,
             }));
             ctx.command(
@@ -217,7 +238,7 @@ impl ImprovementFeature {
                         report.show_preview = true;
                     }
                     if report.show_preview {
-                        match confirmation(ui.ctx(), preview) {
+                        match confirmation(ui.ctx(), preview, false) {
                             Decision::Send => confirm = Some(preview.digest.clone()),
                             Decision::Close => report.show_preview = false,
                             Decision::Wait => {}
@@ -264,7 +285,7 @@ impl ImprovementFeature {
             report.state = None;
             report.resolution = None;
             let tag = self.tag(Pending::Submission(Request {
-                candidate,
+                target: Target::Candidate(candidate),
                 reference: reference.clone(),
             }));
             ctx.command(
@@ -283,7 +304,7 @@ impl ImprovementFeature {
             report.close();
             report.state = None;
             let tag = self.tag(Pending::Submission(Request {
-                candidate,
+                target: Target::Candidate(candidate),
                 reference: reference.clone(),
             }));
             ctx.command(
@@ -299,7 +320,7 @@ impl ImprovementFeature {
             );
         } else if std::mem::take(&mut report.check) || ui.button("Check report status").clicked() {
             let tag = self.tag(Pending::Submission(Request {
-                candidate,
+                target: Target::Candidate(candidate),
                 reference: reference.clone(),
             }));
             ctx.query(
@@ -339,13 +360,22 @@ enum Decision {
 
 /// Producer-independent confirmation: only the server-provided preview and
 /// its bounded bytes are displayed here; this widget cannot edit the draft.
-fn confirmation(ctx: &egui::Context, preview: &IssuePreview) -> Decision {
-    let modal = egui::Modal::new(egui::Id::new("core-issue-submission-confirm"))
+fn confirmation(ctx: &egui::Context, preview: &IssuePreview, setup: bool) -> Decision {
+    let id = if setup {
+        "setup-issue-submission-confirm"
+    } else {
+        "core-issue-submission-confirm"
+    };
+    let modal = egui::Modal::new(egui::Id::new(id))
         .show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() - 48.0).clamp(180.0, 720.0));
             ui.heading("Confirm GitHub issue");
             ui.label(format!("Destination: {}", preview.repository));
-            ui.label("This sends the full title and body below. The excerpt may contain local names or paths. Review it before sending.");
+            ui.label(if setup {
+                "This sends the full title and body below. Nothing else is included. Review it before sending."
+            } else {
+                "This sends the full title and body below. The excerpt may contain local names or paths. Review it before sending."
+            });
             ui.label("Title");
             ui.monospace(&preview.title);
             ui.label("Body");

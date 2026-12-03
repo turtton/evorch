@@ -23,8 +23,8 @@
 pub mod submission;
 
 use submission::{
-    ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, ReportImprovement,
-    ResolveIssueSubmission, SubmissionView, validate_digest,
+    ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, PrepareSetupIssue,
+    ReportImprovement, ResolveIssueSubmission, SubmissionView, validate_digest,
 };
 
 use super::diagnostics::{BoundedText, OperationTarget, ReadOutcome};
@@ -50,6 +50,7 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "report_improvement",
     "confirm_issue_submission",
     "resolve_issue_submission",
+    "prepare_setup_issue",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "list_improvement",
@@ -105,6 +106,7 @@ pub enum ImprovementCommand {
     ReportImprovement(ReportImprovement),
     ConfirmIssueSubmission(ConfirmIssueSubmission),
     ResolveIssueSubmission(ResolveIssueSubmission),
+    PrepareSetupIssue(PrepareSetupIssue),
 }
 
 impl ImprovementCommand {
@@ -118,6 +120,9 @@ impl ImprovementCommand {
                 validate_digest("expected_settings", &report.expected_settings)
             }
             Self::ResolveIssueSubmission(resolve) => resolve.validate(),
+            Self::PrepareSetupIssue(prepare) => {
+                validate_digest("expected_settings", &prepare.expected_settings)
+            }
             Self::ConfirmIssueSubmission(confirm) => {
                 validate_digest("expected_digest", &confirm.expected_digest)
             }
@@ -134,6 +139,7 @@ impl ImprovementCommand {
             Self::ReportImprovement(report) => &report.operation_id,
             Self::ConfirmIssueSubmission(confirm) => &confirm.operation_id,
             Self::ResolveIssueSubmission(resolve) => &resolve.operation_id,
+            Self::PrepareSetupIssue(prepare) => &prepare.operation_id,
         }
     }
 

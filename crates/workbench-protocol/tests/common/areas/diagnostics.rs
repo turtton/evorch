@@ -76,7 +76,7 @@ pub fn samples() -> AreaSamples {
             ),
             reply(
                 "setup_summary",
-                json!({"summary_ref": "summary-1", "text":"Host rendered summary"}),
+                json!({"summary_ref": "summary-1", "text":"Host rendered summary", "issue_reporting": {"mode": "auto", "repository": "github.com/owner/repo", "settings_digest": "d".repeat(64)}}),
             ),
             reply(
                 "provider_quotas",

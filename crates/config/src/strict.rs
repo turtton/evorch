@@ -36,6 +36,7 @@ const ROOT_KEYS: &[&str] = &[
     "storage",
     "pull_requests",
     "issue_submission",
+    "discord",
 ];
 const PROVIDER_KEYS: &[&str] = &[
     "provider_type",
@@ -99,6 +100,22 @@ const DIAGNOSTICS_KEYS: &[&str] = &[
 const PERMISSIONS_KEYS: &[&str] = &["preset"];
 const METRICS_KEYS: &[&str] = &["enabled", "retention_days"];
 const ISSUE_SUBMISSION_KEYS: &[&str] = &["mode", "repository"];
+const DISCORD_KEYS: &[&str] = &["bindings"];
+const DISCORD_BINDING_KEYS: &[&str] = &[
+    "enabled",
+    "project_root",
+    "guild_id",
+    "channel_id",
+    "bot_user_id",
+    "intake_thread",
+    "credential",
+    "content_disclosure_confirmed",
+    "auto_reply",
+    "users",
+    "roles",
+];
+const DISCORD_CREDENTIAL_KEYS: &[&str] = &["type", "service", "account"];
+const DISCORD_RULE_KEYS: &[&str] = &["visibility", "standing", "note"];
 
 const PULL_REQUESTS_KEYS: &[&str] = &[
     "enabled",
@@ -315,6 +332,7 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
     validate_section(root, "tools", TOOLS_KEYS)?;
     validate_section(root, "pull_requests", PULL_REQUESTS_KEYS)?;
     validate_section(root, "issue_submission", ISSUE_SUBMISSION_KEYS)?;
+    validate_discord(root)?;
     validate_section(root, "core", &["idle_grace_secs", "restart"])?;
     if let Some(restart) = root
         .get("core")
@@ -561,6 +579,7 @@ pub(crate) fn remove_unknown_fields(merged: &mut toml::Value) -> Result<Vec<Stri
             retain_known(table, name, allowed, &mut ignored);
         }
     }
+    strip_discord(root, &mut ignored)?;
     if let Some(restart) = root
         .get_mut("core")
         .and_then(|v| v.get_mut("restart"))
@@ -1005,6 +1024,127 @@ fn validate_credential(
         "env" => check_credential_scope_keys(credential, &credential_path, ENV_KEYS),
         _ => Ok(()),
     }
+}
+
+/// The Discord section: unknown keys and token-like keys are refused wherever a binding
+/// could carry one, so a pasted secret never reaches the type layer.
+fn validate_discord(root: &toml::value::Table) -> Result<(), ConfigError> {
+    let Some(discord) = root.get("discord").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    check_keys(discord, "discord", DISCORD_KEYS)?;
+    for (path, binding) in discord_tables(discord, "bindings", "discord.bindings") {
+        check_binding_keys(binding, &path)?;
+    }
+    Ok(())
+}
+
+fn check_binding_keys(binding: &toml::value::Table, path: &str) -> Result<(), ConfigError> {
+    reject_discord_secret_keys(binding, path, DISCORD_BINDING_KEYS)?;
+    check_keys(binding, path, DISCORD_BINDING_KEYS)?;
+    if let Some(credential) = binding.get("credential").and_then(toml::Value::as_table) {
+        check_credential_scope_keys(
+            credential,
+            &format!("{path}.credential"),
+            DISCORD_CREDENTIAL_KEYS,
+        )?;
+    }
+    for kind in ["users", "roles"] {
+        for (rule_path, rule) in discord_tables(binding, kind, &format!("{path}.{kind}")) {
+            check_keys(rule, &rule_path, DISCORD_RULE_KEYS)?;
+        }
+    }
+    Ok(())
+}
+
+/// A Discord bot token has its own names, so any key that reads like a secret is refused
+/// by name, not merely dropped as unknown.
+fn reject_discord_secret_keys(
+    table: &toml::value::Table,
+    prefix: &str,
+    allowed: &[&str],
+) -> Result<(), ConfigError> {
+    if let Some(key) = table.keys().find(|key| {
+        !allowed.contains(&key.as_str())
+            && (is_credential_like(key)
+                || ["token", "secret", "password", "passphrase", "key"]
+                    .iter()
+                    .any(|word| key.to_ascii_lowercase().contains(word)))
+    }) {
+        return Err(ConfigError::InvalidField {
+            path: field_path(prefix, key),
+            message: "a Discord bot token must not be stored in config; keep it in the OS keyring and reference it with credential = { type = \"keyring\", service = \"evorch\", account = \"...\" }".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// The tables one level below `parent[key]`, with their config paths.
+fn discord_tables<'a>(
+    parent: &'a toml::value::Table,
+    key: &str,
+    path: &str,
+) -> Vec<(String, &'a toml::value::Table)> {
+    parent
+        .get(key)
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((format!("{path}.{name}"), value.as_table()?)))
+        .collect()
+}
+
+fn strip_discord(
+    root: &mut toml::value::Table,
+    ignored: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    let Some(discord) = root.get_mut("discord").and_then(toml::Value::as_table_mut) else {
+        return Ok(());
+    };
+    retain_known(discord, "discord", DISCORD_KEYS, ignored);
+    let Some(bindings) = discord
+        .get_mut("bindings")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Ok(());
+    };
+    for (name, binding) in bindings {
+        let Some(binding) = binding.as_table_mut() else {
+            continue;
+        };
+        let path = format!("discord.bindings.{name}");
+        reject_discord_secret_keys(binding, &path, DISCORD_BINDING_KEYS)?;
+        retain_known(binding, &path, DISCORD_BINDING_KEYS, ignored);
+        if let Some(credential) = binding
+            .get_mut("credential")
+            .and_then(toml::Value::as_table_mut)
+        {
+            let credential_path = format!("{path}.credential");
+            reject_discord_secret_keys(credential, &credential_path, DISCORD_CREDENTIAL_KEYS)?;
+            retain_known(
+                credential,
+                &credential_path,
+                DISCORD_CREDENTIAL_KEYS,
+                ignored,
+            );
+        }
+        for kind in ["users", "roles"] {
+            let Some(rules) = binding.get_mut(kind).and_then(toml::Value::as_table_mut) else {
+                continue;
+            };
+            for (id, rule) in rules {
+                if let Some(rule) = rule.as_table_mut() {
+                    retain_known(
+                        rule,
+                        &format!("{path}.{kind}.{id}"),
+                        DISCORD_RULE_KEYS,
+                        ignored,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_role_profiles(root: &toml::value::Table) -> Result<(), ConfigError> {

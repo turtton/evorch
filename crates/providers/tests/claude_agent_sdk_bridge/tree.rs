@@ -1,0 +1,114 @@
+//! Process-tree inspection through /proc, for counting and cleanup checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub comm: String,
+    pub rss_kib: u64,
+    pub pss_kib: Option<u64>,
+}
+
+fn field_kib(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
+fn all() -> BTreeMap<u32, Proc> {
+    let mut procs = BTreeMap::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid ...`: comm may contain spaces and parentheses.
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
+        let comm = stat[open + 1..close].to_owned();
+        let ppid = stat[close + 2..]
+            .split(' ')
+            .nth(1)
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0);
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let pss_kib = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+            .ok()
+            .and_then(|text| field_kib(&text, "Pss:"));
+        procs.insert(
+            pid,
+            Proc {
+                pid,
+                ppid,
+                comm,
+                rss_kib: field_kib(&status, "VmRSS:").unwrap_or(0),
+                pss_kib,
+            },
+        );
+    }
+    procs
+}
+
+/// `root` and every descendant of it.
+pub fn tree(root: u32) -> Vec<Proc> {
+    let procs = all();
+    let mut members = BTreeSet::from([root]);
+    loop {
+        let before = members.len();
+        for proc in procs.values() {
+            if members.contains(&proc.ppid) {
+                members.insert(proc.pid);
+            }
+        }
+        if members.len() == before {
+            break;
+        }
+    }
+    members
+        .iter()
+        .filter_map(|pid| procs.get(pid).cloned())
+        .collect()
+}
+
+pub fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        // A zombie awaiting reap is not running.
+        stat.rfind(')')
+            .and_then(|close| stat[close + 2..].chars().next())
+            != Some('Z')
+    })
+}
+
+/// Counts per command name, e.g. `node=1 claude=1`.
+pub fn breakdown(procs: &[Proc]) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for proc in procs {
+        *counts.entry(proc.comm.as_str()).or_default() += 1;
+    }
+    counts
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn rss_mib(procs: &[Proc]) -> f64 {
+    procs.iter().map(|p| p.rss_kib).sum::<u64>() as f64 / 1024.0
+}
+
+pub fn pss_mib(procs: &[Proc]) -> Option<f64> {
+    procs
+        .iter()
+        .map(|p| p.pss_kib)
+        .sum::<Option<u64>>()
+        .map(|kib| kib as f64 / 1024.0)
+}

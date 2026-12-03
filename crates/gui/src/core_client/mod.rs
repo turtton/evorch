@@ -8,6 +8,7 @@ pub mod cache;
 pub mod card_snapshots;
 mod clean_stop;
 mod composing;
+mod conversation_links;
 mod disconnect_log;
 mod find;
 mod reminders;
@@ -863,6 +864,11 @@ fn apply_frame(
             pull_requests.enqueue_sidebar(intent);
         }
     }
+    for intent in frame.setup_reports {
+        if let Some(improvement) = shared.features.improvement_mut() {
+            improvement.enqueue_setup_report(intent);
+        }
+    }
     let mut opened = false;
     for navigation in frame.navigation {
         opened |= apply_navigation(tx, shared, project, selected, navigation);
@@ -1484,7 +1490,10 @@ impl CoreClientScreen {
         launch_progress::show(ui.ctx(), workspace_rect, &shared, &mut effects);
         self.window_rects.track(&self.dock, ui.ctx());
         effects.extend(frame.settings.iter().cloned().map(shell::Effect::Settings));
-        if !frame.lanes.is_empty() || !frame.pull_requests.is_empty() {
+        if !frame.lanes.is_empty()
+            || !frame.pull_requests.is_empty()
+            || !frame.setup_reports.is_empty()
+        {
             // What a lane menu chose is sent in the lanes feature's next pass.
             ui.ctx().request_repaint();
         }
@@ -1551,6 +1560,17 @@ impl CoreClientScreen {
                 effect,
             );
         }
+        let mut opener = conversation_links::Opener {
+            tx: &self.actions,
+            shared: &mut shared,
+            project: &mut self.project,
+            selected: &mut self.selected,
+            dock: &mut self.dock,
+        };
+        for target in crate::panes::markdown_render::take_conversation_links(ui.ctx()) {
+            opener.open(target);
+        }
+        opener.settle_lane();
         let shared_state: &mut Shared = &mut shared;
         shared_state.branching.settle(&shared_state.cache);
         if let Some(created) = shared.branching.take_created() {
@@ -2043,6 +2063,7 @@ mod navigation_tests {
             observations: Vec::new(),
             lanes: Vec::new(),
             pull_requests: Vec::new(),
+            setup_reports: Vec::new(),
             settings: Vec::new(),
             actions: vec![],
             navigation: vec![navigation],

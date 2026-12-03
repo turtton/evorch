@@ -183,6 +183,10 @@ impl From<SaveError> for Failure {
                 code: ErrorCode::PermissionDenied,
                 message: "issue submission settings require a verified local human".into(),
             },
+            SaveError::DiscordBinding => Self {
+                code: ErrorCode::PermissionDenied,
+                message: "Discord integration settings require a verified local human".into(),
+            },
             SaveError::Io(message) => Self {
                 code: ErrorCode::StorageUnavailable,
                 message,
@@ -245,6 +249,14 @@ impl SettingsArea {
                 before_snapshot_publish: Mutex::default(),
             })),
         }
+    }
+
+    /// The saved revision of the file as it is on disk now, which is newer than the
+    /// snapshot while a save by another editor has not been re-read. File I/O: never
+    /// call it under the state lock or inside a ledger transaction.
+    pub(crate) fn saved_revision_on_disk(&self) -> Option<String> {
+        let inner = self.inner.as_ref()?;
+        Some(inner.store.saved_text().0.as_str().to_owned())
     }
 
     pub(crate) fn setup_evidence(&self) -> crate::setup_diagnostics::SettingsEvidence {
