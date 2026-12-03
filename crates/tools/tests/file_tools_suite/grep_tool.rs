@@ -113,6 +113,23 @@ async fn grep_escapes_newlines_in_file_names() {
     assert_eq!(output.lines().count(), 1);
 }
 
+#[tokio::test]
+async fn grep_sorts_escaped_paths_for_output() {
+    let (_dir, root) = tempdir();
+    write(&root, "a\nb", "needle\n");
+    write(&root, "aA", "needle\n");
+    write(&root, "a]", "needle\n");
+
+    // Raw `a<LF>b` sorts before `aA`, while its escaped `a\nb` sorts after it.
+    let expected = [
+        format!("{}/aA:1:needle", root.display()),
+        format!("{}/a\\nb:1:needle", root.display()),
+        format!("{}/a]:1:needle", root.display()),
+    ]
+    .join("\n");
+    assert_eq!(content(&root, "needle", &root).await, expected);
+}
+
 // Given: an ignored decoy directory / When: searching / Then: only visible hits remain.
 #[tokio::test]
 async fn grep_respects_gitignore() {
