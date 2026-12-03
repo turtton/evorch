@@ -1144,6 +1144,16 @@ pub(crate) async fn run_agent(
             }
             let prompt = state.task.prompt.clone();
             let tracked = state.initial_prompt_pending.clone();
+            // Only the first message of a new setup conversation carries the
+            // routing reference. The accepted request, its receipt and its
+            // fingerprint stay as they were; this run's context is the only
+            // place the reference is added, so a restore replays it as saved.
+            let prompt = match state.setup_guide_source() {
+                Some(guide) => {
+                    crate::setup::with_reference(&guide.initial_reference().await, &prompt)
+                }
+                None => prompt,
+            };
             state.append_user_message(&prompt, tracked);
         }
         state.shared.startup_model = Arc::clone(&state.shared.model);
@@ -1336,6 +1346,18 @@ impl LoopState {
 
     pub(crate) fn runtime(&self) -> Option<crate::AgentRuntime> {
         crate::AgentRuntime::from_weak(&self.shared.runtime)
+    }
+
+    /// Set only for a setup root whose host matched the initial submission
+    /// (it supplied the setup summary), never for any other run.
+    fn setup_guide_source(&self) -> Option<Arc<dyn crate::setup::SetupGuideSource>> {
+        let config = &self.task.config;
+        if config.setup_summary.is_none()
+            || !crate::setup::valid_config(config, self.task.role, self.task.parent)
+        {
+            return None;
+        }
+        self.runtime()?.shared.setup_guide.get().cloned()
     }
 
     /// メタ操作の呼び出し元 (このループの run) の RunId を返す。

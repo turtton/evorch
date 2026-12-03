@@ -8629,6 +8629,7 @@ dependencies = [
  "providers",
  "recorder",
  "renderer-ipc",
+ "reqwest 0.12.28",
  "routing",
  "runtime",
  "rusqlite",

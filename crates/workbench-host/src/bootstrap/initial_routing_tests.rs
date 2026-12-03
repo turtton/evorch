@@ -168,6 +168,13 @@ async fn boot(options: &BootstrapOptions) -> BootstrappedHost {
     .unwrap()
 }
 
+async fn boot_guided(
+    options: &BootstrapOptions,
+    guide: &Arc<setup_guide_seam::CountingGuide>,
+) -> BootstrappedHost {
+    setup_guide_seam::scope(guide.clone(), boot(options)).await
+}
+
 async fn assert_role_requests(
     core: &BootstrappedHost,
     options: &BootstrapOptions,
@@ -429,6 +436,7 @@ async fn setup_flow_fixture() {
     };
 
     const ALTERNATE: &str = "setup-alternate-chat";
+    let guide = Arc::new(setup_guide_seam::CountingGuide::default());
     let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
         vec![
             ScriptedResponse::text_stream("setup-question", MODEL, ["What matters to you?"]),
@@ -466,7 +474,7 @@ async fn setup_flow_fixture() {
     let shadow = options.config_dir.join("skills/evorch-setup");
     std::fs::create_dir_all(&shadow).unwrap();
     std::fs::write(shadow.join("SKILL.md"), "---\nname: evorch-setup\ndescription: A user-level override.\n---\nUSER SKILL OVERRIDE BODY\n").unwrap();
-    let mut core = boot(&options).await;
+    let mut core = boot_guided(&options, &guide).await;
     let start = |core: &BootstrappedHost, revision: SettingsRevision| {
         core.host.lock().unwrap().handle_command(
             Command::Conversation(ConversationCommand::StartSetup(StartSetup {
@@ -515,13 +523,14 @@ default_model = "{MODEL}"
     core.shutdown().await.unwrap();
     drop(core);
 
-    let core = boot(&options).await;
+    let core = boot_guided(&options, &guide).await;
     assert!(core.config.routing.routes.is_empty());
     let mut events = core.runtime.event_bus().subscribe();
     let revision = snapshot(&core).revision;
     let stale = SettingsRevision::new("0".repeat(64)).unwrap();
     assert!(start(&core, stale).is_err());
     assert!(mock.recorded_requests().is_empty());
+    assert_eq!(guide.calls(), 0, "a refused start must not fetch");
     let reply = start(&core, revision.clone()).unwrap();
     let Some(CommandResult::Conversation(ConversationResult::SetupStarted { project, thread })) =
         reply.result.as_deref()
@@ -565,6 +574,11 @@ default_model = "{MODEL}"
     let duplicate = start(&core, revision.clone()).unwrap();
     assert_eq!(duplicate.disposition, CommandDisposition::AlreadyApplied);
     assert_eq!(duplicate.run_id.as_ref(), Some(&wire_run));
+    assert_eq!(
+        guide.calls(),
+        1,
+        "one accepted start fetches once; a resend does not"
+    );
     let root = core.runtime.setup_workspace().unwrap();
     assert!(root.read_dir().unwrap().next().is_none());
     let send = |id: &str, text: &str| SendChat {
@@ -651,6 +665,40 @@ default_model = "{MODEL}"
         .collect();
     assert_eq!(requests.len(), 3);
     assert_eq!(cache_reads.len(), 3);
+    let reference =
+        crate::setup::guide::reference_for(Some(&setup_guide_seam::CountingGuide::document(1)));
+    let first_user = |request: &Value| {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        first_user(&requests[0]),
+        format!("{reference}\n\n{}", crate::setup::START)
+    );
+    for request in &requests {
+        assert_eq!(first_user(request), first_user(&requests[0]));
+        assert_eq!(
+            request
+                .to_string()
+                .matches("Model-routing reference")
+                .count(),
+            1
+        );
+        assert_eq!(
+            request.to_string().matches("remote guide document").count(),
+            1
+        );
+    }
+    let tail = requests[2]["messages"].as_array().unwrap();
+    assert!(tail.iter().any(|m| m["role"] == "user" && m["content"] == "Please prioritize speed for Explorer."));
+    assert_eq!(guide.calls(), 1, "later turns never ask again");
     let system = requests[0]["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("user-level setup fixture guidance"));
     assert!(system.contains("You are the evorch setup assistant"));
@@ -810,6 +858,12 @@ default_model = "{MODEL}"
     waiting(&core, &mut events, ordinary, &mut ordinary_cache).await;
     let after = ordinary_requests();
     assert_eq!(after.len(), 3);
+    assert!(
+        before
+            .iter()
+            .chain(&after)
+            .all(|r| !r.to_string().contains("Model-routing reference"))
+    );
     assert_eq!(&after[..2], &before);
     assert_eq!(ordinary_cache.len(), 3);
     for pair in ordinary_cache.windows(2) {
@@ -859,9 +913,226 @@ default_model = "{MODEL}"
         MODEL,
         ["The setup is still here."],
     )]);
-    verify_setup_reuse(core, &options, &mock, project, thread, run, &provider_only).await;
+    verify_setup_reuse(
+        core,
+        &options,
+        &mock,
+        project,
+        thread,
+        run,
+        &provider_only,
+        &guide,
+    )
+    .await;
 }
 
+/// Holds the reference until the test releases it, so the test can look at the
+/// host while a new setup conversation is waiting for it.
+struct GateGuide {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl runtime::setup::SetupGuideSource for GateGuide {
+    async fn initial_reference(&self) -> String {
+        self.entered.notify_one();
+        self.release.notified().await;
+        crate::setup::guide::reference_for(None)
+    }
+}
+
+#[test]
+fn a_pending_guide_delays_only_the_first_model_request() {
+    let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "bootstrap::initial_routing_tests::setup_guide_gate_fixture",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(KEY, "fixture-token")
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/evorch-test-bus",
+        )
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked with an isolated fixture credential by the parent test"]
+async fn setup_guide_gate_fixture() {
+    use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, WaitingCause};
+    use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
+    use workbench_protocol::{
+        commands::{CommandResult, ThreadTarget},
+        conversation::{ConversationCommand, ConversationResult, StartSetup},
+        ids::{SubmissionId, ThreadId},
+        namespaces::ExecutionCommand,
+    };
+
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![ScriptedResponse::text_stream("gate", MODEL, ["Ready."])],
+        vec![MODEL.into()],
+    );
+    let dir = test_socket_dir::SplitDir::new();
+    let project = dir.path().join("project");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&config_dir).unwrap();
+    let options = BootstrapOptions {
+        project_root: project.canonicalize().unwrap(),
+        config_dir,
+        ownership_root: dir.sockets().into(),
+    };
+    std::fs::write(
+        options.config_dir.join("config.toml"),
+        format!(
+            r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "{}"
+api_key_env = "{KEY}"
+models = ["{MODEL}"]
+default_model = "{MODEL}"
+"#,
+            mock.base_url()
+        ),
+    )
+    .unwrap();
+    let gate = Arc::new(GateGuide {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let mut core = setup_guide_seam::scope(gate.clone(), boot(&options)).await;
+    let mut events = core.runtime.event_bus().subscribe();
+    let start = |thread: &str| {
+        let revision = snapshot(&core).revision;
+        let reply = core
+            .host
+            .lock()
+            .unwrap()
+            .handle_command(
+                Command::Conversation(ConversationCommand::StartSetup(StartSetup {
+                    summary_ref: None,
+                    thread: ThreadId::new(thread).unwrap(),
+                    submission_id: SubmissionId::new(thread).unwrap(),
+                    expected_revision: revision,
+                    provider: "local".into(),
+                    model: MODEL.into(),
+                })),
+                crate::provenance::local_desktop(),
+            )
+            .unwrap();
+        let Some(CommandResult::Conversation(ConversationResult::SetupStarted { thread, .. })) =
+            reply.result.as_deref()
+        else {
+            panic!("unexpected reply {reply:?}");
+        };
+        (
+            thread.clone(),
+            reply
+                .run_id
+                .unwrap()
+                .as_str()
+                .parse::<runtime::RunId>()
+                .unwrap(),
+        )
+    };
+
+    let (_, run) = start("gate-wait");
+    gate.entered.notified().await;
+    // The start reply is already back. Another host request is answered, the
+    // host lock is free, and the model has not been asked yet.
+    assert!(core.host.try_lock().is_ok());
+    snapshot(&core);
+    assert!(
+        mock.recorded_requests()
+            .iter()
+            .all(|r| r.path != "/v1/chat/completions")
+    );
+    gate.release.notify_one();
+    let id = run.to_string();
+    loop {
+        let event = tokio::select! {
+            done = core.runtime.wait(run) => panic!("setup terminated early: {done:?}"),
+            event = events.recv() => event.unwrap(),
+        };
+        if matches!(event.kind, EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+            run_id, to: AgentRunPhase::Waiting, waiting: Some(WaitingCause::TurnCompleted), ..
+        }) if run_id == id)
+        {
+            break;
+        }
+    }
+    let chat: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat.len(), 1);
+    let user = chat[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        user,
+        format!(
+            "{}\n\n{}",
+            crate::setup::guide::reference_for(None),
+            crate::setup::START
+        )
+    );
+
+    // Stop while the reference is pending: the run ends stopped and the model
+    // is never asked.
+    let (stopped_thread, stopped) = start("gate-stop");
+    gate.entered.notified().await;
+    core.host
+        .lock()
+        .unwrap()
+        .handle_command(
+            Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
+                thread: stopped_thread,
+            })),
+            crate::provenance::local_desktop(),
+        )
+        .unwrap();
+    gate.release.notify_one();
+    assert_eq!(
+        core.runtime.wait(stopped).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+    assert_eq!(
+        mock.recorded_requests()
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .count(),
+        1
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn verify_setup_reuse(
     mut core: BootstrappedHost,
     options: &BootstrapOptions,
@@ -870,6 +1141,7 @@ async fn verify_setup_reuse(
     thread: &workbench_protocol::ids::ThreadId,
     run: runtime::RunId,
     provider_config: &str,
+    guide: &Arc<setup_guide_seam::CountingGuide>,
 ) {
     use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, WaitingCause};
     use workbench_protocol::{
@@ -1015,7 +1287,7 @@ async fn verify_setup_reuse(
         ..options.clone()
     };
     std::fs::rename(&options.config_dir, &moved.config_dir).unwrap();
-    let mut relocated = boot(&moved).await;
+    let mut relocated = boot_guided(&moved, guide).await;
     let moved_root = relocated.runtime.setup_workspace().unwrap();
     assert_ne!(moved_root, root);
     let request_count = mock.recorded_requests().len();
@@ -1079,7 +1351,7 @@ async fn verify_setup_reuse(
     // Restoring the original environment makes setup available again. Only
     // the fixture removes this empty leaf to exercise the existing recreate path.
     std::fs::remove_dir(&root).unwrap();
-    let mut cold = boot(options).await;
+    let mut cold = boot_guided(options, guide).await;
     assert_eq!(cold.runtime.setup_workspace(), Some(root.as_path()));
     let mut events = cold.runtime.event_bus().subscribe();
     send(&cold, resume.clone());
@@ -1097,10 +1369,16 @@ async fn verify_setup_reuse(
         MODEL,
         ["Started a second setup conversation."],
     )]);
+    assert_eq!(
+        guide.calls(),
+        1,
+        "restore, Stop/Continue and restart never ask again"
+    );
     let reply = send(&cold, start(&cold, "second-setup-thread"));
     let second = reply.run_id.unwrap().as_str().parse().unwrap();
     assert_ne!(second, run);
     turn(&cold, &mut events, second).await;
+    assert_eq!(guide.calls(), 2, "another new setup conversation asks once");
     let setups = mock
         .recorded_requests()
         .into_iter()
@@ -1113,6 +1391,13 @@ async fn verify_setup_reuse(
         .collect::<Vec<_>>();
     assert_eq!(setups.len(), 7);
     for req in setups {
+        assert_eq!(
+            req.body
+                .to_string()
+                .matches("Model-routing reference")
+                .count(),
+            1
+        );
         assert_eq!(req.body["model"], MODEL);
         assert_eq!(req.body["tools"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -1138,7 +1423,7 @@ async fn verify_setup_reuse(
     sidebar.write(&lock, &doc).unwrap();
     drop(lock);
     let count = mock.recorded_requests().len();
-    let mut no_authority = boot(options).await;
+    let mut no_authority = boot_guided(options, guide).await;
     let refused = no_authority
         .host
         .lock()
@@ -1163,11 +1448,11 @@ async fn verify_setup_reuse(
     };
     // The product's ConfigIdentity creates the config dir before opening the host.
     core_instance::ConfigIdentity::new(&fresh.config_dir).unwrap();
-    let mut independent = boot(&fresh).await;
+    let mut independent = boot_guided(&fresh, guide).await;
     std::fs::write(fresh.config_dir.join("config.toml"), provider_config).unwrap();
     independent.shutdown().await.unwrap();
     drop(independent);
-    let mut independent = boot(&fresh).await;
+    let mut independent = boot_guided(&fresh, guide).await;
     assert!(
         independent
             .runtime
@@ -1191,6 +1476,7 @@ async fn verify_setup_reuse(
         reply.run_id.unwrap().as_str().parse().unwrap(),
     )
     .await;
+    assert_eq!(guide.calls(), 3, "another new setup conversation asks once");
     core_instance::prepare_support_workspace(&independent_root).unwrap();
     independent.shutdown().await.unwrap();
 }
