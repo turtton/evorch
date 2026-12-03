@@ -399,13 +399,7 @@ pub(crate) async fn compact_candidate(
     let goal = first_user_text(&context.messages);
     let text_view = (!idle_compaction).then(|| context.text_compaction_view());
     if let Some(Ok(view)) = &text_view {
-        check_messages(
-            view.indexed
-                .iter()
-                .filter(|(i, _)| *i >= plan.start && *i < plan.end)
-                .map(|(i, message)| (*i, message)),
-            Boundary::Compaction,
-        )?;
+        check_compaction_range(&view.indexed, plan.start..plan.end)?;
     }
 
     // 予算は要約「試行」で消費する (要約失敗のまま同一応答内で compact を
@@ -997,6 +991,19 @@ async fn prepare_candidate(
     result
 }
 
+fn check_compaction_range(
+    indexed: &[(usize, Message)],
+    range: std::ops::Range<usize>,
+) -> Result<(), RuntimeError> {
+    check_messages(
+        indexed
+            .iter()
+            .filter(|(index, _)| range.contains(index))
+            .map(|(index, message)| (*index, message)),
+        Boundary::Compaction,
+    )
+}
+
 /// Reuses the text re-summary boundary for both opaque checkpoints and editing
 /// interface switches. Include the completed tool batch at the tail: the ordinary
 /// compaction cut deliberately retains that batch, which would replay old edit calls.
@@ -1052,13 +1059,7 @@ async fn resummarize_history(
     let view = context
         .text_compaction_view()
         .map_err(|reason| CompactionError::PrepareFailed(reason.into()))?;
-    check_messages(
-        view.indexed
-            .iter()
-            .filter(|(i, _)| *i >= start && *i < end)
-            .map(|(i, message)| (*i, message)),
-        Boundary::Compaction,
-    )?;
+    check_compaction_range(&view.indexed, start..end)?;
     let protected = view
         .protected
         .as_ref()
@@ -1093,12 +1094,13 @@ async fn resummarize_history(
     if let Some(usage) = usage {
         state.budget.usage(usage);
     }
-    let result = result.map_err(|error| match error {
-        summary::SummarizeError::Model(error @ RuntimeError::ToolInputSecretDetected { .. }) => {
-            error.into()
-        }
-        error => CompactionError::PrepareFailed(error.to_string()),
-    })?;
+    if let Err(summary::SummarizeError::Model(
+        error @ RuntimeError::ToolInputSecretDetected { .. },
+    )) = result
+    {
+        return Err(error.into());
+    }
+    let result = result.map_err(|error| CompactionError::PrepareFailed(error.to_string()))?;
     let summary = enforce_max_bytes(&result, settings.max_summary_bytes);
     if summary.is_empty() {
         return Err(CompactionError::SummarizeFailed("empty re-summary".into()));
