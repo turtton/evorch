@@ -1,0 +1,540 @@
+//! Replying to Discord (ADR 0047 §3): who may send, how often, and what stops it.
+//!
+//! The permission to send comes from the owner and from nowhere else: the binding's
+//! `auto_reply` setting, or the owner's approval of one reply. Whoever wrote the message,
+//! whatever they claim or mention, changes neither. A reply is built once (credentials
+//! masked, mentions off), and that one value is what the owner sees, what the digest binds
+//! and what is posted.
+//!
+//! Nothing here registers a tool or starts by itself. PR 5 builds one [`ReplyService`] per
+//! binding next to its adapter and calls [`ReplyService::reply`] from the `discord_reply`
+//! tool.
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use config::{
+    AuthorKind, ConfirmedReply, DiscordBinding, DiscordEpochs, DiscordId, RefKind, RoleResolution,
+    ScopedRef, current_visibility,
+};
+use sandbox::approval::{ApprovalOutcome, ApprovalRegistry, DiscordReplyConfirmation};
+use serde_json::json;
+use storage::StorageHandle;
+use storage::discord_reply::{
+    DiscordReplyMode, DiscordReplyPause, DiscordReplyReservation, DiscordReplyReserve,
+    DiscordReplyResult,
+};
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+use workbench_protocol::envelope::{Actor, Provenance};
+
+use super::adapter::{DiscordAdapter, PostOutcome, SendRefused};
+use super::rest::RestError;
+
+/// How long the owner has to decide one reply before it lapses.
+pub const CONFIRMATION_TTL: Duration = Duration::from_secs(10 * 60);
+/// Replies waiting for the owner at once. More are refused rather than queued, so an agent
+/// cannot pile requests onto the owner.
+pub const MAX_PENDING_CONFIRMATIONS: usize = 5;
+
+/// What `discord_reply` answers: a fixed state, never a response of Discord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyStatus {
+    /// Discord created the reply.
+    Sent,
+    /// The channel has no automatic replies. The owner is asked; nothing was sent.
+    AwaitingConfirmation,
+    /// Not sent, and the reason is not told: a reference that does not open, a message that
+    /// is hidden or gone, a message already answered, a failed or limited request all look
+    /// alike.
+    Unavailable,
+    /// The text cannot be sent as it is: empty, too long or with control characters.
+    TextRejected,
+    /// Not sent: the budget of the window is spent, or the owner has to look first.
+    Paused,
+    /// Discord may have created the reply. It is never sent again for this message.
+    OutcomeUnknown,
+}
+
+impl ReplyStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::AwaitingConfirmation => "awaiting_confirmation",
+            Self::Unavailable => "unavailable",
+            Self::TextRejected => "text_rejected",
+            Self::Paused => "paused",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+}
+
+/// Why an owner-side operation was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplyError {
+    #[error("only the owner can do this")]
+    NotTheOwner,
+    #[error("there is no current Discord binding")]
+    NoBinding,
+    #[error("the reply ledger could not be used: {0}")]
+    Storage(#[from] storage::StorageError),
+}
+
+/// The wall clock, as a number of milliseconds, so a test can move it.
+pub trait Clock: Send + Sync + 'static {
+    fn now_ms(&self) -> i64;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+            })
+    }
+}
+
+/// The binding and the epochs it is under right now.
+#[derive(Debug, Clone)]
+pub struct CurrentBinding {
+    pub binding: DiscordBinding,
+    pub epochs: DiscordEpochs,
+}
+
+/// Where the service asks what the binding is now. It answers from a fresh resolution each
+/// time, so a moved, disabled or re-assigned binding stops being current at once.
+pub trait BindingSource: Send + Sync + 'static {
+    fn current(&self) -> Option<CurrentBinding>;
+}
+
+impl<F> BindingSource for F
+where
+    F: Fn() -> Option<CurrentBinding> + Send + Sync + 'static,
+{
+    fn current(&self) -> Option<CurrentBinding> {
+        self()
+    }
+}
+
+/// What became of a reply the owner approved, told to whoever listens (the owner-facing
+/// surface). It names the message and a fixed state; it carries no text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedReplyOutcome {
+    pub target_message_id: DiscordId,
+    pub status: ReplyStatus,
+}
+
+/// One `discord_reply` call, as the tool received it. `run_id`, `thread_id` and `call_id`
+/// are stamped by the runtime, never taken from the agent's arguments.
+#[derive(Debug, Clone)]
+pub struct ReplyCall {
+    pub run_id: String,
+    pub thread_id: Option<String>,
+    pub call_id: String,
+    pub message_ref: String,
+    pub text: String,
+}
+
+struct Inner {
+    storage: StorageHandle,
+    adapter: Arc<DiscordAdapter>,
+    registry: Arc<ApprovalRegistry>,
+    binding: Arc<dyn BindingSource>,
+    clock: Arc<dyn Clock>,
+    core_epoch: String,
+    waiting: Mutex<BTreeSet<DiscordId>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    closing: AtomicBool,
+    stop: watch::Sender<bool>,
+    outcomes: broadcast::Sender<ApprovedReplyOutcome>,
+}
+
+/// The reply side of one binding.
+pub struct ReplyService {
+    inner: Arc<Inner>,
+}
+
+/// Holds a target while an owner's decision on it is outstanding.
+struct WaitingSlot {
+    inner: Arc<Inner>,
+    target: DiscordId,
+}
+
+impl Drop for WaitingSlot {
+    fn drop(&mut self) {
+        self.inner
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.target);
+    }
+}
+
+impl ReplyService {
+    /// Start the service of one binding. Attempts that an earlier core left reserved ended
+    /// in the dark: they are settled as unknown, which stops automatic replies until the
+    /// owner re-enables them.
+    ///
+    /// # Errors
+    /// [`ReplyError::Storage`] when the ledger cannot be used.
+    pub fn open(
+        storage: StorageHandle,
+        adapter: Arc<DiscordAdapter>,
+        registry: Arc<ApprovalRegistry>,
+        binding: Arc<dyn BindingSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ReplyError> {
+        let core_epoch = registry.core_epoch().to_string();
+        let settled =
+            storage.settle_orphaned_discord_replies(core_epoch.clone(), clock.now_ms())?;
+        if settled > 0 {
+            tracing::warn!(
+                settled,
+                "a Discord reply was left unsettled by an earlier core; replies are stopped until the owner re-enables them"
+            );
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                storage,
+                adapter,
+                registry,
+                binding,
+                clock,
+                core_epoch,
+                waiting: Mutex::default(),
+                tasks: Mutex::default(),
+                closing: AtomicBool::new(false),
+                stop: watch::channel(false).0,
+                outcomes: broadcast::channel(16).0,
+            }),
+        })
+    }
+
+    /// Handle one `discord_reply` call.
+    pub async fn reply(&self, call: ReplyCall) -> ReplyStatus {
+        let inner = &self.inner;
+        if inner.is_closing() {
+            return ReplyStatus::Unavailable;
+        }
+        let Some(current) = inner.binding.current() else {
+            return ReplyStatus::Unavailable;
+        };
+        let CurrentBinding { binding, epochs } = &current;
+        match inner.storage.discord_reply_pause(
+            binding.bot_user_id.to_string(),
+            binding.channel_id.to_string(),
+        ) {
+            Ok(None) => {}
+            Ok(Some(_)) => return ReplyStatus::Paused,
+            Err(_) => return ReplyStatus::Unavailable,
+        }
+        let Ok(target_ref) = ScopedRef::decode(&call.message_ref) else {
+            return ReplyStatus::Unavailable;
+        };
+        let Ok(target) = target_ref.open(RefKind::Message, binding, epochs).cloned() else {
+            return ReplyStatus::Unavailable;
+        };
+        if !inner.target_is_replyable(&current, &target).await {
+            return ReplyStatus::Unavailable;
+        }
+        let masked = inner.adapter.mask_reply_text(&call.text);
+        let Ok(reply) = ConfirmedReply::new(binding, epochs, &target_ref, masked) else {
+            return ReplyStatus::TextRejected;
+        };
+        if inner.adapter.check_reply(binding, epochs, &reply).is_err() {
+            return ReplyStatus::Unavailable;
+        }
+        if binding.auto_reply {
+            inner.send(&reply, DiscordReplyMode::Auto).await
+        } else {
+            inner.ask_owner(&call, &current, reply)
+        }
+    }
+
+    /// The owner re-enables replies after a stop. Only a human through an interface can:
+    /// an agent, however it got here, cannot. A message of unknown outcome stays answered.
+    ///
+    /// # Errors
+    /// [`ReplyError::NotTheOwner`], [`ReplyError::NoBinding`] or a ledger failure.
+    pub fn reenable_auto_reply(&self, provenance: &Provenance) -> Result<bool, ReplyError> {
+        if provenance.validate().is_err() || provenance.actor != Actor::Human {
+            return Err(ReplyError::NotTheOwner);
+        }
+        let current = self.inner.binding.current().ok_or(ReplyError::NoBinding)?;
+        Ok(self.inner.storage.reenable_discord_replies(
+            current.binding.bot_user_id.to_string(),
+            current.binding.channel_id.to_string(),
+        )?)
+    }
+
+    /// Stop replies because the bot or the destination can no longer be vouched for. The
+    /// connection supervisor calls it when verification fails; only the owner lifts it.
+    ///
+    /// # Errors
+    /// [`ReplyError::NoBinding`] or a ledger failure.
+    pub fn suspend_auto_reply(&self, reason: DiscordReplyPause) -> Result<(), ReplyError> {
+        let current = self.inner.binding.current().ok_or(ReplyError::NoBinding)?;
+        self.inner.storage.pause_discord_replies(
+            current.binding.bot_user_id.to_string(),
+            current.binding.channel_id.to_string(),
+            reason,
+            self.inner.clock.now_ms(),
+        )?;
+        Ok(())
+    }
+
+    /// Hears what became of each reply the owner approved.
+    pub fn approved_outcomes(&self) -> broadcast::Receiver<ApprovedReplyOutcome> {
+        self.inner.outcomes.subscribe()
+    }
+
+    /// Replies waiting for the owner.
+    pub fn pending_confirmations(&self) -> usize {
+        self.inner
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// End the service with the core: waiting confirmations lapse, nothing new starts, and
+    /// a POST that is under way finishes and is recorded before this returns.
+    pub async fn shutdown(&self) {
+        self.inner.closing.store(true, Ordering::Release);
+        self.inner.stop.send_replace(true);
+        let tasks = std::mem::take(
+            &mut *self
+                .inner
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Inner {
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    /// Whether the message is, now, a human's message that the owner's rules let the agent
+    /// read. Anything that cannot be shown is not: the answer of Discord, the roles of the
+    /// author and the rules all have to say yes.
+    async fn target_is_replyable(&self, current: &CurrentBinding, target: &DiscordId) -> bool {
+        let Ok(Some(message)) = self.adapter.fetch_message(target).await else {
+            return false;
+        };
+        let detected = &message.detected;
+        if detected.kind != AuthorKind::Human || detected.author == current.binding.bot_user_id {
+            return false;
+        }
+        let decision = if current.binding.requires_role_resolution(&detected.author) {
+            match self.adapter.member_roles(&detected.author).await {
+                Ok(roles) => {
+                    current_visibility(&current.binding, &detected.author, roles.resolution())
+                }
+                Err(_) => current_visibility(
+                    &current.binding,
+                    &detected.author,
+                    RoleResolution::Unresolved,
+                ),
+            }
+        } else {
+            current_visibility(
+                &current.binding,
+                &detected.author,
+                RoleResolution::Resolved(&[]),
+            )
+        };
+        decision.visibility.can_read()
+    }
+
+    /// The channel does not allow automatic replies: put the one reply in front of the
+    /// owner and return at once. The wait belongs to the host, not to the tool call.
+    fn ask_owner(
+        self: &Arc<Self>,
+        call: &ReplyCall,
+        current: &CurrentBinding,
+        reply: ConfirmedReply,
+    ) -> ReplyStatus {
+        let binding = &current.binding;
+        let target = reply.target().clone();
+        {
+            let mut waiting = self
+                .waiting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if waiting.len() >= MAX_PENDING_CONFIRMATIONS || !waiting.insert(target.clone()) {
+                return ReplyStatus::Unavailable;
+            }
+        }
+        let slot = WaitingSlot {
+            inner: self.clone(),
+            target: target.clone(),
+        };
+        let digest = reply.digest_hex();
+        let input = json!({
+            "action": "Send one reply to a Discord message",
+            "guild_id": binding.guild_id.as_str(),
+            "channel_id": binding.channel_id.as_str(),
+            "reply_to_message_id": target.as_str(),
+            "text": reply.text(),
+            "digest": digest,
+            "mentions": "none: @everyone, @here, roles, users and the replied user are not pinged",
+            "link_previews": "suppressed",
+            "decide_within_minutes": CONFIRMATION_TTL.as_secs() / 60,
+        });
+        let summary = format!(
+            "Discord reply to message {target} in channel {}",
+            binding.channel_id
+        );
+        let Ok(pending) = self.registry.register_discord_reply(
+            DiscordReplyConfirmation {
+                run_id: &call.run_id,
+                thread_id: call.thread_id.as_deref(),
+                call_id: &call.call_id,
+                input,
+                summary,
+            },
+            CONFIRMATION_TTL,
+        ) else {
+            return ReplyStatus::Unavailable;
+        };
+        let inner = self.clone();
+        let mut stop = self.stop.subscribe();
+        let handle = tokio::spawn(async move {
+            let _slot = slot;
+            let outcome = tokio::select! {
+                outcome = pending.wait() => outcome,
+                // Dropping the wait cancels the request in the registry.
+                _ = stop.wait_for(|stopping| *stopping) => return,
+            };
+            if outcome != ApprovalOutcome::Approved || reply.digest_hex() != digest {
+                return;
+            }
+            let status = inner.send_approved(&reply).await;
+            // Nobody listening is fine: the ledger has the record.
+            let _ = inner.outcomes.send(ApprovedReplyOutcome {
+                target_message_id: reply.target().clone(),
+                status,
+            });
+        });
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+        ReplyStatus::AwaitingConfirmation
+    }
+
+    /// The owner approved: everything the approval rested on is looked at again before the
+    /// one POST. A reply decided under another connection or policy, a message that is gone
+    /// or no longer visible, or a service that is ending sends nothing.
+    async fn send_approved(&self, reply: &ConfirmedReply) -> ReplyStatus {
+        let Some(current) = self.binding.current() else {
+            return ReplyStatus::Unavailable;
+        };
+        if !reply.is_current(&current.binding, &current.epochs)
+            || !self.target_is_replyable(&current, reply.target()).await
+        {
+            return ReplyStatus::Unavailable;
+        }
+        let status = self.send(reply, DiscordReplyMode::Confirmed).await;
+        tracing::info!(
+            status = status.as_str(),
+            "an approved Discord reply was handled"
+        );
+        status
+    }
+
+    /// Reserve, POST once, settle. Nothing is posted before the attempt is in the ledger,
+    /// and nothing is posted for a reply that is not current, a stopped bot, a spent budget
+    /// or a message already answered.
+    async fn send(&self, reply: &ConfirmedReply, mode: DiscordReplyMode) -> ReplyStatus {
+        // The core stays up from here to the recorded result.
+        let _lease = self.registry.retain();
+        if self.is_closing() {
+            return ReplyStatus::Unavailable;
+        }
+        let Some(current) = self.binding.current() else {
+            return ReplyStatus::Unavailable;
+        };
+        let (binding, epochs) = (&current.binding, &current.epochs);
+        if !reply.is_current(binding, epochs)
+            || (mode == DiscordReplyMode::Auto && !binding.auto_reply)
+            || self.adapter.check_reply(binding, epochs, reply).is_err()
+        {
+            return ReplyStatus::Unavailable;
+        }
+        let reservation = DiscordReplyReservation {
+            bot_user_id: binding.bot_user_id.to_string(),
+            channel_id: binding.channel_id.to_string(),
+            generation: epochs.generation.get(),
+            policy: epochs.policy.get(),
+            target_message_id: reply.target().to_string(),
+            digest: reply.digest_hex(),
+            mode,
+            core_epoch: self.core_epoch.clone(),
+        };
+        let attempt_id = match self
+            .storage
+            .reserve_discord_reply(reservation, self.clock.now_ms())
+        {
+            Ok(DiscordReplyReserve::Reserved { attempt_id }) => attempt_id,
+            Ok(DiscordReplyReserve::Paused(_) | DiscordReplyReserve::BudgetExhausted) => {
+                return ReplyStatus::Paused;
+            }
+            Ok(DiscordReplyReserve::TargetTaken) | Err(_) => return ReplyStatus::Unavailable,
+        };
+        let (result, status) = match self.adapter.post_reply(binding, epochs, reply).await {
+            Ok(PostOutcome::Sent { .. }) => (DiscordReplyResult::Sent, ReplyStatus::Sent),
+            Ok(PostOutcome::NotDelivered(RestError::Unauthorized)) => (
+                DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Unauthorized),
+                ReplyStatus::Paused,
+            ),
+            Ok(PostOutcome::NotDelivered(RestError::Forbidden)) => (
+                DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Forbidden),
+                ReplyStatus::Paused,
+            ),
+            Ok(PostOutcome::NotDelivered(_)) => {
+                (DiscordReplyResult::NotDelivered, ReplyStatus::Unavailable)
+            }
+            Ok(PostOutcome::OutcomeUnknown(_)) => {
+                (DiscordReplyResult::Unknown, ReplyStatus::OutcomeUnknown)
+            }
+            Err(SendRefused::WrongDestination | SendRefused::UnexpectedPayload) => (
+                DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Identity),
+                ReplyStatus::Paused,
+            ),
+            Err(SendRefused::NotCurrent | SendRefused::SecretInText) => {
+                (DiscordReplyResult::NotDelivered, ReplyStatus::Unavailable)
+            }
+        };
+        if let DiscordReplyResult::NotDeliveredPaused(reason) = result {
+            tracing::warn!(reason = reason.as_str(), "Discord replies stopped");
+        } else if result == DiscordReplyResult::Unknown {
+            tracing::warn!(
+                "a Discord reply may have been sent; replies stopped until the owner re-enables them"
+            );
+        }
+        if self
+            .storage
+            .settle_discord_reply(attempt_id, result, self.clock.now_ms())
+            .is_err()
+        {
+            // Left reserved: the next core settles it as unknown, the safe reading.
+            tracing::error!("a Discord reply attempt could not be settled in the ledger");
+        }
+        status
+    }
+}

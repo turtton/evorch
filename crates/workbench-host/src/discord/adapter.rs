@@ -948,6 +948,26 @@ impl DiscordAdapter {
         Ok(payload)
     }
 
+    /// `text` as it may be sent: known credentials and anything shaped like one masked.
+    /// The result is what the reply is built from, so the owner's preview, the digest and
+    /// the POST all show the same words.
+    pub fn mask_reply_text(&self, text: &str) -> String {
+        self.redactor.redact(text).text
+    }
+
+    /// Whether [`Self::post_reply`] would hand `reply` to Discord now, without sending.
+    ///
+    /// # Errors
+    /// [`SendRefused`], as `post_reply` would answer.
+    pub fn check_reply(
+        &self,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        reply: &ConfirmedReply,
+    ) -> Result<(), SendRefused> {
+        self.check_payload(binding, epochs, reply).map(|_| ())
+    }
+
     /// Post one confirmed reply: a single request, never retried. The caller has already
     /// reserved the attempt in its ledger, so that a crash after this call starts still
     /// counts as an attempt whose outcome is unknown.

@@ -914,7 +914,7 @@ impl CommandHost {
             self.check_approval_tombstones(&approval)?;
         }
         let decided = registry
-            .resolve(
+            .resolve_verified(
                 &id,
                 decide.approval_revision.get(),
                 match decide.decision {
@@ -1642,6 +1642,7 @@ fn approval_error(e: sandbox::approval::ApprovalError) -> WorkbenchError {
                 RejectKind::Conflict
             }
             ApprovalError::InputTooLarge { .. } => RejectKind::Invalid,
+            ApprovalError::VerifiedIngressRequired => RejectKind::Fenced,
         },
         &e.to_string(),
     )

@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -56,6 +56,20 @@ pub enum ApprovalWaitKind {
     Retry,
     EvalStart,
     EvalApplyConfig,
+    /// One reply to a Discord message (ADR 0047 §3). Owned by the host, not by a tool call:
+    /// the tool has already answered `awaiting_confirmation`. Only the verified human
+    /// ingress decides it, and waiting for the owner is not a reason to keep the core up.
+    DiscordReply,
+}
+
+impl ApprovalWaitKind {
+    const fn needs_verified_ingress(self) -> bool {
+        matches!(self, Self::DiscordReply)
+    }
+
+    const fn retains_core(self) -> bool {
+        !matches!(self, Self::DiscordReply)
+    }
 }
 
 /// In-process evidence that this wait ended at the shutdown fence. This does
@@ -174,6 +188,8 @@ pub enum ApprovalError {
     InputTooLarge { bytes: usize },
     #[error("approval revision mismatch (current: {current})")]
     RevisionMismatch { current: u64 },
+    #[error("approval can only be decided through the verified human ingress")]
+    VerifiedIngressRequired,
 }
 /// Arguments are retained only while pending, for complete confirmation. List
 /// snapshots contain a bounded summary; use `full_input` for the complete value.
@@ -258,6 +274,30 @@ pub struct ApprovalRegistry {
     bus: Weak<EventBus>,
     state: Mutex<State>,
     changes: broadcast::Sender<ApprovalSnapshot>,
+    leases: Arc<AtomicUsize>,
+}
+
+/// Keeps the core up while it lives. Taken around an effect that must not be cut off by
+/// idle exit (a Discord POST that follows an approval), and released when it ends.
+#[derive(Debug)]
+pub struct RetentionLease(Arc<AtomicUsize>);
+
+impl Drop for RetentionLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What the host asks the owner to confirm for one Discord reply. The input is the one
+/// confirmed payload and its destination; the text of the message answered is never part
+/// of it.
+pub struct DiscordReplyConfirmation<'a> {
+    pub run_id: &'a str,
+    pub thread_id: Option<&'a str>,
+    pub call_id: &'a str,
+    pub input: serde_json::Value,
+    /// What a list shows before the owner opens the full input: no reply text.
+    pub summary: String,
 }
 impl ApprovalRegistry {
     /// One registry per core bus. Never reconstruct authority from replayed events.
@@ -271,6 +311,7 @@ impl ApprovalRegistry {
             bus: Arc::downgrade(bus),
             state: Mutex::default(),
             changes: broadcast::channel(256).0,
+            leases: Arc::default(),
         })
     }
     pub fn existing(bus: &EventBus) -> Option<Arc<Self>> {
@@ -314,6 +355,62 @@ impl ApprovalRegistry {
         request: ApprovalRequest<'_>,
         timeout: Duration,
     ) -> Result<PendingApproval, ApprovalShutdown> {
+        self.register_inner(request, None, timeout)
+    }
+
+    /// Ask the owner to confirm one Discord reply. The wait is host-owned and does not keep
+    /// the core up. Neither the bus event nor the list summary carries the reply text; the
+    /// owner reads it in the full input, which only the verified human ingress can fetch.
+    pub fn register_discord_reply(
+        self: &Arc<Self>,
+        confirmation: DiscordReplyConfirmation<'_>,
+        timeout: Duration,
+    ) -> Result<PendingApproval, ApprovalShutdown> {
+        self.register_inner(
+            ApprovalRequest {
+                kind: ApprovalWaitKind::DiscordReply,
+                run_id: confirmation.run_id,
+                thread_id: confirmation.thread_id,
+                tool_name: "discord_reply",
+                call_id: confirmation.call_id,
+                input: Some(confirmation.input),
+            },
+            Some(confirmation.summary),
+            timeout,
+        )
+    }
+
+    /// While a lease lives, [`Self::has_retaining_pending`] is true.
+    pub fn retain(&self) -> RetentionLease {
+        self.leases.fetch_add(1, Ordering::AcqRel);
+        RetentionLease(self.leases.clone())
+    }
+
+    /// Whether anything keeps the core up: a pending approval other than a Discord
+    /// confirmation, or a live lease. Every pending row is judged, so a Discord confirmation
+    /// ahead of another approval cannot hide it.
+    pub fn has_retaining_pending(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ids: Vec<_> = state.entries.keys().cloned().collect();
+        for id in ids {
+            self.refresh(&mut state, &id);
+        }
+        self.leases.load(Ordering::Acquire) != 0
+            || state.entries.values().any(|entry| {
+                entry.snapshot.state == ApprovalState::Pending && entry.kind.retains_core()
+            })
+    }
+
+    fn register_inner(
+        self: &Arc<Self>,
+        request: ApprovalRequest<'_>,
+        summary_override: Option<String>,
+        timeout: Duration,
+    ) -> Result<PendingApproval, ApprovalShutdown> {
+        let publish_input = !request.kind.needs_verified_ingress();
         let mut state = self
             .state
             .lock()
@@ -357,7 +454,10 @@ impl ApprovalRegistry {
             .as_ref()
             .map_or_else(String::new, serde_json::Value::to_string);
         let input_bytes = serialized.len();
-        let summary = bounded(&serialized, SUMMARY_MAX_BYTES);
+        let summary = bounded(
+            summary_override.as_deref().unwrap_or(&serialized),
+            SUMMARY_MAX_BYTES,
+        );
         let tool_name = bounded(request.tool_name, TOOL_NAME_MAX_BYTES);
         let input = if input_bytes <= FULL_INPUT_MAX_BYTES {
             request.input.map(Arc::new)
@@ -409,8 +509,10 @@ impl ApprovalRegistry {
                     tool_name,
                     call_id: id.value.clone(),
                     correlation: Some(correlation),
-                    // The existing desktop renderer receives the COMPLETE input.
-                    input: input.as_deref().cloned(),
+                    // The existing desktop renderer receives the COMPLETE input, except for
+                    // a confirmation that carries outgoing text: events are stored, and the
+                    // owner reads that text through the verified full-input query instead.
+                    input: input.as_deref().cloned().filter(|_| publish_input),
                 }));
             }
         }
@@ -459,11 +561,40 @@ impl ApprovalRegistry {
         decision: ApprovalDecision,
         provenance: ApprovalProvenance,
     ) -> Result<ApprovalSnapshot, ApprovalError> {
+        self.resolve_inner(id, expected_revision, decision, provenance, false)
+    }
+
+    /// The decision of the verified human ingress, which is the only way to decide a
+    /// confirmation that needs it (a Discord reply). An agent or an unattended surface is
+    /// refused for those, however it got hold of the ID and revision.
+    pub fn resolve_verified(
+        &self,
+        id: &ApprovalId,
+        expected_revision: u64,
+        decision: ApprovalDecision,
+        provenance: ApprovalProvenance,
+    ) -> Result<ApprovalSnapshot, ApprovalError> {
+        let verified =
+            provenance.actor == ApprovalActor::Human && provenance.surface != ApprovalSurface::None;
+        self.resolve_inner(id, expected_revision, decision, provenance, verified)
+    }
+
+    fn resolve_inner(
+        &self,
+        id: &ApprovalId,
+        expected_revision: u64,
+        decision: ApprovalDecision,
+        provenance: ApprovalProvenance,
+        verified: bool,
+    ) -> Result<ApprovalSnapshot, ApprovalError> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.pending_entry(&mut state, id, expected_revision)?;
+        let entry = self.pending_entry(&mut state, id, expected_revision)?;
+        if entry.kind.needs_verified_ingress() && !verified {
+            return Err(ApprovalError::VerifiedIngressRequired);
+        }
         let next = match decision {
             ApprovalDecision::Approve => ApprovalState::Approved,
             ApprovalDecision::Deny => ApprovalState::Denied,
