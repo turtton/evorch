@@ -915,7 +915,7 @@ mod tests {
     }
 
     // Given: a leaf with an unknown kind, an unknown feature, the workspace feature, a
-    //        second Conversation, a file path twice and a relative one, Working note in front
+    //        second Conversation, a file path twice and a relative one, Notifications in front
     // When: the file is loaded
     // Then: those tabs are dropped, the others are kept in order, and the same known tab stays in front
     #[test]

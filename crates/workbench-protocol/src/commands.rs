@@ -419,11 +419,8 @@ impl SubmitGoal {
         check_all(&self.constraints, |c| {
             check_text("constraints", c, MAX_CONSTRAINT_BYTES, false)
         })?;
-        match &self.delegation {
-            Some(Delegation::Reference { value }) => {
-                check_line("delegation.value", value, MAX_REFERENCE_BYTES, false)?
-            }
-            _ => (),
+        if let Some(Delegation::Reference { value }) = &self.delegation {
+            check_line("delegation.value", value, MAX_REFERENCE_BYTES, false)?;
         }
         Ok(())
     }

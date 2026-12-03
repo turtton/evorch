@@ -139,7 +139,7 @@ fn tab_moves_the_highlight_and_enter_accepts_it() {
 
     screen.press(Key::Enter);
 
-    assert_eq!(screen.draft("thr-1"), "/goal ");
+    assert_eq!(screen.draft("thr-1"), "/help ");
     assert!(screen.commands().is_empty());
 }
 
