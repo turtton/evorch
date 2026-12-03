@@ -30,6 +30,7 @@ use review_world::{
     provider_run_with, reviews, world, world_with,
 };
 use runtime::RunConfig;
+use runtime::escalation_review::REVIEW_INSTRUCTION as SHELL_REVIEW;
 use runtime::pull_requests::{PullRequestError, ReviewLookup};
 use sandbox::DirectSandbox;
 use serde_json::json;
@@ -38,7 +39,6 @@ use tools::ToolExecutor;
 
 const APPROVE: &str =
     r#"{"approve":true,"reason":"requested","risk_level":"medium","scope_match":"full"}"#;
-const SHELL_REVIEW: &str = "Review a shell sandbox permission request.";
 
 /// Everything published before a marker that is published now has been received once the marker
 /// comes back, so what the receiver returns is the whole history up to this point. The marker is
