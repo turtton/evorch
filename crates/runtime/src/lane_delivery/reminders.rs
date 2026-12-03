@@ -118,7 +118,7 @@ impl AgentRuntime {
                 .iter()
                 .any(|(root, bound)| bound == thread && *root != run)
         {
-            return Err(LaneDeliveryNack::BindingConflict.into());
+            return Err(LaneDeliveryNack::BindingConflict);
         }
         Ok(run)
     }
@@ -132,7 +132,7 @@ impl AgentRuntime {
     ) -> Result<ReminderThread, LaneDeliveryNack> {
         let observed = host.reminder_thread(thread, lock)?;
         if observed.owner != *owner || !observed.fence.is_current() {
-            return Err(LaneDeliveryNack::BindingConflict.into());
+            return Err(LaneDeliveryNack::BindingConflict);
         }
         let run = self.check_reminder_root_identity(thread, owner)?;
         if self.operator_stopped(run) {
@@ -286,7 +286,7 @@ impl crate::agent_loop::LoopState {
         if thread != claim.destination_thread_id
             || self.task.run_id.to_string() != claim.owner.root_run_id
         {
-            return Err(LaneDeliveryNack::BindingConflict.into());
+            return Err(LaneDeliveryNack::BindingConflict);
         }
         let host = runtime
             .lane_monitor_host()
