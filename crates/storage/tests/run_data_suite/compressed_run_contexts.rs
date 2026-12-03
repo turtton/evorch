@@ -192,5 +192,6 @@ fn learning_source_limit_counts_plaintext_not_stored_bytes() {
         .iter()
         .map(|(_, message)| message.to_string().len())
         .sum();
-    assert!(selected_bytes + run.messages.len() + 1 <= 16 * 1024 * 1024);
+    let array_bytes = selected_bytes + run.messages.len() + 1;
+    assert!(array_bytes <= 16 * 1024 * 1024);
 }
