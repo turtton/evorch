@@ -31,6 +31,9 @@ pub(super) struct HostServices {
 static HOST: RwLock<Option<HostServices>> = RwLock::new(None);
 static SESSIONS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 static RETIRING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
+/// on its own task, a moment after the run ended.
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Installs the core's ledger and a transcript directory of its own under `base`
 /// (`base/<pid>`, so a core that overlaps this one in a planned handoff keeps its
@@ -169,6 +172,7 @@ pub(super) fn take(run_id: &str) -> Result<(Reservation, Taken), String> {
         Some(Slot::Idle(session)) => Taken::Session(session),
         None => Taken::Absent,
     };
+    IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     slots.insert(run_id.to_owned(), Slot::Busy);
     Ok((
         Reservation {
@@ -201,6 +205,8 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        // Last, so a session dropped by the same request is already retiring.
+        let _decrement = Decrement;
         if self.armed {
             let mut guard = table();
             if let Some(slots) = guard.as_mut()
@@ -223,9 +229,25 @@ pub fn release_run(run_id: &str) {
 /// directory is removed. For a graceful core stop and for tests: a terminal run
 /// returns before its process group is confirmed gone.
 pub async fn wait_retired() {
+    // A request abandoned by the end of its run (up to 30 s) is dropped on its own
+    // task; its session starts retiring only then.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let tasks = std::mem::take(&mut *RETIRING.lock().unwrap_or_else(PoisonError::into_inner));
     for task in tasks {
         let _ = task.await;
+    }
+}
+
+struct Decrement;
+
+impl Drop for Decrement {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
