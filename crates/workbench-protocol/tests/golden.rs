@@ -512,6 +512,10 @@ fn views_golden() {
                 compaction_message(CompactionOrigin::Idle { delay_minutes: 55 }),
             ),
             (
+                "compaction_automatic".into(),
+                compaction_message(CompactionOrigin::Automatic),
+            ),
+            (
                 "reasoning".into(),
                 CommittedMessage {
                     role: MessageRole::Reasoning,

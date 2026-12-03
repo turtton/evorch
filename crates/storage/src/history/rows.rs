@@ -52,24 +52,35 @@ pub struct ToolRow {
     pub detail: Option<Parts>,
 }
 
-/// What started a compaction that has a divider in the transcript.
+/// What started a compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionOrigin {
+    Automatic,
     Manual,
+    Agent,
+    ModelSwitch,
     /// `delay_minutes` is the configured delay the compaction fired with.
     Idle {
         delay_minutes: u32,
     },
 }
 
-/// What a divider shows of a successful compaction: its origin and the estimated size of the
-/// context around it. The summary never enters a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+/// What a compaction row shows of a successful compaction, strings as the event carried
+/// them: the sizes around it, the range it replaced and the checkpoint that keeps that range.
+/// The summary is the row's text, not part of this.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CompactionRow {
     pub origin: CompactionOrigin,
+    pub operation_id: String,
     pub tokens_before: u64,
     pub tokens_after: u64,
+    pub context_window_tokens: u64,
+    /// The threshold as a whole percent of the window.
+    pub threshold_percent: u32,
+    pub range_start: u64,
+    pub range_end: u64,
+    pub checkpoint_id: String,
 }
 
 /// Public caps of a presentation's text fields in bytes; the protocol bounds a view by the
@@ -240,35 +251,46 @@ pub fn committed(
             compaction: None,
         }),
         EventKind::Compaction(CompactionEvent::Compacted {
+            operation_id,
             run_id,
             reason,
+            threshold,
+            context_window_tokens,
             estimated_tokens_before,
             estimated_tokens_after,
+            compacted_range_start,
+            compacted_range_end,
+            checkpoint_id,
+            summary,
             ..
-        }) => {
-            // Only a compaction the person asked for or an idle one is marked: the others
-            // are routine upkeep, and a failed or interrupted attempt is not a Compacted event.
-            let origin = match reason {
-                CompactionReason::Manual => CompactionOrigin::Manual,
-                CompactionReason::Idle { delay_minutes, .. } => CompactionOrigin::Idle {
-                    delay_minutes: *delay_minutes,
+        }) => Some(Committed {
+            run: run_id,
+            role: Role::Compaction,
+            parts: vec![(summary.clone(), tokenized)],
+            tool: None,
+            presentation: None,
+            context_len: None,
+            compaction: Some(CompactionRow {
+                origin: match reason {
+                    CompactionReason::Automatic => CompactionOrigin::Automatic,
+                    CompactionReason::Manual => CompactionOrigin::Manual,
+                    CompactionReason::Agent => CompactionOrigin::Agent,
+                    CompactionReason::ModelSwitch => CompactionOrigin::ModelSwitch,
+                    CompactionReason::Idle { delay_minutes, .. } => CompactionOrigin::Idle {
+                        delay_minutes: *delay_minutes,
+                    },
                 },
-                _ => return None,
-            };
-            Some(Committed {
-                run: run_id,
-                role: Role::Compaction,
-                parts: vec![],
-                tool: None,
-                presentation: None,
-                context_len: None,
-                compaction: Some(CompactionRow {
-                    origin,
-                    tokens_before: *estimated_tokens_before,
-                    tokens_after: *estimated_tokens_after,
-                }),
-            })
-        }
+                operation_id: operation_id.clone(),
+                tokens_before: *estimated_tokens_before,
+                tokens_after: *estimated_tokens_after,
+                context_window_tokens: *context_window_tokens,
+                // A float outside 0..=1 (or NaN) is a malformed event, not a failed row.
+                threshold_percent: (threshold * 100.0).round().clamp(0.0, 100.0) as u32,
+                range_start: *compacted_range_start as u64,
+                range_end: *compacted_range_end as u64,
+                checkpoint_id: checkpoint_id.clone(),
+            }),
+        }),
         _ => notice(kind, tokenized),
     }
 }

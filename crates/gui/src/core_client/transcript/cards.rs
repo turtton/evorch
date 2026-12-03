@@ -217,14 +217,14 @@ fn header(ui: &mut Ui, open: bool, head: &Head<'_>) -> bool {
     ui.is_rect_visible(row.response.rect)
 }
 
-fn status_mark(ui: &mut Ui, glyph: &str, color: Color32, name: &str) {
+pub(super) fn status_mark(ui: &mut Ui, glyph: &str, color: Color32, name: &str) {
     let status = ui.add(Label::new(RichText::new(glyph).color(color)).selectable(false));
     status.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, name));
 }
 
 /// The mark of a running call: the notch turning once every [`SPIN_PERIOD`] seconds. It only
 /// turns as often as [`live`] has the card redrawn while it is in view.
-fn running_mark(ui: &mut Ui) {
+pub(super) fn running_mark(ui: &mut Ui) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let color = palette().TEXT_MUTED;
     let galley = ui

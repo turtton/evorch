@@ -1329,14 +1329,30 @@ mod presentation;
 mod tests;
 
 fn compaction_view(row: storage::history::CompactionRow) -> CompactionView {
+    use storage::history::CompactionOrigin as Stored;
+    // An id is cut for display only, and the cut is told: it must not be copied as the id.
+    let checkpoint_id_truncated = row.checkpoint_id.len() > MAX_NAME_BYTES;
+    let mut checkpoint_id = row.checkpoint_id;
+    if checkpoint_id_truncated {
+        checkpoint_id.truncate(checkpoint_id.floor_char_boundary(MAX_NAME_BYTES));
+    }
     CompactionView {
         origin: match row.origin {
-            storage::history::CompactionOrigin::Manual => CompactionOrigin::Manual,
-            storage::history::CompactionOrigin::Idle { delay_minutes } => {
-                CompactionOrigin::Idle { delay_minutes }
-            }
+            Stored::Automatic => CompactionOrigin::Automatic,
+            Stored::Manual => CompactionOrigin::Manual,
+            Stored::Agent => CompactionOrigin::Agent,
+            Stored::ModelSwitch => CompactionOrigin::ModelSwitch,
+            Stored::Idle { delay_minutes } => CompactionOrigin::Idle { delay_minutes },
         },
         tokens_before: row.tokens_before,
         tokens_after: row.tokens_after,
+        // An operation key is never cut: a cut one could name another operation.
+        operation: Some(row.operation_id).filter(|id| !id.is_empty() && id.len() <= MAX_NAME_BYTES),
+        context_window_tokens: row.context_window_tokens,
+        threshold_percent: row.threshold_percent,
+        range_start: row.range_start,
+        range_end: row.range_end,
+        checkpoint_id,
+        checkpoint_id_truncated,
     }
 }

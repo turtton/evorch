@@ -75,6 +75,8 @@ pub enum SnapshotItem {
     Thread(ThreadSummary),
     Run(RunSummary),
     ToolActivity(crate::namespaces::execution::ToolActivityView),
+    /// A compaction in progress; never one that ended.
+    Compaction(crate::namespaces::conversation::CompactionLiveView),
     ShellJob(crate::namespaces::execution::shell::ShellJobView),
     Question(QuestionView),
     Approval(ApprovalView),
@@ -261,6 +263,7 @@ impl SnapshotItem {
             Self::Thread(thread) => thread.validate(),
             Self::Run(_) => Ok(()),
             Self::ToolActivity(tool) => tool.validate(),
+            Self::Compaction(compaction) => compaction.validate(),
             Self::ShellJob(job) => job.validate(),
             Self::Question(question) => question.validate(),
             Self::Approval(approval) => approval.validate(),
