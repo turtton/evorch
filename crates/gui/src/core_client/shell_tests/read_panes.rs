@@ -427,7 +427,3 @@ fn a_relative_link_in_an_evaluation_report_opens_from_its_menu() {
     screen.harness.get_by_label("source.rs tab");
     screen.harness.get_by_label("// line 120");
 }
-
-// Given: thr-1 runs a live team of two workers
-// When: the Teams tab reads the board and a claimed task is opened
-// Then: the board, the task rows and the task card are drawn as the legacy Team pane

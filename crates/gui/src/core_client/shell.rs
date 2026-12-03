@@ -138,7 +138,7 @@ const RIGHT_BOTTOM: [FeatureId; 2] = [FeatureId::Artifacts, FeatureId::PullReque
 const SIDEBAR_FRACTION: f32 = crate::dock::MIN_SIDEBAR_FRACTION;
 /// The conversation's share of the width right of the projects. The rest, about a quarter
 /// of the window, holds the right-hand columns: wide enough at the default 1280 pt window
-/// for the Agents, Jobs, Note and Teams tabs side by side without the tab bar scrolling.
+/// for the Subagents, Shell jobs and Working note tabs without the tab bar scrolling.
 const CONVERSATION_FRACTION: f32 = 0.67;
 /// The conversation's share of the centre column above the Terminal, as in the
 /// embedded workbench.
