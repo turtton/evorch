@@ -70,6 +70,7 @@ pub mod handoffs;
 mod harness_notice_history;
 pub mod history;
 pub use harness_notice_history::{AdoptedHarnessNotice, HarnessNoticeSnapshot};
+pub mod discord_notice;
 #[cfg(feature = "goal-usage-test-support")]
 pub mod goal_usage_test_support;
 pub mod host_input;

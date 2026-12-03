@@ -32,6 +32,7 @@ use workbench_protocol::{
 };
 
 mod activity;
+mod compaction;
 mod composing;
 mod shell_jobs;
 
@@ -170,6 +171,7 @@ struct State {
     /// Per run: the latest Agent request and the cache notice it earned, if any. Memory only.
     cache_notices: BTreeMap<String, activity::CacheNoticeState>,
     composing: composing::Composing,
+    compactions: compaction::Compactions,
     shell_jobs: shell_jobs::ShellJobs,
     replay: VecDeque<Replay>,
     replay_bytes: usize,
@@ -310,6 +312,7 @@ impl State {
         self.cache_notices.clear();
         self.composing
             .invalidate(event_bus::EventMeta::now().monotonic);
+        self.compactions.clear();
         self.shell_jobs.clear();
         let replay_events = self.replay.len();
         self.replay.clear();
@@ -431,6 +434,7 @@ impl RefreshWakeups {
                 Ok(event) => {
                     // Raw fragments never wake a model refresh or enter replay.
                     projection.observe_composing(&event);
+                    projection.observe_compaction(&event);
                     if let EventKind::ReminderChanged {
                         thread_id,
                         reminder_id,
@@ -453,6 +457,7 @@ impl RefreshWakeups {
                     wakeups.dirty |= !matches!(
                         event.kind,
                         EventKind::Tool(event_bus::ToolEvent::ShellJobOutput { .. })
+                            | EventKind::Compaction(event_bus::CompactionEvent::Progress { .. })
                             | EventKind::Message(
                                 event_bus::MessageEvent::MessageDelta { .. }
                                     | event_bus::MessageEvent::ReasoningDelta { .. }
@@ -582,6 +587,7 @@ impl Projection {
                 activities: BTreeMap::new(),
                 cache_notices: BTreeMap::new(),
                 composing: Default::default(),
+                compactions: Default::default(),
                 shell_jobs: Default::default(),
                 replay: VecDeque::new(),
                 replay_bytes: 0,
@@ -1480,6 +1486,18 @@ impl Projection {
                     items.push(item);
                 }
             }
+            for item in state.compactions.views().filter_map(|compaction| {
+                let event =
+                    UiEvent::Conversation(ConversationEvent::CompactionChanged(compaction.clone()));
+                matches_scope(&state.models, &request.scope, &event)
+                    .then_some(SnapshotItem::Compaction(compaction))
+            }) {
+                let bytes = serde_json::to_vec(&item).unwrap().len() + 1;
+                if snapshot_bytes + bytes <= MAX_SNAPSHOT_BYTES {
+                    snapshot_bytes += bytes;
+                    items.push(item);
+                }
+            }
             let revision = Revision(cursor.sequence.get());
             let page = self
                 .pager
@@ -1839,6 +1857,9 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
         }
         UiEvent::Conversation(ConversationEvent::ComposingChanged { thread, .. }) => Some(thread),
         UiEvent::Conversation(ConversationEvent::ReminderChanged { thread, .. }) => Some(thread),
+        UiEvent::Conversation(ConversationEvent::CompactionChanged(compaction)) => {
+            Some(&compaction.thread)
+        }
         UiEvent::Conversation(ConversationEvent::SetupReviewReady { review }) => {
             Some(&review.thread)
         }

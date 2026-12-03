@@ -7,7 +7,7 @@ use workbench_protocol::namespaces::{
     QuestionsEvent, WorkspaceEvent,
 };
 
-use super::{composing::Composing, tool_activity::LiveTools};
+use super::{composing::Composing, live_compaction::LiveCompactions, tool_activity::LiveTools};
 use workbench_protocol::namespaces::conversation::ComposingPreview;
 use workbench_protocol::{
     events::{CursorDecision, CursorTracker, EventCursor, EventEnvelope, SnapshotItem, UiEvent},
@@ -73,6 +73,8 @@ pub struct Cache {
     /// The tool calls the core says are running, and those just finished whose committed
     /// rows are not here yet.
     pub live_tools: LiveTools,
+    /// The compactions the core says are running, and those that ended without a committed row.
+    pub live_compactions: LiveCompactions,
     pub(super) composing: Composing,
     pub approval_inputs: BTreeMap<String, String>,
     cursor: Option<CursorTracker>,
@@ -178,6 +180,7 @@ impl Cache {
         match item {
             SnapshotItem::CoreStatus(_) => (),
             SnapshotItem::ToolActivity(tool) => self.live_tools.start_from_snapshot(tool),
+            SnapshotItem::Compaction(compaction) => self.observe_compaction(compaction, true),
             SnapshotItem::ShellJob(job) => self.observe_shell_job(job),
             SnapshotItem::Project(p) => {
                 self.projects.insert(p.id.to_string(), p);
@@ -314,6 +317,9 @@ impl Cache {
             }) => self
                 .live_tools
                 .finish(run.as_str(), &call_id, status, duration_ms),
+            UiEvent::Conversation(ConversationEvent::CompactionChanged(compaction)) => {
+                self.observe_compaction(compaction, false);
+            }
             UiEvent::Questions(QuestionsEvent::QuestionChanged { question }) => {
                 self.questions.insert(question.id.to_string(), question);
             }
@@ -332,6 +338,13 @@ impl Cache {
                 self.replace_composing(thread, run, preview);
             }
             UiEvent::Conversation(ConversationEvent::MessageCommitted { message }) => {
+                // A reply a client already holds (a replay, a page read before) is not a new
+                // one: it must not end what a compaction left.
+                if message.role == MessageRole::Assistant
+                    && !self.has_committed_row(message.thread.as_str(), &message)
+                {
+                    self.live_compactions.reply_committed(message.run.as_str());
+                }
                 match (message.role, &message.tool) {
                     (MessageRole::Assistant, _) => {
                         self.composing.retire_text(&message.thread, &message.run)
@@ -378,12 +391,70 @@ impl Cache {
                 .is_some_and(|rows| rows.iter().any(is_call))
     }
 
+    /// A compaction the core reports. One whose committed row is kept is not drawn live: the
+    /// row came first (a history page can be read before the event), and it is the record.
+    fn observe_compaction(
+        &mut self,
+        compaction: workbench_protocol::namespaces::conversation::CompactionLiveView,
+        from_snapshot: bool,
+    ) {
+        if !self.has_committed_compaction(
+            compaction.thread.as_str(),
+            compaction.run.as_str(),
+            &compaction.operation,
+        ) {
+            self.live_compactions.observe(compaction, from_snapshot);
+        }
+    }
+
+    /// Whether the thread's history or the run's keeps this row.
+    fn has_committed_row(&self, thread: &str, message: &CommittedMessage) -> bool {
+        let same = |m: &CommittedMessage| m.run == message.run && m.index == message.index;
+        self.history
+            .get(thread)
+            .is_some_and(|rows| rows.iter().any(same))
+            || self
+                .run_history
+                .get(message.run.as_str())
+                .is_some_and(|rows| rows.iter().any(same))
+    }
+
+    /// Whether the committed row of this compaction is kept, in the thread's history or the run's.
+    pub(super) fn has_committed_compaction(
+        &self,
+        thread: &str,
+        run: &str,
+        operation: &str,
+    ) -> bool {
+        let is_it = |m: &CommittedMessage| {
+            m.run.as_str() == run
+                && m.compaction
+                    .as_ref()
+                    .is_some_and(|c| c.operation.as_deref() == Some(operation))
+        };
+        self.history
+            .get(thread)
+            .is_some_and(|rows| rows.iter().any(is_it))
+            || self
+                .run_history
+                .get(run)
+                .is_some_and(|rows| rows.iter().any(is_it))
+    }
+
     /// The calls of these committed rows are recorded: the rows replace the live cards.
     fn live_tools_committed<'a>(&mut self, rows: impl IntoIterator<Item = &'a CommittedMessage>) {
         for message in rows {
             if let Some(tool) = &message.tool {
                 self.live_tools
                     .committed(message.run.as_str(), &tool.call_id);
+            }
+            if let Some(operation) = message
+                .compaction
+                .as_ref()
+                .and_then(|compaction| compaction.operation.as_deref())
+            {
+                self.live_compactions
+                    .committed(message.run.as_str(), operation);
             }
         }
     }

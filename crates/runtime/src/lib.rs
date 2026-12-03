@@ -57,6 +57,7 @@ pub use runtime::{
 pub mod benchmark;
 mod cache_boot;
 mod conversation_plan;
+pub mod discord_delivery;
 pub mod discord_intake;
 pub mod mailbox;
 pub mod mcp;
@@ -87,6 +88,7 @@ mod run_ids;
 pub mod run_store;
 pub mod runtime;
 mod sandbox_settings;
+mod scheduled_reminders;
 pub mod scope;
 pub mod scratch;
 pub mod self_improvement;

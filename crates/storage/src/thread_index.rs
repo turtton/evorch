@@ -88,6 +88,10 @@ pub enum BlockOrigin {
     HarnessNotice {
         notification_id: String,
     },
+    /// A Discord notice: external activity, never native human text.
+    DiscordNotice {
+        notification_ids: Vec<String>,
+    },
     ContinuityCopy {
         source: CopySource,
     },

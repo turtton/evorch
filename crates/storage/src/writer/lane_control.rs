@@ -119,6 +119,17 @@ impl StorageHandle {
     /// The close transaction compares the lane's revisions, latest Ready and brief, and
     /// the caller's root. It reads no artifact, Git or GitHub state.
     pub fn close_lane(&self, request: CloseLane) -> Result<LaneCloseResult, StorageError> {
+        self.close_lane_with_reminders(request)
+            .map(|(result, _)| result)
+    }
+    /// As [`Self::close_lane`], also returning the reminders the close cancelled so the
+    /// caller can announce them: the undelivered ones an agent registered on the lane's
+    /// thread. They are cancelled in the close transaction, through the same step as an
+    /// explicit cancel, so a delivery receipt that committed first stands.
+    pub fn close_lane_with_reminders(
+        &self,
+        request: CloseLane,
+    ) -> Result<(LaneCloseResult, Vec<crate::reminders::ReminderChange>), StorageError> {
         self.close_archive_job(move |c| ledger::close_lane(c, request))
     }
     /// Derived unresolved state; does not mark anything read or append input.

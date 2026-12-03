@@ -60,6 +60,8 @@ fn upgrading_v68_preserves_references_and_adds_a_thread_cursor_seek() {
     // Reconstruct v68, as the other historical migration fixtures do.
     sql.execute_batch(concat!(
         include_str!("../undo/undo_v103.sql"),
+        include_str!("../undo/undo_v102.sql"),
+        include_str!("../undo/undo_v101.sql"),
         include_str!("../undo/undo_v100.sql"),
         include_str!("../undo/undo_v99.sql"),
         include_str!("../undo/undo_v98.sql"),

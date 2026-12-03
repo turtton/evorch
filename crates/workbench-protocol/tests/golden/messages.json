@@ -43,20 +43,51 @@
     "run": "run-1",
     "thread": "thr-1"
   },
+  "compaction_automatic": {
+    "compaction": {
+      "checkpoint_id": "ckpt-7",
+      "context_window_tokens": 200000,
+      "operation": "compaction-7",
+      "origin": {
+        "type": "automatic"
+      },
+      "range_end": 40,
+      "range_start": 12,
+      "threshold_percent": 80,
+      "tokens_after": 24000,
+      "tokens_before": 182000
+    },
+    "content": {
+      "payload": {
+        "text": "The work so far, in short."
+      },
+      "type": "inline"
+    },
+    "index": "19",
+    "role": "compaction",
+    "run": "run-1",
+    "thread": "thr-1"
+  },
   "compaction_idle": {
     "compaction": {
+      "checkpoint_id": "ckpt-7",
+      "context_window_tokens": 200000,
+      "operation": "compaction-7",
       "origin": {
         "payload": {
           "delay_minutes": 55
         },
         "type": "idle"
       },
+      "range_end": 40,
+      "range_start": 12,
+      "threshold_percent": 80,
       "tokens_after": 24000,
       "tokens_before": 182000
     },
     "content": {
       "payload": {
-        "text": ""
+        "text": "The work so far, in short."
       },
       "type": "inline"
     },
@@ -67,15 +98,21 @@
   },
   "compaction_manual": {
     "compaction": {
+      "checkpoint_id": "ckpt-7",
+      "context_window_tokens": 200000,
+      "operation": "compaction-7",
       "origin": {
         "type": "manual"
       },
+      "range_end": 40,
+      "range_start": 12,
+      "threshold_percent": 80,
       "tokens_after": 24000,
       "tokens_before": 182000
     },
     "content": {
       "payload": {
-        "text": ""
+        "text": "The work so far, in short."
       },
       "type": "inline"
     },

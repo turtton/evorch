@@ -981,14 +981,31 @@ fn cards_are_restored_when_the_core_is_reopened() {
     dirty(&f);
     assert_eq!(read_all(&f, HistoryDirection::Forward, false), rows);
 }
-
 fn compacted(
     run: &str,
     reason: event_bus::CompactionReason,
     before: u64,
 ) -> event_bus::CompactionEvent {
+    compacted_with(
+        run,
+        &format!("op-{before}"),
+        "ckpt",
+        &format!("summary {before}"),
+        reason,
+        before,
+    )
+}
+
+fn compacted_with(
+    run: &str,
+    operation: &str,
+    checkpoint: &str,
+    summary: &str,
+    reason: event_bus::CompactionReason,
+    before: u64,
+) -> event_bus::CompactionEvent {
     event_bus::CompactionEvent::Compacted {
-        operation_id: "op".into(),
+        operation_id: operation.into(),
         run_id: run.into(),
         reason,
         threshold: 0.4,
@@ -998,19 +1015,20 @@ fn compacted(
         estimated_tokens_after: 24_000,
         compacted_range_start: 1,
         compacted_range_end: 4,
-        checkpoint_id: "ckpt".into(),
-        summary: "a summary a client never reads".into(),
+        checkpoint_id: checkpoint.into(),
+        summary: summary.into(),
     }
 }
 
-// Given: a run with replies around an automatic, a manual and an idle compaction, a failed
-//        attempt (it leaves no Compacted event) and a progress event
+// Given: a run with replies around a compaction of every reason, a failed attempt (it leaves no
+//        Compacted event) and a progress event
 // When: the history is read live, from the index, backwards, after the index is dirtied and
 //       after it is rebuilt
-// Then: the manual and the idle success are each one row at their place, with their origin and
-//       sizes and no content, the other compactions are no rows, and every route agrees
+// Then: every success is one row at its place, with its reason, operation, sizes, window,
+//       range, checkpoint and its summary as the content, the failed attempt is no row, and
+//       every route agrees
 #[test]
-fn compaction_dividers_are_stable_rows_across_live_indexed_and_legacy_history() {
+fn compaction_rows_are_stable_across_live_indexed_and_legacy_history() {
     use event_bus::{CompactionEvent, CompactionReason};
     use workbench_protocol::views::{CompactionOrigin, CompactionView};
     let f = current_thread_fixture();
@@ -1019,6 +1037,8 @@ fn compaction_dividers_are_stable_rows_across_live_indexed_and_legacy_history() 
     save(&f, compacted("run-1", CompactionReason::Automatic, 150_000));
     save(&f, compacted("run-1", CompactionReason::Manual, 182_000));
     append(&f, "between");
+    save(&f, compacted("run-1", CompactionReason::Agent, 1_000));
+    save(&f, compacted("run-1", CompactionReason::ModelSwitch, 2_000));
     save(
         &f,
         CompactionEvent::Aborted {
@@ -1039,39 +1059,59 @@ fn compaction_dividers_are_stable_rows_across_live_indexed_and_legacy_history() 
     );
     append(&f, "after");
 
+    let view = |origin, before: u64| CompactionView {
+        origin,
+        tokens_before: before,
+        tokens_after: 24_000,
+        operation: Some(format!("op-{before}")),
+        context_window_tokens: 200_000,
+        threshold_percent: 40,
+        range_start: 1,
+        range_end: 4,
+        checkpoint_id: "ckpt".into(),
+        checkpoint_id_truncated: false,
+    };
     let indexed = read_all(&f, HistoryDirection::Forward, true);
     assert_eq!(
         indexed
             .iter()
-            .map(|m| (m.index, m.role, m.compaction))
+            .map(|m| (m.index, m.role, m.compaction.clone()))
             .collect::<Vec<_>>(),
         [
             (Sequence(0), MessageRole::Assistant, None),
             (
                 Sequence(1),
                 MessageRole::Compaction,
-                Some(CompactionView {
-                    origin: CompactionOrigin::Manual,
-                    tokens_before: 182_000,
-                    tokens_after: 24_000,
-                })
+                Some(view(CompactionOrigin::Automatic, 150_000))
             ),
-            (Sequence(2), MessageRole::Assistant, None),
             (
-                Sequence(3),
+                Sequence(2),
                 MessageRole::Compaction,
-                Some(CompactionView {
-                    origin: CompactionOrigin::Idle { delay_minutes: 55 },
-                    tokens_before: 90_000,
-                    tokens_after: 24_000,
-                })
+                Some(view(CompactionOrigin::Manual, 182_000))
             ),
-            (Sequence(4), MessageRole::Assistant, None),
+            (Sequence(3), MessageRole::Assistant, None),
+            (
+                Sequence(4),
+                MessageRole::Compaction,
+                Some(view(CompactionOrigin::Agent, 1_000))
+            ),
+            (
+                Sequence(5),
+                MessageRole::Compaction,
+                Some(view(CompactionOrigin::ModelSwitch, 2_000))
+            ),
+            (
+                Sequence(6),
+                MessageRole::Compaction,
+                Some(view(CompactionOrigin::Idle { delay_minutes: 55 }, 90_000))
+            ),
+            (Sequence(7), MessageRole::Assistant, None),
         ]
     );
     for message in indexed.iter().filter(|m| m.role == MessageRole::Compaction) {
         message.validate().unwrap();
-        assert_eq!(message.content, inline(""));
+        let before = message.compaction.as_ref().unwrap().tokens_before;
+        assert_eq!(message.content, inline(&format!("summary {before}")));
         assert_eq!(message.context_len, None);
     }
     let live: Vec<_> = (0..indexed.len())
@@ -1083,4 +1123,55 @@ fn compaction_dividers_are_stable_rows_across_live_indexed_and_legacy_history() 
     assert_eq!(read_all(&f, HistoryDirection::Forward, false), indexed);
     rebuild(&f);
     assert_eq!(read_all(&f, HistoryDirection::Backward, true), indexed);
+}
+
+// Given: a compaction whose operation id and checkpoint id are longer than a name may be, and
+//        a large summary, between ordinary replies
+// When: the history is read live and from the index
+// Then: the row exists and is valid: the checkpoint id is cut and says so, the operation key is
+//       dropped rather than cut, the large summary is a body read in full on demand, and the
+//       replies around it are still read
+#[test]
+fn an_oversized_compaction_row_is_shown_cut_instead_of_failing_the_history() {
+    use event_bus::CompactionReason;
+    let f = current_thread_fixture();
+    let mut sub = f.subscribe();
+    append(&f, "before");
+    let summary = "あ".repeat(20_000);
+    save(
+        &f,
+        compacted_with(
+            "run-1",
+            &"o".repeat(300),
+            &"c".repeat(300),
+            &summary,
+            CompactionReason::Manual,
+            5,
+        ),
+    );
+    append(&f, "after");
+    let indexed = read_all(&f, HistoryDirection::Forward, true);
+    assert_eq!(
+        indexed.iter().map(|m| m.role).collect::<Vec<_>>(),
+        [
+            MessageRole::Assistant,
+            MessageRole::Compaction,
+            MessageRole::Assistant
+        ]
+    );
+    let row = &indexed[1];
+    row.validate().unwrap();
+    let view = row.compaction.as_ref().unwrap();
+    assert_eq!(view.operation, None);
+    assert!(view.checkpoint_id_truncated);
+    assert_eq!(view.checkpoint_id, "c".repeat(256));
+    assert!(matches!(row.content, MessageContent::Body(_)));
+    assert_eq!(body_text(&f, &row.content), summary);
+    let live: Vec<_> = (0..indexed.len())
+        .map(|_| next_message(&f, &mut sub))
+        .collect();
+    assert_eq!(live[0], indexed[0]);
+    assert_eq!(live[2], indexed[2]);
+    assert_eq!(live[1].compaction, row.compaction);
+    assert_eq!(body_text(&f, &live[1].content), summary);
 }

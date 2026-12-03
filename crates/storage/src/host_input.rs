@@ -131,6 +131,10 @@ impl HostInputReceipt {
         | HostInputProvenance::Reminder {
             notification_id,
             destination_thread_id,
+        }
+        | HostInputProvenance::DiscordNotice {
+            notification_id,
+            destination_thread_id,
         } = &self.provenance
             && (notification_id.is_empty()
                 || destination_thread_id.is_empty()
@@ -222,6 +226,11 @@ pub enum HostInputProvenance {
         destination_thread_id: String,
     },
     Reminder {
+        notification_id: String,
+        destination_thread_id: String,
+    },
+    /// A bodiless Discord new-message notice. External activity, never the owner's input.
+    DiscordNotice {
         notification_id: String,
         destination_thread_id: String,
     },

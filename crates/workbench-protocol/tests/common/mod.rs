@@ -10,8 +10,9 @@ use workbench_protocol::events::*;
 use workbench_protocol::handshake::*;
 use workbench_protocol::ids::*;
 use workbench_protocol::namespaces::conversation::{
-    CancelReminder, ComposingPreview, ListReminders, PreparingTool, ReasoningPreview,
-    ReminderListStatus, ReminderPage, ScheduleReminder,
+    CancelReminder, CompactionLiveState, CompactionLiveView, CompactionPath, ComposingPreview,
+    ListReminders, PreparingTool, ReasoningPreview, ReminderListStatus, ReminderPage,
+    ScheduleReminder,
 };
 use workbench_protocol::namespaces::{
     ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationCommand,
@@ -579,9 +580,16 @@ pub fn compaction_message(origin: CompactionOrigin) -> CommittedMessage {
             origin,
             tokens_before: 182_000,
             tokens_after: 24_000,
+            operation: Some("compaction-7".into()),
+            context_window_tokens: 200_000,
+            threshold_percent: 80,
+            range_start: 12,
+            range_end: 40,
+            checkpoint_id: "ckpt-7".into(),
+            checkpoint_id_truncated: false,
         }),
         ..message(MessageContent::Inline {
-            text: String::new(),
+            text: "The work so far, in short.".into(),
         })
     }
 }
@@ -665,6 +673,13 @@ pub fn ui_events() -> Vec<UiEvent> {
                 }],
             }),
         }),
+        UiEvent::Conversation(ConversationEvent::CompactionChanged(compaction_live(
+            CompactionLiveState::Running {
+                mode: Some(CompactionPath::ModelSummary),
+                preview: "The goal is".into(),
+                preview_truncated: true,
+            },
+        ))),
         UiEvent::Projection(ProjectionEvent::ResyncRequired {
             reason: ResyncReason::SlowSubscriber,
         }),
@@ -785,6 +800,11 @@ pub fn reply_payloads() -> Vec<ReplyPayload> {
                     SnapshotItem::CoreStatus(status()),
                     SnapshotItem::Thread(thread_summary()),
                     SnapshotItem::ToolActivity(tool_activity()),
+                    SnapshotItem::Compaction(compaction_live(CompactionLiveState::Running {
+                        mode: None,
+                        preview: String::new(),
+                        preview_truncated: false,
+                    })),
                     SnapshotItem::ShellJob(shell_job()),
                 ],
                 next_cursor: None,
@@ -826,6 +846,15 @@ pub fn all_query_replies() -> Vec<QueryReply> {
         .into_iter()
         .chain(areas::query_replies())
         .collect()
+}
+
+pub fn compaction_live(state: CompactionLiveState) -> CompactionLiveView {
+    CompactionLiveView {
+        thread: thread(),
+        run: run(),
+        operation: "compaction-7".into(),
+        state,
+    }
 }
 
 pub fn tool_activity() -> workbench_protocol::namespaces::execution::ToolActivityView {

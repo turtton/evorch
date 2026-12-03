@@ -1002,3 +1002,68 @@ mod learning_window_tests {
         );
     }
 }
+
+impl RunStore {
+    /// Raw message indexes of `messages_json` that the stored provenance says are Discord
+    /// notices. The provenance must belong to exactly these bytes: a saved history whose
+    /// sidecar is missing, unverified or from another revision is refused rather than shown
+    /// without it.
+    pub(crate) fn discord_notice_messages(
+        &self,
+        run_id: &str,
+        messages_json: &str,
+    ) -> Result<std::collections::BTreeSet<usize>, String> {
+        use storage::thread_index::BlockOrigin;
+        fn is_notice(origin: &BlockOrigin) -> bool {
+            match origin {
+                BlockOrigin::DiscordNotice { .. } => true,
+                BlockOrigin::ForkCopy {
+                    original_origin, ..
+                } => is_notice(original_origin),
+                _ => false,
+            }
+        }
+        let bundle = self
+            .database
+            .lock()
+            .map_err(|_| "store unavailable".to_owned())?
+            .snapshot_bundle(run_id)
+            .map_err(|_| "snapshot unavailable".to_owned())?
+            .ok_or_else(|| "snapshot missing".to_owned())?;
+        if bundle.record.messages_json != messages_json {
+            return Err("snapshot changed".into());
+        }
+        // A history without a usable sidecar predates provenance and holds no notice, except
+        // an intake conversation's: that one cannot be shown without knowing which messages
+        // are outside activity.
+        let intake = serde_json::from_str::<serde_json::Value>(&bundle.record.config_json)
+            .ok()
+            .is_none_or(|config| {
+                config
+                    .get("discord_intake")
+                    .is_some_and(|value| !value.is_null())
+            });
+        let Some(sidecar) = bundle.provenance else {
+            return if intake {
+                Err("provenance missing".into())
+            } else {
+                Ok(std::collections::BTreeSet::new())
+            };
+        };
+        if intake
+            && matches!(
+                sidecar.status,
+                storage::thread_index::ProvenanceStatus::Unknown { .. }
+            )
+        {
+            return Err("provenance unverified".into());
+        }
+        Ok(sidecar
+            .map
+            .messages
+            .iter()
+            .filter(|message| message.blocks.iter().any(|block| is_notice(&block.origin)))
+            .map(|message| message.raw_index)
+            .collect())
+    }
+}

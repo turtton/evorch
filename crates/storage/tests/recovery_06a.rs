@@ -576,6 +576,8 @@ fn fresh_upgrade_and_undo_v61_preserve_previous_intents() {
     let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let undo_latest = [
         "undo/undo_v103.sql",
+        "undo/undo_v102.sql",
+        "undo/undo_v101.sql",
         "undo/undo_v100.sql",
         "undo/undo_v99.sql",
         "undo/undo_v98.sql",

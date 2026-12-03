@@ -28,6 +28,7 @@ mod plan_reminder_due;
 mod plan_review_verdict_schema;
 mod plan_schema;
 mod question_listing_schema;
+mod reminder_tools_schema;
 mod review_of_schema;
 mod shell_poll_schema;
 mod team_removal;

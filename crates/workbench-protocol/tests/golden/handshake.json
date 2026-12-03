@@ -22,7 +22,7 @@
         "subscription_queue_bytes": 4194304,
         "subscription_queue_events": 1024
       },
-      "protocol_version": 19,
+      "protocol_version": 20,
       "server_build": {
         "name": "evorch",
         "revision": "abc1234",
@@ -54,7 +54,7 @@
       "reason": "missing_capabilities",
       "recommended_action": "upgrade_core",
       "supported_versions": [
-        19
+        20
       ]
     },
     "type": "rejected"

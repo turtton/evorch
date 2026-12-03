@@ -7,10 +7,13 @@ use serde_json::Value;
 /// Top-level optional properties whose published contract gives an empty value
 /// its own meaning, so it must reach the handler: `lane_list` starts reading
 /// notifications from the empty string, and `inspect_artifact` clears a field
-/// by typing the empty string.
+/// by typing the empty string. `schedule_reminder` takes
+/// exactly one of its two times, so an empty one is a second value to refuse.
 const EMPTY_IS_A_VALUE: &[(&str, &str)] = &[
     ("lane_list", "notifications_after"),
     ("inspect_artifact", "text"),
+    ("schedule_reminder", "after"),
+    ("schedule_reminder", "due_at"),
 ];
 
 /// Treats a `null` supplied for a declared, optional property as omitted when that

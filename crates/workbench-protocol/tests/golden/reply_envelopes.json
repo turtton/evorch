@@ -132,6 +132,18 @@
             },
             {
               "payload": {
+                "operation": "compaction-7",
+                "run": "run-1",
+                "state": {
+                  "payload": {},
+                  "type": "running"
+                },
+                "thread": "thr-1"
+              },
+              "type": "compaction"
+            },
+            {
+              "payload": {
                 "command": "cargo check",
                 "exit_code": null,
                 "handle": "job-1",

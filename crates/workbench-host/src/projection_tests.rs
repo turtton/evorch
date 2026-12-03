@@ -3933,3 +3933,6 @@ mod cache_notice {
 
 #[path = "projection/corrupt_rows_tests.rs"]
 mod corrupt_rows;
+
+#[path = "projection/compaction_tests.rs"]
+mod compaction_live;

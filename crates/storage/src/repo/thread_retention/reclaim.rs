@@ -1284,6 +1284,31 @@ fn take_lane_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageErr
             });
         }
     }
+    // Older-format offline conversion has no Discord rows. Notices go before their scan row.
+    for (table, key) in [
+        ("discord_notices", "destination_thread_id"),
+        ("discord_scan_state", "destination_thread_id"),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if !present {
+            continue;
+        }
+        let deleted = tx.execute(
+            &format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {key}=?1 LIMIT ?2)"),
+            params![thread, limit],
+        )?;
+        if deleted > 0 {
+            return Ok(Work {
+                rows: deleted as u64,
+                bytes: 0,
+                ..Work::default()
+            });
+        }
+    }
     let (rows, bytes): (u64, u64) = tx.query_row(
         "SELECT COUNT(*), COALESCE(SUM(OCTET_LENGTH(summary) + OCTET_LENGTH(artifact_refs_json) \
             + OCTET_LENGTH(question_refs_json)), 0) FROM \
