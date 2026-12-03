@@ -6,7 +6,7 @@ use event_bus::EventBus;
 use storage::{Storage, StorageHandle};
 use tokio::sync::oneshot;
 
-use super::{FlushReply, StorageBridge, StorageBridgeMonitor, run_subscribed};
+use super::{DrainReport, FlushReply, StorageBridge, StorageBridgeMonitor, run_subscribed};
 
 /// Owns durable storage and its event bridge. Dropping this guard signals a
 /// finite drain, joins the bridge, and only then lets the SQLite writer close.
@@ -15,9 +15,9 @@ pub struct OwnedStorageBridge {
     storage: Storage,
     shutdown: Option<oneshot::Sender<()>>,
     flush_requests: tokio::sync::mpsc::UnboundedSender<FlushReply>,
-    thread: Option<JoinHandle<Result<(), String>>>,
+    thread: Option<JoinHandle<DrainReport>>,
     monitor: StorageBridgeMonitor,
-    stopped_result: Option<Result<(), String>>,
+    stopped_result: Option<DrainReport>,
 }
 
 impl OwnedStorageBridge {
@@ -80,22 +80,25 @@ impl OwnedStorageBridge {
     /// write failure since the preceding barrier.
     /// This synchronous method waits for SQLite writes and usage flush to finish.
     pub fn flush(&mut self) -> io::Result<()> {
+        self.flush_report()?.into_strict_result()
+    }
+
+    /// Like [`Self::flush`], but returns the interval's write failures
+    /// separately from an interrupted or closed barrier.
+    pub fn flush_report(&mut self) -> io::Result<DrainReport> {
         tracing::debug!(target: "restart_drain", phase = "flush_begin", pending = self.monitor.snapshot().pending_events);
         let (reply, completed) = std::sync::mpsc::channel();
         self.flush_requests
             .send(reply)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "storage bridge is closed"))?;
-        let result = completed
-            .recv()
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "storage bridge flush was interrupted",
-                )
-            })?
-            .map_err(io::Error::other);
-        tracing::debug!(target: "restart_drain", phase = "flush_ack", ok = result.is_ok());
-        result
+        let report = completed.recv().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "storage bridge flush was interrupted",
+            )
+        })?;
+        tracing::debug!(target: "restart_drain", phase = "flush_ack", ok = report.is_clean());
+        Ok(report)
     }
 
     /// Drain accepted events and the snapshot pending when the stop is observed,
@@ -119,18 +122,18 @@ impl OwnedStorageBridge {
     /// reach the writer. This only stops/joins the subscriber; storage and its
     /// writer remain owned and alive for Arm/readback/FailedClosed.
     pub fn try_shutdown(&mut self) -> io::Result<()> {
-        match self.stop() {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(failure)) => Err(io::Error::other(failure)),
-            Err(()) => Err(io::Error::other(
-                "the storage bridge thread panicked during shutdown",
-            )),
-        }
+        self.shutdown_report()?.into_strict_result()
     }
 
-    /// Stop and join the thread. `Err(())`: it panicked. `Ok(Err(..))`: it
-    /// ended with the failure it recorded.
-    fn stop(&mut self) -> Result<Result<(), String>, ()> {
+    /// Like [`Self::try_shutdown`], but returns the tail's write failures
+    /// separately from a panic of the bridge thread.
+    pub fn shutdown_report(&mut self) -> io::Result<DrainReport> {
+        self.stop()
+            .map_err(|()| io::Error::other("the storage bridge thread panicked during shutdown"))
+    }
+
+    /// Stop and join the thread. `Err(())`: it panicked in this call.
+    fn stop(&mut self) -> Result<DrainReport, ()> {
         if let Some(result) = &self.stopped_result {
             return Ok(result.clone());
         }
@@ -141,17 +144,19 @@ impl OwnedStorageBridge {
             let _ = shutdown.send(());
         }
         let Some(thread) = self.thread.take() else {
-            return Ok(Ok(()));
+            return Ok(DrainReport::default());
         };
         let joined = thread.join();
-        tracing::debug!(target: "restart_drain", phase = "subscriber_join_end", ok = joined.as_ref().is_ok_and(|r| r.is_ok()));
+        tracing::debug!(target: "restart_drain", phase = "subscriber_join_end", ok = joined.as_ref().is_ok_and(DrainReport::is_clean));
         match joined {
             Ok(result) => {
                 self.stopped_result = Some(result.clone());
                 Ok(result)
             }
             Err(_) => {
-                self.stopped_result = Some(Err("storage bridge thread panicked".into()));
+                let mut report = DrainReport::default();
+                report.record_fatal("storage bridge thread panicked".into());
+                self.stopped_result = Some(report);
                 Err(())
             }
         }

@@ -1,5 +1,8 @@
 use super::*;
-use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, MessageEvent};
+use event_bus::{
+    DiagnosticEvent, DiagnosticSeverity, Event, MessageEvent, PersistenceStage, ToolEvent,
+    event::diagnostic_codes,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use storage::{Database, StorageConfig};
 
@@ -247,4 +250,159 @@ fn a_checked_shutdown_reports_a_clean_join_once_the_tail_is_written() {
 
     assert_eq!(db.events_all_ordered().unwrap().len(), 1);
     assert_eq!(bus.receiver_count(), 0);
+}
+
+const OVERSIZE_BODY: &str = "not part of the rejection receipt:";
+
+fn oversized_tool() -> Event {
+    Event::new(ToolEvent::ToolStarted {
+        tool_name: "read".into(),
+        call_id: "oversize".into(),
+        input: Some(
+            serde_json::json!({"path": format!("{OVERSIZE_BODY}{}", "x".repeat(300 * 1024))}),
+        ),
+        run_id: Some("界".repeat(64)),
+        parent_call_id: None,
+    })
+}
+
+fn oversized_audit() -> Event {
+    Event::new(DiagnosticEvent {
+        source: "sandbox".into(),
+        severity: DiagnosticSeverity::Info,
+        code: diagnostic_codes::ESCALATION_REVIEW_MANIFEST.into(),
+        detail: format!("{OVERSIZE_BODY}{}", "a".repeat(320 * 1024)),
+        run_id: None,
+        thread_id: None,
+        call_id: None,
+    })
+}
+
+fn size_error(event: &Event) -> String {
+    storage::StorageError::LimitExceeded {
+        limit: storage::LimitKind::EventSize,
+        actual: serde_json::to_vec(&event.kind).unwrap().len() as u64,
+        max: storage::HardLimits::default().max_event_bytes,
+    }
+    .to_string()
+}
+
+fn start_owner(bus: &Arc<EventBus>, storage: Storage) -> OwnedStorageBridge {
+    OwnedStorageBridge::spawn(
+        bus.clone(),
+        storage,
+        shutdown_only_bridge,
+        Duration::from_secs(60),
+    )
+    .unwrap()
+}
+
+#[test]
+fn oversized_non_audit_is_failed_not_stored_and_does_not_block_the_next_event() {
+    let (_dir, storage, db) = fixture();
+    let bus = Arc::new(EventBus::new(32));
+    let rejected = oversized_tool();
+    let accepted = delta("following event");
+    let (send, receive) = std::sync::mpsc::channel();
+    let (rejected_kind, accepted_kind) = (rejected.kind.clone(), accepted.kind.clone());
+    assert!(
+        bus.persistence_notifications()
+            .install(Arc::new(move |event, stage| {
+                if stage != PersistenceStage::Published {
+                    let _ = send.send((
+                        event.kind == rejected_kind,
+                        event.kind == accepted_kind,
+                        stage,
+                    ));
+                }
+            }))
+    );
+    let mut owner = start_owner(&bus, storage);
+    bus.emit(rejected.clone());
+    bus.emit(accepted.clone());
+
+    let report = owner.flush_report().unwrap();
+    assert_eq!(report.rejected_oversize(), 1);
+    assert_eq!(report.fatal_error(), None);
+    let sample = report.first_oversize().unwrap();
+    assert_eq!((sample.kind, sample.subkind), ("Tool", "ToolStarted"));
+    assert_eq!(sample.run_id.as_deref(), Some("界".repeat(21).as_str()));
+    assert_eq!(sample.max, storage::HardLimits::default().max_event_bytes);
+    assert!(sample.actual > sample.max);
+    assert!(!format!("{report:?}").contains(OVERSIZE_BODY));
+    assert_eq!(
+        report.into_strict_result().unwrap_err().to_string(),
+        size_error(&rejected)
+    );
+    assert_eq!(owner.monitor().snapshot().failed_events, 1);
+    let rows = db.events_all_ordered().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event, accepted);
+    assert_eq!(
+        receive.try_iter().collect::<Vec<_>>(),
+        [
+            (true, false, PersistenceStage::Failed),
+            (false, true, PersistenceStage::Committed),
+        ]
+    );
+    owner.try_shutdown().unwrap();
+}
+
+#[test]
+fn oversized_escalation_audit_is_a_fatal_append_failure() {
+    let (_dir, storage, db) = fixture();
+    let bus = Arc::new(EventBus::new(32));
+    let mut owner = start_owner(&bus, storage);
+    let audit = oversized_audit();
+    let expected = size_error(&audit);
+    bus.emit(audit);
+
+    let report = owner.flush_report().unwrap();
+    assert_eq!(report.rejected_oversize(), 0);
+    assert!(report.first_oversize().is_none());
+    assert_eq!(report.fatal_error(), Some(expected.as_str()));
+    assert_eq!(owner.monitor().snapshot().failed_events, 1);
+    assert!(db.events_all_ordered().unwrap().is_empty());
+    owner.try_shutdown().unwrap();
+}
+
+#[test]
+fn mixed_barrier_failures_keep_the_first_fatal_and_preserve_strict_fifo_order() {
+    let (_dir, storage, _) = fixture();
+    let bus = Arc::new(EventBus::new(32));
+    let mut owner = start_owner(&bus, storage);
+    let non_audit = oversized_tool();
+    let audit = oversized_audit();
+    let fatal = size_error(&audit);
+    for (first, second) in [(&non_audit, &audit), (&audit, &non_audit)] {
+        bus.emit(first.clone());
+        bus.emit(second.clone());
+        let report = owner.flush_report().unwrap();
+        assert_eq!(report.rejected_oversize(), 1);
+        assert_eq!(report.fatal_error(), Some(fatal.as_str()));
+        assert_eq!(
+            report.into_strict_result().unwrap_err().to_string(),
+            size_error(first)
+        );
+    }
+    owner.try_shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_tail_reports_a_fatal_failure_after_a_non_audit_oversize_barrier() {
+    let (_dir, storage, _) = fixture();
+    let bus = Arc::new(EventBus::new(32));
+    let mut owner = start_owner(&bus, storage);
+    let audit = oversized_audit();
+    let fatal = size_error(&audit);
+    bus.emit(oversized_tool());
+    let first = owner.flush_report().unwrap();
+    assert_eq!(first.rejected_oversize(), 1);
+    assert_eq!(first.fatal_error(), None);
+    bus.emit(audit);
+
+    let tail = owner.shutdown_report().unwrap();
+    assert_eq!(tail.rejected_oversize(), 0);
+    assert_eq!(tail.fatal_error(), Some(fatal.as_str()));
+    assert_eq!(owner.try_shutdown().unwrap_err().to_string(), fatal);
 }

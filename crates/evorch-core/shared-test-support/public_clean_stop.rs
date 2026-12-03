@@ -110,6 +110,16 @@ pub(super) async fn interrupt_natural_wait(
 }
 
 pub(super) async fn stop_on_socket(socket: &std::path::Path, operation: &str) -> PublicSeal {
+    stop_on_socket_with(socket, operation, || {})
+        .await
+        .unwrap_or_else(|terminal| panic!("expected genuine seal, got {terminal:?}"))
+}
+
+pub(super) async fn stop_on_socket_with(
+    socket: &std::path::Path,
+    operation: &str,
+    after_accept: impl FnOnce(),
+) -> Result<PublicSeal, workbench_protocol::namespaces::lifecycle::restart::StopTerminal> {
     use workbench_client::{ClientError, restart::session::RestartAdmin};
     use workbench_protocol::namespaces::lifecycle::{
         AdminId,
@@ -130,8 +140,14 @@ pub(super) async fn stop_on_socket(socket: &std::path::Path, operation: &str) ->
     let command = client.request_clean_stop(request);
     tokio::pin!(command);
     let mut pending = true;
+    let mut after_accept = Some(after_accept);
     loop {
         let update = watch.borrow_and_update().clone();
+        if matches!(update.decision, Some(StopFact::OwnerAccepted { .. }))
+            && let Some(after_accept) = after_accept.take()
+        {
+            after_accept();
+        }
         if let Some(terminal) = update.terminal {
             assert!(matches!(
                 update.decision,
@@ -142,13 +158,13 @@ pub(super) async fn stop_on_socket(socket: &std::path::Path, operation: &str) ->
                 seal_revision,
             } = terminal
             else {
-                panic!("expected genuine seal, got {terminal:?}");
+                return Err(terminal);
             };
-            return PublicSeal {
+            return Ok(PublicSeal {
                 id: seal_id,
                 revision: seal_revision.get(),
                 operation: operation.into(),
-            };
+            });
         }
         assert!(
             !matches!(update.decision, Some(StopFact::OwnerRejected { .. })),

@@ -95,6 +95,14 @@ fn sigterm_cold_resumes_the_lane_and_its_child_after_the_original_shell_finishes
 }
 
 #[test]
+fn cold_adopts_lane_and_child_after_oversize_event() {
+    public_restart_lanes::drive_cold(
+        &ProductArtifact::require(),
+        public_restart_lanes::Exit::ColdOversize,
+    );
+}
+
+#[test]
 fn a_second_real_signal_excludes_the_graph_with_an_active_shell() {
     public_restart_lanes::drive_cold(
         &ProductArtifact::require(),

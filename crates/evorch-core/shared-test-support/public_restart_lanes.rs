@@ -30,7 +30,7 @@ use workbench_protocol::{
     handshake::LocalSurface,
     namespaces::{
         ExecutionEvent,
-        lanes::{LanesQuery, LanesReply, ListLanes},
+        lanes::{LaneReportStatus, LanesEvent, LanesQuery, LanesReply, ListLanes},
         lifecycle::AdminId,
     },
     queries::{PageRequest, Query, QueryReply},
@@ -183,6 +183,7 @@ fn observe_snapshot(
 }
 
 const CHILD_CALL: &str = "delegate-child";
+const OVERSIZE_MARKER: &str = "oversize-fixture-body:";
 #[path = "public_restart_lane_shell.rs"]
 pub(super) mod shell;
 
@@ -193,6 +194,7 @@ pub(super) enum Exit {
     ColdInterrupt,
     ColdDeadline,
     PublicInterrupt,
+    ColdOversize,
 }
 
 pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
@@ -201,7 +203,53 @@ pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
 
 pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
     assert!(exit != Exit::Planned);
-    drive_exit(artifact, true, exit, None);
+    drive_exit(artifact, exit != Exit::ColdOversize, exit, None);
+}
+
+fn run_parents(
+    events: &common::Subscription,
+) -> BTreeMap<workbench_protocol::ids::RunId, Option<workbench_protocol::ids::RunId>> {
+    events
+        .started()
+        .initial_page
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SnapshotItem::Run(run) => Some((run.id.clone(), run.parent_run.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_oversize_diagnostic(log: &str, child: &workbench_protocol::ids::RunId) {
+    let diagnostics: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            line.contains("clean stop proceeding after oversized stream events were rejected")
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{log}");
+    let line = diagnostics[0];
+    assert!(line.contains("rejected=1"), "{line}");
+    assert!(
+        line.contains("kind=\"Tool\"") && line.contains("subkind=\"ToolStarted\""),
+        "{line}"
+    );
+    assert!(line.contains(&format!("run_id=\"{child}\"")), "{line}");
+    let size = |field: &str| {
+        line.split_ascii_whitespace()
+            .find_map(|word| word.strip_prefix(field))
+            .unwrap_or_else(|| panic!("missing {field}: {line}"))
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert!(size("actual=") > size("max="), "{line}");
+    assert!(
+        !log.contains(OVERSIZE_MARKER),
+        "event body leaked to the log"
+    );
 }
 
 type Timings = BTreeMap<&'static str, Vec<f64>>;
@@ -258,6 +306,7 @@ fn drive_exit(
     timings: Option<&mut Timings>,
 ) {
     let cold = exit != Exit::Planned;
+    let oversize = exit == Exit::ColdOversize;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -311,9 +360,15 @@ fn drive_exit(
     let worker = MockProvider::scripted(if with_shell {
         shell::scripts(&env, &gate)
     } else {
+        let mut input = json!({"file_path":"child-input.txt"});
+        if oversize {
+            // Only ToolStarted should be oversized. The unknown argument is
+            // rejected by schema validation; its value is not used as a path
+            // or returned in the tool error.
+            input["oversize_probe"] = json!(format!("{OVERSIZE_MARKER}{}", "x".repeat(300 * 1024)));
+        }
         vec![
-            tool("child-read", "read", json!({"file_path":"child-input.txt"}))
-                .with_gate(gate.clone()),
+            tool("child-read", "read", input).with_gate(gate.clone()),
             text("child-after"),
         ]
     });
@@ -384,6 +439,33 @@ fn drive_exit(
         let admin = RestartAdmin::new(&cli);
         let old_epoch = cli.server_hello().instance_epoch;
         let stop_sent = Instant::now();
+        if oversize {
+            let graph = run_parents(&events);
+            assert_eq!(graph.len(), 3, "{graph:?}");
+            assert_eq!(graph.get(&root), Some(&None));
+            assert_eq!(graph.get(&child), Some(&lane.root_run));
+            assert!(
+                graph.contains_key(lane.root_run.as_ref().unwrap()),
+                "{graph:?}"
+            );
+            // Wait for admission before releasing the streams. The child's
+            // read runs once and its ToolsApplied safe point precedes the
+            // next model request, which must be made by the successor.
+            let seal = super::public_clean_stop::stop_on_socket_with(
+                &ready.socket,
+                "oversize-lane-stop",
+                || gate.release(),
+            )
+            .await;
+            return (
+                root,
+                lane,
+                child,
+                old_epoch,
+                stop_sent,
+                ((desktop, cli, events), Some(seal)),
+            );
+        }
         if exit == Exit::PublicInterrupt {
             let seal =
                 super::public_clean_stop::interrupt_natural_wait(&ready.socket, &cli, &desktop)
@@ -394,7 +476,7 @@ fn drive_exit(
                 child,
                 old_epoch,
                 stop_sent,
-                ((desktop, cli, events), Some(seal)),
+                ((desktop, cli, events), Some(Ok(seal))),
             );
         }
         if cold {
@@ -473,13 +555,33 @@ fn drive_exit(
         )
     });
     let (connections, public_seal) = connections;
+    let before = oversize.then(|| run_parents(&connections.2));
     let (product, successor) = if cold {
         let exited = super::public_clean_stop::observe_exit(product);
         drop(connections);
+        let public_seal = public_seal.map(|result| {
+            result.unwrap_or_else(|terminal| {
+                panic!(
+                    "expected genuine seal, got {terminal:?}\n{}",
+                    super::public_clean_stop::core_log(&env, pid)
+                )
+            })
+        });
+        let db_path = env.config_dir().join("evorch-events.db");
         if let Some(seal) = &public_seal {
-            let db = storage::Database::open_read_only(&env.config_dir().join("evorch-events.db"))
-                .unwrap();
+            let db = storage::Database::open_read_only(&db_path).unwrap();
             seal.check_before_boot(&db);
+        }
+        if oversize {
+            check_oversize_diagnostic(&super::public_clean_stop::core_log(&env, pid), &child);
+            assert_eq!(
+                worker.chat_requests().len(),
+                1,
+                "no successor request before boot"
+            );
+        }
+        if exit == Exit::PublicInterrupt {
+            let db = storage::Database::open_read_only(&db_path).unwrap();
             for id in ["foreign-observation", "late-first-intent"] {
                 assert!(
                     db.admin_audit_record(id).unwrap().is_none(),
@@ -500,6 +602,17 @@ fn drive_exit(
             assert!(log.contains(&format!("trigger=\"{trigger}\"")), "{log}");
         }
         let (product, ready) = super::public_clean_stop::boot(artifact, &env);
+        if oversize {
+            let epoch = rt.block_on(async {
+                connect(&ready.socket, "oversize-adoption-check", LocalSurface::Cli)
+                    .await
+                    .server_hello()
+                    .instance_epoch
+            });
+            assert_ne!(epoch, old_epoch);
+            let db = storage::Database::open_read_only(&db_path).unwrap();
+            public_seal.unwrap().check_adopted(&db, epoch.get());
+        }
         if let Some(timings) = timings {
             use product_exec::measure::ms;
             record_cold_timing(
@@ -586,6 +699,13 @@ fn drive_exit(
             assert!(desktop.server_hello().instance_epoch > old_epoch);
         }
         let lane_run = lane_record.root_run.as_ref().unwrap();
+        let mut reports = if let Some(before) = before {
+            let events = subscribe(&desktop).await;
+            assert_eq!(run_parents(&events), before);
+            Some(events)
+        } else {
+            None
+        };
         // The child completion has reached the original lane and caused its
         // ordinary next turn. The successor is connected before it may report.
         child_notice_arrival.recv().unwrap();
@@ -594,6 +714,17 @@ fn drive_exit(
         // GUI input or PR A's binding/materialization path. Await the actual lead
         // notification turn as well, rather than assuming when outbox delivery runs.
         report_notice_arrival.recv().unwrap();
+        if let Some(reports) = &mut reports {
+            loop {
+                let event = reports.next().await.expect("recovered lane report");
+                if matches!(event.event, UiEvent::Lanes(LanesEvent::LaneChanged { lane, .. })
+                    if lane.lane_id == lane_record.lane_id
+                        && lane.latest_report_status == Some(LaneReportStatus::Ready))
+                {
+                    break;
+                }
+            }
+        }
         let mut events = subscribe(&desktop).await;
         report_notice_gate.release();
         phases(&desktop, &mut events, BTreeMap::from([
@@ -605,6 +736,9 @@ fn drive_exit(
             Query::Lanes(LanesQuery::GetLaneClosePreview { lane_id: lane_record.lane_id.clone() })
         ).await.unwrap() else { panic!("close preview") };
         assert_eq!(preview.ready.as_ref().unwrap().summary, "ready after graph recovery");
+        if oversize {
+            assert_eq!(preview.ready.as_ref().unwrap().report_seq.get(), 1, "lane reported once");
+        }
         if !with_shell {
             let (close_gate, close_arrived) = ResponseGate::new();
             let _release_close = Release(close_gate.clone());
