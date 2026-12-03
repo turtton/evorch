@@ -1,9 +1,8 @@
 //! HTTP/1 Connect RunSSE + ordered unary BidiAppend; drop cancels all work.
 use super::{
     CursorConfig,
-    connections::{ConnectionTracker, ObservedHttp},
+    connections::ObservedHttp,
     history::{self, Conversation},
-    rpc,
     wire::{self, Proto},
 };
 use crate::http::{UsageEmitter, map_request_error};
@@ -13,76 +12,25 @@ use crate::{
     Role, StreamEvent, Usage,
 };
 use bytes::Bytes;
-use event_bus::CursorHttpVersion;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use std::{
     collections::{HashSet, VecDeque},
     pin::Pin,
-    sync::Arc,
     time::Duration,
 };
 mod arguments;
 mod diagnostics;
 mod handlers;
+mod http1;
+
+use http1::Outbound;
 
 type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
-struct Transport {
-    http: reqwest::Client,
-    connections: Arc<ConnectionTracker>,
-    telemetry: CursorTelemetry,
-    config: CursorConfig,
-    token: String,
-    request_id: String,
-    sequence: u64,
-}
-impl Transport {
-    /// An append the receive loop waits for: nothing is read while it is in flight.
-    async fn append(&mut self, message: Proto) -> Result<(), ProviderError> {
-        self.append_with(message, true).await
-    }
-    /// The opening append runs concurrently with the RunSSE headers, so its wait is not
-    /// counted as the reader's until the headers have arrived.
-    async fn append_concurrently(&mut self, message: Proto) -> Result<(), ProviderError> {
-        self.append_with(message, false).await
-    }
-    async fn append_with(
-        &mut self,
-        message: Proto,
-        blocks_reader: bool,
-    ) -> Result<(), ProviderError> {
-        let body = Proto::new()
-            .message(2, Proto::new().string(1, &self.request_id))
-            .integer(3, self.sequence)
-            .bytes(4, message.0);
-        self.sequence += 1;
-        let request = rpc(
-            &self.http,
-            &self.config.base_url,
-            &self.token,
-            "/aiserver.v1.BidiService/BidiAppend",
-            "application/proto",
-        )
-        .header("x-request-id", &self.request_id)
-        .timeout(Duration::from_secs(30))
-        .body(body.0);
-        let timer = self.telemetry.begin_append(blocks_reader);
-        let response = request.send().await;
-        timer.finish();
-        let response = response.map_err(map_request_error)?;
-        self.connections.note_response(&response);
-        if !response.status().is_success() {
-            return Err(super::status_error(
-                response.status().as_u16(),
-                "Cursor BidiAppend failed",
-            ));
-        }
-        Ok(())
-    }
-}
 struct Run {
-    transport: Transport,
-    bytes: ByteStream,
+    outbound: Outbound,
+    telemetry: CursorTelemetry,
+    bytes: Option<ByteStream>,
     buffer: Vec<u8>,
     events: VecDeque<StreamEvent>,
     request: ChatRequest,
@@ -102,10 +50,7 @@ struct Run {
     emitter: UsageEmitter,
 }
 pub(super) async fn start(
-    ObservedHttp {
-        client: http,
-        connections,
-    }: ObservedHttp,
+    http: ObservedHttp,
     config: CursorConfig,
     profile: Option<String>,
     credentials: super::CursorTokenBundle,
@@ -131,66 +76,23 @@ pub(super) async fn start(
     .with_cursor_transport(telemetry.clone())
     // The effort actually on the wire, which a fixed model variant may override.
     .with_reasoning_effort(route.reasoning());
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let run_request = rpc(
-        &http,
-        &config.base_url,
-        &token,
-        "/agent.v1.AgentService/RunSSE",
-        "application/connect+proto",
-    )
-    .header("x-request-id", &request_id)
-    .header("connect-accept-encoding", "identity")
-    .body(wire::frame(&Proto::new().string(1, &request_id).0));
     let emitter = UsageEmitter::new(config.event_bus.clone(), "cursor");
-    let mut transport = Transport {
-        http,
-        connections: connections.clone(),
-        telemetry: telemetry.clone(),
-        config,
-        token,
-        request_id,
-        sequence: 0,
-    };
     observer.emit_started();
-    // RunSSE waits for the first BidiAppend before producing response headers.
-    let response = tokio::try_join!(
-        async {
-            let response = run_request.send().await.map_err(map_request_error)?;
-            let headers_at = tokio::time::Instant::now();
-            telemetry.note_run_response(
-                http_version(response.version()),
-                connections.note_response(&response),
-            );
-            if !response.status().is_success() {
-                return Err(super::status_error(
-                    response.status().as_u16(),
-                    "Cursor RunSSE failed",
-                ));
+    let (response, outbound) =
+        match http1::start(http, config.base_url, token, body, &telemetry).await {
+            Ok(transport) => transport,
+            Err(error) => {
+                observer.emit_failed(&error);
+                return Err(error);
             }
-            Ok((response, headers_at))
-        },
-        async {
-            transport.append_concurrently(body).await?;
-            Ok(tokio::time::Instant::now())
-        }
-    );
-    let response = match response {
-        Ok(((response, headers_at), append_done_at)) => {
-            telemetry.note_initial_append_wait(headers_at, append_done_at);
-            response
-        }
-        Err(error) => {
-            observer.emit_failed(&error);
-            return Err(error);
-        }
-    };
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+        };
+    let period = Duration::from_secs(5);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    heartbeat.tick().await;
     let run = Run {
-        transport,
-        bytes: Box::pin(response.bytes_stream()),
+        outbound,
+        telemetry,
+        bytes: Some(Box::pin(response.bytes_stream())),
         buffer: Vec::new(),
         events: VecDeque::new(),
         request,
@@ -215,6 +117,7 @@ pub(super) async fn start(
             let event = match run.next().await {
                 Ok(event) => event,
                 Err(error) => {
+                    run.outbound.cancel();
                     run.observer.emit_failed(&error);
                     return Err(error);
                 }
@@ -226,6 +129,7 @@ pub(super) async fn start(
 impl Run {
     async fn next(&mut self) -> Result<Option<StreamEvent>, ProviderError> {
         loop {
+            self.outbound.check()?;
             if let Some(event) = self.events.pop_front() {
                 self.observer.note_delta(&event);
                 return Ok(Some(event));
@@ -238,7 +142,6 @@ impl Run {
                     return Err(protocol_error("Cursor stream ended before turnEnded"));
                 }
                 if !self.arguments_finalized {
-                    self.arguments_finalized = true;
                     for (index, block) in self
                         .content
                         .iter_mut()
@@ -255,6 +158,10 @@ impl Run {
                             });
                         }
                     }
+                    // The protocol is done; don't retain the reading connection during drain.
+                    drop(self.bytes.take());
+                    self.outbound.finish().await?;
+                    self.arguments_finalized = true;
                     if !self.events.is_empty() {
                         continue;
                     }
@@ -310,16 +217,17 @@ impl Run {
             }
             tokio::select! {
                 biased;
-                bytes = self.bytes.next() => match bytes {
+                error = self.outbound.failure() => return Err(error),
+                bytes = self.bytes.as_mut().expect("body available before end").next() => match bytes {
                     Some(Ok(bytes)) => {
-                        self.transport.telemetry.note_body_chunk(bytes.len());
+                        self.telemetry.note_body_chunk(bytes.len());
                         if self.buffer.len().saturating_add(bytes.len()) > wire::MAX_FRAME * 2 { return Err(protocol_error("Cursor stream buffer exceeds size limit")); }
                         self.buffer.extend_from_slice(&bytes);
                     }
                     Some(Err(error)) => return Err(map_request_error(error)),
                     None => { if !self.buffer.is_empty() { return Err(protocol_error("Truncated Cursor Connect frame")); } self.ended = true; }
                 },
-                _ = self.heartbeat.tick() => { self.transport.append(Proto::new().message(7, Proto::new())).await?; }
+                _ = self.heartbeat.tick() => self.outbound.heartbeat(),
             }
         }
     }
@@ -338,7 +246,7 @@ impl Run {
                         let used = wire::integer(tokens, 1)?.unwrap_or(0);
                         if used > 0 {
                             self.usage.context_tokens = Some(used);
-                            self.transport.telemetry.note_context_tokens(used);
+                            self.telemetry.note_context_tokens(used);
                         }
                         if self.usage.input_tokens == 0 {
                             self.usage.input_tokens = used;
@@ -364,7 +272,7 @@ impl Run {
                     if !text.is_empty() {
                         let reasoning = field.number == 4;
                         if reasoning {
-                            self.transport.telemetry.note_reasoning();
+                            self.telemetry.note_reasoning();
                         }
                         match self.content.last_mut() {
                             Some(ContentBlock::Reasoning { text: previous }) if reasoning => {
@@ -418,15 +326,5 @@ impl Run {
 fn protocol_error(detail: &str) -> ProviderError {
     ProviderError::InvalidSse {
         detail: detail.into(),
-    }
-}
-fn http_version(version: reqwest::Version) -> Option<CursorHttpVersion> {
-    match version {
-        reqwest::Version::HTTP_09 => Some(CursorHttpVersion::Http09),
-        reqwest::Version::HTTP_10 => Some(CursorHttpVersion::Http10),
-        reqwest::Version::HTTP_11 => Some(CursorHttpVersion::Http11),
-        reqwest::Version::HTTP_2 => Some(CursorHttpVersion::Http2),
-        reqwest::Version::HTTP_3 => Some(CursorHttpVersion::Http3),
-        _ => None,
     }
 }

@@ -90,7 +90,7 @@ fn reasoning_delta(text: &str) -> Proto {
     interaction(Proto::new().message(4, Proto::new().string(1, text)))
 }
 /// A tool-call start (2) or complete (3) notice.
-fn notice(number: u32, envelope: &str, call: Proto, model_call: &str) -> Proto {
+pub(super) fn notice(number: u32, envelope: &str, call: Proto, model_call: &str) -> Proto {
     let mut update = Proto::new().string(1, envelope).message(2, call);
     if !model_call.is_empty() {
         update = update.string(3, model_call);
@@ -119,7 +119,7 @@ fn delta(envelope: &str, model_call: &[u8]) -> Proto {
         ),
     )
 }
-fn mcp_call(name: &str, id: &str) -> Proto {
+pub(super) fn mcp_call(name: &str, id: &str) -> Proto {
     let args = Proto::new().string(1, name).string(3, id).string(5, name);
     Proto::new().message(15, Proto::new().message(1, args))
 }
@@ -162,7 +162,7 @@ fn read_args(call_id: &str) -> Proto {
 fn shell_args(call_id: &str) -> Proto {
     Proto::new().string(1, "COMMAND-SECRET").string(4, call_id)
 }
-fn exec_read(id: u64, call_id: &str) -> Proto {
+pub(super) fn exec_read(id: u64, call_id: &str) -> Proto {
     exec(id, Proto::new().message(7, read_args(call_id)))
 }
 fn exec_shell(id: u64, call_id: &str) -> Proto {
@@ -185,7 +185,7 @@ fn fields(diagnostic: &DiagnosticEvent) -> BTreeMap<String, String> {
         })
         .collect()
 }
-fn kinds(diagnostics: &[DiagnosticEvent]) -> Vec<String> {
+pub(super) fn kinds(diagnostics: &[DiagnosticEvent]) -> Vec<String> {
     diagnostics
         .iter()
         .map(|d| fields(d)["kind"].clone())
@@ -422,23 +422,6 @@ async fn a_notice_is_not_matched_to_an_exec_by_guesswork() {
         .await
         .is_empty()
     );
-}
-
-#[tokio::test]
-async fn failure_reports_confirmed_rejections_but_never_an_absence() {
-    // Given: a notice with no exec and a native rejection, but no turnEnded.
-    let observed = run(
-        vec![
-            notice(2, "e1", mcp_call("lookup", "c1"), ""),
-            exec_read(1, "r1"),
-        ],
-        true,
-    )
-    .await;
-
-    // Then: the run fails, and only the rejection already confirmed is recorded.
-    assert!(observed.result.is_err());
-    assert_eq!(kinds(&observed.diagnostics), ["unsupported_native_exec"]);
 }
 
 #[tokio::test]

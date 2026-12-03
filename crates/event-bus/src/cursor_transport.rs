@@ -50,7 +50,7 @@ pub struct CursorTransportObservation {
     pub append_rtt_total_ms: u64,
     /// 完了した BidiAppend の往復時間の最大 (ミリ秒)。完了したものがなければ `None`。
     pub append_rtt_max_ms: Option<u64>,
-    /// 受信が append の完了待ちで進めなかった時間の合計 (ミリ秒)。
+    /// 受信が送信 FIFO の空き待ちで進めなかった時間の合計 (ミリ秒)。ACK・drain は含めない。
     pub receive_blocked_on_append_ms: u64,
     /// Run 応答の HTTP 版。応答前の失敗・識別不能なら `None`。
     pub http_version: Option<CursorHttpVersion>,
