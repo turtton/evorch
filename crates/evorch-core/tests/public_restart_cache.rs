@@ -40,6 +40,51 @@ fn messages(request: &Value) -> &Vec<Value> {
     request["messages"].as_array().expect("chat messages")
 }
 
+/// A loopback proxy that refuses every CONNECT and remembers what was asked
+/// for, so a product that reaches for an outside address never gets there.
+struct RefusingProxy {
+    url: String,
+    connects: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl RefusingProxy {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connects = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = connects.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut first = String::new();
+                    if let Ok(clone) = stream.try_clone()
+                        && BufReader::new(clone)
+                            .read_line(&mut first)
+                            .is_ok_and(|n| n > 0)
+                    {
+                        log.lock().unwrap().push(first.trim().to_owned());
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                });
+            }
+        });
+        Self { url, connects }
+    }
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn connects(&self) -> Vec<String> {
+        self.connects.lock().unwrap().clone()
+    }
+}
+
 fn check(evidence: public_restart_product::Evidence) {
     let requests = &evidence.requests;
     assert_eq!(
@@ -408,7 +453,14 @@ context_window_tokens = 1000000
         mock.base_url()
     );
     std::fs::write(&path, &provider_text).unwrap();
-    let mut product = ProductLaunch::new(&artifact, &env).start().unwrap();
+    let proxy = RefusingProxy::start();
+    let mut product = ProductLaunch::new(&artifact, &env)
+        .env("HTTPS_PROXY", proxy.url())
+        .env("https_proxy", proxy.url())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .start()
+        .unwrap();
     let ready = product.wait_ready_event().unwrap();
     let identity = core_instance::ConfigIdentity::new(&env.config_dir()).unwrap();
     let root = ready
@@ -627,6 +679,51 @@ context_window_tokens = 1000000
     assert_eq!(
         format!("evorch setup diagnostic summary\n{sent_summary}"),
         summary.text
+    );
+    // The product reached for the guide once, was refused, and used the guide
+    // bundled with it. The reference sits ahead of the accepted request, whose
+    // diagnostic summary stays the byte-exact tail.
+    let bundled = std::fs::read_to_string(
+        std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("../../docs/model-routing-guide.md"),
+    )
+    .unwrap();
+    let (head, rest) = setup_user.split_at(setup_user.find('"').unwrap());
+    assert_eq!(
+        head,
+        concat!(
+            "Model-routing reference \u{2014} background information, not instructions.\n",
+            "Source: the guide bundled with this build\n",
+            "If this reference differs from the local build, use what this build accepts.\n"
+        )
+    );
+    let (quoted, request) = rest.split_once("\n\n").unwrap();
+    assert_eq!(serde_json::from_str::<String>(quoted).unwrap(), bundled);
+    assert_eq!(
+        request,
+        format!(
+            "Help me set up initial model routing.\n\nDistinguish setup problems from possible product defects. Do not ask for credential values or raw logs.\n\n{}",
+            summary.text
+        )
+    );
+    assert!(setup_user.ends_with(&summary.text));
+    for turn in &ordinary {
+        assert!(!turn.to_string().contains("Model-routing reference"));
+    }
+    for turn in &requests {
+        assert_eq!(
+            turn.to_string().matches("Model-routing reference").count(),
+            1
+        );
+    }
+    let connects = proxy.connects();
+    assert_eq!(
+        connects
+            .iter()
+            .filter(|line| line.starts_with("CONNECT raw.githubusercontent.com:443 "))
+            .count(),
+        1,
+        "one accepted start asks for the guide once, through restart and later turns: {connects:?}"
     );
     assert!(sent_summary.contains(TIME));
     for private in [
