@@ -61,6 +61,16 @@ fn workspace_attachment_and_shutdown_entries_have_canonical_lock_or_admission_ro
             "G2/G4/G8/G9: handle_command registers global admission before dispatch, held through side effects/ACK. Conversation inputs additionally enter runtime/run admission and serialized inbox acceptance; workspace and attachment writers admit before publishing. handle_request_preparing_archive retains both admissions through out-of-lock validation and deferred binding/delivery before the wire reply; the borrowed wrappers refuse work they cannot finish. Host mutex alone is not an online deletion exemption. Read-only provenance/observation changes no work.",
         ),
         (
+            "ingress.rs",
+            "handle_verified_request_preparing_archive",
+            "G2/G4/G8/G9 delegated: forwards the verified principal through handle_request_inner without bypassing the existing global retention admission or the deferred command's admission lifetime.",
+        ),
+        (
+            "ingress.rs",
+            "handle_verified_query",
+            "G4/G8 delegated: same dispatch as handle_query, preserving workspace query admission; the authorized issue status path only reads.",
+        ),
+        (
             "ingress/retained.rs",
             "finish",
             "G2/G4/G8: finish consumes a previously admitted command; the command owns both permits and the job owns the root fence through runtime registration and receipt publication.",

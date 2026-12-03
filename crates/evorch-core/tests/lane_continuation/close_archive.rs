@@ -179,8 +179,10 @@ async fn startup_backfills_and_projects_a_preexisting_close_then_reclaims_scratc
             [&lane.lane_id],
         )
         .unwrap();
-        // The database is rewound to v89, before the column v91, the v92 table, the v93 index and the
-        // v94 column add them.
+        // Rewind the fixture to v89. Use the shared test undo for the issue
+        // ledger so opening the fixture can apply v96 to both tables again.
+        tx.execute_batch(include_str!("../../../storage/undo/undo_v96.sql"))
+            .unwrap();
         tx.execute_batch(
             "ALTER TABLE usage_requests DROP COLUMN context_tokens;
              DROP INDEX idx_events_state_changed_by_run;

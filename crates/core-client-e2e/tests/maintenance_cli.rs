@@ -812,7 +812,13 @@ async fn a_cli_interrupted_by_sigint_stops_only_its_own_backfill() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bootstrapped_core_runs_the_cli_backfill_and_prints_the_same_summary() {
     // Given: the production host over four rows to convert and one it cannot decode.
-    let core = Core::bootstrapped(4, 1).await;
+    let dir = test_socket_dir::SplitDir::new();
+    // The production reclaimer's startup cycle can otherwise convert these rows
+    // before the CLI sees them, racing the progress and totals this test measures.
+    let _reclaim_lease = storage::reclaim_lease(&dir.path().join("evorch-events.db"))
+        .unwrap()
+        .expect("fixture owns the reclaim lease before bootstrap");
+    let core = Core::bootstrapped_in(dir, 4, 1).await;
 
     // When: the CLI backfills in a process of its own.
     let cli = core.cli(2, None);
