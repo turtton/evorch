@@ -1580,41 +1580,141 @@ fn opening_the_model_picker_starts_reading_the_model_lists() {
     assert!(credentials_read(&mut screen));
 }
 
-// Given: more models than fit, in a window of the smallest size and in a much taller one
-// When: the composer's model picker is opened and its last model is brought into view
-// Then: the list takes more of the taller window than of the small one, and the whole
-//       modal stays inside both
-#[test]
-fn the_model_list_is_taller_in_a_taller_window_and_stays_inside_it() {
+/// Opens the composer's model picker with 60 models in a window of `size`.
+fn screen_with_open_picker(size: egui::Vec2) -> Screen {
     use crate::panes::model_picker::SEARCH_LABEL;
-    let list_height = |size: egui::Vec2| {
-        let mut screen = screen(size);
-        offer_models("fixture/default");
-        MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
-            profiles[0].models = (0..60).map(|n| format!("model-{n:02}")).collect();
-        });
-        screen.settle();
-        screen.harness.run_steps(2);
-        screen.harness.get_by_label("fixture/default").click();
-        screen.harness.run_steps(8);
-        let search = screen.harness.get_by_label(SEARCH_LABEL).rect();
-        // Up from the first row wraps to the last, which scrolls the list to its end.
-        screen.press(Key::ArrowUp);
-        screen.harness.run_steps(8);
-        let last = screen.harness.get_by_label_contains("model-59").rect();
-        screen.capture(&format!("model-picker-{}x{}", size.x, size.y));
-        assert!(last.max.y < size.y, "{size:?}: the list ends in the window");
+    let mut screen = screen(size);
+    offer_models("fixture/default");
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0].models = (0..60).map(|n| format!("model-{n:02}")).collect();
+    });
+    screen.settle();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("fixture/default").click();
+    screen.harness.run_steps(8);
+    screen.harness.get_by_label(SEARCH_LABEL);
+    screen
+}
+
+/// What the picker of a window shows once its list was moved to the last model with the arrow
+/// keys (Up from the top wraps to the end; from the end, Down wraps to the top and Up returns).
+struct PickerView {
+    modal: egui::Rect,
+    content: egui::Rect,
+    search: egui::Rect,
+    last: egui::Rect,
+}
+
+fn picker_view(screen: &mut Screen, at_end: bool) -> PickerView {
+    use crate::panes::model_picker::SEARCH_LABEL;
+    if at_end {
+        screen.press(Key::ArrowDown);
+    }
+    screen.press(Key::ArrowUp);
+    screen.harness.run_steps(8);
+    PickerView {
+        modal: screen
+            .harness
+            .ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("model-picker")))
+            .expect("the picker is open"),
+        content: screen.harness.ctx.content_rect(),
+        search: screen.harness.get_by_label(SEARCH_LABEL).rect(),
+        last: screen.harness.get_by_label_contains("model-59").rect(),
+    }
+}
+
+impl PickerView {
+    /// A pixel of rounding is allowed.
+    fn inside_the_window(&self) -> bool {
+        self.content.expand(1.0).contains_rect(self.modal)
+    }
+
+    fn list_height(&self) -> f32 {
+        self.last.max.y - self.search.max.y
+    }
+}
+
+// Given: more models than fit, in the smallest window, a much taller one, and a window as short
+//        as the smallest one shown 180% larger
+// When: the composer's model picker is opened and its last model is brought into view
+// Then: the list takes more of the taller window; in every window the modal stays inside it,
+//       and in the short one the last model is whole inside it and a click on it chooses it
+#[test]
+fn the_model_list_is_taller_in_a_taller_window_and_stays_reachable_in_a_short_one() {
+    let mut small = screen_with_open_picker(egui::vec2(960.0, 600.0));
+    let small_view = picker_view(&mut small, false);
+    small.capture("model-picker-960x600");
+    let mut tall = screen_with_open_picker(egui::vec2(1440.0, 1300.0));
+    let tall_view = picker_view(&mut tall, false);
+    tall.capture("model-picker-1440x1300");
+    let mut short = screen_with_open_picker(egui::vec2(960.0, 333.0));
+    let short_view = picker_view(&mut short, false);
+    short.capture("model-picker-960x333");
+
+    for (view, name) in [
+        (&small_view, "small"),
+        (&tall_view, "tall"),
+        (&short_view, "short"),
+    ] {
         assert!(
-            search.min.y > 0.0,
-            "{size:?}: the modal starts in the window"
+            view.inside_the_window(),
+            "{name}: {:?} in {:?}",
+            view.modal,
+            view.content
         );
-        last.max.y - search.max.y
-    };
-    let small = list_height(egui::vec2(960.0, 600.0));
-    let tall = list_height(egui::vec2(1440.0, 1300.0));
+        assert!(
+            view.content.contains_rect(view.last),
+            "{name}: the last model {:?} is whole inside the window {:?}",
+            view.last,
+            view.content
+        );
+    }
     assert!(
-        small >= crate::panes::model_picker::PICKER_LIST_MIN_HEIGHT,
-        "{small}"
+        small_view.list_height() >= crate::panes::model_picker::PICKER_LIST_MIN_HEIGHT - 40.0,
+        "{}",
+        small_view.list_height()
     );
-    assert!(tall > small + 200.0, "small {small}, tall {tall}");
+    assert!(
+        tall_view.list_height() > small_view.list_height() + 200.0,
+        "small {}, tall {}",
+        small_view.list_height(),
+        tall_view.list_height()
+    );
+    assert!(short_view.list_height() < small_view.list_height());
+
+    // The click reaches the last model of the short window.
+    short.harness.get_by_label_contains("model-59").click();
+    short.harness.run_steps(4);
+    let sent = model_choices_sent(&mut short);
+    let [workbench_protocol::commands::ModelChoice::Explicit(chosen)] = sent.as_slice() else {
+        panic!("one model choice was expected: {sent:?}");
+    };
+    assert!(format!("{chosen:?}").contains("model-59"), "{chosen:?}");
+}
+
+// Given: a picker kept open while the window is made tall, short and tall again
+// When: the list is moved to its end each time
+// Then: the list is as tall as the window allows each time, and the modal stays inside it
+#[test]
+fn the_open_model_list_follows_the_window_as_it_is_resized() {
+    let mut screen = screen_with_open_picker(egui::vec2(1440.0, 1300.0));
+    let tall = picker_view(&mut screen, false);
+    screen.harness.set_size(egui::vec2(960.0, 333.0));
+    screen.harness.run_steps(8);
+    let short = picker_view(&mut screen, true);
+    screen.harness.set_size(egui::vec2(1440.0, 1300.0));
+    screen.harness.run_steps(8);
+    let tall_again = picker_view(&mut screen, true);
+    for view in [&tall, &short, &tall_again] {
+        assert!(
+            view.inside_the_window(),
+            "{:?} in {:?}",
+            view.modal,
+            view.content
+        );
+        assert!(view.content.contains_rect(view.last), "{:?}", view.last);
+    }
+    assert!(short.list_height() < tall.list_height() - 200.0);
+    assert!(tall_again.list_height() > short.list_height() + 200.0);
 }

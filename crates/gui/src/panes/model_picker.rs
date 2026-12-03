@@ -134,7 +134,7 @@ fn picker_modal(
     let mut chosen = None;
     let modal = egui::Modal::new(egui::Id::new("model-picker"))
         .backdrop_color(palette().OVERLAY)
-        .frame(surface_frame(palette().SURFACE_RAISED))
+        .frame(picker_frame())
         .show(ctx, |ui| {
             ui.set_width((ctx.viewport_rect().width() * 0.5).min(PICKER_MAX_WIDTH) - SP_4 * 2.0);
             ui.spacing_mut().item_spacing = egui::vec2(SP_2, SP_2);
@@ -198,6 +198,11 @@ fn models_step(
     state: &mut ModelPickerState,
     keys: Option<Keys>,
 ) -> Option<Option<ModelPreference>> {
+    // The window's height less the frame is all the modal may take; it is what the list's
+    // available height is measured against (a modal's own is its previous size).
+    ui.set_max_height(
+        (ui.ctx().content_rect().height() - picker_frame().total_margin().sum().y).max(0.0),
+    );
     ui.label(h3("Select model"));
     let search = ui.add(
         egui::TextEdit::singleline(&mut state.query)
@@ -222,34 +227,31 @@ fn models_step(
     if rows.is_empty() {
         ui.label(muted("No matching models"));
     }
-    // A modal's available height is its previous size (400 px at first), so the list's own
-    // height has to be given to its scope; `max_height` alone is cut down to that.
-    let list_height = picker_list_height(ui.ctx().viewport_rect().height());
-    ui.scope(|ui| {
-        ui.set_max_height(list_height);
-        egui::ScrollArea::vertical()
-            .max_height(list_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (index, row) in rows.iter().enumerate() {
-                    let (text, detail, current) = row_texts(row, context.preference);
-                    let response = picker_row(ui, index == state.selected, &text, &detail, current);
-                    if response.hovered()
-                        && response
-                            .ctx
-                            .input(|i| i.pointer.delta() != egui::Vec2::ZERO)
-                    {
-                        state.selected = index;
-                    }
-                    if moved && index == state.selected {
-                        response.scroll_to_me(None);
-                    }
-                    if response.clicked() {
-                        chosen = Some(index);
-                    }
+    // Wanted: a tall list when the window allows; what is left under the title and the
+    // search box when it does not, so that every model can be reached and clicked.
+    egui::ScrollArea::vertical()
+        .max_height(picker_list_height(ui.ctx().viewport_rect().height()))
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (index, row) in rows.iter().enumerate() {
+                let (text, detail, current) = row_texts(row, context.preference);
+                let response = picker_row(ui, index == state.selected, &text, &detail, current);
+                if response.hovered()
+                    && response
+                        .ctx
+                        .input(|i| i.pointer.delta() != egui::Vec2::ZERO)
+                {
+                    state.selected = index;
                 }
-            });
-    });
+                if moved && index == state.selected {
+                    response.scroll_to_me(None);
+                }
+                if response.clicked() {
+                    chosen = Some(index);
+                }
+            }
+        });
     if keys.enter && chosen.is_none() && !rows.is_empty() {
         chosen = Some(state.selected);
     }
@@ -640,12 +642,17 @@ const OPTION_LABEL_WIDTH: f32 = 120.0;
 const SLIDER_WIDTH: f32 = 160.0;
 /// Modal content width limit; the modal is narrower on small windows.
 const PICKER_MAX_WIDTH: f32 = 560.0;
-/// The model list's visible height before it scrolls grows with the window, between these.
+/// The height wanted for the model list before it scrolls grows with the window, between
+/// these; a window too short for it gets what is left of it.
 pub(crate) const PICKER_LIST_MIN_HEIGHT: f32 = 360.0;
 const PICKER_LIST_MAX_HEIGHT: f32 = 720.0;
 /// Share of the window's height the list may take; the title, the search box and the
 /// modal's padding use the rest.
 const PICKER_LIST_WINDOW_SHARE: f32 = 0.6;
+
+fn picker_frame() -> egui::Frame {
+    surface_frame(palette().SURFACE_RAISED)
+}
 
 fn picker_list_height(window_height: f32) -> f32 {
     (window_height * PICKER_LIST_WINDOW_SHARE).clamp(PICKER_LIST_MIN_HEIGHT, PICKER_LIST_MAX_HEIGHT)
