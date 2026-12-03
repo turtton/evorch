@@ -16,6 +16,7 @@ use crate::limits::{
     MAX_QUESTION_TITLE_BYTES, MAX_TEXT_BYTES, MAX_TITLE_BYTES, MIN_BODY_CHUNK_BYTES,
 };
 use crate::namespaces::artifacts::ArtifactPresentationView;
+use crate::namespaces::conversation::{ReminderDeliveryView, ThreadReminderSummary};
 use crate::validation::{ValidationError, check_bytes, check_count, check_text};
 use crate::wire::{
     ByteOffset, InstanceEpoch, MessageCount, QuestionOrder, Revision, Sequence, UnixMillis,
@@ -99,6 +100,8 @@ pub struct ThreadSummary {
     /// thread has no plan or its plan has no tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_progress: Option<ThreadPlanProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminders: Option<Box<ThreadReminderSummary>>,
     pub revision: Revision,
     pub updated_at: UnixMillis,
 }
@@ -410,6 +413,8 @@ pub enum MessageRole {
     /// A divider marking that the conversation's history was replaced by a summary: a
     /// manual compaction or an idle one. The row carries a [`CompactionView`] and no content.
     Compaction,
+    /// An accepted scheduled input. The row carries its body and verified delivery metadata.
+    Reminder,
 }
 
 /// What started a compaction a [`MessageRole::Compaction`] row marks.
@@ -531,11 +536,24 @@ pub struct CommittedMessage {
     /// Present exactly on `Compaction` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionView>,
+    /// Present exactly on `Reminder` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<Box<ReminderDeliveryView>>,
 }
 
 impl CommittedMessage {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.content.validate("content")?;
+        match (self.role, &self.reminder) {
+            (MessageRole::Reminder, Some(delivery)) if delivery.receiver_run == self.run => {}
+            (MessageRole::Reminder, _) | (_, Some(_)) => {
+                return Err(ValidationError::Inconsistent {
+                    field: "reminder",
+                    reason: "only a reminder row describes delivery to its receiving run",
+                });
+            }
+            (_, None) => {}
+        }
         match (self.role, &self.compaction) {
             (MessageRole::Compaction, Some(_)) => {
                 if self.tool.is_some() || self.presentation.is_some() || self.context_len.is_some()

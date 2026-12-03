@@ -70,12 +70,14 @@ pub(crate) fn collect(
     reader: Option<&storage::Database>,
     projects: &[(ProjectId, PathBuf)],
     names: &BTreeMap<String, String>,
+    reminder_archive: Option<&crate::areas::workspace::SidebarArchiveReader>,
 ) -> Result<Models, storage::StorageError> {
     let mut m = Models::default();
     let live = runtime.list_agents();
     // Each query finishes its own read. Do not wrap the full collection in a
     // transaction: an old WAL snapshot can block the writer's FULL checkpoint.
     let mut read = |db: &storage::Database| {
+        let archived = reminder_archive.and_then(|reader| reader.observe(db).ok());
         for (project, root) in projects {
             let mut cursor = None;
             loop {
@@ -86,6 +88,7 @@ pub(crate) fn collect(
                     .map(|row| row.thread_id.clone())
                     .collect();
                 let plan_counts = db.conversation_plan_leaf_counts(&page_ids)?;
+                let reminder_counts = db.reminder_counts(&page_ids)?;
                 for row in page.threads {
                     let Some(project_id) = row
                         .project_id
@@ -137,6 +140,13 @@ pub(crate) fn collect(
                                 total: counts.total,
                             }
                         }),
+                        reminders: reminder_counts.get(&row.thread_id)
+                            .filter(|c| c.active > 0 || c.history)
+                            .map(|counts| super::reminders::summary(counts,
+                                archived.as_ref().and_then(|states| states.get(&row.thread_id))
+                                    .is_some_and(crate::areas::workspace::SidebarThreadArchive::is_archived),
+                                false,
+                            )).map(Box::new),
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };

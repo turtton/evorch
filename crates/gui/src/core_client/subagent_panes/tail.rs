@@ -68,7 +68,7 @@ pub fn tail(cache: &Cache, thread: &ThreadId, run: &RunId) -> Tail {
                 break;
             }
             match message.role {
-                MessageRole::TurnBoundary | MessageRole::Compaction => {}
+                MessageRole::TurnBoundary | MessageRole::Compaction | MessageRole::Reminder => {}
                 MessageRole::Tool => newest_first.extend(card_line(message)),
                 MessageRole::Artifacts => {
                     if message.presentation.is_some() {

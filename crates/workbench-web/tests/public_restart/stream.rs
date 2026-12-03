@@ -63,6 +63,7 @@ fn thread_summary() -> ThreadSummary {
         branch_origin: None,
         lane: false,
         plan_progress: None,
+        reminders: None,
         revision: 1.into(),
         updated_at: 1.into(),
     }

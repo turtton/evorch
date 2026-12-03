@@ -314,6 +314,7 @@ async fn a_byte_budget_overflow_is_also_slow() {
                     branch_origin: None,
                     lane: false,
                     plan_progress: None,
+                    reminders: None,
                     revision: 1.into(),
                     updated_at: 1.into(),
                 },

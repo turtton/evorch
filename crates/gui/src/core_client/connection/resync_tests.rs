@@ -33,6 +33,7 @@ fn thread(id: &str, title: &str) -> ThreadSummary {
         branch_origin: None,
         lane: false,
         plan_progress: None,
+        reminders: None,
         revision: Revision(1),
         updated_at: UnixMillis(0),
     }

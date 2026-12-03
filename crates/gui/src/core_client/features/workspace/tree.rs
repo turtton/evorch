@@ -611,6 +611,7 @@ mod tests {
             branch_origin: None,
             lane: false,
             plan_progress: None,
+            reminders: None,
             revision: Revision(1),
             updated_at: UnixMillis(updated),
         }

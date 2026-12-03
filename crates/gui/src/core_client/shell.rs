@@ -56,6 +56,7 @@ pub enum CoreTab {
 
 /// What a frame asks the screen to do once the dock is drawn and the shared state is free.
 pub enum Effect {
+    Reminder(super::reminders::Intent),
     CoreLifecycle,
     Send(Box<Action>),
     ModelChoice(ThreadId, workbench_protocol::commands::ModelChoice),
@@ -677,6 +678,7 @@ impl TabViewer for Viewer<'_, '_> {
                             .map(|e| e.queue_view())
                             .unwrap_or_default(),
                         branch,
+                        reminders: workspace.map(|workspace| &workspace.reminders),
                     },
                     root.as_ref(),
                     self.effects,

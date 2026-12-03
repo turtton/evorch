@@ -51,6 +51,7 @@ pub enum Role {
     Artifacts,
     TurnBoundary,
     Compaction,
+    Reminder,
 }
 
 impl Role {
@@ -65,6 +66,7 @@ impl Role {
             Self::Artifacts => "artifacts",
             Self::TurnBoundary => "turn_boundary",
             Self::Compaction => "compaction",
+            Self::Reminder => "reminder",
         }
     }
 
@@ -79,6 +81,7 @@ impl Role {
             "artifacts" => Self::Artifacts,
             "turn_boundary" => Self::TurnBoundary,
             "compaction" => Self::Compaction,
+            "reminder" => Self::Reminder,
             _ => return None,
         })
     }

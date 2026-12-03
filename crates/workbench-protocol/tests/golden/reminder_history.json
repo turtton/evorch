@@ -1,0 +1,37 @@
+{
+  "delivery": {
+    "payload": {
+      "payload": {
+        "items": [
+          {
+            "content": {
+              "payload": {
+                "text": "Review the results"
+              },
+              "type": "inline"
+            },
+            "index": "17",
+            "reminder": {
+              "creator": {
+                "kind": "human"
+              },
+              "delay_reason": "turn_boundary",
+              "delivered_at": "1793799135200",
+              "due_at": "1793799134000",
+              "id": "reminder-1",
+              "late_ms": 1200,
+              "receiver_run": "run-1",
+              "wake": "running"
+            },
+            "role": "reminder",
+            "run": "run-1",
+            "thread": "thr-1"
+          }
+        ],
+        "snapshot_revision": "1"
+      },
+      "type": "committed_history"
+    },
+    "type": "conversation"
+  }
+}

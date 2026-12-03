@@ -110,6 +110,10 @@ wire_id!(
     GoalId
 );
 wire_id!(
+    /// A scheduled reminder on a thread.
+    ReminderId
+);
+wire_id!(
     /// A snapshot a subscription starts from.
     SnapshotId
 );

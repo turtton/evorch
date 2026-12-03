@@ -744,6 +744,15 @@ impl Features {
     /// Route a delivered event to the feature owning its namespace.
     pub fn event(&mut self, event: &UiEvent) {
         route_event(&mut self.features, event);
+        if matches!(
+            event,
+            UiEvent::Conversation(
+                workbench_protocol::conversation::ConversationEvent::ReminderChanged { .. }
+            )
+        ) && let Some(workspace) = self.workspace_mut()
+        {
+            workspace.event(event);
+        }
         // The workspace feature caches the model catalog (from the applied
         // settings) but only receives workspace events: tell it when they may
         // have changed. A project-settings reload leaves the user settings

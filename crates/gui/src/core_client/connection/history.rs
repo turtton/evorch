@@ -11,6 +11,39 @@ use workbench_protocol::{
 use super::{Shared, failure_reason, queue, update};
 use crate::core_client::cache::RunGeneration;
 
+/// The invalidation contains no body. Keep histories that are already displayed
+/// fresh without fetching transcripts for threads the window hasn't opened.
+pub(super) async fn refresh_for_reminder(
+    client: &WorkbenchClient,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    thread: ThreadId,
+) {
+    let (thread_open, runs) = {
+        let state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = &state.cache;
+        let runs = cache
+            .runs
+            .values()
+            .filter(|run| run.thread == thread)
+            .filter_map(|run| {
+                cache
+                    .run_generation(run.id.as_str())
+                    .map(|generation| (run.id.clone(), generation))
+            })
+            .collect::<Vec<_>>();
+        (cache.history.contains_key(thread.as_str()), runs)
+    };
+    if thread_open {
+        read(client, shared, ctx, thread.clone(), None, false).await;
+    }
+    for run in runs {
+        read(client, shared, ctx, thread.clone(), Some(run), false).await;
+    }
+}
+
 /// Reads the page on the connection's task and gives the answer to the history it was
 /// asked for. A run is asked for in one generation of its kept history
 /// ([`crate::core_client::cache::Cache::want_run`]): a read queued before that history was

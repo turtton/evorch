@@ -10,6 +10,7 @@ mod clean_stop;
 mod composing;
 mod disconnect_log;
 mod find;
+mod reminders;
 mod reread;
 pub mod restart;
 use crate::attachments::AttachmentFile;
@@ -1804,6 +1805,11 @@ fn apply_effect(
                 }
             }
             shell::Effect::Queue(intent) => conversation::start_queue(shared, intent),
+            shell::Effect::Reminder(intent) => {
+                if let Some(workspace) = shared.features.workspace_mut() {
+                    workspace.reminders.enqueue(intent);
+                }
+            }
             shell::Effect::Branch(request) => branches::start(actions, shared, request),
             // Taken out of the frame's effects where the selection is made.
             shell::Effect::Navigate(_) => {}

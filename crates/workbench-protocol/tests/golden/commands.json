@@ -50,6 +50,17 @@
     },
     "type": "conversation"
   },
+  "conversation/cancel_reminder": {
+    "payload": {
+      "payload": {
+        "id": "reminder-1",
+        "project": "proj-1",
+        "thread": "thr-1"
+      },
+      "type": "cancel_reminder"
+    },
+    "type": "conversation"
+  },
   "conversation/compact_chat": {
     "payload": {
       "payload": {
@@ -147,6 +158,19 @@
         "root": "/work/project"
       },
       "type": "resolve_project"
+    },
+    "type": "conversation"
+  },
+  "conversation/schedule_reminder": {
+    "payload": {
+      "payload": {
+        "body": "Review the results",
+        "client_operation_id": "operation-1",
+        "due_at": "1793799134000",
+        "project": "proj-1",
+        "thread": "thr-1"
+      },
+      "type": "schedule_reminder"
     },
     "type": "conversation"
   },

@@ -109,7 +109,9 @@ pub(super) fn event_runs(event: &Event) -> Vec<&str> {
         EventKind::Fault(event) => match event {
             FaultEvent::SubscriberLagged { .. } | FaultEvent::SkillDiagnostic { .. } => {}
         },
-        EventKind::PullRequest(_) | EventKind::ConversationPlan(_) => {}
+        EventKind::PullRequest(_)
+        | EventKind::ConversationPlan(_)
+        | EventKind::ReminderChanged { .. } => {}
     }
     runs
 }

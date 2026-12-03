@@ -10,7 +10,8 @@ use workbench_protocol::events::*;
 use workbench_protocol::handshake::*;
 use workbench_protocol::ids::*;
 use workbench_protocol::namespaces::conversation::{
-    ComposingPreview, PreparingTool, ReasoningPreview,
+    CancelReminder, ComposingPreview, ListReminders, PreparingTool, ReasoningPreview,
+    ReminderListStatus, ReminderPage, ScheduleReminder,
 };
 use workbench_protocol::namespaces::{
     ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationCommand,
@@ -170,6 +171,13 @@ pub fn commands() -> Vec<Command> {
             run: run(),
             submission_id: SubmissionId::new("sub-a").unwrap(),
         })),
+        Command::Conversation(ConversationCommand::ScheduleReminder(ScheduleReminder {
+            project: project(), thread: thread(), client_operation_id: "operation-1".into(),
+            due_at: UnixMillis(1_793_799_134_000), body: "Review the results".into(),
+        })),
+        Command::Conversation(ConversationCommand::CancelReminder(CancelReminder {
+            project: project(), thread: thread(), id: ReminderId::new("reminder-1").unwrap(),
+        })),
         Command::Execution(ExecutionCommand::SubmitGoal(SubmitGoal {
             project: project(),
             thread: thread(),
@@ -323,6 +331,12 @@ pub fn queries() -> Vec<Query> {
                 page: page_req(),
             },
         )),
+        Query::Conversation(ConversationQuery::ListReminders(ListReminders {
+            project: project(),
+            thread: thread(),
+            status: ReminderListStatus::Active,
+            page: page_req(),
+        })),
         Query::Projection(ProjectionQuery::ReadBody(ReadBody {
             body_id: BodyId::new("body-1").unwrap(),
             offset: ByteOffset(65_536),
@@ -379,6 +393,7 @@ pub fn thread_summary() -> ThreadSummary {
         branch_origin: None,
         lane: false,
         plan_progress: None,
+        reminders: None,
         revision: Revision(12),
         updated_at: UnixMillis(1_793_799_134_000),
     }
@@ -493,6 +508,7 @@ pub fn message(content: MessageContent) -> CommittedMessage {
         tool: None,
         context_len: None,
         compaction: None,
+        reminder: None,
         presentation: None,
     }
 }
@@ -602,6 +618,11 @@ pub fn ui_events() -> Vec<UiEvent> {
             duration_ms: Some(1240),
         }),
         UiEvent::Conversation(ConversationEvent::InputReceiptChanged { receipt: receipt() }),
+        UiEvent::Conversation(ConversationEvent::ReminderChanged {
+            thread: thread(),
+            id: ReminderId::new("reminder-1").unwrap(),
+            revision: Revision(2),
+        }),
         UiEvent::Questions(QuestionsEvent::QuestionChanged {
             question: question(QuestionTarget::Lead {
                 lead_thread: ThreadId::new("thr-lead").unwrap(),
@@ -700,6 +721,10 @@ pub fn query_replies() -> Vec<QueryReply> {
         )]))),
         QueryReply::Approvals(ApprovalsReply::Approvals(page(vec![approval()]))),
         QueryReply::Conversation(ConversationReply::InputReceipts(page(vec![receipt()]))),
+        QueryReply::Conversation(ConversationReply::Reminders(ReminderPage {
+            summary: Default::default(),
+            reminders: page(vec![]),
+        })),
         QueryReply::Projection(ProjectionReply::CommandReceipt(CommandReceipt {
             request_id: request(3),
             state: CommandReceiptState::Applied {

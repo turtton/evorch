@@ -509,6 +509,8 @@ impl CommandHost {
     pub fn with_areas(mut self, areas: crate::areas::Areas) -> Self {
         *self.status.renderer.lock().unwrap() = areas.browser.service_handle();
         self.areas = areas;
+        self.projection
+            .set_reminder_archive(self.sidebar_archive_reader());
         if let Err(error) = self.sync_projects() {
             tracing::warn!(?error.code, "the saved projects were not read into the project directory");
         }

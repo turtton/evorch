@@ -180,6 +180,7 @@ mod row_tests {
             branch_origin: None,
             lane: false,
             plan_progress: plan.map(|(completed, total)| ThreadPlanProgress { completed, total }),
+            reminders: None,
             revision: Revision(1),
             updated_at: UnixMillis(1),
         }

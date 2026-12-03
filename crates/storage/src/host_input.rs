@@ -72,7 +72,7 @@ pub struct HostInputReceiptHeader {
     pub status: HostInputStatus,
 }
 
-/// A committed human submission without eagerly selecting a large text body.
+/// A committed human submission or confirmed reminder delivery.
 /// Texts larger than 16 KiB are read by ID through the ordinary receipt API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveredHostInput {
@@ -83,6 +83,7 @@ pub struct DeliveredHostInput {
     pub accepted_at_ns: i64,
     /// Earliest accepted human receipt in this run, including non-delivered states.
     pub first_in_run: bool,
+    pub reminder: Option<crate::reminders::Reminder>,
 }
 
 /// A [`DeliveredHostInput`] without its text, for every run at once.
@@ -93,6 +94,7 @@ pub struct DeliveredHostInputHeader {
     pub accepted_at_ns: i64,
     pub text_bytes: u64,
     pub first_in_run: bool,
+    pub is_reminder: bool,
 }
 
 /// What the runtime recorded for a submission: the host's own words and the

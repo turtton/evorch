@@ -376,6 +376,7 @@ struct BodyCursor {
 #[derive(Default)]
 struct ModelRefresh {
     reader: Option<storage::Database>,
+    reminder_archive: Option<crate::areas::workspace::SidebarArchiveReader>,
 }
 /// Transport-independent host read service. All adapters may share this instance.
 pub struct Projection {
@@ -427,6 +428,25 @@ impl RefreshWakeups {
                 Ok(event) => {
                     // Raw fragments never wake a model refresh or enter replay.
                     projection.observe_composing(&event);
+                    if let EventKind::ReminderChanged {
+                        thread_id,
+                        reminder_id,
+                        revision,
+                    } = &event.kind
+                        && let (Ok(thread), Ok(id)) = (
+                            ThreadId::new(thread_id),
+                            workbench_protocol::ids::ReminderId::new(reminder_id),
+                        )
+                    {
+                        projection.state.lock().unwrap().publish(
+                            UiEvent::Conversation(ConversationEvent::ReminderChanged {
+                                thread,
+                                id,
+                                revision: Revision(*revision),
+                            }),
+                            projection.limits,
+                        );
+                    }
                     wakeups.dirty |= !matches!(
                         event.kind,
                         EventKind::Tool(event_bus::ToolEvent::ShellJobOutput { .. })
@@ -768,6 +788,12 @@ impl Projection {
     pub(crate) fn refresh_models(&self) -> Result<(), WorkbenchError> {
         self.refresh_models_observed(&[])
     }
+    pub(crate) fn set_reminder_archive(
+        &self,
+        reader: Option<crate::areas::workspace::SidebarArchiveReader>,
+    ) {
+        self.model_refresh.lock().unwrap().reminder_archive = reader;
+    }
     pub(crate) fn approval_changed(
         &self,
         id: &sandbox::approval::ApprovalId,
@@ -830,6 +856,11 @@ impl Projection {
         let mut state = self.state.lock().unwrap();
         if result.as_ref().is_ok_and(|rewritten| !*rewritten) {
             for message in messages {
+                // ReminderChanged already asks the client to reread this committed row.
+                // Do not duplicate the reservation text into the event stream.
+                if message.role == MessageRole::Reminder {
+                    continue;
+                }
                 if state.models.threads.contains_key(message.thread.as_str()) {
                     // The same lock publishes the row and drops its part of the preview, so a
                     // later flush cannot send what the row has just taken over.
@@ -873,8 +904,14 @@ impl Projection {
                 .transpose()
                 .map_err(queries::storage_error)?;
         }
-        let mut next = queries::collect(&self.runtime, refresh.reader.as_ref(), &projects, &names)
-            .map_err(queries::storage_error)?;
+        let mut next = queries::collect(
+            &self.runtime,
+            refresh.reader.as_ref(),
+            &projects,
+            &names,
+            refresh.reminder_archive.as_ref(),
+        )
+        .map_err(queries::storage_error)?;
         #[cfg(test)]
         {
             let hook = self.state.lock().unwrap().refresh_hook.take();
@@ -1155,12 +1192,12 @@ impl Projection {
         q: &ConversationQuery,
     ) -> Result<ConversationReply, WorkbenchError> {
         match q {
-            ConversationQuery::GetSetupReview(_) | ConversationQuery::GetSetupAvailability {} => {
-                Err(queries::error(
-                    ErrorCode::UnsupportedCapability,
-                    "setup queries require command host",
-                ))
-            }
+            ConversationQuery::GetSetupReview(_)
+            | ConversationQuery::GetSetupAvailability {}
+            | ConversationQuery::ListReminders(_) => Err(queries::error(
+                ErrorCode::UnsupportedCapability,
+                "this query requires command host",
+            )),
             ConversationQuery::ReadCommittedHistory(q) => Ok(ConversationReply::CommittedHistory(
                 self.bodies.history(&self.runtime, &self.pager, q)?,
             )),
@@ -1789,6 +1826,7 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
             Some(&message.thread)
         }
         UiEvent::Conversation(ConversationEvent::ComposingChanged { thread, .. }) => Some(thread),
+        UiEvent::Conversation(ConversationEvent::ReminderChanged { thread, .. }) => Some(thread),
         UiEvent::Conversation(ConversationEvent::SetupReviewReady { review }) => {
             Some(&review.thread)
         }

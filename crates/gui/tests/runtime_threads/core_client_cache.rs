@@ -26,6 +26,7 @@ fn thread(title: &str, revision: u64) -> ThreadSummary {
         branch_origin: None,
         lane: false,
         plan_progress: None,
+        reminders: None,
         revision: Revision(revision),
         updated_at: UnixMillis(0),
     }
@@ -268,6 +269,7 @@ fn older_history_prepends_but_refresh_replaces_without_reordering_old_pages() {
         context_len: None,
         presentation: None,
         compaction: None,
+        reminder: None,
     };
     let page = |items| Page {
         items,
