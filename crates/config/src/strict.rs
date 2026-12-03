@@ -128,6 +128,7 @@ const SELF_IMPROVEMENT_KEYS: &[&str] = &[
     "duplicate_cooldown_secs",
     "collect_diagnostics",
     "collect_lessons",
+    "auto_on_boundaries",
 ];
 const AGENTS_KEYS: &[&str] = &["orchestrator", "explorer", "worker", "reviewer", "roles"];
 const ADDITIONAL_ROLE_KEYS: &[&str] = &[

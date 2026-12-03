@@ -4,6 +4,7 @@ use event_bus::event::diagnostic_codes;
 use tokio::sync::watch;
 
 use crate::agent_loop::RunTask;
+use crate::learning::FrozenLearning;
 use crate::learning_jobs::{AdmitRequest, AdoptedJob, LearningAdmission};
 use crate::learning_suspend::LearningExecution;
 use crate::memory_queue::{LearningQueue, LearningSettings, QueuedTask};
@@ -28,6 +29,9 @@ pub(crate) struct PendingLearning {
     admitted: bool,
     /// A job a core took over from a dead origin: its source run is not ours to validate.
     rescanned: bool,
+    /// The source is a conversation that stays open (a boundary pass): the job was admitted
+    /// with its evidence, so it neither needs nor waits for the source run.
+    detached: bool,
     result: watch::Sender<Option<Result<(), String>>>,
 }
 
@@ -114,6 +118,7 @@ impl AgentRuntime {
             snapshot: None,
             admitted: false,
             rescanned: false,
+            detached: false,
             result,
         })
     }
@@ -149,7 +154,8 @@ impl AgentRuntime {
         {
             settings.project = slug;
         }
-        let snapshot = self.freeze_goal_learning(goal)?;
+        let FrozenLearning { snapshot, progress } =
+            self.freeze_goal_learning_with_progress(goal)?;
         if !snapshot.has_evidence() {
             return Ok(());
         }
@@ -165,11 +171,13 @@ impl AgentRuntime {
                 task_id: task_id.clone(),
                 roots,
                 goal: true,
+                boundary: false,
                 daily_limit: policy.map_or(20, |policy| policy.daily_limit),
                 project: settings.project.clone(),
                 source_run_id: goal.root_run_id.clone(),
                 prompt: prompt.clone(),
                 evidence_json: snapshot.to_json()?,
+                progress,
             })
             .map_err(|error| error.to_string())?;
         if admission != LearningAdmission::Admitted {
@@ -193,6 +201,7 @@ impl AgentRuntime {
             snapshot: Some(snapshot),
             admitted: true,
             rescanned: false,
+            detached: false,
             result,
         };
         self.spawn_learning_pending(pending, task.run_id);
@@ -221,6 +230,33 @@ impl AgentRuntime {
             self.shared.learning_executions.release(&entry);
         }
         started
+    }
+
+    /// Runs the pipeline of a boundary job already admitted with its frozen evidence.
+    /// The job is tracked by its own execution entry only: a live conversation has no end
+    /// for `wait_learning` or `drain_learning` to wait on.
+    pub(crate) fn start_boundary_job(
+        &self,
+        settings: LearningSettings,
+        prompt: String,
+        task_id: String,
+        snapshot: std::sync::Arc<crate::learning::SourceSnapshot>,
+        source: RunId,
+    ) -> bool {
+        let (result, _receiver) = watch::channel(None);
+        self.spawn_learning_pending(
+            PendingLearning {
+                settings,
+                prompt,
+                task_id,
+                snapshot: Some(snapshot),
+                admitted: true,
+                rescanned: false,
+                detached: true,
+                result,
+            },
+            source,
+        )
     }
 
     pub async fn wait_learning(&self, run: RunId) -> Result<Result<(), String>, RuntimeError> {
@@ -304,6 +340,7 @@ impl AgentRuntime {
             snapshot: Some(std::sync::Arc::new(snapshot)),
             admitted: true,
             rescanned: true,
+            detached: false,
             result,
         };
         if !self.spawn_learning_pending(pending, source) {
@@ -434,7 +471,7 @@ impl PendingLearning {
         // LearningQueue gates only new extractor/reviewer provider starts.
         // A restored/fenced host must not become another learner of this source.
         // A job taken over from a dead origin has no run of ours to validate.
-        if !self.rescanned && !runtime.owns_background_run(run) {
+        if !self.rescanned && !self.detached && !runtime.owns_background_run(run) {
             return Ok(LearningExecutionOutcome::Skipped);
         }
         let queue = runtime
@@ -479,7 +516,13 @@ impl PendingLearning {
                 policy.map_or(20, |p| p.daily_limit),
             );
             let admitted = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let frozen = runner.freeze_run_learning(run)?;
+                let Some(FrozenLearning {
+                    snapshot: frozen,
+                    progress,
+                }) = runner.freeze_done_learning(run)?
+                else {
+                    return Ok(None);
+                };
                 if !frozen.has_evidence() {
                     return Ok(None);
                 }
@@ -488,11 +531,13 @@ impl PendingLearning {
                         task_id,
                         roots: vec![run.to_string()],
                         goal: false,
+                        boundary: false,
                         daily_limit,
                         project,
                         source_run_id: run.to_string(),
                         prompt,
                         evidence_json: frozen.to_json()?,
+                        progress,
                     })
                     .map_err(|_| {
                         entry.intake_unconfirmed();

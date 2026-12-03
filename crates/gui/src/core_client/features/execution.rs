@@ -53,8 +53,8 @@ use workbench_protocol::{
         ConversationCommand, ConversationQuery, ExecutionCommand, ExecutionEvent, ExecutionQuery,
         ExecutionReply,
         execution::{
-            CancelBtw, GetBtw, GoalView, RunDetail, RunDetailsQuery, RunRef, RunScope,
-            ThreadExecution,
+            CancelBtw, GetBtw, GoalView, LearningStage, LearningStageView, RunDetail,
+            RunDetailsQuery, RunRef, RunScope, ThreadExecution,
         },
     },
     queries::{PageRequest, Query, QueryReply},
@@ -218,6 +218,14 @@ impl ExecutionFeature {
                     .filter(|summary| &summary.thread == thread),
             },
         })
+    }
+
+    /// The learning jobs the core named for `thread`; another thread's are never shown.
+    pub fn learning_stages(&self, thread: &ThreadId) -> &[LearningStageView] {
+        self.execution
+            .as_ref()
+            .filter(|execution| &execution.thread == thread)
+            .map_or(&[], |execution| execution.learning.as_slice())
     }
 
     /// The composer sent a side question as `operation`.
@@ -663,6 +671,12 @@ impl ExecutionFeature {
     ) {
         if !self.path.is_empty() {
             self.draw_path(ui);
+        }
+        if self.path.is_empty() {
+            let learning = self.learning_stages(thread);
+            if !learning.is_empty() {
+                draw_learning(ui, learning);
+            }
         }
         let read_once = self.loaded_pages > 0;
         if self.runs.is_empty() && (read_once || (!self.runs_stale && self.runs_read.is_none())) {
@@ -1235,3 +1249,25 @@ fn command_failure(label: &str, error: &FeatureError) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// What a learning job shows for its stage.
+pub fn learning_stage_label(stage: LearningStage) -> &'static str {
+    match stage {
+        LearningStage::Waiting => "waiting",
+        LearningStage::Extracting => "extracting",
+        LearningStage::Reviewing => "reviewing",
+        LearningStage::Done => "done",
+        LearningStage::Failed => "failed or interrupted",
+    }
+}
+
+/// One line per learning job above the subagents. A stage only: there is nothing to open or stop.
+fn draw_learning(ui: &mut egui::Ui, learning: &[LearningStageView]) {
+    for job in learning {
+        ui.label(muted(format!(
+            "Learning from {}: {}",
+            job.source_run.as_str(),
+            learning_stage_label(job.stage)
+        )));
+    }
+}

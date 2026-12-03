@@ -248,6 +248,7 @@
       "description": "自己改善ドラフト設定 (既定で無効。Phase A は候補とローカル下書きのみ)。",
       "$ref": "#/$defs/SelfImprovementConfig",
       "default": {
+        "auto_on_boundaries": false,
         "collect_diagnostics": true,
         "collect_lessons": true,
         "daily_limit": 20,
@@ -2272,6 +2273,11 @@
       "description": "自己改善ドラフト生成の設定 (Phase A: 候補と下書きのみ。既定で無効)。\n\n`enabled = false` の場合は候補収集・ドラフト生成を含め完全に停止する。\nPhase A はローカルの下書きのみを生成し、GitHub issue の自動作成・公開は行わない。",
       "type": "object",
       "properties": {
+        "auto_on_boundaries": {
+          "description": "`[self_improvement]` の `enabled = true`、`collect_lessons = true`、`auto_on_boundaries = true` を設定して\n**core を再起動**すると、学習用 route がある場合に lane close・10 分継続した idle で learning が起動する\n（既定無効、issue 自動送信なし）。日次の learning 枠は Goal／Done と共有する。",
+          "type": "boolean",
+          "default": false
+        },
         "collect_diagnostics": {
           "description": "Diagnostic イベントからの候補収集。既定 true (enabled=false なら何もしない)。",
           "type": "boolean",

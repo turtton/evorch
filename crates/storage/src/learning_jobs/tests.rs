@@ -24,12 +24,14 @@ fn job(task: &str, root: &str, goal: bool, owner: &LearningOrigin) -> NewLearnin
         task_id: task.into(),
         roots: vec![root.into()],
         goal,
+        boundary: false,
         daily_limit: 10,
         origin: owner.clone(),
         project: "project".into(),
         source_run_id: root.into(),
         prompt: format!("prompt for {task}"),
         evidence_json: format!("{{\"task\":\"{task}\"}}"),
+        progress: Vec::new(),
     }
 }
 
@@ -466,4 +468,126 @@ fn abandon_learning_job(
         },
         at,
     )
+}
+
+fn boundary_job(task: &str, root: &str, owner: &LearningOrigin) -> NewLearningJob {
+    let mut job = job(task, root, false, owner);
+    job.boundary = true;
+    job
+}
+
+#[test]
+fn a_boundary_claims_no_root_but_spends_the_shared_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, _config) = open(&dir, "boundary-claims.db");
+    let writer = storage.handle();
+    let owner = origin(LearningOriginKind::Core, "a");
+    // Given: boundary passes over two roots, a goal and a done after them (the goal and
+    // the done exclude each other on one root, as before, so they use different ones)
+    for (task, expected) in [
+        ("b1", LearningAdmission::Admitted),
+        ("b2", LearningAdmission::Admitted),
+        ("b1", LearningAdmission::Duplicate),
+    ] {
+        let mut pass = boundary_job(task, "run-1", &owner);
+        pass.daily_limit = 6;
+        assert_eq!(writer.admit_learning_job(pass, day(5)).unwrap(), expected);
+    }
+    let mut other_root = boundary_job("b4", "run-3", &owner);
+    other_root.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(other_root, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    // Then: neither is blocked by the boundary claims of their root
+    let mut goal = job("g1", "run-1", true, &owner);
+    goal.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(goal, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    let mut done = job("d1", "run-3", false, &owner);
+    done.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(done, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    // And: the quota is shared, so a boundary can use the last slot of the day
+    let mut last = boundary_job("b3", "run-2", &owner);
+    last.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(last, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    let mut late_goal = job("g2", "run-9", true, &owner);
+    late_goal.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(late_goal, day(5)).unwrap(),
+        LearningAdmission::QuotaExhausted
+    );
+}
+
+#[test]
+fn admission_stores_progress_with_the_job_and_a_stale_cas_stores_nothing() {
+    use crate::learning_progress::{ProgressRun, ProgressWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, config) = open(&dir, "admit-progress.db");
+    let writer = storage.handle();
+    let owner = origin(LearningOriginKind::Core, "a");
+    let progress = |expected| ProgressWrite {
+        root: "run-1".into(),
+        expected_revision: expected,
+        runs: vec![ProgressRun {
+            run_id: "run-1".into(),
+            snapshot_revision: 1,
+            hashes: vec![[7; 32]],
+            accepted: vec![true],
+        }],
+    };
+    let mut first = boundary_job("b1", "run-1", &owner);
+    first.progress = vec![progress(Some(None))];
+    assert_eq!(
+        writer.admit_learning_job(first, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    let db = Database::open(&config).unwrap();
+    assert!(db.learning_progress_exists("run-1").unwrap());
+
+    // A writer that read no progress cannot admit over the first one's.
+    let mut stale = boundary_job("b2", "run-1", &owner);
+    stale.progress = vec![progress(Some(None))];
+    assert_eq!(
+        writer.admit_learning_job(stale, day(5)).unwrap(),
+        LearningAdmission::ProgressConflict
+    );
+    assert!(db.learning_job("b2").unwrap().is_none());
+    let claimed: u32 = db
+        .conn
+        .query_row(
+            "SELECT count(*) FROM learning_claims WHERE utc_day=5",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        claimed, 1,
+        "a refused admission leaves no claim or quota use"
+    );
+
+    // A baseline records progress for another root without a job, claim or quota.
+    let mut baseline = progress(Some(None));
+    baseline.root = "run-2".into();
+    baseline.runs[0].run_id = "run-2".into();
+    assert!(
+        writer
+            .record_learning_baseline(vec![baseline.clone()])
+            .unwrap()
+    );
+    assert!(!writer.record_learning_baseline(vec![baseline]).unwrap());
+    assert!(db.learning_progress_exists("run-2").unwrap());
+    let claimed: u32 = db
+        .conn
+        .query_row("SELECT count(*) FROM learning_claims", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(claimed, 1);
 }

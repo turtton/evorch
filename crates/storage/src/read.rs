@@ -1,6 +1,6 @@
 //! `Database` の read-only facade を定義します。
 
-mod learning;
+pub(crate) mod learning;
 pub use learning::{LearningWindow, LearningWindowRun};
 
 use event_bus::{AgentMessage, AgentMessageEvent, DeliveryDisposition, EventKind, UsageBucket};

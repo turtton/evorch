@@ -58,6 +58,10 @@ pub(crate) fn save_self_improvement_in_scope(
         "collect_lessons",
         toml_edit::value(self_improvement.collect_lessons),
     );
+    section.insert(
+        "auto_on_boundaries",
+        toml_edit::value(self_improvement.auto_on_boundaries),
+    );
     doc.insert("self_improvement", toml_edit::Item::Table(section));
     crate::save::write_document_in_scope(path, &doc, scope)
 }

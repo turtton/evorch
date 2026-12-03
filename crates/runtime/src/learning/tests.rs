@@ -145,7 +145,11 @@ async fn goal_lineage_snapshot_is_frozen_before_first_inspection() {
              WHERE run_id = 'run-4' AND ordinal = 1;",
         )
         .unwrap();
-    let snapshot = fixture.runtime.freeze_goal_learning(&goal).unwrap();
+    let snapshot = fixture
+        .runtime
+        .freeze_goal_learning_with_progress(&goal)
+        .unwrap()
+        .snapshot;
     let frozen = snapshot.to_json().unwrap();
     // Later context replacement must not shift either contents or evidence refs,
     // even when no extraction tool has been called yet.

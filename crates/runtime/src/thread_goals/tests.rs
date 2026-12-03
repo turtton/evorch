@@ -1387,4 +1387,5 @@ async fn completing_a_procedure_does_not_complete_a_goal_with_paused_checks() {
     assert_eq!(runtime.wait(root).await.unwrap(), AgentRunPhase::Stopped);
 }
 
+mod boundary_learning;
 mod learning;

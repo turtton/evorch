@@ -83,6 +83,7 @@ pub mod lane_management;
 pub mod lanes;
 mod learning;
 pub mod learning_jobs;
+pub mod learning_progress;
 pub mod maintenance;
 pub mod management;
 pub mod memory;

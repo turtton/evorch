@@ -45,6 +45,8 @@ pub struct ImprovementPolicy {
     pub max_candidates: u32,
     pub collect_diagnostics: bool,
     pub collect_lessons: bool,
+    /// Learn from a lane close and from a long idle (see `learning_boundary`). Off by default.
+    pub auto_on_boundaries: bool,
 }
 
 impl Default for ImprovementPolicy {
@@ -57,6 +59,7 @@ impl Default for ImprovementPolicy {
             max_candidates: 200,
             collect_diagnostics: true,
             collect_lessons: true,
+            auto_on_boundaries: false,
         }
     }
 }
@@ -77,6 +80,7 @@ impl ImprovementPolicy {
             max_candidates: cfg.max_candidates,
             collect_diagnostics: cfg.collect_diagnostics,
             collect_lessons: cfg.collect_lessons,
+            auto_on_boundaries: cfg.auto_on_boundaries,
         }
     }
 

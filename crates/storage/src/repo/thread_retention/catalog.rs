@@ -403,6 +403,21 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ("learning_claims", Keep, "learning is kept"),
     ("learning_claim_roots", Keep, "learning is kept"),
     (
+        "learning_progress",
+        Keep,
+        "message hashes and positions only, no content; learning is kept",
+    ),
+    (
+        "learning_progress_runs",
+        Keep,
+        "message hashes and positions only, no content; learning is kept",
+    ),
+    (
+        "learning_progress_messages",
+        Keep,
+        "message hashes and positions only, no content; learning is kept",
+    ),
+    (
         "learning_jobs",
         Keep,
         "bounded job diagnostics outlive evidence",

@@ -499,3 +499,92 @@ async fn a_lane_that_reports_again_after_its_close_forms_a_new_observed_episode(
     assert_eq!(suppressed.len(), 1, "{candidates:?}");
     assert_eq!(suppressed[0].occurrences, 2, "{:?}", suppressed[0]);
 }
+
+/// A close that is recorded asks for learning from the lane's own conversation, whoever
+/// closed it; a close that already stood does not ask again. The request is answered on
+/// its own (here: skipped, because boundary learning is not enabled).
+#[tokio::test]
+async fn a_recorded_close_asks_for_learning_from_the_lanes_own_root_once() {
+    use runtime::learning_boundary::{BoundaryOutcome, BoundarySkip, BoundaryTrigger};
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("close-learning.db"),
+        ..Default::default()
+    };
+    let mut f = stored_runtime(&config, None);
+    let mut results = f.runtime.subscribe_boundary_results();
+    let lead = f
+        .runtime
+        .delegate_chat(
+            "progress-lead",
+            Role::Orchestrator,
+            "coordinate".into(),
+            lead_config(None),
+        )
+        .unwrap();
+    waiting(&mut f.events, lead).await;
+    let mut roots = Vec::new();
+    let mut lanes = Vec::new();
+    for name in ["by-lead", "by-person"] {
+        let opened = command(&mut f, lead, &format!("open:{name}")).await;
+        assert_eq!(opened["created"], true, "{opened}");
+        roots.push(
+            opened["root_run_id"]
+                .as_str()
+                .unwrap()
+                .parse::<RunId>()
+                .unwrap(),
+        );
+        lanes.push(opened["lane_id"].as_str().unwrap().to_owned());
+    }
+
+    f.store
+        .handle()
+        .append_lane_report(&lanes[0], 1, report(), 2)
+        .unwrap();
+    lead_closes(&mut f, lead, &lanes[0]).await;
+    let first = results.recv().await.unwrap();
+    assert_eq!(
+        first.root, roots[0],
+        "the lane's root, not the closing lead"
+    );
+    assert_eq!(
+        first.outcome,
+        BoundaryOutcome::Skipped(BoundarySkip::Disabled)
+    );
+    assert!(matches!(first.trigger, BoundaryTrigger::Close { .. }));
+
+    human_closes(&f, &lanes[1], true);
+    let second = results.recv().await.unwrap();
+    assert_eq!(second.root, roots[1]);
+    assert!(matches!(second.trigger, BoundaryTrigger::Close { .. }));
+
+    // The close of the first lane already stands: asking again records nothing new.
+    let now = f
+        .store
+        .handle()
+        .lane_close_context(lanes[0].clone())
+        .unwrap();
+    let again = f.runtime.close_lane_from_host(
+        runtime::lane_management::LaneHumanContext,
+        runtime::lane_close::HumanLaneCloseRequest {
+            lane_id: lanes[0].clone(),
+            ready_seq: None,
+            expected_management_revision: now.management_revision,
+            expected_request_revision: now.request_revision,
+            discard: true,
+            note: "again".into(),
+            surface: "web".into(),
+            client_id: None,
+        },
+    );
+    assert!(
+        matches!(&again, Ok(result) if format!("{:?}", result.outcome) == "AlreadyClosed"),
+        "{again:?}"
+    );
+    assert!(matches!(
+        results.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    finish(&f, roots, lead).await;
+}

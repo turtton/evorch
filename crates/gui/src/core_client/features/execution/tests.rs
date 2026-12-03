@@ -2559,3 +2559,65 @@ fn a_root_that_resumes_waits_for_its_outstanding_model_read() {
     assert_eq!(reads.len(), 1);
     assert_eq!(reads[0].1, "root");
 }
+
+fn thread_execution_learning(stage: &str) -> FeatureReply {
+    query_reply(json!({"type": "execution",
+        "payload": {"type": "thread_execution", "payload": {
+            "thread": "t1", "root_run": "root",
+            "learning": [{"source_run": "root", "stage": stage}]}}}))
+}
+
+fn learning_of(screen: &Harness<'_, Screen>, thread: &str) -> Vec<(String, LearningStage)> {
+    let thread = ThreadId::new(thread).unwrap();
+    screen
+        .state()
+        .feature
+        .as_execution()
+        .expect("the execution feature")
+        .learning_stages(&thread)
+        .iter()
+        .map(|job| (job.source_run.as_str().to_owned(), job.stage))
+        .collect()
+}
+
+#[test]
+fn a_learning_stage_follows_the_core_across_changes_and_belongs_to_its_thread() {
+    // Given: the thread's execution read names an extracting job
+    let mut screen = rooted();
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        execution_tag(&first),
+        thread_execution_learning("extracting"),
+    );
+    assert_eq!(
+        learning_of(&screen, "t1"),
+        [("root".to_owned(), LearningStage::Extracting)]
+    );
+    assert!(learning_of(&screen, "t2").is_empty());
+
+    // When: the core announces a change and the re-read names the next stage
+    screen.state_mut().feature.event(&UiEvent::Execution(
+        ExecutionEvent::ThreadExecutionChanged {
+            thread: ThreadId::new("t1").unwrap(),
+            goal: None,
+        },
+    ));
+    let again = execution_tag(&asked(&mut screen));
+    answer(&mut screen, again, thread_execution_learning("reviewing"));
+    assert_eq!(
+        learning_of(&screen, "t1"),
+        [("root".to_owned(), LearningStage::Reviewing)]
+    );
+
+    // And: a read without jobs clears the line
+    screen.state_mut().feature.event(&UiEvent::Execution(
+        ExecutionEvent::ThreadExecutionChanged {
+            thread: ThreadId::new("t1").unwrap(),
+            goal: None,
+        },
+    ));
+    let last = execution_tag(&asked(&mut screen));
+    answer(&mut screen, last, thread_execution_of("root", None));
+    assert!(learning_of(&screen, "t1").is_empty());
+}

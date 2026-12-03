@@ -326,7 +326,7 @@ impl LoopState {
 
     /// Whether anything that needs this run's attention is already waiting. When it is
     /// unclear, the answer is yes: an idle summary never starts on a doubtful state.
-    fn idle_attention_pending(
+    pub(super) fn idle_attention_pending(
         &self,
         quiesce: &watch::Receiver<u64>,
         deliveries: &watch::Receiver<u64>,

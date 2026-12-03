@@ -1,5 +1,6 @@
 use super::LoopState;
 use super::idle_compaction::{IdleEvent, IdleWait};
+use super::idle_learning::{LearningIdle, LearningIdleEvent};
 use crate::runtime::user_inbox::UserInput;
 use tokio::sync::watch;
 
@@ -13,6 +14,7 @@ pub(super) enum InputWake {
     Inbox(Option<UserInput>),
     Mailbox(Changed),
     Idle(IdleEvent),
+    Learning(LearningIdleEvent),
 }
 
 impl LoopState {
@@ -23,7 +25,7 @@ impl LoopState {
         deliveries: &mut watch::Receiver<u64>,
         answers: &mut watch::Receiver<u64>,
     ) -> InputWake {
-        self.next_input_wake_with_idle(quiesce, deliveries, answers, &mut None)
+        self.next_input_wake_with_idle(quiesce, deliveries, answers, &mut None, &mut None)
             .await
     }
 
@@ -33,6 +35,7 @@ impl LoopState {
         deliveries: &mut watch::Receiver<u64>,
         answers: &mut watch::Receiver<u64>,
         idle: &mut Option<IdleWait>,
+        learning: &mut Option<LearningIdle>,
     ) -> InputWake {
         // A wake that did not resume execution has finished handling its input.
         // Resuming and terminal paths instead release after publication or drop.
@@ -53,6 +56,7 @@ impl LoopState {
                     message = self.channels.inbox_rx.recv() => InputWake::Inbox(message),
                     changed = self.channels.mailbox_version_rx.changed() => InputWake::Mailbox(changed),
                     event = super::idle_compaction::next_event(idle) => InputWake::Idle(event),
+                    event = super::idle_learning::next_event(learning) => InputWake::Learning(event),
                 }
             })
             .await;

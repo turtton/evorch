@@ -253,7 +253,32 @@ impl LedgerView {
     }
 }
 
-/// Goal and ledger of a thread, read together.
+/// Most learning jobs a [`ThreadExecution`] reports, newest first.
+pub const MAX_LEARNING_STAGES: usize = 8;
+
+/// Where a background learning job stands. A stage only: the internal conversations
+/// are not listed, opened or stoppable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningStage {
+    /// Admitted, not started.
+    Waiting,
+    Extracting,
+    Reviewing,
+    Done,
+    /// Failed, interrupted or abandoned.
+    Failed,
+}
+
+/// One learning job of a thread, by the run whose conversation it learns from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningStageView {
+    pub source_run: RunId,
+    pub stage: LearningStage,
+}
+
+/// Goal, ledger and learning jobs of a thread, read together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadExecution {
@@ -264,10 +289,13 @@ pub struct ThreadExecution {
     pub goal: Option<GoalView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<LedgerView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learning: Vec<LearningStageView>,
 }
 
 impl ThreadExecution {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count("learning", self.learning.len(), MAX_LEARNING_STAGES)?;
         self.goal.as_ref().map_or(Ok(()), GoalView::validate)?;
         self.ledger.as_ref().map_or(Ok(()), LedgerView::validate)
     }

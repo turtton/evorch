@@ -1,0 +1,540 @@
+//! Learning at the boundaries of a conversation that does not end: a lane close and a
+//! long idle.
+//!
+//! A request is evaluated on its own task, never on the run's wait loop and never under
+//! a lock: the cheap checks that need no message come first (settings, an unfinished job
+//! of the same source, the shared daily quota), and a message body is read only for what
+//! progress shows to be new. What a pass takes is recorded as seen in the transaction
+//! that admits its job, so the next pass offers only what happened since.
+//!
+//! The lessons that come out follow the same path as every other learning job: a
+//! separate Reviewer must approve before a lesson is promoted, and nothing here prepares,
+//! authenticates or sends an issue.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use event_bus::event::diagnostic_codes;
+use tokio::sync::{Notify, broadcast, watch};
+
+use crate::learning::SourceSnapshot;
+use crate::learning_jobs::{AdmitRequest, LearningAdmission};
+use crate::runtime::lock_runs;
+use crate::{AgentRunPhase, AgentRuntime, RunConfig, RunId, WaitingObservation};
+
+/// How long a conversation root must stay idle, with nothing running below it, before
+/// its history is learned from. Long enough that a short exchange costs nothing, and
+/// unrelated to any cache lifetime, learning deadline or success criterion.
+pub const IDLE_DEBOUNCE: Duration = Duration::from_secs(10 * 60);
+
+const MAX_ATTEMPTS: usize = 3;
+
+const BOUNDARY_PROMPT: &str = "Learning pass over a conversation that is still open. The \
+source snapshot holds only the messages added or changed since the previous pass; \
+earlier context is intentionally absent, so propose a lesson only when this evidence \
+supports it. Completion of the work is not established.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryTrigger {
+    /// The root stayed idle for [`IDLE_DEBOUNCE`].
+    Idle,
+    /// A lane was closed; the identity of that close.
+    Close { close_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundarySkip {
+    /// Self improvement, lesson collection or the boundary option is off.
+    Disabled,
+    /// No learning route is configured.
+    NoRoute,
+    NotEligible,
+    /// The shared daily admission quota is spent.
+    Quota,
+    /// Nothing was added or changed since the last pass.
+    NoChange,
+    /// The selected evidence, or a request for this root, was already handled.
+    Duplicate,
+    /// The root continues earlier history that could not be matched. It was recorded
+    /// as seen, and learning resumes from what is added later.
+    Baseline,
+    /// The new messages hold nothing a lesson can cite.
+    NoEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryCancel {
+    NewInput,
+    Superseded,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundaryOutcome {
+    /// Waiting: for a debounce, for the root's descendants or for an earlier job.
+    Pending,
+    Admitted {
+        task_id: String,
+    },
+    Skipped(BoundarySkip),
+    Cancelled(BoundaryCancel),
+    Failed(&'static str),
+}
+
+impl BoundaryOutcome {
+    fn is_final(&self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundaryRequest {
+    pub root: RunId,
+    pub thread_id: String,
+    pub trigger: BoundaryTrigger,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundaryResult {
+    pub request_id: String,
+    pub root: RunId,
+    pub trigger: BoundaryTrigger,
+    pub outcome: BoundaryOutcome,
+}
+
+/// Cancels a request that has not been admitted yet.
+#[derive(Default)]
+pub struct BoundaryCancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl BoundaryCancelToken {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+pub struct BoundaryHandle {
+    pub request_id: String,
+    pub cancel: Arc<BoundaryCancelToken>,
+    pub outcome: watch::Receiver<BoundaryOutcome>,
+}
+
+struct Active {
+    close: bool,
+    cancel: Arc<BoundaryCancelToken>,
+}
+
+pub(crate) struct BoundaryState {
+    results: broadcast::Sender<BoundaryResult>,
+    active: Mutex<HashMap<RunId, Active>>,
+    /// Message-reading plans made, so a test can see that a skip read nothing.
+    plans: AtomicUsize,
+    /// Holds the next request before it touches storage: (arrived, release).
+    #[cfg(test)]
+    pub(crate) hold: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+}
+
+impl Default for BoundaryState {
+    fn default() -> Self {
+        Self {
+            results: broadcast::channel(64).0,
+            active: Mutex::default(),
+            plans: AtomicUsize::new(0),
+            #[cfg(test)]
+            hold: Mutex::default(),
+        }
+    }
+}
+
+/// What a root's descendants are doing, for deciding whether it is idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DescendantState {
+    /// Something below the root is working or waiting for something other than its next input.
+    pub(crate) busy: bool,
+    /// Changes whenever a live descendant starts, stops, changes state or adds messages.
+    pub(crate) fingerprint: Vec<(RunId, AgentRunPhase, Option<WaitingObservation>, usize)>,
+}
+
+enum Step {
+    Busy,
+    Retry,
+    Done(BoundaryOutcome),
+    Admitted(Box<Admitted>),
+}
+
+struct Admitted {
+    task_id: String,
+    snapshot: Arc<SourceSnapshot>,
+}
+
+impl AgentRuntime {
+    /// Every final outcome of a boundary request, in the order they happen.
+    pub fn subscribe_boundary_results(&self) -> broadcast::Receiver<BoundaryResult> {
+        self.shared.boundary.results.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn boundary_plans_for_test(&self) -> usize {
+        self.shared.boundary.plans.load(Ordering::SeqCst)
+    }
+
+    /// Whether a root may be learned from at a boundary: a live root must be a parentless,
+    /// non-internal conversation. A root that is no longer live (a closed lane) is judged
+    /// by its saved state when the request runs.
+    pub(crate) fn boundary_root_eligible(&self, root: RunId) -> bool {
+        match lock_runs(&self.shared.runs).get(&root) {
+            Some(entry) => entry.parent.is_none() && !entry.config.learning_internal,
+            None => true,
+        }
+    }
+
+    /// Whether a root has descendants that are not simply waiting for their next input.
+    /// A descendant that finished its turn and waits is not busy.
+    pub(crate) fn boundary_descendants(&self, root: RunId) -> DescendantState {
+        let live = self.live_descendants(root);
+        let runs = lock_runs(&self.shared.runs);
+        let mut busy = false;
+        let mut fingerprint = Vec::with_capacity(live.len());
+        for id in live {
+            match runs.get(&id) {
+                Some(entry) => {
+                    let phase = *entry.phase_rx.borrow();
+                    let waiting = (phase == AgentRunPhase::Waiting)
+                        .then_some(entry.waiting)
+                        .flatten();
+                    busy |= !(phase == AgentRunPhase::Waiting
+                        && waiting == Some(WaitingObservation::TurnCompleted));
+                    fingerprint.push((id, phase, waiting, *entry.message_count_rx.borrow()));
+                }
+                None => {
+                    busy = true;
+                    fingerprint.push((id, AgentRunPhase::Pending, None, 0));
+                }
+            }
+        }
+        DescendantState { busy, fingerprint }
+    }
+
+    /// Start learning from a conversation boundary. Returns at once; the request runs on
+    /// its own task and reports through the returned handle and
+    /// [`Self::subscribe_boundary_results`]. `None` when nothing could be started.
+    pub fn request_boundary_learning(&self, request: BoundaryRequest) -> Option<BoundaryHandle> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let close = matches!(request.trigger, BoundaryTrigger::Close { .. });
+        let cancel = Arc::new(BoundaryCancelToken::default());
+        let mut nonce = [0_u8; 8];
+        getrandom::fill(&mut nonce).ok()?;
+        let request_id = format!("boundary-request-{:016x}", u64::from_le_bytes(nonce));
+        {
+            let mut active = self
+                .shared
+                .boundary
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = active.get(&request.root) {
+                if existing.close || !close {
+                    // One request per root at a time; the one waiting will look again.
+                    return None;
+                }
+                // A close does not wait for the idle period and stands in for it.
+                existing.cancel.cancel();
+            }
+            active.insert(
+                request.root,
+                Active {
+                    close,
+                    cancel: Arc::clone(&cancel),
+                },
+            );
+        }
+        let (outcome, receiver) = watch::channel(BoundaryOutcome::Pending);
+        let weak = Arc::downgrade(&self.shared);
+        let task = (request_id.clone(), cancel.clone());
+        handle.spawn(async move {
+            let (request_id, cancel) = task;
+            let result = evaluate(&weak, &request, &cancel).await;
+            let Some(runtime) = AgentRuntime::from_weak(&weak) else {
+                let _ = outcome.send(result);
+                return;
+            };
+            runtime.finish_boundary(&request_id, &request, &cancel, result, &outcome);
+        });
+        Some(BoundaryHandle {
+            request_id,
+            cancel,
+            outcome: receiver,
+        })
+    }
+
+    fn finish_boundary(
+        &self,
+        request_id: &str,
+        request: &BoundaryRequest,
+        cancel: &Arc<BoundaryCancelToken>,
+        outcome: BoundaryOutcome,
+        sink: &watch::Sender<BoundaryOutcome>,
+    ) {
+        debug_assert!(outcome.is_final());
+        {
+            let mut active = self
+                .shared
+                .boundary
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active
+                .get(&request.root)
+                .is_some_and(|current| Arc::ptr_eq(&current.cancel, cancel))
+            {
+                active.remove(&request.root);
+            }
+        }
+        if let BoundaryOutcome::Failed(stage) = &outcome {
+            self.shared
+                .bus
+                .emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                    source: "learning".into(),
+                    severity: event_bus::DiagnosticSeverity::Warning,
+                    code: diagnostic_codes::LEARNING_PIPELINE_FAILED.into(),
+                    detail: format!(
+                        "Learning from a conversation boundary could not start; the conversation is unaffected.\nstage: {stage}"
+                    ),
+                    run_id: Some(request.root.to_string()),
+                    thread_id: Some(request.thread_id.clone()),
+                    call_id: None,
+                }));
+        }
+        let _ = sink.send(outcome.clone());
+        let _ = self.shared.boundary.results.send(BoundaryResult {
+            request_id: request_id.into(),
+            root: request.root,
+            trigger: request.trigger.clone(),
+            outcome,
+        });
+    }
+}
+
+/// The live configuration of a run, when it is still registered.
+fn live_config(runtime: &AgentRuntime, root: RunId) -> Option<RunConfig> {
+    lock_runs(&runtime.shared.runs)
+        .get(&root)
+        .map(|entry| entry.config.clone())
+}
+
+async fn evaluate(
+    weak: &std::sync::Weak<crate::runtime::Shared>,
+    request: &BoundaryRequest,
+    cancel: &Arc<BoundaryCancelToken>,
+) -> BoundaryOutcome {
+    let mut attempts = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return BoundaryOutcome::Cancelled(cancel_reason(request));
+        }
+        let Some(runtime) = AgentRuntime::from_weak(weak) else {
+            return BoundaryOutcome::Cancelled(BoundaryCancel::Shutdown);
+        };
+        // Subscribe before looking, so an end that lands in between is not missed.
+        let mut jobs = runtime.shared.learning_jobs_changed.subscribe();
+        let notified = cancel.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancel.is_cancelled() {
+            return BoundaryOutcome::Cancelled(cancel_reason(request));
+        }
+        if !runtime.producer_gate().is_open() || runtime.learning_gate().is_closed() {
+            return BoundaryOutcome::Cancelled(BoundaryCancel::Shutdown);
+        }
+        let Some(settings) = runtime.shared.self_improvement.get() else {
+            return BoundaryOutcome::Skipped(BoundarySkip::Disabled);
+        };
+        let policy = settings.policy.clone();
+        if !policy.collect_lessons || !policy.auto_on_boundaries {
+            return BoundaryOutcome::Skipped(BoundarySkip::Disabled);
+        }
+        let Some(mut learning) = runtime.shared.learning.get().cloned() else {
+            return BoundaryOutcome::Skipped(BoundarySkip::NoRoute);
+        };
+        if !runtime.boundary_root_eligible(request.root) {
+            return BoundaryOutcome::Skipped(BoundarySkip::NotEligible);
+        }
+        if let Some(slug) = live_config(&runtime, request.root)
+            .and_then(|config| config.project_root)
+            .and_then(|root| runtime.shared.project_slug(&root))
+        {
+            learning.project = slug;
+        }
+        let project = learning.project.clone();
+        #[cfg(test)]
+        {
+            let hold = runtime.shared.boundary.hold.lock().unwrap().take();
+            if let Some((arrived, release)) = hold {
+                arrived.notify_one();
+                release.notified().await;
+            }
+        }
+        if cancel.is_cancelled() {
+            return BoundaryOutcome::Cancelled(cancel_reason(request));
+        }
+        let blocking = runtime.clone();
+        let (root, daily_limit, token) = (request.root, policy.daily_limit, Arc::clone(cancel));
+        let step = tokio::task::spawn_blocking(move || {
+            boundary_step(&blocking, root, &project, daily_limit, &token)
+        })
+        .await;
+        let step = match step {
+            Ok(Ok(step)) => step,
+            Ok(Err(_)) | Err(_) => return BoundaryOutcome::Failed("storage"),
+        };
+        match step {
+            Step::Done(outcome) => return outcome,
+            Step::Retry => {
+                attempts += 1;
+                if attempts >= MAX_ATTEMPTS {
+                    return BoundaryOutcome::Failed("progress_conflict");
+                }
+            }
+            Step::Busy => {
+                // One unfinished job of this source is enough to wait for; nothing piles up.
+                drop(runtime);
+                tokio::select! {
+                    changed = jobs.changed() => {
+                        if changed.is_err() {
+                            return BoundaryOutcome::Cancelled(BoundaryCancel::Shutdown);
+                        }
+                    }
+                    () = &mut notified => {}
+                }
+            }
+            Step::Admitted(admitted) => {
+                runtime
+                    .shared
+                    .learning_jobs_changed
+                    .send_modify(|n| *n = n.wrapping_add(1));
+                let task_id = admitted.task_id.clone();
+                runtime.start_boundary_job(
+                    learning,
+                    BOUNDARY_PROMPT.to_owned(),
+                    admitted.task_id,
+                    admitted.snapshot,
+                    request.root,
+                );
+                return BoundaryOutcome::Admitted { task_id };
+            }
+        }
+    }
+}
+
+fn cancel_reason(request: &BoundaryRequest) -> BoundaryCancel {
+    match request.trigger {
+        BoundaryTrigger::Idle => BoundaryCancel::NewInput,
+        BoundaryTrigger::Close { .. } => BoundaryCancel::Shutdown,
+    }
+}
+
+/// The checks and storage work of one attempt, in the order that keeps message reads last.
+fn boundary_step(
+    runtime: &AgentRuntime,
+    root: RunId,
+    project: &str,
+    daily_limit: u32,
+    cancel: &BoundaryCancelToken,
+) -> Result<Step, String> {
+    let queue = runtime
+        .learning_job_queue()
+        .ok_or("learning is not configured")?;
+    let source = root.to_string();
+    if queue
+        .source_has_open_job(&source)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Step::Busy);
+    }
+    if queue
+        .quota_exhausted(daily_limit)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Quota)));
+    }
+    let plan = runtime.plan_boundary(root)?;
+    let diff = match plan {
+        storage::learning_progress::BoundaryPlan::Unchanged => {
+            return Ok(Step::Done(BoundaryOutcome::Skipped(BoundarySkip::NoChange)));
+        }
+        storage::learning_progress::BoundaryPlan::Baseline(write) => {
+            let applied = queue
+                .record_baseline(vec![write])
+                .map_err(|error| error.to_string())?;
+            return Ok(if applied {
+                Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Baseline))
+            } else {
+                Step::Retry
+            });
+        }
+        storage::learning_progress::BoundaryPlan::Diff(diff) => diff,
+    };
+    let digest = diff.digest.clone();
+    let snapshot = Arc::new(SourceSnapshot::from_window(diff.window)?);
+    if !snapshot.has_evidence() {
+        return Ok(Step::Done(BoundaryOutcome::Skipped(
+            BoundarySkip::NoEvidence,
+        )));
+    }
+    // The last look before the job exists: input that arrived meanwhile withdraws an idle pass.
+    if cancel.is_cancelled() {
+        return Ok(Step::Done(BoundaryOutcome::Cancelled(
+            BoundaryCancel::NewInput,
+        )));
+    }
+    let task_id = format!("boundary-learning:{source}:{digest}");
+    let admission = queue
+        .admit(AdmitRequest {
+            task_id: task_id.clone(),
+            roots: vec![source.clone()],
+            goal: false,
+            boundary: true,
+            daily_limit,
+            project: project.to_owned(),
+            source_run_id: source,
+            prompt: BOUNDARY_PROMPT.to_owned(),
+            evidence_json: snapshot.to_json()?,
+            progress: vec![diff.progress],
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(match admission {
+        LearningAdmission::Admitted => Step::Admitted(Box::new(Admitted { task_id, snapshot })),
+        LearningAdmission::Duplicate => {
+            Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Duplicate))
+        }
+        LearningAdmission::QuotaExhausted => {
+            Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Quota))
+        }
+        LearningAdmission::ProgressConflict => Step::Retry,
+    })
+}
+
+impl AgentRuntime {
+    fn plan_boundary(
+        &self,
+        root: RunId,
+    ) -> Result<storage::learning_progress::BoundaryPlan, String> {
+        self.shared.boundary.plans.fetch_add(1, Ordering::SeqCst);
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or("persisted run context is required for learning")?;
+        store
+            .boundary_plan(&root.to_string(), true)
+            .map_err(|error| error.to_string())
+    }
+}
