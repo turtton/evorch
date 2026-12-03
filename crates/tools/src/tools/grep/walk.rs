@@ -215,7 +215,13 @@ impl Walk<'_> {
             }
             let length = shown.len();
             shown.push('/');
-            shown.push_str(text);
+            for character in text.chars() {
+                match character {
+                    '\n' => shown.push_str("\\n"),
+                    '\r' => shown.push_str("\\r"),
+                    character => shown.push(character),
+                }
+            }
             let outcome = if is_dir {
                 self.subdirectory(fd, text, &child, shown, state, emit)
             } else {
