@@ -403,3 +403,34 @@ fn a_paste_over_the_limit_closes_the_list_without_parsing_the_whole_text() {
         "the frame that crosses the limit parses nothing"
     );
 }
+
+// Given: a short document in a tall tab, drawn as the dock does
+// When: it is drawn, then the tab is resized again and again
+// Then: the text box takes the height the tab has left above the hints and the hints stay in
+//       view; no frame of the resizing shrinks it to the least height of a list
+#[test]
+fn a_short_document_fills_the_tab_and_keeps_its_height_while_it_is_resized() {
+    let mut screen = loaded('a');
+    screen.state_mut().in_pane = true;
+    screen.run_steps(6);
+    crate::core_client::features::execution::tests::capture(&mut screen, "config-file");
+    let editor = screen.get_by_role(Role::MultilineTextInput).rect();
+    let hint = screen
+        .get_by_label_contains("Providers, Routing and Agent Roles")
+        .rect();
+    assert!(editor.height() > 600.0 * 0.5, "the text box is {editor:?}");
+    assert!(
+        hint.bottom() <= 600.0 && hint.top() >= editor.bottom() - 1.0,
+        "the hints follow the text box in view: {editor:?} {hint:?}"
+    );
+    for width in [700.0, 500.0, 300.0, 240.0, 500.0, 800.0] {
+        screen.set_size(egui::vec2(width, 600.0));
+        screen.step();
+        let editor = screen.get_by_role(Role::MultilineTextInput).rect();
+        assert!(
+            editor.height() > 600.0 * 0.4,
+            "the text box fell to {} at {width} wide",
+            editor.height()
+        );
+    }
+}

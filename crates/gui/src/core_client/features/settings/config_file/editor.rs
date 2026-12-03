@@ -95,6 +95,7 @@ impl Editor {
         ui: &mut egui::Ui,
         text: &mut String,
     ) {
+        let height = ui.available_height();
         let id = ui.id().with("config-file-editor");
         if text.len() > MAX_DOCUMENT_BYTES {
             self.reset();
@@ -102,7 +103,8 @@ impl Editor {
                 egui::TextEdit::multiline(text)
                     .id(id)
                     .code_editor()
-                    .desired_width(f32::INFINITY),
+                    .desired_width(f32::INFINITY)
+                    .min_size(egui::vec2(0.0, height)),
             );
             return;
         }
@@ -196,6 +198,7 @@ impl Editor {
             .code_editor()
             .event_filter(filter)
             .desired_width(f32::INFINITY)
+            .min_size(egui::vec2(0.0, height))
             .layouter(&mut layouter)
             .show(ui);
         let changed = output.response.changed();

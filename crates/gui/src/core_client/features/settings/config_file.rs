@@ -5,7 +5,7 @@
 //! else and for changing the file directly. Nothing here asks the core for anything while it
 //! draws: the snapshot and the operations are read by `maintain`.
 use super::*;
-use crate::core_client::features::layout::main_paged_list;
+use crate::core_client::features::layout::{following, list_area};
 use crate::theme::widgets::icon_button;
 
 mod catalog;
@@ -101,21 +101,29 @@ impl SettingsFeature {
             });
         });
         if let Some(draft) = &mut self.draft {
-            main_paged_list(ui, "settings-document", None, |ui| {
-                self.editor.show(ui, &mut draft.text);
-            });
+            list_area(
+                ui,
+                "settings-document",
+                &["settings-document"],
+                None,
+                |ui| {
+                    self.editor.show(ui, &mut draft.text);
+                },
+            );
         } else {
             self.editor.reset();
         }
-        ui.label(muted(
+        following(ui, "settings-document", |ui| {
+            ui.label(muted(
             "Completions open as you type; Ctrl+Space lists them at an empty word. Enter accepts; Tab accepts a single candidate or moves between several; Esc closes.",
         ));
-        ui.label(muted(
+            ui.label(muted(
             icons::with_icon(
                 icons::STACK_SIMPLE,
                 "Providers, Routing and Agent Roles are edited in \u{2699} \u{203a} Model Settings. This tab is for everything else, and for changing the file directly.",
             ),
         ));
+        });
         if reread {
             self.draft = None;
             self.stale = true;

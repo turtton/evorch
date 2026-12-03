@@ -539,7 +539,6 @@ fn a_failed_list_is_retried_from_the_first_page_and_an_old_answer_is_dropped() {
     );
     assert!(screen.query_by_label("Retry list").is_none());
 
-    screen.get_by_label("Load more lessons").click();
     let more = asked(&mut screen);
     assert_eq!(more.len(), 1);
     assert!(matches!(
@@ -692,4 +691,139 @@ fn a_reject_is_sent_only_once_confirmed_with_the_revision_that_was_read() {
     assert_eq!(update.target.id.as_str(), "lesson-b");
     assert_eq!(update.target.expected_revision, Revision(7));
     assert!(screen.query_by_label("Confirm reject").is_none());
+}
+
+// Given: a long list of lessons in a pane that fills its tab, none opened
+// When: one is clicked and its detail arrives
+// Then: the detail starts inside the pane at once, with no scrolling
+#[test]
+fn an_opened_lesson_is_in_view_in_a_pane_without_scrolling() {
+    let mut screen = screen(Box::<MemoryFeature>::default(), None);
+    screen.state_mut().in_pane = true;
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_reply(
+            &list.operation_id,
+            (0..40)
+                .map(|n| summary(&format!("lesson-{n:02}"), false))
+                .collect(),
+        ),
+    );
+    screen.run();
+    screen.get_by_label("lesson-00").click();
+    let detail = asked(&mut screen);
+    let Query::Memory(MemoryQuery::GetMemory(get)) = query_of(&detail[0]) else {
+        panic!("a detail was expected");
+    };
+    let mut state = summary("lesson-00", false).state;
+    state.actions = vec![ActionAvailability {
+        action: MemoryAction::Validate,
+        state: ActionState::Allowed,
+    }];
+    let text = |text: &str| BoundedText {
+        text: text.into(),
+        total_bytes: text.len() as u64,
+        truncated: false,
+    };
+    answer(
+        &mut screen,
+        detail[0].tag,
+        FeatureReply::Query(Ok(QueryReply::Memory(MemoryReply::Detail(Box::new(
+            ReadOutcome {
+                operation: view(&get.operation_id, OperationState::Ready),
+                data: Some(MemoryDetail {
+                    state,
+                    scope: MemoryScope::Project,
+                    task_id: "task-1".into(),
+                    content: text("content"),
+                    evidence: text("evidence"),
+                }),
+            },
+        ))))),
+    );
+    screen.run();
+    let action = screen.get_by_label("Validate").rect();
+    assert!(
+        action.top() >= 0.0 && action.bottom() <= 600.0,
+        "the detail is in the pane: {action:?}"
+    );
+}
+
+// Given: a pane too short to show a lesson's detail beside the list, the detail opened
+// When: the window is scrolled back up and the same lesson is selected again
+// Then: its detail is scrolled into view again, by that selection and not by the lesson's id
+#[test]
+fn selecting_the_same_lesson_again_scrolls_to_its_detail() {
+    let mut screen = screen(Box::<MemoryFeature>::default(), None);
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(800.0, 120.0));
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_reply(
+            &list.operation_id,
+            (0..40)
+                .map(|n| summary(&format!("lesson-{n:02}"), false))
+                .collect(),
+        ),
+    );
+    screen.run();
+    for _ in 0..2 {
+        let unscrolled = screen
+            .get_all_by_label("lesson-00")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        screen.get_all_by_label("lesson-00").next().unwrap().click();
+        let detail = asked(&mut screen);
+        let Query::Memory(MemoryQuery::GetMemory(get)) = query_of(&detail[0]) else {
+            panic!("a detail was expected");
+        };
+        let text = |text: &str| BoundedText {
+            text: text.into(),
+            total_bytes: text.len() as u64,
+            truncated: false,
+        };
+        answer(
+            &mut screen,
+            detail[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Memory(MemoryReply::Detail(Box::new(
+                ReadOutcome {
+                    operation: view(&get.operation_id, OperationState::Ready),
+                    data: Some(MemoryDetail {
+                        state: summary("lesson-00", false).state,
+                        scope: MemoryScope::Project,
+                        task_id: "task-1".into(),
+                        content: text("content"),
+                        evidence: text("evidence"),
+                    }),
+                },
+            ))))),
+        );
+        screen.run_steps(4);
+        let scrolled = screen
+            .get_all_by_label("lesson-00")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        assert!(
+            scrolled < unscrolled - 1.0,
+            "the selection scrolled the detail into view: {unscrolled} -> {scrolled}"
+        );
+        screen.hover_at(egui::pos2(100.0, 60.0));
+        screen.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.run_steps(4);
+    }
 }

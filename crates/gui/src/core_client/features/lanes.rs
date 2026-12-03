@@ -24,7 +24,10 @@ mod close;
 pub use crate::panes::lane_widgets::CloseChoice;
 pub use card::{CardChoice, CardPlace, LaneCardView, lane_body};
 
-use super::layout::bounded_list;
+use super::layout::{
+    ListWindow, Tail, TailAction, after_reserving, content_height, following, list_area,
+    list_height, list_of_height, list_tail, reveal_once, row_pitch,
+};
 use super::{
     Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Navigation,
     Visibility,
@@ -301,6 +304,13 @@ pub struct LanesFeature {
     detail_stale: bool,
     more_requested: bool,
     detached_more_requested: bool,
+    /// How many of the lanes held each list shows, and why the last read of each failed.
+    managed_window: ListWindow,
+    /// Counts the lanes the person opened, so that each opening scrolls its detail into view once.
+    reveal_serial: u64,
+    detached_window: ListWindow,
+    list_failure: Option<String>,
+    detached_failure: Option<String>,
     /// Every lane the core listed or announced, by its thread.
     directory: BTreeMap<ThreadId, LaneSummary>,
     /// Lane threads a lookup did not find under their lead.
@@ -397,11 +407,37 @@ impl LanesFeature {
         self.detached_next = None;
         self.detached_pages = 0;
         self.detached_target_pages = 0;
+        self.managed_window.reset();
+        self.detached_window.reset();
+        self.list_failure = None;
+        self.detached_failure = None;
+        self.more_requested = false;
+        self.detached_more_requested = false;
         self.reattach = None;
         self.close = None;
         self.status.clear();
         self.list_stale = self.thread.is_some();
         self.detached_stale = self.thread.is_some();
+    }
+
+    /// A read of the lead's lanes is asked for or on its way: the end of the list asks for
+    /// no page meanwhile.
+    fn list_reading(&self) -> bool {
+        self.list_stale
+            || self.more_requested
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::List { .. }))
+    }
+
+    fn detached_reading(&self) -> bool {
+        self.detached_stale
+            || self.detached_more_requested
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::Detached { .. }))
     }
 
     /// The lead's current root has been read: no root query is in flight or due.
@@ -722,12 +758,17 @@ impl LanesFeature {
             let append = self.more_requested && !self.list_stale;
             self.list_stale = false;
             self.more_requested = false;
-            let tag = self.tag(Pending::List {
-                thread: thread.clone(),
-                append,
-            });
             let cursor = append.then(|| self.next_cursor.clone()).flatten();
-            ctx.query(tag, list_query(thread.clone(), false, cursor));
+            // A request for more with no cursor left (the scope changed, a refresh
+            // answered) is not a request for the first page.
+            if !append || cursor.is_some() {
+                self.list_failure = None;
+                let tag = self.tag(Pending::List {
+                    thread: thread.clone(),
+                    append,
+                });
+                ctx.query(tag, list_query(thread.clone(), false, cursor));
+            }
         }
         if self.detached_stale || self.detached_more_requested {
             let append = self.detached_more_requested && !self.detached_stale;
@@ -740,12 +781,15 @@ impl LanesFeature {
             }
             self.detached_stale = false;
             self.detached_more_requested = false;
-            let tag = self.tag(Pending::Detached {
-                thread: thread.clone(),
-                append,
-            });
             let cursor = append.then(|| self.detached_next.clone()).flatten();
-            ctx.query(tag, list_query(thread.clone(), true, cursor));
+            if !append || cursor.is_some() {
+                self.detached_failure = None;
+                let tag = self.tag(Pending::Detached {
+                    thread: thread.clone(),
+                    append,
+                });
+                ctx.query(tag, list_query(thread.clone(), true, cursor));
+            }
         }
         if self.detail_stale {
             self.detail_stale = false;
@@ -863,6 +907,7 @@ impl LanesFeature {
                 ui.set_width(ui.available_width());
                 if ui.add(ghost(medium(&lane.objective_preview))).clicked() {
                     self.opened = Some(lane.lane_id.clone());
+                    self.reveal_serial += 1;
                     self.detail = None;
                     self.detail_stale = true;
                 }
@@ -947,6 +992,13 @@ impl LanesFeature {
             .filter(|_| detail.summary.lead_thread_id.as_ref() == Some(&lead));
         let mut choice = None;
         let mut open = false;
+        let top = ui.cursor().min;
+        reveal_once(
+            ui,
+            "lanes-detail",
+            self.reveal_serial,
+            egui::Rect::from_min_size(top, egui::vec2(1.0, ui.spacing().interact_size.y)),
+        );
         surface_frame(palette().SURFACE_RAISED).show(ui, |ui| {
             ui.label(h3(format!("Lane {}", detail.summary.lane_id.as_str())));
             ui.label(muted(format!(
@@ -1099,6 +1151,12 @@ impl Feature for LanesFeature {
         self.detached_next = None;
         self.detached_pages = 0;
         self.detached_target_pages = 0;
+        self.managed_window.reset();
+        self.detached_window.reset();
+        self.list_failure = None;
+        self.detached_failure = None;
+        self.more_requested = false;
+        self.detached_more_requested = false;
         self.list_stale = self.thread.is_some();
         self.detached_stale = self.thread.is_some();
         self.detail_stale = self.opened.is_some();
@@ -1322,6 +1380,24 @@ impl Feature for LanesFeature {
                     card.status = error.message;
                 }
             }
+            // A page of a list that failed: the list says so at its end, with a button that
+            // reads it again from the start, and asks for nothing more by itself.
+            (Pending::List { thread, .. }, FeatureReply::Query(Err(error))) => {
+                if self.thread.as_ref() == Some(&thread) {
+                    if self.lanes.is_empty() {
+                        self.status.clone_from(&error.message);
+                    }
+                    self.list_failure = Some(error.message);
+                }
+            }
+            (Pending::Detached { thread, .. }, FeatureReply::Query(Err(error))) => {
+                if self.thread.as_ref() == Some(&thread) {
+                    if self.detached.is_empty() {
+                        self.status.clone_from(&error.message);
+                    }
+                    self.detached_failure = Some(error.message);
+                }
+            }
             (_, FeatureReply::Query(Err(error))) => self.status = error.message,
             (
                 Pending::List { thread, append },
@@ -1441,32 +1517,105 @@ impl Feature for LanesFeature {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+        // A failed first read says why in the status above; the list has no end to hold the
+        // button that reads it again, so it is here, and no empty-list claim is made.
         if self.lanes.is_empty() {
-            ui.label(muted("This thread manages no lanes."));
-        }
-        // Each list scrolls in its own bounded area, so that however many lanes the core
-        // holds, the buttons that page through them stay inside the window.
-        if !self.lanes.is_empty() {
-            bounded_list(ui, "lanes-managed", |ui| {
-                for lane in self.lanes.clone() {
-                    self.draw_lane_row(ui, ctx, &lane);
+            if self.list_failure.is_some() {
+                if ui.button("Retry loading lanes").clicked() {
+                    self.list_failure = None;
+                    self.list_stale = true;
                 }
-            });
+            } else {
+                ui.label(muted("This thread manages no lanes."));
+            }
         }
-        if self.next_cursor.is_some() && ui.add(ghost("Load more lanes")).clicked() {
-            self.more_requested = true;
+        if self.detached.is_empty()
+            && self.detached_failure.is_some()
+            && ui.button("Retry loading detached lanes").clicked()
+        {
+            self.detached_failure = None;
+            self.detached_stale = true;
+        }
+        let detail_here = self.detail.is_some();
+        let follows: &[&str] = if detail_here { &["lanes-detail"] } else { &[] };
+        // Each list scrolls in its own area, which takes what the pane has left once the
+        // detail below it has its own height. Two lists share that: the shorter one keeps
+        // what it needs, up to half, and the other takes the rest.
+        if !self.lanes.is_empty() {
+            let mut height = list_height(ui, follows);
+            if !self.detached.is_empty() {
+                let wanted = content_height(ui, "lanes-detached").unwrap_or(f32::INFINITY);
+                let reserved = wanted.min(height / 2.0) + ui.spacing().item_spacing.y;
+                height = after_reserving(height, reserved);
+            }
+            let pitch = row_pitch(ui, 3);
+            let mut window = std::mem::take(&mut self.managed_window);
+            let shown = window.visible(self.lanes.len(), pitch);
+            let list_failure = self.list_failure.clone();
+            let tail = Tail {
+                unshown: shown < self.lanes.len(),
+                more: self.next_cursor.is_some() && self.list_failure.is_none(),
+                reading: self.list_reading(),
+                failure: list_failure.as_deref(),
+                finished: true,
+                end_note: None,
+                retry: "Retry loading lanes",
+            };
+            let mut action = TailAction::None;
+            let lanes = self.lanes[..shown].to_vec();
+            list_of_height(ui, "lanes-managed", height, Some(&mut window), |ui| {
+                for lane in &lanes {
+                    self.draw_lane_row(ui, ctx, lane);
+                }
+                action = list_tail(ui, &tail);
+            });
+            match action {
+                TailAction::Reveal => window.reveal(pitch),
+                TailAction::Next => self.more_requested = true,
+                TailAction::Retry => {
+                    self.list_failure = None;
+                    self.list_stale = true;
+                }
+                TailAction::None => {}
+            }
+            self.managed_window = window;
         }
         if !self.detached.is_empty() {
-            bounded_list(ui, "lanes-detached", |ui| {
-                for detached in self.detached.clone() {
-                    self.draw_detached_row(ui, ctx, detached);
+            let pitch = row_pitch(ui, 1);
+            let mut window = std::mem::take(&mut self.detached_window);
+            let shown = window.visible(self.detached.len(), pitch);
+            let detached_failure = self.detached_failure.clone();
+            let tail = Tail {
+                unshown: shown < self.detached.len(),
+                more: self.detached_next.is_some() && self.detached_failure.is_none(),
+                reading: self.detached_reading(),
+                failure: detached_failure.as_deref(),
+                finished: true,
+                end_note: None,
+                retry: "Retry loading detached lanes",
+            };
+            let mut action = TailAction::None;
+            let detached = self.detached[..shown].to_vec();
+            list_area(ui, "lanes-detached", follows, Some(&mut window), |ui| {
+                for lane in detached {
+                    self.draw_detached_row(ui, ctx, lane);
                 }
+                action = list_tail(ui, &tail);
             });
+            match action {
+                TailAction::Reveal => window.reveal(pitch),
+                TailAction::Next => self.detached_more_requested = true,
+                TailAction::Retry => {
+                    self.detached_failure = None;
+                    self.detached_stale = true;
+                }
+                TailAction::None => {}
+            }
+            self.detached_window = window;
         }
-        if self.detached_next.is_some() && ui.add(ghost("Load more detached lanes")).clicked() {
-            self.detached_more_requested = true;
+        if detail_here {
+            following(ui, "lanes-detail", |ui| self.draw_detail(ui, ctx));
         }
-        self.draw_detail(ui, ctx);
         self.draw_close(ui, ctx);
     }
 }

@@ -76,9 +76,9 @@ impl runtime::SandboxFactory for Unisolated {
 }
 
 const LEAD: &str = "lead";
-/// The height at which the lanes screen's lists scroll (its own bound, to see the list from
-/// outside).
-const LIST_HEIGHT: f32 = 240.0;
+/// What a list of a tab leaves of the window below it: the list fills its tab down to here at
+/// least, so a row inside the rectangle taken to that point is inside the list.
+const BELOW_LIST: f32 = 80.0;
 /// The vertical inner margin of a Subagents run card (`SP_2`).
 const CARD_PADDING: f32 = 8.0;
 const OBJECTIVE: &str = "e2e objective";
@@ -789,7 +789,7 @@ impl Desktop {
     }
 
     /// The rectangle of the bounded list whose first row is `first_row`: where it starts, and
-    /// the height at which it scrolls.
+    /// how far down the tab it reaches.
     fn list_of(&self, first_row: &str) -> egui::Rect {
         let top_left = self
             .harness
@@ -798,7 +798,10 @@ impl Desktop {
             .expect("the list's first row")
             .rect()
             .min;
-        egui::Rect::from_min_size(top_left, egui::vec2(1024.0, LIST_HEIGHT))
+        egui::Rect::from_min_max(
+            top_left,
+            egui::pos2(top_left.x + 1024.0, Self::window().max.y - BELOW_LIST),
+        )
     }
 
     /// Whether the first label named `label` lies inside `region` and the window.
@@ -826,6 +829,17 @@ impl Desktop {
         hover: impl Fn(&Desktop) -> egui::Pos2,
         done: impl Fn(&Desktop) -> bool,
     ) {
+        self.wheel_by_until(-120.0, control, hover, done).await;
+    }
+
+    /// [`Self::wheel_until`] with each move of the gesture `dy` points (negative scrolls down).
+    async fn wheel_by_until(
+        &mut self,
+        dy: f32,
+        control: &str,
+        hover: impl Fn(&Desktop) -> egui::Pos2,
+        done: impl Fn(&Desktop) -> bool,
+    ) {
         let mut touching = false;
         for _ in 0..400 {
             if done(self) {
@@ -842,7 +856,7 @@ impl Desktop {
                 self.scroll_event(egui::TouchPhase::Start, 0.0);
                 touching = true;
             }
-            self.scroll_event(egui::TouchPhase::Move, -120.0);
+            self.scroll_event(egui::TouchPhase::Move, dy);
             self.flush().await;
         }
         let at = self
@@ -863,6 +877,17 @@ impl Desktop {
             phase,
             modifiers: egui::Modifiers::NONE,
         });
+    }
+
+    /// Scrolls the window (not a list) back up until the first label named `label` is in view.
+    async fn scroll_window_up_to(&mut self, label: &str, anchors: &[&str]) {
+        self.wheel_by_until(
+            120.0,
+            label,
+            |d| d.anchor(anchors).unwrap_or(Self::window().center()),
+            |d| d.within(label, Self::window()),
+        )
+        .await;
     }
 
     /// Scrolls the window (not a list) until the first label named `label` is in view.
@@ -1669,23 +1694,41 @@ async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_sc
     assert_eq!(second.items.len(), 1);
     let far = second.items[0].clone();
 
-    // The screen shows the first page only; the load button brings the far lane, and its own
-    // reattach button attaches exactly that lane to the lead again.
+    // The screen shows the first page only; scrolling its list to the end brings the far lane
+    // by itself, and the lane's own reattach button attaches exactly that lane to the lead
+    // again.
     let mut desktop = world.desktop();
     desktop.select(LEAD);
     let far_label = format!("Detached: {}", far.objective_preview);
-    desktop
-        .until(|d| d.shows_part("Load more detached lanes"))
-        .await;
+    let first_row = format!("Detached: {}", first.items[0].objective_preview);
+    desktop.until(|d| d.shows(&first_row)).await;
     assert!(
         !desktop.shows(&far_label),
         "the far lane is behind the cursor"
     );
-    // The window is 1024x768, the screen lists 50 rows and its buttons are used as a person
-    // does: the load button below the list is clicked with the pointer, the far lane's row is
-    // scrolled into view and its reattach button is clicked likewise.
-    desktop.click("Load more detached lanes").await;
-    desktop.until(|d| d.shows(&far_label)).await;
+    // The window is 1024x768 and the screen is used as a person does: the window is scrolled
+    // to the list, then the list to the end: the rows it holds are shown, then the far lane is
+    // read and drawn last, and its reattach button is clicked likewise.
+    desktop.scroll_window_to(&first_row, &["lane"]).await;
+    let list = desktop.list_of(&first_row);
+    desktop
+        .wheel_until(
+            "Reattach",
+            |_| list.min + egui::vec2(10.0, 10.0),
+            |d| {
+                d.shows(&far_label) && {
+                    let button = d
+                        .harness
+                        .get_all_by_label("Reattach")
+                        .last()
+                        .expect("a reattach button")
+                        .rect()
+                        .center();
+                    list.contains(button) && Desktop::window().contains(button)
+                }
+            },
+        )
+        .await;
     assert_eq!(
         desktop
             .harness
@@ -1693,29 +1736,6 @@ async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_sc
             .count(),
         count
     );
-    // The far lane is drawn last, so its reattach button is the last one. The screen is
-    // scrolled the way a person does: the window to the list, then the list to the row.
-    let first_row = format!("Detached: {}", first.items[0].objective_preview);
-    desktop
-        .scroll_window_to(&first_row, &["Load more detached lanes", "lane"])
-        .await;
-    let list = desktop.list_of(&first_row);
-    desktop
-        .wheel_until(
-            "Reattach",
-            |_| list.min + egui::vec2(10.0, 10.0),
-            |d| {
-                let button = d
-                    .harness
-                    .get_all_by_label("Reattach")
-                    .last()
-                    .expect("a reattach button")
-                    .rect()
-                    .center();
-                list.contains(button) && Desktop::window().contains(button)
-            },
-        )
-        .await;
     desktop
         .harness
         .get_all_by_label("Reattach")
@@ -1829,13 +1849,11 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     // The lead's subagents are the tab's first level.
     let mut desktop = world.desktop();
     desktop.select(LEAD);
-    desktop.until(|d| d.shows("Loading more runs…")).await;
+    let first_row = first.items[0].name.clone();
+    desktop.until(|d| d.shows(&first_row)).await;
     // One Open pane per card, drawn for the rows scrolled out of the list too.
     let rows = |d: &Desktop| d.harness.query_all_by_label("Open pane").count();
     let before = rows(&desktop);
-    // The list holds a full page, so its end is out of view until a person scrolls the list
-    // to it: that, not a button, asks for the next page.
-    let first_row = first.items[0].name.clone();
     desktop.scroll_window_to(&first_row, &["Subagents"]).await;
     let list = desktop.list_of(&first_row);
     assert_eq!(
@@ -1843,19 +1861,12 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
         before,
         "nothing is read before the end is reached"
     );
-    // Scrolling stops when the end is in view: the page arrives on its own, and a scroll
-    // that went on until then would pass the list's end on to the window.
-    desktop
-        .wheel_until(
-            "Loading more runs…",
-            |_| list.min + egui::vec2(10.0, 10.0),
-            |d| rows(d) > before || d.within("Loading more runs…", list),
-        )
-        .await;
-    desktop.until(|d| rows(d) > before).await;
 
-    // The far run's own drill-down button is the only one: bring it into the list's view.
+    // The far run's own drill-down button is the only one, and the run is behind the cursor:
+    // scrolling the list to it shows the rows the list holds, and once it ends, the next page
+    // arrives by itself, with no button for it.
     desktop.scroll_cards_in(list, "Subagents (1)").await;
+    assert!(rows(&desktop) > before);
     desktop.click("Subagents (1)").await;
     // The grandchild's name is a role label also drawn on the cards before the drill: the
     // drilled level is told by its path and by holding that one card.
@@ -1868,9 +1879,11 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
         "the path shows the run that was entered"
     );
     // The path leads back to the lead's subagents.
+    desktop.scroll_window_up_to("Root", &["Subagents"]).await;
     desktop.click("Root").await;
-    desktop.until(|d| d.shows(&first_row)).await;
-    assert!(!desktop.shows(far.summary.id.as_str()));
+    desktop
+        .until(|d| d.shows(&first_row) && !d.shows(far.summary.id.as_str()))
+        .await;
 
     for run in kids.values().copied().chain([grandchild, world.lead]) {
         let _ = world.boot.runtime.cancel(run);
