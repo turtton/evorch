@@ -151,7 +151,7 @@ fn completed(view: SettingsOperationView) -> UiEvent {
 }
 
 /// A screen that has read the snapshot (saved `a`, applied `applied`).
-fn loaded(applied: char) -> Harness<'static, Screen> {
+pub(super) fn loaded(applied: char) -> Harness<'static, Screen> {
     let mut screen = screen(Box::<SettingsFeature>::default(), None);
     let first = asked(&mut screen);
     assert_eq!(first.len(), 1);
@@ -244,7 +244,7 @@ pub(super) fn edit_provider(screen: &mut Harness<'static, Screen>) {
     screen.run_steps(4);
 }
 
-fn type_into_document(screen: &mut Harness<'static, Screen>, text: &str) {
+pub(super) fn type_into_document(screen: &mut Harness<'static, Screen>, text: &str) {
     screen.get_by_role(Role::MultilineTextInput).focus();
     screen.run_steps(4);
     screen.get_by_role(Role::MultilineTextInput).type_text(text);

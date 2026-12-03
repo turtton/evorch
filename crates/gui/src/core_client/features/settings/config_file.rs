@@ -8,6 +8,15 @@ use super::*;
 use crate::core_client::features::layout::main_paged_list;
 use crate::theme::widgets::icon_button;
 
+mod catalog;
+mod completion;
+pub(super) mod editor;
+#[cfg(test)]
+mod perf;
+mod syntax;
+#[cfg(test)]
+mod tests;
+
 /// The button that asks the core to make the saved models, routes and roles the running ones.
 pub(super) fn reload_models_button(ui: &mut egui::Ui, busy: bool) -> bool {
     let response = ui.add_enabled(
@@ -44,6 +53,7 @@ impl SettingsFeature {
     pub(super) fn config_file(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
         // Model Settings, open over this tab, carries the status and the applied state.
         if self.modal.is_some() {
+            self.editor.reset();
             return;
         }
         if !self.status.is_empty() {
@@ -92,13 +102,14 @@ impl SettingsFeature {
         });
         if let Some(draft) = &mut self.draft {
             main_paged_list(ui, "settings-document", None, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.text)
-                        .code_editor()
-                        .desired_width(f32::INFINITY),
-                );
+                self.editor.show(ui, &mut draft.text);
             });
+        } else {
+            self.editor.reset();
         }
+        ui.label(muted(
+            "Completions open as you type; Ctrl+Space lists them at an empty word. Tab or Enter accepts, Esc closes.",
+        ));
         ui.label(muted(
             icons::with_icon(
                 icons::STACK_SIMPLE,

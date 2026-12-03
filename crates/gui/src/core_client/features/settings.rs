@@ -147,6 +147,8 @@ pub struct SettingsFeature {
     pending: BTreeMap<u64, Pending>,
     snapshot: Option<SettingsSnapshot>,
     draft: Option<Draft>,
+    /// The Config file text box: colours, completions and what they were made from.
+    editor: config_file::editor::Editor,
     /// The operations this screen started, running or finished.
     operations: BTreeMap<OperationId, SettingsOperationView>,
     /// Operations whose end is to be asked for.
@@ -211,6 +213,7 @@ impl Default for SettingsFeature {
             pending: BTreeMap::new(),
             snapshot: None,
             draft: None,
+            editor: Default::default(),
             operations: BTreeMap::new(),
             to_check: BTreeSet::new(),
             lost: BTreeSet::new(),

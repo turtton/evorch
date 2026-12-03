@@ -3156,6 +3156,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml",
+ "toml_parser",
  "tracing",
  "tracing-subscriber",
  "url",
