@@ -1161,19 +1161,44 @@ async fn verify_setup_reuse(
             .handle_command(command, crate::provenance::local_desktop())
             .unwrap()
     }
+    /// Waits for the run's turn to finish and returns, per provider request of
+    /// that turn, the input tokens and the cache-read tokens the provider reported.
     async fn turn(
         core: &BootstrappedHost,
         reader: &mut event_bus::EventReceiver,
         run: runtime::RunId,
-    ) {
+    ) -> Vec<(u64, u64)> {
+        let id = run.to_string();
+        let mut usage = Vec::new();
         loop {
             tokio::select! {
                 done = core.runtime.wait(run) => panic!("setup run terminated: {done:?}"),
-                event = reader.recv() => {
-                    if matches!(event.unwrap().kind, EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, waiting: Some(WaitingCause::TurnCompleted), .. }) if run_id == run.to_string()) { break; }
+                event = reader.recv() => match event.unwrap().kind {
+                    EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+                        run_id: Some(run_id), input_tokens, cache_read_tokens, ..
+                    }) if run_id == id => usage.push((input_tokens, cache_read_tokens)),
+                    EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                        run_id, waiting: Some(WaitingCause::TurnCompleted), ..
+                    }) if run_id == id => break,
+                    _ => {}
                 }
             }
         }
+        usage
+    }
+    /// The requests of the first setup conversation, in the order they were sent.
+    fn first_setup_requests(mock: &mock_openai::StreamingMockOpenAi) -> Vec<Value> {
+        mock.recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .map(|r| r.body)
+            .filter(|body| {
+                body["messages"].as_array().unwrap().iter().any(|m| {
+                    m["role"] == "user"
+                        && m["content"].to_string().contains("remote guide document 1")
+                })
+            })
+            .collect()
     }
     let root = core.runtime.setup_workspace().unwrap().to_path_buf();
     let start = |core: &BootstrappedHost, id: &str| {
@@ -1232,7 +1257,8 @@ async fn verify_setup_reuse(
         }))
     };
     send(&core, follow_up("with-attachment", vec![upload_id.clone()]));
-    turn(&core, &mut events, run).await;
+    let mut setup_usage = turn(&core, &mut events, run).await;
+    assert_eq!(setup_usage.len(), 1);
     assert!(root.read_dir().unwrap().next().is_none());
     let stop = Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
         thread: thread.clone(),
@@ -1263,14 +1289,21 @@ async fn verify_setup_reuse(
             .is_err()
     );
     send(&core, resume.clone());
-    turn(&core, &mut events, run).await;
+    assert!(turn(&core, &mut events, run).await.is_empty());
     mock.enqueue([mock_openai::ScriptedResponse::text_stream(
         "continued",
         MODEL,
         ["Continued with restricted setup authority."],
     )]);
     send(&core, follow_up("after-continue", vec![]));
-    turn(&core, &mut events, run).await;
+    setup_usage.extend(turn(&core, &mut events, run).await);
+    mock.enqueue([mock_openai::ScriptedResponse::text_stream(
+        "continued-again",
+        MODEL,
+        ["Continued once more."],
+    )]);
+    send(&core, follow_up("after-continue-again", vec![]));
+    setup_usage.extend(turn(&core, &mut events, run).await);
     assert!(root.read_dir().unwrap().next().is_none());
     send(&core, stop);
     assert_eq!(
@@ -1355,7 +1388,7 @@ async fn verify_setup_reuse(
     assert_eq!(cold.runtime.setup_workspace(), Some(root.as_path()));
     let mut events = cold.runtime.event_bus().subscribe();
     send(&cold, resume.clone());
-    turn(&cold, &mut events, run).await;
+    assert!(turn(&cold, &mut events, run).await.is_empty());
     assert!(root.read_dir().unwrap().next().is_none());
     mock.enqueue([mock_openai::ScriptedResponse::text_stream(
         "cold",
@@ -1363,7 +1396,53 @@ async fn verify_setup_reuse(
         ["Restored after core startup."],
     )]);
     send(&cold, follow_up("after-cold-boot", vec![]));
-    turn(&cold, &mut events, run).await;
+    setup_usage.extend(turn(&cold, &mut events, run).await);
+    mock.enqueue([mock_openai::ScriptedResponse::text_stream(
+        "cold-again",
+        MODEL,
+        ["Still the same conversation."],
+    )]);
+    send(&cold, follow_up("after-cold-boot-again", vec![]));
+    setup_usage.extend(turn(&cold, &mut events, run).await);
+    // Both ways back (Stop then Continue, and a cold start) rebuild the run from
+    // its saved context. Right after each resumption and on the turn after it,
+    // what was already sent is a byte-for-byte prefix of the next request and
+    // everything outside the messages is unchanged. The provider's own cache
+    // accounting is derived from the input it received: each request reads
+    // exactly what the previous one sent.
+    let sent = first_setup_requests(mock);
+    assert_eq!(
+        sent.len(),
+        8,
+        "3 first-flow, attachment, 2 after Continue, 2 after cold start"
+    );
+    for (index, pair) in sent.windows(2).enumerate() {
+        mock_openai::cache_contract::assert_append_only(
+            mock_openai::cache_contract::CacheProtocol::OpenAi,
+            &pair[0],
+            &pair[1],
+        )
+        .unwrap_or_else(|error| panic!("request {} to {}: {error:?}", index, index + 1));
+        let (before, after) = (
+            pair[0]["messages"].as_array().unwrap(),
+            pair[1]["messages"].as_array().unwrap(),
+        );
+        assert!(
+            after.starts_with(before),
+            "request {index} is not a prefix of the next"
+        );
+        let without_messages = |request: &Value| {
+            let mut request = request.clone();
+            request.as_object_mut().unwrap().remove("messages");
+            request
+        };
+        assert_eq!(without_messages(&pair[0]), without_messages(&pair[1]));
+    }
+    assert_eq!(setup_usage.len(), 5);
+    for (index, pair) in setup_usage.windows(2).enumerate() {
+        assert!(pair[0].0 > 0);
+        assert_eq!(pair[1].1, pair[0].0, "cache read of request {}", index + 1);
+    }
     mock.enqueue([mock_openai::ScriptedResponse::text_stream(
         "second",
         MODEL,
@@ -1389,7 +1468,7 @@ async fn verify_setup_reuse(
                     .is_some_and(|text| text.contains("You are the evorch setup assistant"))
         })
         .collect::<Vec<_>>();
-    assert_eq!(setups.len(), 7);
+    assert_eq!(setups.len(), 9);
     for req in setups {
         assert_eq!(
             req.body

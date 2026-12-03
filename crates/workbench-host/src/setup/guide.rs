@@ -230,11 +230,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_redirect_is_not_followed_and_its_target_is_never_contacted() {
+        use futures_util::FutureExt;
+        let target = serve(&ok(Some(5)), b"guide".to_vec(), false).await;
+        let to = &target.url;
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let redirecting = serve(&head, Vec::new(), false).await;
+        assert_eq!(fetch_from(&redirecting, ROOMY).await, None);
+        // A followed redirect would already have connected to the target by the
+        // time the fetch returned, so its request would be waiting here.
+        assert!(target.request.now_or_never().is_none());
+    }
+
+    #[tokio::test]
     async fn everything_else_falls_back_without_partial_adoption() {
-        let redirect = "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
         let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
         let cases: Vec<(&str, String, Vec<u8>)> = vec![
-            ("redirect", redirect.into(), b"guide".to_vec()),
             ("404", not_found.into(), b"nope".to_vec()),
             ("empty", ok(Some(0)), vec![]),
             ("blank", ok(Some(3)), b" \n ".to_vec()),

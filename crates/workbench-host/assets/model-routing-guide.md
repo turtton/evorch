@@ -19,7 +19,7 @@ them: one model for every role is a perfectly good start.
 | Explorer | Finds the relevant places in local code and reports them briefly with evidence. | Fast and inexpensive reading and searching. Deep reasoning is not the priority. |
 | Planner | Turns a requirement into implementation boundaries, an order of dependencies and conditions that can be verified. | Reasoning and the ability to notice what is missing. Prefer these over speed. |
 | Worker | Changes code, uses tools, runs tests and repairs failures. | Reliable tool use and recovery from failures. See the `quick` category below. |
-| Reviewer | Checks a plan or an implementation against the requirements on its own and looks for counterexamples. | Strong reasoning. For a final review, a different model family from the Worker that did the work is preferable when you have one. |
+| Reviewer | Checks a plan or an implementation against the requirements on its own and looks for counterexamples. | Strong reasoning. For a final review, a different model family from the Worker's is preferable when you have one, but you have to configure it; it is not automatic. |
 | Advisor | Compares hypotheses, options and trade-offs before a decision. It runs nothing and does not give pass/fail verdicts. | Analytical strength. It is not a replacement for a Reviewer. |
 | WebResearcher | Collects outside material, cross-checks sources and summarizes. It is different from searching local code. | Good with sources and summaries. |
 | MultimodalLooker | Reads images and screens, and separates what is observed from what is guessed. | Image input and visual understanding. It does not generate images. |
@@ -39,11 +39,15 @@ those judgments only to save cost or time.
 ### Reviewers
 
 A review of a plan and a final review of an implementation are different jobs.
-For a final review, evorch picks a Reviewer that differs from the Worker who did
-the work, from the opposing candidates you configure for review. Shell and
-file-access permission reviews use the Reviewer's `tool-execution` category.
-When a second model family is available, assign it to the Reviewer so that the
-reviewer does not share the Worker's blind spots.
+A final review of a Worker's work uses the final-review candidates configured
+on the Worker's side, not an automatically chosen different model. evorch uses
+them as configured: if a candidate is the same model as the Worker, it only
+warns and still uses it. Choosing a different model family for the final review
+is therefore a recommendation that you set up yourself, and evorch does not
+guarantee it. Shell and file-access permission reviews use the Reviewer's
+`tool-execution` category. When a second model family is available, configure
+it as the Worker's final-review candidate so that the review does not share the
+Worker's blind spots.
 
 ## Choosing in practice
 
@@ -65,18 +69,21 @@ reviewer does not share the Worker's blind spots.
 This is one person's setup, shown as an example of how the roles can be
 divided. It is not a recommendation and your needs may differ.
 
-- A Claude-family model, used through a Claude subscription or the Anthropic
-  API, serves the Orchestrator, the default Worker, the Advisor and the
-  Evaluator.
-- A GPT/Codex-family model, used through a Codex subscription or the OpenAI
-  API, serves the Explorer, the Planner, the default Reviewer, the WebResearcher
-  and the MultimodalLooker.
+- A Claude-family model, used through a Claude subscription, serves the
+  Orchestrator, the default Worker, the Advisor and the Evaluator.
+- A GPT/Codex-family model, used through a Codex subscription, serves the
+  Explorer, the Planner, the default Reviewer, the WebResearcher and the
+  MultimodalLooker.
 - The `quick` category of the Worker uses a GPT-family model, while the default
   Worker is a Claude-family model.
-- Because the default Worker is Claude-family, the final review of its work is
-  done by a GPT-family Reviewer, so the two sides check each other.
+- The final-review candidates set for the Claude-family default Worker are
+  GPT-family models, so its work is checked by a different family. The author
+  configured this on purpose; evorch would have used the same family if it had
+  been set that way.
 
-This is only one arrangement. A single provider works as well, and the
-subscriptions and APIs mentioned above are simply the ones this author happens
-to use. The best assignment for you depends on the models you can reach and on
-what you measure.
+If you have no subscription, the same two families can also be used through the
+Anthropic API (Claude) and the OpenAI API (GPT/Codex). That is an alternative
+for you, not part of this author's setup.
+
+This is only one arrangement. A single provider works as well. The best
+assignment for you depends on the models you can reach and on what you measure.
