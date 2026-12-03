@@ -146,8 +146,6 @@ evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunSto
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::host_input_origins	arg: StorageError::Io(e.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::latest_ledgers	arg: StorageError::Io(e.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::latest_terminal_named	arg: StorageError::Io(error.to_string()) [in closure]	1
-evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::learning_lineage_contexts	arg: StorageError::Io(error.to_string()) [in closure]	1
-evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::learning_source_contexts	arg: StorageError::Io(error.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::ledger_entries	arg: StorageError::Io(error.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::pending_questions	arg: StorageError::Io(e.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::restore_bundle	arg: StorageError::Io(error.to_string()) [in closure]	1
