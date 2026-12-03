@@ -954,13 +954,7 @@ fn exclusion_diagnostics_use_only_the_selected_or_unique_unprocessed_cut() {
         apply(&db, &tx, RestartMutation::Commit)
     };
     let old = capture("already-processed", "old reason");
-    apply(
-        &db,
-        &old,
-        RestartMutation::Abort {
-            reason: "already dealt with".into(),
-        },
-    );
+    apply(&db, &old, RestartMutation::QuarantineCold);
     let current = capture("actual-cut", "current reason");
     let boot = boot(&db, "config", 2);
     let one = db.cold_excluded_children(&boot, None).unwrap();
@@ -977,13 +971,7 @@ fn exclusion_diagnostics_use_only_the_selected_or_unique_unprocessed_cut() {
     let selected_only = db.cold_excluded_children(&boot, Some(&selected)).unwrap();
     assert_eq!(selected_only.len(), 1);
     assert_eq!(selected_only[0].member.reason, "current reason");
-    apply(
-        &db,
-        &competing,
-        RestartMutation::Abort {
-            reason: "not chosen".into(),
-        },
-    );
+    apply(&db, &competing, RestartMutation::QuarantineCold);
     // An inconsistent exclusion does not masquerade as an old valid cut. The
     // diagnostic read cannot change either restart's phase or revision.
     db.conn.execute("UPDATE restart_excluded_members SET reason='corrupt' WHERE restart_id='actual-cut' AND run_id='child'", []).unwrap();
