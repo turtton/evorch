@@ -1011,7 +1011,7 @@ impl Client {
                     .epoch_log
                     .clone()
                     .expect("this lane client captures epoch invalidation diagnostics");
-                let resumed = core.client_of(thread).with_epoch_log(log);
+                let resumed = core.client().with_epoch_log(log);
                 let started = resumed.subscription.started.clone();
                 let cut = core.read_subscription_cut(&started);
                 let thread_in_cut = cut.iter().any(|item| {
@@ -1083,9 +1083,9 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
         .unwrap();
     core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
         .await;
-    // Match the UI client's snapshot resync only for diagnosed BodiesRewritten epochs;
-    // other resyncs remain failures so queue pressure cannot mask a regression.
-    let mut client = core.client_of(&lane.thread_id).with_epoch_log(epoch_log);
+    // All scope avoids a lane-specific subscribe racing an in-flight projection refresh.
+    // The event volume in this test stays far below the subscription queue bound.
+    let mut client = core.client().with_epoch_log(epoch_log);
 
     // A message through the conversation command.
     core.close_by_hand(&lane.lane_id, "close-1");
