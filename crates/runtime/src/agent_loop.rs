@@ -17,6 +17,7 @@ mod identical_calls;
 #[cfg(test)]
 mod idle_adoption_tests;
 mod idle_compaction;
+mod idle_learning;
 mod mcp_setup;
 mod messages;
 mod observability;
@@ -2344,6 +2345,11 @@ impl LoopState {
         } else {
             None
         };
+        let mut learning_idle = if turn_completed_wait {
+            self.begin_learning_idle()
+        } else {
+            None
+        };
         loop {
             if !self
                 .quiesce_safe_point(crate::checkpoint::CheckpointBoundary::BeforeModelRequest)
@@ -2353,7 +2359,13 @@ impl LoopState {
             }
             use wake_adoption::InputWake;
             match self
-                .next_input_wake_with_idle(&mut quiesce, &mut deliveries, &mut answers, &mut idle)
+                .next_input_wake_with_idle(
+                    &mut quiesce,
+                    &mut deliveries,
+                    &mut answers,
+                    &mut idle,
+                    &mut learning_idle,
+                )
                 .await
             {
                 InputWake::Idle(event) => {
@@ -2370,6 +2382,19 @@ impl LoopState {
                             idle_compaction::IdleEvent::Archive => {
                                 self.idle_archive_changed(wait);
                                 runtime.shared.idle_compaction.note_decision();
+                            }
+                        }
+                    }
+                    continue;
+                }
+                InputWake::Learning(event) => {
+                    if let Some(learning) = learning_idle.as_mut() {
+                        match event {
+                            idle_learning::LearningIdleEvent::Due => {
+                                self.learning_idle_due(learning, &quiesce, &deliveries, &answers);
+                            }
+                            idle_learning::LearningIdleEvent::Descendants => {
+                                self.learning_idle_changed(learning);
                             }
                         }
                     }

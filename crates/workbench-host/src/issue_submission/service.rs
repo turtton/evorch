@@ -125,6 +125,12 @@ fn scope(actor: &VerifiedLocal, project: &ProjectId) -> ledger::IssueScope {
 
 impl IssueSubmission {
     pub(crate) fn new(handles: &AreaHandles) -> Result<Self, WorkbenchError> {
+        let owned: Arc<dyn Runner> = Arc::new(gh::OwnedRunner {
+            ledger: handles.spawn_ledger.clone(),
+            cwd: handles.config_dir.clone(),
+        });
+        #[cfg(test)]
+        let owned = super::runner_seam::injected().unwrap_or(owned);
         Ok(Self(Arc::new(Shared {
             config_dir: handles.config_dir.clone(),
             collector_enabled: handles.config.self_improvement.enabled,
@@ -134,10 +140,7 @@ impl IssueSubmission {
             redactor: SecretRedactor::from_env(),
             version: render::version(),
             epoch: uuid::Uuid::new_v4().to_string(),
-            runner: Arc::new(gh::OwnedRunner {
-                ledger: handles.spawn_ledger.clone(),
-                cwd: handles.config_dir.clone(),
-            }),
+            runner: owned,
             tasks: handles.tasks.clone(),
             projection: handles.source("improvement")?,
             transient: Mutex::new(Transient::default()),

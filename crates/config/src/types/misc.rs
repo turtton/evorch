@@ -101,6 +101,10 @@ pub struct SelfImprovementConfig {
     pub collect_diagnostics: bool,
     /// 承認済み lesson からの候補収集。既定 true (enabled=false なら何もしない)。
     pub collect_lessons: bool,
+    /// `[self_improvement]` の `enabled = true`、`collect_lessons = true`、`auto_on_boundaries = true` を設定して
+    /// **core を再起動**すると、学習用 route がある場合に lane close・10 分継続した idle で learning が起動する
+    /// （既定無効、issue 自動送信なし）。日次の learning 枠は Goal／Done と共有する。
+    pub auto_on_boundaries: bool,
 }
 
 impl Default for SelfImprovementConfig {
@@ -114,6 +118,7 @@ impl Default for SelfImprovementConfig {
             duplicate_cooldown_secs: 86_400,
             collect_diagnostics: true,
             collect_lessons: true,
+            auto_on_boundaries: false,
         }
     }
 }

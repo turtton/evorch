@@ -370,6 +370,13 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// Joins every learning task started so far, boundary jobs included, with no change to
+    /// the gates: what a test waits on instead of the clock.
+    #[doc(hidden)]
+    pub async fn join_learning_tasks(&self) -> Result<(), String> {
+        self.shared.learning_executions.tasks.drain().await
+    }
+
     /// Synchronous, memory-only guard used in the coordinator capture mutex.
     /// Once sealed, no cleanup/scan/pipeline tail may start in the old image.
     pub fn seal_learning_for_capture(&self) -> Result<(), String> {

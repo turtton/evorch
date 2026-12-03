@@ -162,6 +162,14 @@ struct Fixture {
 }
 
 fn stored_runtime(config: &storage::StorageConfig, limit: Option<u32>) -> Fixture {
+    stored_runtime_with(config, limit, |runtime, _| runtime)
+}
+
+fn stored_runtime_with(
+    config: &storage::StorageConfig,
+    limit: Option<u32>,
+    configure: impl FnOnce(AgentRuntime, &storage::Storage) -> AgentRuntime,
+) -> Fixture {
     let store = storage::Storage::open(config.clone()).unwrap();
     let bus = Arc::new(EventBus::new(4096));
     let events = bus.subscribe();
@@ -177,6 +185,7 @@ fn stored_runtime(config: &storage::StorageConfig, limit: Option<u32>) -> Fixtur
         runtime = runtime.with_uncollected_lane_open_limit(limit);
     }
     let runtime = runtime.with_run_store(runtime::RunStore::open(config, store.handle()).unwrap());
+    let runtime = configure(runtime, &store);
     Fixture {
         store,
         model,
@@ -498,4 +507,213 @@ async fn a_lane_that_reports_again_after_its_close_forms_a_new_observed_episode(
     let suppressed: Vec<_> = candidates.iter().filter(|c| c.code == CODE).collect();
     assert_eq!(suppressed.len(), 1, "{candidates:?}");
     assert_eq!(suppressed[0].occurrences, 2, "{:?}", suppressed[0]);
+}
+
+/// A close that is recorded asks for learning from the lane's own conversation, whoever
+/// closed it; a close that already stood does not ask again. The request is answered on
+/// its own (here: skipped, because boundary learning is not enabled).
+#[tokio::test]
+async fn a_recorded_close_asks_for_learning_from_the_lanes_own_root_once() {
+    use runtime::learning_boundary::{BoundaryOutcome, BoundarySkip, BoundaryTrigger};
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("close-learning.db"),
+        ..Default::default()
+    };
+    let mut f = stored_runtime(&config, None);
+    let mut results = f.runtime.subscribe_boundary_results();
+    let lead = f
+        .runtime
+        .delegate_chat(
+            "progress-lead",
+            Role::Orchestrator,
+            "coordinate".into(),
+            lead_config(None),
+        )
+        .unwrap();
+    waiting(&mut f.events, lead).await;
+    let mut roots = Vec::new();
+    let mut lanes = Vec::new();
+    for name in ["by-lead", "by-person"] {
+        let opened = command(&mut f, lead, &format!("open:{name}")).await;
+        assert_eq!(opened["created"], true, "{opened}");
+        roots.push(
+            opened["root_run_id"]
+                .as_str()
+                .unwrap()
+                .parse::<RunId>()
+                .unwrap(),
+        );
+        lanes.push(opened["lane_id"].as_str().unwrap().to_owned());
+    }
+
+    f.store
+        .handle()
+        .append_lane_report(&lanes[0], 1, report(), 2)
+        .unwrap();
+    lead_closes(&mut f, lead, &lanes[0]).await;
+    let first = results.recv().await.unwrap();
+    assert_eq!(
+        first.root, roots[0],
+        "the lane's root, not the closing lead"
+    );
+    assert_eq!(
+        first.outcome,
+        BoundaryOutcome::Skipped(BoundarySkip::Disabled)
+    );
+    assert!(matches!(first.trigger, BoundaryTrigger::Close { .. }));
+
+    human_closes(&f, &lanes[1], true);
+    let second = results.recv().await.unwrap();
+    assert_eq!(second.root, roots[1]);
+    assert!(matches!(second.trigger, BoundaryTrigger::Close { .. }));
+
+    // The close of the first lane already stands: asking again records nothing new.
+    let now = f
+        .store
+        .handle()
+        .lane_close_context(lanes[0].clone())
+        .unwrap();
+    let again = f.runtime.close_lane_from_host(
+        runtime::lane_management::LaneHumanContext,
+        runtime::lane_close::HumanLaneCloseRequest {
+            lane_id: lanes[0].clone(),
+            ready_seq: None,
+            expected_management_revision: now.management_revision,
+            expected_request_revision: now.request_revision,
+            discard: true,
+            note: "again".into(),
+            surface: "web".into(),
+            client_id: None,
+        },
+    );
+    assert!(
+        matches!(&again, Ok(result) if format!("{:?}", result.outcome) == "AlreadyClosed"),
+        "{again:?}"
+    );
+    assert!(matches!(
+        results.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    finish(&f, roots, lead).await;
+}
+
+/// A lane saved by an earlier core and closed after a restart is learned from under the
+/// project it worked in, found from its own stored thread; one whose project cannot be
+/// found is not learned from, and never filed under the core's own project.
+#[tokio::test]
+async fn a_saved_lane_closed_after_a_restart_is_filed_under_its_own_project_or_not_at_all() {
+    use runtime::learning_boundary::{BoundaryOutcome, BoundarySkip};
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("restart-close.db"),
+        ..Default::default()
+    };
+    let project = tempfile::tempdir().unwrap();
+    let slug = format!(
+        "slug:{}",
+        project.path().file_name().unwrap().to_string_lossy()
+    );
+
+    // The first core: one lead works in the project, another in none; each opens a lane.
+    let mut f = stored_runtime(&config, None);
+    let mut leads = Vec::new();
+    let mut roots = Vec::new();
+    let mut lanes = Vec::new();
+    for (thread, project_root) in [
+        ("placed-lead", Some(project.path().to_path_buf())),
+        ("bare-lead", None),
+    ] {
+        let lead = f
+            .runtime
+            .delegate_chat(
+                thread,
+                Role::Orchestrator,
+                "coordinate".into(),
+                RunConfig {
+                    project_root,
+                    ..lead_config(None)
+                },
+            )
+            .unwrap();
+        waiting(&mut f.events, lead).await;
+        let opened = command(&mut f, lead, &format!("open:{thread}")).await;
+        assert_eq!(opened["created"], true, "{opened}");
+        let lane_root: RunId = opened["root_run_id"].as_str().unwrap().parse().unwrap();
+        waiting(&mut f.events, lane_root).await;
+        lanes.push(opened["lane_id"].as_str().unwrap().to_owned());
+        roots.push(lane_root);
+        leads.push(lead);
+    }
+    for run in roots.iter().chain(&leads).copied() {
+        f.runtime.cancel(run).unwrap();
+    }
+    for run in roots.iter().chain(&leads).copied() {
+        f.runtime.wait(run).await.unwrap();
+    }
+    drop(f);
+
+    // The restarted core starts in a project of its own, and holds none of the lanes' runs.
+    let g = stored_runtime_with(&config, None, |runtime, store| {
+        runtime
+            .with_project_slugs(Arc::new(|root| {
+                format!("slug:{}", root.file_name().unwrap().to_string_lossy())
+            }))
+            .with_learning(runtime::memory_queue::LearningSettings {
+                writer: store.handle(),
+                storage: config.clone(),
+                project: "startup-project".into(),
+                quick: runtime::ModelPreference {
+                    profile: "quick".into(),
+                    model: None,
+                    reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                },
+            })
+            .with_self_improvement(runtime::self_improvement::ImprovementSettings {
+                writer: store.handle(),
+                project: "startup-project".into(),
+                policy: runtime::self_improvement::ImprovementPolicy {
+                    auto_on_boundaries: true,
+                    ..Default::default()
+                },
+            })
+    });
+    let mut results = g.runtime.subscribe_boundary_results();
+
+    human_closes(&g, &lanes[0], true);
+    let placed = results.recv().await.unwrap();
+    assert_eq!(placed.root, roots[0]);
+    let BoundaryOutcome::Admitted { task_id } = placed.outcome else {
+        panic!(
+            "the lane of a known project is learned from: {:?}",
+            placed.outcome
+        );
+    };
+    let job = g
+        .runtime
+        .learning_job_queue()
+        .unwrap()
+        .job(&task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.project, slug, "not the core's startup project");
+    g.runtime.join_learning_tasks().await.unwrap();
+
+    human_closes(&g, &lanes[1], true);
+    let bare = results.recv().await.unwrap();
+    assert_eq!(bare.root, roots[1]);
+    assert_eq!(
+        bare.outcome,
+        BoundaryOutcome::Skipped(BoundarySkip::NoProject)
+    );
+    assert!(
+        g.runtime
+            .learning_job_queue()
+            .unwrap()
+            .source_has_open_job(&roots[1].to_string())
+            .map(|open| !open)
+            .unwrap()
+    );
 }

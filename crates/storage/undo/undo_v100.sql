@@ -1,3 +1,5 @@
 -- Test fixture only: reproduce the v99 shape.
-DROP TABLE discord_notices;
-DROP TABLE discord_scan_state;
+DROP TABLE learning_progress_messages;
+DROP TABLE learning_progress_runs;
+DROP TABLE learning_progress;
+ALTER TABLE learning_claims DROP COLUMN is_boundary;

@@ -5025,6 +5025,432 @@ async fn learning_wire_case(retry: bool) {
     harness.runtime.wait(root).await.unwrap();
 }
 
+// Given: an open conversation whose idle debounce passes on an injected clock
+// When: a background learning pass runs and the user then continues
+// Then: the pass is its own internal run; the conversation's next request is its last
+// request plus the new input, with unchanged model/settings, and keeps its cache prefix
+#[tokio::test]
+async fn idle_boundary_learning_is_isolated_from_the_conversation_wire_prefix() {
+    use runtime::idle_compaction::ManualIdleClock;
+    use runtime::learning_boundary::{BoundaryOutcome, IDLE_DEBOUNCE};
+    let mut harness = harness(
+        vec![
+            text_response("First answer"),
+            ScriptedResponse::tool_call(
+                "inspect",
+                MODEL,
+                0,
+                "inspect",
+                "inspect_learning_source",
+                ["{}"],
+            ),
+            text_response("No reusable lesson"),
+            text_response("Second answer"),
+        ],
+        1_000_000,
+    );
+    let config = storage::StorageConfig {
+        db_path: harness._directory.path().join("boundary-learning.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let clock = ManualIdleClock::new();
+    harness.runtime = harness
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap())
+        .with_idle_clock(clock.clone())
+        .with_learning(runtime::memory_queue::LearningSettings {
+            writer: storage.handle(),
+            storage: config.clone(),
+            project: "test".into(),
+            quick: runtime::ModelPreference {
+                profile: "local".into(),
+                model: None,
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            },
+        })
+        .with_self_improvement(runtime::self_improvement::ImprovementSettings {
+            writer: storage.handle(),
+            project: "test".into(),
+            policy: runtime::self_improvement::ImprovementPolicy {
+                auto_on_boundaries: true,
+                ..Default::default()
+            },
+        })
+        .with_learning_origin(runtime::learning_jobs::current_origin(
+            storage::learning_jobs::LearningOriginKind::Core,
+            Some("boundary-wire".into()),
+        ));
+    let mut results = harness.runtime.subscribe_boundary_results();
+    let root = harness.runtime.reserve_run_id();
+    harness
+        .runtime
+        .bind_thread_root("boundary-cache", root)
+        .unwrap();
+    harness
+        .runtime
+        .spawn_reserved(
+            root,
+            None,
+            Role::Worker,
+            "Summarize the options",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut events = through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let BoundaryOutcome::Admitted { task_id } = results.recv().await.unwrap().outcome else {
+        panic!("the idle conversation must be admitted");
+    };
+    let mut changed = harness.runtime.subscribe_learning_changes();
+    while !harness
+        .runtime
+        .learning_job_status(&task_id)
+        .unwrap()
+        .is_some_and(|job| job.state.is_terminal())
+    {
+        changed.changed().await.unwrap();
+    }
+    harness
+        .runtime
+        .send_message(root, "Clarify the conclusion".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await);
+
+    let requests = chat_requests(&harness);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(harness.mock.remaining_scripts(), 0);
+    // The internal pass occupies wire calls 1 and 2, not the conversation.
+    for (before, after) in [(0, 3), (1, 2)] {
+        assert_append_only(CacheProtocol::OpenAi, &requests[before], &requests[after]).unwrap();
+    }
+    assert_ne!(requests[0]["tools"], requests[1]["tools"]);
+    for field in ["model", "tools", "temperature", "reasoning_effort"] {
+        assert_eq!(
+            requests[0][field], requests[3][field],
+            "{field} of the conversation is unchanged by a learning pass"
+        );
+    }
+    assert_eq!(requests[0]["messages"][0], requests[3]["messages"][0]);
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Provider(ProviderEvent::RequestCompleted {
+                run_id: Some(run),
+                input_tokens,
+                cache_read_tokens,
+                ..
+            }) if run == &root.to_string() => Some((*input_tokens, *cache_read_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage.len(), 2);
+    assert!(
+        usage[1].1 >= usage[0].0,
+        "the conversation's input prefix stays cached after a background pass"
+    );
+    harness
+        .runtime
+        .stop(root, runtime::StopScope::SelfOnly)
+        .unwrap();
+    harness.runtime.wait(root).await.unwrap();
+}
+
+// Given: an open conversation learned from at its idle boundary, whose lessons are approved
+// When: the pass promotes them, the user continues, and a new task starts afterwards
+// Then: the source conversation's next request is its last request plus the new input (the
+//       sent ToolResult, system, tools, settings and cache key unchanged), the promoted
+//       project lesson enters only the new task, and the harness lesson enters nothing
+//       The input-derived mock cache must also serve the next turn from the whole input of the
+//       last request before the pass, and the run-derived affinity key (where the wire has
+//       one) must be present and unchanged.
+#[tokio::test]
+async fn a_promoted_boundary_lesson_reaches_only_new_tasks_and_leaves_the_source_prefix_alone() {
+    promoted_boundary_scenario(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn a_promoted_boundary_lesson_keeps_the_responses_prefix_and_affinity_key() {
+    promoted_boundary_scenario(Wire::Responses).await;
+}
+
+async fn promoted_boundary_scenario(wire: Wire) {
+    use runtime::idle_compaction::ManualIdleClock;
+    use runtime::learning_boundary::{BoundaryOutcome, IDLE_DEBOUNCE};
+    const PROJECT_LESSON: &str = "Keep one small reviewed step per commit";
+    const HARNESS_LESSON: &str = "The read tool needs an explicit index";
+    // The last message of the source (the assistant's answer), as the pass cites it. The
+    // revision part counts the saves of the run, which the Responses wire makes once more.
+    let reference = match wire {
+        Wire::ChatCompletions => "run-1@6:m4:b0",
+        Wire::Responses | Wire::Codex => "run-1@7:m4:b0",
+    };
+    let call = |id: &str, name: &str, input: Value| {
+        ScriptedResponse::tool_call(id, MODEL, 0, id, name, [input.to_string()])
+    };
+    let submit = |id: &str, candidate: &str| {
+        call(
+            id,
+            "submit_lesson_review",
+            json!({"candidate_id":candidate,"verdict":"approve",
+                   "rationale":"Checked the cited message",
+                   "evidence_refs":[reference]}),
+        )
+    };
+    let mut harness = harness_with_wire(
+        wire,
+        vec![
+            // The conversation: a tool round, then its answer.
+            read_response(0),
+            text_response("First answer"),
+            // The extraction pass: one project lesson and one harness lesson.
+            call(
+                "inspect",
+                "inspect_learning_source",
+                json!({"run_id":"run-1"}),
+            ),
+            call(
+                "stack-project",
+                "stack_lesson_candidate",
+                json!({"content":PROJECT_LESSON,"evidence_refs":[reference],"scope":"project"}),
+            ),
+            call(
+                "stack-harness",
+                "stack_lesson_candidate",
+                json!({"content":HARNESS_LESSON,"evidence_refs":[reference],"scope":"harness"}),
+            ),
+            text_response("Two candidates"),
+            // The independent review approves both.
+            call("list", "list_lesson_candidates", json!({})),
+            call(
+                "review-source",
+                "inspect_learning_source",
+                json!({"run_id":"run-1"}),
+            ),
+            submit("approve-project", "lesson-run-2-1"),
+            submit("approve-harness", "lesson-run-2-2"),
+            text_response("Reviewed"),
+            // The conversation continues, then a new task starts.
+            text_response("Second answer"),
+            text_response("New task answer"),
+        ],
+        1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
+    );
+    let config = storage::StorageConfig {
+        db_path: harness._directory.path().join("boundary-promote.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let clock = ManualIdleClock::new();
+    harness.runtime = harness
+        .runtime
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap())
+        .with_idle_clock(clock.clone())
+        .with_learning(runtime::memory_queue::LearningSettings {
+            writer: storage.handle(),
+            storage: config.clone(),
+            project: "test".into(),
+            quick: runtime::ModelPreference {
+                profile: "local".into(),
+                model: None,
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            },
+        })
+        .with_self_improvement(runtime::self_improvement::ImprovementSettings {
+            writer: storage.handle(),
+            project: "test".into(),
+            policy: runtime::self_improvement::ImprovementPolicy {
+                auto_on_boundaries: true,
+                ..Default::default()
+            },
+        })
+        .with_learning_origin(runtime::learning_jobs::current_origin(
+            storage::learning_jobs::LearningOriginKind::Core,
+            Some("boundary-promote".into()),
+        ));
+    let mut results = harness.runtime.subscribe_boundary_results();
+    let root = harness.runtime.reserve_run_id();
+    harness
+        .runtime
+        .bind_thread_root("boundary-promote", root)
+        .unwrap();
+    harness
+        .runtime
+        .spawn_reserved(
+            root,
+            None,
+            Role::Worker,
+            "Summarize the options",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut events = through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let BoundaryOutcome::Admitted { .. } = results.recv().await.unwrap().outcome else {
+        panic!("the idle conversation must be admitted");
+    };
+    harness.runtime.join_learning_tasks().await.unwrap();
+
+    // Both lessons were approved and promoted by the review alone.
+    let db = storage::Database::open(&config).unwrap();
+    let promoted: Vec<_> = db
+        .search_memory("test", "", Some(storage::memory::MemoryStatus::Promoted))
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.lesson.content.clone(), entry.lesson.scope))
+        .collect();
+    assert_eq!(promoted.len(), 2, "{promoted:?}");
+
+    harness
+        .runtime
+        .send_message(root, "Clarify the conclusion".into())
+        .unwrap();
+    events.extend(through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await);
+
+    // A new task captures what is promoted at its start, as a host does for a new task.
+    let boundary = runtime::memory::MemoryBoundary::capture(&config, "test").unwrap();
+    let new_task = harness.runtime.reserve_run_id();
+    harness
+        .runtime
+        .spawn_reserved(
+            new_task,
+            None,
+            Role::Worker,
+            "Start something new",
+            RunConfig {
+                memory: Some(boundary),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    harness.runtime.wait(new_task).await.unwrap();
+
+    let requests: Vec<Value> = harness
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == wire.path())
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(requests.len(), 13);
+    assert_eq!(harness.mock.remaining_scripts(), 0);
+    // The conversation's request before the pass (its answer) and its next one.
+    assert_append_only(wire.protocol(), &requests[1], &requests[11]).unwrap();
+    assert_append_only(wire.protocol(), &requests[0], &requests[11]).unwrap();
+    for field in ["model", "tools"] {
+        assert_eq!(
+            requests[0][field], requests[11][field],
+            "{field} of the conversation is unchanged by the pass and its promotion"
+        );
+    }
+    if matches!(wire, Wire::ChatCompletions) {
+        for field in ["temperature", "reasoning_effort"] {
+            assert_eq!(requests[0][field], requests[11][field], "{field}");
+        }
+    }
+    // The input-derived mock cache serves the next turn from the whole input of the last
+    // request that preceded the pass.
+    let usage = completed_requests(&events, root);
+    assert_eq!(usage.len(), 3, "{usage:?}");
+    assert!(
+        usage[2].1 >= usage[1].0,
+        "the conversation's whole previous input stays cached across the pass and its promotion: {usage:?}"
+    );
+    if matches!(wire, Wire::Responses) {
+        // The affinity key is the source run's, present before and after the promotion; the
+        // background pass runs under its own keys and the new task under its own.
+        for index in [0, 1, 11] {
+            assert_eq!(
+                requests[index]["prompt_cache_key"],
+                root.to_string(),
+                "request {index}"
+            );
+        }
+        assert_eq!(requests[12]["prompt_cache_key"], new_task.to_string());
+        for (index, request) in requests.iter().enumerate().take(11).skip(2) {
+            assert_ne!(
+                request["prompt_cache_key"],
+                root.to_string(),
+                "the pass is not the conversation: request {index}"
+            );
+        }
+        let developer = |request: &Value| {
+            request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["role"] == "developer")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(developer(&requests[0]), developer(&requests[11]));
+    } else {
+        assert_eq!(requests[0]["messages"][0], requests[11]["messages"][0]);
+    }
+    let sent_tool_results = |request: &Value| -> Vec<Value> {
+        match wire {
+            Wire::ChatCompletions => request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .cloned()
+                .collect(),
+            Wire::Responses | Wire::Codex => request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .cloned()
+                .collect(),
+        }
+    };
+    assert!(!sent_tool_results(&requests[1]).is_empty());
+    assert_eq!(
+        sent_tool_results(&requests[1]),
+        sent_tool_results(&requests[11])
+    );
+    assert!(
+        !requests[11].to_string().contains(PROJECT_LESSON),
+        "a promoted lesson is not added to the running conversation"
+    );
+    // Only the new task starts with the project lesson, and no task gets the harness lesson.
+    let new_task_request = requests[12].to_string();
+    assert!(new_task_request.contains(PROJECT_LESSON));
+    for index in [0, 1, 11, 12] {
+        assert!(
+            !requests[index].to_string().contains(HARNESS_LESSON),
+            "request {index}"
+        );
+    }
+    harness
+        .runtime
+        .stop(root, runtime::StopScope::SelfOnly)
+        .unwrap();
+    harness.runtime.wait(root).await.unwrap();
+}
+
 struct DirectFactory;
 impl runtime::SandboxFactory for DirectFactory {
     fn build(

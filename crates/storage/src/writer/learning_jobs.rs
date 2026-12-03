@@ -22,6 +22,18 @@ impl StorageHandle {
         }
     }
 
+    /// Record a source root as seen without admitting a job, claiming a root or spending
+    /// quota. `false` when the stored progress moved since it was read.
+    ///
+    /// # Errors
+    /// Returns an error for SQLite failure or a closed writer.
+    pub fn record_learning_baseline(
+        &self,
+        writes: Vec<crate::learning_progress::ProgressWrite>,
+    ) -> Result<bool, StorageError> {
+        self.learning_applied(Write::Baseline(writes))
+    }
+
     /// Fenced CAS. On an unknown ACK, read back this same job/key before any retry.
     pub fn write_learning_attempt(
         &self,

@@ -31,17 +31,27 @@ struct HeldModel(
     tokio::sync::Notify,
     tokio::sync::watch::Sender<bool>,
     std::sync::atomic::AtomicUsize,
+    /// A script for the learning passes, when a test wants them to go all the way through.
+    Mutex<Option<Arc<LearningScript>>>,
 );
 
 #[async_trait]
 impl runtime::AgentModel for HeldModel {
     async fn complete(
         &self,
-        _: &runtime::AgentInvocationContext,
+        invocation: &runtime::AgentInvocationContext,
         _: runtime::Role,
-        _: &[providers::Message],
+        messages: &[providers::Message],
         _: &[providers::ToolSpec],
     ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+        let script = self.3.lock().unwrap().clone();
+        if let Some(script) = script
+            && let Some(response) = script
+                .respond(invocation.category.as_deref(), messages)
+                .await
+        {
+            return Ok(response);
+        }
         self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.0.notify_one();
         let _ = self.1.subscribe().wait_for(|open| *open).await;
@@ -59,6 +69,132 @@ impl runtime::AgentModel for HeldModel {
     }
     fn selected_model(&self, _: runtime::Role, _: Option<&str>) -> String {
         "idle-model".into()
+    }
+}
+
+/// The learning passes of one source, answered tool call by tool call. The extraction and
+/// the review each stay held at their model until their gate (`extract_gate`,
+/// `review_gate`) is opened, so a test decides when each stage begins and ends.
+struct LearningScript {
+    source: String,
+    extract_gate: tokio::sync::watch::Sender<bool>,
+    review_gate: tokio::sync::watch::Sender<bool>,
+}
+
+impl LearningScript {
+    fn new(source: String) -> Self {
+        Self {
+            source,
+            extract_gate: tokio::sync::watch::channel(false).0,
+            review_gate: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    fn call(id: &str, name: &str, input: serde_json::Value) -> providers::ChatResponse {
+        Self::reply(
+            providers::ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+            },
+            providers::FinishReason::ToolUse,
+        )
+    }
+
+    fn reply(
+        block: providers::ContentBlock,
+        finish_reason: providers::FinishReason,
+    ) -> providers::ChatResponse {
+        providers::ChatResponse {
+            usage_reported: true,
+            message: providers::Message {
+                role: providers::Role::Assistant,
+                content: vec![block],
+            },
+            usage: Default::default(),
+            finish_reason,
+        }
+    }
+
+    /// The JSON result of the tool call `id`, once the pass has made it.
+    fn result(messages: &[providers::Message], id: &str) -> Option<serde_json::Value> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                providers::ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } if tool_call_id == id => match &content[0] {
+                    providers::ToolResultContent::Text { text } => serde_json::from_str(text).ok(),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    async fn respond(
+        &self,
+        category: Option<&str>,
+        messages: &[providers::Message],
+    ) -> Option<providers::ChatResponse> {
+        match category {
+            Some("lesson") => {
+                let _ = self.extract_gate.subscribe().wait_for(|open| *open).await;
+                let Some(source) = Self::result(messages, "source") else {
+                    return Some(Self::call(
+                        "source",
+                        "inspect_learning_source",
+                        serde_json::json!({"run_id": self.source}),
+                    ));
+                };
+                if Self::result(messages, "stack").is_none() {
+                    let reference = source["records"].as_array()?.last()?["reference"].clone();
+                    return Some(Self::call(
+                        "stack",
+                        "stack_lesson_candidate",
+                        serde_json::json!({"content":"Keep an explicit drain barrier",
+                            "evidence_refs":[reference], "scope":"harness"}),
+                    ));
+                }
+            }
+            Some("lesson_review") => {
+                let _ = self.review_gate.subscribe().wait_for(|open| *open).await;
+                if Self::result(messages, "list").is_none() {
+                    return Some(Self::call(
+                        "list",
+                        "list_lesson_candidates",
+                        serde_json::json!({}),
+                    ));
+                }
+                if Self::result(messages, "source").is_none() {
+                    return Some(Self::call(
+                        "source",
+                        "inspect_learning_source",
+                        serde_json::json!({"run_id": self.source}),
+                    ));
+                }
+                if Self::result(messages, "review").is_none() {
+                    let listed = Self::result(messages, "list")?;
+                    let candidate = &listed["candidates"][0];
+                    return Some(Self::call(
+                        "review",
+                        "submit_lesson_review",
+                        serde_json::json!({"candidate_id":candidate["id"], "verdict":"approve",
+                            "rationale":"Checked recorded source",
+                            "evidence_refs":candidate["evidence_refs"]}),
+                    ));
+                }
+            }
+            _ => return None,
+        }
+        Some(Self::reply(
+            providers::ContentBlock::Text {
+                text: "Done".into(),
+            },
+            providers::FinishReason::Stop,
+        ))
     }
 }
 
@@ -335,6 +471,11 @@ async fn running(runtime: &runtime::AgentRuntime, run: runtime::RunId) {
 }
 
 async fn start() -> World {
+    start_with_config(None).await
+}
+
+/// As [`start`], with a `config.toml` the core reads when it boots.
+async fn start_with_config(config: Option<&str>) -> World {
     // The sockets live below the directory, so the path stays short.
     let dir = test_socket_dir::SplitDir::new();
     let root_dir = dir.path().canonicalize().unwrap();
@@ -343,10 +484,14 @@ async fn start() -> World {
         serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[],"threads":[]}).to_string(),
     )
     .unwrap();
+    if let Some(config) = config {
+        std::fs::write(root_dir.join("config.toml"), config).unwrap();
+    }
     let model = Arc::new(HeldModel(
         tokio::sync::Notify::new(),
         tokio::sync::watch::channel(true).0,
         std::sync::atomic::AtomicUsize::new(0),
+        Mutex::new(None),
     ));
     let boot = BootstrappedHost::open_with_test_seams(
         BootstrapOptions {
@@ -1980,6 +2125,168 @@ fn command_name(command: &Command) -> String {
         .nth(1)
         .unwrap_or(&debug)
         .to_owned()
+}
+
+const LEARNING_CONFIG: &str = r#"
+[providers.local]
+type = "anthropic-subscription"
+api_protocol = "anthropic-messages"
+base_url = "http://127.0.0.1:1/v1"
+credential = { type = "keyring", service = "evorch", account = "boundary-e2e-unused" }
+models = ["test"]
+default_model = "test"
+[[routing.routes.worker]]
+profile = "local"
+[agents.worker.categories.quick]
+models = [{route = "worker"}]
+[self_improvement]
+enabled = true
+auto_on_boundaries = true
+[tools.browser]
+enabled = false
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reconnect_and_a_failure()
+ {
+    let world = start_with_config(Some(LEARNING_CONFIG)).await;
+    let other = "other";
+    let other_root = start_chat(&world.backend, &world.project, other);
+    waiting(&world.boot.runtime, other_root).await;
+
+    // The extraction request is held at the model, so the job stays in its stage.
+    world.model.1.send_replace(false);
+    let requests_before = world.model.2.load(std::sync::atomic::Ordering::SeqCst);
+    let handle = world
+        .boot
+        .runtime
+        .request_boundary_learning(runtime::learning_boundary::BoundaryRequest {
+            root: world.lead,
+            thread_id: LEAD.into(),
+            trigger: runtime::learning_boundary::BoundaryTrigger::Close {
+                close_id: "close-e2e".into(),
+            },
+        })
+        .unwrap();
+    let mut outcome = handle.outcome;
+    let admitted = outcome
+        .wait_for(|outcome| {
+            !matches!(
+                outcome,
+                runtime::learning_boundary::BoundaryOutcome::Pending
+            )
+        })
+        .await
+        .unwrap()
+        .clone();
+    assert!(
+        matches!(
+            admitted,
+            runtime::learning_boundary::BoundaryOutcome::Admitted { .. }
+        ),
+        "{admitted:?}"
+    );
+    turns_reached(&world.model, requests_before + 1).await;
+
+    let source = world.lead.to_string();
+    let stage = format!("Learning from {source}: extracting");
+    let mut desktop = world.desktop();
+    desktop.select(LEAD);
+    desktop.until(|d| d.shows(&stage)).await;
+    let web = world.web_execution("learning-web").await;
+    assert_eq!(web.learning.len(), 1);
+
+    // Another thread's screen shows none of it; the first thread's shows it again.
+    desktop.select(other);
+    desktop.until(|d| !d.shows(&stage)).await;
+    assert!(!desktop.shows_part("Learning from"));
+    desktop.select(LEAD);
+    desktop.until(|d| d.shows(&stage)).await;
+
+    // A window opened after the job started reads the stored stage.
+    let mut reconnected = world.restarted_desktop().await;
+    reconnected.select(LEAD);
+    reconnected.until(|d| d.shows(&stage)).await;
+
+    // The held request is answered without reading the source: the job fails, and the
+    // screen follows without being asked.
+    world.model.1.send_replace(true);
+    let failed = format!("Learning from {source}: failed or interrupted");
+    desktop.until(|d| d.shows(&failed)).await;
+    reconnected.until(|d| d.shows(&failed)).await;
+    assert_eq!(
+        world.boot.runtime.inspect_agent(world.lead).unwrap().phase,
+        AgentRunPhase::Waiting,
+        "the conversation is unaffected"
+    );
+    for run in [world.lead, other_root] {
+        world.boot.runtime.cancel(run).unwrap();
+        let _ = world.boot.runtime.wait(run).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_learning_stage_follows_its_job_from_extracting_to_done_without_being_asked() {
+    let world = start_with_config(Some(LEARNING_CONFIG)).await;
+    let source = world.lead.to_string();
+    let script = Arc::new(LearningScript::new(source.clone()));
+    *world.model.3.lock().unwrap() = Some(script.clone());
+
+    let handle = world
+        .boot
+        .runtime
+        .request_boundary_learning(runtime::learning_boundary::BoundaryRequest {
+            root: world.lead,
+            thread_id: LEAD.into(),
+            trigger: runtime::learning_boundary::BoundaryTrigger::Close {
+                close_id: "close-e2e-stages".into(),
+            },
+        })
+        .unwrap();
+    let mut outcome = handle.outcome;
+    let task = match outcome
+        .wait_for(|outcome| {
+            !matches!(
+                outcome,
+                runtime::learning_boundary::BoundaryOutcome::Pending
+            )
+        })
+        .await
+        .unwrap()
+        .clone()
+    {
+        runtime::learning_boundary::BoundaryOutcome::Admitted { task_id } => task_id,
+        other => panic!("the close must be admitted, got {other:?}"),
+    };
+
+    // The extractor is held: the screen shows the job extracting, and nothing further.
+    let stage = |label: &str| format!("Learning from {source}: {label}");
+    let mut desktop = world.desktop();
+    desktop.select(LEAD);
+    desktop.until(|d| d.shows(&stage("extracting"))).await;
+    assert!(!desktop.shows_part("reviewing"));
+
+    // Released, the extraction ends and the review begins and is held. The screen is not
+    // asked to select or reload anything: it follows what the core announces.
+    script.extract_gate.send_replace(true);
+    desktop.until(|d| d.shows(&stage("reviewing"))).await;
+    assert!(!desktop.shows_part("extracting"));
+
+    // The review is released and the job finishes.
+    script.review_gate.send_replace(true);
+    desktop.until(|d| d.shows(&stage("done"))).await;
+    assert_eq!(
+        world
+            .boot
+            .runtime
+            .learning_job_status(&task)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage::learning_jobs::LearningJobState::Finished
+    );
+    world.boot.runtime.cancel(world.lead).unwrap();
+    let _ = world.boot.runtime.wait(world.lead).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

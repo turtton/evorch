@@ -12,9 +12,9 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 100;
+const LATEST_SCHEMA: u32 = 101;
 
-const EXPECTED_TABLES: [&str; 141] = [
+const EXPECTED_TABLES: [&str; 144] = [
     "discord_scan_state",
     "discord_notices",
     "reminders",
@@ -148,6 +148,9 @@ const EXPECTED_TABLES: [&str; 141] = [
     "recovery_claims",
     "recovery_claim_members",
     "learning_jobs",
+    "learning_progress",
+    "learning_progress_runs",
+    "learning_progress_messages",
     "learning_job_evidence",
     "learning_job_staging",
     "learning_job_publications",
@@ -158,7 +161,7 @@ const EXPECTED_TABLES: [&str; 141] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 132] = [
+const EXPECTED_INDICES: [&str; 133] = [
     "discord_notices_pending",
     "discord_notices_thread",
     "discord_scan_state_thread",
@@ -235,6 +238,7 @@ const EXPECTED_INDICES: [&str; 132] = [
     "idx_threads_escalation_source",
     "idx_threads_root_run",
     "learning_claims_day",
+    "learning_progress_thread",
     "learning_claim_roots_run",
     "idx_thread_index_runs_work",
     "idx_thread_index_runs_archived_pending",
@@ -1380,6 +1384,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v101.sql"),
                 include_str!("../../undo/undo_v100.sql"),
                 include_str!("../../undo/undo_v99.sql"),
                 include_str!("../../undo/undo_v98.sql"),
@@ -1544,6 +1549,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v101.sql"),
         include_str!("../../undo/undo_v100.sql"),
         include_str!("../../undo/undo_v99.sql"),
         include_str!("../../undo/undo_v98.sql"),
