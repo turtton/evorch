@@ -1629,3 +1629,357 @@ fn opening_the_model_picker_starts_reading_the_model_lists() {
     screen.harness.run_steps(4);
     assert!(credentials_read(&mut screen));
 }
+
+/// Opens the composer's model picker with 60 models in a window of `size`.
+fn screen_with_open_picker(size: egui::Vec2) -> Screen {
+    use crate::panes::model_picker::SEARCH_LABEL;
+    let mut screen = screen(size);
+    offer_models("fixture/default");
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0].models = (0..60).map(|n| format!("model-{n:02}")).collect();
+    });
+    screen.settle();
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("fixture/default").click();
+    screen.harness.run_steps(8);
+    screen.harness.get_by_label(SEARCH_LABEL);
+    screen
+}
+
+/// What the picker of a window shows once its list was moved to the last model with the arrow
+/// keys (Up from the top wraps to the end; from the end, Down wraps to the top and Up returns).
+struct PickerView {
+    modal: egui::Rect,
+    content: egui::Rect,
+    search: egui::Rect,
+    last: egui::Rect,
+}
+
+fn picker_view(screen: &mut Screen, at_end: bool) -> PickerView {
+    use crate::panes::model_picker::SEARCH_LABEL;
+    if at_end {
+        screen.press(Key::ArrowDown);
+    }
+    screen.press(Key::ArrowUp);
+    screen.harness.run_steps(8);
+    PickerView {
+        modal: screen
+            .harness
+            .ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("model-picker")))
+            .expect("the picker is open"),
+        content: screen.harness.ctx.content_rect(),
+        search: screen.harness.get_by_label(SEARCH_LABEL).rect(),
+        last: screen.harness.get_by_label_contains("model-59").rect(),
+    }
+}
+
+impl PickerView {
+    /// A pixel of rounding is allowed.
+    fn inside_the_window(&self) -> bool {
+        self.content.expand(1.0).contains_rect(self.modal)
+    }
+
+    fn list_height(&self) -> f32 {
+        self.last.max.y - self.search.max.y
+    }
+}
+
+// Given: more models than fit, in the smallest window, a much taller one, and a window as short
+//        as the smallest one shown 180% larger
+// When: the composer's model picker is opened and its last model is brought into view
+// Then: the list takes more of the taller window; in every window the modal stays inside it,
+//       and in the short one the last model is whole inside it and a click on it chooses it
+#[test]
+fn the_model_list_is_taller_in_a_taller_window_and_stays_reachable_in_a_short_one() {
+    let mut small = screen_with_open_picker(egui::vec2(960.0, 600.0));
+    let small_view = picker_view(&mut small, false);
+    small.capture("model-picker-960x600");
+    let mut tall = screen_with_open_picker(egui::vec2(1440.0, 1300.0));
+    let tall_view = picker_view(&mut tall, false);
+    tall.capture("model-picker-1440x1300");
+    let mut short = screen_with_open_picker(egui::vec2(960.0, 333.0));
+    let short_view = picker_view(&mut short, false);
+    short.capture("model-picker-960x333");
+
+    for (view, name) in [
+        (&small_view, "small"),
+        (&tall_view, "tall"),
+        (&short_view, "short"),
+    ] {
+        assert!(
+            view.inside_the_window(),
+            "{name}: {:?} in {:?}",
+            view.modal,
+            view.content
+        );
+        assert!(
+            view.content.contains_rect(view.last),
+            "{name}: the last model {:?} is whole inside the window {:?}",
+            view.last,
+            view.content
+        );
+    }
+    assert!(
+        small_view.list_height() >= crate::panes::model_picker::PICKER_LIST_MIN_HEIGHT - 40.0,
+        "{}",
+        small_view.list_height()
+    );
+    assert!(
+        tall_view.list_height() > small_view.list_height() + 200.0,
+        "small {}, tall {}",
+        small_view.list_height(),
+        tall_view.list_height()
+    );
+    assert!(short_view.list_height() < small_view.list_height());
+
+    // The click reaches the last model of the short window.
+    short.harness.get_by_label_contains("model-59").click();
+    short.harness.run_steps(4);
+    let sent = model_choices_sent(&mut short);
+    let [workbench_protocol::commands::ModelChoice::Explicit(chosen)] = sent.as_slice() else {
+        panic!("one model choice was expected: {sent:?}");
+    };
+    assert!(format!("{chosen:?}").contains("model-59"), "{chosen:?}");
+}
+
+// Given: a picker kept open while the window is made tall, short and tall again
+// When: the list is moved to its end each time
+// Then: the list is as tall as the window allows each time, and the modal stays inside it
+#[test]
+fn the_open_model_list_follows_the_window_as_it_is_resized() {
+    let mut screen = screen_with_open_picker(egui::vec2(1440.0, 1300.0));
+    let tall = picker_view(&mut screen, false);
+    screen.harness.set_size(egui::vec2(960.0, 333.0));
+    screen.harness.run_steps(8);
+    let short = picker_view(&mut screen, true);
+    screen.harness.set_size(egui::vec2(1440.0, 1300.0));
+    screen.harness.run_steps(8);
+    let tall_again = picker_view(&mut screen, true);
+    for view in [&tall, &short, &tall_again] {
+        assert!(
+            view.inside_the_window(),
+            "{:?} in {:?}",
+            view.modal,
+            view.content
+        );
+        assert!(view.content.contains_rect(view.last), "{:?}", view.last);
+    }
+    assert!(short.list_height() < tall.list_height() - 200.0);
+    assert!(tall_again.list_height() > short.list_height() + 200.0);
+}
+
+fn answer_escalation(
+    screen: &mut Screen,
+    mut view: workbench_protocol::namespaces::settings::FeatureSettingsView,
+) {
+    use workbench_protocol::namespaces::settings::{SettingsQuery, SettingsReply};
+    let reads: Vec<_> = screen
+        .settle()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Feature(FeatureAction {
+                feature: FeatureId::Settings,
+                tag,
+                request:
+                    FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})),
+            }) => Some(tag),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), 1, "one read for the new settings cut");
+    // The saved settings can differ after an unsuccessful live apply.
+    view.saved.sandbox_escalation.mode =
+        workbench_protocol::namespaces::settings::SandboxEscalationMode::Yolo;
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Settings,
+        reads[0],
+        FeatureReply::Query(Ok(workbench_protocol::queries::QueryReply::Settings(
+            SettingsReply::FeatureSettings(Box::new(view)),
+        ))),
+    );
+    assert!(
+        !screen.settle().iter().any(|action| matches!(
+            action,
+            Action::Feature(FeatureAction {
+                request: FeatureRequest::Query(Query::Settings(
+                    SettingsQuery::GetFeatureSettings {}
+                )),
+                ..
+            })
+        )),
+        "no per-frame settings read"
+    );
+}
+
+fn take_escalation_save(
+    screen: &mut Screen,
+) -> Vec<workbench_protocol::namespaces::settings::SaveFeatureSettings> {
+    use workbench_protocol::namespaces::settings::SettingsCommand;
+    // The click is rendered first, then the settings owner sends in its next pass.
+    screen.harness.run_steps(2);
+    screen
+        .settle()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Feature(FeatureAction {
+                request:
+                    FeatureRequest::Command(Command::Settings(SettingsCommand::SaveFeatureSettings(
+                        save,
+                    ))),
+                ..
+            }) => Some(save),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_global_shield_is_explicit_and_follows_the_running_value_in_new_and_existing_threads() {
+    use workbench_protocol::events::UiEvent;
+    use workbench_protocol::namespaces::settings::{
+        SandboxEscalationMode::{Auto, User, Yolo},
+        SandboxEscalationPatch, SettingsEvent, SettingsOperationKind, SettingsOperationView,
+    };
+    use workbench_protocol::operation::{OperationState, OperationView};
+    use workbench_protocol::wire::Revision;
+    let size = egui::vec2(620.0, 700.0);
+    let mut screen = screen(size);
+    let initial = super::features::view('a', super::features::values(false), &[]);
+    answer_escalation(&mut screen, initial.clone());
+    let draft = "keep this draft through the shield save";
+    screen.type_message(draft);
+    let shield = screen.harness.get_by_label("Escalation: Auto");
+    assert!(shield.rect().max.x <= size.x);
+    shield.click();
+    assert!(
+        take_escalation_save(&mut screen).is_empty(),
+        "opening does not change the mode"
+    );
+    screen.harness.get_by_label(
+        "Warning: Yolo skips execution review globally. Independent safety checks still apply.",
+    );
+    screen
+        .harness
+        .get_by_label("Yolo — No review or confirmation")
+        .click();
+    let saves = take_escalation_save(&mut screen);
+    let [save] = saves.as_slice() else {
+        panic!("expected a single patch: {saves:?}");
+    };
+    assert_eq!(save.expected_revision, initial.revision);
+    assert_eq!(
+        save.changes.sandbox_escalation,
+        Some(SandboxEscalationPatch {
+            mode: Some(Yolo),
+            escalate_to_user_on_deny: None
+        })
+    );
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: saving…")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let completion = |id, state, message| {
+        UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
+            operation: SettingsOperationView {
+                operation: OperationView {
+                    operation_id: id,
+                    state,
+                    revision: Revision(1),
+                    result: None,
+                },
+                kind: SettingsOperationKind::SaveFeatureSettings,
+                revision: None,
+                message,
+            },
+        })
+    };
+    screen.shared.lock().unwrap().features.event(&completion(
+        workbench_protocol::ids::OperationId::new("some-other-operation").unwrap(),
+        OperationState::Failed {
+            code: workbench_protocol::errors::ErrorCode::InvalidRequest,
+        },
+        None,
+    ));
+    screen.harness.run_steps(1);
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: saving…")
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.shared.lock().unwrap().features.event(&completion(
+        save.operation_id.clone(),
+        OperationState::Failed {
+            code: workbench_protocol::errors::ErrorCode::StaleRevision,
+        },
+        None,
+    ));
+    let mut latest = super::features::view('b', super::features::values(false), &[]);
+    latest.running.sandbox_escalation.mode = User;
+    latest.running.sandbox_escalation.escalate_to_user_on_deny = true;
+    answer_escalation(&mut screen, latest);
+    assert_eq!(screen.draft("thr-1"), draft);
+    assert!(
+        take_escalation_save(&mut screen).is_empty(),
+        "do not resend a stale choice"
+    );
+    screen.harness.get_by_label("Escalation: Ask me").click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Escalation settings changed elsewhere. Select again after they refresh.");
+    let fallback = screen
+        .harness
+        .get_by_label("Ask me when automatic review denies a call");
+    assert!(fallback.accesskit_node().is_disabled());
+    screen.harness.key_press(Key::Escape);
+    screen.harness.run_steps(1);
+
+    screen.shared.lock().unwrap().disconnect();
+    screen.harness.run_steps(2);
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: disconnected")
+            .accesskit_node()
+            .is_disabled()
+    );
+    super::history_refresh::replace_with_snapshot(&screen, |_| {});
+    screen.harness.run_steps(1);
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: unavailable")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let mut reconnected = super::features::view('c', super::features::values(false), &[]);
+    reconnected.running.sandbox_escalation.mode = Auto;
+    answer_escalation(&mut screen, reconnected.clone());
+    screen.harness.get_by_label("New thread in evorch").click();
+    screen.settle();
+    screen.harness.get_by_label("Escalation: Auto").click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Ask me when automatic review denies a call")
+        .click();
+    let saves = take_escalation_save(&mut screen);
+    let [save] = saves.as_slice() else {
+        panic!("expected a fallback-only patch: {saves:?}");
+    };
+    assert_eq!(save.expected_revision, reconnected.revision);
+    assert_eq!(
+        save.changes.sandbox_escalation,
+        Some(SandboxEscalationPatch {
+            mode: None,
+            escalate_to_user_on_deny: Some(true)
+        })
+    );
+    assert_eq!(screen.draft("thr-1"), draft);
+}

@@ -700,7 +700,7 @@ impl Default for Features {
                 Box::<execution::ExecutionFeature>::default(),
                 Box::<teams::TeamsFeature>::default(),
                 Box::<lanes::LanesFeature>::default(),
-                Box::<settings::SettingsFeature>::default(),
+                Box::new(settings::SettingsFeature::with_composer_shield()),
                 Box::<diagnostics::DiagnosticsFeature>::default(),
                 Box::<memory::MemoryFeature>::default(),
                 Box::<improvement::ImprovementFeature>::default(),

@@ -1382,11 +1382,28 @@ impl CoreClientScreen {
                 selection: &selection,
             };
             let mut pass = s.features.begin_dock_pass(minimized, view);
+            let escalation = pass
+                .settings()
+                .map(|settings| settings.escalation_view())
+                .unwrap_or_default();
             let root = shell::selected_root(&pass, &selection);
             let thread = selection.thread.as_ref();
             let current = thread
                 .and_then(|thread| conversation::current_root(&s.cache, thread, root.as_ref()));
             pass.observe_usage_root(root.as_ref().or_else(|| current.map(|run| &run.id)));
+            let root_model = thread
+                .zip(root.as_ref().or_else(|| current.map(|run| &run.id)))
+                .and_then(|(thread, root)| {
+                    let execution = pass.execution_mut()?;
+                    let model = execution.run_model(root).map(str::to_owned);
+                    if model.is_none() {
+                        let live = current.is_some_and(|run| {
+                            &run.thread == thread && conversation::is_active(run.phase)
+                        });
+                        execution.want_model(thread.clone(), root.clone(), live);
+                    }
+                    model
+                });
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
             // Whether the Subagents tab is drawn is found out again by this frame's dock.
@@ -1399,6 +1416,7 @@ impl CoreClientScreen {
                     cache: &s.cache,
                     held_transcript,
                     connected: s.connected,
+                    escalation,
                     drafts: &mut s.drafts,
                     attachment_drafts: &s.attachment_drafts,
                     new_conversations: &s.new_conversations,
@@ -1406,6 +1424,7 @@ impl CoreClientScreen {
                     sending: &s.sending,
                     loading_attachments: &s.loading_attachments,
                     link_base: link_base.as_deref(),
+                    root_model: root_model.as_deref(),
                     thread_usage: thread_usage.as_ref(),
                     thread_wall,
                     now: wall_now,
@@ -1808,6 +1827,15 @@ fn apply_effect(
             shell::Effect::Settings(features::settings::SettingsIntent::Features) => {
                 if let Some(settings) = shared.features.settings_mut() {
                     settings.open_features();
+                }
+            }
+            shell::Effect::Settings(features::settings::SettingsIntent::SandboxEscalation(
+                patch,
+            )) => {
+                if shared.connected
+                    && let Some(settings) = shared.features.settings_mut()
+                {
+                    settings.queue_escalation(patch);
                 }
             }
             shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {

@@ -4,6 +4,7 @@
 //! left and Stop, Queue and Send on its right.
 use egui::Ui;
 use workbench_protocol::namespaces::execution::AskBtw;
+use workbench_protocol::namespaces::settings::{SandboxEscalationMode, SandboxEscalationPatch};
 use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 use workbench_protocol::{commands::*, ids::*};
 
@@ -14,7 +15,10 @@ use crate::attachments::Intake;
 use crate::composer_input::slash::{ComposerInput, parse_input};
 use crate::composer_input::{CompletionItem, mention_query};
 use crate::core_client::connection::Action;
-use crate::core_client::features::Navigation;
+use crate::core_client::features::{
+    Navigation,
+    settings::{EscalationView, SettingsIntent},
+};
 use crate::core_client::shell::Effect;
 use crate::panes::attachment_widgets::{
     AttachmentRowStatus, AttachmentRowView, attach_plus_button, attachment_chips, preparing,
@@ -244,7 +248,9 @@ pub(super) fn composer(
                 // objective is not offered there and the message goes as a chat.
                 let team_allowed = !super::super::branches::is_unsent(io.cache, thread);
                 if let Some(choice) =
-                    selectors(ui, pane, (role, can_switch_role, team_allowed), picker)
+                    selectors(ui, pane, (role, can_switch_role, team_allowed), picker, |ui| {
+                        escalation_shield(ui, &io.escalation, io.connected, effects);
+                    })
                 {
                     if io.cache.threads.contains_key(thread.as_str()) {
                         pane.model_saving = true;
@@ -460,6 +466,7 @@ fn selectors(
     pane: &mut ConversationPane,
     (role, can_switch_role, team_allowed): (ComposerRole, bool, bool),
     picker: PickerAvailability,
+    shield: impl FnOnce(&mut Ui),
 ) -> Option<ModelChoice> {
     ui.horizontal_wrapped(|ui| {
         let (icon, label) = match role {
@@ -505,9 +512,107 @@ fn selectors(
         if team_allowed {
             pane.team = team;
         }
+        shield(ui);
         chosen
     })
     .inner
+}
+
+fn escalation_shield(
+    ui: &mut Ui,
+    view: &EscalationView,
+    connected: bool,
+    effects: &mut Vec<Effect>,
+) {
+    use SandboxEscalationMode::{Auto, Off, User, Yolo};
+    const SCOPE: &str = "Escalation policy applies to all projects and threads.";
+    let (label, current) = match (connected, view.saving, view.running) {
+        (false, _, _) => ("Escalation: disconnected", None),
+        (true, true, _) => ("Escalation: saving…", None),
+        (true, false, Some(value)) => (
+            match value.mode {
+                Auto => "Escalation: Auto",
+                User => "Escalation: Ask me",
+                Off => "Escalation: Deny",
+                Yolo => "Escalation: Yolo",
+            },
+            Some(value),
+        ),
+        _ => ("Escalation: unavailable", None),
+    };
+    let editable = view.editable && current.is_some();
+    let tip = if view.status.is_empty() || !connected {
+        SCOPE.to_owned()
+    } else {
+        format!("{SCOPE}\n{}", view.status)
+    };
+    let response = ui
+        .add_enabled(
+            editable,
+            egui::Button::new(icons::with_icon(icons::SHIELD, label)),
+        )
+        .on_hover_text(&tip)
+        .on_disabled_hover_text(&tip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, editable, label));
+    if !editable {
+        return;
+    }
+    let Some(value) = current else {
+        return;
+    };
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_max_width(270.0);
+        ui.label(SCOPE);
+        if !view.status.is_empty() {
+            ui.colored_label(palette().WARNING_FG, &view.status);
+        }
+        ui.separator();
+        for (mode, text) in [
+            (Auto, "Auto — Review purpose and safety"),
+            (User, "Ask me — Confirm every time"),
+            (Off, "Deny — Block calls that need escalation"),
+            (Yolo, "Yolo — No review or confirmation"),
+        ] {
+            let selected = mode == value.mode;
+            let text = if mode == Yolo {
+                egui::RichText::new(text).color(palette().WARNING_FG)
+            } else {
+                egui::RichText::new(text)
+            };
+            if ui.selectable_label(selected, text).clicked()
+                && (!selected || view.saved_mode != Some(mode))
+            {
+                effects.push(Effect::Settings(SettingsIntent::SandboxEscalation(
+                    SandboxEscalationPatch {
+                        mode: Some(mode),
+                        ..Default::default()
+                    },
+                )));
+            }
+        }
+        ui.small(
+            "Warning: Yolo skips execution review globally. Independent safety checks still apply.",
+        );
+        ui.separator();
+        let mut fallback = value.escalate_to_user_on_deny;
+        if ui
+            .add_enabled(
+                value.mode == Auto,
+                egui::Checkbox::new(&mut fallback, "Ask me when automatic review denies a call"),
+            )
+            .on_disabled_hover_text(
+                "Only used in Auto mode. Your choice is kept when you switch modes.",
+            )
+            .changed()
+        {
+            effects.push(Effect::Settings(SettingsIntent::SandboxEscalation(
+                SandboxEscalationPatch {
+                    escalate_to_user_on_deny: Some(fallback),
+                    ..Default::default()
+                },
+            )));
+        }
+    });
 }
 
 /// The "+" left of the input opens the file picker; it waits while the thread's

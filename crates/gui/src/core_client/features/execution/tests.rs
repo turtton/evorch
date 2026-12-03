@@ -2529,3 +2529,33 @@ fn the_model_of_a_listed_live_run_is_kept() {
     assert_eq!(execution.run_model(&run_a), Some("work/gpt-5"));
     assert_eq!(execution.run_model(&run_b), None);
 }
+
+#[test]
+fn a_root_that_resumes_waits_for_its_outstanding_model_read() {
+    let mut hidden = Hidden::new("t1");
+    let thread = ThreadId::new("t1").unwrap();
+    let root = RunId::new("root").unwrap();
+    hidden
+        .feature
+        .want_model(thread.clone(), root.clone(), false);
+    let reads = run_reads(&hidden.maintain());
+    let [(tag, id)] = reads.as_slice() else {
+        panic!("expected one read, got {reads:?}");
+    };
+    assert_eq!(id, "root");
+
+    hidden
+        .feature
+        .want_model(thread.clone(), root.clone(), true);
+    assert!(run_reads(&hidden.maintain()).is_empty());
+    let detail = run("root", None, "terminal", "history_only", 0);
+    hidden.feature.reply(
+        *tag,
+        query_reply(json!({"type": "execution", "payload": {"type": "run", "payload": detail}})),
+    );
+    assert_eq!(hidden.feature.run_model(&root), None);
+    hidden.feature.want_model(thread, root, true);
+    let reads = run_reads(&hidden.maintain());
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].1, "root");
+}

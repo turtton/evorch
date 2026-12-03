@@ -313,12 +313,16 @@ mod tests {
     // Then: each keeps the plain dot of its surface and draws no glyph; Running its spinner
     #[test]
     fn marks_without_a_glyph_keep_their_dot_or_spinner() {
-        for (phase, color) in [
-            (None, palette().TEXT_MUTED),
-            (Some(ThreadRunPhase::Pending), palette().TEXT_MUTED),
-            (Some(ThreadRunPhase::Waiting), palette().WAITING),
+        for phase in [
+            None,
+            Some(ThreadRunPhase::Pending),
+            Some(ThreadRunPhase::Waiting),
         ] {
             let harness = circle_harness(ThemePreset::Graphite, phase);
+            let color = match phase {
+                Some(ThreadRunPhase::Waiting) => palette().WAITING,
+                _ => palette().TEXT_MUTED,
+            };
             assert_eq!(spinner_count(&harness), 0);
             assert_eq!(inked(&harness, color), 1, "{phase:?}: one filled dot");
         }

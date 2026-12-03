@@ -68,6 +68,7 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             "Collapse threads of evorch",
             "Message",
             "ログイン後のリダイレクトを修正",
+            "work/gpt-5",
             "Codex · work · 64% 5h · 15% 7d",
         ],
     },
@@ -910,6 +911,27 @@ impl Built {
                     ))),
                     (
                         FeatureId::Execution,
+                        FeatureRequest::Query(Query::Execution(ExecutionQuery::GetRun(target))),
+                    ) if matches!(
+                        (target.thread.as_str(), target.run.as_str()),
+                        ("thr-1", "run-1") | ("thr-b1", "run-b1")
+                    ) =>
+                    {
+                        let summary =
+                            self.shared.lock().unwrap().cache.runs[target.run.as_str()].clone();
+                        let live = target.run.as_str() == "run-1";
+                        QueryReply::Execution(ExecutionReply::Run(Box::new(view(json!({
+                            "summary": summary,
+                            "name": "Root",
+                            "model": live.then_some("work/gpt-5"),
+                            "lifecycle": if live && self.attention { "active" } else { "terminal" },
+                            "source": if live { "live" } else { "history_only" },
+                            "child_count": 0,
+                            "revision": "4",
+                        })))))
+                    }
+                    (
+                        FeatureId::Execution,
                         FeatureRequest::Query(Query::Execution(ExecutionQuery::ListRunDetails(_))),
                     ) => QueryReply::Execution(ExecutionReply::RunDetails(Page {
                         items: Vec::new(),
@@ -1075,7 +1097,7 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
 
 const COMPOSING_TEXT: &str = "I’ll check how the redirect preserves the original destination.";
 const COMPOSING_REASONING: &str = "The redirect target is read before the session is restored.";
-const COMPOSING_ARGUMENTS: &str = "引数 42 B 受信";
+const COMPOSING_ARGUMENTS: &str = "{\"path\":\"src/auth/redirect.rs\"";
 
 fn set_composing_fixture(shared: &mut Shared) {
     shared.cache.replace_composing(
@@ -1091,8 +1113,8 @@ fn set_composing_fixture(shared: &mut Shared) {
                 index: 0,
                 call_id: Some("call-1".into()),
                 name: "edit_file".into(),
-                received_bytes: ReceivedBytes(42),
-                arguments_tail: "{\"path\":\"src/auth/redirect.rs\"".into(),
+                received_bytes: ReceivedBytes(COMPOSING_ARGUMENTS.len() as u64),
+                arguments_tail: COMPOSING_ARGUMENTS.into(),
             }],
         }),
     );
@@ -1115,6 +1137,7 @@ fn feature_settings() -> workbench_protocol::namespaces::settings::FeatureSettin
             timeout_seconds: 30,
         },
         agent_web_tools: true,
+        sandbox_escalation: Default::default(),
         browser: BrowserFeature {
             enabled: false,
             executable: None,

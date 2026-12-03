@@ -300,7 +300,7 @@ pub(crate) fn total_cost(usage: Option<&ThreadUsage>) -> (String, String) {
     );
     if usage.lanes.lanes > 0 {
         hint.push_str(&format!(
-            "\nLanes opened from this thread ({}, closed ones included): {}",
+            "\nLanes ({}): {}",
             usage.lanes.lanes,
             cost_text(Some(&usage.lanes.total)),
         ));
@@ -502,12 +502,16 @@ mod tests {
         assert!(hint.contains("This thread: $1.50"), "{hint}");
         assert!(hint.contains("Subagents: $0.50"), "{hint}");
         assert!(
-            hint.contains("Lanes opened from this thread (2, closed ones included): $0.50"),
+            hint.lines().any(|line| line == "Lanes (2): $0.50"),
             "{hint}"
         );
 
         let (text, hint) = total_cost(Some(&usage(1, value(1, 500_000, 0, true))));
         assert_eq!(text, "$2.50*");
+        assert!(
+            hint.lines().any(|line| line == "Lanes (1): $0.50*"),
+            "{hint}"
+        );
         assert!(hint.contains(RETENTION_HINT), "{hint}");
     }
 

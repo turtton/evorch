@@ -101,12 +101,6 @@ pub(crate) fn rate_text(tenths: Option<u64>) -> String {
     )
 }
 
-/// The generation speed metric, `gen 33.3 tok/s`: the `gen` prefix names it as the speed after
-/// the first output rather than a rate over the whole request.
-pub(crate) fn generation_rate_text(tenths: Option<u64>) -> String {
-    format!("gen {}", rate_text(tenths))
-}
-
 pub(crate) fn ttft_text(ms: Option<u64>) -> String {
     match ms {
         None => "—".into(),

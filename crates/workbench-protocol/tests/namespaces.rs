@@ -436,7 +436,7 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 13 client is refused here as well.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(15));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(16));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -452,6 +452,8 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(11),
         ProtocolVersion(12),
         ProtocolVersion(13),
+        ProtocolVersion(14),
+        ProtocolVersion(15),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

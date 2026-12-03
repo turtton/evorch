@@ -812,7 +812,7 @@ fn set_run_phase(screen: &Screen, phase: &str) {
 }
 
 /// Runs frames and answers every read of run-9 with `model` (none for a run only history
-/// remains of); returns how many reads were asked.
+/// remains of); returns how many reads were asked for run-9.
 fn answer_run_reads(screen: &mut Screen, asked: &mut Vec<Action>, model: Option<&str>) -> usize {
     let mut reads = 0;
     for _ in 0..4 {
@@ -827,13 +827,20 @@ fn answer_run_reads(screen: &mut Screen, asked: &mut Vec<Action>, model: Option<
             else {
                 continue;
             };
-            assert_eq!(target.run.as_str(), "run-9");
-            let mut detail = json!({"summary": {"id": "run-9", "thread": "thr-1",
-                    "parent_run": "run-1", "role": "worker", "phase": "running",
+            assert_eq!(target.thread.as_str(), "thr-1");
+            let (parent, name, model) = match target.run.as_str() {
+                "run-1" => (None, "root", Some("work/root")),
+                "run-9" => {
+                    reads += 1;
+                    (Some("run-1"), "tester", model)
+                }
+                run => panic!("unexpected GetRun for {run}"),
+            };
+            let detail = json!({"summary": {"id": target.run, "thread": target.thread,
+                    "parent_run": parent, "role": "worker", "phase": "running",
                     "revision": "4"},
-                "name": "tester", "lifecycle": "active", "source": "live",
+                "name": name, "model": model, "lifecycle": "active", "source": "live",
                 "child_count": 0, "revision": "4"});
-            detail["model"] = json!(model);
             let reply = FeatureReply::Query(Ok(view(
                 json!({"type": "execution", "payload": {"type": "run", "payload": detail}}),
             )));
@@ -843,7 +850,6 @@ fn answer_run_reads(screen: &mut Screen, asked: &mut Vec<Action>, model: Option<
                 .unwrap()
                 .features
                 .reply(FeatureId::Execution, tag, reply);
-            reads += 1;
         }
     }
     screen.harness.run_steps(2);

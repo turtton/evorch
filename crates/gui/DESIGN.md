@@ -129,8 +129,11 @@ with wrapped rows up to COMPOSER_MAX_HEIGHT before expanded goal/procedure
 details, which shrink to a scroll viewport of at least ROW_DENSE; one
 transcript row stays visible. Only in-progress procedures use TEXT and a
 half-filled circle; pending (circle) and completed (check) use TEXT_MUTED.
-The sandbox button shows a shield and the escalation mode (auto review, ask me,
-always deny, yolo), explained on hover. Stop halts the current run; a stopped run with
+The composer shield shows the running global escalation mode. Its popover offers
+Auto (review purpose and safety), Ask me, Deny, and a warning-marked Yolo (skip
+review and confirmation), plus an Auto-only "Ask me when automatic review denies
+a call" toggle. Changes are saved globally before taking effect in all projects
+and threads. Stop halts the current run; a stopped run with
 live subagents shows Stop subagents for the subtree. Both tooltips name the scope.
 Stopped runs stay resumable; there is no separate discard control.
 Follow-ups sent while a run is busy wait in the band above goal and procedures,

@@ -367,8 +367,15 @@ impl ExecutionFeature {
     /// Ask the core for `run`'s model in a later `maintain`, whether its name is known or
     /// not. Once per session while the run is not live, and once more when it is live: a
     /// run history only remained of gets a model when it works again.
+    /// Wait for any outstanding run read first; its reply may already carry the model.
     pub fn want_model(&mut self, thread: ThreadId, run: RunId, live: bool) {
-        if !self.models.contains_key(&run) && !self.model_asked(&run, live) {
+        if !self.models.contains_key(&run)
+            && !self.model_asked(&run, live)
+            && !self
+                .pending
+                .values()
+                .any(|read| matches!(read, Pending::Name(target) if target.run == run))
+        {
             self.wanted_models.insert(run, (thread, live));
         }
     }
@@ -405,6 +412,9 @@ impl ExecutionFeature {
             let target = if let Some((run, thread)) = self.wanted_names.pop_first() {
                 if self.names.contains_key(&run) || !self.asked_names.insert(run.clone()) {
                     continue;
+                }
+                if let Some((_, live)) = self.wanted_models.remove(&run) {
+                    self.asked_models.insert(run.clone(), live);
                 }
                 RunRef { thread, run }
             } else if let Some((run, (thread, live))) = self.wanted_models.pop_first() {

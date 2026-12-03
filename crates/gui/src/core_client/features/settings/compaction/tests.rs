@@ -16,6 +16,7 @@ fn view(revision: char, threshold: u32, delay: IdleDelayChoice) -> FeatureSettin
             timeout_seconds: 30,
         },
         agent_web_tools: true,
+        sandbox_escalation: Default::default(),
         browser: BrowserFeature {
             enabled: false,
             executable: None,
