@@ -32,6 +32,14 @@ impl AgentRuntime {
             run_id: record.run_id.clone(),
             reason: RunRestoreFailure::UnsupportedConfig(reason),
         };
+        let role = Role::from_name(&record.role).map_err(|_| fail("unknown saved role".into()))?;
+        let setup = self
+            .verify_setup_restore(Some(descriptor), authority, role, descriptor.parent_run_id)
+            .map_err(|_| fail(crate::setup::START_AGAIN.into()))?;
+        if setup {
+            self.validate_stopped_history_tree(record, "setup root", retained_root)?;
+            return Ok(());
+        }
         // Current callers reuse history, not the old execution or tool jobs.
         // Retain the authority/identity gates while reporting lost outcomes to
         // the next model turn instead of refusing the entire conversation.

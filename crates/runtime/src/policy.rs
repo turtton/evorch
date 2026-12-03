@@ -61,6 +61,14 @@ impl ExecutionPolicy {
     pub fn for_run_config(mut self, config: &crate::RunConfig, is_root: bool) -> Self {
         use crate::RunPurpose;
         let tools: &[&str] = match config.purpose {
+            RunPurpose::Setup { .. }
+                if is_root
+                    && self.role_name == Role::Worker.name()
+                    && crate::setup::valid_config(config, Role::Worker, None) =>
+            {
+                self.escalate_to_user_on_deny = false;
+                &[crate::setup::PROPOSE]
+            }
             RunPurpose::General => {
                 if is_root
                     && config.lane_scope.is_none()

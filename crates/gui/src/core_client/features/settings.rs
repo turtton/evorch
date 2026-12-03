@@ -56,6 +56,7 @@ mod providers;
 mod roles;
 mod routing;
 mod rows;
+mod setup;
 use self::providers::{LoginAfterSave, ProviderAction};
 pub(in crate::core_client) use feature_options::EscalationView;
 use feature_options::FeatureOptions;
@@ -78,6 +79,8 @@ pub enum SettingsIntent {
     SandboxEscalation(workbench_protocol::namespaces::settings::SandboxEscalationPatch),
     /// Bring the Restart tab forward (from the Features modal's band).
     RestartCore,
+    SetupAssistant,
+    ChooseNormalProject,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +96,9 @@ enum Pending {
     /// The read of what a finished fetch of provider models found.
     ProviderModels(OperationId),
     InitialRoutingPreview(OperationId),
+    SetupStart,
+    SetupAvailability,
+    SetupReview(workbench_protocol::ids::ThreadId),
     /// The view of one role profile the Routing and Agent roles screens edit.
     Bindings(ViewRequest),
 }
@@ -132,6 +138,7 @@ impl Draft {
 }
 
 pub struct SettingsFeature {
+    setup: setup::SetupState,
     next_tag: u64,
     pending: BTreeMap<u64, Pending>,
     snapshot: Option<SettingsSnapshot>,
@@ -195,6 +202,7 @@ impl Default for SettingsFeature {
     fn default() -> Self {
         Self {
             next_tag: 0,
+            setup: Default::default(),
             pending: BTreeMap::new(),
             snapshot: None,
             draft: None,
@@ -374,6 +382,7 @@ impl SettingsFeature {
     }
 
     fn close_modal(&mut self) {
+        self.setup.open = false;
         self.initial_routing = Default::default();
         self.read_initial_routing = None;
         self.modal = None;
@@ -770,6 +779,7 @@ impl Feature for SettingsFeature {
 
     fn reset(&mut self) {
         self.auth.reset();
+        self.setup.reset_connection();
         self.initial_routing = Default::default();
         self.read_initial_routing = None;
         if let Some(save) = &mut self.provider_saving {
@@ -809,11 +819,16 @@ impl Feature for SettingsFeature {
     }
 
     fn listens_to(&self, namespace: &str) -> bool {
-        matches!(namespace, "settings" | "auth")
+        matches!(namespace, "settings" | "auth" | "conversation")
     }
 
     fn event(&mut self, event: &UiEvent) {
         match event {
+            UiEvent::Conversation(
+                workbench_protocol::conversation::ConversationEvent::SetupReviewReady { review },
+            ) => {
+                self.setup.review_notice = Some(review.thread.clone());
+            }
             UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged { .. }) => {
                 self.stale = true;
                 self.features.changed_elsewhere();
@@ -845,6 +860,13 @@ impl Feature for SettingsFeature {
             return;
         };
         match (pending, reply) {
+            (Pending::SetupStart, FeatureReply::Command(result)) => self.setup_started(result),
+            (Pending::SetupAvailability, FeatureReply::Query(result)) => {
+                self.setup_availability(result)
+            }
+            (Pending::SetupReview(thread), FeatureReply::Query(result)) => {
+                self.setup_review(thread, result)
+            }
             (Pending::Snapshot { after_save }, FeatureReply::Query(result)) => {
                 self.snapshot_in_flight = false;
                 match result {
@@ -976,6 +998,7 @@ impl Feature for SettingsFeature {
             self.modal_tab() == Some(SettingsTab::Providers) || wanted,
         );
         self.start_login_after_save(ctx);
+        self.maintain_setup(ctx);
         for id in std::mem::take(&mut self.read_models) {
             let tag = self.tag(Pending::ProviderModels(id.clone()));
             ctx.query(

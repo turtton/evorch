@@ -551,6 +551,24 @@ impl AgentRuntime {
         {
             return Err(error("current recovery authority identity mismatch"));
         }
+        let role = Role::from_name(&record.role).map_err(|_| error("unknown saved role"))?;
+        if self
+            .verify_setup_restore(
+                record.recipe.descriptor.as_ref(),
+                config,
+                role,
+                record.parent,
+            )
+            .map_err(|_| error(crate::setup::START_AGAIN))?
+            && record
+                .recipe
+                .descriptor
+                .as_ref()
+                .and_then(|d| d.thread_id.as_ref())
+                != record.thread.as_ref()
+        {
+            return Err(error(crate::setup::START_AGAIN));
+        }
         if let Some(saved) = record.recipe.descriptor.as_ref()
             && (config.category != saved.category
                 || config.model_preference != saved.model_preference

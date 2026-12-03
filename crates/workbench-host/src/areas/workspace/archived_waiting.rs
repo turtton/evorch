@@ -305,7 +305,11 @@ impl RetainedBinding {
                     conversation: true,
                     interactive: true,
                     keep_alive: true,
-                    memory,
+                    memory: if config.purpose.setup_binding().is_some() {
+                        None
+                    } else {
+                        memory
+                    },
                     ..config
                 };
                 Ok((config, input))

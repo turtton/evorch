@@ -39,6 +39,8 @@ pub(super) enum Action {
     Dismiss,
     RetryReload,
     Restart,
+    TryOrdinary,
+    ReviewRoles,
 }
 
 impl SettingsFeature {
@@ -55,7 +57,7 @@ impl SettingsFeature {
         };
     }
 
-    fn current_routing_snapshot(
+    pub(super) fn current_routing_snapshot(
         &self,
         revision: &SettingsRevision,
         provider: Option<&str>,
@@ -201,6 +203,14 @@ impl SettingsFeature {
                 self.send(ctx, SettingsCommand::PrepareInitialRouting(command));
             }
             Action::Approve | Action::Decline => {
+                if self
+                    .setup
+                    .reviewing
+                    .as_ref()
+                    .is_some_and(|thread| ctx.selection().thread.as_ref() != Some(thread))
+                {
+                    return;
+                }
                 let InitialRouting::Review(preview) = &self.initial_routing else {
                     return;
                 };
@@ -220,6 +230,15 @@ impl SettingsFeature {
                 };
                 self.send(ctx, SettingsCommand::ResolveInitialRouting(command));
             }
+            Action::TryOrdinary => {
+                self.close_modal();
+                if let Some(project) = self.setup.ordinary_project.clone() {
+                    ctx.navigate(super::super::Navigation::NewConversation(project));
+                } else {
+                    ctx.settings(SettingsIntent::ChooseNormalProject);
+                }
+            }
+            Action::ReviewRoles => self.open_modal(SettingsTab::AgentRoles),
             Action::Dismiss => self.initial_routing = InitialRouting::Idle,
             Action::RetryReload if self.initial_retry_available() => self.reload_models(ctx),
             Action::Restart
@@ -234,6 +253,10 @@ impl SettingsFeature {
 
     fn initial_restart_available(&self) -> bool {
         matches!(&self.initial_routing, InitialRouting::Written { revision, restart: true, .. } if self.current_routing_snapshot(revision, None))
+            || matches!(&self.initial_routing, InitialRouting::Review(preview) if preview.started_without_providers
+                && preview.problems.is_empty()
+                && preview.rows.iter().all(|row| row.status == InitialRoutingStatus::Keep)
+                && self.current_routing_snapshot(&preview.revision, None))
     }
 
     fn initial_retry_available(&self) -> bool {
@@ -395,6 +418,18 @@ impl SettingsFeature {
             let enabled = !busy && ctx.connected();
             match &self.initial_routing {
                 InitialRouting::Review(preview) => {
+                    if self.initial_restart_available() {
+                        if ctx.has(Capability::SafeRestart) {
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Restart now"))
+                                .clicked()
+                            {
+                                return Some(Action::Restart);
+                            }
+                        } else {
+                            ui.label("Restart the core manually to use the normal roles.");
+                        }
+                    }
                     if ui
                         .add_enabled(
                             enabled && preview.can_approve() && self.preview_current(preview),
@@ -412,6 +447,10 @@ impl SettingsFeature {
                     }
                 }
                 InitialRouting::Written { .. } | InitialRouting::Closed(_) => {
+                    if matches!(&self.initial_routing, InitialRouting::Written { revision, restart:false, failure: None } if self.current_routing_snapshot(revision, None)) {
+                        if ui.add_enabled(enabled, egui::Button::new("Try a normal conversation")).clicked() { return Some(Action::TryOrdinary); }
+                        if ui.add_enabled(enabled, egui::Button::new("Review agent roles")).clicked() { return Some(Action::ReviewRoles); }
+                    }
                     if self.initial_restart_available()
                         && ctx.has(Capability::SafeRestart)
                         && ctx.connected()

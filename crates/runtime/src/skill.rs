@@ -7,6 +7,7 @@
 
 mod attachments;
 mod builtin;
+pub(crate) use builtin::setup_body;
 mod discovery;
 mod frontmatter;
 mod registry;

@@ -529,6 +529,14 @@ impl AgentRuntime {
         ),
         RuntimeError,
     > {
+        let mcp = if config.purpose.setup_binding().is_some() {
+            if mcp.is_some_and(|snapshot| !snapshot.tools.is_empty()) {
+                return Err(error(crate::setup::START_AGAIN));
+            }
+            None
+        } else {
+            mcp
+        };
         let project = self.shared.run_project(config);
         let shared =
             super::loop_shared_for(&Arc::downgrade(&self.shared), project.as_deref(), None)

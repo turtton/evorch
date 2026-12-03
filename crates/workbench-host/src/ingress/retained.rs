@@ -65,6 +65,7 @@ pub(super) struct RetainedChat {
     cached: Option<SubmissionRecord>,
     project: PathBuf,
     workspace: WorkspaceArea,
+    setup_authority: Option<runtime::RunConfig>,
 }
 
 impl CommandHost {
@@ -89,6 +90,25 @@ impl CommandHost {
             return Ok(None);
         };
         let guard = target.fence(&self.service).map_err(WorkbenchError::from)?;
+        let setup_authority = if project.as_str() == crate::setup::PROJECT {
+            let sidebar = self
+                .lane_sidebar_path
+                .as_deref()
+                .ok_or_else(crate::setup::unavailable)?;
+            let binding = crate::setup::binding(sidebar, thread.as_str())?
+                .ok_or_else(crate::setup::unavailable)?;
+            let config = crate::setup::config_dir_load(
+                sidebar.parent().ok_or_else(crate::setup::unavailable)?,
+            )?;
+            Some(crate::setup::run_config(
+                self.service.runtime(),
+                sidebar,
+                &config,
+                &binding,
+            )?)
+        } else {
+            None
+        };
         let project = self.project_root(project)?;
         let cached = send.and_then(|send| {
             self.receipts
@@ -107,6 +127,7 @@ impl CommandHost {
                 .chat_runs
                 .contains_key(thread.as_str()),
             workspace: self.areas.workspace.retained_send_workspace(),
+            setup_authority,
         }))
     }
 }
@@ -204,7 +225,7 @@ impl RetainedChat {
             self.target
                 .deliver(host, &self.guard, revision, attachments.as_ref(), |lease| {
                     let Some(send) = &self.send else {
-                        return Ok((runtime::RunConfig::default(), None));
+                        return Ok((self.setup_authority.clone().unwrap_or_default(), None));
                     };
                     let mut service = attachments
                         .clone()
@@ -257,7 +278,7 @@ impl RetainedChat {
                     let config = runtime::RunConfig {
                         initial_prompt_id: Some(chat.submission_id.clone()),
                         skill_mentions: chat.skills.clone(),
-                        ..Default::default()
+                        ..self.setup_authority.clone().unwrap_or_default()
                     };
                     accepted = Some(chat);
                     Ok((config, Some((text, choice))))

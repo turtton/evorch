@@ -85,7 +85,10 @@ impl SettingsFeature {
                         self.initial_review_body(ui, height, ctx.connected());
                     } else {
                         let top = ui.cursor().min.y;
-                        initial_action = self.initial_offer_ui(ui, !busy && ctx.connected());
+                        if !self.setup.open {
+                            initial_action = self.initial_offer_ui(ui, !busy && ctx.connected());
+                        }
+                        self.setup_panel(ui, ctx);
                         let remaining = (height - (ui.cursor().min.y - top)).max(0.0);
                         provider_action =
                             self.providers_body(ui, ctx, snapshot.as_ref(), remaining);

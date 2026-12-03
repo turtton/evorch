@@ -445,6 +445,24 @@ impl AgentRuntime {
                 "archived wait has no matching delivery authority".into(),
             )));
         }
+        if let Some(entry) = lock_runs(&self.shared.runs).get(&run_id)
+            && retained.is_none()
+            && live
+            && (authority.purpose.setup_binding().is_some()
+                || entry.config.purpose.setup_binding().is_some())
+            && (entry.config.purpose != authority.purpose
+                || authority.project_root != entry.config.project_root
+                || authority.model_preference != entry.config.model_preference
+                || !mentions.is_empty()
+                || authority.initial_thread_goal.is_some()
+                || update
+                    .selection()
+                    .is_some_and(|p| p != entry.config.model_preference))
+        {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                crate::setup::START_AGAIN.into(),
+            )));
+        }
         if retained.is_none()
             && matches!(
                 previous,

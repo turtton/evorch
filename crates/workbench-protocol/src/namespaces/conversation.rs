@@ -9,7 +9,7 @@ use crate::{
         AttachmentRef, ContinueChat, ForkSeed, SendChat, SubmitGoal, ThreadTarget, WithdrawFollowUp,
     },
     handshake::{Capability, WireLimits},
-    ids::{AttachmentId, ProjectId, RunId, ThreadId},
+    ids::{AttachmentId, OperationId, ProjectId, RunId, SubmissionId, ThreadId},
     queries::{ReadCommittedHistory, ThreadQuery},
     validation::{ValidationError, check_line, check_text},
     views::{CommittedMessage, InputReceipt, Page},
@@ -29,10 +29,13 @@ pub const ATTACHMENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const ATTACHMENT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_ATTACHMENT_CHUNK_BASE64_BYTES: usize = (256 * 1024_usize).div_ceil(3) * 4;
 pub const MAX_PROJECT_ROOT_BYTES: usize = 4096;
+/// Identity used by the host-owned setup workspace, never a user project.
+pub const SETUP_PROJECT_ID: &str = "evorch-support";
 
 /// Wire names of the namespace's commands.
 pub const COMMAND_OPERATIONS: &[&str] = &[
     "resolve_project",
+    "start_setup",
     "create_execution",
     "branch_thread",
     "create_goal",
@@ -49,6 +52,8 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
 /// Wire names of the namespace's queries.
 pub const QUERY_OPERATIONS: &[&str] = &[
     "get_input_receipts",
+    "get_setup_review",
+    "get_setup_availability",
     "get_input_draft",
     "read_committed_history",
 ];
@@ -57,6 +62,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "input_receipt_changed",
     "message_committed",
     "composing_changed",
+    "setup_review_ready",
 ];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -69,6 +75,7 @@ pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
     deny_unknown_fields
 )]
 pub enum ConversationCommand {
+    StartSetup(StartSetup),
     ResolveProject {
         root: String,
     },
@@ -116,6 +123,7 @@ impl ConversationCommand {
     /// The capability a core must offer before this command may be sent.
     pub fn required_capability(&self) -> Capability {
         match self {
+            Self::StartSetup(_) => Capability::SetupAssistant,
             Self::ResolveProject { .. }
             | Self::CreateExecution(_)
             | Self::BranchThread { .. }
@@ -133,6 +141,10 @@ impl ConversationCommand {
 
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::StartSetup(start) => {
+                check_line("provider", &start.provider, 128, false)?;
+                check_line("model", &start.model, 128, false)
+            }
             Self::ResolveProject { root } => {
                 check_line("root", root, MAX_PROJECT_ROOT_BYTES, false)
             }
@@ -208,6 +220,10 @@ pub struct AttachmentLimits {
     deny_unknown_fields
 )]
 pub enum ConversationResult {
+    SetupStarted {
+        project: ProjectId,
+        thread: ThreadId,
+    },
     ProjectResolved {
         project: ProjectId,
     },
@@ -230,6 +246,8 @@ pub enum ConversationResult {
     deny_unknown_fields
 )]
 pub enum ConversationQuery {
+    GetSetupReview(ThreadQuery),
+    GetSetupAvailability {},
     GetInputReceipts(ThreadQuery),
     /// The words of one input a person can edit or restore, read on demand.
     GetInputDraft(GetInputDraft),
@@ -239,6 +257,7 @@ pub enum ConversationQuery {
 impl ConversationQuery {
     pub fn required_capability(&self) -> Capability {
         match self {
+            Self::GetSetupReview(_) | Self::GetSetupAvailability {} => Capability::SetupAssistant,
             Self::GetInputReceipts(_) | Self::GetInputDraft(_) => Capability::InputReceipts,
             Self::ReadCommittedHistory(_) => Capability::CommittedBodies,
         }
@@ -246,6 +265,7 @@ impl ConversationQuery {
 
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
+            Self::GetSetupReview(_) | Self::GetSetupAvailability {} => Ok(()),
             Self::GetInputReceipts(q) => q.page.validate(),
             Self::GetInputDraft(_) => Ok(()),
             Self::ReadCommittedHistory(q) => q.page.validate(),
@@ -261,6 +281,8 @@ impl ConversationQuery {
     deny_unknown_fields
 )]
 pub enum ConversationReply {
+    SetupReview { review: Option<SetupReview> },
+    SetupAvailability { started_without_providers: bool },
     InputReceipts(Page<InputReceipt>),
     InputDraft(InputDraft),
     CommittedHistory(Page<CommittedMessage>),
@@ -269,6 +291,8 @@ pub enum ConversationReply {
 impl ConversationReply {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
+            Self::SetupReview { review } => review.as_ref().map_or(Ok(()), SetupReview::validate),
+            Self::SetupAvailability { .. } => Ok(()),
             Self::InputReceipts(page) => page.validate_with(InputReceipt::validate),
             Self::InputDraft(draft) => draft.validate(),
             Self::CommittedHistory(page) => page.validate_with(CommittedMessage::validate),
@@ -284,6 +308,9 @@ impl ConversationReply {
     deny_unknown_fields
 )]
 pub enum ConversationEvent {
+    SetupReviewReady {
+        review: SetupReview,
+    },
     InputReceiptChanged {
         receipt: InputReceipt,
     },
@@ -318,11 +345,40 @@ pub enum ConversationEvent {
 impl ConversationEvent {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::SetupReviewReady { review } => review.validate(),
             Self::InputReceiptChanged { receipt } => receipt.validate(),
             Self::MessageCommitted { message } => message.validate(),
             Self::ComposingChanged { preview, .. } => {
                 preview.as_ref().map_or(Ok(()), ComposingPreview::validate)
             }
         }
+    }
+}
+
+use super::settings::SettingsRevision;
+
+/// Identity and model selection only; all execution authority is host-owned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartSetup {
+    pub thread: ThreadId,
+    pub submission_id: SubmissionId,
+    pub expected_revision: SettingsRevision,
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupReview {
+    pub thread: ThreadId,
+    pub prepare_id: OperationId,
+    pub provider: String,
+    pub revision: SettingsRevision,
+}
+
+impl SetupReview {
+    fn validate(&self) -> Result<(), ValidationError> {
+        check_line("provider", &self.provider, 128, false)
     }
 }

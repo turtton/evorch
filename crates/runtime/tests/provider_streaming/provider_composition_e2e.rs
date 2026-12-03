@@ -304,3 +304,97 @@ fn configured_runtime_fails_before_run_when_credential_is_missing() {
     ));
     assert!(mock.recorded_requests().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_worker_model_carries_two_chat_turns_without_routes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            openai_text_response("What would you like to try?"),
+            openai_text_response("Let's start with an example."),
+        ],
+        vec![MODEL.into()],
+    );
+    let mut config = load_config(directory.path(), &mock.base_url());
+    config.routing.routes.clear();
+    let bus = Arc::new(EventBus::new(128));
+    let composed = compose_runtime(composition(
+        &config,
+        bus.clone(),
+        directory.path(),
+        MapEnv::from_iter([(KEY_ENV, KEY)]),
+    ))
+    .unwrap();
+    let mut events = bus.subscribe();
+    let runtime = &composed.runtime;
+    let storage = support::ReviewStorage::new();
+    storage.attach(runtime);
+    let run = runtime
+        .delegate_chat(
+            "explicit-model-chat",
+            Role::Worker,
+            "Help me set up evorch".into(),
+            RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                model_preference: Some(ModelPreference {
+                    profile: "local".into(),
+                    model: Some(MODEL.into()),
+                    reasoning_effort: None,
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for turn in 0..2 {
+        loop {
+            let event = tokio::select! {
+                result = runtime.wait(run) => panic!("conversation ended before turn {turn}: {result:?}"),
+                event = events.recv() => event.unwrap(),
+            };
+            if let EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to,
+                reason,
+                ..
+            }) = event.kind
+                && run_id == run.to_string()
+            {
+                if to == AgentRunPhase::Waiting {
+                    break;
+                }
+                assert!(
+                    !matches!(
+                        to,
+                        AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped
+                    ),
+                    "{to:?}: {reason:?}"
+                );
+            }
+        }
+        if turn == 0 {
+            runtime.send_message(run, "A short example".into()).unwrap();
+        }
+    }
+    runtime.cancel(run).unwrap();
+    runtime.wait(run).await.unwrap();
+    let requests: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|body| body["model"] == MODEL));
+    let first = requests[0]["messages"].as_array().unwrap();
+    let second = requests[1]["messages"].as_array().unwrap();
+    assert!(second.starts_with(first));
+    assert_eq!(
+        second[first.len()]["content"],
+        "What would you like to try?"
+    );
+    assert_eq!(second[first.len() + 1]["content"], "A short example");
+}

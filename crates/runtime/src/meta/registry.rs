@@ -56,6 +56,9 @@ macro_rules! define_meta_ops {
 }
 
 define_meta_ops! {
+    SetupProposeRouting => "setup_propose_routing" => crate::setup::spec => |state, runtime, input| {
+        crate::setup::dispatch(state, runtime, input)
+    },
     LaneSetPolicy => "lane_set_policy" => super::lane_management::spec => |state, runtime, input| { super::lane_management::manage(state, runtime, "lane_set_policy", input) },
     LaneDetach => "lane_detach" => super::lane_management::spec => |state, runtime, input| { super::lane_management::manage(state, runtime, "lane_detach", input) },
     LaneSend => "lane_send" => super::lane_instructions::spec => |state, runtime, input| { super::lane_instructions::send(state, runtime, "lane_send", input) },

@@ -6,6 +6,12 @@
 use super::frontmatter::{parse_and_validate, split_frontmatter};
 use super::registry::{SkillEntry, SkillScope, SkillSource};
 
+pub(crate) fn setup_body() -> &'static str {
+    split_frontmatter(SETUP.skill_md)
+        .expect("valid setup skill")
+        .1
+}
+
 /// 同梱 skill の正本は `skills/builtin/<name>/SKILL.md`。
 /// name はディレクトリ名に対応し、メタデータは正本の frontmatter から取得する。
 struct EmbeddedSkillDef {
@@ -33,11 +39,20 @@ impl EmbeddedSkillDef {
     }
 }
 
-const BUILTIN_SKILLS: &[EmbeddedSkillDef] = &[EmbeddedSkillDef {
-    name: "git-best-practices",
-    skill_md: include_str!("../../skills/builtin/git-best-practices/SKILL.md"),
+const SETUP: EmbeddedSkillDef = EmbeddedSkillDef {
+    name: "evorch-setup",
+    skill_md: include_str!("../../skills/builtin/evorch-setup/SKILL.md"),
     resources: &[],
-}];
+};
+
+const BUILTIN_SKILLS: &[EmbeddedSkillDef] = &[
+    SETUP,
+    EmbeddedSkillDef {
+        name: "git-best-practices",
+        skill_md: include_str!("../../skills/builtin/git-best-practices/SKILL.md"),
+        resources: &[],
+    },
+];
 
 /// 同梱 skill の entry 一覧を定義順に返す。
 pub(crate) fn builtin_skill_entries() -> Vec<SkillEntry> {

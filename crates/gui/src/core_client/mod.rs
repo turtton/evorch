@@ -86,6 +86,7 @@ pub struct Shared {
     pub previous_transcript: Option<cache::Cache>,
     /// The screen's selection, kept under the projection lock for cut replacement.
     pub selected_thread: Option<ThreadId>,
+    last_ordinary_selection: Option<persistence::SavedSelection>,
     pub drafts: BTreeMap<String, Draft>,
     pub attachment_drafts: BTreeMap<String, Vec<ClientAttachmentDraft>>,
     /// The new conversation each project has open and not yet sent: a thread id made
@@ -601,6 +602,9 @@ impl CoreClientScreen {
             return Some(pending.clone());
         }
         let project = self.project.clone()?;
+        if project.as_str() == workbench_protocol::conversation::SETUP_PROJECT_ID {
+            return shared.last_ordinary_selection.clone();
+        }
         let thread = self.selected.clone().filter(|thread| {
             shared
                 .cache
@@ -876,6 +880,22 @@ fn apply_navigation(
     navigation: Navigation,
 ) -> bool {
     let previous = (project.clone(), selected.clone());
+    if let Some(project) = project
+        .as_ref()
+        .filter(|id| id.as_str() != workbench_protocol::conversation::SETUP_PROJECT_ID)
+    {
+        let thread = selected.clone().filter(|thread| {
+            shared
+                .cache
+                .threads
+                .get(thread.as_str())
+                .is_some_and(|summary| &summary.project == project)
+        });
+        shared.last_ordinary_selection = Some(persistence::SavedSelection {
+            project: project.clone(),
+            thread,
+        });
+    }
     let opened = match navigation {
         Navigation::SelectProject(id) => {
             *project = Some(id);
@@ -1831,6 +1851,14 @@ fn apply_effect(
                 shared.clean_stop.open();
             }
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
+            shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {
+                shell::focus(dock, shell::CoreTab::Projects);
+            }
+            shell::Effect::Settings(features::settings::SettingsIntent::SetupAssistant) => {
+                if let Some(settings) = shared.features.settings_mut() {
+                    settings.open_setup();
+                }
+            }
             shell::Effect::Settings(features::settings::SettingsIntent::ModelSettings(tab)) => {
                 if let Some(settings) = shared.features.settings_mut() {
                     settings.open_modal(tab);

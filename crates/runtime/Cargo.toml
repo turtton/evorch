@@ -32,6 +32,7 @@ path = "tests/cache_preservation_e2e.rs"
 required-features = ["recovery-test-support"]
 
 [dependencies]
+uuid = { workspace = true, features = ["serde"] }
 core-instance = { path = "../core-instance" }
 agents = { path = "../agents" }
 apply-patch = { path = "../apply-patch" }

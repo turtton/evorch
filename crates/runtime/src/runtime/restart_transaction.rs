@@ -37,6 +37,7 @@ pub struct RestartRecipeMember {
     pub team: bool,
     pub goal: bool,
     pub internal: bool,
+    pub setup: bool,
     /// Project/model selector and interaction flags, without exposing settings.
     pub context_fingerprint: String,
     pub snapshots: Vec<crate::checkpoint::SnapshotReference>,
@@ -433,7 +434,9 @@ impl AgentRuntime {
                         || config.topology.worker_limit().is_some(),
                     goal: false,
                     internal: config.learning_internal
-                        || config.purpose != crate::RunPurpose::General,
+                        || (config.purpose != crate::RunPurpose::General
+                            && config.purpose.setup_binding().is_none()),
+                    setup: config.purpose.setup_binding().is_some(),
                     context_fingerprint: restart_digest(&(
                         &config.project_root,
                         &*entry.model_preference_tx.borrow(),

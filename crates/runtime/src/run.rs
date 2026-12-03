@@ -147,6 +147,10 @@ impl<'de> Deserialize<'de> for RunId {
 pub enum RunPurpose {
     #[default]
     General,
+    /// Setup assistant root, bound by the host before registration.
+    Setup {
+        binding: uuid::Uuid,
+    },
     /// Runtime-issued, read-only review of a generic thread objective.
     ThreadGoalReview {
         root_run_id: RunId,
@@ -164,6 +168,15 @@ pub enum RunPurpose {
         source_run_id: RunId,
         extraction_run_id: RunId,
     },
+}
+
+impl RunPurpose {
+    pub fn setup_binding(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Setup { binding } => Some(binding),
+            _ => None,
+        }
+    }
 }
 
 /// What a user typed, when the prompt a run received also holds the bodies of
@@ -224,6 +237,8 @@ pub struct RunConfig {
     pub conversation: bool,
     /// Trusted runtime authority; not accepted by model-facing delegation tools.
     pub purpose: RunPurpose,
+    /// Bounded non-secret summary from the host, only used for the first System.
+    pub setup_summary: Option<String>,
     /// Set by the runtime at final-review delegation, never copied from the parent.
     #[doc(hidden)]
     pub review_basis: Option<ReviewBasis>,

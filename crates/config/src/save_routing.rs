@@ -37,6 +37,7 @@ pub(crate) fn append_initial_routes(
             || candidate
                 != &(crate::RouteCandidateConfig {
                     profile: candidate.profile.clone(),
+                    model: candidate.model.clone(),
                     ..Default::default()
                 })
         {
@@ -50,6 +51,10 @@ pub(crate) fn append_initial_routes(
         use std::fmt::Write as _;
         let profile = toml_edit::Value::from(candidate.profile.as_str());
         let _ = write!(text, "\n\n[[routing.routes.{role}]]\nprofile = {profile}\n");
+        if let Some(model) = &candidate.model {
+            let model = toml_edit::Value::from(model.as_str());
+            let _ = writeln!(text, "model = {model}");
+        }
     }
     text.parse::<DocumentMut>().map_err(|_| {
         invalid(

@@ -98,6 +98,9 @@ fn known_projects(options: &BootstrapOptions) -> Result<KnownProjects, Bootstrap
             // sidebar.json or infer permission to claim a thread from its presence.
             for project in serde_json::from_slice::<Sidebar>(&bytes)?.projects {
                 if project.repo_root.is_absolute() {
+                    if project.id.as_str() == crate::setup::PROJECT {
+                        continue;
+                    }
                     access.push((project.repo_root.clone(), project.access));
                     projects.insert(&project.id, project.repo_root);
                 }
@@ -896,6 +899,12 @@ impl BootstrappedHost {
             spawn_ledger: spawn_ledger.clone(),
             restart_gate,
         })?;
+        crate::setup::install(
+            &runtime,
+            &options.config_dir,
+            areas.settings.clone(),
+            command_host.projection(),
+        );
         // Before any run is restored: a restored run builds its first tool
         // catalog from the runtime as it is now. `None` offers nothing.
         if let Some(pages) = areas.artifact_pages() {

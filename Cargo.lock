@@ -6008,6 +6008,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "wiremock",
 ]
 
@@ -8611,6 +8612,7 @@ dependencies = [
  "event-bus",
  "futures-util",
  "image",
+ "mock-openai",
  "model",
  "providers",
  "recorder",

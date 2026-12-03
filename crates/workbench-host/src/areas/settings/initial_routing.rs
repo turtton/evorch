@@ -18,7 +18,15 @@ use workbench_protocol::{
 
 use super::{Done, Failure, Inner, SettingsArea, error, lock, store::SaveError};
 
+pub(crate) struct SetupProposal {
+    pub source: crate::projection::ProjectionSource,
+    pub review: workbench_protocol::conversation::SetupReview,
+    pub model: String,
+    pub overrides: BTreeMap<String, (String, String)>,
+}
+
 pub(super) struct Prepared {
+    pub proposal: Option<SetupProposal>,
     pub view: InitialRoutingPreview,
     pub change: Option<PreparedBindingChange>,
 }
@@ -29,7 +37,12 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    pub fn new(mut view: InitialRoutingPreview, local: &Config, current: &Config) -> Self {
+    pub fn new(
+        mut view: InitialRoutingPreview,
+        local: &Config,
+        current: &Config,
+        proposal: Option<&SetupProposal>,
+    ) -> Self {
         let mut additions = BTreeMap::new();
         let refs = explicit_refs(&current.agents);
         let local_refs = explicit_refs(&local.agents);
@@ -38,15 +51,11 @@ impl Draft {
                 .push("The selected provider is not in the effective configuration.".into());
             return Self { view, additions };
         };
-        view.default_model.clone_from(&provider.default_model);
-        if provider.default_model.is_empty()
-            || !provider
-                .enabled_model_ids()
-                .contains(&provider.default_model)
-            || provider.model_kind(&provider.default_model) != ModelKind::Chat
-        {
+        view.default_model =
+            proposal.map_or_else(|| provider.default_model.clone(), |p| p.model.clone());
+        if !enabled_chat(provider, &view.default_model) {
             view.problems
-                .push("The selected provider needs an enabled default chat model.".into());
+                .push("The selected provider needs an enabled chat model.".into());
         }
         for role in INITIAL_ROLES {
             let address = if matches!(role, "orchestrator" | "explorer" | "worker" | "reviewer") {
@@ -55,7 +64,15 @@ impl Draft {
                 format!("roles.{role}")
             };
             let explicit = refs.iter().any(|(from, _)| from == &address);
-            let row = if explicit || current.routing.routes.contains_key(role) {
+            let override_ = proposal.and_then(|p| p.overrides.get(role));
+            let row = if (explicit || current.routing.routes.contains_key(role))
+                && override_.is_some()
+            {
+                conflict(
+                    role,
+                    "Proposals cannot replace an existing assignment.".into(),
+                )
+            } else if explicit || current.routing.routes.contains_key(role) {
                 let binding = current.agents.binding_for(role, None).expect("known role");
                 let local_explicit = local_refs.iter().any(|(from, _)| from == &address);
                 let source_matches = local_explicit == explicit
@@ -95,31 +112,52 @@ impl Draft {
                     ),
                 )
             } else {
-                additions.insert(
-                    role.into(),
-                    RouteCandidateConfig {
-                        profile: view.provider.clone(),
-                        ..Default::default()
-                    },
-                );
-                InitialRoutingRow {
-                    role: role.into(),
-                    status: InitialRoutingStatus::Add,
-                    before: "Undefined".into(),
-                    after: format!(
-                        "routing.routes.{role} = [{{ profile = {:?} }}]",
-                        view.provider
-                    ),
-                    reason: format!(
-                        "Uses the provider's default model ({:?}).",
-                        view.default_model
-                    ),
+                let (profile, model) =
+                    override_.map_or((&view.provider, &view.default_model), |(p, m)| (p, m));
+                if let Some(provider) = current
+                    .providers
+                    .get(profile)
+                    .filter(|p| enabled_chat(p, model))
+                {
+                    let fixed = (model != &provider.default_model).then(|| model.clone());
+                    let model_field = fixed
+                        .as_ref()
+                        .map_or_else(String::new, |id| format!(", model = {id:?}"));
+                    additions.insert(
+                        role.into(),
+                        RouteCandidateConfig {
+                            profile: profile.clone(),
+                            model: fixed.clone(),
+                            ..Default::default()
+                        },
+                    );
+                    InitialRoutingRow {
+                        role: role.into(),
+                        status: InitialRoutingStatus::Add,
+                        before: "Undefined".into(),
+                        after: format!(
+                            "routing.routes.{role} = [{{ profile = {profile:?}{model_field} }}]"
+                        ),
+                        reason: if fixed.is_some() {
+                            format!("Pins the model to {model:?}.")
+                        } else {
+                            format!("Uses the provider's default model ({model:?}).")
+                        },
+                    }
+                } else {
+                    conflict(role, "The proposal must use an enabled chat model.".into())
                 }
             };
             view.rows.push(row);
         }
         Self { view, additions }
     }
+}
+
+pub(crate) fn enabled_chat(provider: &config::ProviderProfileConfig, model: &str) -> bool {
+    !model.is_empty()
+        && provider.enabled_model_ids().iter().any(|id| id == model)
+        && provider.model_kind(model) == ModelKind::Chat
 }
 
 fn conflict(role: &str, reason: String) -> InitialRoutingRow {
@@ -212,6 +250,7 @@ impl Inner {
     pub(super) async fn prepare_initial_routing(
         &self,
         command: PrepareInitialRouting,
+        proposal: Option<SetupProposal>,
     ) -> Result<Done, Failure> {
         let _writer = self.writer.lock().await;
         let ready = {
@@ -226,7 +265,8 @@ impl Inner {
             return Err(SaveError::Invalid("Read the latest settings and apply the saved provider before preparing initial routing.".into()).into());
         }
         let store = self.store.clone();
-        let prepared = Self::blocking(move || store.prepare_initial_routing(command)).await??;
+        let prepared =
+            Self::blocking(move || store.prepare_initial_routing(command, proposal)).await??;
         lock(&self.state).initial_routing = Some(prepared);
         Ok(Done {
             revision: None,
@@ -291,5 +331,92 @@ impl Inner {
         self.reload_revision(written.clone())
             .await
             .map_err(|e| (e, Some(written)))
+    }
+}
+
+impl SettingsArea {
+    pub(crate) fn started_without_providers(&self) -> Result<bool, WorkbenchError> {
+        Ok(self.inner()?.store.startup().providers.is_empty())
+    }
+
+    pub(crate) fn submit_setup_proposal(
+        &self,
+        source: crate::projection::ProjectionSource,
+        thread: workbench_protocol::ids::ThreadId,
+        provider: String,
+        model: String,
+        overrides: BTreeMap<String, (String, String)>,
+    ) -> Result<(), WorkbenchError> {
+        let revision = self.snapshot()?.revision;
+        let prepare_id = OperationId::new(uuid::Uuid::new_v4().to_string())?;
+        self.submit_inner(
+            workbench_protocol::namespaces::settings::SettingsCommand::PrepareInitialRouting(
+                PrepareInitialRouting {
+                    operation_id: prepare_id.clone(),
+                    expected_revision: revision.clone(),
+                    provider: provider.clone(),
+                },
+            ),
+            None,
+            Some(SetupProposal {
+                source,
+                review: workbench_protocol::conversation::SetupReview {
+                    thread,
+                    prepare_id,
+                    provider,
+                    revision,
+                },
+                model,
+                overrides,
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn setup_review(
+        &self,
+        thread: &workbench_protocol::ids::ThreadId,
+    ) -> Result<Option<workbench_protocol::conversation::SetupReview>, WorkbenchError> {
+        let state = lock(&self.inner()?.state);
+        Ok(state.initial_routing.as_ref().and_then(|prepared| {
+            let review = &prepared.proposal.as_ref()?.review;
+            let op = state.operations.get(&review.prepare_id)?;
+            (&review.thread == thread
+                && op.operation.state == OperationState::Ready
+                && review.revision == state.snapshot.revision)
+                .then(|| review.clone())
+        }))
+    }
+}
+
+impl SettingsArea {
+    /// A start may not race a write/reload. Keep the gate through root registration.
+    pub(crate) fn setup_start_gate(
+        &self,
+        expected: &SettingsRevision,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, WorkbenchError> {
+        let inner = self.inner()?;
+        let gate = inner.writer.clone().try_lock_owned().map_err(|_| {
+            error(
+                ErrorCode::Busy,
+                "Settings are changing. Try again once they are applied.",
+                RetryAdvice::SameRequest,
+            )
+        })?;
+        let state = lock(&inner.state);
+        let snapshot = &state.snapshot;
+        if &snapshot.revision != expected
+            || snapshot.pending_apply()
+            || snapshot.problem.is_some()
+            || snapshot.apply_failure.is_some()
+            || inner.store.check_revision(expected).is_err()
+        {
+            return Err(error(
+                ErrorCode::Conflict,
+                "Read and apply the latest Model Settings before starting setup.",
+                RetryAdvice::UserActionRequired,
+            ));
+        }
+        Ok(gate)
     }
 }

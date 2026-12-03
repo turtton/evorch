@@ -1156,6 +1156,12 @@ impl Projection {
         q: &ConversationQuery,
     ) -> Result<ConversationReply, WorkbenchError> {
         match q {
+            ConversationQuery::GetSetupReview(_) | ConversationQuery::GetSetupAvailability {} => {
+                Err(queries::error(
+                    ErrorCode::UnsupportedCapability,
+                    "setup queries require command host",
+                ))
+            }
             ConversationQuery::ReadCommittedHistory(q) => Ok(ConversationReply::CommittedHistory(
                 self.bodies.history(&self.runtime, &self.pager, q)?,
             )),
@@ -1787,6 +1793,9 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
             Some(&message.thread)
         }
         UiEvent::Conversation(ConversationEvent::ComposingChanged { thread, .. }) => Some(thread),
+        UiEvent::Conversation(ConversationEvent::SetupReviewReady { review }) => {
+            Some(&review.thread)
+        }
         _ => None,
     }
 }

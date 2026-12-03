@@ -309,6 +309,7 @@ impl ConfigStore {
     pub(super) fn prepare_initial_routing(
         &self,
         command: workbench_protocol::namespaces::settings::PrepareInitialRouting,
+        proposal: Option<super::initial_routing::SetupProposal>,
     ) -> Result<super::initial_routing::Prepared, SaveError> {
         use super::initial_routing::{Draft, Prepared};
         use workbench_protocol::namespaces::settings::InitialRoutingPreview;
@@ -332,7 +333,7 @@ impl ConfigStore {
         let Draft {
             mut view,
             additions,
-        } = Draft::new(seed, &local, &current);
+        } = Draft::new(seed, &local, &current, proposal.as_ref());
         if let Err(problem) = self.strict_check_with(&before, initial_validation_error) {
             view.problems.push(initial_problem(problem));
         }
@@ -380,7 +381,11 @@ impl ConfigStore {
             ));
         }
         self.check_revision(&view.revision)?;
-        Ok(Prepared { view, change })
+        Ok(Prepared {
+            view,
+            change,
+            proposal,
+        })
     }
 
     pub(super) fn save_initial_routing(
@@ -390,6 +395,7 @@ impl ConfigStore {
         use super::initial_routing::Draft;
 
         let view = prepared.view;
+        let proposal = prepared.proposal.as_ref();
         let change = prepared
             .change
             .ok_or_else(|| SaveError::Invalid("This routing preview cannot be approved.".into()))?;
@@ -408,12 +414,13 @@ impl ConfigStore {
         let mut seed = view.clone();
         seed.rows.clear();
         seed.problems.clear();
-        let latest = Draft::new(seed.clone(), &local, &baseline);
+        let latest = Draft::new(seed.clone(), &local, &baseline, proposal);
         if latest.view != view || self.strict_check(&current).is_err() {
             return Err(changed());
         }
         let saved_local = local_view(change.text()).map_err(|_| changed())?;
-        let approved_effect = Draft::new(seed.clone(), &saved_local, change.config()).view;
+        let approved_effect =
+            Draft::new(seed.clone(), &saved_local, change.config(), proposal).view;
         change.commit_approved(
             &config::LayeredSaveContext::new(&options),
             &current,
@@ -422,7 +429,8 @@ impl ConfigStore {
             |save| {
                 let text = save.text();
                 if !has_initial_additions(save.config(), &latest.additions)
-                    || Draft::new(seed, &saved_local, save.config()).view != approved_effect
+                    || Draft::new(seed, &saved_local, save.config(), proposal).view
+                        != approved_effect
                 {
                     return Err(changed());
                 }
@@ -765,7 +773,7 @@ impl ConfigStore {
         Ok(())
     }
 
-    fn check_revision(&self, expected: &SettingsRevision) -> Result<(), SaveError> {
+    pub(super) fn check_revision(&self, expected: &SettingsRevision) -> Result<(), SaveError> {
         if &self.revision()? == expected {
             Ok(())
         } else {

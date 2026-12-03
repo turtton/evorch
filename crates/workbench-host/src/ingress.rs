@@ -22,6 +22,7 @@ mod retained;
 pub use retained::DeferredCommand;
 use retained::{DeferredWork, persist_submission};
 mod restart;
+mod setup;
 
 use workbench_protocol::commands::{
     Command, CommandDisposition, CommandReply, ComposerRole as WireRole, Delegation,
@@ -570,6 +571,7 @@ impl CommandHost {
         }
         provenance.validate()?;
         command.validate()?;
+        self.check_setup_command(&command)?;
         let permit = self.restart_command_permit(&command)?;
         if let Some(chat) = self.prepare_retained_command(&command)? {
             let slot = deferred.ok_or_else(restart::busy)?;
@@ -1287,11 +1289,13 @@ impl CommandHost {
         let reserved_fork = self.validate_wire_fork(send)?;
         // Invalid attachments must not leave a new thread reserved.
         let command = HostCommand::SendChat(self.chat_input(send)?);
-        self.reserve_chat_after_gate(send)?;
+        let setup = send.project.as_str() == crate::setup::PROJECT;
+        if !setup {
+            self.reserve_chat_after_gate(send)?;
+        }
         let root = self.project_root(&send.project)?;
-        let title = self
-            .begins_conversation(send.thread.as_str())
-            .then_some(TitleStart {
+        let title =
+            (!setup && self.begins_conversation(send.thread.as_str())).then_some(TitleStart {
                 thread: send.thread.as_str(),
                 text: &send.text,
                 root: &root,
@@ -1332,6 +1336,9 @@ impl CommandHost {
     }
 
     fn project_root(&self, project: &ProjectId) -> Result<std::path::PathBuf, WorkbenchError> {
+        if project.as_str() == crate::setup::PROJECT {
+            return crate::setup::workspace(self.service.runtime());
+        }
         self.projects.root_of(project).ok_or_else(|| {
             WorkbenchError::new(
                 ErrorCode::NotFound,
