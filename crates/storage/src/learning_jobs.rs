@@ -305,11 +305,11 @@ fn refusal(
         [&job.task_id],
         |row| row.get(0),
     )?;
-    let root_seen = !job.boundary && job.roots.iter().any(|root| {
+    let root_seen = job.roots.iter().any(|root| {
         tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM learning_claim_roots r JOIN learning_claims c USING(task_id)
              WHERE r.run_id=?1 AND (?2=0 OR c.is_goal=0))",
-            params![root, job.goal],
+            params![root, job.goal || job.boundary],
             |row| row.get::<_, bool>(0),
         )
         .unwrap_or(true)

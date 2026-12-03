@@ -334,3 +334,394 @@ async fn a_completed_goal_has_taken_the_conversation_so_the_idle_pass_finds_noth
     runtime.stop(root, StopScope::SelfOnly).unwrap();
     runtime.wait(root).await.unwrap();
 }
+
+/// The final outcome of one request, however many attempts it took.
+async fn settled(handle: crate::learning_boundary::BoundaryHandle) -> BoundaryOutcome {
+    let mut outcome = handle.outcome;
+    outcome
+        .wait_for(BoundaryOutcome::is_final)
+        .await
+        .unwrap()
+        .clone()
+}
+
+fn close_request(root: RunId, close_id: &str) -> BoundaryRequest {
+    BoundaryRequest {
+        root,
+        thread_id: "thread".into(),
+        trigger: BoundaryTrigger::Close {
+            close_id: close_id.into(),
+        },
+    }
+}
+
+/// Lets the wait loop take in what just changed: its timer count is the observable result.
+async fn sleepers_settle(clock: &ManualIdleClock, count: usize) {
+    while clock.sleepers() != count {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn first_ordinals(runtime: &AgentRuntime, model: &Model) -> Vec<u64> {
+    windows_listed(runtime, model)
+        .iter()
+        .map(|listing| {
+            listing["runs"][0]["message_window"]["first_ordinal"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_question_holds_the_debounce_and_a_finished_or_woken_child_decides_when_it_counts() {
+    let (runtime, model, mut events) = harness(vec![Step::Stop; 8], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let mut bus = runtime.event_bus().subscribe();
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+
+    // The child asks and waits for the answer: the root does not count while it does.
+    let (woken, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    model.child.lock().unwrap().extend([
+        Step::Ask,
+        // The turn that waits for the answer, then the turn that takes it in.
+        Step::Stop,
+        Step::Stop,
+        Step::Hold(woken.clone(), release.clone()),
+    ]);
+    let child = runtime
+        .delegate_background_as_child(
+            root,
+            Role::Explorer,
+            "Asks",
+            RunConfig {
+                interactive: true,
+                keep_alive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let question = loop {
+        if let event_bus::EventKind::Tool(event_bus::ToolEvent::UserQuestionUpdated { question }) =
+            bus.recv().await.unwrap().kind
+            && question.answer.is_none()
+        {
+            break question.id;
+        }
+    };
+    phase(&mut events, child, AgentRunPhase::Waiting).await;
+    assert_eq!(
+        runtime
+            .list_agents()
+            .into_iter()
+            .find(|run| run.run_id == child)
+            .unwrap()
+            .waiting,
+        Some(WaitingObservation::BlockingQuestions)
+    );
+    sleepers_settle(&clock, 0).await;
+    clock.advance(IDLE_DEBOUNCE * 2);
+    assert!(matches!(results.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(runtime.boundary_plans_for_test(), 0);
+
+    // Answered, the child finishes its turn and waits for its next input: that is not busy.
+    runtime.answer_user_question(&question, "Option A").unwrap();
+    phase(&mut events, child, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+
+    // The child works again: the count stops, and the time that passed meanwhile does not
+    // carry over to the count that starts when it has finished.
+    runtime
+        .send_message(child, "One more question".into())
+        .unwrap();
+    woken.notified().await;
+    sleepers_settle(&clock, 0).await;
+    clock.advance(IDLE_DEBOUNCE - std::time::Duration::from_secs(1));
+    release.notify_one();
+    phase(&mut events, child, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+    clock.advance(std::time::Duration::from_secs(1));
+    assert_eq!(clock.sleepers(), 1, "the new count is not over yet");
+    assert!(matches!(results.try_recv(), Err(TryRecvError::Empty)));
+
+    clock.advance(IDLE_DEBOUNCE);
+    let task = admitted(&mut results).await;
+    job_ended(&runtime, &task).await;
+    runtime.stop(root, StopScope::Subtree).unwrap();
+    runtime.wait(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pass_is_skipped_before_any_message_is_read_when_the_quota_is_spent_or_a_job_is_open() {
+    // The quota: one admission a day, spent by the first idle period.
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 1);
+    let mut results = runtime.subscribe_boundary_results();
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let first = admitted(&mut results).await;
+    job_ended(&runtime, &first).await;
+    runtime.send_message(root, "Thank you".into()).unwrap();
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    assert_eq!(
+        result(&mut results).await,
+        BoundaryOutcome::Skipped(BoundarySkip::Quota)
+    );
+    assert_eq!(runtime.boundary_plans_for_test(), 1, "only the first read");
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+
+    // No learning route: no idle count starts, and a close is answered without a read.
+    let (runtime, model, mut events) = harness(vec![Step::Stop], vec![]);
+    let runtime = runtime
+        .with_idle_clock(ManualIdleClock::new())
+        .with_self_improvement(crate::self_improvement::ImprovementSettings {
+            writer: model._storage.handle(),
+            project: "test".into(),
+            policy: crate::self_improvement::ImprovementPolicy {
+                auto_on_boundaries: true,
+                ..Default::default()
+            },
+        });
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    let handle = runtime
+        .request_boundary_learning(close_request(root, "close-no-route"))
+        .unwrap();
+    assert_eq!(
+        settled(handle).await,
+        BoundaryOutcome::Skipped(BoundarySkip::NoRoute)
+    );
+    assert_eq!(runtime.boundary_plans_for_test(), 0);
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+
+    // An open job of the same source: the next period waits for it and reads nothing.
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let (extracting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *model.lesson_hold.lock().unwrap() = Some((extracting.clone(), release.clone()));
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let first = admitted(&mut results).await;
+    extracting.notified().await;
+    runtime.send_message(root, "Thank you".into()).unwrap();
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    runtime.shared.boundary.busy.notified().await;
+    assert_eq!(
+        runtime.boundary_plans_for_test(),
+        1,
+        "nothing read while open"
+    );
+    release.notify_one();
+    job_ended(&runtime, &first).await;
+    let second = admitted(&mut results).await;
+    job_ended(&runtime, &second).await;
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_conversation_with_no_established_project_is_skipped_and_one_with_it_is_filed_there() {
+    let project = tempfile::tempdir().unwrap();
+    let slug = format!(
+        "slug:{}",
+        project.path().file_name().unwrap().to_string_lossy()
+    );
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, _clock) = boundary_runtime(runtime, &model, true, 20);
+    let runtime = runtime.with_project_slugs(Arc::new(|root| {
+        format!("slug:{}", root.file_name().unwrap().to_string_lossy())
+    }));
+
+    // No project on the run and none stored: the core's own project is not a substitute.
+    let unplaced = start(&runtime, Role::Worker, true);
+    phase(&mut events, unplaced, AgentRunPhase::Waiting).await;
+    let handle = runtime
+        .request_boundary_learning(close_request(unplaced, "close-unplaced"))
+        .unwrap();
+    assert_eq!(
+        settled(handle).await,
+        BoundaryOutcome::Skipped(BoundarySkip::NoProject)
+    );
+    assert_eq!(runtime.boundary_plans_for_test(), 0);
+    runtime.stop(unplaced, StopScope::SelfOnly).unwrap();
+    runtime.wait(unplaced).await.unwrap();
+
+    // A run of a project is filed under it.
+    let placed = runtime.reserve_run_id();
+    runtime.bind_thread_root("placed-thread", placed).unwrap();
+    runtime
+        .spawn_reserved(
+            placed,
+            None,
+            Role::Worker,
+            "Compare the requested options",
+            RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                project_root: Some(project.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    phase(&mut events, placed, AgentRunPhase::Waiting).await;
+    let mut results = runtime.subscribe_boundary_results();
+    runtime
+        .request_boundary_learning(BoundaryRequest {
+            root: placed,
+            thread_id: "placed-thread".into(),
+            trigger: BoundaryTrigger::Close {
+                close_id: "close-placed".into(),
+            },
+        })
+        .unwrap();
+    let task = admitted(&mut results).await;
+    let job = runtime
+        .learning_job_queue()
+        .unwrap()
+        .job(&task)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.project, slug);
+    job_ended(&runtime, &task).await;
+    runtime.stop(placed, StopScope::SelfOnly).unwrap();
+    runtime.wait(placed).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_goal_that_took_the_roots_leaves_a_close_or_idle_nothing_new_with_or_without_related_roots()
+ {
+    let (runtime, model, mut events) = harness(
+        vec![
+            Step::Create,
+            Step::Escalate,
+            Step::Stop,
+            Step::Check(true),
+            Step::Stop,
+        ],
+        vec![],
+    );
+    let (runtime, _clock) = boundary_runtime(runtime, &model, true, 20);
+    let source = start(&runtime, Role::Worker, true);
+    let target = loop {
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::EscalationRequested {
+            new_run_id,
+            ..
+        }) = events.recv().await.unwrap().kind
+        {
+            break crate::meta::parse_run_id(&new_run_id).unwrap();
+        }
+    };
+    phase(&mut events, target, AgentRunPhase::Waiting).await;
+    runtime.wait_learning(target).await.unwrap().unwrap();
+    assert_eq!(
+        runtime.goal_for_root(target).unwrap().related_root_run_ids,
+        vec![source.to_string()]
+    );
+    let lessons_before = windows_listed(&runtime, &model).len();
+    // Both the goal's own root and the related one: each was taken by the goal.
+    for (root, close) in [(target, "close-target"), (source, "close-source")] {
+        let handle = runtime
+            .request_boundary_learning(close_request(root, close))
+            .unwrap();
+        assert_eq!(
+            settled(handle).await,
+            BoundaryOutcome::Skipped(BoundarySkip::NoChange),
+            "{root}"
+        );
+    }
+    assert_eq!(windows_listed(&runtime, &model).len(), lessons_before);
+    runtime.stop(target, StopScope::SelfOnly).unwrap();
+    runtime.wait(target).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_pass_does_not_block_a_goal_that_completes_later() {
+    let (runtime, model, mut events) = harness(
+        vec![
+            Step::Stop,
+            Step::Create,
+            Step::Stop,
+            Step::Check(true),
+            Step::Stop,
+        ],
+        vec![],
+    );
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    sleepers_settle(&clock, 1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let task = admitted(&mut results).await;
+    job_ended(&runtime, &task).await;
+
+    runtime
+        .send_message(root, "Now compare the options".into())
+        .unwrap();
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    assert_eq!(
+        runtime.thread_goal("thread").unwrap().phase,
+        ThreadGoalPhase::Complete
+    );
+    runtime.wait_learning(root).await.unwrap().unwrap();
+    // The goal is learned from in full again: the idle pass took only a window of its own.
+    assert_eq!(first_ordinals(&runtime, &model), [0, 0]);
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_done_pass_ends_the_conversation_for_boundaries_and_a_boundary_leaves_done_the_rest() {
+    // Done, then a close: the conversation was taken and is not offered again.
+    let (runtime, model, _events) = harness(vec![Step::Stop], vec![]);
+    let (runtime, _clock) = boundary_runtime(runtime, &model, true, 20);
+    let root = start(&runtime, Role::Worker, false);
+    assert_eq!(runtime.wait(root).await.unwrap(), AgentRunPhase::Done);
+    runtime.wait_learning(root).await.unwrap().unwrap();
+    assert_eq!(windows_listed(&runtime, &model).len(), 1);
+    let handle = runtime
+        .request_boundary_learning(close_request(root, "after-done"))
+        .unwrap();
+    assert_eq!(
+        settled(handle).await,
+        BoundaryOutcome::Skipped(BoundarySkip::Duplicate)
+    );
+    assert_eq!(runtime.boundary_plans_for_test(), 0);
+
+    // A close while the run works, then its end: Done still learns, from what is new.
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (runtime, model, _events) = harness(
+        vec![Step::Hold(started.clone(), release.clone()), Step::Stop],
+        vec![],
+    );
+    let (runtime, _clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let root = start(&runtime, Role::Worker, false);
+    started.notified().await;
+    runtime
+        .request_boundary_learning(close_request(root, "while-running"))
+        .unwrap();
+    let task = admitted(&mut results).await;
+    job_ended(&runtime, &task).await;
+    release.notify_one();
+    assert_eq!(runtime.wait(root).await.unwrap(), AgentRunPhase::Done);
+    runtime.wait_learning(root).await.unwrap().unwrap();
+    let ordinals = first_ordinals(&runtime, &model);
+    assert_eq!(ordinals.len(), 2, "the boundary pass and the Done pass");
+    assert!(ordinals[1] > 0, "Done started after what the boundary took");
+}

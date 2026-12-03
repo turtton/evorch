@@ -13,6 +13,11 @@ struct Model {
     extracts: AtomicUsize,
     hold_review: std::sync::atomic::AtomicBool,
     reviewing: tokio::sync::Notify,
+    /// Holds the first review request until `review_released`.
+    gate_review: std::sync::atomic::AtomicBool,
+    review_released: tokio::sync::Notify,
+    /// An extraction that never looks at its source, so its job fails.
+    skip_source: std::sync::atomic::AtomicBool,
 }
 fn result(messages: &[Message], id: &str) -> Option<Value> {
     messages
@@ -83,6 +88,14 @@ impl AgentModel for Model {
         }
         match invocation.category.as_deref() {
             Some("lesson") => {
+                if self.skip_source.load(Ordering::SeqCst) {
+                    return Ok(response(
+                        ContentBlock::Text {
+                            text: "Nothing to learn".into(),
+                        },
+                        FinishReason::Stop,
+                    ));
+                }
                 if result(messages, "source").is_none() {
                     self.extracts.fetch_add(1, Ordering::SeqCst);
                     return Ok(tool(
@@ -105,6 +118,10 @@ impl AgentModel for Model {
                 }
             }
             Some("lesson_review") => {
+                if self.gate_review.swap(false, Ordering::SeqCst) {
+                    self.reviewing.notify_one();
+                    self.review_released.notified().await;
+                }
                 if self.hold_review.load(Ordering::SeqCst) {
                     self.reviewing.notify_one();
                     std::future::pending::<()>().await;
@@ -721,4 +738,262 @@ async fn review_m6_late_lane_root_is_stopped_by_the_drain_while_the_observer_run
         event_bus::AgentRunPhase::Stopped,
         "the drain stops the root that registered while the producers were stopping"
     );
+}
+
+fn write_boundary_config(root: &std::path::Path, mode: &str) {
+    write_config(root);
+    let config = std::fs::read_to_string(root.join("config.toml")).unwrap();
+    std::fs::write(
+        root.join("config.toml"),
+        config.replace(
+            "[self_improvement]\nenabled = true\n",
+            &format!(
+                "[self_improvement]\nenabled = true\nauto_on_boundaries = true\n\
+                 [issue_submission]\nmode = \"{mode}\"\nrepository = \"owner/repo\"\n"
+            ),
+        ),
+    )
+    .unwrap();
+}
+
+fn thread_stages(
+    boot: &BootstrappedHost,
+    thread: &str,
+) -> Vec<workbench_protocol::namespaces::execution::LearningStage> {
+    use workbench_protocol::ids::{SessionId, ThreadId};
+    use workbench_protocol::namespaces::{ExecutionQuery, ExecutionReply};
+    use workbench_protocol::queries::{Query, QueryReply};
+    let host = boot.host.lock().unwrap();
+    let QueryReply::Execution(ExecutionReply::ThreadExecution(execution)) = host
+        .handle_query(
+            &SessionId::new("wire").unwrap(),
+            &Query::Execution(ExecutionQuery::GetThreadExecution(
+                workbench_protocol::commands::ThreadTarget {
+                    thread: ThreadId::new(thread).unwrap(),
+                },
+            )),
+            &crate::provenance::local_desktop(),
+        )
+        .unwrap()
+    else {
+        panic!("thread execution expected");
+    };
+    execution.learning.iter().map(|job| job.stage).collect()
+}
+
+/// Reads the thread's stages whenever the core announces a change of its execution view,
+/// until `wanted` is among them. What is read after an announcement is what was stored.
+async fn until_stage(
+    boot: &BootstrappedHost,
+    subscription: &mut crate::subscriptions::Subscription,
+    thread: &str,
+    wanted: workbench_protocol::namespaces::execution::LearningStage,
+) {
+    use workbench_protocol::events::UiEvent;
+    use workbench_protocol::namespaces::ExecutionEvent;
+    loop {
+        if thread_stages(boot, thread).contains(&wanted) {
+            return;
+        }
+        loop {
+            let envelope = subscription
+                .recv()
+                .await
+                .expect("the subscription stays open");
+            if matches!(
+                &envelope.event,
+                UiEvent::Execution(ExecutionEvent::ThreadExecutionChanged { thread: changed, .. })
+                    if changed.as_str() == thread
+            ) {
+                break;
+            }
+        }
+    }
+}
+
+async fn open_boundary_core(
+    dir: &test_socket_dir::SplitDir,
+    model: &Arc<Model>,
+    threads: &[&str],
+) -> (BootstrappedHost, Vec<RunId>) {
+    let boot = open(dir, model.clone()).await;
+    let mut events = boot.runtime.event_bus().subscribe();
+    let mut roots = Vec::new();
+    for thread in threads {
+        let root = boot
+            .runtime
+            .delegate_chat(
+                thread,
+                Role::Worker,
+                "work".into(),
+                RunConfig {
+                    conversation: true,
+                    interactive: true,
+                    keep_alive: true,
+                    project_root: Some(dir.path().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        loop {
+            if let event_bus::EventKind::Lifecycle(
+                event_bus::LifecycleEvent::AgentRunStateChanged { run_id, to, .. },
+            ) = events.recv().await.unwrap().kind
+                && run_id == root.to_string()
+                && to == event_bus::AgentRunPhase::Waiting
+            {
+                break;
+            }
+        }
+        roots.push(root);
+    }
+    boot.storage_writer()
+        .upsert_threads_host(
+            &threads
+                .iter()
+                .map(|id| storage::threads::ThreadUpsert {
+                    thread_id: (*id).into(),
+                    project_id: Some("project-1".into()),
+                    project_root: Some(dir.path().to_string_lossy().into_owned()),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    (boot, roots)
+}
+
+fn close_boundary(
+    boot: &BootstrappedHost,
+    root: RunId,
+    thread: &str,
+) -> runtime::learning_boundary::BoundaryHandle {
+    boot.runtime
+        .request_boundary_learning(runtime::learning_boundary::BoundaryRequest {
+            root,
+            thread_id: thread.into(),
+            trigger: runtime::learning_boundary::BoundaryTrigger::Close {
+                close_id: format!("close-{root}"),
+            },
+        })
+        .unwrap()
+}
+
+/// A boundary pass in the real core: its stages reach a subscriber as they are stored, a
+/// new subscription and the other thread read the stored state, a failed job is shown as
+/// failed, and no issue reporting is touched whatever the reporting mode.
+#[tokio::test]
+async fn a_boundary_pass_reports_its_stages_through_the_cores_events_and_never_reports_an_issue() {
+    use workbench_protocol::events::{Subscribe, SubscriptionScope};
+    use workbench_protocol::namespaces::execution::LearningStage;
+    for mode in ["confirm", "auto", "disabled"] {
+        let dir = test_socket_dir::SplitDir::new();
+        let root = dir.path();
+        write_boundary_config(root, mode);
+        let model = Arc::new(Model::default());
+        model.gate_review.store(true, Ordering::SeqCst);
+        let (mut boot, roots) =
+            open_boundary_core(&dir, &model, &["core-thread", "other-thread"]).await;
+        let mut subscription = boot
+            .host
+            .lock()
+            .unwrap()
+            .projection()
+            .subscribe_with_snapshot(&Subscribe {
+                scope: SubscriptionScope::All,
+                after: None,
+            })
+            .unwrap();
+        let handle = close_boundary(&boot, roots[0], "core-thread");
+        let task = match settled_outcome(handle).await {
+            runtime::learning_boundary::BoundaryOutcome::Admitted { task_id } => task_id,
+            other => panic!("the close must be admitted, got {other:?}"),
+        };
+        until_stage(
+            &boot,
+            &mut subscription,
+            "core-thread",
+            LearningStage::Reviewing,
+        )
+        .await;
+        model.reviewing.notified().await;
+        assert!(thread_stages(&boot, "other-thread").is_empty());
+
+        model.review_released.notify_one();
+        until_stage(&boot, &mut subscription, "core-thread", LearningStage::Done).await;
+        assert_eq!(
+            boot.runtime
+                .learning_job_status(&task)
+                .unwrap()
+                .unwrap()
+                .state,
+            storage::learning_jobs::LearningJobState::Finished
+        );
+        // A client that connects now reads the stored stage; the other thread has none.
+        assert_eq!(thread_stages(&boot, "core-thread"), [LearningStage::Done]);
+        assert!(thread_stages(&boot, "other-thread").is_empty());
+        boot.shutdown().await.unwrap();
+
+        let rows = candidates(root);
+        assert!(
+            rows.iter()
+                .any(|row| row.source == storage::improvement::ImprovementSource::Lesson),
+            "the promoted harness lesson becomes a candidate: {mode}"
+        );
+        let sql = rusqlite::Connection::open(root.join("evorch-events.db")).unwrap();
+        for table in ["issue_submission_drafts", "issue_submissions"] {
+            let count: usize = sql
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{mode}: nothing enters {table}");
+        }
+    }
+
+    // A job that fails is shown as failed, and the conversation is unaffected.
+    let dir = test_socket_dir::SplitDir::new();
+    write_boundary_config(dir.path(), "confirm");
+    let model = Arc::new(Model::default());
+    model.skip_source.store(true, Ordering::SeqCst);
+    let (mut boot, roots) = open_boundary_core(&dir, &model, &["core-thread"]).await;
+    let mut subscription = boot
+        .host
+        .lock()
+        .unwrap()
+        .projection()
+        .subscribe_with_snapshot(&Subscribe {
+            scope: SubscriptionScope::All,
+            after: None,
+        })
+        .unwrap();
+    close_boundary(&boot, roots[0], "core-thread");
+    until_stage(
+        &boot,
+        &mut subscription,
+        "core-thread",
+        LearningStage::Failed,
+    )
+    .await;
+    assert_eq!(
+        boot.runtime.inspect_agent(roots[0]).unwrap().phase,
+        event_bus::AgentRunPhase::Waiting
+    );
+    boot.shutdown().await.unwrap();
+}
+
+async fn settled_outcome(
+    handle: runtime::learning_boundary::BoundaryHandle,
+) -> runtime::learning_boundary::BoundaryOutcome {
+    let mut outcome = handle.outcome;
+    outcome
+        .wait_for(|outcome| {
+            !matches!(
+                outcome,
+                runtime::learning_boundary::BoundaryOutcome::Pending
+            )
+        })
+        .await
+        .unwrap()
+        .clone()
 }

@@ -335,6 +335,11 @@ async fn running(runtime: &runtime::AgentRuntime, run: runtime::RunId) {
 }
 
 async fn start() -> World {
+    start_with_config(None).await
+}
+
+/// As [`start`], with a `config.toml` the core reads when it boots.
+async fn start_with_config(config: Option<&str>) -> World {
     // The sockets live below the directory, so the path stays short.
     let dir = test_socket_dir::SplitDir::new();
     let root_dir = dir.path().canonicalize().unwrap();
@@ -343,6 +348,9 @@ async fn start() -> World {
         serde_json::json!({"version":workspace_state::SIDEBAR_SCHEMA_VERSION,"projects":[],"threads":[]}).to_string(),
     )
     .unwrap();
+    if let Some(config) = config {
+        std::fs::write(root_dir.join("config.toml"), config).unwrap();
+    }
     let model = Arc::new(HeldModel(
         tokio::sync::Notify::new(),
         tokio::sync::watch::channel(true).0,
@@ -1967,4 +1975,102 @@ fn command_name(command: &Command) -> String {
         .nth(1)
         .unwrap_or(&debug)
         .to_owned()
+}
+
+const LEARNING_CONFIG: &str = r#"
+[providers.local]
+type = "anthropic-subscription"
+api_protocol = "anthropic-messages"
+base_url = "http://127.0.0.1:1/v1"
+credential = { type = "keyring", service = "evorch", account = "boundary-e2e-unused" }
+models = ["test"]
+default_model = "test"
+[[routing.routes.worker]]
+profile = "local"
+[agents.worker.categories.quick]
+models = [{route = "worker"}]
+[self_improvement]
+enabled = true
+auto_on_boundaries = true
+[tools.browser]
+enabled = false
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reconnect_and_a_failure()
+ {
+    let world = start_with_config(Some(LEARNING_CONFIG)).await;
+    let other = "other";
+    let other_root = start_chat(&world.backend, &world.project, other);
+    waiting(&world.boot.runtime, other_root).await;
+
+    // The extraction request is held at the model, so the job stays in its stage.
+    world.model.1.send_replace(false);
+    let requests_before = world.model.2.load(std::sync::atomic::Ordering::SeqCst);
+    let handle = world
+        .boot
+        .runtime
+        .request_boundary_learning(runtime::learning_boundary::BoundaryRequest {
+            root: world.lead,
+            thread_id: LEAD.into(),
+            trigger: runtime::learning_boundary::BoundaryTrigger::Close {
+                close_id: "close-e2e".into(),
+            },
+        })
+        .unwrap();
+    let mut outcome = handle.outcome;
+    let admitted = outcome
+        .wait_for(|outcome| {
+            !matches!(
+                outcome,
+                runtime::learning_boundary::BoundaryOutcome::Pending
+            )
+        })
+        .await
+        .unwrap()
+        .clone();
+    assert!(
+        matches!(
+            admitted,
+            runtime::learning_boundary::BoundaryOutcome::Admitted { .. }
+        ),
+        "{admitted:?}"
+    );
+    turns_reached(&world.model, requests_before + 1).await;
+
+    let source = world.lead.to_string();
+    let stage = format!("Learning from {source}: extracting");
+    let mut desktop = world.desktop();
+    desktop.select(LEAD);
+    desktop.until(|d| d.shows(&stage)).await;
+    let web = world.web_execution("learning-web").await;
+    assert_eq!(web.learning.len(), 1);
+
+    // Another thread's screen shows none of it; the first thread's shows it again.
+    desktop.select(other);
+    desktop.until(|d| !d.shows(&stage)).await;
+    assert!(!desktop.shows_part("Learning from"));
+    desktop.select(LEAD);
+    desktop.until(|d| d.shows(&stage)).await;
+
+    // A window opened after the job started reads the stored stage.
+    let mut reconnected = world.restarted_desktop().await;
+    reconnected.select(LEAD);
+    reconnected.until(|d| d.shows(&stage)).await;
+
+    // The held request is answered without reading the source: the job fails, and the
+    // screen follows without being asked.
+    world.model.1.send_replace(true);
+    let failed = format!("Learning from {source}: failed or interrupted");
+    desktop.until(|d| d.shows(&failed)).await;
+    reconnected.until(|d| d.shows(&failed)).await;
+    assert_eq!(
+        world.boot.runtime.inspect_agent(world.lead).unwrap().phase,
+        AgentRunPhase::Waiting,
+        "the conversation is unaffected"
+    );
+    for run in [world.lead, other_root] {
+        world.boot.runtime.cancel(run).unwrap();
+        let _ = world.boot.runtime.wait(run).await;
+    }
 }

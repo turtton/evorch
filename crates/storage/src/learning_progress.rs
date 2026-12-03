@@ -415,6 +415,19 @@ impl Database {
         )?)
     }
 
+    /// Whether a Done claim already took `root`: its conversation ended and was learned from.
+    ///
+    /// # Errors
+    /// Returns an error for a database failure.
+    pub fn learning_root_done_claimed(&self, root: &str) -> Result<bool, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM learning_claim_roots r JOIN learning_claims c USING(task_id) \
+             WHERE r.run_id = ?1 AND c.is_goal = 0)",
+            [root],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The goal or Done window of the listed roots, together with what admitting it
     /// records as seen, read in one snapshot.
     ///

@@ -9,7 +9,8 @@ pub(crate) enum ClaimKind {
     Done,
     /// Once per task; blocked only by a Done claim of the root.
     Goal,
-    /// Claims no root: only the task name and the daily quota.
+    /// Claims no root: the task name and the daily quota, and refused for a root a Done
+    /// claim took.
     Boundary,
 }
 
@@ -77,10 +78,12 @@ pub(crate) fn claim_in(
     if exists {
         return Ok(false);
     }
-    for root in roots.iter().filter(|_| kind != ClaimKind::Boundary) {
+    // A boundary claim names no root of its own, but a root that a Done claim took is
+    // finished: it is not offered again.
+    for root in roots {
         let duplicate: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM learning_claim_roots r JOIN learning_claims c USING(task_id) WHERE r.run_id=?1 AND (?2=0 OR c.is_goal=0))",
-            params![root, kind == ClaimKind::Goal], |row| row.get(0))?;
+            params![root, kind != ClaimKind::Done], |row| row.get(0))?;
         if duplicate {
             return Ok(false);
         }

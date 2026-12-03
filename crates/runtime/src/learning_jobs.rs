@@ -244,6 +244,11 @@ impl LearningJobQueue {
         Database::open(&self.storage)?.learning_source_has_open_job(root)
     }
 
+    /// Whether a Done claim already took `root`.
+    pub fn root_done_claimed(&self, root: &str) -> Result<bool, StorageError> {
+        Database::open(&self.storage)?.learning_root_done_claimed(root)
+    }
+
     /// Whether today's admissions already reach `daily_limit`. Only a hint before the
     /// evidence is read: admission decides again, atomically.
     pub fn quota_exhausted(&self, daily_limit: u32) -> Result<bool, StorageError> {

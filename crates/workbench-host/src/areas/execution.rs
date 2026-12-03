@@ -45,38 +45,26 @@ impl ExecutionArea {
             .with_side_questions(handles.tasks.clone(), source.clone());
         let runtime = handles.runtime.clone();
         let mut learning = runtime.subscribe_learning_changes();
-        let learning_runtime = handles.runtime.clone();
-        let learning_source = source.clone();
         let mut events = handles.bus.subscribe();
+        // One task serves both what the bus reports and what learning jobs change.
         handles
             .tasks
             .spawn("execution-events", move |mut stop| async move {
-                loop {
-                    let event = tokio::select! {
-                        () = stop.stopped() => break,
-                        event = events.recv() => event,
-                    };
-                    match event {
-                        Ok(event) => publish_change(&runtime, &source, &event.kind),
-                        Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break,
-                    }
-                }
-                Ok(())
-            })
-            .map_err(|error| BootstrapError::from(error.to_string()))?;
-        handles
-            .tasks
-            .spawn("execution-learning-events", move |mut stop| async move {
                 let mut seen = BTreeMap::new();
+                publish_learning_changes(&runtime, &source, &mut seen);
                 loop {
-                    publish_learning_changes(&learning_runtime, &learning_source, &mut seen);
                     tokio::select! {
                         () = stop.stopped() => break,
+                        event = events.recv() => match event {
+                            Ok(event) => publish_change(&runtime, &source, &event.kind),
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        },
                         changed = learning.changed() => {
                             if changed.is_err() {
                                 break;
                             }
+                            publish_learning_changes(&runtime, &source, &mut seen);
                         }
                     }
                 }

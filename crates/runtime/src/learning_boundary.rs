@@ -50,6 +50,9 @@ pub enum BoundarySkip {
     /// No learning route is configured.
     NoRoute,
     NotEligible,
+    /// The project the conversation belongs to could not be established, so no lesson
+    /// can be filed under the right one.
+    NoProject,
     /// The shared daily admission quota is spent.
     Quota,
     /// Nothing was added or changed since the last pass.
@@ -83,7 +86,7 @@ pub enum BoundaryOutcome {
 }
 
 impl BoundaryOutcome {
-    fn is_final(&self) -> bool {
+    pub(crate) fn is_final(&self) -> bool {
         !matches!(self, Self::Pending)
     }
 }
@@ -140,6 +143,9 @@ pub(crate) struct BoundaryState {
     /// Holds the next request before it touches storage: (arrived, release).
     #[cfg(test)]
     pub(crate) hold: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Told each time a request finds a job of its source still open and waits for it.
+    #[cfg(test)]
+    pub(crate) busy: Notify,
 }
 
 impl Default for BoundaryState {
@@ -150,6 +156,8 @@ impl Default for BoundaryState {
             plans: AtomicUsize::new(0),
             #[cfg(test)]
             hold: Mutex::default(),
+            #[cfg(test)]
+            busy: Notify::new(),
         }
     }
 }
@@ -172,6 +180,7 @@ enum Step {
 
 struct Admitted {
     task_id: String,
+    project: String,
     snapshot: Arc<SourceSnapshot>,
 }
 
@@ -367,13 +376,8 @@ async fn evaluate(
         if !runtime.boundary_root_eligible(request.root) {
             return BoundaryOutcome::Skipped(BoundarySkip::NotEligible);
         }
-        if let Some(slug) = live_config(&runtime, request.root)
-            .and_then(|config| config.project_root)
-            .and_then(|root| runtime.shared.project_slug(&root))
-        {
-            learning.project = slug;
-        }
-        let project = learning.project.clone();
+        let live_root = live_config(&runtime, request.root).and_then(|config| config.project_root);
+        let startup_project = learning.project.clone();
         #[cfg(test)]
         {
             let hold = runtime.shared.boundary.hold.lock().unwrap().take();
@@ -387,8 +391,14 @@ async fn evaluate(
         }
         let blocking = runtime.clone();
         let (root, daily_limit, token) = (request.root, policy.daily_limit, Arc::clone(cancel));
+        let thread_id = request.thread_id.clone();
         let step = tokio::task::spawn_blocking(move || {
-            boundary_step(&blocking, root, &project, daily_limit, &token)
+            let whose = ProjectSource {
+                thread_id: &thread_id,
+                live_root,
+                startup: startup_project,
+            };
+            boundary_step(&blocking, root, whose, daily_limit, &token)
         })
         .await;
         let step = match step {
@@ -405,6 +415,8 @@ async fn evaluate(
             }
             Step::Busy => {
                 // One unfinished job of this source is enough to wait for; nothing piles up.
+                #[cfg(test)]
+                runtime.shared.boundary.busy.notify_one();
                 drop(runtime);
                 tokio::select! {
                     changed = jobs.changed() => {
@@ -416,6 +428,7 @@ async fn evaluate(
                 }
             }
             Step::Admitted(admitted) => {
+                learning.project = admitted.project.clone();
                 runtime
                     .shared
                     .learning_jobs_changed
@@ -441,11 +454,55 @@ fn cancel_reason(request: &BoundaryRequest) -> BoundaryCancel {
     }
 }
 
+/// What names the project a boundary's lessons belong to.
+struct ProjectSource<'a> {
+    thread_id: &'a str,
+    /// The project root of the root run while it is still registered.
+    live_root: Option<std::path::PathBuf>,
+    /// The core's startup project: the partition only when the host names no projects.
+    startup: String,
+}
+
+/// The project partition of the conversation itself: its live run's project, else the
+/// project stored on its own thread. The core's startup project is never a substitute
+/// once the host names projects: a lane of another project, closed after a restart, would
+/// otherwise have its lessons filed under this core's.
+fn boundary_project(
+    runtime: &AgentRuntime,
+    root: RunId,
+    whose: &ProjectSource<'_>,
+) -> Result<Option<String>, String> {
+    if runtime.shared.project_slugs.get().is_none() {
+        return Ok(Some(whose.startup.clone()));
+    }
+    let project_root = match &whose.live_root {
+        Some(root) => Some(root.clone()),
+        None => {
+            let source = root.to_string();
+            runtime
+                .with_storage_reader(|db| {
+                    let run = db.thread_of_run(&source)?;
+                    let thread = db.thread(whose.thread_id)?;
+                    Ok(match (run, thread) {
+                        (Some(run), Some(thread)) if run.thread_id == whose.thread_id => {
+                            thread.project_root
+                        }
+                        _ => None,
+                    })
+                })
+                .map_err(|error| error.to_string())?
+                .flatten()
+                .map(std::path::PathBuf::from)
+        }
+    };
+    Ok(project_root.and_then(|root| runtime.shared.project_slug(&root)))
+}
+
 /// The checks and storage work of one attempt, in the order that keeps message reads last.
 fn boundary_step(
     runtime: &AgentRuntime,
     root: RunId,
-    project: &str,
+    whose: ProjectSource<'_>,
     daily_limit: u32,
     cancel: &BoundaryCancelToken,
 ) -> Result<Step, String> {
@@ -459,18 +516,38 @@ fn boundary_step(
     {
         return Ok(Step::Busy);
     }
+    // A conversation a Done pass already took is finished; nothing of it is offered again.
+    if queue
+        .root_done_claimed(&source)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Step::Done(BoundaryOutcome::Skipped(
+            BoundarySkip::Duplicate,
+        )));
+    }
     if queue
         .quota_exhausted(daily_limit)
         .map_err(|error| error.to_string())?
     {
         return Ok(Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Quota)));
     }
+    // Whose lessons these are is settled before any message is read.
+    let Some(project) = boundary_project(runtime, root, &whose)? else {
+        return Ok(Step::Done(BoundaryOutcome::Skipped(
+            BoundarySkip::NoProject,
+        )));
+    };
     let plan = runtime.plan_boundary(root)?;
     let diff = match plan {
         storage::learning_progress::BoundaryPlan::Unchanged => {
             return Ok(Step::Done(BoundaryOutcome::Skipped(BoundarySkip::NoChange)));
         }
         storage::learning_progress::BoundaryPlan::Baseline(write) => {
+            if cancel.is_cancelled() {
+                return Ok(Step::Done(BoundaryOutcome::Cancelled(
+                    BoundaryCancel::NewInput,
+                )));
+            }
             let applied = queue
                 .record_baseline(vec![write])
                 .map_err(|error| error.to_string())?;
@@ -503,7 +580,7 @@ fn boundary_step(
             goal: false,
             boundary: true,
             daily_limit,
-            project: project.to_owned(),
+            project: project.clone(),
             source_run_id: source,
             prompt: BOUNDARY_PROMPT.to_owned(),
             evidence_json: snapshot.to_json()?,
@@ -511,7 +588,11 @@ fn boundary_step(
         })
         .map_err(|error| error.to_string())?;
     Ok(match admission {
-        LearningAdmission::Admitted => Step::Admitted(Box::new(Admitted { task_id, snapshot })),
+        LearningAdmission::Admitted => Step::Admitted(Box::new(Admitted {
+            task_id,
+            project,
+            snapshot,
+        })),
         LearningAdmission::Duplicate => {
             Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Duplicate))
         }
