@@ -21,6 +21,7 @@ use crate::panes::attachment_widgets::{
     retry_upload_button,
 };
 use crate::panes::completion_widgets::{completion_keys, completion_list};
+use crate::panes::core_model_picker::PickerAvailability;
 use crate::panes::transcript_widgets::{ime_composing, stop_button as shared_stop_button};
 use crate::theme::icons;
 use crate::theme::tokens::*;
@@ -226,9 +227,14 @@ pub(super) fn composer(
                 // root's Stop and Queue; Stop subagents stays.
                 let completing = !items.is_empty();
                 let can_stop = (activity.root_active && !completing) || activity.stopped;
-                let can_choose = !pane.model_saving
-                    && !io.sending.contains(thread.as_str())
-                    && io.connected;
+                let picker = PickerAvailability {
+                    enabled: !pane.model_saving
+                        && !io.sending.contains(thread.as_str())
+                        && io.connected,
+                    suggest_effort: io.new_conversations.get(project) == Some(thread)
+                        && !io.cache.threads.contains_key(thread.as_str())
+                        && !activity.started,
+                };
                 // The core takes the role when the root run starts and no switch after
                 // it, so the button shows that run's role (the composer's own while
                 // the current root is not known) and waits for a new conversation.
@@ -238,7 +244,7 @@ pub(super) fn composer(
                 // objective is not offered there and the message goes as a chat.
                 let team_allowed = !super::super::branches::is_unsent(io.cache, thread);
                 if let Some(choice) =
-                    selectors(ui, pane, (role, can_switch_role, team_allowed), can_choose)
+                    selectors(ui, pane, (role, can_switch_role, team_allowed), picker)
                 {
                     if io.cache.threads.contains_key(thread.as_str()) {
                         pane.model_saving = true;
@@ -453,7 +459,7 @@ fn selectors(
     ui: &mut Ui,
     pane: &mut ConversationPane,
     (role, can_switch_role, team_allowed): (ComposerRole, bool, bool),
-    can_choose: bool,
+    picker: PickerAvailability,
 ) -> Option<ModelChoice> {
     ui.horizontal_wrapped(|ui| {
         let (icon, label) = match role {
@@ -483,7 +489,7 @@ fn selectors(
             &pane.model_details,
             &pane.model_choice,
             role == ComposerRole::Orchestrator,
-            can_choose,
+            picker,
         );
         let mut team = pane.team && team_allowed;
         ui.add_enabled_ui(team_allowed, |ui| {

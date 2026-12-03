@@ -22,6 +22,7 @@ pub struct ModelPickerContext<'a> {
     /// The role's routed model, shown while no explicit preference is set.
     pub default_model: Option<&'a str>,
     pub enabled: bool,
+    pub suggest_effort: bool,
 }
 
 /// Search box of the model list.
@@ -248,7 +249,12 @@ fn models_step(
         chosen = Some(state.selected);
     }
     let row = rows.get(chosen?)?;
-    state.choose_row(row, context.preference, context.profiles)
+    state.choose_row(
+        row,
+        context.preference,
+        context.profiles,
+        context.suggest_effort,
+    )
 }
 
 /// Text, provider type, and whether the row is the current selection.
@@ -771,6 +777,7 @@ mod tests {
                                 preference: picker.current.as_ref(),
                                 default_model: None,
                                 enabled: true,
+                                suggest_effort: false,
                             },
                             &mut picker.state,
                             ButtonStyle::default(),

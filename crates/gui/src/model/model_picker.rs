@@ -4,6 +4,7 @@ use workbench_protocol::commands::ModelPreference;
 use workbench_protocol::model_attributes::{AttributeReach, DaybreakAccess, ModelSpeed};
 use workbench_protocol::namespaces::settings::{ModelCapabilities, ProviderKind};
 
+use super::effort::DEFAULT_EFFORT_LEVELS;
 use super::model_attributes::{AttributeOptions, Offer, attributes_label};
 
 /// Credential-free provider metadata the picker lists, from the core's model choices.
@@ -131,6 +132,7 @@ impl ModelPickerState {
         row: &PickerRow,
         current: Option<&ModelPreference>,
         profiles: &[ProfileSummary],
+        suggest_effort: bool,
     ) -> Option<Option<ModelPreference>> {
         match row {
             PickerRow::Automatic => {
@@ -138,7 +140,19 @@ impl ModelPickerState {
                 Some(None)
             }
             PickerRow::Model(option) => {
-                let model = switch_model(current, option.preference.clone(), profiles);
+                let mut model = switch_model(current, option.preference.clone(), profiles);
+                if suggest_effort
+                    && model.reasoning_effort.is_none()
+                    && current.is_none_or(|current| {
+                        !same_model(current, &model)
+                            // A model with no choices gave the user no chance to pick Default.
+                            && (current.reasoning_effort.is_some()
+                                || effort_choices(current, profiles).is_empty())
+                    })
+                {
+                    model.reasoning_effort =
+                        middle_effort(&effort_choices(&model, profiles)).cloned();
+                }
                 if option_choices(&model, profiles).axes().is_empty() {
                     self.close();
                     return Some(Some(model));
@@ -505,6 +519,28 @@ pub fn effort_choices(preference: &ModelPreference, profiles: &[ProfileSummary])
     super::effort::effort_choices(levels.map(Vec::as_slice))
 }
 
+/// Use the center of the offered order, favoring the lower of two known levels.
+fn middle_effort(choices: &[String]) -> Option<&String> {
+    if let Some(medium) = choices.iter().find(|effort| *effort == "medium") {
+        return Some(medium);
+    }
+    let right = choices.len() / 2;
+    let at_right = choices.get(right)?;
+    if choices.len() % 2 == 1 {
+        return Some(at_right);
+    }
+    let at_left = &choices[right - 1];
+    let rank = |effort: &str| {
+        DEFAULT_EFFORT_LEVELS
+            .iter()
+            .position(|&level| level == effort)
+    };
+    match (rank(at_left), rank(at_right)) {
+        (Some(left), Some(right)) if right < left => Some(at_right),
+        _ => Some(at_left),
+    }
+}
+
 /// Selects `next`. The current effort is kept only when the new model offers it. The current
 /// speed and Daybreak are kept as they are for the same model (a saved value is never dropped
 /// by opening the options), and for another model only when it offers them.
@@ -644,6 +680,99 @@ mod tests {
     }
 
     #[test]
+    fn middle_effort_uses_the_offered_order_except_for_medium_and_known_ties() {
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (&["medium", "low", "high"], Some("medium")),
+            (&["high", "low", "max"], Some("low")),
+            (&["max", "low", "high", "none"], Some("low")),
+            (&["max", "high", "low", "none"], Some("low")),
+            (&["custom-first", "custom-second"], Some("custom-first")),
+            (&["high", "custom"], Some("high")),
+            (&[], None),
+            (&["custom"], Some("custom")),
+            (&["none"], Some("none")),
+        ];
+        for &(levels, expected) in cases {
+            let choices = levels
+                .iter()
+                .map(|level| (*level).into())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                middle_effort(&choices).map(String::as_str),
+                expected,
+                "{levels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn suggesting_effort_respects_the_current_model_and_its_choices() {
+        let profiles = [profile(
+            "p",
+            ProviderKind::Anthropic,
+            &["target", "offered", "plain"],
+            &[
+                ("target", &["low", "medium", "high"]),
+                ("offered", &["high", "max"]),
+            ],
+        )];
+        let row = picker_rows(&profiles, "target").remove(0);
+        let cases = [
+            (None, Some("medium"), None),
+            (Some(("target", Some("high"))), Some("high"), Some("high")),
+            (Some(("target", None)), None, None),
+            (Some(("target", Some("stale-custom"))), None, None),
+            (Some(("offered", Some("high"))), Some("high"), Some("high")),
+            (Some(("offered", Some("max"))), Some("medium"), None),
+            (Some(("offered", None)), None, None),
+            (Some(("plain", None)), Some("medium"), None),
+        ];
+        for (current, in_new_draft, elsewhere) in cases {
+            let preference = current.map(|(model, effort)| ModelPreference {
+                reasoning_effort: effort.map(str::to_owned),
+                ..preference("p", model)
+            });
+            for (suggest, expected) in [(true, in_new_draft), (false, elsewhere)] {
+                let mut state = ModelPickerState::default();
+                state.open(preference.as_ref(), &profiles);
+                assert_eq!(
+                    state.choose_row(&row, preference.as_ref(), &profiles, suggest),
+                    None
+                );
+                assert_eq!(
+                    state.draft_mut().unwrap().reasoning_effort.as_deref(),
+                    expected,
+                    "{current:?}, suggest: {suggest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_proposed_effort_removed_from_the_catalog_is_refused_without_a_new_proposal() {
+        let mut profiles = [profile(
+            "p",
+            ProviderKind::Anthropic,
+            &["m"],
+            &[("m", &["medium", "high"])],
+        )];
+        let row = picker_rows(&profiles, "m").remove(0);
+        let mut state = ModelPickerState::default();
+        state.open(None, &profiles);
+        assert_eq!(state.choose_row(&row, None, &profiles, true), None);
+        assert_eq!(
+            state.draft_mut().unwrap().reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        profiles[0]
+            .effort_levels
+            .insert("m".into(), vec!["high".into()]);
+        assert_eq!(state.apply(&profiles), None);
+        assert!(state.open && state.refused);
+        assert_eq!(state.draft_mut().unwrap().reasoning_effort, None);
+    }
+
+    #[test]
     fn choosing_a_row_applies_directly_or_moves_to_the_effort_step() {
         let profiles = [
             profile(
@@ -665,7 +794,7 @@ mod tests {
         state.open(None, &profiles);
         // A model without effort levels is final at once.
         assert_eq!(
-            state.choose_row(&row("c", "composer-2.5"), None, &profiles),
+            state.choose_row(&row("c", "composer-2.5"), None, &profiles, false),
             Some(Some(preference("c", "composer-2.5")))
         );
         assert!(!state.open);
@@ -676,7 +805,7 @@ mod tests {
             ..preference("p", "plain")
         };
         assert_eq!(
-            state.choose_row(&row("p", "deep"), Some(&current), &profiles),
+            state.choose_row(&row("p", "deep"), Some(&current), &profiles, false),
             None
         );
         let kept = ModelPreference {
@@ -700,7 +829,7 @@ mod tests {
         // Automatic routing is final at once.
         state.open(Some(&current), &profiles);
         assert_eq!(
-            state.choose_row(&PickerRow::Automatic, None, &profiles),
+            state.choose_row(&PickerRow::Automatic, None, &profiles, false),
             Some(None)
         );
     }
@@ -859,14 +988,20 @@ mod tests {
             let profiles = profiles();
             let mut state = ModelPickerState::default();
             state.open(None, &profiles);
-            assert_eq!(state.choose_row(&row("three"), None, &profiles), None);
+            assert_eq!(
+                state.choose_row(&row("three"), None, &profiles, false),
+                None
+            );
             state.step_value(&profiles, true);
             state.step_value(&profiles, true);
             assert_eq!(state.draft_mut().unwrap().speed, ModelSpeed::Ultrafast);
             state.back();
             assert!(state.open);
             assert_eq!(state.stage, PickerStage::Models);
-            assert_eq!(state.choose_row(&row("three"), None, &profiles), None);
+            assert_eq!(
+                state.choose_row(&row("three"), None, &profiles, false),
+                None
+            );
             assert_eq!(state.draft_mut().unwrap().speed, ModelSpeed::Standard);
             state.step_value(&profiles, true);
             state.move_focus(&profiles, true);
@@ -898,7 +1033,10 @@ mod tests {
             };
             let mut state = ModelPickerState::default();
             state.open(Some(&saved), &profiles);
-            assert_eq!(state.choose_row(&row("two"), Some(&saved), &profiles), None);
+            assert_eq!(
+                state.choose_row(&row("two"), Some(&saved), &profiles, false),
+                None
+            );
             let PickerStage::Options { initial, .. } = &state.stage else {
                 panic!("the options step")
             };
@@ -956,7 +1094,7 @@ mod tests {
             let offered = profiles();
             let mut state = ModelPickerState::default();
             state.open(None, &offered);
-            assert_eq!(state.choose_row(&row("three"), None, &offered), None);
+            assert_eq!(state.choose_row(&row("three"), None, &offered, false), None);
             state.draft_mut().unwrap().daybreak = DaybreakAccess::Blue;
             let changed = codex(vec![
                 caps("two", [Supported, Unsupported, Supported, Unsupported]),
@@ -977,7 +1115,10 @@ mod tests {
             };
             let unread = codex(vec![]);
             state.open(Some(&saved), &unread);
-            assert_eq!(state.choose_row(&row("two"), Some(&saved), &unread), None);
+            assert_eq!(
+                state.choose_row(&row("two"), Some(&saved), &unread, false),
+                None
+            );
             assert_eq!(state.apply(&unread), Some(Some(saved)));
         }
 
@@ -1013,7 +1154,7 @@ mod tests {
             let mut state = ModelPickerState::default();
             state.open(Some(&carried), &offered);
             assert_eq!(
-                state.choose_row(&row("target"), Some(&carried), &offered),
+                state.choose_row(&row("target"), Some(&carried), &offered, false),
                 None
             );
             assert_eq!(
@@ -1031,7 +1172,7 @@ mod tests {
             };
             state.open(Some(&saved), &offered);
             assert_eq!(
-                state.choose_row(&row("target"), Some(&saved), &offered),
+                state.choose_row(&row("target"), Some(&saved), &offered, false),
                 None
             );
             assert_eq!(state.apply(&changed), Some(Some(saved.clone())));
@@ -1053,7 +1194,7 @@ mod tests {
             let mut state = ModelPickerState::default();
             state.open(Some(&saved), &offered);
             assert_eq!(
-                state.choose_row(&row("three"), Some(&saved), &offered),
+                state.choose_row(&row("three"), Some(&saved), &offered, false),
                 None
             );
             assert_eq!(state.draft_mut().unwrap().daybreak, DaybreakAccess::Blue);
