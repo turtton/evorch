@@ -245,11 +245,14 @@ impl AgentRuntime {
                 ..RunConfig::default()
             };
             #[cfg(test)]
-            if let Ok(execution) = self
-                .execution_snapshot(recipient)
-                .or_else(|_| self.execution_snapshot(sender))
             {
-                self.execution_hook(HookPoint::RestoreMessagePrepared, &execution);
+                let execution = match self.execution_snapshot(recipient) {
+                    Ok(execution) => Ok(execution),
+                    Err(_) => self.execution_snapshot(sender),
+                };
+                if let Ok(execution) = execution {
+                    self.execution_hook(HookPoint::RestoreMessagePrepared, &execution);
+                }
             }
             let scratch_key = self.restored_scratch_publication_key(recipient, parent);
             let route_model = if config.review_basis.is_some() {
