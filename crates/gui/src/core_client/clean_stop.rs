@@ -38,7 +38,11 @@ impl Panel {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::default();
+        // A new connection replaces the Stop state, not the lifecycle modal.
+        *self = Self {
+            open: self.open,
+            ..Self::default()
+        };
     }
 
     pub fn waiting(&mut self) {
@@ -102,71 +106,122 @@ impl Panel {
         }
     }
 
-    pub fn show(
+    pub fn show_modal(
         &mut self,
         ctx: &egui::Context,
         connected: bool,
+        available: bool,
         projection: u64,
         tx: &tokio::sync::mpsc::Sender<Action>,
+        render_restart: impl FnOnce(&mut egui::Ui, f32) -> bool,
     ) {
         if !self.open {
             return;
         }
-        let mut open = true;
-        egui::Window::new("Stop core")
-            .id(egui::Id::new("clean-stop-core"))
-            .collapsible(false)
-            .open(&mut open)
+        use crate::theme::{text::h3, tokens::palette, widgets::surface_frame};
+
+        let viewport = ctx.content_rect();
+        let modal = egui::Modal::new(egui::Id::new("core-lifecycle"))
+            .backdrop_color(palette().OVERLAY.gamma_multiply(0.78))
+            .frame(surface_frame(palette().SURFACE_RAISED))
             .show(ctx, |ui| {
-                match &self.phase {
-                    Phase::Ready | Phase::Refused(_) => {
-                        if let Phase::Refused(reason) = &self.phase {
-                            ui.label(format!("Clean stop refused: {reason}"));
-                        }
-                        ui.label("Request a clean stop of the core, not a Stop of an individual run.");
-                        if ui.add_enabled(connected, egui::Button::new("Confirm core stop")).clicked() {
-                            self.submit(tx, projection, None);
-                        }
-                    }
-                    Phase::Queued | Phase::Waiting => {
-                        ui.label("Waiting for the core's stop owner to decide…");
-                    }
-                    Phase::Stopping(observed) => {
-                        if let Some(observation) = observed.clone() {
-                            ui.label("Core is stopping. Natural wait may still be in progress.");
-                            if self.confirm_cut {
-                                ui.label("End natural wait without waiting for more safe points?");
-                                ui.horizontal(|ui| {
-                                    if ui.add_enabled(connected, egui::Button::new("Confirm end natural wait")).clicked() {
-                                        self.submit(tx, projection, Some(observation));
-                                    }
-                                    if ui.button("Back").clicked() {
-                                        self.confirm_cut = false;
-                                    }
-                                });
-                            } else if ui.add_enabled(connected && self.followup_error.is_none(), egui::Button::new("End natural wait…")).clicked() {
-                                self.confirm_cut = true;
-                            }
-                        } else {
-                            ui.label("Core is stopping; waiting for the final seal status.");
-                        }
-                    }
-                    Phase::Cutting => { ui.label("Waiting for the result of ending natural wait…"); }
-                    Phase::Finished(StopTerminal::Sealed { .. }) => {
-                        ui.label("Seal confirmed. The core may still be exiting. Check excluded graphs on the next start.");
-                    }
-                    Phase::Finished(StopTerminal::Unsealed { reason }) => {
-                        ui.label(format!("Clean stop was not sealed ({reason:?}). Check recovery on the next start."));
-                    }
-                    Phase::Finished(StopTerminal::Unconfirmed { .. }) | Phase::Unknown => {
-                        ui.label("Clean-stop result unconfirmed. No request was resent and no core was started.");
-                    }
+                ui.set_width((viewport.width() - 48.0).clamp(0.0, 560.0));
+                ui.heading("Restart / Stop core");
+                ui.separator();
+                ui.label(h3("Restart"));
+                if !render_restart(ui, (viewport.height() * 0.48).min(320.0)) {
+                    ui.label(if connected {
+                        "The connected core does not offer safe restart or clean stop."
+                    } else {
+                        "Connect to the core to use Restart or Stop."
+                    });
                 }
-                if let Some(error) = &self.followup_error {
-                    ui.label(error);
-                }
+                ui.separator();
+                ui.label(h3("Stop"));
+                self.show(ui, available, projection, tx);
+                ui.separator();
+                ui.button("Close").clicked()
             });
-        self.open = open;
+        if modal.inner || modal.should_close() {
+            self.open = false;
+        }
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        available: bool,
+        projection: u64,
+        tx: &tokio::sync::mpsc::Sender<Action>,
+    ) {
+        match &self.phase {
+            Phase::Ready | Phase::Refused(_) => {
+                if let Phase::Refused(reason) = &self.phase {
+                    ui.label(format!("Clean stop refused: {reason}"));
+                }
+                ui.label("Request a clean stop of the core, not a Stop of an individual run.");
+                if ui
+                    .add_enabled(available, egui::Button::new("Confirm core stop"))
+                    .clicked()
+                {
+                    self.submit(tx, projection, None);
+                }
+            }
+            Phase::Queued | Phase::Waiting => {
+                ui.label("Waiting for the core's stop owner to decide…");
+            }
+            Phase::Stopping(observed) => {
+                if let Some(observation) = observed.clone() {
+                    ui.label("Core is stopping. Natural wait may still be in progress.");
+                    if self.confirm_cut {
+                        ui.label("End natural wait without waiting for more safe points?");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    available,
+                                    egui::Button::new("Confirm end natural wait"),
+                                )
+                                .clicked()
+                            {
+                                self.submit(tx, projection, Some(observation));
+                            }
+                            if ui.button("Back").clicked() {
+                                self.confirm_cut = false;
+                            }
+                        });
+                    } else if ui
+                        .add_enabled(
+                            available && self.followup_error.is_none(),
+                            egui::Button::new("End natural wait…"),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_cut = true;
+                    }
+                } else {
+                    ui.label("Core is stopping; waiting for the final seal status.");
+                }
+            }
+            Phase::Cutting => {
+                ui.label("Waiting for the result of ending natural wait…");
+            }
+            Phase::Finished(StopTerminal::Sealed { .. }) => {
+                ui.label("Seal confirmed. The core may still be exiting. Check excluded graphs on the next start.");
+            }
+            Phase::Finished(StopTerminal::Unsealed { reason }) => {
+                ui.label(format!(
+                    "Clean stop was not sealed ({reason:?}). Check recovery on the next start."
+                ));
+            }
+            Phase::Finished(StopTerminal::Unconfirmed { .. }) | Phase::Unknown => {
+                ui.label(
+                    "Clean-stop result unconfirmed. No request was resent and no core was started.",
+                );
+            }
+        }
+        if let Some(error) = &self.followup_error {
+            ui.label(error);
+        }
     }
 
     fn submit(
@@ -356,6 +411,22 @@ mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
     use workbench_protocol::{namespaces::lifecycle::restart::StopRejection, wire::Revision};
 
+    #[test]
+    fn a_new_connection_clears_only_the_stop_state() {
+        for open in [false, true] {
+            let mut panel = Panel {
+                open,
+                phase: Phase::Stopping(None),
+                confirm_cut: true,
+                followup_error: Some("refused".into()),
+            };
+            panel.reset();
+            assert_eq!(panel.open, open);
+            assert!(matches!(panel.phase, Phase::Ready));
+            assert!(!panel.confirm_cut);
+            assert!(panel.followup_error.is_none());
+        }
+    }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn actor_preserves_its_seal_and_only_a_manual_reconnect_can_start() {
@@ -557,12 +628,11 @@ mod tests {
     #[test]
     fn stop_panel_requires_a_distinct_confirmation_for_natural_wait_and_shows_outcomes() {
         let (tx, mut actions) = tokio::sync::mpsc::channel(8);
-        let mut panel = Panel::default();
-        panel.open();
+        let panel = Panel::default();
         let mut window = Harness::builder()
             .with_size(egui::vec2(700.0, 460.0))
             .build_ui_state(
-                move |ui, panel: &mut Panel| panel.show(ui.ctx(), true, 3, &tx),
+                move |ui, panel: &mut Panel| panel.show(ui, true, 3, &tx),
                 panel,
             );
         crate::theme::style::install_preset(

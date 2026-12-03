@@ -33,6 +33,7 @@ use workbench_protocol::{
             plan::{PlanProgress, PlanSummary},
             shell::{ShellJobState, ShellJobView, ShellOutput},
         },
+        lifecycle::{LifecycleQuery, restart::RestartQuery},
         settings::{
             CredentialRef, ModelKind, ModelView, ProviderKind, ProviderView, SettingsQuery,
             SettingsReply, SettingsRevision, SettingsSnapshot,
@@ -105,6 +106,18 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             COMPOSING_TEXT,
             COMPOSING_REASONING,
             COMPOSING_ARGUMENTS,
+        ],
+    },
+    ScenarioSpec {
+        id: "core-lifecycle",
+        required: &["Restart / Stop core", "Restart core…", "Confirm core stop"],
+    },
+    ScenarioSpec {
+        id: "core-lifecycle-blocked",
+        required: &[
+            "Status: Waiting for a safe point (revision 4)",
+            "Run run-1 is waiting for approval. Approve or deny it, or stop the run.",
+            "Confirm core stop",
         ],
     },
 ];
@@ -547,6 +560,7 @@ pub struct Built {
     actions: tokio::sync::mpsc::Receiver<Action>,
     attention: bool,
     held_queries: usize,
+    restart_blocked: Option<bool>,
 }
 
 fn action_name(action: &Action) -> String {
@@ -597,6 +611,7 @@ impl Built {
             actions,
             attention,
             held_queries: 0,
+            restart_blocked: None,
         }
     }
 
@@ -837,6 +852,10 @@ impl Built {
                         QueryReply::Workspace(answer(&query, self.attention)?)
                     }
                     (
+                        FeatureId::Restart,
+                        FeatureRequest::Query(Query::Lifecycle(LifecycleQuery::Restart(query))),
+                    ) if let Some(blocked) = self.restart_blocked => restart_reply(query, blocked)?,
+                    (
                         _,
                         FeatureRequest::Query(Query::Settings(
                             SettingsQuery::GetSettingsSnapshot {},
@@ -1016,6 +1035,20 @@ impl Built {
         Ok(())
     }
 
+    fn open_core_lifecycle(&mut self, blocked: bool) -> Result<(), String> {
+        self.restart_blocked = Some(blocked);
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.capabilities.push(Capability::SafeRestart);
+            shared.features.begin_session(&[], Vec::new());
+        }
+        self.harness.get_by_label("⚙").click();
+        self.harness.run_steps(2);
+        self.harness.get_by_label("Restart / Stop core…").click();
+        self.harness.run_steps(3);
+        self.settle()
+    }
+
     /// Every text and value the screen exposes to accessibility tools.
     pub fn texts(&self) -> Vec<String> {
         let found = std::cell::RefCell::new(Vec::new());
@@ -1088,11 +1121,76 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     if id == "settings-models" {
         built.open_model_settings()?;
     }
+    if matches!(id, "core-lifecycle" | "core-lifecycle-blocked") {
+        built.open_core_lifecycle(id == "core-lifecycle-blocked")?;
+    }
     // No pointer: no hover highlight, no tooltip and no cursor drawn into the picture.
     built.harness.event(egui::Event::PointerGone);
     built.harness.run_steps(2);
     built.check_ready(spec, forbidden)?;
     Ok(built)
+}
+
+fn restart_reply(query: RestartQuery, blocked: bool) -> Result<QueryReply, String> {
+    use workbench_protocol::{
+        ids::RestartId,
+        namespaces::lifecycle::{
+            AdminId, LifecycleReply, RestartPhase,
+            restart::{
+                RestartBlocker, RestartBlockerKind, RestartManagementStatus, RestartReply,
+                RestartStatus, RestartTarget, RestartTargets, ShellBlockers,
+            },
+        },
+        wire::InstanceEpoch,
+    };
+
+    let core_epoch = InstanceEpoch(7);
+    let reply = match query {
+        RestartQuery::Targets => RestartReply::Targets(RestartTargets {
+            core_epoch,
+            revision: Revision(4),
+            targets: vec![RestartTarget {
+                id: AdminId::new("current").unwrap(),
+                revision: Revision(1),
+            }],
+            truncated: false,
+        }),
+        RestartQuery::Status => RestartReply::Status(Box::new(RestartManagementStatus {
+            audit: Default::default(),
+            core_epoch,
+            status: RestartStatus {
+                restart_id: blocked.then(|| RestartId::new("restart-1").unwrap()),
+                phase: if blocked {
+                    RestartPhase::WaitingSafePoint
+                } else {
+                    RestartPhase::Running
+                },
+                revision: 4,
+                blockers: if blocked {
+                    vec![RestartBlocker {
+                        run: RunId::new("run-1").unwrap(),
+                        kind: RestartBlockerKind::ApprovalPending,
+                    }]
+                } else {
+                    vec![]
+                },
+                blocker_total: u64::from(blocked),
+                blocker_omitted: 0,
+                active_producers: u64::from(blocked),
+                cancel_reason: None,
+            },
+            diagnostic: None,
+            resolving: None,
+            refusal: None,
+        })),
+        RestartQuery::ShellBlockers => RestartReply::ShellBlockers(ShellBlockers {
+            blockers: vec![],
+            total: Revision(0),
+            omitted: Revision(0),
+        }),
+        other => return Err(format!("the restart fixture does not answer {other:?}")),
+    };
+    Ok(QueryReply::Lifecycle(LifecycleReply::Restart(reply)))
 }
 
 const COMPOSING_TEXT: &str = "I’ll check how the redirect preserves the original destination.";
