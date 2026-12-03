@@ -1483,6 +1483,7 @@ fn cursor_observation(
         connection_reused: Some(true),
         context_tokens,
         transport_path: event_bus::CursorTransportPath::RunSse,
+        run_sse_reason: None,
     }
 }
 

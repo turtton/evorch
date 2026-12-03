@@ -299,6 +299,7 @@ fn cursor_observation(context_tokens: Option<u64>) -> event_bus::CursorTransport
         connection_reused: Some(false),
         context_tokens,
         transport_path: event_bus::CursorTransportPath::RunSse,
+        run_sse_reason: None,
     }
 }
 

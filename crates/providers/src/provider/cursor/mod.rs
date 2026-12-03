@@ -50,6 +50,9 @@ impl Default for CursorConfig {
 }
 pub struct CursorClient {
     http: reqwest::Client,
+    run_transport: transport::Selection,
+    #[cfg(test)]
+    h2_tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
     connections: Arc<connections::ConnectionTracker>,
     config: CursorConfig,
     store: Arc<dyn CursorTokenStore>,
@@ -63,10 +66,13 @@ impl CursorClient {
         config: CursorConfig,
         store: Arc<dyn CursorTokenStore>,
     ) -> Result<Self, ProviderError> {
-        validate_endpoint(&config.base_url)?;
+        let endpoint = validate_endpoint(&config.base_url)?;
         let connections = Arc::new(connections::ConnectionTracker::default());
         Ok(Self {
             http: observed_http_client(&connections)?,
+            run_transport: transport::Selection::new(endpoint),
+            #[cfg(test)]
+            h2_tls: None,
             connections,
             config,
             store,
@@ -267,19 +273,7 @@ impl ProviderClient for CursorClient {
                 route
             }
         };
-        transport::start(
-            connections::ObservedHttp {
-                client: self.http.clone(),
-                connections: self.connections.clone(),
-            },
-            self.config.clone(),
-            self.profile.clone(),
-            token,
-            request.clone(),
-            state,
-            route,
-        )
-        .await
+        transport::start(self, token, request.clone(), state, route).await
     }
 }
 fn rpc(
@@ -303,7 +297,7 @@ fn unix_now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn validate_endpoint(value: &str) -> Result<(), ProviderError> {
+fn validate_endpoint(value: &str) -> Result<reqwest::Url, ProviderError> {
     let url = reqwest::Url::parse(value)
         .map_err(|_| ProviderError::Request("Invalid Cursor endpoint URL".into()))?;
     if !matches!(url.scheme(), "http" | "https")
@@ -317,7 +311,7 @@ fn validate_endpoint(value: &str) -> Result<(), ProviderError> {
             "Cursor endpoint must be an HTTP(S) URL without credentials, query, or fragment".into(),
         ));
     }
-    Ok(())
+    Ok(url)
 }
 fn client_builder(timeout: Option<std::time::Duration>) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder()

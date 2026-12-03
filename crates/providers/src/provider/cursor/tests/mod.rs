@@ -8,6 +8,8 @@ mod models_admin;
 mod observation;
 mod quota;
 mod streaming;
+mod tls;
+mod transport_h2;
 
 use super::*;
 use crate::{

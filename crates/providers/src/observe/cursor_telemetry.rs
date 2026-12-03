@@ -7,7 +7,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use event_bus::{CursorHttpVersion, CursorTransportObservation, CursorTransportPath};
+use event_bus::{
+    CursorHttpVersion, CursorRunSseReason, CursorTransportObservation, CursorTransportPath,
+};
 use tokio::time::Instant;
 
 #[derive(Default)]
@@ -22,6 +24,8 @@ struct State {
     http_version: Option<CursorHttpVersion>,
     connection_reused: Option<bool>,
     context_tokens: Option<u64>,
+    transport_path: Option<CursorTransportPath>,
+    run_sse_reason: Option<CursorRunSseReason>,
 }
 
 /// attempt ごとの集計器。clone は同じ集計を共有する。
@@ -52,6 +56,19 @@ impl CursorTelemetry {
     /// checkpoint の占有量。最後の有効な値を残す。
     pub(crate) fn note_context_tokens(&self, tokens: u64) {
         self.state().context_tokens = Some(tokens);
+    }
+
+    /// 同じ attempt のまま、受信接続の計測だけを新しい経路へ切り替える。
+    pub(crate) fn select_transport(&self, reason: Option<CursorRunSseReason>) {
+        let mut state = self.state();
+        state.transport_path = Some(if reason.is_some() {
+            CursorTransportPath::RunSse
+        } else {
+            CursorTransportPath::H2Run
+        });
+        state.run_sse_reason = reason;
+        state.http_version = None;
+        state.connection_reused = None;
     }
 
     /// Run 応答から識別できた HTTP 版と接続再利用。
@@ -102,7 +119,8 @@ impl CursorTelemetry {
             http_version: state.http_version,
             connection_reused: state.connection_reused,
             context_tokens: state.context_tokens,
-            transport_path: CursorTransportPath::RunSse,
+            transport_path: state.transport_path.unwrap_or(CursorTransportPath::RunSse),
+            run_sse_reason: state.run_sse_reason,
         }
     }
 }

@@ -18,9 +18,10 @@ event-bus = { path = "../event-bus" }
 futures-core = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
+h2 = "0.4"
 http = { workspace = true }
 httpdate = "1"
-hyper-util = { workspace = true, features = ["client-legacy"] }
+hyper-util = { workspace = true, features = ["client-legacy", "client-proxy"] }
 image = { workspace = true }
 reqwest = { workspace = true }
 sandbox = { path = "../sandbox" }
@@ -32,7 +33,8 @@ tempfile = { workspace = true }
 xxhash-rust = { workspace = true }
 thiserror = { workspace = true }
 tower = { workspace = true }
-tokio = { workspace = true, features = ["macros", "time", "process", "io-util", "sync"] }
+tokio = { workspace = true, features = ["macros", "time", "process", "io-util", "net", "sync"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5"] }
 webpki-root-certs = "1"
@@ -44,5 +46,4 @@ rcgen = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true }
-tokio-rustls = { workspace = true, features = ["ring"] }
 wiremock = { workspace = true }

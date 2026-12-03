@@ -34,6 +34,24 @@ pub enum CursorHttpVersion {
 pub enum CursorTransportPath {
     /// HTTP/1 の RunSSE と unary BidiAppend。
     RunSse,
+    /// 直結 TLS 上の HTTP/2 双方向 Run。
+    H2Run,
+}
+
+/// RunSSE を選んだ理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorRunSseReason {
+    /// 平文の endpoint。
+    PlainHttp,
+    /// プロキシ経由、または直結と確認できない endpoint。
+    Proxy,
+    /// H2 の開始交渉で RunSSE へ切り替えた。
+    Unsupported,
+    /// 以前の H2 失敗による一時固定。
+    Cooldown,
+    /// 同じ endpoint の初回交渉が進行中、または試行枠が埋まっている。
+    Negotiating,
 }
 
 /// Cursor の 1 attempt の通信計測。起点は `RequestStarted` と同じ単調時計。
@@ -60,6 +78,9 @@ pub struct CursorTransportObservation {
     pub context_tokens: Option<u64>,
     /// Run を運んだ経路。
     pub transport_path: CursorTransportPath,
+    /// RunSSE を選んだ理由（H2 または未選択なら省略）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_sse_reason: Option<CursorRunSseReason>,
 }
 
 #[cfg(test)]
@@ -117,12 +138,14 @@ mod tests {
             connection_reused: Some(true),
             context_tokens: Some(31),
             transport_path: CursorTransportPath::RunSse,
+            run_sse_reason: Some(CursorRunSseReason::Cooldown),
         };
         let json = serde_json::to_value(failed(Some(observation.clone()))).unwrap();
         let payload = &json["payload"]["cursor_transport"];
 
         assert_eq!(payload["http_version"], "http/1.1");
         assert_eq!(payload["transport_path"], "run_sse");
+        assert_eq!(payload["run_sse_reason"], "cooldown");
         let restored: ProviderEvent = serde_json::from_value(json).unwrap();
         assert_eq!(restored, failed(Some(observation)));
     }
