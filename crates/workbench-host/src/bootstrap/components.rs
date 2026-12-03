@@ -45,10 +45,10 @@ impl ExecutionComponents {
         #[cfg(any(test, feature = "test-support"))] test_sandbox: Option<Arc<dyn sandbox::Sandbox>>,
     ) -> Result<Self, runtime::RuntimeError> {
         let workspace = WorkspaceSeam::production_owned(root, ledger.clone())?;
+        let sandbox_error = |e: sandbox::SandboxError| runtime::RuntimeError::Sandbox {
+            detail: e.to_string(),
+        };
         let detect = || -> Result<Arc<dyn sandbox::Sandbox>, runtime::RuntimeError> {
-            let sandbox_error = |e: sandbox::SandboxError| runtime::RuntimeError::Sandbox {
-                detail: e.to_string(),
-            };
             let boundary = runtime::network::sandbox_boundary_for_startup(
                 workspace.project_root().to_path_buf(),
             )
