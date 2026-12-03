@@ -28,7 +28,7 @@ impl StorageHandle {
         &self,
         job: NewLearningJob,
         at: SystemTime,
-        fence: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        fence: Option<std::sync::Arc<crate::learning_jobs::AdmissionFence>>,
     ) -> Result<LearningAdmission, StorageError> {
         let at_ns = crate::system_time_to_ns(at)?;
         match self.learning_write(Write::Admit(Box::new(job), at_ns, fence))? {

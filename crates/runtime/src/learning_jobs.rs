@@ -229,7 +229,7 @@ impl LearningJobQueue {
     pub fn admit_fenced(
         &self,
         request: AdmitRequest,
-        fence: Option<Arc<std::sync::atomic::AtomicBool>>,
+        fence: Option<Arc<storage::learning_jobs::AdmissionFence>>,
     ) -> Result<LearningAdmission, StorageError> {
         self.writer.admit_learning_job_fenced(
             NewLearningJob {

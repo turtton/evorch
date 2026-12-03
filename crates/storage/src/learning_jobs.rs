@@ -150,12 +150,11 @@ pub struct LearningJobEvidence {
 
 #[derive(Debug)]
 pub(crate) enum Write {
-    /// The optional fence is read by the writer inside the admission transaction, so a
-    /// caller's cancel and the commit are ordered by the one writer.
+    /// The optional fence is held across the whole admission transaction, commit included.
     Admit(
         Box<NewLearningJob>,
         i64,
-        Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        Option<std::sync::Arc<AdmissionFence>>,
     ),
     Attempt(Box<LearningAttemptWrite>, i64),
     /// Records the listed roots as seen without a job, a claim or quota.
@@ -166,6 +165,77 @@ pub(crate) enum Write {
         revision: u64,
         to: Box<LearningOrigin>,
     },
+}
+
+/// What orders a caller's cancel against an admission's commit.
+///
+/// The writer holds the fence across the whole admission transaction, commit included, and
+/// [`AdmissionFence::cancel`] takes the same lock. So a cancel that returned is either seen by
+/// the writer, which then stores nothing and spends no quota, or it waited for the commit and
+/// came after the admission, which it does not affect. There is no moment in between.
+#[derive(Default)]
+pub struct AdmissionFence {
+    lock: std::sync::Mutex<()>,
+    cancelled: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    hold: std::sync::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+}
+
+impl std::fmt::Debug for AdmissionFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmissionFence")
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdmissionFence {
+    #[must_use]
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::default()
+    }
+
+    /// Withdraws the admission. Waits for an admission that is committing right now, so when
+    /// this returns the writer either has committed it or will see the cancel.
+    pub fn cancel(&self) {
+        let _ordered = self.enter();
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn enter(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Test hook: the writer waits twice on `barrier` after its last write and before the
+    /// commit, once to meet the test and once to part from it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_before_commit(&self, barrier: std::sync::Arc<std::sync::Barrier>) {
+        *self
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn wait_before_commit(&self) {
+        let barrier = self
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.wait();
+            barrier.wait();
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -248,16 +318,17 @@ fn admit(
     conn: &Connection,
     job: &NewLearningJob,
     at_ns: i64,
-    fence: Option<&std::sync::atomic::AtomicBool>,
+    fence: Option<&AdmissionFence>,
 ) -> Result<LearningAdmission, StorageError> {
     // UTC days, shared across reopen and concurrent runtime instances.
     let day = at_ns.div_euclid(86_400_000_000_000);
+    // Held until the transaction below has committed or rolled back: a cancel is either
+    // already visible here, and nothing is written, or it waits and lands after the commit.
+    let _ordered = fence.map(AdmissionFence::enter);
+    if fence.is_some_and(AdmissionFence::is_cancelled) {
+        return Ok(LearningAdmission::Cancelled);
+    }
     in_transaction(conn, |tx| {
-        // The writer holds the database now: a cancel that landed before this point wins and
-        // nothing below is written; one that lands later arrives after the admission.
-        if fence.is_some_and(|fence| fence.load(std::sync::atomic::Ordering::SeqCst)) {
-            return Ok(LearningAdmission::Cancelled);
-        }
         if !crate::learning_progress::matches_stored(tx, &job.progress)? {
             return Ok(LearningAdmission::ProgressConflict);
         }
@@ -302,6 +373,10 @@ fn admit(
             ],
         )?;
         crate::learning_progress::apply(tx, &job.progress)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(fence) = fence {
+            fence.wait_before_commit();
+        }
         Ok(LearningAdmission::Admitted)
     })
 }

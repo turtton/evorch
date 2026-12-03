@@ -11,7 +11,7 @@
 //! separate Reviewer must approve before a lesson is promoted, and nothing here prepares,
 //! authenticates or sends an issue.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -109,24 +109,24 @@ pub struct BoundaryResult {
 /// Cancels a request that has not been admitted yet.
 #[derive(Default)]
 pub struct BoundaryCancelToken {
-    cancelled: Arc<AtomicBool>,
+    fence: Arc<storage::learning_jobs::AdmissionFence>,
     notify: Notify,
 }
 
 impl BoundaryCancelToken {
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.fence.cancel();
         self.notify.notify_waiters();
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.fence.is_cancelled()
     }
 
-    /// The flag the storage writer reads inside an admission transaction, so a cancel and
-    /// the commit are ordered by the writer rather than by this thread's earlier check.
-    pub(crate) fn fence(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancelled)
+    /// What the storage writer holds across an admission's commit, so that this token's cancel
+    /// and that commit are ordered: see `storage::learning_jobs::AdmissionFence`.
+    pub(crate) fn fence(&self) -> Arc<storage::learning_jobs::AdmissionFence> {
+        Arc::clone(&self.fence)
     }
 }
 
@@ -159,6 +159,10 @@ pub(crate) struct BoundaryState {
     /// twice, once to meet and once to part.
     #[cfg(test)]
     pub(crate) admit_hold: Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// Holds the next admission inside the storage writer, after its last write and before
+    /// the commit: both sides wait twice, once to meet and once to part.
+    #[cfg(test)]
+    pub(crate) commit_hold: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl Default for BoundaryState {
@@ -175,6 +179,8 @@ impl Default for BoundaryState {
             done_hold: Mutex::default(),
             #[cfg(test)]
             admit_hold: Mutex::default(),
+            #[cfg(test)]
+            commit_hold: Mutex::default(),
         }
     }
 }
@@ -598,6 +604,10 @@ fn boundary_step(
         // Arrive, then wait for the test to cancel: the cancel lands after the check above.
         barrier.wait();
         barrier.wait();
+    }
+    #[cfg(test)]
+    if let Some(barrier) = runtime.shared.boundary.commit_hold.lock().unwrap().take() {
+        cancel.fence().hold_before_commit(barrier);
     }
     let admission = queue
         .admit_fenced(

@@ -791,33 +791,114 @@ fn progress_is_neither_early_nor_rolled_back_across_a_failed_job_and_a_restart()
     assert!(stored_revision(&config, "run-1").unwrap() > revision);
 }
 
+/// A boundary job that also stores progress, so that "nothing remains" covers the claim, the
+/// job, its evidence and the progress together.
+fn fenced_job(owner: &LearningOrigin) -> NewLearningJob {
+    let mut pass = boundary_job("t1", "run-1", owner);
+    pass.progress = vec![progress_of("run-1", Some(None), 1)];
+    pass
+}
+
+fn nothing_remains(config: &StorageConfig) {
+    let db = Database::open(config).unwrap();
+    assert!(db.learning_job("t1").unwrap().is_none());
+    assert!(db.learning_job_evidence("t1").unwrap().is_none());
+    assert_eq!(db.learning_claims_on_day(5).unwrap(), 0);
+    assert_eq!(stored_revision(config, "run-1"), None);
+}
+
 #[test]
-fn a_cancelled_fence_stops_an_admission_before_it_stores_or_spends_anything() {
+fn a_cancel_that_is_visible_to_the_writer_stores_nothing_and_spends_no_quota() {
     let dir = tempfile::tempdir().unwrap();
     let (storage, config) = open(&dir, "fence.db");
     let writer = storage.handle();
     let owner = origin(LearningOriginKind::Core, "a");
-    let fence = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fence = AdmissionFence::new();
+    fence.cancel();
     assert_eq!(
         writer
-            .admit_learning_job_fenced(
-                job("t1", "run-1", false, &owner),
-                day(5),
-                Some(fence.clone())
-            )
+            .admit_learning_job_fenced(fenced_job(&owner), day(5), Some(fence.clone()))
             .unwrap(),
         LearningAdmission::Cancelled
     );
-    let db = Database::open(&config).unwrap();
-    assert!(db.learning_job("t1").unwrap().is_none());
-    assert_eq!(db.learning_claims_on_day(5).unwrap(), 0);
-    // The same request is admitted once the fence is clear: the cancel left no trace.
-    fence.store(false, std::sync::atomic::Ordering::SeqCst);
+    nothing_remains(&config);
+    // The same request is admitted on a fresh fence: the cancel left no trace.
     assert_eq!(
         writer
-            .admit_learning_job_fenced(job("t1", "run-1", false, &owner), day(5), Some(fence))
+            .admit_learning_job_fenced(fenced_job(&owner), day(5), Some(AdmissionFence::new()))
             .unwrap(),
         LearningAdmission::Admitted
     );
-    assert_eq!(db.learning_claims_on_day(5).unwrap(), 1);
+    assert_eq!(
+        Database::open(&config)
+            .unwrap()
+            .learning_claims_on_day(5)
+            .unwrap(),
+        1
+    );
+}
+
+// Given: a writer that has made every write of an admission and waits just before the commit
+// When: a cancel arrives on another thread at that moment
+// Then: the cancel does not return before the commit; the admission is whole (job, claim,
+//       evidence and progress), and the cancel it ordered after cannot admit anything later
+#[test]
+fn a_cancel_during_the_commit_waits_for_it_and_never_splits_the_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, config) = open(&dir, "fence-commit.db");
+    let writer = storage.handle();
+    let owner = origin(LearningOriginKind::Core, "a");
+    let fence = AdmissionFence::new();
+    let barrier = Arc::new(Barrier::new(2));
+    fence.hold_before_commit(barrier.clone());
+
+    let admitting = {
+        let (writer, fence) = (writer.clone(), fence.clone());
+        let job = fenced_job(&owner);
+        std::thread::spawn(move || {
+            writer
+                .admit_learning_job_fenced(job, day(5), Some(fence))
+                .unwrap()
+        })
+    };
+    barrier.wait();
+    // The writer is inside its transaction with everything written but not committed.
+    let cancelling = {
+        let (fence, config) = (fence.clone(), config.clone());
+        std::thread::spawn(move || {
+            fence.cancel();
+            // Returning from cancel means the commit finished: a reader now sees the job.
+            let db = Database::open(&config).unwrap();
+            (
+                db.learning_job("t1").unwrap().is_some(),
+                db.learning_claims_on_day(5).unwrap(),
+                stored_revision(&config, "run-1").is_some(),
+            )
+        })
+    };
+    barrier.wait();
+    assert_eq!(admitting.join().unwrap(), LearningAdmission::Admitted);
+    assert_eq!(
+        cancelling.join().unwrap(),
+        (true, 1, true),
+        "cancel returned only after the whole admission was committed"
+    );
+    assert!(fence.is_cancelled());
+    // Having cancelled, nothing further is admitted under this fence.
+    let mut again = fenced_job(&owner);
+    again.task_id = "t2".into();
+    again.progress = Vec::new();
+    assert_eq!(
+        writer
+            .admit_learning_job_fenced(again, day(5), Some(fence))
+            .unwrap(),
+        LearningAdmission::Cancelled
+    );
+    assert_eq!(
+        Database::open(&config)
+            .unwrap()
+            .learning_claims_on_day(5)
+            .unwrap(),
+        1
+    );
 }
