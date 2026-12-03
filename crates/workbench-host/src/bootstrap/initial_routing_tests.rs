@@ -470,6 +470,7 @@ async fn setup_flow_fixture() {
     let start = |core: &BootstrappedHost, revision: SettingsRevision| {
         core.host.lock().unwrap().handle_command(
             Command::Conversation(ConversationCommand::StartSetup(StartSetup {
+                summary_ref: None,
                 thread: ThreadId::new("setup-thread").unwrap(),
                 submission_id: SubmissionId::new("setup-start").unwrap(),
                 expected_revision: revision,
@@ -1014,6 +1015,7 @@ async fn verify_setup_reuse(
     let reply = send(
         &cold,
         Command::Conversation(C::StartSetup(StartSetup {
+            summary_ref: None,
             thread: ThreadId::new("second-setup-thread").unwrap(),
             submission_id: SubmissionId::new("setup-second").unwrap(),
             expected_revision: snapshot(&cold).revision,

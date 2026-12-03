@@ -17,6 +17,7 @@ impl CommandHost {
         &mut self,
         cmd: StartSetup,
         provenance: &Provenance,
+        context: Option<&workbench_authority::IngressContext>,
     ) -> Result<CommandReply, WorkbenchError> {
         let sidebar = self
             .lane_sidebar_path
@@ -30,12 +31,34 @@ impl CommandHost {
             .to_path_buf();
         setup::check_project(sidebar, &root)?;
         let project = setup::project();
+        // Resolve before constructing a run (including a retried StartSetup).
+        // The stored discriminator distinguishes refs that render identical bytes.
+        let summary = cmd
+            .summary_ref
+            .as_ref()
+            .map(|id| self.authorized_setup_summary(id, context))
+            .transpose()?;
+        let (text, summary_fingerprint) = if let Some((id, summary)) =
+            cmd.summary_ref.as_ref().zip(summary.as_ref())
+        {
+            use sha2::{Digest, Sha256};
+            (
+                format!(
+                    "{}\n\nDistinguish setup problems from possible product defects. Do not ask for credential values or raw logs.\n\n{}",
+                    setup::START,
+                    summary.text
+                ),
+                Some(format!("{:x}", Sha256::digest(id.as_str()))),
+            )
+        } else {
+            (setup::START.into(), None)
+        };
         let send = SendChat {
             project: project.clone(),
             thread: cmd.thread.clone(),
             submission_id: cmd.submission_id.clone(),
             composer_role: ComposerRole::Worker,
-            text: setup::START.into(),
+            text,
             skills: Vec::new(),
             attachments: Vec::new(),
             model_preference: Some(workbench_protocol::commands::ModelPreference {
@@ -53,6 +76,7 @@ impl CommandHost {
                 && b.expected_revision == cmd.expected_revision.as_str()
                 && b.provider == cmd.provider
                 && b.model == cmd.model
+                && b.summary_fingerprint == summary_fingerprint
         });
         let output = CommandResult::Conversation(ConversationResult::SetupStarted {
             project: project.clone(),
@@ -69,6 +93,9 @@ impl CommandHost {
         {
             if !matching {
                 return Err(setup::denied());
+            }
+            if let Some(summary) = &summary {
+                summary.require_live()?;
             }
             let mut reply = super::duplicate_wire_reply(&send, &root, fingerprint, run_id)?;
             reply.result = Some(Box::new(output));
@@ -108,6 +135,7 @@ impl CommandHost {
             model: cmd.model,
             submission_id: cmd.submission_id.to_string(),
             expected_revision: cmd.expected_revision.as_str().into(),
+            summary_fingerprint,
         });
         setup::run_config(self.service.runtime(), sidebar, &config, &bound)?;
         if self.projects.entries().into_iter().any(|(id, path)| {
@@ -118,6 +146,9 @@ impl CommandHost {
             }
         }) {
             return Err(setup::denied());
+        }
+        if let Some(summary) = &summary {
+            summary.require_live()?;
         }
         self.areas.workspace.register_setup_thread(
             &crate::areas::workspace::NewThread {

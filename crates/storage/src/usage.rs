@@ -131,3 +131,12 @@ pub struct UsageDailyRow {
     pub ttft_count: u64,
     pub duration_sum_ms: u64,
 }
+
+/// Internal evidence for one failed provider attempt. No provider/model,
+/// conversation, or error message columns are read by this projection.
+pub struct FailedAttempt {
+    pub request_id: String,
+    pub at_ns: i64,
+    pub failure: Option<String>,
+    pub role: Option<String>,
+}

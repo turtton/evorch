@@ -606,4 +606,7 @@ pub struct SetupThreadBinding {
     pub model: String,
     pub submission_id: String,
     pub expected_revision: String,
+    /// A replay discriminator, not the ref or an authorization to recover one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_fingerprint: Option<String>,
 }

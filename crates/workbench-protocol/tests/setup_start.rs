@@ -11,6 +11,11 @@ fn start_setup_accepts_identifiers_and_selection_but_not_execution_authority() {
     cmd.validate().unwrap();
     assert_eq!(cmd.required_capability(), Capability::SetupAssistant);
     assert_eq!(serde_json::to_value(cmd).unwrap(), wire);
+    let mut extended = wire.clone();
+    extended["payload"]["payload"]["summary_ref"] = json!("host-summary-ref");
+    let command: Command = serde_json::from_value(extended.clone()).unwrap();
+    command.validate().unwrap();
+    assert_eq!(serde_json::to_value(command).unwrap(), extended);
     for field in [
         "project",
         "path",
@@ -20,6 +25,10 @@ fn start_setup_accepts_identifiers_and_selection_but_not_execution_authority() {
         "skill",
         "initial_prompt",
         "approved",
+        "topic",
+        "summary",
+        "summary_text",
+        "project_root",
     ] {
         let mut smuggled = wire.clone();
         smuggled["payload"]["payload"][field] = json!("not-authority");

@@ -29,6 +29,7 @@ impl CommandHost {
         &mut self,
         input: ConversationCommand,
         provenance: &Provenance,
+        context: Option<&workbench_authority::IngressContext>,
         restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
         let result = match input {
@@ -70,7 +71,9 @@ impl CommandHost {
                     revision: workbench_protocol::wire::Revision(r.revision),
                 }
             }
-            ConversationCommand::StartSetup(start) => return self.start_setup(start, provenance),
+            ConversationCommand::StartSetup(start) => {
+                return self.start_setup(start, provenance, context);
+            }
             ConversationCommand::SendChat(send) => return self.send_chat(&send, provenance),
             ConversationCommand::BranchThread {
                 project,
