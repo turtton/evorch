@@ -177,7 +177,7 @@ impl From<SaveError> for Failure {
             },
             SaveError::RestartTargets => Self {
                 code: ErrorCode::PermissionDenied,
-                message: "restart targets may only be changed in local config files".into(),
+                message: "Remote or unverified connections cannot change core.restart.targets. Use a verified local connection on the machine running the core.".into(),
             },
             SaveError::IssueSubmission => Self {
                 code: ErrorCode::PermissionDenied,

@@ -103,7 +103,7 @@ pub(super) enum SaveError {
     Stale,
     /// The text or input is not acceptable. The message is secret-free.
     Invalid(String),
-    /// The restart targets would change.
+    /// The restart targets would change without a live verified local connection.
     RestartTargets,
     IssueSubmission,
     /// The file could not be read or written.
@@ -294,13 +294,13 @@ impl ConfigStore {
         let current_text = String::from_utf8(current)
             .map_err(|_| SaveError::Io("the configuration file is not text".into()))?;
         let effective = self.compose(text)?;
-        self.guard_restart_targets(&current_text, text, &effective)?;
+        let restart = self.guard_restart_targets(&current_text, text, &effective, verified)?;
         // The core starts with the strict load, which refuses what `compose`
         // only drops (an unknown field): a file that passed only the lenient
         // one would be saved and then not start.
         self.strict_check(text)?;
         self.guard_issue_submission(&current_text, text, &effective, verified)?;
-        self.write(text, expected)?;
+        self.write(text, expected, restart)?;
         Ok(revision_of(text.as_bytes()))
     }
 
@@ -444,14 +444,16 @@ impl ConfigStore {
                 {
                     return Err(changed());
                 }
-                self.guard_restart_targets(&current, text, save.config())
+                // An initial routing only adds approved routes and takes no restart target
+                // from the client, so it never carries a local proof: a change is refused.
+                self.guard_restart_targets(&current, text, save.config(), None)
                     .map_err(|error| match error {
                         SaveError::RestartTargets => error,
                         _ => changed(),
                     })?;
                 self.strict_check(text).map_err(|_| changed())?;
                 self.guard_issue_submission(&current, text, save.config(), None)?;
-                self.write(text, expected)?;
+                self.write(text, expected, None)?;
                 Ok(revision_of(text.as_bytes()))
             },
         )
@@ -495,11 +497,11 @@ impl ConfigStore {
         let text = edit(&current_text, &baseline)?;
         let effective = self.compose(&text)?;
         verify(&effective)?;
-        self.guard_restart_targets(&current_text, &text, &effective)?;
+        let restart = self.guard_restart_targets(&current_text, &text, &effective, verified)?;
         self.strict_check(&text)?;
         if text != current_text {
             self.guard_issue_submission(&current_text, &text, &effective, verified)?;
-            self.write(&text, expected)?;
+            self.write(&text, expected, restart)?;
         }
         Ok(revision_of(text.as_bytes()))
     }
@@ -734,7 +736,9 @@ impl ConfigStore {
         let text = String::from_utf8(std::fs::read(&target).map_err(io)?)
             .map_err(|_| SaveError::Io("the configuration file is not text".into()))?;
         self.strict_check(&text)?;
-        self.write(&text, expected)?;
+        // A typed save edits what it names and carries no local proof: the configuration
+        // crate refuses a change of the restart targets in what it writes.
+        self.write(&text, expected, None)?;
         Ok(revision_of(text.as_bytes()))
     }
 
@@ -835,26 +839,55 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// A client may not change the restart targets: a target is an executable
-    /// the core may start. Judged on both the file's own text and the effective
-    /// configuration, so neither a key moved between layers nor a spelling
-    /// the parser reads differently gets through. An omission counts as a removal.
-    fn guard_restart_targets(
+    /// A restart target is an executable the core may start, so only a verified local
+    /// connection (the same OS user, checked by the core on the Unix socket) may change the
+    /// targets. Judged on both the file's own text and the effective configuration, so neither
+    /// a key moved between layers nor a spelling the parser reads differently gets through.
+    /// An omission counts as a removal.
+    ///
+    /// `Ok(None)` is a save that leaves the targets as they are and needs no proof.
+    /// `Ok(Some(proof))` is a change the live `proof` allows; [`Self::write`] checks that it is
+    /// still live just before the file is replaced. A change without a live proof is refused.
+    ///
+    /// When the file as it is now cannot be read as a configuration, the baseline would be the
+    /// startup configuration, which is not what the file holds after a local edit. The raw
+    /// `core.restart.targets` of the text now and of the candidate are then compared as well,
+    /// and a text that is not TOML at all counts as a change.
+    fn guard_restart_targets<'a>(
         &self,
         current_text: &str,
         candidate_text: &str,
         candidate_effective: &Config,
-    ) -> Result<(), SaveError> {
+        verified: Option<&'a crate::issue_submission::VerifiedLocal>,
+    ) -> Result<Option<&'a crate::issue_submission::VerifiedLocal>, SaveError> {
         let candidate_local = local_view(candidate_text)?;
-        let baseline_local = local_view(current_text).unwrap_or_else(|_| (*self.startup).clone());
-        let baseline_effective =
-            Config::load_unresolved(&self.options()).unwrap_or_else(|_| (*self.startup).clone());
-        config::reject_restart_target_changes(&baseline_local, &candidate_local)
+        let current_local = local_view(current_text);
+        let current_effective = Config::load_unresolved(&self.options());
+        let comparable = current_local.is_ok() && current_effective.is_ok();
+        let baseline_local = current_local.unwrap_or_else(|_| (*self.startup).clone());
+        let baseline_effective = current_effective.unwrap_or_else(|_| (*self.startup).clone());
+        let mut changed = config::reject_restart_target_changes(&baseline_local, &candidate_local)
             .and(config::reject_restart_target_changes(
                 &baseline_effective,
                 candidate_effective,
             ))
-            .map_err(|_| SaveError::RestartTargets)
+            .is_err();
+        if !comparable {
+            changed |= match (
+                raw_restart_targets(current_text),
+                raw_restart_targets(candidate_text),
+            ) {
+                (Some(current), Some(candidate)) => current != candidate,
+                _ => true,
+            };
+        }
+        if !changed {
+            return Ok(None);
+        }
+        verified
+            .filter(|proof| proof.is_live())
+            .map(Some)
+            .ok_or(SaveError::RestartTargets)
     }
 
     /// Atomic replacement of the file, when it is still the revision `expected`.
@@ -864,7 +897,16 @@ impl ConfigStore {
     /// overwritten to the gap between this read and the rename; it does not close it, as no
     /// lock is shared with other editors. The temporary file has a name of its own, and one
     /// left behind by a crash does not stop later saves.
-    fn write(&self, text: &str, expected: &SettingsRevision) -> Result<(), SaveError> {
+    ///
+    /// A save that changes the restart targets passes the `restart` proof that allowed it. The
+    /// connection may have gone while the save waited for the lock or for the disk, so the
+    /// proof is checked again right before the rename, and a lapsed one leaves the file as it is.
+    fn write(
+        &self,
+        text: &str,
+        expected: &SettingsRevision,
+        restart: Option<&crate::issue_submission::VerifiedLocal>,
+    ) -> Result<(), SaveError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.path();
         let io = |_| SaveError::Io("the configuration file could not be written".into());
@@ -901,6 +943,9 @@ impl ConfigStore {
         if &self.revision().map_err(remove)? != expected {
             return Err(remove(SaveError::Stale));
         }
+        if restart.is_some_and(|proof| !proof.is_live()) {
+            return Err(remove(SaveError::RestartTargets));
+        }
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
         // Best effort: the file is replaced already, so a directory that cannot be synced
         // does not fail the save.
@@ -910,6 +955,19 @@ impl ConfigStore {
         }
         Ok(())
     }
+}
+
+/// The `core.restart.targets` of a text as it is written, before any typed reading: `None` when
+/// the text is not TOML, `Some(None)` when it holds no targets.
+fn raw_restart_targets(text: &str) -> Option<Option<toml::Value>> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let mut level = Some(&table);
+    let mut found = None;
+    for key in ["core", "restart", "targets"] {
+        found = level.and_then(|table| table.get(key));
+        level = found.and_then(toml::Value::as_table);
+    }
+    Some(found.cloned())
 }
 
 /// A new temporary file next to `path`, named after this process and the next number of
@@ -1363,6 +1421,194 @@ mod tests {
         }
         let kept = format!("{original}\n[core]\nidle_grace_secs = 9\n");
         assert!(store.save_document(&revision, &kept, None).is_ok());
+    }
+
+    const CHANGED_TARGET: &str = "version = 2\n[core.restart.targets.web]\npath = \"/bin/sh\"\n";
+
+    type Proof = crate::issue_submission::VerifiedLocal;
+
+    /// A whole-text or an edited save of `next`, the way each reaches the store.
+    fn save_as(
+        store: &ConfigStore,
+        typed: bool,
+        next: &str,
+        proof: Option<&Proof>,
+    ) -> Result<SettingsRevision, SaveError> {
+        let revision = store.revision().unwrap();
+        if typed {
+            store.save_edited(&revision, proof, |_, _| Ok(next.to_owned()), |_| Ok(()))
+        } else {
+            store.save_document(&revision, next, proof)
+        }
+    }
+
+    fn local_proof() -> (Proof, workbench_authority::test_support::Lease) {
+        use workbench_authority::{IngressContext, test_support};
+        use workbench_protocol::{
+            envelope::{Provenance, Surface},
+            ids::ClientId,
+        };
+        let (authority, lease) = test_support::local();
+        let person = Provenance::human(Surface::Desktop, ClientId::new("operator").unwrap());
+        let proof =
+            crate::issue_submission::verified_local(&IngressContext::new(person, authority))
+                .unwrap();
+        (proof, lease)
+    }
+
+    #[test]
+    fn restart_targets_change_only_with_a_live_verified_local_proof() {
+        use workbench_authority::{IngressContext, TransportAuthority, test_support};
+        use workbench_protocol::{
+            envelope::{Provenance, Surface},
+            ids::{ClientId, RunId},
+        };
+
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(CONFIG_FILE), WITH_TARGET).unwrap();
+            let store = store(dir.path());
+            let person = || Provenance::human(Surface::Desktop, ClientId::new("operator").unwrap());
+            let (authority, _lease) = test_support::local();
+            let (web, _web_lease) = test_support::web(
+                "web-principal",
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+            );
+            let web_person = Provenance::human(Surface::Web, ClientId::new("browser").unwrap());
+            for forged in [
+                IngressContext::unverified(person()),
+                IngressContext::system(person()),
+                IngressContext::new(Provenance::agent(RunId::new("agent").unwrap()), authority),
+                IngressContext::new(web_person, TransportAuthority::from_web_context(Some(&web))),
+            ] {
+                let proof = crate::issue_submission::verified_local(&forged);
+                assert!(
+                    proof.is_none(),
+                    "no local proof is issued to a forged context"
+                );
+                for text in ["version = 2\n", CHANGED_TARGET] {
+                    assert!(matches!(
+                        save_as(&store, typed, text, proof.as_ref()),
+                        Err(SaveError::RestartTargets)
+                    ));
+                    assert_eq!(store.read().unwrap(), WITH_TARGET.as_bytes());
+                }
+            }
+
+            let (proof, _lease) = local_proof();
+            let renamed = "version = 2\n[core.restart.targets.other]\npath = \"/bin/sh\"\n";
+            for text in [CHANGED_TARGET, renamed, "version = 2\n", WITH_TARGET] {
+                let revision = save_as(&store, typed, text, Some(&proof)).unwrap();
+                assert_eq!(store.read().unwrap(), text.as_bytes());
+                assert_eq!(revision, store.revision().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_that_keeps_the_restart_targets_needs_no_proof_even_after_a_local_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), WITH_TARGET).unwrap();
+        let store = store(dir.path());
+        let (proof, lease) = local_proof();
+        save_as(&store, false, CHANGED_TARGET, Some(&proof)).unwrap();
+        lease.revoke();
+        let kept = format!("{CHANGED_TARGET}[core]\nidle_grace_secs = 9\n");
+        assert!(save_as(&store, false, &kept, None).is_ok());
+        assert!(save_as(&store, true, CHANGED_TARGET, None).is_ok());
+        assert!(matches!(
+            save_as(&store, false, WITH_TARGET, None),
+            Err(SaveError::RestartTargets)
+        ));
+        assert!(matches!(
+            save_as(&store, false, WITH_TARGET, Some(&proof)),
+            Err(SaveError::RestartTargets)
+        ));
+        assert_eq!(store.read().unwrap(), CHANGED_TARGET.as_bytes());
+    }
+
+    #[test]
+    fn a_dropin_cannot_hide_a_restart_target_change_and_a_proof_does_not_excuse_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), "version = 2\n").unwrap();
+        let dropins = dir.path().join("config.d");
+        std::fs::create_dir(&dropins).unwrap();
+        std::fs::write(dropins.join("web.toml"), WITH_TARGET).unwrap();
+        let store = store(dir.path());
+        // The drop-in wins, so the effective targets do not change: the file's own do.
+        assert!(matches!(
+            save_as(&store, false, CHANGED_TARGET, None),
+            Err(SaveError::RestartTargets)
+        ));
+        let (proof, _lease) = local_proof();
+        for invalid in [
+            "version = 2\n[core.restart.targets.web]\npath = \"relative\"\n",
+            "version = 2\n[core.restart.targets.web]\npath = \"/bin/sh\"\nunknown = 1\n",
+        ] {
+            assert!(
+                save_as(&store, false, invalid, Some(&proof)).is_err(),
+                "{invalid}"
+            );
+        }
+        let stale = SettingsRevision::from_bytes(&[7; 32]);
+        assert!(matches!(
+            store.save_document(&stale, CHANGED_TARGET, Some(&proof)),
+            Err(SaveError::Stale)
+        ));
+        assert_eq!(store.read().unwrap(), b"version = 2\n");
+        assert!(save_as(&store, false, CHANGED_TARGET, Some(&proof)).is_ok());
+    }
+
+    #[test]
+    fn a_proof_that_lapses_before_the_rename_leaves_the_file_as_it_was() {
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(CONFIG_FILE), WITH_TARGET).unwrap();
+            let store = store(dir.path());
+            let (proof, lease) = local_proof();
+            *store.before_replace.lock().unwrap() = Some(Box::new(move || lease.revoke()));
+            assert!(matches!(
+                save_as(&store, typed, CHANGED_TARGET, Some(&proof)),
+                Err(SaveError::RestartTargets)
+            ));
+            assert_eq!(store.read().unwrap(), WITH_TARGET.as_bytes());
+            assert_eq!(files_of(dir.path()), [CONFIG_FILE]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_load_has_its_own_targets_as_the_baseline() {
+        // The core started without targets; the file now has some, and does not load.
+        const UNLOADABLE: &str = "version = 2\n[core]\nidle_grace_secs = \"x\"\n[core.restart.targets.web]\npath = \"/usr/bin/true\"\n";
+        const NO_TARGETS_UNLOADABLE: &str = "version = 2\n[core]\nidle_grace_secs = \"x\"\n";
+        const REPAIRED: &str = "version = 2\n";
+        let cases = [
+            // The candidate equals the startup targets but not the ones the file holds now.
+            (UNLOADABLE, REPAIRED, false),
+            // Not TOML at all.
+            ("this is not toml", REPAIRED, false),
+            // The file's raw targets and the candidate's match, and so do the startup's.
+            (NO_TARGETS_UNLOADABLE, REPAIRED, true),
+        ];
+        for (current, candidate, unverified_saves) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(CONFIG_FILE), current).unwrap();
+            let store = store(dir.path());
+            let result = save_as(&store, false, candidate, None);
+            if unverified_saves {
+                result.unwrap();
+                assert_eq!(store.read().unwrap(), candidate.as_bytes());
+            } else {
+                assert!(
+                    matches!(result, Err(SaveError::RestartTargets)),
+                    "{current}"
+                );
+                assert_eq!(store.read().unwrap(), current.as_bytes());
+                let (proof, _lease) = local_proof();
+                save_as(&store, false, candidate, Some(&proof)).unwrap();
+                assert_eq!(store.read().unwrap(), candidate.as_bytes());
+            }
+        }
     }
 
     #[test]
