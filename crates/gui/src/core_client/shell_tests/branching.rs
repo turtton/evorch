@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use egui_kittest::kittest::Queryable;
 use workbench_protocol::commands::Command;
+use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
 use workbench_protocol::events::UiEvent;
 use workbench_protocol::ids::PageCursor;
 use workbench_protocol::namespaces::ConversationCommand;
@@ -15,8 +16,10 @@ use super::history_refresh::replace_with_snapshot;
 use super::*;
 use egui_kittest::kittest::NodeT;
 
+use crate::core_client::connection::tests::reject_command;
+
 const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
-const BRANCH: &str = "ここから分岐";
+const BRANCH: &str = "Branch from here";
 
 fn row(
     thread: &str,
@@ -257,7 +260,7 @@ fn add_threads(screen: &Screen, threads: &[Seeded<'_>], runs: &[(&str, &str, &st
 
 // Given: thr-1 with three completed turns
 // When: the conversation is drawn
-// Then: each completed turn offers one "ここから分岐", the boundary rows draw nothing else, and
+// Then: each completed turn offers one "Branch from here", the boundary rows draw nothing else, and
 //       with no fork there is no version control
 #[test]
 fn every_completed_turn_offers_one_branch_and_no_version_without_a_fork() {
@@ -266,7 +269,7 @@ fn every_completed_turn_offers_one_branch_and_no_version_without_a_fork() {
     screen.settle();
     assert_eq!(footers(&screen), 3);
     assert!(shows(&screen, "You: one question"));
-    assert!(screen.harness.query_by_label_contains("版 ").is_none());
+    assert!(screen.harness.query_by_label_contains("Version ").is_none());
     screen.capture("branch-footers");
 }
 
@@ -315,7 +318,7 @@ fn pressing_a_footer_reserves_the_branch_and_selects_it_with_the_draft_kept() {
             "thr-1",
             "nothing is selected before the reply"
         );
-        assert!(shows(&screen, "分岐を作成中…"));
+        assert!(shows(&screen, "Creating branch…"));
         // A second press while it is being created sends nothing.
         screen
             .harness
@@ -343,7 +346,7 @@ fn pressing_a_footer_reserves_the_branch_and_selects_it_with_the_draft_kept() {
             // composer could not know the role reserved for it, so the screen stays where it
             // is, still creating, and a press of the same turn sends nothing.
             assert_eq!(selected(&screen), "thr-1");
-            assert!(shows(&screen, "分岐を作成中…"));
+            assert!(shows(&screen, "Creating branch…"));
             screen
                 .harness
                 .query_all_by_label(BRANCH)
@@ -375,7 +378,7 @@ fn pressing_a_footer_reserves_the_branch_and_selects_it_with_the_draft_kept() {
         );
         assert!(shows(
             &screen,
-            "分岐位置: ここまで「Fix login redirect」の履歴。以降はこの会話"
+            "Branch point: history above is from “Fix login redirect”. This conversation continues below."
         ));
         assert_eq!(
             screen.shared.lock().unwrap().drafts["thr-1"].text,
@@ -388,8 +391,8 @@ fn pressing_a_footer_reserves_the_branch_and_selects_it_with_the_draft_kept() {
 // Given: a BranchThread the core refused
 // Then: the reason is shown at that footer, the selection and the draft stay, and pressing
 //       again names the same destination
-#[test]
-fn a_refused_branch_shows_why_keeps_the_selection_and_retries_the_same_thread() {
+#[tokio::test]
+async fn a_refused_branch_shows_why_keeps_the_selection_and_retries_the_same_thread() {
     let (mut screen, core) = world(&[], &[], 100);
     read_first_page(&screen, &core, "thr-1");
     let mut ledger = Ledger::default();
@@ -409,18 +412,31 @@ fn a_refused_branch_shows_why_keeps_the_selection_and_retries_the_same_thread() 
         .unwrap()
         .click();
     drive(&mut screen, &core, &mut ledger);
-    let (target, ..) = ledger.branch_commands().remove(0);
-    screen.shared.lock().unwrap().branching.failed(
-        &target,
-        "cannot branch from a thread that belongs to a lane",
-    );
+    reject_command(
+        &screen.shared,
+        &screen.harness.ctx,
+        branch_command(&ledger),
+        WorkbenchError::new(
+            ErrorCode::InvalidRequest,
+            "cannot branch from a thread that belongs to a lane",
+            RetryAdvice::Never,
+        ),
+        false,
+    )
+    .await;
     screen.harness.run_steps(2);
-    screen.harness.get_by_label_contains(
-        "分岐できませんでした: cannot branch from a thread that belongs to a lane",
-    );
+    let reason = "core refused the request: InvalidRequest: cannot branch from a thread that belongs to a lane";
+    assert_painted_and_named(&screen, &format!("Branch not confirmed: {reason}"));
+    assert_painted_and_named(&screen, reason);
     assert_eq!(selected(&screen), "thr-1");
     assert_eq!(screen.shared.lock().unwrap().drafts["thr-1"].text, "typed");
     screen.capture("branch-refused");
+    hover_reason(&mut screen, &format!("Branch not confirmed: {reason}"));
+    assert_eq!(
+        screen.harness.query_all_by_label(reason).count(),
+        1,
+        "an unchanged reason is not duplicated in a tooltip"
+    );
 
     screen
         .harness
@@ -435,9 +451,147 @@ fn a_refused_branch_shows_why_keeps_the_selection_and_retries_the_same_thread() 
     assert!(
         screen
             .harness
-            .query_by_label_contains("分岐できませんでした")
+            .query_by_label_contains("Branch not confirmed")
             .is_none()
     );
+}
+
+fn assert_painted_and_named(screen: &Screen, expected: &str) {
+    fn paints(shape: &egui::Shape, expected: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text() == expected,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| paints(shape, expected)),
+            _ => false,
+        }
+    }
+    screen.harness.get_by_label(expected);
+    assert!(
+        screen
+            .harness
+            .output()
+            .shapes
+            .iter()
+            .any(|shape| paints(&shape.shape, expected)),
+        "not painted: {expected}"
+    );
+}
+
+fn hover_reason(screen: &mut Screen, turn_label: &str) {
+    screen.harness.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    screen.harness.get_by_label(turn_label).hover();
+    screen.harness.run_steps(2);
+}
+
+fn branch_command(ledger: &Ledger) -> Command {
+    ledger
+        .commands
+        .iter()
+        .find(|c| {
+            matches!(
+                c,
+                Command::Conversation(ConversationCommand::BranchThread { .. })
+            )
+        })
+        .expect("branch button sends BranchThread")
+        .clone()
+}
+
+async fn show_branch_rejection(message: &str, via_receipt: bool) -> Screen {
+    let (mut screen, core) = world(&[], &[], 100);
+    read_first_page(&screen, &core, "thr-1");
+    let mut ledger = Ledger::default();
+    drive(&mut screen, &core, &mut ledger);
+    screen
+        .harness
+        .query_all_by_label(BRANCH)
+        .next()
+        .unwrap()
+        .click();
+    drive(&mut screen, &core, &mut ledger);
+    reject_command(
+        &screen.shared,
+        &screen.harness.ctx,
+        branch_command(&ledger),
+        WorkbenchError::new(ErrorCode::RestoreBlocked, message, RetryAdvice::Never),
+        via_receipt,
+    )
+    .await;
+    screen.harness.run_steps(2);
+    screen
+}
+
+const RESTORE_REFUSAL: &str =
+    "実行 run-1 の復元に失敗しました: run run-old は保持期間を過ぎて削除されたスレッドに属します";
+
+#[tokio::test]
+async fn immediate_and_receipt_branch_refusals_are_painted_and_named_in_english() {
+    for (via_receipt, framing) in [(false, "core refused the request: "), (true, "")] {
+        let screen = show_branch_rejection(RESTORE_REFUSAL, via_receipt).await;
+        let reason = format!(
+            "{framing}RestoreBlocked: Could not restore run run-1: Run run-old belongs to a thread deleted after its retention period expired."
+        );
+        assert_painted_and_named(&screen, &format!("Branch not confirmed: {reason}"));
+        assert_painted_and_named(&screen, &reason);
+    }
+}
+
+#[tokio::test]
+async fn an_untranslated_branch_refusal_keeps_the_raw_reason_only_on_the_turn_hover() {
+    let mut screen = show_branch_rejection("未登録の分岐診断", false).await;
+    let raw = "core refused the request: RestoreBlocked: 未登録の分岐診断";
+    let shown = format!(
+        "core refused the request: RestoreBlocked: {}",
+        crate::model::failure_text::UNTRANSLATED,
+    );
+    let turn_label = format!("Branch not confirmed: {shown}");
+    assert_painted_and_named(&screen, &turn_label);
+    assert_painted_and_named(&screen, &shown);
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("未登録の分岐診断")
+            .is_none()
+    );
+
+    hover_reason(&mut screen, &turn_label);
+    assert_painted_and_named(&screen, raw);
+}
+
+#[tokio::test]
+async fn a_non_branch_refusal_keeps_the_footer_reason_untranslated() {
+    for (via_receipt, framing) in [(false, "core refused the request: "), (true, "")] {
+        let mut screen = screen(SIZE);
+        reject_command(
+            &screen.shared,
+            &screen.harness.ctx,
+            Command::Execution(workbench_protocol::namespaces::ExecutionCommand::StopChat(
+                workbench_protocol::commands::ThreadTarget {
+                    thread: ThreadId::new("thr-1").unwrap(),
+                },
+            )),
+            WorkbenchError::new(
+                ErrorCode::RestoreBlocked,
+                RESTORE_REFUSAL,
+                RetryAdvice::Never,
+            ),
+            via_receipt,
+        )
+        .await;
+        screen.harness.run_steps(2);
+        assert_painted_and_named(
+            &screen,
+            &format!("{framing}RestoreBlocked: {RESTORE_REFUSAL}"),
+        );
+        assert!(
+            screen
+                .harness
+                .query_by_label_contains("Branch not confirmed")
+                .is_none()
+        );
+    }
 }
 
 // Given: a branch of the first turn that has not been sent anything, and the source run's role
@@ -463,7 +617,7 @@ fn an_unsent_branch_shows_its_inheritance_and_holds_the_composer_to_the_source_r
     assert!(!shows(&screen, "two question"));
     assert!(shows(
         &screen,
-        "分岐位置: ここまで「Fix login redirect」の履歴。以降はこの会話"
+        "Branch point: history above is from “Fix login redirect”. This conversation continues below."
     ));
     assert!(
         ledger.commands.is_empty(),
@@ -677,7 +831,7 @@ fn refresh_does_not_keep_history_from_a_deleted_parent() {
     assert!(
         screen
             .harness
-            .query_by_label_contains("継承した履歴を読めません")
+            .query_by_label_contains("Could not read inherited history")
             .is_some()
     );
     assert!(!shows(&screen, "one reply"));
@@ -709,7 +863,7 @@ fn refresh_releases_inherited_rows_on_a_failed_parent_read() {
     assert!(
         screen
             .harness
-            .query_by_label_contains("継承した履歴を読めません")
+            .query_by_label_contains("Could not read inherited history")
             .is_some()
     );
     assert!(!shows(&screen, "one reply"));
@@ -798,40 +952,46 @@ fn versions_are_chosen_by_selection_alone_across_siblings_turns_and_generations(
     read_first_page(&screen, &core, "thr-1");
     let mut ledger = Ledger::default();
     drive(&mut screen, &core, &mut ledger);
-    screen.harness.get_by_label("版 1/3");
-    screen.harness.get_by_label("版 1/2");
-    assert_eq!(screen.harness.query_all_by_label_contains("版 ").count(), 2);
+    screen.harness.get_by_label("Version 1/3");
+    screen.harness.get_by_label("Version 1/2");
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_label_contains("Version ")
+            .count(),
+        2
+    );
     screen.capture("branch-versions");
 
     screen
         .harness
-        .query_all_by_label("次の版")
+        .query_all_by_label("Next version")
         .next()
         .unwrap()
         .click();
     drive(&mut screen, &core, &mut ledger);
     assert_eq!(selected(&screen), "thr-branch-a");
-    screen.harness.get_by_label("版 2/3");
-    screen.harness.get_by_label("版 1/2");
+    screen.harness.get_by_label("Version 2/3");
+    screen.harness.get_by_label("Version 1/2");
     assert!(shows(&screen, "a reply"));
     assert!(!shows(&screen, "two question"));
     screen.capture("branch-version-2");
 
-    screen.harness.get_by_label("版 2/3").click();
+    screen.harness.get_by_label("Version 2/3").click();
     screen.harness.run_steps(2);
     screen
         .harness
-        .get_by_label_contains("版 3: Branch thr-branch-b")
+        .get_by_label_contains("Version 3: Branch thr-branch-b")
         .click();
     drive(&mut screen, &core, &mut ledger);
     assert_eq!(selected(&screen), "thr-branch-b");
-    screen.harness.get_by_label("版 3/3");
+    screen.harness.get_by_label("Version 3/3");
     assert!(shows(&screen, "one reply"));
     assert!(!shows(&screen, "a reply"));
 
     screen
         .harness
-        .query_all_by_label("前の版")
+        .query_all_by_label("Previous version")
         .next()
         .unwrap()
         .click();
@@ -839,7 +999,7 @@ fn versions_are_chosen_by_selection_alone_across_siblings_turns_and_generations(
     assert_eq!(selected(&screen), "thr-branch-a");
     screen
         .harness
-        .query_all_by_label("前の版")
+        .query_all_by_label("Previous version")
         .next()
         .unwrap()
         .click();
@@ -906,7 +1066,7 @@ fn a_rewind_thread_is_not_a_version() {
     add_threads(&screen, &[("thr-branch-rewind", None)], &[]);
     read_first_page(&screen, &core, "thr-1");
     screen.settle();
-    assert!(screen.harness.query_by_label_contains("版 ").is_none());
+    assert!(screen.harness.query_by_label_contains("Version ").is_none());
 }
 
 // Given: the threads of an attached lane and of a detached one, each marked as a lane in its
@@ -1105,16 +1265,26 @@ fn an_old_rewind_that_owns_the_turn_is_not_listed_among_its_versions() {
     drive(&mut screen, &core, &mut ledger);
     assert!(shows(&screen, "rewound reply"));
     assert_eq!(footers(&screen), 1);
-    screen.harness.get_by_label("版 -/2").click();
+    screen.harness.get_by_label("Version -/2").click();
     screen.harness.run_steps(2);
     screen
         .harness
-        .get_by_label_contains("版 1: Branch thr-branch-wa");
+        .get_by_label_contains("Version 1: Branch thr-branch-wa");
     screen
         .harness
-        .get_by_label_contains("版 2: Branch thr-branch-wb");
-    assert!(screen.harness.query_by_label_contains("(元)").is_none());
-    assert!(screen.harness.query_by_label_contains("版 3").is_none());
+        .get_by_label_contains("Version 2: Branch thr-branch-wb");
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("(original)")
+            .is_none()
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label_contains("Version 3")
+            .is_none()
+    );
 }
 
 // Given: a branch whose point is in an older page of the parent, and the parent's older page
@@ -1175,12 +1345,12 @@ fn the_only_fork_of_an_old_rewind_can_be_chosen_from_it() {
     let mut ledger = Ledger::default();
     drive(&mut screen, &core, &mut ledger);
     assert!(shows(&screen, "rewound reply"));
-    screen.harness.get_by_label("版 -/1");
-    screen.harness.get_by_label("次の版").click();
+    screen.harness.get_by_label("Version -/1");
+    screen.harness.get_by_label("Next version").click();
     drive(&mut screen, &core, &mut ledger);
     assert_eq!(selected(&screen), "thr-branch-wa");
     assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());
-    assert!(screen.harness.query_by_label_contains("版 ").is_none());
+    assert!(screen.harness.query_by_label_contains("Version ").is_none());
 }
 
 // Given: an old rewind R with two turns, a fork A of its first turn and a fork B of its second,
@@ -1210,9 +1380,15 @@ fn a_lone_fork_of_an_inherited_turn_of_an_old_rewind_can_be_chosen_from_a_later_
     drive(&mut screen, &core, &mut ledger);
     assert!(shows(&screen, "r1 reply"));
     assert!(shows(&screen, "r2 reply"));
-    assert_eq!(screen.harness.query_all_by_label_contains("版 ").count(), 1);
-    screen.harness.get_by_label("版 -/1");
-    screen.harness.get_by_label("次の版").click();
+    assert_eq!(
+        screen
+            .harness
+            .query_all_by_label_contains("Version ")
+            .count(),
+        1
+    );
+    screen.harness.get_by_label("Version -/1");
+    screen.harness.get_by_label("Next version").click();
     drive(&mut screen, &core, &mut ledger);
     assert_eq!(selected(&screen), "thr-branch-wa");
     assert!(ledger.commands.is_empty(), "{:?}", ledger.commands.len());

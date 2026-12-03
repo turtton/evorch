@@ -156,7 +156,9 @@ fn thinking(ui: &mut Ui, run: &RunId, reasoning: &ReasoningPreview) {
         ui.add(Label::new(muted(format!("{} {title}", caret(open)))).selectable(false));
         if open {
             if reasoning.truncated {
-                ui.add(Label::new(muted("先頭を省略しています（直近 16 KiB を表示）")).wrap());
+                ui.add(
+                    Label::new(muted("Showing the last 16 KiB. Earlier text was omitted.")).wrap(),
+                );
             }
             ui.add(Label::new(muted(reasoning.text.as_str())).wrap());
         } else {
@@ -174,7 +176,7 @@ fn thinking(ui: &mut Ui, run: &RunId, reasoning: &ReasoningPreview) {
 /// The call's name, and the end of its arguments so far. It stays expanded: the arguments
 /// are the only sign of progress while they arrive.
 fn preparing(ui: &mut Ui, tool: &PreparingTool) {
-    let title = icons::with_icon(icons::WRENCH, format!("{} を準備中", tool.name));
+    let title = icons::with_icon(icons::WRENCH, format!("Preparing {}…", tool.name));
     ui.add(Label::new(muted(title)).selectable(false));
     if !tool.arguments_tail.is_empty() {
         let omitted = tool.received_bytes.get() > tool.arguments_tail.len() as u64;
@@ -389,7 +391,7 @@ mod tests {
                 ..Default::default()
             })
         };
-        let omitted = "先頭を省略しています（直近 16 KiB を表示）";
+        let omitted = "Showing the last 16 KiB. Earlier text was omitted.";
 
         apply(
             &mut harness.state_mut().0,
@@ -467,7 +469,7 @@ mod tests {
             change(&thread, &root, prepare(0, "")),
         );
         harness.run_steps(3);
-        harness.get_by_label_contains("edit_file を準備中");
+        harness.get_by_label_contains("Preparing edit_file…");
         harness.get_by_label("Editing the file");
 
         apply(
@@ -484,7 +486,12 @@ mod tests {
         );
         harness.run_steps(3);
         harness.get_by_label("…{\"path\":\"é.rs\", 1");
-        assert_eq!(harness.query_all_by_label_contains("受信").count(), 0);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("Arguments received:")
+                .count(),
+            0
+        );
         assert_eq!(harness.query_all_by_label_contains(" B").count(), 0);
 
         // Its card starts: only the preview of that call goes, not the reply beside it.
@@ -497,7 +504,7 @@ mod tests {
         };
         apply(&mut harness.state_mut().0, 4, started);
         harness.run_steps(3);
-        assert_eq!(harness.query_all_by_label_contains("を準備中").count(), 0);
+        assert_eq!(harness.query_all_by_label_contains("Preparing ").count(), 0);
         harness.get_by_label("Editing the file");
     }
 
@@ -526,14 +533,14 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label_contains("Thinking…");
         harness.get_by_label("Working");
-        harness.get_by_label_contains("edit_file を準備中");
+        harness.get_by_label_contains("Preparing edit_file…");
         // Reasoning first, then the call, so the rows' order shows in the drawing too.
         let order = |harness: &Harness<'_, (Cache, Option<RunId>)>| -> Vec<f32> {
             [
                 harness.get_by_label_contains("Thinking…").rect().min.y,
                 harness.get_by_label("Working").rect().min.y,
                 harness
-                    .get_by_label_contains("edit_file を準備中")
+                    .get_by_label_contains("Preparing edit_file…")
                     .rect()
                     .min
                     .y,
@@ -561,7 +568,7 @@ mod tests {
         assert_eq!(harness.query_all_by_label_contains("Thinking…").count(), 0);
         assert_eq!(harness.query_all_by_label_contains("Reasoning").count(), 1);
         harness.get_by_label("Working");
-        harness.get_by_label_contains("edit_file を準備中");
+        harness.get_by_label_contains("Preparing edit_file…");
 
         apply(
             &mut harness.state_mut().0,
@@ -570,7 +577,7 @@ mod tests {
         );
         harness.run_steps(3);
         assert_eq!(harness.query_all_by_label("Composing…").count(), 0);
-        harness.get_by_label_contains("edit_file を準備中");
+        harness.get_by_label_contains("Preparing edit_file…");
         assert_eq!(
             harness.query_all_by_label("Working").count(),
             1,
@@ -632,7 +639,7 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(
             harness
-                .query_all_by_label_contains("edit_file を準備中")
+                .query_all_by_label_contains("Preparing edit_file…")
                 .count(),
             2
         );
@@ -651,7 +658,7 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(
             harness
-                .query_all_by_label_contains("edit_file を準備中")
+                .query_all_by_label_contains("Preparing edit_file…")
                 .count(),
             1
         );

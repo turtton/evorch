@@ -3,7 +3,7 @@
 //!
 //! Creating a branch only reserves a thread in the core (`BranchThread`); nothing runs
 //! until the first message is sent in it. The destination id is made here when the person
-//! presses "ここから分岐" and is kept until the core says the thread exists, so a retry after
+//! presses "Branch from here" and is kept until the core says the thread exists, so a retry after
 //! a refusal or a lost reply names the same thread and the core answers `AlreadyApplied`
 //! instead of making a second one. The screens and their versions are drawn from the core's
 //! own projection (`transcript::branching`), never from this state.
@@ -49,7 +49,7 @@ impl Point {
     }
 }
 
-/// What "ここから分岐" pressed on a footer asks for.
+/// What "Branch from here" pressed on a footer asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRequest {
     pub project: ProjectId,

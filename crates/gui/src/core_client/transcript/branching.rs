@@ -24,6 +24,7 @@ use crate::core_client::cache::Cache;
 use crate::core_client::connection::Action;
 use crate::core_client::features::Navigation;
 use crate::core_client::shell::Effect;
+use crate::model::failure_text::english;
 use crate::theme::icons;
 use crate::theme::text::muted;
 use crate::theme::tokens::*;
@@ -271,12 +272,12 @@ pub(super) fn inheritance_status(
         Inheritance::Reading(_) => {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.0));
-                ui.label(muted("継承した履歴を読み込み中…"));
+                ui.label(muted("Loading inherited history…"));
             });
         }
         Inheritance::Unreadable { why, retry } => {
             ui.horizontal(|ui| {
-                ui.label(muted(format!("継承した履歴を読めません: {why}")));
+                ui.label(muted(format!("Could not read inherited history: {why}")));
                 if let Some(retry) = retry
                     && ui.add(ghost("Retry")).clicked()
                 {
@@ -286,7 +287,7 @@ pub(super) fn inheritance_status(
         }
         Inheritance::OwnUnread => {
             ui.label(muted(
-                "この会話の以前のメッセージは未読込です。上へスクロールすると読み込み、その上に継承した履歴を表示します",
+                "Scroll up to load earlier messages in this conversation. Inherited history will appear above them.",
             ));
         }
         Inheritance::None | Inheritance::Waiting | Inheritance::Ready { .. } => {}
@@ -405,13 +406,14 @@ impl<'a> Footers<'a> {
         let branching = self.view.branching;
         let creating = branching.creating(owner, &point);
         ui.horizontal(|ui| {
+            const BRANCH_LABEL: &str = "Branch from here";
             let button = ui.add_enabled(
                 !creating,
-                ghost(muted(icons::with_icon(icons::GIT_BRANCH, "ここから分岐"))),
+                ghost(muted(icons::with_icon(icons::GIT_BRANCH, BRANCH_LABEL))),
             );
-            accessible(&button, "ここから分岐");
+            accessible(&button, BRANCH_LABEL);
             if button
-                .on_hover_text("この完了したターンまでの会話を引き継いだ新しい会話を作る")
+                .on_hover_text("Start a new conversation with the history through this turn.")
                 .clicked()
             {
                 effects.push(Effect::Branch(BranchRequest {
@@ -423,21 +425,25 @@ impl<'a> Footers<'a> {
             }
             if creating {
                 ui.add(egui::Spinner::new().size(14.0));
-                ui.label(muted("分岐を作成中…"));
+                ui.label(muted("Creating branch…"));
             }
             if self.offers_versions(owner, &versions) {
                 self.version_controls(ui, owner, &versions, effects);
             }
         });
         if let Some(reason) = branching.refusal(owner, &point) {
-            ui.add(
+            let shown = english(reason);
+            let response = ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!("分岐できませんでした: {reason}"))
+                    egui::RichText::new(format!("Branch not confirmed: {shown}"))
                         .color(palette().ERROR_FG)
                         .size(FONT_SMALL),
                 )
                 .wrap(),
             );
+            if shown != reason {
+                response.on_hover_text(reason);
+            }
         }
         if let Some(origin) = self
             .cache
@@ -454,7 +460,7 @@ impl<'a> Footers<'a> {
         }
     }
 
-    /// `‹ 版 2/3 ›` and the list of the versions by title. Which one is current: the thread
+    /// `‹ Version 2/3 ›` and the list of the versions by title. Which one is current: the thread
     /// shown if it is one of them, else the one that owns the turn (what the rows above are).
     /// When neither is a version (the thread shown is an old rewind that owns the turn) none
     /// is current: the arrows reach the last and the first.
@@ -484,7 +490,7 @@ impl<'a> Footers<'a> {
             None => (!versions.is_empty()).then_some(0),
         };
         let previous = ui.add_enabled_ui(before.is_some(), |ui| {
-            icon_button(ui, icons::CARET_LEFT, "前の版")
+            icon_button(ui, icons::CARET_LEFT, "Previous version")
         });
         if let Some(before) = before
             && previous.inner.clicked()
@@ -492,12 +498,12 @@ impl<'a> Footers<'a> {
             effects.push(select(versions[before]));
         }
         let place = current.map_or_else(|| "-".to_owned(), |current| (current + 1).to_string());
-        ui.menu_button(muted(format!("版 {place}/{}", versions.len())), |ui| {
+        ui.menu_button(muted(format!("Version {place}/{}", versions.len())), |ui| {
             for (at, version) in versions.iter().enumerate() {
                 let label = if &version.id == owner {
-                    format!("版 {} (元): {}", at + 1, version.title)
+                    format!("Version {} (original): {}", at + 1, version.title)
                 } else {
-                    format!("版 {}: {}", at + 1, version.title)
+                    format!("Version {}: {}", at + 1, version.title)
                 };
                 if ui.selectable_label(Some(at) == current, label).clicked() {
                     effects.push(select(version));
@@ -506,7 +512,7 @@ impl<'a> Footers<'a> {
             }
         });
         let next = ui.add_enabled_ui(after.is_some(), |ui| {
-            icon_button(ui, icons::CARET_RIGHT, "次の版")
+            icon_button(ui, icons::CARET_RIGHT, "Next version")
         });
         if let Some(after) = after
             && next.inner.clicked()
@@ -524,7 +530,7 @@ impl<'a> Footers<'a> {
             .map_or("", |parent| parent.title.as_str());
         ui.separator();
         ui.label(muted(format!(
-            "分岐位置: ここまで「{parent}」の履歴。以降はこの会話"
+            "Branch point: history above is from “{parent}”. This conversation continues below."
         )));
     }
 }

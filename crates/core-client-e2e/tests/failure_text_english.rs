@@ -3,6 +3,23 @@
 //! must keep matching their real wording, which the GUI itself cannot import.
 use gui::model::failure_text::{contains_japanese, english};
 
+#[test]
+fn branch_restore_refusal_for_a_deleted_run_keeps_both_run_ids_in_english() {
+    use runtime::{RunRestoreFailure, RuntimeError, thread_retention::ThreadDeleted};
+
+    let (run_id, deleted_run_id) = ("run-restore", "run-deleted");
+    let reason = RuntimeError::RunRestoreFailed {
+        run_id: run_id.into(),
+        reason: RunRestoreFailure::ThreadDeleted(ThreadDeleted::Run(deleted_run_id.into())),
+    };
+    assert_eq!(
+        english(&reason.to_string()),
+        format!(
+            "Could not restore run {run_id}: Run {deleted_run_id} belongs to a thread deleted after its retention period expired."
+        )
+    );
+}
+
 // Given: the Japanese Display of the typed runtime errors the model also reads
 // When: shown to the user / Then: English, with the variable parts kept
 #[test]

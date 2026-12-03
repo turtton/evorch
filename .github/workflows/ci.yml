@@ -94,6 +94,10 @@ jobs:
         run: |
           scripts/tests/test_check_workbench_boundaries.sh
           scripts/check-workbench-boundaries.sh
+      - name: GUI English literals
+        run: |
+          scripts/tests/test_check_gui_english.sh
+          scripts/check-gui-english.sh
       # Central files of the single-core migration (scripts/central-files.txt)
       # change only in integration PRs; feature PRs are checked against their
       # scope with `scripts/check-central-files.sh --scope <pr>`. The core-client

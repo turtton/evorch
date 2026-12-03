@@ -87,11 +87,11 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
     ScenarioSpec {
         id: "branch-versions",
         required: &[
-            "ここから分岐",
-            "版 2/3",
-            "前の版",
-            "次の版",
-            "分岐位置: ここまで「ログイン後のリダイレクトを修正」の履歴。以降はこの会話",
+            "Branch from here",
+            "Version 2/3",
+            "Previous version",
+            "Next version",
+            "Branch point: history above is from “ログイン後のリダイレクトを修正”. This conversation continues below.",
         ],
     },
     ScenarioSpec {
