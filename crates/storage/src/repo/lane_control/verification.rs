@@ -420,9 +420,9 @@ pub(crate) enum CloseArchive {
 /// The close itself, inside a transaction the caller owns and commits. Everything a
 /// close records (the close row, `current_close_id`, the Closed notification) is
 /// written here, so a caller that batches several closes keeps them atomic without a
-/// second copy of the transition. The undelivered reminders an agent registered on the
-/// lane's thread are cancelled with it (`cancelled` lists them); a user's stay, held by
-/// the closed lane's archive.
+/// second copy of the transition. An explicit close also cancels the undelivered reminders
+/// an agent registered on the lane's thread (`cancelled` lists them); a user's stay, held by
+/// the closed lane's archive. A maintenance close touches no reminder.
 pub(crate) fn close_lane_in(
     tx: &Connection,
     r: CloseLane,
@@ -570,10 +570,13 @@ pub(crate) fn close_lane_in(
         "UPDATE lanes SET current_close_id=?2 WHERE lane_id=?1",
         params![l.lane_id, result.close_id],
     )?;
-    cancelled.extend(crate::repo::reminders::cancel_agent_for_thread(
-        tx,
-        &l.thread_id,
-    )?);
+    // Offline maintenance closes only what its preview listed, and reminders are not in it.
+    if matches!(archive, CloseArchive::Explicit) {
+        cancelled.extend(crate::repo::reminders::cancel_agent_for_thread(
+            tx,
+            &l.thread_id,
+        )?);
+    }
     // The lead is told whoever closed. The close wakes nothing else and stops nothing.
     let destination = l
         .lead_thread_id

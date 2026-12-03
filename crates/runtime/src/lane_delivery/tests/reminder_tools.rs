@@ -276,6 +276,21 @@ async fn bad_arguments_name_the_clock_and_leave_nothing_behind() {
             json!({"body": "x", "after": "10m", "due_at": iso(START + 3 * MIN)}),
             "invalid_arguments",
         ),
+        // An empty value is a value, not an omission: it counts as a second time.
+        (
+            json!({"body": "x", "after": "10m", "due_at": ""}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "after": "", "due_at": iso(START + 3 * MIN)}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "after": "", "due_at": ""}),
+            "invalid_arguments",
+        ),
+        (json!({"body": "x", "after": ""}), "invalid_after"),
+        (json!({"body": "x", "due_at": ""}), "invalid_due_at"),
         (json!({"body": "x", "after": "10"}), "invalid_after"),
         (json!({"body": "x", "after": "-10m"}), "invalid_after"),
         (json!({"body": "x", "after": "01h"}), "invalid_after"),
@@ -633,4 +648,26 @@ async fn a_resent_registration_returns_the_original_reminder_and_its_original_du
     assert!(failed);
     assert_eq!(other["code"], "operation_conflict");
     assert_eq!(r.rows(), 1);
+}
+
+#[tokio::test]
+async fn a_null_time_is_still_an_omitted_one_and_an_uppercase_or_lowercase_t_is_accepted() {
+    let mut r = Run::new().await;
+    // Codex answers `null` for the optional time it has no value for.
+    let first = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "x", "after": "10m", "due_at": null}),
+        )
+        .await;
+    assert!(first["id"].is_string(), "{first}");
+    let lower = iso(START + 20 * MIN).replacen('T', "t", 1);
+    let second = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "y", "after": null, "due_at": lower}),
+        )
+        .await;
+    assert_eq!(second["due_at"], iso(START + 20 * MIN));
+    assert_eq!(r.rows(), 2);
 }

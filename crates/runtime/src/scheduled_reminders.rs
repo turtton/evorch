@@ -268,8 +268,9 @@ fn parse_due_at(text: &str) -> Result<i64, Refusal> {
             "`due_at` must be RFC 3339 with an offset, for example 2030-01-02T03:04:05+09:00.",
         )
     };
-    // chrono also accepts a space or lowercase separator; the contract is strict.
-    if text.len() > 64 || !text.is_ascii() || text.as_bytes().get(10) != Some(&b'T') {
+    // RFC 3339 allows a lowercase `t`; chrono also accepts a space, which it does not.
+    if text.len() > 64 || !text.is_ascii() || !matches!(text.as_bytes().get(10), Some(b'T' | b't'))
+    {
         return Err(invalid());
     }
     DateTime::parse_from_rfc3339(text)

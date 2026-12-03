@@ -50,6 +50,7 @@ fn due_at_requires_an_offset_and_the_t_separator() {
     let utc = parse_due_at("2030-01-02T03:04:05Z").unwrap();
     assert_eq!(parse_due_at("2030-01-02T12:04:05+09:00").unwrap(), utc);
     assert_eq!(parse_due_at("2030-01-01T22:04:05-05:00").unwrap(), utc);
+    assert_eq!(parse_due_at("2030-01-02t03:04:05z").unwrap(), utc);
     assert_eq!(
         parse_due_at("2030-01-02T03:04:05.250Z").unwrap(),
         utc + 250_000_000
@@ -59,7 +60,6 @@ fn due_at_requires_an_offset_and_the_t_separator() {
         "2030-01-02T03:04:05",
         "2030-01-02",
         "2030-01-02 03:04:05Z",
-        "2030-01-02t03:04:05Z",
         "2030-01-02T03:04:05+0900",
         "2030-13-02T03:04:05Z",
         " 2030-01-02T03:04:05Z",
