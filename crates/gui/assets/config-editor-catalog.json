@@ -72,7 +72,7 @@
   {"keys":{"context_window_tokens":0,"max_injection_bytes":0,"response_headroom_tokens":0}},
   {"strings":["user","off","auto","yolo"]},
   {"keys":{"cpu_limit":0,"escalate_to_user_on_deny":19,"escalation_approval":71,"web_tools_enabled":19}},
-  {"keys":{"collect_diagnostics":19,"collect_lessons":19,"daily_limit":0,"draft_dir":0,"duplicate_cooldown_secs":0,"enabled":19,"evidence_max_bytes":0,"max_candidates":0}},
+  {"keys":{"auto_on_boundaries":19,"collect_diagnostics":19,"collect_lessons":19,"daily_limit":0,"draft_dir":0,"duplicate_cooldown_secs":0,"enabled":19,"evidence_max_bytes":0,"max_candidates":0}},
   {"keys":{"enabled":19,"max_bytes":0}},
   {"keys":{"archived_delete_after_days":0,"archived_temp_file_delete_after_days":0,"auto_archive_after_days":0,"tool_body_delete_after_days":0}},
   {"keys":{"thread_index":74,"thread_retention":75}},
