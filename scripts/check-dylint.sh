@@ -211,6 +211,7 @@ cmd_ui() {
     echo "re-run 'scripts/check-dylint.sh ui' and review the changes to *.stderr"
   elif [[ "$status" == 0 ]]; then
     stage tokio-test-policy scripts/tests/test_tokio_test_policy.sh || status=$?
+    stage error-cause scripts/tests/test_error_cause.sh || status=$?
   fi
   return "$status"
 }

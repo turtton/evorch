@@ -19,7 +19,7 @@ use super::cache::{Cache, ReceiptRead};
 use super::connection::Action;
 use super::features::diagnostics::metrics::{
     RATE_HINT, THREAD_WALL_HINT, TTFT_HINT, WALL_REPAINT, cache_hint, cache_notice, cache_text,
-    context_metric, generation_rate_text, rate_text, ttft_text, wall_text,
+    context_metric, rate_text, ttft_text, wall_text,
 };
 use super::features::diagnostics::{WallSample, cost_hint, cost_text, total_cost};
 use super::features::execution::queued_input::QueueView;
@@ -245,6 +245,8 @@ pub struct ConversationIo<'a> {
     /// What relative links in the transcripts resolve against: the selected
     /// thread's working tree on this machine.
     pub link_base: Option<&'a Path>,
+    /// The model last reported for the selected thread's current root.
+    pub root_model: Option<&'a str>,
     /// What the ledger holds for the selected thread, once the core answered.
     pub thread_usage: Option<&'a ThreadUsage>,
     /// The wall time of the selected thread, once the core answered for it, and the moment it
@@ -629,7 +631,7 @@ impl Activity {
     }
 }
 
-fn is_active(phase: RunPhase) -> bool {
+pub(super) fn is_active(phase: RunPhase) -> bool {
     matches!(
         phase,
         RunPhase::Pending
@@ -783,8 +785,39 @@ fn header(
             });
             let usage = io.thread_usage.filter(|usage| &usage.thread == thread);
             let (total_text, total_hint) = total_cost(usage);
-            ui.label(muted(format!("Total cost {total_text}")))
-                .on_hover_text(total_hint);
+            let cost = muted(format!("Total cost {total_text}"));
+            if let Some(model) = io.root_model {
+                let cost = egui::WidgetText::from(cost).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                );
+                // Keep the cost label's row height when the read arrives so the transcript
+                // doesn't move. A default horizontal row reserves button height instead.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), cost.size().y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let model_width =
+                            ui.available_width() - cost.size().x - ui.spacing().item_spacing.x;
+                        if model_width > 0.0 {
+                            ui.scope(|ui| {
+                                ui.set_max_width(model_width);
+                                ui.add(
+                                    egui::Label::new(muted(model))
+                                        .truncate()
+                                        .show_tooltip_when_elided(false),
+                                )
+                                .on_hover_text(model);
+                            });
+                        }
+                        ui.label(cost).on_hover_text(total_hint);
+                    },
+                );
+            } else {
+                ui.label(cost).on_hover_text(total_hint);
+            }
         });
     ui.separator();
 }
@@ -1053,7 +1086,7 @@ fn question_card(
     effects: &mut Vec<Effect>,
 ) {
     ui.push_id(("question", question.id.as_str()), |ui| {
-        request_card(ui, "Question for you", |ui| {
+        request_card(ui, "Question for you", R_LG, |ui| {
             ui.add(egui::Label::new(RichText::new(&question.title).strong()).wrap());
             ui.add(
                 egui::Label::new(
@@ -1124,7 +1157,7 @@ fn approval_card(
         effects.push(Effect::send(Action::ApprovalInput(approval.clone())));
     }
     ui.push_id(("approval", approval.id.as_str()), |ui| {
-        request_card(ui, "Tool approval needed", |ui| {
+        request_card(ui, "Tool approval needed", R_SM, |ui| {
             ui.add(egui::Label::new(RichText::new(&approval.tool_name).strong()).wrap());
             match input {
                 Some(input) => {
@@ -1330,7 +1363,7 @@ fn status_strip(
             ui,
             &format!(
                 "{} (avg {})",
-                generation_rate_text(latest.tokens_per_second_x10),
+                rate_text(latest.tokens_per_second_x10),
                 rate_text(average.tokens_per_second_x10),
             ),
             RATE_HINT,
@@ -1442,7 +1475,7 @@ mod tests {
                 );
             });
         harness.run();
-        harness.get_by_label("gen — tok/s (avg 50.0 tok/s)");
+        harness.get_by_label("— tok/s (avg 50.0 tok/s)");
         harness.get_by_label("TTFT — (avg 1.2s)");
         harness.get_by_label("ctx 25%");
         assert!(harness.query_by_label("ctx 100%").is_none());
@@ -1947,6 +1980,7 @@ mod tests {
                         sending: &sending,
                         loading_attachments: &loading,
                         link_base: None,
+                        root_model: None,
                         thread_usage: None,
                         thread_wall: None,
                         now: Instant::now(),

@@ -769,11 +769,20 @@ implementation:
 ### 1. planned restart（target 設定・待ち診断・`--interrupt-on-timeout`）
 
 - **target の設定（`config.toml`）**:
+  - コアのユーザー設定ファイルに追記する。`evorch-core --config-dir DIR` で起動した場合は `DIR/config.toml`、指定がなければ `$XDG_CONFIG_HOME/evorch/config.toml`（未設定時は `~/.config/evorch/config.toml`）。既存の内容は置き換えず、次のような target 定義を追加する。`nix` は選択時に表示・指定する ID。
+    ```toml
+    [core.restart.targets.nix]
+    argv = ["/run/current-system/sw/bin/nix", "build", "--no-link", "--print-out-paths", "path:/absolute/trusted/source#evorch-core"]
+    result_suffix = "bin/evorch-core"
+    resolve_timeout_secs = 300
+    ```
+    NixOS 以外では `argv[0]` を Nix の実在する絶対パスに、`path:` を信頼できる flake のソースパスに置き換える。`path:` のソース木に credentials や未追跡の私有ファイルを含めない。target 定義はユーザー層に置く（プロジェクト設定からは設定できない）。
   - `[core.restart]` に `timeout_secs`（`1..=3600`、既定 `300`）を置き、`[core.restart.targets.<id>]`（最大 32 件、`[A-Za-z0-9_-]{1,64}`）に target を定義する。`current` は起動時の実行 ELF を指す予約 ID で、未指定時は `current` が選ばれる。Desktop / Web の設定保存では `core.restart.targets` を変更できない（コア稼働環境の設定ファイルを直接編集する）。
+  - 再起動 target の一覧取得・準備時にこの設定を読み直すため、編集後に core 自体を再起動する必要はない。変更後は target 一覧を再取得する。取得済み一覧の後で設定が変わった要求は拒否されるので、新しい一覧から選び直す。
   - 各 target は **固定 `path`** または **コマンド解決（`argv`・`result_suffix`・`resolve_timeout_secs`）** のどちらか一方のみを指定する（排他）。
     - 固定 `path`: UTF-8 絶対パス（4096 B 以内）。
     - コマンド解決: `argv`（1..=64 要素、計 16 KiB 以内、`argv[0]` は絶対実行パス）、`result_suffix`（出力ディレクトリ配下の通常の相対パス、例: `bin/evorch-core`）、`resolve_timeout_secs`（`1..=3600`、安全点待ち時間とは別枠）。
-  - **command resolver の前提**: `argv[0]` を shell 解釈・`PATH` 検索なしで直接実行し、`cwd=/`・`stdin=/dev/null`・`LANG=C`・コア環境の `HOME` / `TMPDIR` / `NIX_SSL_CERT_FILE` のみを引き継ぐ（`NIX_CONFIG` / `NIX_REMOTE` / 認証情報 / agent socket 等は渡さない）。stdout は 1 件の UTF-8 絶対ディレクトリ（4096 B 以内 + 任意 LF）、stderr 上限 256 KiB（非保持）を要求し、`result_suffix` と解決後 ELF がその出力ディレクトリ配下にあることを検証する（`nix build --no-link --print-out-paths "path:/absolute/trusted/source#evorch-core"` 等を使う場合は認証情報や未追跡ファイルを含まない専用ソース木を使う）。**sandbox agent が書き込める場所を restart target や出力先にしない（`/nix/store` 等の不変パスを使う）。**
+  - **command resolver の前提**: `argv[0]` を shell 解釈・`PATH` 検索なしで直接実行し、`cwd=/`・`stdin=/dev/null`・`LANG=C`・コア環境の `HOME` / `TMPDIR` / `NIX_SSL_CERT_FILE` のみを引き継ぐ（`NIX_CONFIG` / `NIX_REMOTE` / 認証情報 / agent socket 等は渡さない）。stdout は 1 件の UTF-8 絶対ディレクトリ（4096 B 以内 + 任意 LF）、stderr 上限 256 KiB（非保持）を要求し、`result_suffix` と解決後 ELF がその出力ディレクトリ配下にあることを検証する。**sandbox agent が書き込める場所を restart target や出力先にしない（`/nix/store` 等の不変パスを使う）。**
 - **実行と待ち診断・対処**:
   - CLI: `evorch core restart targets` / `status` / `request [--target ID] [--yes] [--no-wait] [--interrupt-on-timeout] [--user-config DIR]` / `cancel` / `interrupt (--blocker N | --run ID) [--yes]`。
   - GUI: 「Restart core」から登録済み target ID を選択して実行する（`--interrupt-on-timeout` は GUI では有効化しない）。

@@ -1,0 +1,21 @@
+[package]
+name = "evorch_error_cause_fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "errors.rs"
+
+[dependencies]
+# Exercise the actual #[source] and #[from] attributes with the version
+# already used by the product. The harness seeds the lock from the root.
+thiserror = "2"
+
+[features]
+invalid-suppression = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("evorch_lints"))'] }
+
+[workspace]

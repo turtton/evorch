@@ -93,7 +93,7 @@ pub(super) fn rows(
             reply(ui, run, text, find);
         }
         for tool in &preview.tools {
-            preparing(ui, run, tool);
+            preparing(ui, tool);
         }
         ui.add_space(SP_2);
     }
@@ -171,21 +171,16 @@ fn thinking(ui: &mut Ui, run: &RunId, reasoning: &ReasoningPreview) {
     });
 }
 
-/// The call's name and how much of its arguments has arrived; opened, the end of them.
-fn preparing(ui: &mut Ui, run: &RunId, tool: &PreparingTool) {
-    // Keyed by the call's place in the response, which is known from the first fragment; its
-    // id may arrive later, and an open row must not close when it does.
-    let id = egui::Id::new(("composing-tool-open", run.as_str(), tool.index));
-    toggle(ui, id, |ui, open| {
-        let title = icons::with_icon(icons::WRENCH, format!("{} を準備中", tool.name));
-        ui.add(Label::new(muted(format!("{} {title}", caret(open)))).selectable(false));
-        ui.add(Label::new(muted(format!("引数 {} B 受信", tool.received_bytes))).selectable(false));
-        if open && !tool.arguments_tail.is_empty() {
-            let omitted = tool.received_bytes.get() > tool.arguments_tail.len() as u64;
-            let tail = format!("{}{}", if omitted { "…" } else { "" }, tool.arguments_tail);
-            ui.add(Label::new(RichText::new(tail).monospace().size(FONT_SMALL)).wrap());
-        }
-    });
+/// The call's name, and the end of its arguments so far. It stays expanded: the arguments
+/// are the only sign of progress while they arrive.
+fn preparing(ui: &mut Ui, tool: &PreparingTool) {
+    let title = icons::with_icon(icons::WRENCH, format!("{} を準備中", tool.name));
+    ui.add(Label::new(muted(title)).selectable(false));
+    if !tool.arguments_tail.is_empty() {
+        let omitted = tool.received_bytes.get() > tool.arguments_tail.len() as u64;
+        let tail = format!("{}{}", if omitted { "…" } else { "" }, tool.arguments_tail);
+        ui.add(Label::new(RichText::new(tail).monospace().size(FONT_SMALL)).wrap());
+    }
 }
 
 #[cfg(test)]
@@ -450,11 +445,11 @@ mod tests {
     }
 
     // Given: a call being prepared
-    // When: its arguments arrive in more bytes, then it is opened
-    // Then: the name and growing byte count show at once, the end of the arguments only once
-    //       opened, and the executing card or committed row replaces it
+    // When: its arguments arrive in more bytes
+    // Then: the name and the end of the arguments show at once and stay open, without a byte
+    //       count, and the executing card or committed row replaces it
     #[test]
-    fn a_prepared_call_shows_its_name_and_bytes_and_its_arguments_only_when_opened() {
+    fn a_prepared_call_shows_its_name_and_arguments_expanded_without_a_byte_count() {
         let thread = ThreadId::new("thread").unwrap();
         let root = RunId::new("root").unwrap();
         let cache = cache_with_runs(&thread, &[(&root, None)]);
@@ -473,7 +468,6 @@ mod tests {
         );
         harness.run_steps(3);
         harness.get_by_label_contains("edit_file を準備中");
-        harness.get_by_label("引数 0 B 受信");
         harness.get_by_label("Editing the file");
 
         apply(
@@ -482,12 +476,6 @@ mod tests {
             change(&thread, &root, prepare(1500, "{\"path\":\"é.rs\"")),
         );
         harness.run_steps(3);
-        harness.get_by_label("引数 1500 B 受信");
-        assert_eq!(harness.query_all_by_label("引数 0 B 受信").count(), 0);
-        assert_eq!(harness.query_all_by_label_contains("é.rs").count(), 0);
-
-        harness.get_by_label_contains("edit_file を準備中").click();
-        harness.run_steps(3);
         harness.get_by_label("…{\"path\":\"é.rs\"");
         apply(
             &mut harness.state_mut().0,
@@ -495,8 +483,9 @@ mod tests {
             change(&thread, &root, prepare(1520, "{\"path\":\"é.rs\", 1")),
         );
         harness.run_steps(3);
-        harness.get_by_label("引数 1520 B 受信");
         harness.get_by_label("…{\"path\":\"é.rs\", 1");
+        assert_eq!(harness.query_all_by_label_contains("受信").count(), 0);
+        assert_eq!(harness.query_all_by_label_contains(" B").count(), 0);
 
         // Its card starts: only the preview of that call goes, not the reply beside it.
         let started: ExecutionEvent = ExecutionEvent::ToolStarted {
@@ -611,45 +600,7 @@ mod tests {
         );
         harness.run_steps(3);
         harness.get_by_label(&format!("the key is {secret}"));
-        harness.get_by_label_contains("edit_file を準備中").click();
-        harness.run_steps(3);
         harness.get_by_label(&format!("…{{\"token\":\"{secret}\""));
-    }
-
-    // Given: a call being prepared whose id is not known yet, and opened
-    // When: the id arrives with a later fragment
-    // Then: the row stays open
-    #[test]
-    fn an_opened_call_stays_open_when_its_id_arrives() {
-        let thread = ThreadId::new("thread").unwrap();
-        let root = RunId::new("root").unwrap();
-        let cache = cache_with_runs(&thread, &[(&root, None)]);
-        let mut harness = screen(&thread, cache);
-        let prepare = |call_id: Option<&str>, tail: &str| {
-            Some(ComposingPreview {
-                tools: vec![PreparingTool {
-                    call_id: call_id.map(str::to_owned),
-                    ..tool(12, tail)
-                }],
-                ..Default::default()
-            })
-        };
-        apply(
-            &mut harness.state_mut().0,
-            1,
-            change(&thread, &root, prepare(None, "{\"a\"")),
-        );
-        harness.run_steps(3);
-        harness.get_by_label_contains("edit_file を準備中").click();
-        harness.run_steps(3);
-        harness.get_by_label("…{\"a\"");
-        apply(
-            &mut harness.state_mut().0,
-            2,
-            change(&thread, &root, prepare(Some("call-1"), "{\"a\":1")),
-        );
-        harness.run_steps(3);
-        harness.get_by_label("…{\"a\":1");
     }
 
     // Given: a call being prepared

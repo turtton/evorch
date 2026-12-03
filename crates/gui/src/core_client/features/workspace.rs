@@ -33,7 +33,7 @@ use workbench_protocol::{
     commands::{Command, CommandResult},
     events::UiEvent,
     handshake::Capability,
-    ids::ThreadId,
+    ids::{ProjectId, ThreadId},
     namespaces::{
         WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
         workspace::{
@@ -162,7 +162,8 @@ impl SidebarModel {
 #[derive(Debug)]
 struct SidebarView {
     sort: ProjectSort,
-    collapsed: BTreeSet<String>,
+    collapsed_projects: BTreeSet<ProjectId>,
+    hidden_projects: BTreeSet<ProjectId>,
     /// The threads whose children the person folded; the rest show theirs. Kept in the
     /// session file, so a restart does not unfold them.
     folded_threads: BTreeSet<String>,
@@ -175,7 +176,8 @@ impl Default for SidebarView {
     fn default() -> Self {
         Self {
             sort: ProjectSort::Name,
-            collapsed: BTreeSet::new(),
+            collapsed_projects: BTreeSet::new(),
+            hidden_projects: BTreeSet::new(),
             folded_threads: BTreeSet::new(),
             closed_lanes: BTreeSet::new(),
         }
@@ -183,6 +185,24 @@ impl Default for SidebarView {
 }
 
 impl WorkspaceFeature {
+    /// This window's layout preferences, independent of the current project listing.
+    pub fn project_visibility(&self) -> (&BTreeSet<ProjectId>, &BTreeSet<ProjectId>) {
+        (&self.view.collapsed_projects, &self.view.hidden_projects)
+    }
+
+    pub fn restore_project_visibility(
+        &mut self,
+        collapsed: BTreeSet<ProjectId>,
+        hidden: BTreeSet<ProjectId>,
+    ) {
+        self.view.collapsed_projects = collapsed;
+        self.view.hidden_projects = hidden;
+    }
+
+    pub fn project_hidden(&self, project: &ProjectId) -> bool {
+        self.view.hidden_projects.contains(project)
+    }
+
     /// The threads folded in the sidebar, for the session file.
     pub fn folded_threads(&self) -> Vec<String> {
         self.view.folded_threads.iter().cloned().collect()
@@ -207,7 +227,7 @@ impl WorkspaceFeature {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Dialog {
     AddProject,
-    Settings(String),
+    Settings(ProjectId),
 }
 
 /// What a frame of the sidebar asked for, applied once it is drawn.

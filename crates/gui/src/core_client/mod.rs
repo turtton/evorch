@@ -548,6 +548,12 @@ impl CoreClientScreen {
         let Some(store) = self.store.as_ref().filter(|_| self.restore.is_none()) else {
             return;
         };
+        let (collapsed_projects, hidden_projects) = shared
+            .features
+            .workspace()
+            .map(|workspace| workspace.project_visibility())
+            .map(|(collapsed, hidden)| (collapsed.clone(), hidden.clone()))
+            .unwrap_or_default();
         let state = persistence::SavedState {
             layout: persistence::extract(&self.dock, &self.local.files, &self.window_rects),
             run_tabs: self.run_tabs.panes(),
@@ -568,6 +574,8 @@ impl CoreClientScreen {
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
                 .collect(),
+            collapsed_projects,
+            hidden_projects,
         };
         let saved = if explicit {
             store.save(&state).map(|()| true)
@@ -691,6 +699,7 @@ impl CoreClientScreen {
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );
+            workspace.restore_project_visibility(state.collapsed_projects, state.hidden_projects);
         }
         self.dock = persistence::restore_dock(state.layout.as_ref(), &mut self.local.files);
         self.window_rects = persistence::WindowRects::default();
@@ -1382,6 +1391,19 @@ impl CoreClientScreen {
             let current = thread
                 .and_then(|thread| conversation::current_root(&s.cache, thread, root.as_ref()));
             pass.observe_usage_root(root.as_ref().or_else(|| current.map(|run| &run.id)));
+            let root_model = thread
+                .zip(root.as_ref().or_else(|| current.map(|run| &run.id)))
+                .and_then(|(thread, root)| {
+                    let execution = pass.execution_mut()?;
+                    let model = execution.run_model(root).map(str::to_owned);
+                    if model.is_none() {
+                        let live = current.is_some_and(|run| {
+                            &run.thread == thread && conversation::is_active(run.phase)
+                        });
+                        execution.want_model(thread.clone(), root.clone(), live);
+                    }
+                    model
+                });
             self.attention
                 .observe(thread, current, &s.cache, &self.run_tabs);
             // Whether the Subagents tab is drawn is found out again by this frame's dock.
@@ -1402,6 +1424,7 @@ impl CoreClientScreen {
                     sending: &s.sending,
                     loading_attachments: &s.loading_attachments,
                     link_base: link_base.as_deref(),
+                    root_model: root_model.as_deref(),
                     thread_usage: thread_usage.as_ref(),
                     thread_wall,
                     now: wall_now,

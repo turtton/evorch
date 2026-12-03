@@ -562,6 +562,46 @@ fn shell_shows_the_selected_conversation_beside_the_area_tabs() {
     harness.get_by_label("Message");
 }
 
+// Given: a window at a usual or narrow size, with the settings menu closed
+// When: ⚙ → View → Evaluations is chosen
+// Then: no permanent Evaluations footer button is present, and the Evaluations tab is shown
+#[test]
+fn evaluations_are_opened_from_the_settings_menu() {
+    for (size, suffix) in [
+        (egui::vec2(1440.0, 900.0), "wide"),
+        (egui::vec2(1024.0, 768.0), "narrow"),
+    ] {
+        let mut screen = screen(size);
+        screen.settle();
+        screen.harness.run_steps(2);
+
+        assert!(
+            screen.harness.query_by_label("Evaluations").is_none(),
+            "Evaluations is not a permanent footer button at {size:?}"
+        );
+        screen.harness.get_by_label("Usage");
+        screen.harness.get_by_label("Connected");
+        screen.capture(&format!("evaluations-footer-{suffix}"));
+
+        screen.harness.get_by_label("⚙").click();
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label("Evaluations").click();
+        screen.harness.run_steps(2);
+
+        let dock = &screen.harness.state().dock;
+        let path = dock
+            .find_tab(&CoreTab::Feature(FeatureId::Evaluation))
+            .expect("the Evaluations tab was opened");
+        let leaf = dock.leaf(path.node_path()).expect("the Evaluations leaf");
+        assert_eq!(
+            leaf.tabs[leaf.active.0],
+            CoreTab::Feature(FeatureId::Evaluation),
+            "the Evaluations tab is in front at {size:?}"
+        );
+        screen.harness.get_by_label("Evaluations tab");
+    }
+}
+
 // Given: a core with two projects whose threads fork, run a lane, are pinned,
 //        archived, running, failed or wait on the user
 // When: the Projects tab has read what it needs, at a wide and a narrow window
@@ -819,11 +859,6 @@ fn notifications_tab_lists_the_pending_question_and_approval() {
     );
     assert_eq!(screen.harness.state().selected, Some(thr_4));
     assert_eq!(front_of_conversation_leaf(&screen), CoreTab::Conversation);
-
-    // The toolbar opens the on-demand Evaluations tab under the legacy panel's title.
-    screen.harness.get_by_label("Evaluations").click();
-    screen.harness.run_steps(2);
-    screen.harness.get_by_label("Evaluations tab");
 }
 
 fn front_of_conversation_leaf(screen: &Screen) -> CoreTab {

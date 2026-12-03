@@ -1449,6 +1449,14 @@ impl<'a> DockPass<'a> {
             .flatten()
     }
 
+    /// Local project visibility still applies when the selector falls back to the snapshot.
+    pub(super) fn project_hidden(&self, project: &ProjectId) -> bool {
+        self.features
+            .iter()
+            .find_map(|f| f.as_workspace())
+            .is_some_and(|workspace| workspace.project_hidden(project))
+    }
+
     pub fn execution_mut(&mut self) -> Option<&mut execution::ExecutionFeature> {
         if !self.is_available(FeatureId::Execution) {
             return None;

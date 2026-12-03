@@ -783,6 +783,9 @@ fn builtin_selector(ui: &mut Ui, pass: &mut DockPass<'_>, selection: &Selection)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for project in view.cache.projects.values() {
+                if pass.project_hidden(&project.id) {
+                    continue;
+                }
                 let id = project.id.as_str();
                 let folded = egui::Id::new(("core-builtin-folded", id));
                 let open = !ui.data(|data| data.get_temp::<bool>(folded).unwrap_or(false));
@@ -1030,12 +1033,6 @@ fn footer_content(ui: &mut Ui, state: FooterState<'_>, effects: &mut Vec<Effect>
             .clicked()
         {
             effects.push(Effect::Open(CoreTab::Feature(FeatureId::Diagnostics)));
-        }
-        if ghost_icon_button(ui, icons::FLASK, "Evaluations")
-            .on_hover_text("Evaluations the Evaluator started")
-            .clicked()
-        {
-            effects.push(Effect::Open(CoreTab::Feature(FeatureId::Evaluation)));
         }
         super::features::diagnostics::quota::footer(ui, state.quotas);
         ui.separator();
