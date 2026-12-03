@@ -96,7 +96,7 @@ pub struct ImprovementFeature {
     to_check: BTreeSet<OperationId>,
     update_line: String,
     update_failed: bool,
-    reports: BTreeMap<ProjectId, submission::Tracked>,
+    reports: BTreeMap<submission::CandidateKey, submission::Tracked>,
 }
 
 fn new_operation() -> OperationId {
@@ -219,8 +219,8 @@ impl ImprovementFeature {
     }
 
     fn switch_project(&mut self, project: Option<ProjectId>) {
-        if let Some(old) = &self.project
-            && let Some(report) = self.reports.get_mut(old)
+        if let Some(key) = self.reporting_selection()
+            && let Some(report) = self.reports.get_mut(&key)
         {
             report.invalidate();
         }
@@ -587,6 +587,12 @@ impl Feature for ImprovementFeature {
         }
         let now = SystemTime::now();
         if let Some(id) = self.candidate_list(ui, now) {
+            if self.selected.as_ref() != Some(&id)
+                && let Some(key) = self.reporting_selection()
+                && let Some(report) = self.reports.get_mut(&key)
+            {
+                report.close();
+            }
             self.selected = Some(id);
             self.detail_due = true;
         }

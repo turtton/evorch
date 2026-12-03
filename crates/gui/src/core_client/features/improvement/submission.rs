@@ -3,7 +3,7 @@
 //! except a report or confirm click, and reconnects only request status.
 use workbench_protocol::{
     commands::{Command, CommandResult},
-    ids::{OperationId, ProjectId},
+    ids::{ImprovementCandidateId, OperationId, ProjectId},
     namespaces::improvement::{
         ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
         submission::{
@@ -19,9 +19,11 @@ use super::{
     Pending, Phase, new_operation,
 };
 
+pub(super) type CandidateKey = (ProjectId, ImprovementCandidateId);
+
 #[derive(Debug, Clone)]
 pub(super) struct Request {
-    project: ProjectId,
+    candidate: CandidateKey,
     reference: OperationId,
 }
 
@@ -49,6 +51,10 @@ impl Tracked {
 }
 
 impl ImprovementFeature {
+    pub(super) fn reporting_selection(&self) -> Option<CandidateKey> {
+        Some((self.project.clone()?, self.selected.clone()?))
+    }
+
     pub(super) fn submission_changed(&mut self, reference: &OperationId) {
         for report in self
             .reports
@@ -60,9 +66,10 @@ impl ImprovementFeature {
     }
 
     pub(super) fn submission_reply(&mut self, request: Request, reply: FeatureReply) {
+        let selected = self.reporting_selection().as_ref() == Some(&request.candidate);
         let Some(report) = self
             .reports
-            .get_mut(&request.project)
+            .get_mut(&request.candidate)
             .filter(|r| r.reference == request.reference)
         else {
             return;
@@ -95,8 +102,8 @@ impl ImprovementFeature {
                     if !matches!(state, SubmissionState::AwaitingConfirmation { .. }) {
                         report.close();
                     }
-                    if state == SubmissionState::Stale {
-                        self.detail_due = self.selected.is_some();
+                    if state == SubmissionState::Stale && selected {
+                        self.detail_due = true;
                     }
                     report.state = Some(state);
                 }
@@ -121,8 +128,11 @@ impl ImprovementFeature {
         ctx: &mut FeatureContext<'_>,
         project: &ProjectId,
     ) {
+        let Some(candidate) = self.reporting_selection() else {
+            return;
+        };
         if !ctx.connected() {
-            if let Some(report) = self.reports.get_mut(project) {
+            if let Some(report) = self.reports.get_mut(&candidate) {
                 report.invalidate();
                 ui.label("Reconnect to check the GitHub report.");
             }
@@ -130,10 +140,10 @@ impl ImprovementFeature {
         }
         let selectable = self.detail_read.phase() == &Phase::Ready
             && self.detail.as_ref().is_some_and(|detail| {
-                self.selected.as_ref() == Some(&detail.summary.state.id)
+                candidate.1 == detail.summary.state.id
                     && detail.summary.state.status != ImprovementStatus::Dismissed
             });
-        let busy = self.reports.get(project).is_some_and(Tracked::waiting);
+        let busy = self.reports.get(&candidate).is_some_and(Tracked::waiting);
         if selectable
             && let Some(detail) = &self.detail
             && report_button(ui, detail, !busy)
@@ -146,12 +156,12 @@ impl ImprovementFeature {
             let report = ReportImprovement {
                 operation_id: reference.clone(),
                 project: project.clone(),
-                candidate: detail.summary.state.id.clone(),
+                candidate: candidate.1.clone(),
                 expected_revision: detail.summary.state.revision,
                 expected_settings: settings.settings_digest.clone(),
             };
             self.reports.insert(
-                project.clone(),
+                candidate.clone(),
                 Tracked {
                     reference: reference.clone(),
                     state: None,
@@ -161,7 +171,7 @@ impl ImprovementFeature {
                 },
             );
             let tag = self.tag(Pending::Submission(Request {
-                project: project.clone(),
+                candidate: candidate.clone(),
                 reference,
             }));
             ctx.command(
@@ -169,7 +179,7 @@ impl ImprovementFeature {
                 Command::Improvement(ImprovementCommand::ReportImprovement(report)),
             );
         }
-        let Some(report) = self.reports.get_mut(project) else {
+        let Some(report) = self.reports.get_mut(&candidate) else {
             return;
         };
         let mut confirm = None;
@@ -223,7 +233,7 @@ impl ImprovementFeature {
             report.close();
             report.state = None;
             let tag = self.tag(Pending::Submission(Request {
-                project: project.clone(),
+                candidate,
                 reference: reference.clone(),
             }));
             ctx.command(
@@ -239,7 +249,7 @@ impl ImprovementFeature {
             );
         } else if std::mem::take(&mut report.check) || ui.button("Check report status").clicked() {
             let tag = self.tag(Pending::Submission(Request {
-                project: project.clone(),
+                candidate,
                 reference: reference.clone(),
             }));
             ctx.query(

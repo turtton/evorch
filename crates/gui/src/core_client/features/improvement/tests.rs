@@ -159,14 +159,14 @@ fn an_answer_for_a_project_no_longer_shown_is_dropped_and_only_queries_are_sent(
     assert!(screen.query_by_label_contains("stale").is_none());
 }
 
-fn screen_with_detail()
--> egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen> {
+type TestScreen =
+    egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>;
+
+fn screen_with_detail() -> TestScreen {
     screen_with_reporting(None)
 }
 
-fn screen_with_reporting(
-    issue_reporting: Option<IssueReporting>,
-) -> egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen> {
+fn screen_with_reporting(issue_reporting: Option<IssueReporting>) -> TestScreen {
     let mut screen = screen(Box::<ImprovementFeature>::default(), None);
     let first = asked(&mut screen);
     let list = list_of(&first[0]);
@@ -176,15 +176,25 @@ fn screen_with_reporting(
         list_reply(
             &list.operation_id,
             true,
-            vec![summary("cand-a", ImprovementStatus::New)],
+            vec![
+                summary("cand-a", ImprovementStatus::New),
+                summary("cand-b", ImprovementStatus::New),
+            ],
         ),
     );
-    screen.get_by_label("cand-a").click();
-    let detail = asked(&mut screen);
+    open_candidate(&mut screen, "cand-a", issue_reporting);
+    screen
+}
+
+fn open_candidate(screen: &mut TestScreen, id: &str, issue_reporting: Option<IssueReporting>) {
+    screen.get_by_label(id).click();
+    let detail = asked(screen);
+    assert_eq!(detail.len(), 1);
     let Query::Improvement(ImprovementQuery::GetImprovement(get)) = query_of(&detail[0]) else {
         panic!("a detail was expected");
     };
-    let mut item = summary("cand-a", ImprovementStatus::New);
+    assert_eq!(get.candidate.as_str(), id);
+    let mut item = summary(id, ImprovementStatus::New);
     item.state.revision = Revision(5);
     item.state.actions = vec![
         ActionAvailability {
@@ -199,7 +209,7 @@ fn screen_with_reporting(
         },
     ];
     answer(
-        &mut screen,
+        screen,
         detail[0].tag,
         FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Detail(
             Box::new(ReadOutcome {
@@ -221,7 +231,6 @@ fn screen_with_reporting(
             }),
         )))),
     );
-    screen
 }
 
 #[test]
@@ -576,6 +585,84 @@ fn issue_submission_cancel_and_disconnect_do_not_send_and_confirm_quotes_server_
     assert_eq!(get.draft_ref, draft_ref);
     assert_eq!(get.project, confirm.project);
     assert!(screen.query_by_label("Send this content").is_none());
+}
+
+#[test]
+fn issue_submission_late_reply_only_updates_its_original_candidate_and_draft() {
+    use workbench_protocol::commands::CommandReply;
+    let settings = IssueReporting {
+        mode: ReportingMode::Confirm,
+        repository: "github.com/owner/repo".into(),
+        settings_digest: "a".repeat(64),
+    };
+    let mut screen = screen_with_reporting(Some(settings.clone()));
+    let start = |screen: &mut TestScreen, candidate: &str| {
+        screen.get_by_label("Report to GitHub…").click();
+        let sent = asked(screen);
+        assert_eq!(sent.len(), 1);
+        let Command::Improvement(ImprovementCommand::ReportImprovement(report)) =
+            command_of(&sent[0])
+        else {
+            panic!("expected report")
+        };
+        assert_eq!(report.candidate.as_str(), candidate);
+        (sent[0].tag, report.operation_id.clone())
+    };
+    let preview = |draft_ref, title: &str| {
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::Submission(SubmissionView {
+                draft_ref,
+                state: Some(SubmissionState::AwaitingConfirmation {
+                    preview: IssuePreview {
+                        repository: settings.repository.clone(),
+                        title: title.into(),
+                        body: title.into(),
+                        digest: "b".repeat(64),
+                    },
+                }),
+            }),
+        ))))
+    };
+    let (a_tag, a_ref) = start(&mut screen, "cand-a");
+    screen.get_by_label("Preparing GitHub report…");
+
+    open_candidate(&mut screen, "cand-b", Some(settings.clone()));
+    assert!(screen.query_by_label("Preparing GitHub report…").is_none());
+    let (b_tag, _) = start(&mut screen, "cand-b");
+    answer(&mut screen, a_tag, preview(a_ref.clone(), "A's preview"));
+    screen.get_by_label("Preparing GitHub report…");
+    assert!(screen.query_by_label("Review GitHub report").is_none());
+    assert!(screen.query_by_label("Send this content").is_none());
+
+    answer(&mut screen, b_tag, preview(a_ref, "Wrong draft"));
+    screen.get_by_label("Preparing GitHub report…");
+    assert!(screen.query_by_label("Send this content").is_none());
+
+    open_candidate(&mut screen, "cand-a", Some(settings.clone()));
+    assert!(screen.query_by_label("Send this content").is_none());
+    screen.get_by_label("Review GitHub report").click();
+    screen.run();
+    screen.get_by_label("A's preview");
+    assert!(asked(&mut screen).is_empty());
+
+    screen.state_mut().selection.project = Some(ProjectId::new("q").unwrap());
+    let requests = asked(&mut screen);
+    assert_eq!(requests.len(), 1);
+    let list = list_of(&requests[0]);
+    assert_eq!(list.project.as_str(), "q");
+    answer(
+        &mut screen,
+        requests[0].tag,
+        list_reply(
+            &list.operation_id,
+            true,
+            vec![summary("cand-a", ImprovementStatus::New)],
+        ),
+    );
+    open_candidate(&mut screen, "cand-a", Some(settings));
+    assert!(screen.query_by_label("Review GitHub report").is_none());
+    assert!(screen.query_by_label("Send this content").is_none());
+    assert!(asked(&mut screen).is_empty());
 }
 
 #[test]
