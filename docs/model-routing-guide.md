@@ -40,14 +40,16 @@ those judgments only to save cost or time.
 
 A review of a plan and a final review of an implementation are different jobs.
 A final review of a Worker's work uses the final-review candidates configured
-on the Worker's side, not an automatically chosen different model. evorch uses
-them as configured: if a candidate is the same model as the Worker, it only
-warns and still uses it. Choosing a different model family for the final review
-is therefore a recommendation that you set up yourself, and evorch does not
-guarantee it. Shell and file-access permission reviews use the Reviewer's
-`tool-execution` category. When a second model family is available, configure
-it as the Worker's final-review candidate so that the review does not share the
-Worker's blind spots.
+on the Worker's side, not an automatically chosen different model. evorch
+compares route names only: if a candidate has the same route name as one in the
+Worker's effective chain, it warns and still uses it. A different route name
+can point to the same model without a warning; evorch does not infer model
+families. Choosing a different model family for the final review is therefore
+a recommendation that you set up yourself, and evorch does not guarantee it.
+Shell and file-access permission reviews use the Reviewer's `tool-execution`
+category. When a second model family is available, configure it as the
+Worker's final-review candidate so that the review does not share the Worker's
+blind spots.
 
 ## Choosing in practice
 
