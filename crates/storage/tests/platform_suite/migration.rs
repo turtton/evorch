@@ -14,7 +14,8 @@ use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
 const LATEST_SCHEMA: u32 = 97;
 
-const EXPECTED_TABLES: [&str; 138] = [
+const EXPECTED_TABLES: [&str; 139] = [
+    "reminders",
     "issue_submission_drafts",
     "issue_submissions",
     "history_control",
@@ -155,7 +156,14 @@ const EXPECTED_TABLES: [&str; 138] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 120] = [
+const EXPECTED_INDICES: [&str; 127] = [
+    "reminder_creation",
+    "reminder_due",
+    "reminder_history",
+    "reminder_undelivered",
+    "reminder_agent_registrations",
+    "reminder_receiver",
+    "lane_notifications_reminder",
     "pr_auto_fix_destination",
     "lane_recovery_destination",
     "lane_recovery_saved_root",
