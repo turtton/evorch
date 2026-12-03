@@ -1031,12 +1031,6 @@ fn footer_content(ui: &mut Ui, state: FooterState<'_>, effects: &mut Vec<Effect>
         {
             effects.push(Effect::Open(CoreTab::Feature(FeatureId::Diagnostics)));
         }
-        if ghost_icon_button(ui, icons::FLASK, "Evaluations")
-            .on_hover_text("Evaluations the Evaluator started")
-            .clicked()
-        {
-            effects.push(Effect::Open(CoreTab::Feature(FeatureId::Evaluation)));
-        }
         super::features::diagnostics::quota::footer(ui, state.quotas);
         ui.separator();
         let color = if state.connected {
