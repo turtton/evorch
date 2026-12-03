@@ -61,7 +61,7 @@ fn tool_value(messages: &[Message], id: &str) -> Value {
             }
             None
         })
-        .expect("tool returned to the provider");
+        .unwrap_or_else(|| panic!("tool {id} was not returned to the provider"));
     assert!(!is_error, "{body}");
     serde_json::from_str(body).unwrap()
 }
@@ -363,12 +363,21 @@ async fn an_excluded_active_shell_child_restarts_only_after_parent_send() {
 }
 
 async fn parent_turn(events: &mut event_bus::EventReceiver, parent: RunId) {
+    parent_turn_after(events, parent, 0).await;
+}
+
+async fn parent_turn_after(
+    events: &mut event_bus::EventReceiver,
+    parent: RunId,
+    previous_context_len: u64,
+) {
     let wanted = parent.to_string();
     loop {
         match events.recv().await.unwrap().kind {
-            EventKind::Lifecycle(LifecycleEvent::TurnCompleted { run_id, .. })
-                if run_id == wanted =>
-            {
+            EventKind::Lifecycle(LifecycleEvent::TurnCompleted {
+                run_id,
+                context_len,
+            }) if run_id == wanted && context_len > previous_context_len => {
                 break;
             }
             EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
@@ -458,6 +467,12 @@ async fn same_id_chat_restores_observe_and_attach_a_nonrestorable_final_worker()
             "team_task was saved but is not restorable"
         );
         let intent = db.resume_intent(&worker_id).unwrap();
+        let parent_record = db.run_context(&parent.to_string()).unwrap().unwrap();
+        let old_boundary = serde_json::from_str::<Vec<Message>>(&parent_record.messages_json)
+            .unwrap()
+            .iter()
+            .filter(|message| message.role != providers::Role::System)
+            .count() as u64;
         drop(old);
 
         let next = Arc::new(ScriptedModel::new([
@@ -470,9 +485,13 @@ async fn same_id_chat_restores_observe_and_attach_a_nonrestorable_final_worker()
                     "output_attachments":[{"run_id":worker_id,"output_ref":old_ref}]
                 }),
             )),
-            Ok(text_response("Review recorded", FinishReason::Stop)),
             Ok(text_response("Restored parent turn", FinishReason::Stop)),
         ]));
+        next.add_keyed(
+            "REVIEW_SAVED",
+            [Ok(text_response("Review recorded", FinishReason::Stop))],
+        )
+        .await;
         let fresh = f.runtime(Arc::new(WithReviewModels(next.clone())));
         let mut events = fresh.event_bus().subscribe();
         let authority = RunConfig::default();
@@ -492,7 +511,9 @@ async fn same_id_chat_restores_observe_and_attach_a_nonrestorable_final_worker()
             assert_eq!(restored.unwrap(), parent);
             fresh.send_message(parent, "OBSERVE".into()).unwrap();
         }
-        parent_turn(&mut events, parent).await;
+        // Resume/Wake can re-publish the already-completed saved turn before
+        // accepting OBSERVE. That old event says nothing about this test turn.
+        parent_turn_after(&mut events, parent, old_boundary).await;
         let requests = next.observed().await;
         let reply = tool_value(&requests[1], "saved");
         assert_eq!(reply["status"], "completed", "{route}");
