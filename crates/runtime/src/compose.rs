@@ -1179,6 +1179,10 @@ impl RoutedModel {
                         }),
                 }),
             };
+            crate::tool_input_secret::check_messages(
+                request.messages.iter().enumerate(),
+                crate::tool_input_secret::Boundary::Request,
+            )?;
             let scope = provider
                 .client
                 .resolve_responses_scope(&provider.auth, &request)
@@ -1734,6 +1738,10 @@ impl AgentModel for RoutedModel {
                 cache_observation: None,
             }),
         };
+        crate::tool_input_secret::check_messages(
+            instructions.iter().chain(&request.messages).enumerate(),
+            crate::tool_input_secret::Boundary::Compaction,
+        )?;
         let scope = provider
             .client
             .resolve_responses_scope(&provider.auth, &request)

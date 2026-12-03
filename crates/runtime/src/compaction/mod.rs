@@ -26,8 +26,10 @@ use event_bus::event::diagnostic_codes;
 use event_bus::{CompactionEvent, CompactionReason, DiagnosticEvent, DiagnosticSeverity, Event};
 use providers::{ContentBlock, Message, Role};
 
+use crate::RuntimeError;
 use crate::agent_loop::LoopState;
 use crate::context::CompactionCheckpoint;
+use crate::tool_input_secret::{Boundary, check_messages};
 
 use self::cut::select_cut;
 use self::estimator::estimate_tokens;
@@ -48,7 +50,7 @@ pub(crate) struct CompactionOutcome {
     pub(crate) still_above_threshold: bool,
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, PartialEq)]
 pub(crate) enum CompactionError {
     #[error("compaction has no safe message range to replace")]
     NothingToCompact,
@@ -70,6 +72,17 @@ pub(crate) enum CompactionError {
     PrepareFailed(String),
     #[error("idle compaction was cancelled before it committed")]
     Interrupted,
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+}
+
+impl CompactionError {
+    pub(crate) fn is_tool_input_secret(&self) -> bool {
+        matches!(
+            self,
+            Self::Runtime(RuntimeError::ToolInputSecretDetected { .. })
+        )
+    }
 }
 
 /// Speed and Daybreak of the next request's member. The identity string of
@@ -134,7 +147,13 @@ pub(crate) async fn compact_now(
     state: &mut LoopState,
     reason: CompactionReason,
 ) -> Result<CompactionOutcome, CompactionError> {
-    compact_now_with(state, reason, None).await
+    let result = compact_now_with(state, reason, None).await;
+    if let Err(error) = &result
+        && error.is_tool_input_secret()
+    {
+        state.finish_error(error.to_string());
+    }
+    result
 }
 
 /// The idle compaction of a conversation waiting for input: the frozen request to
@@ -191,6 +210,7 @@ async fn compact_now_with(
         Ok(result) => result,
         Err(error) => {
             if state.interrupted().is_some()
+                || error.is_tool_input_secret()
                 || matches!(
                     error,
                     CompactionError::PrepareFailed(_) | CompactionError::Interrupted
@@ -335,6 +355,15 @@ pub(crate) async fn compact_candidate(
         // the new summarizer input, rather than silently dropping that evidence.
         plan.start = plan.start.min(summary_index);
     }
+    // Check the typed cut before native compaction or any summary can consume it.
+    if !idle_compaction {
+        check_messages(
+            indexed[plan.start..plan.end]
+                .iter()
+                .map(|(i, message)| (*i, message)),
+            Boundary::Compaction,
+        )?;
+    }
     // The official compaction request carries the same system messages as an ordinary
     // generation request (all of the window's System messages, in order); the compacted
     // history is the rest of the slice.
@@ -368,6 +397,10 @@ pub(crate) async fn compact_candidate(
     }
     // cut の protected floor が先頭 User(goal) を保護するため、goal は raw 履歴全体から取得する。
     let goal = first_user_text(&context.messages);
+    let text_view = (!idle_compaction).then(|| context.text_compaction_view());
+    if let Some(Ok(view)) = &text_view {
+        check_compaction_range(&view.indexed, plan.start..plan.end)?;
+    }
 
     // 予算は要約「試行」で消費する (要約失敗のまま同一応答内で compact を
     // 連呼される増幅を stop するため、成功時のみの counting では不十分)。
@@ -429,6 +462,7 @@ pub(crate) async fn compact_candidate(
     };
     let official = match official {
         Ok(result) => result,
+        Err(error @ RuntimeError::ToolInputSecretDetected { .. }) => return Err(error.into()),
         Err(error) => {
             state.compaction.record_failure(&settings);
             tracing::warn!("公式 compaction に失敗したため Summarizer へフォールバックします");
@@ -499,7 +533,7 @@ pub(crate) async fn compact_candidate(
             }
         }
     } else {
-        match context.text_compaction_view() {
+        match text_view.expect("non-idle compaction has a text projection") {
             Ok(view) => {
                 let protected = view
                     .protected
@@ -547,6 +581,12 @@ pub(crate) async fn compact_candidate(
         Ok(summary) => enforce_max_bytes(&summary, settings.max_summary_bytes),
         Err(error) => {
             state.compaction.record_failure(&settings);
+            if let summary::SummarizeError::Model(
+                error @ RuntimeError::ToolInputSecretDetected { .. },
+            ) = error
+            {
+                return Err(error.into());
+            }
             if matches!(error, summary::SummarizeError::ProtectedContent { .. }) {
                 return Err(CompactionError::PrepareFailed(error.to_string()));
             }
@@ -685,6 +725,9 @@ async fn summarize_range(
     .await;
     match result {
         Ok(summary) => (Ok(summary), usage),
+        Err(
+            error @ summary::SummarizeError::Model(RuntimeError::ToolInputSecretDetected { .. }),
+        ) => (Err(error), usage),
         Err(error) => {
             operation.path(event_bus::CompactionMode::Structural);
             failure_diagnostic(
@@ -893,7 +936,7 @@ async fn prepare_candidate(
             .await
         {
             tracing::warn!(%error, selected, "compaction before the model switch could not proceed");
-            if matches!(error, CompactionError::PrepareFailed(_)) {
+            if error.is_tool_input_secret() || matches!(error, CompactionError::PrepareFailed(_)) {
                 return Err(error);
             }
         }
@@ -946,6 +989,19 @@ async fn prepare_candidate(
         state.compaction = previous_compaction;
     }
     result
+}
+
+fn check_compaction_range(
+    indexed: &[(usize, Message)],
+    range: std::ops::Range<usize>,
+) -> Result<(), RuntimeError> {
+    check_messages(
+        indexed
+            .iter()
+            .filter(|(index, _)| range.contains(index))
+            .map(|(index, message)| (*index, message)),
+        Boundary::Compaction,
+    )
 }
 
 /// Reuses the text re-summary boundary for both opaque checkpoints and editing
@@ -1003,6 +1059,7 @@ async fn resummarize_history(
     let view = context
         .text_compaction_view()
         .map_err(|reason| CompactionError::PrepareFailed(reason.into()))?;
+    check_compaction_range(&view.indexed, start..end)?;
     let protected = view
         .protected
         .as_ref()
@@ -1036,6 +1093,12 @@ async fn resummarize_history(
         .store(false, Ordering::SeqCst);
     if let Some(usage) = usage {
         state.budget.usage(usage);
+    }
+    if let Err(summary::SummarizeError::Model(
+        error @ RuntimeError::ToolInputSecretDetected { .. },
+    )) = result
+    {
+        return Err(error.into());
     }
     let result = result.map_err(|error| CompactionError::PrepareFailed(error.to_string()))?;
     let summary = enforce_max_bytes(&result, settings.max_summary_bytes);

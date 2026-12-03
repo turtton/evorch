@@ -1480,3 +1480,79 @@ async fn b3_protected_summary_limit_failure_rolls_back_scope_checkpoint_and_usag
         runtime.cancel(run).unwrap();
     }
 }
+
+#[derive(Default)]
+struct ToolInputSecretCompactionSpy {
+    native: std::sync::atomic::AtomicUsize,
+    summary: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AgentModel for ToolInputSecretCompactionSpy {
+    fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+        "local/mock".into()
+    }
+    async fn complete(
+        &self,
+        _: &AgentInvocationContext,
+        _: Role,
+        _: &[Message],
+        _: &[ToolSpec],
+    ) -> Result<providers::ChatResponse, crate::RuntimeError> {
+        self.summary
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(crate::RuntimeError::Model {
+            reason: "compaction model spy".into(),
+        })
+    }
+
+    async fn compact_context(
+        &self,
+        _: &AgentInvocationContext,
+        _: Role,
+        _: &[Message],
+        _: &[Message],
+        _: &[ToolSpec],
+    ) -> Result<Option<providers::CompactionResult>, crate::RuntimeError> {
+        self.native
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn tool_input_secret_compaction_stops_before_native_or_summary_without_replacing_history() {
+    let (_dir, _storage, _runtime, mut state) = stored_fixture().await;
+    let model = Arc::new(ToolInputSecretCompactionSpy::default());
+    state.shared.model = model.clone();
+    state.shared.compaction.summarizer = crate::compaction::policy::SummarizerKindSel::Model;
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "legacy-call".into(),
+            name: "read".into(),
+            input: json!({"path": crate::tool_input_secret::test_pem()}),
+        }],
+    });
+    state
+        .context
+        .push_tool_result("legacy-call", tools::ToolResult::success("legacy result"));
+    state
+        .context
+        .push_user("new user turn beyond the legacy tool batch");
+    let unchanged = state.context.clone();
+    let error = crate::compaction::compact_now(&mut state, CompactionReason::Manual).await;
+    assert!(error.is_err_and(|error| error.is_tool_input_secret()));
+    assert_eq!(model.native.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(model.summary.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(
+        state.context == unchanged,
+        "compaction must not rewrite history"
+    );
+    assert_eq!(state.run_state.phase(), AgentRunPhase::Error);
+    assert!(
+        matches!(&state.pending_terminal, Some((_, LifecycleEvent::AgentRunStateChanged { reason: Some(reason), .. }))
+        if reason.contains("Compaction messages[") && reason.contains(r#"input["path"]"#)
+            && reason.contains("reference an existing fixture") && !reason.contains("dummy-test-body"))
+    );
+}

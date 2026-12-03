@@ -121,6 +121,13 @@ pub enum RuntimeError {
         selected: String,
     },
 
+    /// A tool input was rejected before dispatch, transmission or summarization.
+    #[error("{reason}")]
+    ToolInputSecretDetected {
+        /// Safe diagnostics only; never the argument or matched bytes.
+        reason: String,
+    },
+
     /// モデル呼び出し (境界の実装側) の失敗。
     #[error("モデル呼び出しに失敗しました: {reason}")]
     Model {

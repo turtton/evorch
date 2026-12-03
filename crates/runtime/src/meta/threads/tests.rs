@@ -1185,9 +1185,11 @@ fn a_thread_less_cli_caller_sees_only_its_project() {
 }
 
 #[tokio::test]
-async fn thread_argument_errors_are_redacted_and_bounded_through_the_agent_loop() {
+async fn tool_input_secret_thread_argument_errors_stay_bounded_through_the_agent_loop() {
     let secret = format!("ghp_{}", "B".repeat(40));
-    let huge = format!("{secret} {}", "界".repeat(10_000));
+    // The dispatch guard rejects credential-shaped arguments before the handlers.
+    // Drive the same invalid inputs through the loop using oversized non-secret bytes.
+    let huge = "界".repeat(10_000);
     let inputs = [
         ("thread_read", json!({"thread": "own", huge.clone(): 1})),
         ("thread_read", json!({"thread": "own", "view": huge})),
@@ -1246,9 +1248,7 @@ async fn thread_argument_errors_are_redacted_and_bounded_through_the_agent_loop(
     }
     assert_eq!(count, inputs.len());
     let mut completed = 0;
-    while let Ok(Ok(event)) =
-        tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await
-    {
+    for event in events.drain_pending_snapshot() {
         if let event_bus::EventKind::Tool(event_bus::ToolEvent::ToolCompleted {
             output: Some(output),
             ..
@@ -1260,12 +1260,21 @@ async fn thread_argument_errors_are_redacted_and_bounded_through_the_agent_loop(
         }
     }
     assert_eq!(completed, inputs.len());
-    // The handler's serde path is bounded too, even if no preflight ran.
-    let parse_error = super::parse::<read::ReadArgs>(json!({"thread": "own", "view": huge}))
-        .err()
-        .unwrap();
-    assert!(super::error(parse_error).result.content.len() <= MAX_OUTPUT_BYTES);
-    let other = tools::ToolResult::error(huge.clone());
+    // Independently exercise the handler's redaction-before-clipping contract,
+    // which a rejected model response can no longer reach.
+    let unsafe_view = format!("{secret} {huge}");
+    let parse_error =
+        super::parse::<read::ReadArgs>(json!({"thread": "own", "view": &unsafe_view}))
+            .err()
+            .unwrap();
+    assert!(
+        parse_error.contains(&secret),
+        "synthetic parser error exercises redaction"
+    );
+    let bounded = super::error(parse_error).result.content;
+    assert!(bounded.len() <= MAX_OUTPUT_BYTES);
+    assert!(!bounded.contains(&secret));
+    let other = tools::ToolResult::error(unsafe_view);
     assert_eq!(super::bound_result("read", other.clone()), other);
 }
 

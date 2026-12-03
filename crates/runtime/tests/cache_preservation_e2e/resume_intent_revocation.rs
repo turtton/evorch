@@ -56,6 +56,54 @@ impl Tool for Effect {
     }
 }
 
+// Hold the second inference response after the clean first tool round. Replace
+// the exact input on disk with a legacy canonical call, without ever sending its
+// argument. The next live write must recheck the same-incarnation old row.
+struct LegacyRowGate(mock_openai::ResponseGate);
+
+impl Drop for LegacyRowGate {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl LegacyRowGate {
+    async fn seed(
+        self,
+        arrived: std::sync::mpsc::Receiver<()>,
+        config: &storage::StorageConfig,
+        run: RunId,
+        sample: &str,
+    ) {
+        tokio::task::spawn_blocking(move || arrived.recv().expect("second request sent"))
+            .await
+            .expect("gate observer joins");
+        let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        let block = json!({"role":"assistant", "content":[{
+            "type":"tool_use", "id":"legacy-call", "name":"read", "input":{"fixture":sample}
+        }]});
+        let updated = conn
+            .execute(
+                "UPDATE resume_intents SET payload=json_insert(payload,
+                 '$.provider_input.request.messages[#]', json(?1))
+             WHERE run_id=?2 AND json_type(payload, '$.provider_input.request.messages')='array'",
+                rusqlite::params![block.to_string(), run.to_string()],
+            )
+            .expect("legacy row seeded");
+        assert_eq!(
+            updated, 1,
+            "first request persisted before the second response"
+        );
+        let db = storage::Database::open(config).unwrap();
+        let row = db.resume_intent(&run.to_string()).unwrap().unwrap();
+        assert!(
+            !storage::resume_intent::validate_replay(&row).unwrap(),
+            "legacy row is rejected by current storage guard"
+        );
+        // Drop releases the gate only after the row has been validated.
+    }
+}
+
 #[test]
 fn rejects_exact_replay_without_interrupting_the_live_prefix() {
     let sample = ["fixture", "observed", "in", "provider", "history"].join("-");
@@ -81,6 +129,7 @@ fn rejects_exact_replay_without_interrupting_the_live_prefix() {
 }
 
 async fn live(sample: String) {
+    let (gate, arrived) = mock_openai::ResponseGate::new();
     let effect = Arc::new(Effect::default());
     let mut harness = harness_with_tools(
         vec![
@@ -90,15 +139,17 @@ async fn live(sample: String) {
                 0,
                 "first-call",
                 "read",
-                [json!({"index": 2, "fixture": sample}).to_string()],
+                [json!({"index": 2}).to_string()],
             ),
-            ScriptedResponse::tool_call("second", MODEL, 0, "second-call", "grep", ["{}"]),
+            ScriptedResponse::tool_call("second", MODEL, 0, "second-call", "grep", ["{}"])
+                .with_gate(gate.clone()),
             text_response("done"),
         ],
         1_000_000,
         Arc::new(BulkRead),
         vec![effect.clone()],
     );
+    let legacy = LegacyRowGate(gate);
     let config = storage::StorageConfig {
         db_path: harness._directory.path().join("resume-intent.db"),
         ..Default::default()
@@ -116,6 +167,7 @@ async fn live(sample: String) {
             RunConfig::default(),
         )
         .expect("run starts");
+    legacy.seed(arrived, &config, run, &sample).await;
     let mut events = Vec::new();
     loop {
         let event = harness.receiver.recv().await.expect("lifecycle event");
@@ -213,8 +265,10 @@ async fn live(sample: String) {
     let requests = chat_requests(&harness);
     assert!(requests.len() == 3, "expected three generation requests");
     assert!(
-        requests[1]["messages"].to_string().contains(&sample),
-        "exact sample reached wire"
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains(&sample)),
+        "only the test database receives the legacy sample"
     );
     assert!(
         assert_append_only(CacheProtocol::OpenAi, &requests[1], &requests[2]).is_ok(),
@@ -256,6 +310,7 @@ fn failed_activity_ack_cannot_dispatch_after_replay_revocation() {
         .build()
         .expect("test runtime starts")
         .block_on(async {
+            let (gate, arrived) = mock_openai::ResponseGate::new();
             let effect = Arc::new(Effect::default());
             let mut h = harness_with_tools(
                 vec![
@@ -265,14 +320,16 @@ fn failed_activity_ack_cannot_dispatch_after_replay_revocation() {
                         0,
                         "observe-call",
                         "read",
-                        [json!({"index":2, "fixture":sample}).to_string()],
+                        [json!({"index":2}).to_string()],
                     ),
-                    ScriptedResponse::tool_call("effect", MODEL, 0, "effect-call", "grep", ["{}"]),
+                    ScriptedResponse::tool_call("effect", MODEL, 0, "effect-call", "grep", ["{}"])
+                        .with_gate(gate.clone()),
                 ],
                 1_000_000,
                 Arc::new(BulkRead),
                 vec![effect.clone()],
             );
+            let legacy = LegacyRowGate(gate);
             let config = storage::StorageConfig {
                 db_path: h._directory.path().join("activity-failure.db"),
                 ..Default::default()
@@ -299,6 +356,7 @@ fn failed_activity_ack_cannot_dispatch_after_replay_revocation() {
                     RunConfig::default(),
                 )
                 .expect("run starts");
+            legacy.seed(arrived, &config, run, &sample).await;
             through_phase(&mut h.receiver, run, AgentRunPhase::Error).await;
             h.runtime.wait(run).await.expect("failed run finalizes");
             assert!(
@@ -333,6 +391,7 @@ fn planned_restart_finishes_only_the_revoked_run_and_cancel_keeps_healthy_cache(
 async fn restart(sample: String) {
     use runtime::quiesce::{RecoveryRecipe, ResumePolicy};
     use std::collections::BTreeMap;
+    let (gate, arrived) = mock_openai::ResponseGate::new();
     let effect = Arc::new(Effect::default());
     let mut h = harness_with_tools(
         vec![
@@ -342,9 +401,10 @@ async fn restart(sample: String) {
                 0,
                 "first-call",
                 "read",
-                [json!({"index": 2, "fixture": sample}).to_string()],
+                [json!({"index": 2}).to_string()],
             ),
-            ScriptedResponse::tool_call("second", MODEL, 0, "second-call", "grep", ["{}"]),
+            ScriptedResponse::tool_call("second", MODEL, 0, "second-call", "grep", ["{}"])
+                .with_gate(gate.clone()),
             text_response("affected waiting"),
             read_response(3),
             text_response("healthy waiting"),
@@ -354,6 +414,7 @@ async fn restart(sample: String) {
         Arc::new(BulkRead),
         vec![effect.clone()],
     );
+    let legacy = LegacyRowGate(gate);
     let config = storage::StorageConfig {
         db_path: h._directory.path().join("restart-revocation.db"),
         ..Default::default()
@@ -376,6 +437,7 @@ async fn restart(sample: String) {
             authority.clone(),
         )
         .expect("affected starts");
+    legacy.seed(arrived, &config, affected, &sample).await;
     let mut events = through_phase(&mut h.receiver, affected, AgentRunPhase::Waiting).await;
     let healthy = h
         .runtime

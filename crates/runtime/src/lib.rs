@@ -100,6 +100,7 @@ pub mod thread_retention;
 mod thread_start;
 pub mod thread_title;
 pub mod tool_descriptions;
+mod tool_input_secret;
 pub mod topology;
 pub use topology::CoordinationTopology;
 pub mod benchmark;

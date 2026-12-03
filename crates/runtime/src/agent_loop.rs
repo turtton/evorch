@@ -1558,6 +1558,12 @@ impl LoopState {
                 }
                 self.compaction.last_handled_gen = requested_gen;
                 let result = compaction::compact_now(self, CompactionReason::Manual).await;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is_tool_input_secret())
+                {
+                    return;
+                }
                 boundary_compactions.observe(&result);
                 if let Err(error) = result {
                     tracing::warn!(%error, "manual compaction failed");
@@ -1578,6 +1584,12 @@ impl LoopState {
                 ) == TriggerDecision::Trigger
                 {
                     let result = compaction::compact_now(self, CompactionReason::Automatic).await;
+                    if result
+                        .as_ref()
+                        .is_err_and(|error| error.is_tool_input_secret())
+                    {
+                        return;
+                    }
                     boundary_compactions.observe(&result);
                     match result {
                         Ok(outcome) if outcome.still_above_threshold => tracing::warn!(
@@ -1625,6 +1637,12 @@ impl LoopState {
                     return;
                 }
                 let result = compaction::compact_now(self, CompactionReason::Automatic).await;
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is_tool_input_secret())
+                {
+                    return;
+                }
                 boundary_compactions.observe(&result);
                 match result {
                     Ok(_) => {
@@ -1895,6 +1913,10 @@ impl LoopState {
             match self.publish_budget() {
                 crate::budget_tracker::BudgetDecision::Continue => {}
                 crate::budget_tracker::BudgetDecision::Exhausted(_) => return,
+            }
+            if let Err(error) = crate::tool_input_secret::check_response(&response.message) {
+                self.finish_error(error.to_string());
+                return;
             }
             let finish_reason = response.finish_reason;
             let tool_uses: Vec<(String, String, serde_json::Value)> = response
