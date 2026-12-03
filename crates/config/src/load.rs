@@ -289,15 +289,7 @@ impl Config {
                 ConfigError::Migration(format!("invalid trusted pull requests config: {err}"))
             })?;
 
-        let issue_submission: crate::IssueSubmissionConfig = trusted["issue_submission"]
-            .clone()
-            .try_into()
-            .map_err(|_| {
-                crate::save::invalid_field(
-                    "issue_submission",
-                    "invalid mode or GitHub.com owner/repo",
-                )
-            })?;
+        let issue_submission = normalize_issue_submission(&trusted["issue_submission"])?;
 
         let trusted_cpu_limit = sandbox_table(&mut merged.value)?.get("cpu_limit").cloned();
         if let Some(value) = &trusted_cpu_limit
@@ -348,9 +340,7 @@ impl Config {
             }
         }
         // Do not accept modes or destinations from untrusted layers.
-        merged["issue_submission"] = toml::Value::try_from(issue_submission).map_err(|_| {
-            crate::save::invalid_field("issue_submission", "cannot normalize settings")
-        })?;
+        merged["issue_submission"] = issue_submission;
         crate::strict::validate_strict(&merged)?;
         merged["comment_checker"] = toml::Value::try_from(checker)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
@@ -379,6 +369,14 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+fn normalize_issue_submission(section: &toml::Value) -> Result<toml::Value, ConfigError> {
+    let settings: crate::IssueSubmissionConfig = section.clone().try_into().map_err(|_| {
+        crate::save::invalid_field("issue_submission", "invalid mode or GitHub.com owner/repo")
+    })?;
+    toml::Value::try_from(settings)
+        .map_err(|_| crate::save::invalid_field("issue_submission", "cannot normalize settings"))
 }
 
 /// 組み込み既定値レイヤー (最も優先度が低い) を構築する。
