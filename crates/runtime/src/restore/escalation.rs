@@ -53,6 +53,7 @@ pub(crate) fn persist_escalation_seed(
         admission_reservation_id: None,
         thread_id: Some(event_bus::escalation_thread_id(&run_id.to_string())),
         setup_binding: None,
+        discord_intake: None,
         turn: None,
         boundary_pending: true,
         continuity: continuity.clone(),

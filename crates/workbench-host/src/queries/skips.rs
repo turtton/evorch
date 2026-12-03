@@ -15,6 +15,7 @@ use workbench_protocol::ids::ThreadId;
 pub(crate) enum SkipKind {
     Thread,
     PlanProgress,
+    Reminder,
     Lane,
     ThreadRuns,
     RunContext,
@@ -31,6 +32,7 @@ impl SkipKind {
         match self {
             Self::Thread => "thread",
             Self::PlanProgress => "plan_progress",
+            Self::Reminder => "reminder",
             Self::Lane => "lane",
             Self::ThreadRuns => "thread_runs",
             Self::RunContext => "run_context",

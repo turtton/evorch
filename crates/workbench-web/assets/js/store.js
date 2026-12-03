@@ -203,6 +203,10 @@ export function createStore() {
         case "message_committed":
           change = { type: "message", message: p.message };
           break;
+        case "reminder_changed":
+          // The event carries no text: the view re-reads its history to show the card.
+          change = { type: "reminder", thread: p.thread };
+          break;
         default:
           return null;
       }

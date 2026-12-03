@@ -367,7 +367,9 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "branch_thread"
             | "create_goal"
             | "compact_chat"
-            | "deliver_follow_ups_next_turn",
+            | "deliver_follow_ups_next_turn"
+            | "schedule_reminder"
+            | "cancel_reminder",
         ) => Some(false),
         (
             "evaluation",

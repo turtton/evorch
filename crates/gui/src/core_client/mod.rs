@@ -8,8 +8,10 @@ pub mod cache;
 pub mod card_snapshots;
 mod clean_stop;
 mod composing;
+mod conversation_links;
 mod disconnect_log;
 mod find;
+mod reminders;
 mod reread;
 pub mod restart;
 use crate::attachments::AttachmentFile;
@@ -1558,6 +1560,17 @@ impl CoreClientScreen {
                 effect,
             );
         }
+        let mut opener = conversation_links::Opener {
+            tx: &self.actions,
+            shared: &mut shared,
+            project: &mut self.project,
+            selected: &mut self.selected,
+            dock: &mut self.dock,
+        };
+        for target in crate::panes::markdown_render::take_conversation_links(ui.ctx()) {
+            opener.open(target);
+        }
+        opener.settle_lane();
         let shared_state: &mut Shared = &mut shared;
         shared_state.branching.settle(&shared_state.cache);
         if let Some(created) = shared.branching.take_created() {
@@ -1812,6 +1825,11 @@ fn apply_effect(
                 }
             }
             shell::Effect::Queue(intent) => conversation::start_queue(shared, intent),
+            shell::Effect::Reminder(intent) => {
+                if let Some(workspace) = shared.features.workspace_mut() {
+                    workspace.reminders.enqueue(intent);
+                }
+            }
             shell::Effect::Branch(request) => branches::start(actions, shared, request),
             // Taken out of the frame's effects where the selection is made.
             shell::Effect::Navigate(_) => {}

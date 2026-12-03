@@ -106,6 +106,8 @@ pub(super) enum SaveError {
     /// The restart targets would change without a live verified local connection.
     RestartTargets,
     IssueSubmission,
+    /// The Discord bindings would change without a verified local human.
+    DiscordBinding,
     /// The file could not be read or written.
     Io(String),
     /// The file has no such provider.
@@ -300,6 +302,7 @@ impl ConfigStore {
         // one would be saved and then not start.
         self.strict_check(text)?;
         self.guard_issue_submission(&current_text, text, &effective, verified)?;
+        self.guard_discord(&current_text, text, &effective, verified)?;
         self.write(text, expected, restart)?;
         Ok(revision_of(text.as_bytes()))
     }
@@ -453,6 +456,7 @@ impl ConfigStore {
                     })?;
                 self.strict_check(text).map_err(|_| changed())?;
                 self.guard_issue_submission(&current, text, save.config(), None)?;
+                self.guard_discord(&current, text, save.config(), None)?;
                 self.write(text, expected, None)?;
                 Ok(revision_of(text.as_bytes()))
             },
@@ -501,6 +505,7 @@ impl ConfigStore {
         self.strict_check(&text)?;
         if text != current_text {
             self.guard_issue_submission(&current_text, &text, &effective, verified)?;
+            self.guard_discord(&current_text, &text, &effective, verified)?;
             self.write(&text, expected, restart)?;
         }
         Ok(revision_of(text.as_bytes()))
@@ -835,6 +840,38 @@ impl ConfigStore {
             Config::load_unresolved(&self.options()).unwrap_or_else(|_| (*self.startup).clone());
         if baseline.issue_submission != effective.issue_submission {
             return Err(SaveError::IssueSubmission);
+        }
+        Ok(())
+    }
+
+    /// Only a verified local human may edit the Discord bindings: they name where
+    /// messages are read from and replied to, and whether replies need confirmation.
+    /// Judged on the file's own text and on the effective configuration, like issue
+    /// submission settings.
+    fn guard_discord(
+        &self,
+        current_text: &str,
+        candidate_text: &str,
+        effective: &Config,
+        verified: Option<&crate::issue_submission::VerifiedLocal>,
+    ) -> Result<(), SaveError> {
+        if verified.is_some_and(crate::issue_submission::VerifiedLocal::is_live)
+            || current_text == candidate_text
+        {
+            return Ok(());
+        }
+        let section = |text: &str| {
+            let mut parsed: toml::Table =
+                toml::from_str(text).map_err(|_| SaveError::DiscordBinding)?;
+            Ok::<_, SaveError>(parsed.remove("discord"))
+        };
+        if section(current_text)? != section(candidate_text)? {
+            return Err(SaveError::DiscordBinding);
+        }
+        let baseline =
+            Config::load_unresolved(&self.options()).unwrap_or_else(|_| (*self.startup).clone());
+        if baseline.discord != effective.discord {
+            return Err(SaveError::DiscordBinding);
         }
         Ok(())
     }
@@ -1350,6 +1387,78 @@ mod tests {
                 Err(SaveError::IssueSubmission)
             ));
             assert_eq!(store.read().unwrap(), AFTER.as_bytes());
+        }
+    }
+
+    #[test]
+    fn discord_bindings_raw_and_typed_saves_require_live_local_authority() {
+        use workbench_authority::{IngressContext, test_support};
+        use workbench_protocol::{
+            envelope::{Provenance, Surface},
+            ids::{ClientId, RunId},
+        };
+
+        let binding = |auto_reply: bool| {
+            format!(
+                "version = 3\n[discord.bindings.main]\nenabled = true\nproject_root = \"/work/project\"\n\
+                 guild_id = \"100\"\nchannel_id = \"200\"\nbot_user_id = \"300\"\n\
+                 intake_thread = \"thread-intake\"\ncontent_disclosure_confirmed = true\n\
+                 auto_reply = {auto_reply}\n\
+                 credential = {{ type = \"keyring\", service = \"evorch\", account = \"discord\" }}\n"
+            )
+        };
+        let (before, after, removed) = (binding(false), binding(true), "version = 3\n");
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            std::fs::write(store.path(), &before).unwrap();
+            let dropins = dir.path().join("config.d");
+            std::fs::create_dir(&dropins).unwrap();
+            std::fs::write(dropins.join("after.toml"), &before).unwrap();
+
+            let person = || Provenance::human(Surface::Desktop, ClientId::new("operator").unwrap());
+            let (authority, lease) = test_support::local();
+            let save = |next: &str, proof: Option<&crate::issue_submission::VerifiedLocal>| {
+                let revision = store.revision().unwrap();
+                if typed {
+                    store.save_edited(&revision, proof, |_, _| Ok(next.to_owned()), |_| Ok(()))
+                } else {
+                    store.save_document(&revision, next, proof)
+                }
+            };
+            for forged in [
+                IngressContext::unverified(person()),
+                IngressContext::system(person()),
+                IngressContext::new(
+                    Provenance::agent(RunId::new("agent").unwrap()),
+                    authority.clone(),
+                ),
+            ] {
+                let proof = crate::issue_submission::verified_local(&forged);
+                for next in [after.as_str(), removed] {
+                    assert!(matches!(
+                        save(next, proof.as_ref()),
+                        Err(SaveError::DiscordBinding)
+                    ));
+                }
+                assert_eq!(store.read().unwrap(), before.as_bytes());
+            }
+            let unrelated = format!("{before}\n[core]\nidle_grace_secs = 5\n");
+            assert!(save(&unrelated, None).is_ok());
+            let proof =
+                crate::issue_submission::verified_local(&IngressContext::new(person(), authority))
+                    .unwrap();
+            assert!(save(&after, Some(&proof)).is_ok());
+            lease.revoke();
+            assert!(matches!(
+                save(removed, Some(&proof)),
+                Err(SaveError::DiscordBinding)
+            ));
+            assert!(
+                String::from_utf8(store.read().unwrap())
+                    .unwrap()
+                    .contains("auto_reply = true")
+            );
         }
     }
 

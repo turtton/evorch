@@ -240,10 +240,12 @@ struct Requests {
     register: Option<(String, String)>,
     lanes: Vec<super::lanes::LaneIntent>,
     pull_requests: Vec<super::pull_requests::PullRequestIntent>,
+    reminder_hover: Option<(ProjectId, ThreadId)>,
 }
 
 #[derive(Default)]
 pub struct WorkspaceFeature {
+    pub(in crate::core_client) reminders: crate::core_client::reminders::Model,
     model: SidebarModel,
     model_catalogs: BTreeMap<String, workbench_protocol::namespaces::settings::ProjectModelChoices>,
     model_catalog_generation: u64,
@@ -1102,6 +1104,7 @@ impl Feature for WorkspaceFeature {
     }
 
     fn reset(&mut self) {
+        self.reminders.reset();
         self.model = SidebarModel::default();
         self.detail_generation += 1;
         self.detail_reset_tag = self.next_tag;
@@ -1139,6 +1142,20 @@ impl Feature for WorkspaceFeature {
     }
 
     fn event(&mut self, event: &UiEvent) {
+        match event {
+            UiEvent::Workspace(WorkspaceEvent::ThreadChanged { thread }) => {
+                self.reminders.changed(Some(&thread.id))
+            }
+            UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. }) => {
+                self.reminders.changed(None)
+            }
+            UiEvent::Conversation(
+                workbench_protocol::conversation::ConversationEvent::ReminderChanged {
+                    thread, ..
+                },
+            ) => self.reminders.reminder_changed(thread),
+            _ => {}
+        }
         if matches!(
             event,
             UiEvent::Workspace(WorkspaceEvent::WorkspaceChanged { .. })
@@ -1153,7 +1170,11 @@ impl Feature for WorkspaceFeature {
     }
 
     fn reply(&mut self, tag: u64, reply: FeatureReply) {
-        self.on_reply(tag, reply);
+        if self.reminders.owns(tag) {
+            self.reminders.reply(tag, reply);
+        } else {
+            self.on_reply(tag, reply);
+        }
     }
 
     fn as_workspace(&self) -> Option<&WorkspaceFeature> {
@@ -1172,6 +1193,11 @@ impl Feature for WorkspaceFeature {
 
     fn maintain(&mut self, ctx: &mut FeatureContext<'_>, _visibility: Visibility) {
         self.observe_threads(ctx.cache(), ctx.selection());
+        self.reminders.maintain(ctx, &mut self.next_tag);
+    }
+
+    fn disconnected(&mut self) {
+        self.reminders.reset();
     }
 
     fn render(&mut self, _ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
@@ -1218,7 +1244,11 @@ impl Feature for WorkspaceFeature {
             register,
             lanes,
             pull_requests,
+            reminder_hover,
         } = requests;
+        if let Some(target) = reminder_hover {
+            self.reminders.hover(target);
+        }
         if let Some((name, path)) = register {
             self.register_project(&name, &path);
         }
@@ -2188,6 +2218,7 @@ mod tests {
             lane: false,
             lane_delivery_scan_stalled: false,
             plan_progress: None,
+            reminders: None,
             revision: Revision(1),
             updated_at: workbench_protocol::wire::UnixMillis(1),
         }
@@ -2255,7 +2286,25 @@ mod tests {
             minimized: false,
         };
         feature.maintain(&mut ctx, hidden);
-        assert!(frame.actions.is_empty(), "noting unread sends nothing");
+        // The composer's reminder summary of the shown thread is the one read a pass may ask
+        // for; noting a thread unread sends nothing of its own.
+        let reads: Vec<_> = frame
+            .actions
+            .iter()
+            .map(|action| match &action.request {
+                super::super::FeatureRequest::Query(
+                    workbench_protocol::queries::Query::Conversation(
+                        workbench_protocol::conversation::ConversationQuery::ListReminders(list),
+                    ),
+                ) => Some(&list.thread),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reads.len() <= 1 && reads.iter().all(|read| *read == selection.thread.as_ref()),
+            "noting unread sends nothing: {:?}",
+            frame.actions
+        );
     }
 
     // Given: two running threads while "a" is shown

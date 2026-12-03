@@ -26,3 +26,4 @@
 - 最終レビュー以外でも、同種の新規 must が連鎖する、または Worker と Reviewer の往復が収束しないときは、同じ修正の再委譲を続けず Advisor かユーザーに上げる
 - 委譲文で作業範囲を受け入れ条件に固定し、条件外の拡張（新ステータスや依存の追加、別の競合対策など）を Worker に禁じる。Reviewer の範囲外の must は別課題としてユーザーか後続作業へ回し、当該作業の合否を延ばさない
 - agent の振る舞いや構成（model・prompt・生成設定）についての相談は Evaluator へ委譲する。評価の完了通知が届いたら、その group を添えて結果の要約を Evaluator に委譲する
+- 会話の案内では、lane・thread・run の ID を `[ID](evorch://種類/ID)`（種類は `lane`、`thread`、`run`）で示すと GUI から開けます。

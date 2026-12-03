@@ -548,9 +548,9 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     let run = w.read(|| ask_run_usage(&w, "r", "root-2")).data.unwrap();
     assert_eq!(
         run.latest,
-        with_tokens(timing(Some(463), Some(840)), 100, 60)
+        with_tokens(timing(Some(333), Some(840)), 100, 60)
     );
-    assert_eq!(run.average, timing(Some(463), Some(1_200)));
+    assert_eq!(run.average, timing(Some(500), Some(1_200)));
     let read_thread = |id| w.read(|| ask_thread_usage(&w, id, "t")).data.unwrap();
     let thread = read_thread("before-child");
     let root = thread.current_root_latest.unwrap();
@@ -569,7 +569,7 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     assert_eq!(with_past.current_root_latest.as_ref(), Some(&root));
     assert_eq!(
         with_past.conversation_average,
-        timing(Some(463), Some(1_200))
+        timing(Some(600), Some(1_200))
     );
 
     write(vec![UsageRequestRecord {
@@ -586,7 +586,7 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
     );
     assert_eq!(
         unreported.conversation_average,
-        timing(Some(463), Some(900))
+        timing(Some(600), Some(900))
     );
 
     write(vec![request("zero-duration", "root-2", 8, 0, None)]);
@@ -600,30 +600,82 @@ fn scoped_timing_uses_the_current_root_for_latest_and_weights_retained_root_requ
         unreported.conversation_average
     );
 
-    // A long TTFT does not slow the generation speed: 100 tokens in the 1 s after a 4 s TTFT.
+    // A long TTFT is part of the request time: 100 tokens in 5 s, not in the 1 s after the TTFT.
     write(vec![request("slow-start", "root-2", 9, 5_000, Some(4_000))]);
     let slow_start = read_thread("slow-start");
     assert_eq!(
         slow_start.current_root_latest.unwrap().latest,
-        with_tokens(timing(Some(1_000), Some(4_000)), 100, 0)
+        with_tokens(timing(Some(200), Some(4_000)), 100, 0)
     );
     assert_eq!(
         slow_start.conversation_average,
-        timing(Some(633), Some(1_675)),
-        "200 tokens over the 2.16 s + 1 s generation time of the two requests that have both"
+        timing(Some(400), Some(1_675)),
+        "400 tokens over the 10 s of the four requests that have a usage and a duration"
     );
 
-    // A request that ends with its first output has no generation time to divide by.
+    // A request that ends with its first output still has a throughput over its whole time.
     write(vec![request("ends-at-ttft", "root-2", 10, 700, Some(700))]);
     let ends_at_ttft = read_thread("ends-at-ttft");
     assert_eq!(
         ends_at_ttft.current_root_latest.unwrap().latest,
-        with_tokens(timing(None, Some(700)), 100, 0)
+        with_tokens(timing(Some(1_429), Some(700)), 100, 0)
     );
     assert_eq!(
         ends_at_ttft.conversation_average,
-        timing(Some(633), Some(1_480)),
-        "the rate ignores it, the TTFT average keeps it"
+        timing(Some(467), Some(1_480)),
+        "500 tokens over 10.7 s, weighted by duration"
+    );
+}
+
+// Given: a request of 580 output tokens that ended 1 ms after its first output, and a
+// normal one of 20 tokens in 2 s
+// When: the usage of its run is read
+// Then: the throughput divides by the whole request time, not by the 1 ms after the TTFT
+#[test]
+fn the_throughput_of_a_request_counts_the_time_before_its_first_output() {
+    let w = diagnostics_world_keeping(0);
+    let writer = w.store.handle();
+    writer
+        .upsert_thread_runtime(&ThreadUpsert {
+            root_run_id: Some("root".into()),
+            ..thread_row("t", 1)
+        })
+        .unwrap();
+    writer
+        .upsert_run_context(&run_row("root", None, "t"))
+        .unwrap();
+    let request = |id, at, output_tokens, duration_ms, ttft_ms| UsageRequestRecord {
+        output_tokens,
+        duration_ms,
+        ttft_ms: Some(ttft_ms),
+        ..request_of(id, Some("root"), Some(0.1), at)
+    };
+    let throughput = |w: &World, id: &str| {
+        let usage = w.read(|| ask_run_usage(w, id, "root")).data.unwrap();
+        (
+            usage.latest.tokens_per_second_x10,
+            usage.latest.ttft_ms,
+            usage.average.tokens_per_second_x10,
+        )
+    };
+    writer
+        .record_usage_requests(vec![request("burst", 2, 580, 1_001, 1_000)])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+    assert_eq!(
+        throughput(&w, "first"),
+        (Some(5_794), Some(1_000), Some(5_794)),
+        "579.4 tok/s, not 580000.0"
+    );
+
+    writer
+        .record_usage_requests(vec![request("normal", 3, 20, 2_000, 300)])
+        .unwrap();
+    writer.flush_usage_now().unwrap();
+    assert_eq!(
+        throughput(&w, "second"),
+        (Some(100), Some(300), Some(1_999)),
+        "600 tokens over 3.001 s, not the mean of the two rates"
     );
 }
 

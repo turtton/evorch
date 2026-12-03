@@ -138,6 +138,8 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("conversation/continue_chat", Commands),
         ("conversation/compact_chat", Commands),
         ("conversation/deliver_follow_ups_next_turn", Commands),
+        ("conversation/schedule_reminder", Commands),
+        ("conversation/cancel_reminder", Commands),
         ("execution/stop_chat", Commands),
         ("execution/stop_run", Commands),
         ("execution/submit_goal", Commands),
@@ -154,6 +156,7 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
     let queries_expected = [
         ("conversation/get_input_receipts", InputReceipts),
         ("conversation/read_committed_history", CommittedBodies),
+        ("conversation/list_reminders", Queries),
         ("workspace/list_projects", Queries),
         ("workspace/list_threads", Queries),
         ("workspace/get_thread", Queries),
@@ -450,7 +453,7 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 13 client is refused here as well.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(18));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(19));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -470,6 +473,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(15),
         ProtocolVersion(16),
         ProtocolVersion(17),
+        ProtocolVersion(18),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

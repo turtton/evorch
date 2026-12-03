@@ -103,6 +103,7 @@ impl LegacyScanner {
             presentation: None,
             context_len: None,
             compaction: None,
+            reminder: None,
         };
         *index += 1;
         Some(raw)
@@ -184,6 +185,7 @@ impl LegacyScanner {
             presentation,
             context_len: None,
             compaction: None,
+            reminder: None,
         };
         *index += 1;
         Some(raw)
@@ -357,6 +359,7 @@ fn fixed_digest_matches_vector_oracle_at_parts_boundaries() {
                         presentation: None,
                         context_len: None,
                         compaction: None,
+                        reminder: None,
                     });
                 assert_eq!(
                     serde_json::to_value(actual).unwrap(),

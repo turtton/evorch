@@ -1,3 +1,4 @@
+use crate::lenient::{Lenient, Skipped};
 use crate::{StorageError, reminders::*};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -66,6 +67,114 @@ pub(crate) fn has_undelivered(conn: &Connection, thread: &str) -> Result<bool, S
         "SELECT EXISTS(SELECT 1 FROM reminders WHERE thread_id=?1 AND state IN ('scheduled','pending'))",
         [thread], |r| r.get(0),
     )?)
+}
+
+pub(crate) fn counts(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<std::collections::BTreeMap<String, ReminderCounts>, StorageError> {
+    let mut statement = conn.prepare_cached(COUNTS_SQL)?;
+    Ok(statement
+        .query_map([json(&thread_ids)?], counts_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// [`counts`] that leaves out, and counts, a thread whose reminder aggregate does not decode.
+pub(crate) fn counts_lenient(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<Lenient<std::collections::BTreeMap<String, ReminderCounts>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut found = std::collections::BTreeMap::new();
+    let mut statement = conn.prepare_cached(COUNTS_SQL)?;
+    let mut rows = statement.query([json(&thread_ids)?])?;
+    while let Some(row) = rows.next()? {
+        if let Some((thread, counts)) = skipped.row(counts_row(row).map_err(StorageError::from))? {
+            found.insert(thread, counts);
+        }
+    }
+    Ok(skipped.finish(found))
+}
+
+const COUNTS_SQL: &str = "SELECT t.value,
+                count(*) FILTER(WHERE r.state IN ('scheduled','pending')),
+                min(r.due_at_ns) FILTER(WHERE r.state IN ('scheduled','pending')),
+                count(*) FILTER(WHERE r.state='failed'),
+                count(*) FILTER(WHERE r.state IN ('delivered','cancelled','failed'))>0,
+                coalesce(d.stopped, 0)
+         FROM json_each(?1) t LEFT JOIN reminders r ON r.thread_id=t.value
+         LEFT JOIN lane_delivery_destinations d ON d.thread_id=t.value
+         WHERE t.value NOT IN (SELECT thread_id FROM thread_tombstones)
+         GROUP BY t.value";
+
+fn counts_row(r: &Row<'_>) -> rusqlite::Result<(String, ReminderCounts)> {
+    Ok((
+        r.get(0)?,
+        ReminderCounts {
+            active: r.get(1)?,
+            next_ns: r.get(2)?,
+            failed: r.get(3)?,
+            history: r.get(4)?,
+            stopped: r.get(5)?,
+        },
+    ))
+}
+
+pub(crate) fn page(
+    conn: &Connection,
+    project: &str,
+    thread: &str,
+    active: bool,
+    after: Option<(i64, &str)>,
+    limit: u32,
+) -> Result<Vec<Reminder>, StorageError> {
+    let (time, id) = after.map_or((None, None), |(time, id)| (Some(time), Some(id)));
+    // Each mode uses the same `(due_at_ns,id)` keyset, including across ties.
+    let comparison = if active { ">" } else { "<" };
+    let order = if active { "ASC" } else { "DESC" };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM reminders
+         WHERE thread_id=?1 AND (project_id=?2 OR
+              (?3=0 AND state='failed' AND failure_code='project_changed'))
+           AND (state IN ('scheduled','pending'))=?3
+           AND (?4 IS NULL OR (due_at_ns,id) {comparison} (?4,?5))
+           AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
+         ORDER BY due_at_ns {order},id {order} LIMIT ?6"
+    ))?;
+    Ok(statement
+        .query_map(
+            params![thread, project, active, time, id, limit.clamp(1, 201)],
+            row,
+        )?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Receipt text is deliberately not read or used to classify an input.
+pub(crate) fn for_delivery_receipt(
+    conn: &Connection,
+    prompt: &str,
+) -> Result<Option<Reminder>, StorageError> {
+    let Some(id) = prompt.strip_prefix("harness-notice:reminder:") else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {COLUMNS} FROM reminders WHERE id=?2 AND state='delivered'
+           AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones)
+           AND receiver_run_id NOT IN (SELECT run_id FROM run_tombstones)
+           AND EXISTS(SELECT 1 FROM host_input_receipts h
+             WHERE h.prompt_id=?1 AND h.status='delivered'
+               AND h.run_id=reminders.receiver_run_id AND h.root_run_id=h.run_id
+               AND h.accepted_at_ns=reminders.delivered_at_ns
+               AND json_extract(h.provenance_json,'$.kind')='reminder'
+               AND json_extract(h.provenance_json,'$.destination_thread_id')=reminders.thread_id
+               AND json_extract(h.provenance_json,'$.notification_id')='reminder:'||reminders.id)"
+            ),
+            params![prompt, id],
+            row,
+        )
+        .optional()?)
 }
 
 pub(crate) fn create(
@@ -201,17 +310,24 @@ pub(crate) fn promote_due_page(
     conn: &Connection,
     now: i64,
     startup: bool,
-) -> Result<usize, StorageError> {
+) -> Result<Vec<ReminderChange>, StorageError> {
     let tx = immediate(conn)?;
-    let mut stmt = tx.prepare("SELECT id,thread_id FROM reminders WHERE state='scheduled' AND due_at_ns<=?1 AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones) ORDER BY due_at_ns,id LIMIT ?2")?;
+    let mut stmt = tx.prepare("SELECT id,thread_id,revision+1 FROM reminders WHERE state='scheduled' AND due_at_ns<=?1 AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones) ORDER BY due_at_ns,id LIMIT ?2")?;
     let rows = stmt
         .query_map(
             params![now, crate::lane_delivery::LANE_DELIVERY_PAGE_MAX],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok(ReminderChange {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    revision: r.get(2)?,
+                })
+            },
         )?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    for (id, thread) in &rows {
+    for change in &rows {
+        let (id, thread) = (&change.id, &change.thread_id);
         let reference = ReminderNoticeRef {
             notification_id: format!("reminder:{id}"),
             destination_thread_id: thread.clone(),
@@ -221,7 +337,7 @@ pub(crate) fn promote_due_page(
         tx.execute("INSERT INTO lane_notifications(notification_id,source_kind,reminder_id,management_revision,event_kind,semantic_key,source_thread_id,destination_thread_id,payload) VALUES (?1,'reminder',?2,1,'due',?2,?3,?3,?4)", params![reference.notification_id,id,thread,json(&reference)?])?;
     }
     tx.commit()?;
-    Ok(rows.len())
+    Ok(rows)
 }
 
 /// Keep only an observed reason, and avoid a new revision every worker tick.
@@ -230,7 +346,19 @@ pub(crate) fn note_delay(
     conn: &Connection,
     thread: &str,
     delay: ReminderDelay,
-) -> Result<(), StorageError> {
-    conn.execute("UPDATE reminders SET delay_reason=?2,revision=revision+1 WHERE thread_id=?1 AND state='pending' AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND delay_reason IS NOT ?2 AND (?2 IN ('archived','stopped') OR delay_reason IS NULL)", params![thread,delay.as_str()])?;
-    Ok(())
+) -> Result<Vec<ReminderChange>, StorageError> {
+    let tx = immediate(conn)?;
+    let rows = {
+        let mut stmt = tx.prepare("UPDATE reminders SET delay_reason=?2,revision=revision+1 WHERE thread_id=?1 AND state='pending' AND thread_id NOT IN (SELECT thread_id FROM thread_tombstones) AND delay_reason IS NOT ?2 AND (?2 IN ('archived','stopped') OR delay_reason IS NULL) RETURNING id,revision")?;
+        stmt.query_map(params![thread, delay.as_str()], |r| {
+            Ok(ReminderChange {
+                thread_id: thread.into(),
+                id: r.get(0)?,
+                revision: r.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    tx.commit()?;
+    Ok(rows)
 }

@@ -74,6 +74,7 @@ pub(crate) fn collect(
     reader: Option<&storage::Database>,
     projects: &[(ProjectId, PathBuf)],
     names: &BTreeMap<String, String>,
+    reminder_archive: Option<&crate::areas::workspace::SidebarArchiveReader>,
 ) -> Result<(Models, ReadSkips), storage::StorageError> {
     let mut m = Models::default();
     let mut skips = ReadSkips::default();
@@ -81,6 +82,7 @@ pub(crate) fn collect(
     // Each query finishes its own read. Do not wrap the full collection in a
     // transaction: an old WAL snapshot can block the writer's FULL checkpoint.
     let mut read = |db: &storage::Database| {
+        let archived = reminder_archive.and_then(|reader| reader.effective_archived(db).ok());
         for (project, root) in projects {
             let mut cursor = None;
             loop {
@@ -96,6 +98,9 @@ pub(crate) fn collect(
                 let plan_counts = db.conversation_plan_leaf_counts_lenient(&page_ids)?;
                 skips.add(SkipKind::PlanProgress, None, plan_counts.skipped);
                 let plan_counts = plan_counts.value;
+                let reminder_counts = db.reminder_counts_lenient(&page_ids)?;
+                skips.add(SkipKind::Reminder, None, reminder_counts.skipped);
+                let reminder_counts = reminder_counts.value;
                 for row in page.threads {
                     let Some(project_id) = row
                         .project_id
@@ -162,6 +167,21 @@ pub(crate) fn collect(
                                 total: counts.total,
                             }
                         }),
+                        reminders: reminder_counts
+                            .get(&row.thread_id)
+                            .filter(|c| c.active > 0 || c.history)
+                            .map(|counts| {
+                                super::reminders::summary(
+                                    counts,
+                                    archived
+                                        .as_ref()
+                                        .and_then(|states| states.get(&row.thread_id))
+                                        .copied()
+                                        .unwrap_or(false),
+                                    false,
+                                )
+                            })
+                            .map(Box::new),
                         revision: Revision(0),
                         updated_at: UnixMillis((row.updated_at_ns.max(0) / 1_000_000) as u64),
                     };
@@ -548,4 +568,191 @@ pub(crate) fn approval_view(a: &ApprovalSnapshot) -> Option<ApprovalView> {
                 agent_run_id: None,
             }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::areas::workspace::SidebarArchiveReader;
+    use runtime::{AgentModel, Role};
+    use std::sync::Arc;
+    use storage::lane_control::{CloseLane, LaneCloseKind, LaneCloser};
+    use storage::lanes::{LaneBrief, LanePolicy, NewLane};
+    use workbench_protocol::conversation::ReminderHold;
+
+    struct Idle;
+    #[async_trait::async_trait]
+    impl AgentModel for Idle {
+        async fn complete(
+            &self,
+            _: &runtime::AgentInvocationContext,
+            _: Role,
+            _: &[providers::Message],
+            _: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, runtime::RuntimeError> {
+            Err(runtime::RuntimeError::RestartBusy)
+        }
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "idle".into()
+        }
+    }
+
+    // Given: an open lead and an attached lane that carries a scheduled reminder each, then the
+    //        lane is closed in the ledger while the sidebar file still lists it unarchived
+    // When: the Projects collection reads the threads' reminder summaries
+    // Then: the closed lane is held as archived, as its popover is, and the open lead is not
+    #[tokio::test]
+    async fn a_closed_lane_reminder_is_held_archived_in_the_projects_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let handle = storage.handle();
+        handle
+            .upsert_run_context(&storage::RunContextRecord {
+                run_id: "run-1".into(),
+                role: "Orchestrator".into(),
+                name: "chat:Orchestrator:lead".into(),
+                parent_run_id: None,
+                config_json: "{}".into(),
+                messages_json: "[]".into(),
+                checkpoints_json: "[]".into(),
+                terminal_phase: "Done".into(),
+                restorable: true,
+                updated_at_ns: 1,
+                host_inputs_json: "[]".into(),
+            })
+            .unwrap();
+        handle
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "lead".into(),
+                project_id: Some("p1".into()),
+                project_root: Some(root.to_string_lossy().into_owned()),
+                root_run_id: Some("run-1".into()),
+                chat_role: Some("Orchestrator".into()),
+                ..Default::default()
+            }])
+            .unwrap();
+        let lane = handle
+            .create_lane(NewLane {
+                lane_id: "lane".into(),
+                thread_id: "lane-thread".into(),
+                origin_thread_id: "lead".into(),
+                origin_run_id: "run-1".into(),
+                creation_key: "open".into(),
+                brief: LaneBrief {
+                    verification_requirements: Default::default(),
+                    objective: "implement".into(),
+                    inputs: vec![],
+                    deliverables: vec!["patch".into()],
+                    acceptance_criteria: vec!["tests".into()],
+                    constraints: vec![],
+                    workspace: Default::default(),
+                    report_policy: LanePolicy::Attached,
+                },
+                start_seed: "seed".into(),
+                project_id: None,
+                project_root: Some(root.to_string_lossy().into_owned()),
+                title: Some("lane".into()),
+                at_ns: 1,
+            })
+            .unwrap()
+            .lane;
+        let store = workspace_state::SidebarStore::new(dir.path().join("sidebar.json"));
+        let mut document = workspace_state::SidebarDocument::default();
+        let project = workspace_state::ProjectId::new("p1");
+        document
+            .sidebar
+            .add_project(project.clone(), "repo", &root)
+            .unwrap();
+        for id in ["lead", "lane-thread"] {
+            document
+                .sidebar
+                .threads
+                .push(workspace_state::ThreadRecord::new(
+                    workspace_state::ThreadId::new(id),
+                    project.clone(),
+                    id,
+                ));
+        }
+        document
+            .sidebar
+            .set_lane_link(
+                &workspace_state::ThreadId::new("lane-thread"),
+                workspace_state::LaneLink {
+                    lane_id: lane.lane_id.clone(),
+                    origin_thread_id: workspace_state::ThreadId::new("lead"),
+                    lead_thread_id: Some(workspace_state::ThreadId::new("lead")),
+                    policy: workspace_state::LanePolicy::Attached,
+                    management_revision: lane.management_revision,
+                    detached_since_management_revision: None,
+                    close_archive: None,
+                },
+            )
+            .unwrap();
+        document.sidebar.refresh_derived();
+        store.write(&store.lock().unwrap(), &document).unwrap();
+        let context = handle.lane_close_context(lane.lane_id.clone()).unwrap();
+        handle
+            .close_lane(CloseLane {
+                closer: LaneCloser::Human {
+                    surface: "web".into(),
+                    client_id: None,
+                },
+                kind: LaneCloseKind::Discarded,
+                lane_id: lane.lane_id.clone(),
+                ready_seq: None,
+                expected_management_revision: context.management_revision,
+                expected_request_revision: context.request_revision,
+                note: "ending this lane".into(),
+                verification_id: None,
+                at_ns: 30_000_000_000,
+            })
+            .unwrap();
+        let sql = rusqlite::Connection::open(&config.db_path).unwrap();
+        for thread in ["lead", "lane-thread"] {
+            sql.execute(
+                "INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creation_key,time_spec,state,revision)
+                 VALUES (?1,'p1',?1,0,300000000000,'work','human',?1,'{\"absolute\":300000000000}','scheduled',1)",
+                [thread],
+            )
+            .unwrap();
+        }
+
+        let bus = Arc::new(event_bus::EventBus::new(16));
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            Arc::new(Idle),
+        );
+        let db = storage::Database::open(&config).unwrap();
+        let reader = SidebarArchiveReader::at_path(store.path());
+        let (models, _skips) = collect(
+            &runtime,
+            Some(&db),
+            &[(ProjectId::new("p1").unwrap(), root.clone())],
+            &BTreeMap::new(),
+            Some(&reader),
+        )
+        .unwrap();
+
+        let summary = |id: &str| {
+            models.threads[id]
+                .summary
+                .reminders
+                .as_deref()
+                .unwrap_or_else(|| panic!("{id} has a reminder summary"))
+        };
+        assert_eq!(summary("lane-thread").active_count, 1);
+        assert_eq!(summary("lane-thread").held, Some(ReminderHold::Archived));
+        assert_eq!(summary("lane-thread").held_count, 1);
+        assert_eq!(summary("lead").active_count, 1);
+        assert_eq!(summary("lead").held, None);
+        storage.close();
+    }
 }

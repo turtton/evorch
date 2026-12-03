@@ -330,7 +330,6 @@ impl AgentRuntime {
     pub(crate) fn retention_run_admission(&self, run: RunId) -> Admission {
         self.shared.retention_gate.enter(Some(format!("r:{run}")))
     }
-    /// Register before publishing sidebar or attachment state; keep through mirror ACK.
     /// Fence a host-side reminder registration against online retention finalization.
     pub fn retention_reminder_admission(
         &self,
@@ -338,6 +337,7 @@ impl AgentRuntime {
     ) -> Box<dyn storage::MutationAdmission> {
         Box::new(self.retention_thread_admission(thread))
     }
+    /// Register before publishing sidebar or attachment state; keep through mirror ACK.
     pub fn retention_workspace_admission(&self) -> Box<dyn storage::MutationAdmission> {
         Box::new(self.retention_admission())
     }

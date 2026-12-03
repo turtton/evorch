@@ -14,6 +14,8 @@ use workbench_protocol::{
 };
 use workspace_state::{SetupThreadBinding, SidebarStore};
 
+pub(crate) mod guide;
+
 pub(crate) use workbench_protocol::conversation::SETUP_PROJECT_ID as PROJECT;
 pub(crate) const TITLE: &str = "Setup assistant";
 pub(crate) const START: &str = "Help me set up initial model routing.";
@@ -245,6 +247,7 @@ pub(crate) fn install(
     config_dir: &Path,
     settings: crate::areas::settings::SettingsArea,
     projection: &Arc<crate::projection::Projection>,
+    guide: Arc<dyn runtime::setup::SetupGuideSource>,
 ) {
     let root = core_instance::ConfigIdentity::new(config_dir)
         .and_then(|identity| identity.support_workspace_path());
@@ -262,6 +265,7 @@ pub(crate) fn install(
                 source,
                 runtime: runtime.downgrade(),
             }),
+            guide,
         );
     }
 }

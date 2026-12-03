@@ -810,6 +810,7 @@ fn history_message(text: String) -> workbench_protocol::views::CommittedMessage 
         tool: None,
         context_len: None,
         compaction: None,
+        reminder: None,
         presentation: None,
     }
 }

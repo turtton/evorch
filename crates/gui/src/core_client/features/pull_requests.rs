@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod dialogs;
 pub(crate) mod view;
 
-use super::layout::bounded_list;
+use super::layout::{content_height, following, following_height, list_area};
 use super::settings::SettingsIntent;
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::panes::pull_request_widgets::{
@@ -865,11 +865,25 @@ impl PullRequestsFeature {
         match view::bar_view(&view, shape) {
             Some(mut bar) => {
                 bar.statuses.extend(read_error);
-                let details = ui.available_height() * 0.6;
+                let candidates_here = view
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.state == CandidateState::Presented);
+                let heading = following_height(ui, "pull-request-candidates").unwrap_or(0.0);
+                let wanted = content_height(ui, "pull-request-candidates").unwrap_or(f32::INFINITY);
+                let spacing = ui.spacing().item_spacing.y + SP_2;
+                // The suggestions keep the height they need, up to half of what is left.
+                let below = |left: f32| {
+                    if candidates_here {
+                        heading + wanted.min(left / 2.0) + spacing
+                    } else {
+                        spacing
+                    }
+                };
                 let choice = soft_frame(palette().SURFACE)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        widgets::bar_inline(ui, &bar, details)
+                        widgets::bar_inline(ui, &bar, &below)
                     })
                     .inner;
                 if let Some(choice) = choice.filter(|choice| *choice != BarChoice::ToggleExpanded) {
@@ -912,10 +926,12 @@ impl PullRequestsFeature {
         if candidates.is_empty() {
             return;
         }
-        ui.separator();
-        ui.label(h3("Suggested pull requests"));
+        following(ui, "pull-request-candidates", |ui| {
+            ui.separator();
+            ui.label(h3("Suggested pull requests"));
+        });
         let mut commands = Vec::new();
-        bounded_list(ui, "pull-request-candidates", |ui| {
+        list_area(ui, "pull-request-candidates", &[], None, |ui| {
             for candidate in candidates {
                 let label = view::label(&candidate.pull_request);
                 let choice = ui

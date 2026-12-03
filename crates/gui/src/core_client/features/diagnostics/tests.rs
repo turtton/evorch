@@ -667,11 +667,12 @@ fn the_context_view_reads_the_newest_root_first_and_a_picked_run_after() {
     screen.get_by_label("write");
     assert_english(&screen);
 
-    screen.get_by_label(context::SHOW_MORE).click();
+    // The end of the shown messages is in view: the next page is asked for by itself, once.
     let more = asked(&mut screen);
     assert_eq!(more.len(), 1);
+    steps(&mut screen);
     assert!(
-        screen.query_by_label(context::SHOW_MORE).is_none(),
+        asked(&mut screen).is_empty(),
         "a page that was asked is not asked twice"
     );
     assert_eq!(
@@ -706,7 +707,8 @@ fn the_context_view_reads_the_newest_root_first_and_a_picked_run_after() {
     );
     screen.get_by_label("Messages (2 of 3)");
     screen.get_by_label("1 replay-only message hidden · counted in the budget");
-    assert!(screen.query_by_label(context::SHOW_MORE).is_none());
+    assert!(asked(&mut screen).is_empty(), "no page is left to ask for");
+    screen.get_by_label("End of list");
 
     pick(&mut screen, 0, "run-2 · worker");
     let picked = asked(&mut screen);
@@ -767,7 +769,7 @@ fn a_page_of_an_evicted_context_operation_reads_the_run_afresh() {
             Some("next"),
         ),
     );
-    screen.get_by_label(context::SHOW_MORE).click();
+    // The end of the one message is in view, so the next page is asked for by itself.
     let more = asked(&mut screen);
     assert_eq!(more.len(), 1);
     answer(

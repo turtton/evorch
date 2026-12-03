@@ -917,8 +917,14 @@ fn measure_collect_synthetic() {
     let reader = runtime.open_storage_reader().unwrap().unwrap();
     for sample in 0..6 {
         let start = std::time::Instant::now();
-        let (models, _skips) =
-            queries::collect(&runtime, Some(&reader), &projects, &Default::default()).unwrap();
+        let (models, _skips) = queries::collect(
+            &runtime,
+            Some(&reader),
+            &projects,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
         let elapsed = start.elapsed();
         assert_eq!(models.threads.len(), 250);
         assert_eq!(models.runs.len(), 5000);

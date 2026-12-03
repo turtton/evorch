@@ -78,6 +78,21 @@ impl SidebarArchiveReader {
         Some((record.project_id.to_string(), state.archived))
     }
 
+    /// The effective archive flag of every resolved thread, a lane close included,
+    /// from one sidebar observation: the state `reminder_thread` reports, in bulk.
+    pub(crate) fn effective_archived(
+        &self,
+        db: &storage::Database,
+    ) -> Result<BTreeMap<String, bool>, String> {
+        let sidebar = self.effective_sidebar(db)?;
+        Ok(sidebar
+            .resolve_effective_states()
+            .into_iter()
+            .filter(|(_, state)| state.is_resolved())
+            .map(|(id, state)| (id.to_string(), state.archived))
+            .collect())
+    }
+
     fn effective_sidebar(
         &self,
         db: &storage::Database,

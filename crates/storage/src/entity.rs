@@ -376,6 +376,14 @@ impl SecretGuard {
                     .map_err(|error| StorageError::Serialization(error.to_string()))?;
                 self.check_text("event", "ConversationPlan.payload", &payload)
             }
+            EventKind::ReminderChanged {
+                thread_id,
+                reminder_id,
+                ..
+            } => {
+                self.check_text("event", "ReminderChanged.thread_id", thread_id)?;
+                self.check_text("event", "ReminderChanged.reminder_id", reminder_id)
+            }
         }
     }
 

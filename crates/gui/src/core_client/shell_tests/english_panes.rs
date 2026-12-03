@@ -223,7 +223,7 @@ fn the_artifacts_tab_lists_and_opens_a_report_in_english() {
     ));
     for label in [
         "Reload artifacts",
-        "Load more artifacts",
+        "Loading…",
         "Open preview",
         "Showing the HTML source; it is not run here.",
         "login-before.png  (image/png, 245760 B)",

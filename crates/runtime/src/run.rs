@@ -151,6 +151,11 @@ pub enum RunPurpose {
     Setup {
         binding: uuid::Uuid,
     },
+    /// Dedicated Discord intake root, bound by the host to one connection. The runtime
+    /// accepts it only through the declared host authority.
+    DiscordIntake {
+        generation: config::ConnectionGeneration,
+    },
     /// Runtime-issued, read-only review of a generic thread objective.
     ThreadGoalReview {
         root_run_id: RunId,

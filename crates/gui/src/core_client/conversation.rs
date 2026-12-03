@@ -282,6 +282,7 @@ pub struct Bands<'a> {
     pub queue: QueueView,
     /// What the footers of completed turns need to branch the conversation.
     pub branch: Option<BranchView<'a>>,
+    pub(super) reminders: Option<&'a super::reminders::Model>,
 }
 
 /// `root` is the thread's current root run, as its detail names it.
@@ -298,6 +299,7 @@ pub fn show(
         btw,
         queue,
         branch,
+        reminders,
     }: Bands<'_>,
     root: Option<&RunId>,
     effects: &mut Vec<Effect>,
@@ -372,6 +374,9 @@ pub fn show(
                     // embedded workbench.
                     let vertical_spacing = ui.spacing().item_spacing.y;
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    if let Some(model) = reminders {
+                        super::reminders::band(ui, model, &project, &thread, effects);
+                    }
                     composer::composer(ui, pane, io, &project, &thread, activity, effects);
                     ui.spacing_mut().item_spacing.y = vertical_spacing;
                     status_strip(
@@ -1779,6 +1784,7 @@ mod tests {
                 lane: false,
                 lane_delivery_scan_stalled: false,
                 plan_progress: None,
+                reminders: None,
                 revision: workbench_protocol::wire::Revision(1),
                 updated_at: workbench_protocol::wire::UnixMillis(1),
             },

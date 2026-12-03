@@ -147,10 +147,19 @@ impl AgentRuntime {
     }
 
     pub(super) fn record_reminder_delay(&self, thread: &str, delay: ReminderDelay) {
-        if let Ok(store) = self.delivery_store()
-            && let Err(error) = store.handle.note_reminder_delay(thread.to_owned(), delay)
-        {
-            self.lane_delivery_diagnostic(None, "reminder_delay_write_failed", &error.to_string());
+        if let Ok(store) = self.delivery_store() {
+            match store.handle.note_reminder_delay(thread.to_owned(), delay) {
+                Ok(changes) => {
+                    for change in changes {
+                        self.shared.bus.emit(change.event());
+                    }
+                }
+                Err(error) => self.lane_delivery_diagnostic(
+                    None,
+                    "reminder_delay_write_failed",
+                    &error.to_string(),
+                ),
+            }
         }
     }
 
@@ -214,6 +223,15 @@ impl AgentRuntime {
                     observed.fence,
                 )
                 .map_err(reminder_storage_nack)?;
+            drop(observed.lease);
+            self.shared.bus.emit(
+                storage::reminders::ReminderChange {
+                    thread_id: r.thread_id,
+                    id: r.id,
+                    revision: r.revision + 1,
+                }
+                .event(),
+            );
             return Err(LaneDeliveryNack::BindingConflict.into());
         }
         if !self.reminder_general_root_classified(thread, &claim.owner)? {
@@ -322,6 +340,14 @@ impl crate::agent_loop::LoopState {
         drop(observed.lease);
         self.context = candidate;
         self.publish_message_count();
+        self.shared.bus.emit(
+            storage::reminders::ReminderChange {
+                thread_id: r.thread_id,
+                id: r.id,
+                revision: r.revision + 1,
+            }
+            .event(),
+        );
         self.shared.bus.emit(event_bus::Event::new(
             event_bus::LifecycleEvent::HarnessNoticeDelivered {
                 run_id: self.task.run_id.to_string(),

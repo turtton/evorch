@@ -32,6 +32,7 @@ const TRUSTED_SECTIONS: &[&str] = &[
     "pull_requests",
     "core",
     "issue_submission",
+    "discord",
 ];
 
 /// [`Config::load`] の読み込みオプション。
@@ -110,6 +111,18 @@ impl Config {
             read_env: false,
             ..Default::default()
         })
+    }
+
+    /// Re-read the user layer for the Discord bindings, without applying any project,
+    /// environment, or CLI override. The host judges a binding from this, never from
+    /// a configuration another layer could have shaped.
+    pub fn load_discord_settings(config_dir: &Path) -> Result<crate::DiscordConfig, ConfigError> {
+        Ok(Self::load_strict(&LoadOptions {
+            user_config_dir: Some(config_dir.to_owned()),
+            read_env: false,
+            ..Default::default()
+        })?
+        .discord)
     }
 
     /// オプションに従って各レイヤーを読み込み、マージした設定を返す。
@@ -290,6 +303,7 @@ impl Config {
             })?;
 
         let issue_submission = normalize_issue_submission(&trusted["issue_submission"])?;
+        let discord = normalize_discord(&trusted["discord"])?;
 
         let trusted_cpu_limit = sandbox_table(&mut merged.value)?.get("cpu_limit").cloned();
         if let Some(value) = &trusted_cpu_limit
@@ -341,6 +355,7 @@ impl Config {
         }
         // Do not accept modes or destinations from untrusted layers.
         merged["issue_submission"] = issue_submission;
+        merged["discord"] = discord;
         crate::strict::validate_strict(&merged)?;
         merged["comment_checker"] = toml::Value::try_from(checker)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;
@@ -380,6 +395,23 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+/// Only the user layers reach here (`trusted` is taken before the project, environment and
+/// CLI layers merge), so a binding can be neither enabled nor changed from them.
+fn normalize_discord(section: &toml::Value) -> Result<toml::Value, ConfigError> {
+    // The parser echoes the offending value, which may be a pasted secret; say only that
+    // the shape is wrong.
+    let settings: crate::DiscordConfig =
+        section.clone().try_into().map_err(|_: toml::de::Error| {
+            crate::save::invalid_field(
+                "discord",
+                "settings have the wrong shape; check the types of the Discord keys",
+            )
+        })?;
+    settings.validate()?;
+    toml::Value::try_from(settings)
+        .map_err(|_| crate::save::invalid_field("discord", "cannot normalize settings"))
 }
 
 fn normalize_issue_submission(section: &toml::Value) -> Result<toml::Value, ConfigError> {

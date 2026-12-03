@@ -101,6 +101,8 @@ struct Rig {
     inbox: DataInbox,
     frame: FeatureFrame,
     keys: HashMap<u64, DataKey>,
+    /// Drawn as the dock does, in a pane that fills its tab.
+    in_pane: bool,
 }
 
 impl Rig {
@@ -115,6 +117,7 @@ impl Rig {
             inbox: DataInbox::default(),
             frame: FeatureFrame::default(),
             keys: HashMap::new(),
+            in_pane: false,
         }
     }
 
@@ -130,7 +133,11 @@ impl Rig {
             frame: &mut self.frame,
             data: &mut self.inbox,
         };
-        self.feature.render(ui, &mut ctx);
+        if self.in_pane {
+            super::super::layout::in_pane(ui, None, |ui| self.feature.render(ui, &mut ctx));
+        } else {
+            self.feature.render(ui, &mut ctx);
+        }
     }
 
     fn maintain(&mut self) {
@@ -344,7 +351,7 @@ fn showing_the_list_again_reads_it_once_from_the_first_page_and_keeps_the_open_t
     let (tag, _) = only_query(&sent);
     harness.state_mut().feature.reply(
         tag,
-        list(vec![meta(&note, "memo.txt", "text/plain", 2)], Some("more")),
+        list(vec![meta(&note, "memo.txt", "text/plain", 2)], None),
     );
     let sent = open_row(
         &mut harness,
@@ -442,8 +449,7 @@ fn the_next_page_continues_from_the_cursor_and_stops_where_the_core_does() {
         .feature
         .reply(tag, list(first, Some("cursor-1")));
     harness.run_steps(2);
-    assert!(harness.query_by_label("Load more artifacts").is_some());
-    harness.get_by_label("Load more artifacts").click();
+    // Every row is shown and the end is in view: the next page is asked for by itself.
     let sent = frames(&mut harness);
     let (tag, query) = only_query(&sent);
     assert!(
@@ -458,7 +464,7 @@ fn the_next_page_continues_from_the_cursor_and_stops_where_the_core_does() {
     harness.state_mut().feature.reply(tag, list(second, None));
     harness.run_steps(2);
     assert_eq!(harness.state().feature.items.len(), 3);
-    assert!(harness.query_by_label("Load more artifacts").is_none());
+    assert!(harness.query_by_label("End of list").is_some());
 }
 
 #[test]
@@ -1812,12 +1818,12 @@ fn the_panel_reads_in_english() {
                 meta(&page, "page.html", "text/html", 40),
                 meta(&note, "note.txt", "text/plain", 5),
             ],
-            Some("c1"),
+            None,
         ),
     );
     harness.run_steps(2);
     assert!(harness.query_by_label_contains("Artifacts (2)").is_some());
-    assert!(harness.query_by_label("Load more artifacts").is_some());
+    assert!(harness.query_by_label("End of list").is_some());
     assert!(
         harness
             .query_by_label("page.html  (text/html, 40 B)")
@@ -1991,4 +1997,47 @@ fn a_card_whose_artifact_is_gone_gets_the_existing_unavailable_state() {
         harness.state().body(),
         Body::Failed(Problem::Gone)
     ));
+}
+
+// Given: a long list of artifacts in a pane that fills its tab, none opened
+// When: one is clicked and its metadata arrives
+// Then: the opened artifact starts inside the pane at once, with no scrolling, and before
+//       that no empty frame took room under the list
+#[test]
+fn an_opened_artifact_is_in_view_in_a_pane_without_scrolling() {
+    let mut rig = Rig::new("t1");
+    rig.in_pane = true;
+    let mut harness = harness(rig);
+    let sent = frames(&mut harness);
+    let (tag, _) = only_query(&sent);
+    let items: Vec<_> = (1..=40)
+        .map(|n| meta(&reference("t1", n), &format!("doc-{n:02}"), "text/plain", 1))
+        .collect();
+    harness
+        .state_mut()
+        .feature
+        .reply(tag, list(items.clone(), None));
+    harness.run_steps(4);
+    assert!(
+        harness
+            .query_by_label("Select an artifact to show its content.")
+            .is_some(),
+        "the hint is above the list, not in an empty detail frame"
+    );
+    open_row(&mut harness, "doc-01", &items[0]);
+    harness.run_steps(4);
+    let title = harness
+        .get_all_by_label_contains("doc-01")
+        .find(|node| node.accesskit_node().role() == egui::accesskit::Role::Label)
+        .expect("the opened artifact's title")
+        .rect();
+    assert!(
+        title.top() >= 0.0 && title.bottom() <= 900.0,
+        "the opened artifact is in the pane: {title:?}"
+    );
+    assert!(
+        harness
+            .query_by_label("Select an artifact to show its content.")
+            .is_none()
+    );
 }

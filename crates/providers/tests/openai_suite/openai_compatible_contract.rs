@@ -93,6 +93,7 @@ fn usage_events(events: &[Event]) -> Vec<&UsageEvent> {
             | EventKind::Orchestrator(_)
             | EventKind::Diagnostic(_)
             | EventKind::ConversationPlan(_)
+            | EventKind::ReminderChanged { .. }
             | EventKind::PullRequest(_) => None,
         })
         .collect()

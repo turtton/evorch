@@ -471,3 +471,30 @@ fn the_lenient_listing_does_not_follow_the_number_of_ledger_requests() {
         "200x requests per run changed the VM steps from {few} to {many}"
     );
 }
+
+#[test]
+fn a_thread_whose_reminder_aggregate_does_not_decode_is_left_out() {
+    // Given: two threads with a scheduled reminder; the due time of the second is a BLOB.
+    let database = Database::open_in_memory().unwrap();
+    let conn = &database.conn;
+    for (id, due) in [
+        ("a", Box::new(300_i64) as Box<dyn rusqlite::ToSql>),
+        ("b", Box::new(blob())),
+    ] {
+        conn.execute(
+            "INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,\
+             creation_key,time_spec,state,revision) \
+             VALUES (?1,'p',?1,0,?2,'work','human',?1,'{}','scheduled',1)",
+            params![id, due],
+        )
+        .unwrap();
+    }
+    let ids: Vec<String> = ["a", "b"].map(str::to_owned).into();
+
+    // When / Then
+    assert!(database.reminder_counts(&ids).is_err());
+    let counts = database.reminder_counts_lenient(&ids).unwrap();
+    assert_eq!(counts.skipped, 1);
+    assert_eq!(counts.value.keys().collect::<Vec<_>>(), ["a"]);
+    assert_eq!(counts.value["a"].active, 1);
+}

@@ -283,6 +283,8 @@ pub(crate) struct Shared {
     pub(crate) spawn_ledger: OnceLock<sandbox::SpawnLedger>,
     /// Trust the host declared per canonical project root; undeclared roots keep the shared rules' trust.
     pub(crate) setup: OnceLock<(PathBuf, Arc<dyn crate::setup::SetupProposalSink>)>,
+    pub(crate) discord_intake: OnceLock<Arc<dyn crate::discord_intake::DiscordIntakeAuthority>>,
+    pub(crate) setup_guide: OnceLock<Arc<dyn crate::setup::SetupGuideSource>>,
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
     pub(crate) allowed_directories: Mutex<HashMap<PathBuf, sandbox::LivePaths>>,
@@ -949,6 +951,8 @@ impl AgentRuntime {
                 active_project_root: Mutex::new(None),
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
+                discord_intake: OnceLock::new(),
+                setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
@@ -1403,6 +1407,8 @@ impl AgentRuntime {
                 active_project_root: Mutex::new(None),
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
+                discord_intake: OnceLock::new(),
+                setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
@@ -1784,6 +1790,21 @@ impl AgentRuntime {
             self.fail_admission(run_id, parent, &config, error.clone());
             return Err(error);
         }
+        // No closure here: the dylint baseline keys sites in this function by closure number.
+        let intake_thread = if config.purpose.discord_intake().is_some() {
+            match &continuation {
+                RunContinuation::FreshThread(thread) => Some(thread.clone()),
+                _ => self.goal_thread(run_id),
+            }
+        } else {
+            None
+        };
+        if let Err(error) =
+            self.validate_discord_intake(parent, role, &config, intake_thread.as_deref())
+        {
+            self.fail_admission(run_id, parent, &config, error.clone());
+            return Err(error);
+        }
         let scratch_admission = if self
             .shared
             .sandbox_root
@@ -2095,6 +2116,20 @@ impl AgentRuntime {
         if self
             .shared
             .validate_setup_project(parent, role, &config)
+            .is_err()
+        {
+            return None;
+        }
+        let intake_thread = if config.purpose.discord_intake().is_some() {
+            match &start_thread {
+                Some(thread) => Some(thread.clone()),
+                None => self.goal_thread(run_id),
+            }
+        } else {
+            None
+        };
+        if self
+            .validate_discord_intake(parent, role, &config, intake_thread.as_deref())
             .is_err()
         {
             return None;

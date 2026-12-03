@@ -588,9 +588,16 @@ impl AgentRuntime {
             .ok_or_else(|| LaneError::new("unknown_host", "no delivery host"))?;
         let now = host.now_ns();
         let store = self.delivery_store()?;
-        while store.handle.promote_due_reminders_page(now, startup)?
-            == storage::lane_delivery::LANE_DELIVERY_PAGE_MAX
-        {}
+        loop {
+            let changes = store.handle.promote_due_reminders(now, startup)?;
+            let more = changes.len() == storage::lane_delivery::LANE_DELIVERY_PAGE_MAX;
+            for change in changes {
+                self.shared.bus.emit(change.event());
+            }
+            if !more {
+                break;
+            }
+        }
         Ok(true)
     }
     pub(crate) fn delivery_store(&self) -> Result<&crate::RunStore, LaneError> {

@@ -183,6 +183,10 @@ impl From<SaveError> for Failure {
                 code: ErrorCode::PermissionDenied,
                 message: "issue submission settings require a verified local human".into(),
             },
+            SaveError::DiscordBinding => Self {
+                code: ErrorCode::PermissionDenied,
+                message: "Discord integration settings require a verified local human".into(),
+            },
             SaveError::Io(message) => Self {
                 code: ErrorCode::StorageUnavailable,
                 message,

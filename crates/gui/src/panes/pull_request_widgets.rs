@@ -809,7 +809,9 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
                     .id_salt("pull-request-details")
                     .max_height(room)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| details(ui, view, room, &mut asked));
+                    .show(ui, |ui| {
+                        details(ui, view, room, TAB_VIEWPORT_HEIGHT, &mut asked)
+                    });
                 ui.separator();
             }
             summary_row(ui, view, &mut asked);
@@ -817,20 +819,26 @@ pub fn bar(ui: &mut Ui, view: &BarView<'_>, conversation_height: f32) -> Option<
     asked
 }
 
-/// Draws the bar in place for a pane of any width: the summary, then the controls, each
-/// wrapping, then the details (when expanded) scrolling within `details_height`.
-pub fn bar_inline(ui: &mut Ui, view: &BarView<'_>, details_height: f32) -> Option<BarChoice> {
+/// Draws the bar in place for the Pull requests tab: the summary, then the controls, each
+/// wrapping, then the details (when expanded) with the tab content filling the height the
+/// pane has left, less what `below` says to keep for what follows, given that height.
+pub fn bar_inline(
+    ui: &mut Ui,
+    view: &BarView<'_>,
+    below: &dyn Fn(f32) -> f32,
+) -> Option<BarChoice> {
     let mut asked = None;
     ui.spacing_mut().item_spacing.y = SP_1;
     summary_wrapped(ui, view, &mut asked);
     if view.expanded {
         ui.separator();
-        let room = details_height.max(ROW_DENSE);
+        let left = ui.available_height().max(0.0);
+        let room = (left - below(left)).max(ROW_DENSE * 2.0);
         egui::ScrollArea::vertical()
             .id_salt("pull-request-details")
             .max_height(room)
             .auto_shrink([false, true])
-            .show(ui, |ui| details(ui, view, room, &mut asked));
+            .show(ui, |ui| details(ui, view, room, f32::INFINITY, &mut asked));
     }
     asked
 }
@@ -1121,7 +1129,13 @@ fn hover(response: egui::Response, text: &str) -> egui::Response {
 /// needs attention, then the tab row, then the selected tab in a viewport of a fixed height.
 /// The status lines and the checkout warnings sit between the two and stay in view whichever tab
 /// is open.
-fn details(ui: &mut Ui, view: &BarView<'_>, room: f32, asked: &mut Option<BarChoice>) {
+fn details(
+    ui: &mut Ui,
+    view: &BarView<'_>,
+    room: f32,
+    tab_cap: f32,
+    asked: &mut Option<BarChoice>,
+) {
     ui.spacing_mut().item_spacing.y = SP_1;
     let top = ui.cursor().top();
     let Some(facts) = &view.facts else {
@@ -1162,8 +1176,7 @@ fn details(ui: &mut Ui, view: &BarView<'_>, room: f32, asked: &mut Option<BarCho
     }
     // What the header took is off the room; the rest is the content, the same on every tab
     // because the header is.
-    let viewport =
-        (room - (ui.cursor().top() - top) - SP_1).clamp(ROW_DENSE * 2.0, TAB_VIEWPORT_HEIGHT);
+    let viewport = (room - (ui.cursor().top() - top) - SP_1).clamp(ROW_DENSE * 2.0, tab_cap);
     tab_content(ui, view, facts, viewport);
 }
 

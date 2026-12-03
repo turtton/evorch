@@ -313,7 +313,7 @@ fn event_namespace(event: &str) -> &'static str {
         "run_changed" => "execution",
         "question_changed" => "questions",
         "approval_changed" => "approvals",
-        "input_receipt_changed" | "message_committed" => "conversation",
+        "input_receipt_changed" | "message_committed" | "reminder_changed" => "conversation",
         "core_status_changed" => "lifecycle",
         "resync_required" | "subscription_closed" => "projection",
         other => panic!("unknown event {other}"),
@@ -461,6 +461,22 @@ impl UiBackend {
         let message = json!({"thread": "thr-1", "run": "run-root", "index": world.history.len().to_string(), "role": "assistant", "content": {"type": "inline", "payload": {"text": text}}});
         world.history.push(message.clone());
         world.publish(json!({"type": "message_committed", "payload": {"message": message}}));
+    }
+
+    /// A reminder card of the root run, stored after everything on screen. Only the bodyless
+    /// `reminder_changed` is published: no message event carries it.
+    fn deliver_reminder(&self, text: &str) {
+        let mut world = self.world.lock().unwrap();
+        let index = world
+            .history
+            .iter()
+            .filter(|m| m["run"] == "run-root")
+            .filter_map(|m| m["index"].as_str()?.parse::<u64>().ok())
+            .max()
+            .map_or(0, |last| last + 1);
+        let message = json!({"thread": "thr-1", "run": "run-root", "index": index.to_string(), "role": "reminder", "content": {"type": "inline", "payload": {"text": text}}});
+        world.history.push(message);
+        world.publish(json!({"type": "reminder_changed", "payload": {"thread": "thr-1", "id": "rem-1", "revision": "1"}}));
     }
 
     /// A user input of the old run, accepted before the last `before`
@@ -2232,6 +2248,34 @@ async fn completed_turns_do_not_create_history_or_live_message_elements() {
         .await;
     assert_eq!(rows, json!([before_count + 1, true, true]));
     assert_eq!(backend.world.lock().unwrap().history_reads, reads);
+
+    // A reminder card is stored without a message event: the bodyless change that names the
+    // thread is all the page gets, so it reads the newest page again and shows the card once.
+    // A person reading further up is not moved: the page then offers the new messages instead,
+    // and taking the offer reads the same page.
+    backend.deliver_reminder("a scheduled reminder fired");
+    let outcome = ui
+        .wait(
+            r##"() => {
+        if (document.querySelector(".messages .msg-reminder")) return "shown";
+        const offer = document.querySelector(".new-messages");
+        return offer && !offer.hidden && "offered";
+    }"##,
+        )
+        .await;
+    if outcome == "offered" {
+        ui.click(".new-messages").await;
+    }
+    let cards = ui
+        .wait(
+            r##"() => {
+        const cards = [...document.querySelectorAll(".messages .msg-reminder")];
+        return cards.length > 0 && cards.map((card) => card.textContent.includes("a scheduled reminder fired"));
+    }"##,
+        )
+        .await;
+    assert_eq!(cards, json!([true]));
+    assert!(backend.world.lock().unwrap().history_reads > reads);
     browser.close().await.unwrap();
     server.shutdown().await.unwrap();
 }
