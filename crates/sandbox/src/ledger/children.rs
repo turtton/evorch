@@ -28,6 +28,8 @@ pub enum ChildKind {
     RestartResolver,
     /// The core-owned offline renderer helper.
     Renderer,
+    /// The resident Claude Agent SDK bridge and its Claude Code child (ADR 0048).
+    ClaudeAgentSdk,
     Other,
 }
 
@@ -43,6 +45,7 @@ impl ChildKind {
             Self::Probe => "probe",
             Self::RestartResolver => "restart-resolver",
             Self::Renderer => "renderer",
+            Self::ClaudeAgentSdk => "claude-agent-sdk",
             Self::Other => "other",
         }
     }

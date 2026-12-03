@@ -1,0 +1,156 @@
+# PR 1A-i 試験記録：MCP 保留と逐次 batch
+
+**判定：offline ゲート合格。Linux で timeout 時に CLI を強制終了する経路が必要。**
+短縮した実 timeout での判定は `question-0a7ae0741af0a402efe0b68dba037849` の回答に従った。
+SDK 単体で無期限に保留できたという意味ではない。
+
+## Pin と隔離
+
+- Linux x86_64、Node v24.22.2、`@anthropic-ai/claude-agent-sdk` 0.3.329。
+  npm manifest の `claudeCodeVersion` と同梱 Linux x64 実体の `--version` はともに 2.1.329。
+- npm tarball の SHA-512 をそれぞれ npm manifest の `dist.integrity` と照合してから展開した。
+  - `@anthropic-ai/claude-agent-sdk` 0.3.329: `sha512-aKVIgPBmgNHBoNXUFG5eVJXudDd+amObxT6QH9b6R2yGKf4eisPZ3Ij5RSpkFHDvJvaZy8m1AJeEkbKSusTU/Q==`
+  - `@anthropic-ai/claude-agent-sdk-linux-x64` 0.3.329: `sha512-TKHcN+kOwG1Q6meOhKu9ZCJPUsXRL4dgx07R1BPgm0vREPpsSxaET5w7LuCs4pLIQgATJdqj6hjWtejDhVszNA==`
+- CLI 実体 SHA-256: `30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d`。
+  `sdk.mjs` SHA-256: `faae08e9641391470f66a4ffe2f9e3a9a1516e30d96ecd2c7365f33ecade9933`。
+  試験 launcher SHA-256: `968d03107024a0a6130df3c107e162976f788a729072175d99b73ca44dd7c22d`。
+- `bwrap` の user/net/PID namespace、空の home/config/work、明示 allowlist 環境。
+  毎回 SDK import・CLI 起動前に `lo` のみ UP、IPv4/IPv6 route 各 0、loopback HTTP 成功、
+  IPv4/IPv6 直接接続とも `ENETUNREACH` を確認。認証は dummy OAuth のみ。子の upstream は
+  `ANTHROPIC_BASE_URL` の loopback HTTP mock。実認証・実サービス・official TLS 分岐は試験しない。
+- CLI init と最初の Messages 本文の両方で `mcp__evorch__hold` のみを観測。
+  runner に実 executor はなく、結果は合成文字列。各 Messages の到着を本文読取りより先に数え、
+  initial request の catalog/schema/model に基づく SSE と、ID・内容を独立に検査する continuation を返す。
+
+## 1. Timeout
+
+SDK 型宣言 `sdk.d.ts:655–696, 4903–4909` の公開設定 `createSdkMcpServer({ timeout: ms })`。
+`sdk.mjs` の `sdkMcpServerConfigs` (offset 1382476) が CLI 初期化へ渡す。
+CLI 実体の埋め込み JS の下記位置（すべて 0 始まりのバイト offset）で確認した。
+
+| Offset | 根拠 |
+| --- | --- |
+| 361503013 | `var Im=1e8`：既定 **100,000,000 ms = 27時間46分40秒** |
+| 361510385 | `ui(e)`：サーバー `timeout`（1,000 ms 以上）→ `MCP_TOOL_TIMEOUT` → `Im` の優先順。1,000〜2,147,483,647 ms へ clamp（上限定数は 309105001 付近）。 |
+| 361510627 | SDK 型は通常の MCP idle watchdog 対象外。別の host 設定が与えられれば SDK 専用 idle watchdog もあり得る。この試験では与えていない。 |
+| 361665608 | `Nn` で `ui` の実効値を `setTimeout` に渡す。期限で `MCP tool timeout` のエラーを作る。 |
+
+公開オプションを 1,500 / 2,500 ms に設定し、CLI の実 timeout を跨いだ。防御なしでは自動 continuation
+が起きる。合格する構成は次節の強制終了付き。設定なしの試行では 60,004 ms 保留し、期限イベント・
+後続推論とも 0。既定値そのものを実時間で跨いだ試験ではない。
+
+## 2. Continuation 防止
+
+時刻は最初の MCP callback から `performance.now()` で計測。すべて MCP 応答は保留したまま。
+
+| 試行 | 設定 ms | 計測区間 ms | timeout hook ms | 後続 Messages | MCP callback / 再発行 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| timeout 陽性対照 | 1,500 | 3,506 | 1,511 | 1（1,519 ms） | 1 / 0 |
+| timeout 陽性対照 | 2,500 | 4,502 | 2,506 | 1（2,517 ms） | 1 / 0 |
+| `abortController.abort()` | 2,500 | 4,506 | 2,503 | **1**（2,513 ms） | 1 / 0 |
+| 未応答 hook で CLI `SIGKILL` | 2,500 | 4,504 | 2,510 | **0** | 1 / 0 |
+| 同、hook を 1,000 ms 未応答で維持 | 1,500 | 4,002 | 1,563 | **0** | 1 / 0 |
+
+陽性対照では同じ ID の `is_error: true` が次の推論に送られた。SDK abort は stdin EOF を先に送り、
+シグナルには約 2 秒の猶予がある（`sdk.d.ts:2646–2656`、`sdk.mjs` の offset 1336721 と 1350050 付近）。
+この方法では hook で検出できても次の送信を止められない。
+
+CLI は `PostToolUseFailure` の制御応答を待つ（`sdk.d.ts:2852–2864`、CLI offset 348250758 の
+`await this.sendRequest({subtype:"hook_callback", …})`）。未解放 call の timeout を同 hook で ID 照合し、
+応答や EOF を送る前に公開 `spawnClaudeCodeProcess` で保持した CLI 子に `SIGKILL` を送った。
+2試行とも子のシグナル終了と SDK stream 終了を確認。1 秒保留する対照でも kill 直前の後続要求は 0。
+実 tool 実行なし、MCP 応答返却 0、MCP 再発行 0。製品の checkpoint や復元を試したわけではない。
+
+## 3. 逐次 batch と ID
+
+`CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY=1` で逐次経路を強制した（CLI offset 328306292, 351255563）。
+同名・同引数 `{}` の `toolu_gate_z` と `toolu_gate_a` を 1 つの SSE assistant message で返した。
+
+| 経過 ms | イベント |
+| ---: | --- |
+| 390 | 最初の MCP callback のみ到達済み。assistant の確定 block を message ID で集約し、`message_stop` で 2 件を含む `Completed(ToolUse)` 相当を 1 回通知。 |
+| 896 | 500 ms の保留後、後続推論 0・callback 1・結果返却 0 を検査。host 結果を **a → z** の逆順に格納して、継続を許可。 |
+| 896 以降 | **z を返した後に** a の MCP callback。`extra._meta["claudecode/toolUseId"]` で確定 call の ID・名前・引数を照合し各結果を一度だけ返却。 |
+| 929 | 後続 Messages 1 件に z → a の `tool_result` が正しい ID・内容と結び付いたことを mock で検査し、SDK 正常終了結果を観測。 |
+
+`claudecode/toolUseId` の CLI 付与箇所は offset 361609262。配列の位置、MCP JSON-RPC ID、
+名前と引数の一致だけでは対応付けない。最初の実験では CLI が後方の text result に独自 reminder と
+改行を足していたため、wire oracle は区別可能な reminder を別扱いし、合成結果本体は完全一致を検査した。
+これはキャッシュ契約や製品の画像・artifact の試験ではない。
+
+## 再現
+
+固定 tarball を検証し、試験専用ディレクトリの `pkgs/sdk` と `pkgs/native` に展開する。
+SDK の同梱 `sdk.mjs` と CLI 実体を直接使い、`npm install` や `npx` は不要。
+Nix store 上の Node、iproute2 `ip`、glibc loader を絶対パスで指定する。
+
+```sh
+sh sidecars/claude-agent-sdk/offline-gate.sh "$TMPDIR/mcp-hold-gate/pkgs" \
+    "$node" "$ip" "$loader" hard-kill 2500 4500
+```
+
+引数末尾は `observe 1500 3500`、`observe 2500 4500`、`guard 2500 4500`（既知の失敗を再現し exit 1）、
+`hard-kill 1500 4000 1000`、`batch`、`default` に置換可能。
+
+## 1A-ii/iii への引継ぎ
+
+- 製品 bridge は evorch の server に **100,000,000 ms を明示**するのを推奨（既定と同値で ambient
+  env に左右されない）。無期限ではないので値に依存せず、未承認の timeout/error で fail closed。
+  `PostToolUseFailure` が応答待ちの間に管理下の子を強制終了できることを製品境界で再検証する。
+  通常の `abort()`、pipe EOF、あるいは合成結果を観測してからの事後停止を代用しない。
+- 待機/確定位は host に残し、SDK echo や未完了 session の transcript を意図や再実行の根拠にしない。
+  この試験は 1A-ii の process guard・spawn ledger や 1B の永続化・復元を代替しない。
+  同名・同引数も ID で照合し、欠落・不一致時は順番による fallback をしない。
+- ピン更新で、hook のブロッキング、強制終了前の送信ゼロ、batch 境界と ID metadata を再検査する。
+  Linux 以外、実サービス由来の設定、hook ACK が欠けた状態で host 自体が長時間停止する場合は未検証。
+  テストにない設定・OS で強制停止が保証できなければ SDK backend を立ち上げない。
+
+---
+
+# PR 1A-ii / 1A-iii 製品構成での再検証（offline、dummy 認証、上流は loopback TLS mock）
+
+1A-i の試験コード（`offline-gate.*`）は上の証跡として残す。以下は製品の bridge（`bridge.mjs`）・bwrap 境界（`crates/sandbox/src/inference.rs`）・制限付き中継（`crates/sandbox/src/egress.rs`）・Rust launcher（`crates/providers/src/provider/claude_agent_sdk/`）を使った再検証で、試験は `crates/providers/tests/claude_agent_sdk_bridge.rs`（`#[ignore]`、`EVORCH_CLAUDE_AGENT_SDK_BUNDLE` が必要）。実アカウントへの通信はない。
+
+## 再現
+
+process guard の helper bundle（`EVORCH_PROCESS_GUARD_BUNDLE`）が必要で、無いと launcher は起動を拒否する。`.agents/skills/sandbox-build/scripts/with-dev-env.sh` 経由で cargo を実行すると自動で用意される。
+
+```sh
+nix build .#claude-agent-sdk-bridge --out-link $TMPDIR/bridge
+EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
+  .agents/skills/sandbox-build/scripts/with-dev-env.sh \
+  cargo nextest run -p providers --test claude_agent_sdk_bridge --run-ignored only --no-capture
+```
+
+## 引継ぎ事項の再検証
+
+| 1A-i の前提 | 製品 bridge での結果（試験名） |
+|---|---|
+| MCP timeout は既定と同じ 100,000,000 ms を明示 | `start` frame で明示し、`ready.mcp_timeout_ms` に採用値を返す。既定値の一致を確認（`the_effective_catalog_is_one_evorch_server_with_no_builtin_tool`、`the_mcp_timeout_default_is_the_clis_own_value_written_out`） |
+| timeout 時は `abort()` でなく、`PostToolUseFailure` に応答する前に CLI 子を SIGKILL | 1,500 ms に設定して発火させ、`fatal(mcp_tool_timeout)` を受信、bridge 終了、プロセス木消滅、mock への推論は 1 件のまま、ledger に未回収なし（`an_mcp_timeout_kills_the_cli_before_any_followup_inference`） |
+| 逐次 batch は host に 1 回の `Completed(tool_use)` | 同名・同引数 2 呼出しが 1 つの `completed` に入り、`tool_call` frame より前に届く。CLI は 2 件目を 1 件目の応答後に発行する。拒否（is_error）と承認が各 ID に正しく対応し、host が全て応答するまで継続推論 0（`a_held_batch_waits_for_the_host_and_a_denial_reaches_the_model_as_an_error`） |
+| 保証できない環境では起動しない | bwrap 欠落・catalog 不正（重複名・非 object schema）・名前空間に `lo` 以外が存在・直接接続が `ENETUNREACH` でない、のいずれでも起動失敗。bwrap 欠落時は子 0 件（`a_missing_bubblewrap_refuses_to_start_and_spawns_nothing`、`an_unrepresentable_catalog_is_refused_at_start`） |
+
+## 1A-ii
+
+`the_child_reaches_only_the_allowed_destination_and_sees_no_host_state`: bwrap 内で `ENETUNREACH`（v4 文書用・v4 公開・v6）、中継は許可宛先 `api.anthropic.com:443` のみ 200 でトンネル、`example.com:443` は 403、`/` は `dev home lib64 nix proc run session tmp work` のみ、PID 2、host の workspace・HOME・runtime dir・fake core socket・fake keyring・`/etc/passwd` は全て不可視。`the_effective_catalog_...`: SDK 実効 tools は `mcp__evorch__*` のみ（組み込み 0）、mcp_servers は `evorch` 1 個（外部 0）、mock が受けた `tools` も同一。
+
+## 1A-iii 資源（Node 24.19.0、SDK 0.3.329、Claude Code 2.1.329、linux 7.3.6-cachyos x86_64、bwrap、mock 応答 404 for `/api/claude_code/*`）
+
+`session_cost_is_measured` の出力（`MEASURE` 行）。1 session のプロセスは bwrap 2（launcher と PID namespace init）・node 1（comm は `MainThread`）・claude 1 の計 4。入力待ち（ready 後・1 turn 後）のプロセス木 RSS は約 266–283 MiB / 約 287–298 MiB、PSS は約 254–274 MiB / 約 275–289 MiB。起動（bwrap 起動から ready）は約 0.33–0.42 s（Claude Code 実体の SHA-256 検証 約 0.18 s は別）で、環境により `start→ready` が 2.5 s 程度まで揺れた回がある。`/api/claude_code/settings` と `policy_limits` に mock が `{}` を 200 で返すと CLI の再試行で約 5.2 s かかる。CLI は `NONESSENTIAL_TRAFFIC` 無効化後も `api.anthropic.com:443` へ `POST /v1/messages`・`GET /api/claude_code/settings`・`GET /api/claude_code/policy_limits` を送るので、中継の許可宛先は当面この 1 件のホストで足りる。
+
+## 残存子 0
+
+終了（`shutdown`）、ホスト取消（process group kill）、MCP timeout のいずれの後も、試験開始時に採取した全 PID が消え、`SpawnLedger` の `registered == reaped`、未確認 0（`two_turns_...`、`cancelling_from_the_host_leaves_no_descendant`、`an_mcp_timeout_...`）。
+
+## 未検証（1B 以降）
+
+実認証面（K9）、transcript 副本の回収時点（run 終端・thread 削除）、runtime/routing 側の拒否・取消・承認待ちとの接続、Linux 以外（`flake.nix` の package は `x86_64-linux` のみ）、CI での bundle の nix build と `--ignored` 試験の実行。
+
+## レビュー指摘（ラウンド 1）後の launcher の制約
+
+- **上流は明示した loopback mock のみ。** `BridgeConfig::offline` は `LoopbackUpstream`（loopback アドレスと mock の CA ファイルが必須）と core 所有の `SpawnLedger` を必須引数に取る。公式宛先・実ネットワーク connector を選ぶ経路は launcher にない（中継の `global_only_connector` は `crates/sandbox` に残るが launcher からは使われない）。loopback 以外のアドレスは `LoopbackUpstream::new` が拒否する（`only_a_loopback_upstream_is_accepted`）。
+- **ledger 必須。** bwrap の probe と bridge の両方が同じ ledger に登録される。
+- **Ready 受理前の実効 catalog 照合。** 接続済みの `evorch` がちょうど 1 個で、その tools が host の catalog と一致しなければ `CatalogMismatch` で起動失敗（空・未接続・名前違い・不足・過剰・重複・外部 server・host catalog 空を `an_empty_unconnected_or_unexpected_effective_catalog_is_refused` で検査、正常系は E2E の全試験）。
+- **中継を作れないときの起動失敗。** `an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream`: 中継 socket のパスが `sun_path` を超える work_dir で起動すると `Spawn` エラー、ledger の登録 0、mock への到達 0、socket は残らない。
+- 再測定（同 head の別実行）では入力待ちの RSS が ready 後 約 317 MiB、1 ターン後 約 330 MiB で、上の測定（約 266–298 MiB）より大きい。ホスト負荷・実行順で揺れるため、範囲として約 266–331 MiB と読む。
