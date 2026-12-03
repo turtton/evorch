@@ -29,7 +29,8 @@ use providers::{ContentBlock, Message, Role};
 use crate::agent_loop::LoopState;
 use crate::context::CompactionCheckpoint;
 
-use self::cut::select_cut;
+pub(crate) use self::cut::BoundaryMode;
+use self::cut::{CutBoundary, select_cut};
 use self::estimator::estimate_tokens;
 use self::policy::{
     GuardDecision, SummarizerKindSel, ThresholdDecision, guard_decision, threshold_decision,
@@ -176,11 +177,17 @@ async fn compact_now_with(
             None => std::future::pending().await,
         }
     };
+    let boundary_mode = match reason {
+        CompactionReason::Automatic | CompactionReason::Manual | CompactionReason::Agent => {
+            BoundaryMode::AllowToolRounds
+        }
+        CompactionReason::Idle { .. } | CompactionReason::ModelSwitch => BoundaryMode::UserOnly,
+    };
     let result = tokio::select! {
         biased;
         _ = preparation_interrupted(&mut cancel) => Err(CompactionError::PrepareFailed("context preparation interrupted".into())),
         () = abort => Err(CompactionError::Interrupted),
-        result = compact_candidate(state, &mut candidate, reason, None, snapshot, &mut events, &mut operation) => result,
+        result = compact_candidate(state, &mut candidate, reason, boundary_mode, None, snapshot, &mut events, &mut operation) => result,
     };
     state.compaction.in_flight = false;
     state
@@ -230,10 +237,12 @@ async fn compact_now_with(
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_candidate(
     state: &mut LoopState,
     context: &mut crate::AgentContext,
     reason: CompactionReason,
+    boundary_mode: BoundaryMode,
     selected: Option<&str>,
     idle: Option<&crate::btw::BtwSnapshot>,
     events: &mut Vec<Event>,
@@ -283,7 +292,8 @@ pub(crate) async fn compact_candidate(
     }
 
     // Only model-switch checkpoints replace raw history for future compaction.
-    // Ordinary checkpoints keep their existing cut and summary input byte-for-byte.
+    // Ordinary checkpoints are re-summarized from raw history, but the new cut
+    // must advance past the existing replacement.
     // An idle compaction instead cuts the history the model was actually sent: the
     // raw text an ordinary checkpoint hides is neither summarized nor resent.
     let idle_compaction = matches!(reason, CompactionReason::Idle { .. });
@@ -304,6 +314,12 @@ pub(crate) async fn compact_candidate(
     let protected_checkpoint = context
         .latest_checkpoint()
         .filter(|checkpoint| checkpoint.protects_history);
+    let ordinary_raw_checkpoint = context
+        .latest_checkpoint()
+        .filter(|checkpoint| !checkpoint.protects_history && !idle_compaction);
+    let min_end = ordinary_raw_checkpoint.map_or(0, |checkpoint| {
+        indexed.partition_point(|(index, _)| *index <= checkpoint.range.1)
+    });
     let summary_index = protected_checkpoint.and_then(|checkpoint| {
         indexed.iter().position(|(index, message)| {
             *index == checkpoint.range.1 - 1 && message == &checkpoint.summary
@@ -313,6 +329,8 @@ pub(crate) async fn compact_candidate(
         &compaction_messages,
         settings.keep_recent_tokens,
         protected_prefix,
+        boundary_mode,
+        min_end,
     )
     .or_else(|| {
         // A large protected summary can itself exceed the next window even when
@@ -321,6 +339,7 @@ pub(crate) async fn compact_candidate(
         Some(cut::CutPlan {
             start,
             end: start + 1,
+            boundary: CutBoundary::User,
         })
     })
     .ok_or(CompactionError::NothingToCompact)?;
@@ -329,6 +348,7 @@ pub(crate) async fn compact_candidate(
             plan = cut::CutPlan {
                 start: summary_index,
                 end: summary_index + 1,
+                boundary: CutBoundary::User,
             };
         }
         // Expanding the raw replacement must also carry its existing summary into
@@ -354,7 +374,20 @@ pub(crate) async fn compact_candidate(
     let mapped_end = indexed
         .get(plan.end)
         .map_or(context.messages.len(), |(index, _)| *index);
-    plan.start = mapped_start;
+    plan.start = match ordinary_raw_checkpoint {
+        // A scope change can remove reasoning-only messages before the first
+        // projected message in the slice. Carry their raw indices forward, but
+        // do not widen the slice across any message still in the projection.
+        Some(checkpoint)
+            if checkpoint.range.0 < mapped_start
+                && indexed[..plan.start]
+                    .last()
+                    .is_none_or(|(index, _)| *index < checkpoint.range.0) =>
+        {
+            checkpoint.range.0
+        }
+        _ => mapped_start,
+    };
     plan.end = mapped_end;
     let protects_history = context
         .latest_checkpoint()
@@ -464,6 +497,7 @@ pub(crate) async fn compact_candidate(
         let input = SummaryInput {
             goal,
             compacted: &compacted,
+            boundary: plan.boundary,
         };
         if settings.summarizer == SummarizerKindSel::Structural {
             operation.path(event_bus::CompactionMode::Structural);
@@ -519,6 +553,7 @@ pub(crate) async fn compact_candidate(
                     &SummaryInput {
                         goal,
                         compacted: &messages,
+                        boundary: plan.boundary,
                     },
                     false,
                     protected,
@@ -885,6 +920,7 @@ async fn prepare_candidate(
                 state,
                 &mut candidate,
                 CompactionReason::ModelSwitch,
+                BoundaryMode::UserOnly,
                 Some(selected),
                 None,
                 &mut events,
@@ -1023,7 +1059,11 @@ async fn resummarize_history(
         state,
         CompactionReason::ModelSwitch,
         model_preference,
-        &SummaryInput { goal, compacted },
+        &SummaryInput {
+            goal,
+            compacted,
+            boundary: CutBoundary::User,
+        },
         true,
         protected,
         operation,

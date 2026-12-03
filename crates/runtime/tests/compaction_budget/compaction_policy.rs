@@ -170,7 +170,7 @@ async fn budget_exhaustion_blocks_further_compactions() {
 
 // Given: 手動圧縮で自動ラチェットが立ち、次の境界は閾値未満である
 // When: その後の provider 応答で使用量が再び閾値を超える
-// Then: 低使用率境界では圧縮せず、次の高使用率境界で自動圧縮を再開する
+// Then: 低使用率境界では圧縮せず、次の高使用率境界で切断位置の選択を再開する
 #[tokio::test]
 async fn automatic_ratchet_rearms_only_after_below_threshold_boundary() {
     let review_storage = support::ReviewStorage::new();
@@ -194,6 +194,7 @@ async fn automatic_ratchet_rearms_only_after_below_threshold_boundary() {
         SummarizerKind::Structural,
     );
     config.threshold = 0.4;
+    let window = config.context_window_tokens;
     let (runtime, bus) = runtime_with(model.clone(), config);
     let mut receiver = bus.subscribe();
     let run_id = runtime.delegate_background(
@@ -204,9 +205,17 @@ async fn automatic_ratchet_rearms_only_after_below_threshold_boundary() {
             ..RunConfig::default()
         },
     );
-    wait_for_calls(&model, 1).await;
+    model.wait_for_request(0).await;
     gate.notify_one();
-    wait_for_phase(&runtime, run_id, AgentRunPhase::Waiting).await;
+    loop {
+        if matches!(&receiver.recv().await.unwrap().kind,
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id: id, to: AgentRunPhase::Waiting, ..
+            }) if id == &run_id.to_string()
+        ) {
+            break;
+        }
+    }
     runtime
         .compact(run_id)
         .expect("manual compaction requested");
@@ -214,46 +223,62 @@ async fn automatic_ratchet_rearms_only_after_below_threshold_boundary() {
     runtime
         .send_message(run_id, "resume".to_string())
         .expect("run resumes");
-    wait_for_calls(&model, 2).await;
+    model.wait_for_request(1).await;
     gate.notify_one();
-    wait_for_calls(&model, 3).await;
+    model.wait_for_request(2).await;
+    let is_automatic_no_cut = |event: &event_bus::Event| {
+        matches!(
+            &event.kind,
+            EventKind::Diagnostic(d)
+                if d.code == event_bus::event::diagnostic_codes::COMPACTION_NOTHING_TO_COMPACT
+                    && d.detail.contains("reason=Automatic")
+        )
+    };
+    let mut events = receiver.drain_pending_snapshot();
+    assert!(!events.iter().any(is_automatic_no_cut));
     gate.notify_one();
-    wait_for_calls(&model, 4).await;
+    model.wait_for_request(3).await;
+    events.extend(receiver.drain_pending_snapshot());
     gate.notify_one();
-    let events = finish_and_collect(&runtime, &mut receiver, run_id).await;
+    assert_eq!(runtime.wait(run_id).await, Ok(AgentRunPhase::Done));
 
-    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| is_automatic_no_cut(event))
+            .count(),
+        1
+    );
+    let commits: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Compaction(event @ CompactionEvent::Compacted { .. }) => Some(event),
+            _ => None,
+        })
+        .collect();
+    let [
+        CompactionEvent::Compacted {
+            reason: CompactionReason::Manual,
+            checkpoint_id,
+            ..
+        },
+    ] = commits.as_slice()
+    else {
+        panic!("without a new boundary only the first cut commits: {commits:?}");
+    };
     let observed = model.observed().await;
     let threshold_tokens = (request.tool_tokens + 800) as f64;
     assert!((request.estimate(&observed[1]) as f64) < threshold_tokens);
     assert!((request.estimate(&observed[2]) as f64) < threshold_tokens);
-    let CompactionEvent::Compacted {
-        estimated_tokens_before,
-        estimated_tokens_after,
-        threshold,
-        context_window_tokens,
-        ..
-    } = &events[1]
-    else {
-        panic!("expected committed compaction");
-    };
-    assert!(*estimated_tokens_before as f64 >= *context_window_tokens as f64 * *threshold);
-    assert_eq!(*estimated_tokens_after, request.estimate(&observed[3]));
-    assert!(*estimated_tokens_after < *context_window_tokens);
-    assert!(matches!(
-        events[0],
-        CompactionEvent::Compacted {
-            reason: CompactionReason::Manual,
-            ..
-        }
-    ));
-    assert!(matches!(
-        events[1],
-        CompactionEvent::Compacted {
-            reason: CompactionReason::Automatic,
-            ..
-        }
-    ));
+    let last_tokens = request.estimate(&observed[3]);
+    assert!(last_tokens as f64 >= threshold_tokens);
+    assert!(
+        last_tokens < window,
+        "ratchet rearmed without hard-limit bypass"
+    );
+    assert!(observed[3].iter().flat_map(|m| &m.content).any(|block| matches!(
+        block, ContentBlock::Text { text } if text.starts_with(&format!("[COMPACTION CHECKPOINT {checkpoint_id}]"))
+    )));
 }
 
 struct BlockingSummaryModel {

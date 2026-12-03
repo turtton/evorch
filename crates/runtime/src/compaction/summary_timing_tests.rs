@@ -100,6 +100,7 @@ async fn streaming_summary_survives_former_three_hundred_second_deadline() {
     let start = tokio::time::Instant::now();
     let summary = summarizer(30, 11)
         .summarize(&SummaryInput {
+            boundary: crate::compaction::cut::CutBoundary::User,
             goal: Some("goal"),
             compacted: &[],
         })
@@ -113,6 +114,7 @@ async fn streaming_summary_survives_former_three_hundred_second_deadline() {
 async fn silent_summary_is_cancelled_at_idle_deadline() {
     let result = summarizer(91, 1)
         .summarize(&SummaryInput {
+            boundary: crate::compaction::cut::CutBoundary::User,
             goal: None,
             compacted: &[],
         })
@@ -127,6 +129,7 @@ async fn silent_summary_is_cancelled_at_idle_deadline() {
 async fn active_summary_still_has_overall_deadline() {
     let result = summarizer(30, 21)
         .summarize(&SummaryInput {
+            boundary: crate::compaction::cut::CutBoundary::User,
             goal: None,
             compacted: &[],
         })
@@ -141,6 +144,7 @@ async fn active_summary_still_has_overall_deadline() {
 async fn summary_exposes_reported_usage_for_run_budget_accounting() {
     let (summary, usage) = summarizer(1, 1)
         .summarize_with_usage(&SummaryInput {
+            boundary: crate::compaction::cut::CutBoundary::User,
             goal: None,
             compacted: &[],
         })
@@ -215,6 +219,7 @@ async fn summarize_with(usage_reported: bool, goal: &str) -> (Usage, Vec<Message
     }];
     let (summary, usage) = summarizer
         .summarize_with_usage(&SummaryInput {
+            boundary: crate::compaction::cut::CutBoundary::User,
             goal: Some(goal),
             compacted: &history,
         })

@@ -162,7 +162,7 @@ pub(crate) fn exhausted_reason(
     reason.push('\n');
     reason.push_str(&breakdown.render());
     reason.push_str(
-        "\nrecovery: send a follow-up that needs less context, resume from the retained checkpoint in a new run, select a model with a larger window or raise compaction.context_window_tokens, or lower compaction.keep_recent_tokens. A single turn that has no earlier completed turn cannot be cut yet.",
+        "\nrecovery: send a follow-up that needs less context, resume from the retained checkpoint in a new run, select a model with a larger window or raise compaction.context_window_tokens, or lower compaction.keep_recent_tokens. Compaction requires a message range that can be safely replaced.",
     );
     reason
 }
@@ -188,7 +188,7 @@ pub(crate) fn emit_nothing_to_compact(state: &LoopState, reason: CompactionReaso
         DiagnosticSeverity::Warning,
         diagnostic_codes::COMPACTION_NOTHING_TO_COMPACT,
         format!(
-            "{}\nreason={reason:?} estimated_tokens={estimated} window_tokens={window} basis: {}\n{}\nno cut point at a completed turn boundary is available (typically one long turn with no earlier completed turn); reported once until a compaction commits",
+            "{}\nreason={reason:?} estimated_tokens={estimated} window_tokens={window} basis: {}\n{}\nno safely replaceable message range is available; reported once until a compaction commits",
             CompactionError::NothingToCompact,
             basis.describe(),
             breakdown.render(),

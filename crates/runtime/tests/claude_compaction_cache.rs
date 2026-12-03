@@ -1,5 +1,7 @@
 //! Claude subscription compaction through the runtime, routing and HTTP/SSE.
 //! Cache tokens are derived from captured input bytes, not production billing.
+#[path = "support/compaction_read_gate.rs"]
+mod compaction_read_gate;
 mod support;
 
 use std::collections::HashMap;
@@ -55,7 +57,7 @@ struct Captured {
 }
 
 #[derive(Clone, Default)]
-struct ClaudeEndpoint(Arc<Mutex<Vec<Captured>>>);
+struct ClaudeEndpoint(Arc<Mutex<Vec<Captured>>>, bool);
 
 impl Respond for ClaudeEndpoint {
     fn respond(&self, request: &Request) -> ResponseTemplate {
@@ -103,7 +105,7 @@ impl Respond for ClaudeEndpoint {
             cached,
         });
         let (block, reason) = match index {
-            0 | 2 => (
+            index if index == 0 || index == 2 || (index == 1 && self.1) => (
                 json!({"type":"tool_use","id":format!("read-{index}"),"name":"_read","input":{"index":index}}),
                 "tool_use",
             ),
@@ -177,9 +179,18 @@ async fn through_phase(
 
 #[tokio::test]
 async fn claude_subscription_compaction_replaces_history_once_then_reuses_the_prefix() {
+    claude_compaction_case(false).await;
+}
+
+#[tokio::test]
+async fn claude_subscription_tool_round_compaction_reuses_the_new_prefix() {
+    claude_compaction_case(true).await;
+}
+
+async fn claude_compaction_case(tool_loop: bool) {
     let review_storage = support::ReviewStorage::new();
     let server = MockServer::start().await;
-    let endpoint = ClaudeEndpoint::default();
+    let endpoint = ClaudeEndpoint(Arc::default(), tool_loop);
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(
@@ -231,7 +242,12 @@ async fn claude_subscription_compaction_replaces_history_once_then_reuses_the_pr
     let bus = Arc::new(EventBus::new(1024));
     let mut receiver = bus.subscribe();
     let mut executor = ToolExecutor::new(bus.clone());
-    executor.register(Arc::new(Read)).unwrap();
+    let gated = Arc::new(compaction_read_gate::ReadGate::second_read(Read));
+    if tool_loop {
+        executor.register(gated.clone()).unwrap();
+    } else {
+        executor.register(Arc::new(Read)).unwrap();
+    }
     let runtime = compose_runtime(RuntimeComposition {
         model_catalog_dir: Some(test_support::model_catalog_dir()),
         user_config_dir: Some(directory.path().join("empty-user-config")),
@@ -253,16 +269,28 @@ async fn claude_subscription_compaction_replaces_history_once_then_reuses_the_pr
         Role::Worker,
         "Preserve this original goal".into(),
         RunConfig {
-            interactive: true,
+            interactive: !tool_loop,
             ..Default::default()
         },
     );
-    let mut events = through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
-    runtime.compact(run).unwrap();
-    review_storage.attach(&runtime);
-    runtime
-        .send_message(run, "Continue after this boundary".into())
-        .unwrap();
+    let mut events = if tool_loop {
+        tokio::select! {
+            () = gated.started.notified() => {}
+            phase = runtime.wait(run) => panic!("run ended before its second read: {phase:?}"),
+        }
+        runtime.compact(run).unwrap();
+        review_storage.attach(&runtime);
+        gated.release.notify_one();
+        Vec::new()
+    } else {
+        let events = through_phase(&mut receiver, run, AgentRunPhase::Waiting).await;
+        runtime.compact(run).unwrap();
+        review_storage.attach(&runtime);
+        runtime
+            .send_message(run, "Continue after this boundary".into())
+            .unwrap();
+        events
+    };
     events.extend(through_phase(&mut receiver, run, AgentRunPhase::Done).await);
     assert_eq!(runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
 
@@ -384,4 +412,26 @@ async fn claude_subscription_compaction_replaces_history_once_then_reuses_the_pr
     };
     assert_eq!(fingerprint(0), fingerprint(1));
     assert_eq!(fingerprint(2), fingerprint(3));
+    if tool_loop {
+        let messages = captured[2].wire["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(
+            messages[0]["content"][0]["text"],
+            "Preserve this original goal"
+        );
+        let tail = &messages[messages.len() - 3..];
+        let checkpoint = starts[2].1.as_deref().unwrap();
+        assert!(tail[0]["content"].as_array().unwrap().iter().any(|block| {
+            block["text"].as_str().is_some_and(|text| {
+                text.starts_with(&format!("[COMPACTION CHECKPOINT {checkpoint}]\n"))
+            })
+        }));
+        assert_eq!(tail[1]["role"], "assistant");
+        assert_eq!(tail[1]["content"][0]["type"], "tool_use");
+        assert_eq!(tail[1]["content"][0]["id"], "read-1");
+        assert_eq!(tail[2]["role"], "user");
+        assert_eq!(tail[2]["content"][0]["type"], "tool_result");
+        assert_eq!(tail[2]["content"][0]["tool_use_id"], "read-1");
+        assert!(!captured[2].wire.to_string().contains("read-0"));
+    }
 }

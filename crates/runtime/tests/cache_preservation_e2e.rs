@@ -8,6 +8,8 @@ mod btw_cache;
 #[path = "cache_preservation_e2e/codex_catalog.rs"]
 mod codex_catalog_cache;
 mod codex_run_identity_cache;
+#[path = "support/compaction_read_gate.rs"]
+mod compaction_read_gate;
 mod delegation_question_cache;
 #[path = "encrypted_reasoning_cache/mod.rs"]
 mod encrypted_reasoning_cache;
@@ -7179,6 +7181,128 @@ fn verify_official_compaction_trace(harness: &Harness, run: RunId, events: &[Eve
                 cached >= previous_input,
                 "request {index}: cached={cached}, previous input={previous_input}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn tool_round_compaction_replaces_history_once_on_openai_and_codex() {
+    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
+        let review_storage = support::ReviewStorage::new();
+        let official = matches!(wire, Wire::Codex);
+        let mut script = vec![read_response(0), read_response(1)];
+        if official {
+            script.push(ScriptedResponse::compaction(
+                "compact",
+                MODEL,
+                "tool-loop-blob",
+            ));
+        }
+        script.extend([read_response(2), text_response("done")]);
+        let read = Arc::new(compaction_read_gate::ReadGate::second_read(BulkRead));
+        let mut harness = harness_with_catalog(
+            wire,
+            MODEL,
+            None,
+            script,
+            1_000_000,
+            read.clone(),
+            Vec::new(),
+            None,
+            0.5,
+            |config| config.compaction.keep_recent_tokens = 1,
+        );
+        review_storage.attach(&harness.runtime);
+        let goal = "Read the three files without another instruction";
+        let run =
+            harness
+                .runtime
+                .delegate_background(Role::Worker, goal.into(), RunConfig::default());
+        tokio::select! {
+            () = read.started.notified() => {}
+            phase = harness.runtime.wait(run) => panic!("run ended before its second read: {phase:?}"),
+        }
+        harness.runtime.compact(run).unwrap();
+        read.release.notify_one();
+        let events = through_phase(&mut harness.receiver, run, AgentRunPhase::Done).await;
+
+        if official {
+            verify_official_compaction_trace(&harness, run, &events);
+        } else {
+            verify_trace(&harness, run, &events, 1);
+        }
+        let requests = harness.mock.recorded_requests();
+        let requests: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == wire.path())
+            .map(|r| &r.body)
+            .collect();
+        let generated: Vec<_> = requests
+            .iter()
+            .copied()
+            .filter(|r| !is_compaction_trigger_request(r))
+            .collect();
+        assert_eq!(generated.len(), 4);
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            EventKind::Compaction(CompactionEvent::Compacted {
+                run_id, reason: CompactionReason::Manual, compacted_range_start: 2,
+                compacted_range_end: 4, ..
+            }) if run_id == &run.to_string()
+        )));
+        match wire {
+            Wire::ChatCompletions => {
+                let retained = generated[2]["messages"].as_array().unwrap();
+                let end = retained.len();
+                assert_eq!(retained[end - 2]["tool_calls"][0]["id"], "call-1");
+                assert_eq!(retained[end - 1]["tool_call_id"], "call-1");
+                assert!(!generated[2].to_string().contains("call-0"));
+            }
+            Wire::Responses | Wire::Codex => {
+                let retained = generated[2]["input"].as_array().unwrap();
+                let tail = &retained[retained.len() - 4..];
+                assert_eq!(tail[0]["role"], "user");
+                assert_eq!(tail[0]["content"][0]["text"], goal);
+                assert_eq!(tail[2]["type"], "function_call");
+                assert_eq!(tail[2]["call_id"], "call-1");
+                assert_eq!(tail[3]["type"], "function_call_output");
+                assert_eq!(tail[3]["call_id"], "call-1");
+                assert!(!generated[2].to_string().contains("call-0"));
+                if official {
+                    assert_eq!(tail[1]["type"], "compaction");
+                    assert_eq!(tail[1]["encrypted_content"], "tool-loop-blob");
+                    let request = requests
+                        .iter()
+                        .find(|r| is_compaction_trigger_request(r))
+                        .unwrap();
+                    let input = request["input"].as_array().unwrap();
+                    assert_eq!(request["tools"], generated[0]["tools"]);
+                    let developer_items = |request: &Value| {
+                        request["input"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|item| item["role"] == "developer")
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(developer_items(request), developer_items(generated[0]));
+                    let history: Vec<_> = input
+                        .iter()
+                        .filter(|item| {
+                            item["role"] != "developer" && item["type"] != "compaction_trigger"
+                        })
+                        .collect();
+                    assert_eq!(history.len(), 2);
+                    assert_eq!(history[0]["type"], "function_call");
+                    assert_eq!(history[0]["call_id"], "call-0");
+                    assert_eq!(history[1]["type"], "function_call_output");
+                    assert_eq!(history[1]["call_id"], "call-0");
+                } else {
+                    let affinity = generated[0]["prompt_cache_key"].as_str().unwrap();
+                    assert_eq!(affinity, run.to_string());
+                    assert!(generated.iter().all(|r| r["prompt_cache_key"] == affinity));
+                }
+            }
         }
     }
 }

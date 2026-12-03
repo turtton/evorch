@@ -1,6 +1,7 @@
 use super::*;
 use crate::continuity::Continuity;
 use crate::restore::{RestoredState, RunRestoreDescriptor};
+use event_bus::{CompactionEvent, EventKind};
 use providers::{Message, Role as MessageRole};
 use serde_json::json;
 
@@ -1281,6 +1282,305 @@ impl AgentModel for FailedProtectedSummaryModel {
         Err(crate::RuntimeError::Model {
             reason: "summary model unavailable".into(),
         })
+    }
+}
+
+fn push_read_round(context: &mut AgentContext, id: &str) {
+    context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: id.into(),
+            name: "read".into(),
+            input: json!({"path":format!("{id}.txt")}),
+        }],
+    });
+    context.push_tool_result(id, tools::ToolResult::success(format!("evidence for {id}")));
+}
+
+#[tokio::test]
+async fn tool_round_checkpoint_progress_uses_raw_indices_and_never_revives_old_calls() {
+    for (closed, with_follow_up) in [(false, false), (true, true), (true, false)] {
+        let (_dir, _storage, runtime, mut state) = stored_fixture().await;
+        let run = state.caller_run_id();
+        let capture = Arc::new(ReplayCompactor::default());
+        state.shared.model = capture.clone();
+        state.context.messages.clear();
+        state.context.push_system("system");
+        state.context.push_user("goal");
+        state.context.push_assistant(Message {
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::Text { text: "ack".into() }],
+        });
+        for id in ["hidden-1", "hidden-2"] {
+            use crate::context::responses_replay_tests::{opaque, scope};
+            state.context.push_assistant(opaque(id, scope("old")));
+        }
+        state.context.responses_replay =
+            crate::ResponsesReplayState::reset(state.context.messages.len());
+        state.context.push_user("instruction 2");
+        push_read_round(&mut state.context, "first");
+        let first_end = state.context.messages.len();
+        push_read_round(&mut state.context, "second");
+        let mut events = state.shared.bus.subscribe();
+        let first = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+            .await
+            .unwrap();
+        assert_eq!(first.compacted_range, (2, first_end));
+        assert_eq!(
+            state.context.visible_messages()[3..],
+            state.context.messages[first_end..]
+        );
+        let first_checkpoint = state.context.latest_checkpoint().unwrap().clone();
+        assert!(!first_checkpoint.protects_history);
+
+        let second_end = if closed {
+            state.context.push_assistant(Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "final answer ".repeat(500),
+                }],
+            });
+            state.shared.compaction.keep_recent_tokens = 64;
+            let end = state.context.messages.len();
+            if with_follow_up {
+                state.context.push_user("instruction 3");
+            }
+            end
+        } else {
+            let end = state.context.messages.len();
+            push_read_round(&mut state.context, "third");
+            end
+        };
+        state.compaction.turn_counter += 10;
+        state.compaction.compacted_this_boundary = false;
+        let attempts = state.compaction.compaction_count;
+        let second = crate::compaction::compact_now(&mut state, CompactionReason::Manual).await;
+        let committed: Vec<_> = events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Compaction(event @ CompactionEvent::Compacted { .. }) => Some(event),
+                _ => None,
+            })
+            .collect();
+        let captured = capture.0.lock().unwrap();
+        if closed && !with_follow_up {
+            assert_eq!(
+                second,
+                Err(crate::compaction::CompactionError::NothingToCompact)
+            );
+            assert_eq!(state.context.latest_checkpoint(), Some(&first_checkpoint));
+            assert_eq!(captured.len(), 1, "no second summarization request");
+            assert_eq!(committed.len(), 1);
+            assert_eq!(state.compaction.compaction_count, attempts);
+        } else {
+            let second = second.unwrap();
+            assert_eq!(second.compacted_range, (2, second_end));
+            assert!(second.compacted_range.1 > first.compacted_range.1);
+            assert_ne!(first.checkpoint_id, second.checkpoint_id);
+            let visible = state.context.visible_messages();
+            let checkpoint = state.context.latest_checkpoint().unwrap();
+            assert_eq!(visible[2], checkpoint.summary);
+            assert_eq!(visible[3..], state.context.messages[second_end..]);
+            assert_eq!(checkpoint.id, second.checkpoint_id);
+            assert_eq!(committed.len(), 2);
+            assert!(matches!(&committed[1],
+                CompactionEvent::Compacted {
+                    checkpoint_id, compacted_range_start: 2, compacted_range_end, ..
+                } if checkpoint_id == &checkpoint.id && *compacted_range_end == second_end
+            ));
+            let expected = state
+                .context
+                .compaction_view()
+                .into_iter()
+                .filter_map(|(index, message)| {
+                    (index >= 2 && index < second_end).then_some(message)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                captured[1], expected,
+                "the requested slice matches the raw replacement"
+            );
+        }
+        runtime.cancel(run).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn model_switch_fit_carries_the_old_raw_start_when_reasoning_is_no_longer_projected() {
+    use crate::context::responses_replay_tests::{opaque, scope};
+
+    let (_dir, _storage, runtime, mut state) = stored_fixture().await;
+    let run = state.caller_run_id();
+    let model = Arc::new(ReplayCompactor::default());
+    state.shared.model = model.clone();
+    state.shared.compaction.threshold = 0.0;
+    state.context.messages.clear();
+    state.context.push_system("system");
+    state.context.push_user("goal");
+    let source = scope("A");
+    state
+        .context
+        .responses_replay
+        .prepare(Some(source.clone()), 2);
+    state
+        .context
+        .push_assistant(opaque("previously-replayed", source));
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text { text: "ack".into() }],
+    });
+    state.context.push_user("instruction 2");
+    let first = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+        .await
+        .unwrap();
+    assert_eq!(first.compacted_range, (2, 4));
+    state.context.push_assistant(Message {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "answer".into(),
+        }],
+    });
+    state.context.push_user("instruction 3");
+
+    crate::compaction::prepare_model_switch(&mut state, "codex/B", false, None)
+        .await
+        .unwrap();
+
+    let checkpoint = state.context.latest_checkpoint().unwrap();
+    assert_eq!(checkpoint.range, (2, 6));
+    assert_ne!(checkpoint.id, first.checkpoint_id);
+    let captured = model.0.lock().unwrap();
+    assert_eq!(captured[0], state.context.messages[2..4]);
+    assert_eq!(captured[1], state.context.messages[3..6]);
+    runtime.cancel(run).unwrap();
+}
+
+#[tokio::test]
+async fn runtime_model_summary_and_structural_fallback_use_the_selected_boundary() {
+    let mut requests = Vec::new();
+    for in_progress in [false, true] {
+        let (_dir, _storage, runtime, mut state) = stored_fixture().await;
+        let run = state.caller_run_id();
+        let capture = Arc::new(FailedProtectedSummaryModel::default());
+        state.shared.model = capture.clone();
+        state.shared.compaction.summarizer = crate::compaction::policy::SummarizerKindSel::Model;
+        state.shared.compaction.max_summary_bytes = 4096;
+        state.context.messages.clear();
+        state.context.push_system("system");
+        state.context.push_user("goal\nline two");
+        push_read_round(&mut state.context, "completed");
+        if in_progress {
+            push_read_round(&mut state.context, "retained");
+        } else {
+            state.context.push_user("next instruction");
+        }
+        let outcome = crate::compaction::compact_now(&mut state, CompactionReason::Manual)
+            .await
+            .unwrap();
+        assert_eq!(outcome.compacted_range, (2, 4));
+        let request = capture.0.lock().unwrap().pop().unwrap();
+        assert_eq!(request[1..3], state.context.messages[2..4]);
+        assert!(outcome.summary.contains("goal\nline two"));
+        if in_progress {
+            assert!(outcome.summary.contains("still in progress"));
+            assert!(outcome.summary.contains("evidence for completed"));
+            assert!(!outcome.summary.contains("evidence for retained"));
+        } else {
+            assert!(!outcome.summary.contains("still in progress"));
+        }
+        requests.push(request);
+        runtime.cancel(run).unwrap();
+    }
+    let ContentBlock::Text { text } = &mut requests[0].last_mut().unwrap().content[0] else {
+        panic!("last summary message must be text");
+    };
+    let insertion = text.find("\n\nOriginal session goal").unwrap();
+    text.insert_str(insertion, "\nThis turn is still in progress: distinguish the current request and constraints, completed work and its results, and unresolved items; do not infer the results of later tool rounds or a final answer.");
+    assert_eq!(
+        serde_json::to_vec(&requests[0]).unwrap(),
+        serde_json::to_vec(&requests[1]).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn live_tool_round_cuts_are_not_enabled_for_idle_or_model_switch_fit() {
+    use crate::compaction::{BoundaryMode, CompactionError, compact_candidate, compact_now};
+
+    for reason in [
+        CompactionReason::Automatic,
+        CompactionReason::Manual,
+        CompactionReason::Agent,
+    ] {
+        let (_dir, _storage, runtime, mut state) = stored_fixture().await;
+        let run = state.caller_run_id();
+        let capture = Arc::new(ReplayCompactor::default());
+        state.shared.model = capture.clone();
+        state.shared.compaction.threshold = 0.0;
+        state.context.messages.clear();
+        state.context.push_system("system");
+        state.context.push_user("goal");
+        push_read_round(&mut state.context, "completed");
+        push_read_round(&mut state.context, "retained");
+        if reason == CompactionReason::Agent {
+            state.context.push_assistant(Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "pending-compaction-tool".into(),
+                    name: "compact".into(),
+                    input: json!({}),
+                }],
+            });
+        }
+
+        assert!(!crate::compaction::idle::has_safe_cut(&state.context, 1));
+        let mut candidate = state.context.clone();
+        let mut events = Vec::new();
+        let mut operation =
+            crate::compaction::progress::Operation::new(state.shared.bus.clone(), run.to_string());
+        assert_eq!(
+            compact_candidate(
+                &mut state,
+                &mut candidate,
+                CompactionReason::Idle {
+                    threshold_percent: 10,
+                    delay_minutes: 1
+                },
+                BoundaryMode::UserOnly,
+                None,
+                None,
+                &mut events,
+                &mut operation,
+            )
+            .await,
+            Err(CompactionError::NothingToCompact)
+        );
+        assert!(events.is_empty());
+        assert_eq!(candidate, state.context);
+        let raw_len = state.context.messages.len();
+        crate::compaction::prepare_model_switch(&mut state, "codex/B", false, None)
+            .await
+            .unwrap();
+        assert!(state.context.checkpoints().is_empty());
+        assert!(capture.0.lock().unwrap().is_empty());
+        // Remove the model-switch notice but retain the committed snapshot revision.
+        state.context.messages.truncate(raw_len);
+        let outcome = compact_now(&mut state, reason).await.unwrap();
+        let end = outcome.compacted_range.1;
+        assert_eq!(
+            end,
+            if reason == CompactionReason::Agent {
+                6
+            } else {
+                4
+            }
+        );
+        assert_eq!(
+            state.context.visible_messages()[3..],
+            state.context.messages[end..]
+        );
+        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        runtime.cancel(run).unwrap();
     }
 }
 

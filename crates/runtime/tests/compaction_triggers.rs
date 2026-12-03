@@ -741,7 +741,7 @@ async fn manual_compact_at_next_boundary_is_rejected_during_cooldown() {
 }
 
 #[tokio::test]
-async fn manual_compact_succeeds_after_cooldown_expires() {
+async fn manual_compact_reaches_cut_selection_after_cooldown_expires() {
     let review_storage = support::ReviewStorage::new();
     // Given: a first manual compaction at turn 2 and enough held turns to reach turn 8.
     let gate = Arc::new(Notify::new());
@@ -768,9 +768,12 @@ async fn manual_compact_succeeds_after_cooldown_expires() {
             ..RunConfig::default()
         },
     );
-    wait_for_observed_calls(&model, 1).await;
+    model.wait_for_request(0).await;
     gate.notify_one();
-    wait_for_phase(&runtime, run_id, AgentRunPhase::Waiting).await;
+    single_turn_overflow::through(&mut receiver, run_id, |phase| {
+        phase == AgentRunPhase::Waiting
+    })
+    .await;
     runtime
         .compact(run_id)
         .expect("first manual request accepted");
@@ -779,29 +782,42 @@ async fn manual_compact_succeeds_after_cooldown_expires() {
         .send_message(run_id, "first-resume".to_string())
         .expect("waiting run resumes");
     for expected in 2..=6 {
-        wait_for_observed_calls(&model, expected).await;
+        model.wait_for_request(expected - 1).await;
         gate.notify_one();
     }
-    wait_for_observed_calls(&model, 7).await;
+    model.wait_for_request(6).await;
 
     // When: a new manual generation is requested six turns after the first compaction.
     runtime
         .compact(run_id)
         .expect("later manual request accepted");
     gate.notify_one();
-    wait_for_observed_calls(&model, 8).await;
+    let last_request = model.wait_for_request(7).await;
     gate.notify_one();
-    let events = finish_and_collect(&runtime, &mut receiver, run_id).await;
+    assert_eq!(runtime.wait(run_id).await, Ok(AgentRunPhase::Done));
+    let events =
+        single_turn_overflow::through(&mut receiver, run_id, |phase| phase == AgentRunPhase::Done)
+            .await;
 
-    // Then: cooldown expiry permits a second manual checkpoint.
-    assert_eq!(events.len(), 2);
-    assert!(events.iter().all(|event| matches!(
-        event,
+    // The second attempt was not blocked by cooldown; the history has no newer cut.
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::Diagnostic(d)
+            if d.code == event_bus::event::diagnostic_codes::COMPACTION_NOTHING_TO_COMPACT
+                && d.detail.contains("reason=Manual")
+    )));
+    let commits = single_turn_overflow::compacted(&events);
+    let [
         CompactionEvent::Compacted {
             reason: CompactionReason::Manual,
+            checkpoint_id,
             ..
-        }
-    )));
+        },
+    ] = commits.as_slice()
+    else {
+        panic!("only the first manual attempt can commit: {commits:?}");
+    };
+    assert_eq!(checkpoint_ids(&last_request), [checkpoint_id.as_str()]);
 }
 
 #[tokio::test]
@@ -844,42 +860,42 @@ async fn context_limit_retries_compaction_during_cooldown_before_stopping() {
     // cannot shrink its protected tail, so it must stop with the window error.
     assert_eq!(runtime.wait(run).await, Ok(AgentRunPhase::Error));
     let mut compacted = Vec::new();
-    let failure_reason = timeout(Duration::from_secs(5), async {
-        loop {
-            let event = receiver.recv().await.expect("event bus remains open");
-            match event.kind {
-                EventKind::Compaction(event @ CompactionEvent::Compacted { .. }) => {
-                    compacted.push(event)
-                }
-                EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                    run_id,
-                    to: AgentRunPhase::Error,
-                    reason,
-                    ..
-                }) if run_id == run.to_string() => break reason,
-                _ => {}
+    let mut nothing_to_compact = false;
+    let failure_reason = loop {
+        let event = receiver.recv().await.expect("event bus remains open");
+        match event.kind {
+            EventKind::Compaction(event @ CompactionEvent::Compacted { .. }) => {
+                compacted.push(event)
             }
+            EventKind::Diagnostic(d)
+                if d.code == event_bus::event::diagnostic_codes::COMPACTION_NOTHING_TO_COMPACT
+                    && d.detail.contains("reason=Automatic") =>
+            {
+                nothing_to_compact = true;
+            }
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                run_id,
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) if run_id == run.to_string() => break reason,
+            _ => {}
         }
-    })
-    .await
-    .expect("error event timeout");
+    };
     assert!(
         failure_reason
             .unwrap_or_default()
             .contains("ContextWindowExhausted")
     );
-    assert_eq!(compacted.len(), 2);
+    assert_eq!(compacted.len(), 1, "the only boundary cannot advance");
+    assert!(
+        nothing_to_compact,
+        "the hard-limit attempt bypassed cooldown"
+    );
     assert!(matches!(
         compacted[0],
         CompactionEvent::Compacted {
             reason: CompactionReason::Manual,
-            ..
-        }
-    ));
-    assert!(matches!(
-        compacted[1],
-        CompactionEvent::Compacted {
-            reason: CompactionReason::Automatic,
             ..
         }
     ));
@@ -988,7 +1004,7 @@ mod single_turn_overflow {
     }
 
     /// Events up to and including the first phase change of `run` that `stop` accepts.
-    async fn through(
+    pub(super) async fn through(
         receiver: &mut EventReceiver,
         run: RunId,
         stop: fn(AgentRunPhase) -> bool,
@@ -1032,7 +1048,7 @@ mod single_turn_overflow {
             .expect("the run reached a terminal phase")
     }
 
-    fn compacted(events: &[Event]) -> Vec<&CompactionEvent> {
+    pub(super) fn compacted(events: &[Event]) -> Vec<&CompactionEvent> {
         events
             .iter()
             .filter_map(|event| match &event.kind {
@@ -1413,7 +1429,8 @@ mod single_turn_overflow {
     // with nothing to cut / When: each boundary retries compaction / Then: one warning
     #[tokio::test]
     async fn nothing_to_compact_is_reported_once_across_boundaries() {
-        let mut config = settings(1_000_000, 50, 1);
+        // Cross the trigger, but let the keep target cover the entire tool loop.
+        let mut config = settings(1_000_000, 1_000_000, 1);
         let [one, two, five] = estimate_with(40, &config, |probe| {
             // Boundary estimates after 1, 2 and 5 completed tool calls.
             [1, 2, 5].map(|pairs| {
@@ -1450,5 +1467,200 @@ mod single_turn_overflow {
             warnings[0].run_id.as_deref(),
             Some(run.to_string().as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_compaction_finishes_a_tool_loop_without_another_user_instruction() {
+        let mut config = settings(1_000_000, 1, 1);
+        config.threshold = 1.0;
+        let repeats = 160;
+        let [two, three] = estimate_with(repeats, &config, |probe| {
+            [2, 3].map(|pairs| {
+                let mut history = vec![
+                    probe.system.clone(),
+                    text_message(MessageRole::User, "goal"),
+                ];
+                history.extend(loop_messages(pairs, repeats));
+                probe.estimate(&history)
+            })
+        })
+        .await;
+        config.context_window_tokens = u64::midpoint(two, three);
+        let window = config.context_window_tokens;
+        let model = Arc::new(ScriptedModel::new(
+            (0..4)
+                .map(|index| Ok(read_call(index)))
+                .chain([Ok(text_response("finished", FinishReason::Stop))]),
+        ));
+        let (runtime, bus) = runtime_reading(Arc::clone(&model), config, repeats);
+        let mut receiver = bus.subscribe();
+        let run = runtime.delegate_background(Role::Worker, "goal".into(), RunConfig::default());
+
+        let events = through(&mut receiver, run, is_terminal).await;
+
+        assert_eq!(terminal(&events), (AgentRunPhase::Done, None));
+        let commits = compacted(&events);
+        let [
+            CompactionEvent::Compacted {
+                reason: CompactionReason::Automatic,
+                checkpoint_id,
+                compacted_range_start: 2,
+                compacted_range_end: 6,
+                estimated_tokens_before,
+                estimated_tokens_after,
+                ..
+            },
+        ] = commits.as_slice()
+        else {
+            panic!("expected one automatic cut through the first two reads: {commits:?}");
+        };
+        assert!(*estimated_tokens_before >= window);
+        assert!(*estimated_tokens_after < window);
+        let observed = model.observed().await;
+        assert_eq!(observed.len(), 5);
+        assert_eq!(observed[3][0..2], observed[2][0..2]);
+        assert_eq!(checkpoint_ids(&observed[3]), [checkpoint_id.as_str()]);
+        assert_eq!(observed[3][3..], loop_messages(3, repeats)[4..]);
+        assert_eq!(observed[4][..observed[3].len()], observed[3]);
+        assert!(tool_result(&observed[4], "call-3").is_some());
+    }
+
+    #[tokio::test]
+    async fn tool_round_checkpoints_advance_in_generated_inputs() {
+        async fn wait_for_interactive_boundary(
+            receiver: &mut event_bus::EventReceiver,
+            run: RunId,
+        ) -> Vec<Event> {
+            let events = through(receiver, run, |phase| {
+                is_waiting(phase) || is_terminal(phase)
+            })
+            .await;
+            assert_eq!(terminal_or_waiting(&events), AgentRunPhase::Waiting);
+            events
+        }
+        for close_turn in [false, true] {
+            let review_storage = support::ReviewStorage::new();
+            let gate = Arc::new(Notify::new());
+            let model = Arc::new(ScriptedModel::gated(
+                [
+                    Ok(text_response("ack", FinishReason::Stop)),
+                    Ok(read_call(0)),
+                    Ok(read_call(1)),
+                    Ok(if close_turn {
+                        text_response(&"final answer ".repeat(300), FinishReason::Stop)
+                    } else {
+                        read_call(2)
+                    }),
+                    Ok(text_response("finished", FinishReason::Stop)),
+                ],
+                gate.clone(),
+            ));
+            let (runtime, bus) =
+                runtime_reading(Arc::clone(&model), settings(1_000_000, 64, 0), 40);
+            review_storage.attach(&runtime);
+            let mut receiver = bus.subscribe();
+            let run = runtime.delegate_background(
+                Role::Worker,
+                "goal".into(),
+                RunConfig {
+                    interactive: true,
+                    keep_alive: true,
+                    ..RunConfig::default()
+                },
+            );
+
+            gate.notify_one();
+            wait_for_interactive_boundary(&mut receiver, run).await;
+            runtime.send_message(run, "instruction 2".into()).unwrap();
+            model.wait_for_request(1).await;
+            gate.notify_one();
+            model.wait_for_request(2).await;
+            runtime.compact(run).unwrap();
+            gate.notify_one();
+            let first = model.wait_for_request(3).await;
+            assert!(tool_result(&first, "call-0").is_none());
+            assert!(tool_result(&first, "call-1").is_some());
+            let mut events = if close_turn {
+                gate.notify_one();
+                let events = wait_for_interactive_boundary(&mut receiver, run).await;
+                runtime.compact(run).unwrap();
+                runtime.send_message(run, "instruction 3".into()).unwrap();
+                events
+            } else {
+                runtime.compact(run).unwrap();
+                gate.notify_one();
+                Vec::new()
+            };
+            let second = model.wait_for_request(4).await;
+            gate.notify_one();
+            events.extend(wait_for_interactive_boundary(&mut receiver, run).await);
+            runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+            assert_eq!(runtime.wait(run).await, Ok(AgentRunPhase::Stopped));
+
+            let commits = compacted(&events);
+            let [
+                CompactionEvent::Compacted {
+                    checkpoint_id: first_id,
+                    compacted_range_start: 2,
+                    compacted_range_end: 6,
+                    ..
+                },
+                CompactionEvent::Compacted {
+                    checkpoint_id: second_id,
+                    compacted_range_start: 2,
+                    compacted_range_end: second_end,
+                    ..
+                },
+            ] = commits.as_slice()
+            else {
+                panic!("expected two compactions with advancing ranges: {commits:?}");
+            };
+            assert_eq!(*second_end, if close_turn { 9 } else { 8 });
+            assert_eq!(checkpoint_ids(&first), [first_id.as_str()]);
+            assert_eq!(checkpoint_ids(&second), [second_id.as_str()]);
+            assert!(tool_result(&second, "call-0").is_none());
+            assert!(tool_result(&second, "call-1").is_none());
+            if close_turn {
+                assert!(request_texts(&second).contains(&"instruction 3"));
+            } else {
+                assert!(tool_result(&second, "call-2").is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_manual_compaction_does_not_cut_an_unfinished_tool_loop() {
+        let review_storage = support::ReviewStorage::new();
+        let gate = Arc::new(Notify::new());
+        let model = Arc::new(ScriptedModel::gated(
+            [Ok(read_call(0)), Ok(read_call(1))],
+            gate.clone(),
+        ));
+        let (runtime, bus) = runtime_reading(Arc::clone(&model), settings(1_000_000, 1, 1), 40);
+        review_storage.attach(&runtime);
+        let mut events = bus.subscribe();
+        let run = runtime.delegate_background(Role::Worker, "goal".into(), RunConfig::default());
+        model.wait_for_request(0).await;
+        gate.notify_one();
+        model.wait_for_request(1).await;
+        gate.notify_one();
+        let before_stop = model.wait_for_request(2).await;
+        assert_eq!(before_stop[2..], loop_messages(2, 40));
+        runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
+        assert_eq!(runtime.wait(run).await, Ok(AgentRunPhase::Stopped));
+
+        let error = runtime
+            .compact_saved_chat(run, RunConfig::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::SavedCompactionFailed { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("no safe message range to replace"),
+            "{error}"
+        );
+        assert!(compacted(&events.drain_pending_snapshot()).is_empty());
+        assert_eq!(model.observed().await.len(), 3);
     }
 }

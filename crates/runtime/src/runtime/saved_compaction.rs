@@ -147,6 +147,7 @@ impl AgentRuntime {
             &mut state,
             &mut context,
             event_bus::CompactionReason::Manual,
+            crate::compaction::BoundaryMode::UserOnly,
             None,
             None,
             &mut events,
