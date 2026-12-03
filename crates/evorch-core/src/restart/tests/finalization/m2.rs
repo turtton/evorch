@@ -155,6 +155,116 @@ async fn bridge_flush_failure_never_completes_stage_five_or_releases_writer() {
     );
 }
 
+#[tokio::test]
+async fn planned_drain_completes_after_non_audit_oversize_rejection() {
+    planned_drain_with_rejection(false, false).await;
+}
+
+#[tokio::test]
+async fn planned_drain_completes_after_non_audit_secret_rejection() {
+    planned_drain_with_rejection(true, false).await;
+}
+
+#[tokio::test]
+async fn planned_drain_fails_after_audit_rejection_following_non_audit_rejection() {
+    planned_drain_with_rejection(true, true).await;
+}
+
+async fn planned_drain_with_rejection(secret: bool, reject_audit: bool) {
+    use event_bus::{
+        DiagnosticEvent, DiagnosticSeverity, Event, MessageEvent, event::diagnostic_codes,
+    };
+
+    let (_dir, mut host) = boot().await;
+    let core = RestartCoordinator::new(&host);
+    let diagnostic = |source: &str, code: &str, detail: String| {
+        Event::new(DiagnosticEvent {
+            source: source.into(),
+            severity: DiagnosticSeverity::Warning,
+            code: code.into(),
+            detail,
+            run_id: None,
+            thread_id: None,
+            call_id: None,
+        })
+    };
+    let rejected = if secret {
+        Event::new(MessageEvent::MessageCompleted {
+            run_id: "planned-drain-fixture".into(),
+            text: ["AK", "IA", &"Q".repeat(16)].concat(),
+        })
+    } else {
+        diagnostic("test", "oversize-observation", "x".repeat(300 * 1024))
+    };
+    let audit = diagnostic(
+        "sandbox",
+        diagnostic_codes::ESCALATION_REVIEW_MANIFEST,
+        "x".repeat(320 * 1024),
+    );
+    let marker = diagnostic("test", "after-planned-rejection", "saved".into());
+    let bus = host.runtime.event_bus();
+    bus.emit(rejected.clone());
+    if reject_audit {
+        bus.emit(audit.clone());
+    }
+    bus.emit(marker.clone());
+
+    let id = start(&mut host, &core).await;
+    // This fixture has no exec target. Even a successful drain must fail closed later.
+    assert!(core.wait_finalization(id).await.is_err());
+    let phase = core.snapshot().phase;
+    assert_eq!(phase, RestartPhase::FailedClosed);
+    let tx = saved(&host);
+    assert_eq!(
+        tx.phase,
+        storage::recovery::restart::RestartPhase::Invalidated
+    );
+    assert!(tx.manifest_digest.is_some(), "capture must have committed");
+
+    let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
+    let events = db.events_all_ordered().unwrap();
+    assert!(!events.iter().any(|row| row.event.kind == rejected.kind));
+    if reject_audit {
+        assert!(!events.iter().any(|row| row.event.kind == audit.kind));
+    }
+    assert!(events.iter().any(|row| row.event.kind == marker.kind));
+
+    let reason = tx.failure_reason.as_deref().unwrap();
+    let event_size_error = |event: &Event| {
+        storage::StorageError::LimitExceeded {
+            limit: storage::LimitKind::EventSize,
+            actual: serde_json::to_vec(&event.kind).unwrap().len() as u64,
+            max: host.storage_config().hard_limits.max_event_bytes,
+        }
+        .to_string()
+    };
+    let stage = core.0.state.lock().unwrap().completed_stage;
+    if reject_audit {
+        assert_eq!(stage, Some(ExitStage::WorkersJoined));
+        assert!(
+            reason == event_size_error(&audit),
+            "expected audit EventSize refusal"
+        );
+    } else {
+        let expected_refusal = if secret {
+            reason.starts_with("secret guard rejected event field MessageCompleted.text:")
+        } else {
+            reason == event_size_error(&rejected)
+        };
+        // Never print the event or error text on failure, including on a guard regression.
+        assert_eq!(
+            stage,
+            Some(ExitStage::StorageDrained),
+            "{phase:?}; tx={:?}; expected append refusal caused failure={expected_refusal}; \
+             rejected row absent; marker row present",
+            tx.phase,
+        );
+    }
+    drop(db);
+    core.transition_to_shutdown();
+    assert!(host.shutdown().await.is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn join_deadline_retains_cleanup_and_late_return_cannot_advance_stage_five() {
     let (_dir, mut host) = boot().await;

@@ -190,6 +190,7 @@ pub(super) mod shell;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Exit {
     Planned,
+    PlannedOversize,
     Cold,
     ColdInterrupt,
     ColdDeadline,
@@ -197,12 +198,22 @@ pub(super) enum Exit {
     ColdOversize,
 }
 
+impl Exit {
+    fn is_cold(self) -> bool {
+        !matches!(self, Self::Planned | Self::PlannedOversize)
+    }
+}
+
 pub fn drive(artifact: &ProductArtifact, with_shell: bool) {
     drive_exit(artifact, with_shell, Exit::Planned, None);
 }
 
+pub(super) fn drive_planned_oversize(artifact: &ProductArtifact) {
+    drive_exit(artifact, false, Exit::PlannedOversize, None);
+}
+
 pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
-    assert!(exit != Exit::Planned);
+    assert!(exit.is_cold());
     drive_exit(artifact, exit != Exit::ColdOversize, exit, None);
 }
 
@@ -223,13 +234,17 @@ fn run_parents(
         .collect()
 }
 
-fn check_oversize_diagnostic(log: &str, child: &workbench_protocol::ids::RunId) {
-    let diagnostics: Vec<_> = log
-        .lines()
-        .filter(|line| {
-            line.contains("clean stop proceeding after oversized stream events were rejected")
-        })
-        .collect();
+fn check_oversize_diagnostic(log: &str, cold_child: Option<&workbench_protocol::ids::RunId>) {
+    let message = if cold_child.is_some() {
+        "clean stop proceeding after oversized stream events were rejected"
+    } else {
+        "planned restart drained storage after oversized stream events were rejected"
+    };
+    assert!(
+        !log.contains(OVERSIZE_MARKER),
+        "event body leaked to the log"
+    );
+    let diagnostics: Vec<_> = log.lines().filter(|line| line.contains(message)).collect();
     assert_eq!(diagnostics.len(), 1, "{log}");
     let line = diagnostics[0];
     assert!(line.contains("rejected=1"), "{line}");
@@ -237,7 +252,17 @@ fn check_oversize_diagnostic(log: &str, child: &workbench_protocol::ids::RunId) 
         line.contains("kind=\"Tool\"") && line.contains("subkind=\"ToolStarted\""),
         "{line}"
     );
-    assert!(line.contains(&format!("run_id=\"{child}\"")), "{line}");
+    if let Some(child) = cold_child {
+        assert!(line.contains(&format!("run_id=\"{child}\"")), "{line}");
+    } else {
+        assert!(
+            line.contains("WARN evorch_core::restart_diagnostic:"),
+            "{line}"
+        );
+        for field in ["run_id=", "thread_id=", "call_id="] {
+            assert!(!line.contains(field), "{line}");
+        }
+    }
     let size = |field: &str| {
         line.split_ascii_whitespace()
             .find_map(|word| word.strip_prefix(field))
@@ -246,10 +271,6 @@ fn check_oversize_diagnostic(log: &str, child: &workbench_protocol::ids::RunId) 
             .unwrap()
     };
     assert!(size("actual=") > size("max="), "{line}");
-    assert!(
-        !log.contains(OVERSIZE_MARKER),
-        "event body leaked to the log"
-    );
 }
 
 type Timings = BTreeMap<&'static str, Vec<f64>>;
@@ -305,8 +326,8 @@ fn drive_exit(
     exit: Exit,
     timings: Option<&mut Timings>,
 ) {
-    let cold = exit != Exit::Planned;
-    let oversize = exit == Exit::ColdOversize;
+    let cold = exit.is_cold();
+    let oversize = matches!(exit, Exit::ColdOversize | Exit::PlannedOversize);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -448,6 +469,8 @@ fn drive_exit(
                 graph.contains_key(lane.root_run.as_ref().unwrap()),
                 "{graph:?}"
             );
+        }
+        if exit == Exit::ColdOversize {
             // Wait for admission before releasing the streams. The child's
             // read runs once and its ToolsApplied safe point precedes the
             // next model request, which must be made by the successor.
@@ -573,7 +596,7 @@ fn drive_exit(
             seal.check_before_boot(&db);
         }
         if oversize {
-            check_oversize_diagnostic(&super::public_clean_stop::core_log(&env, pid), &child);
+            check_oversize_diagnostic(&super::public_clean_stop::core_log(&env, pid), Some(&child));
             assert_eq!(
                 worker.chat_requests().len(),
                 1,
@@ -674,6 +697,9 @@ fn drive_exit(
         }
         drop(connections);
         assert_eq!(product.pid(), pid);
+        if oversize {
+            check_oversize_diagnostic(&super::public_clean_stop::core_log(&env, pid), None);
+        }
         (product, successor)
     };
     let pid_after = product.pid();

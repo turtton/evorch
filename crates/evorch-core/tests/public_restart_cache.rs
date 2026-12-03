@@ -237,6 +237,11 @@ fn an_unopened_lane_graph_survives_public_restart_with_its_cache_and_report_clos
 }
 
 #[test]
+fn planned_restart_preserves_the_lane_and_child_after_oversize_event() {
+    public_restart_lanes::drive_planned_oversize(&ProductArtifact::require());
+}
+
+#[test]
 fn a_lane_waiting_on_its_child_and_shell_resumes_once_in_the_same_public_restart() {
     public_restart_lanes::drive(&ProductArtifact::require(), true);
 }
