@@ -49,23 +49,24 @@ impl Run {
         let rejection = self.diagnostics.native_received(message);
         // Throw + streamClose is Cursor's documented unsupported-exec response.
         let error = "Native execution is unsupported by evorch. Use the advertised evorch MCP tools; they execute in the external client.";
-        self.transport
-            .append(
-                Proto::new().message(
-                    5,
-                    Proto::new().message(
-                        2,
-                        Proto::new()
-                            .integer(1, id)
-                            .string(2, error)
-                            .string(4, "UNSUPPORTED_EXEC"),
-                    ),
-                ),
-            )
-            .await?;
-        self.diagnostics.native_rejected(rejection);
-        self.transport
-            .append(Proto::new().message(5, Proto::new().message(1, Proto::new().integer(1, id))))
+        let throw = Proto::new().message(
+            5,
+            Proto::new().message(
+                2,
+                Proto::new()
+                    .integer(1, id)
+                    .string(2, error)
+                    .string(4, "UNSUPPORTED_EXEC"),
+            ),
+        );
+        if let Some(finding) = rejection {
+            let receipt = self.outbound.enqueue_with_receipt(throw).await?;
+            self.diagnostics.native_rejected(finding, receipt);
+        } else {
+            self.outbound.enqueue(throw).await?;
+        }
+        self.outbound
+            .enqueue(Proto::new().message(5, Proto::new().message(1, Proto::new().integer(1, id))))
             .await
     }
     async fn exec_result(
@@ -75,8 +76,8 @@ impl Run {
         field: u32,
         result: Proto,
     ) -> Result<(), ProviderError> {
-        self.transport
-            .append(
+        self.outbound
+            .enqueue(
                 Proto::new().message(
                     2,
                     Proto::new()
@@ -157,8 +158,8 @@ impl Run {
         } else {
             return Err(protocol_error("Unsupported Cursor blob request"));
         }
-        self.transport
-            .append(Proto::new().message(3, response))
+        self.outbound
+            .enqueue(Proto::new().message(3, response))
             .await
     }
     pub(super) async fn query(&mut self, query: &[u8]) -> Result<(), ProviderError> {
@@ -176,8 +177,8 @@ impl Run {
             // inventing success or leaving an unanswered keepalive loop.
             _ => return Err(protocol_error("Unsupported Cursor interaction query")),
         };
-        self.transport
-            .append(
+        self.outbound
+            .enqueue(
                 Proto::new().message(6, Proto::new().integer(1, id).message(field.number, result)),
             )
             .await

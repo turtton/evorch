@@ -18,6 +18,7 @@ struct State {
     append_rtt_total: Duration,
     append_rtt_max: Option<Duration>,
     receive_blocked: Duration,
+    queue_wait_started_at: Option<Instant>,
     http_version: Option<CursorHttpVersion>,
     connection_reused: Option<bool>,
     context_tokens: Option<u64>,
@@ -64,20 +65,20 @@ impl CursorTelemetry {
         state.connection_reused = connection_reused;
     }
 
-    /// 初回 append は RunSSE のヘッダー待ちと並行する。ヘッダー取得後から append 完了までだけが
-    /// reader の停止で、append が先に終わっていれば 0。ヘッダー前の同時待ちは数えない。
-    pub(crate) fn note_initial_append_wait(&self, headers_at: Instant, append_done_at: Instant) {
-        self.state().receive_blocked += append_done_at.saturating_duration_since(headers_at);
+    /// reader の停止として数えるのは、必須返信のために FIFO の空きを待つ間だけ。
+    pub(crate) fn begin_queue_wait(&self) -> QueueWait<'_> {
+        let mut state = self.state();
+        debug_assert!(state.queue_wait_started_at.is_none());
+        state.queue_wait_started_at = Some(Instant::now());
+        QueueWait(self)
     }
 
-    /// BidiAppend の送信を開始する。`blocks_reader` は reader がこの完了を待つか。
-    pub(crate) fn begin_append(&self, blocks_reader: bool) -> AppendTimer {
+    /// BidiAppend の送信を開始する。
+    pub(crate) fn begin_append(&self) -> AppendTimer<'_> {
         self.state().append_count += 1;
         AppendTimer {
-            telemetry: self.clone(),
+            telemetry: self,
             started_at: Instant::now(),
-            blocks_reader,
-            finished: false,
         }
     }
 
@@ -86,13 +87,18 @@ impl CursorTelemetry {
         let state = self.state();
         let since_start =
             |at: Option<Instant>| at.map(|at| millis(at.saturating_duration_since(started_at)));
+        // Cancellation can snapshot while the interrupted wait still owns its guard.
+        let receive_blocked = state.receive_blocked
+            + state
+                .queue_wait_started_at
+                .map_or(Duration::ZERO, |at| at.elapsed());
         CursorTransportObservation {
             first_body_byte_ms: since_start(state.first_body_at),
             first_reasoning_ms: since_start(state.first_reasoning_at),
             append_count: state.append_count,
             append_rtt_total_ms: millis(state.append_rtt_total),
             append_rtt_max_ms: state.append_rtt_max.map(millis),
-            receive_blocked_on_append_ms: millis(state.receive_blocked),
+            receive_blocked_on_append_ms: millis(receive_blocked),
             http_version: state.http_version,
             connection_reused: state.connection_reused,
             context_tokens: state.context_tokens,
@@ -107,34 +113,29 @@ fn millis(duration: Duration) -> u64 {
 
 /// 送信開始から応答ヘッダーまたは送信エラー確定までを測る。
 ///
-/// 完了前に drop (cancel) されたものは件数だけが残る。reader を止めていた場合は、
-/// drop までの待ちを停止時間へ加え、終端後に結果を書き換えない。
-pub(crate) struct AppendTimer {
-    telemetry: CursorTelemetry,
+/// 完了前に drop (cancel) されたものは件数だけが残る。
+pub(crate) struct AppendTimer<'a> {
+    telemetry: &'a CursorTelemetry,
     started_at: Instant,
-    blocks_reader: bool,
-    finished: bool,
 }
 
-impl AppendTimer {
+impl AppendTimer<'_> {
     /// 応答ヘッダーまたは送信エラーが確定した。
-    pub(crate) fn finish(mut self) {
-        self.finished = true;
+    pub(crate) fn finish(self) {
         let elapsed = self.started_at.elapsed();
         let mut state = self.telemetry.state();
         state.append_rtt_total += elapsed;
         state.append_rtt_max = Some(state.append_rtt_max.map_or(elapsed, |max| max.max(elapsed)));
-        if self.blocks_reader {
-            state.receive_blocked += elapsed;
-        }
     }
 }
 
-impl Drop for AppendTimer {
+pub(crate) struct QueueWait<'a>(&'a CursorTelemetry);
+
+impl Drop for QueueWait<'_> {
     fn drop(&mut self) {
-        if !self.finished && self.blocks_reader {
-            let elapsed = self.started_at.elapsed();
-            self.telemetry.state().receive_blocked += elapsed;
+        let mut state = self.0.state();
+        if let Some(started_at) = state.queue_wait_started_at.take() {
+            state.receive_blocked += started_at.elapsed();
         }
     }
 }
@@ -143,55 +144,48 @@ impl Drop for AppendTimer {
 mod tests {
     use super::*;
 
-    // Given: 仮想時計と 3 回の append (正常 2 回、reader を止めたまま cancel 1 回)
+    // Given: 仮想時計と 3 回の append (正常 2 回、cancel 1 回)
     // When: 時間を進めて snapshot
-    // Then: 合計・最大・停止時間・件数が算術どおりで、cancel は件数と停止時間だけに入る
+    // Then: 合計・最大・件数が算術どおりで、送信の時間は停止時間に含めない
     #[tokio::test(start_paused = true)]
     async fn append_timing_arithmetic_and_cancel() {
         let telemetry = CursorTelemetry::default();
         let started_at = Instant::now();
 
-        let first = telemetry.begin_append(false);
+        let first = telemetry.begin_append();
         tokio::time::advance(Duration::from_millis(40)).await;
         first.finish();
 
-        let second = telemetry.begin_append(true);
+        let second = telemetry.begin_append();
         tokio::time::advance(Duration::from_millis(25)).await;
         second.finish();
 
-        let cancelled = telemetry.begin_append(true);
+        let _cancelled = telemetry.begin_append();
         tokio::time::advance(Duration::from_millis(7)).await;
-        drop(cancelled);
 
         let snapshot = telemetry.snapshot(started_at);
         assert_eq!(snapshot.append_count, 3);
         assert_eq!(snapshot.append_rtt_total_ms, 65);
         assert_eq!(snapshot.append_rtt_max_ms, Some(40));
-        assert_eq!(snapshot.receive_blocked_on_append_ms, 32);
+        assert_eq!(snapshot.receive_blocked_on_append_ms, 0);
     }
 
-    // Given: 初回 append が RunSSE のヘッダーより遅く / 先に完了する
-    // When: 初回の待ちを記録
-    // Then: ヘッダー後に待った分だけが停止時間で、append が先に終わっていれば 0
+    // Given: 完了した満杯待ちと、終端で打ち切られる満杯待ち
+    // When: 待ちの guard が生きている間に snapshot
+    // Then: どちらも停止時間に数え、後から待ちが解けても終端の観測値は変わらない
     #[tokio::test(start_paused = true)]
-    async fn initial_append_blocks_the_reader_only_after_the_headers() {
+    async fn queue_wait_includes_the_active_interval_at_snapshot() {
         let started_at = Instant::now();
         let telemetry = CursorTelemetry::default();
-        let headers_at = started_at + Duration::from_millis(30);
-        telemetry.note_initial_append_wait(headers_at, started_at + Duration::from_millis(100));
-        assert_eq!(
-            telemetry.snapshot(started_at).receive_blocked_on_append_ms,
-            70
-        );
-
-        let append_first = CursorTelemetry::default();
-        append_first.note_initial_append_wait(headers_at, started_at + Duration::from_millis(10));
-        assert_eq!(
-            append_first
-                .snapshot(started_at)
-                .receive_blocked_on_append_ms,
-            0
-        );
+        let wait = telemetry.begin_queue_wait();
+        tokio::time::advance(Duration::from_millis(30)).await;
+        drop(wait);
+        tokio::time::advance(Duration::from_millis(90)).await;
+        let cancelled = telemetry.begin_queue_wait();
+        tokio::time::advance(Duration::from_millis(7)).await;
+        let snapshot = telemetry.snapshot(started_at);
+        drop(cancelled);
+        assert_eq!(snapshot.receive_blocked_on_append_ms, 37);
     }
 
     // Given: append を一度も完了していない attempt / When: snapshot / Then: 最大は None で 0 と区別できる
@@ -199,7 +193,7 @@ mod tests {
     async fn no_completed_append_has_no_max_and_cancel_counts_only() {
         let telemetry = CursorTelemetry::default();
         let started_at = Instant::now();
-        drop(telemetry.begin_append(false));
+        let _cancelled = telemetry.begin_append();
 
         let snapshot = telemetry.snapshot(started_at);
         assert_eq!(snapshot.append_count, 1);

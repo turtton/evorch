@@ -2,6 +2,7 @@ mod arguments;
 mod auth;
 mod cache;
 mod diagnostics;
+mod duplex;
 mod models;
 mod models_admin;
 mod observation;

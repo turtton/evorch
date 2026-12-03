@@ -114,7 +114,7 @@ impl Fixture {
         *self.state.behavior.lock().unwrap() = behavior;
     }
 }
-async fn read_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+pub(super) async fn read_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     let offset = loop {
@@ -146,7 +146,7 @@ async fn read_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     }
     Some((path, bytes[offset..offset + size].to_vec()))
 }
-async fn send_chunk(socket: &mut TcpStream, bytes: &[u8]) {
+pub(super) async fn send_chunk(socket: &mut TcpStream, bytes: &[u8]) {
     let mut chunk = format!("{:x}\r\n", bytes.len()).into_bytes();
     chunk.extend_from_slice(bytes);
     chunk.extend_from_slice(b"\r\n");
@@ -474,7 +474,8 @@ async fn failure_before_the_body_reports_only_what_was_observed() {
     assert_eq!(run.first_body_byte_ms, None);
     assert_eq!(run.first_reasoning_ms, None);
     assert_eq!(run.context_tokens, None);
-    assert!(run.append_count >= 1, "the opening append had started");
+    // A RunSSE rejection can win the race with the opening writer.
+    assert!(run.append_count <= 1);
 }
 
 // Given: a stream that ends after reasoning and a checkpoint, without turnEnded

@@ -11,6 +11,7 @@ use crate::{ChatRequest, ContentBlock};
 use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, EventBus, event::diagnostic_codes};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc};
+use tokio::sync::oneshot;
 
 /// `ToolCall` oneof tags of a notice (agent.proto `ToolCall`), kept to a small fixed set.
 const NOTICE_TOOLS: &[(u32, &str)] = &[
@@ -83,6 +84,11 @@ pub(super) struct Finding {
     fingerprint: Option<Fingerprint>,
 }
 
+struct Rejection {
+    finding: Finding,
+    receipt: Option<oneshot::Receiver<()>>,
+}
+
 /// A tool-call start/complete notice, grouped by envelope call ID or tool-call ID.
 struct Notice {
     envelope: String,
@@ -153,8 +159,8 @@ pub(super) struct ToolObservation {
     exec_ids: HashSet<String>,
     /// Received execution requests whose tool-call ID could not be read.
     exec_unidentified: usize,
-    /// Rejections confirmed so far; emitted at termination, failure, or drop.
-    confirmed: Vec<Finding>,
+    /// Rejections in receive order. Native throws need a writer receipt to count.
+    rejections: Vec<Rejection>,
 }
 
 impl ToolObservation {
@@ -171,7 +177,7 @@ impl ToolObservation {
             notices: Vec::new(),
             exec_ids: HashSet::new(),
             exec_unidentified: 0,
-            confirmed: Vec::new(),
+            rejections: Vec::new(),
             sink: Some(Sink {
                 bus,
                 run_id: request
@@ -289,16 +295,19 @@ impl ToolObservation {
             if wire::integer(args, 7).ok().flatten() != Some(1) {
                 self.received(text(Some(args), 3).unwrap_or_default());
             }
-            self.confirmed.push(Finding {
-                kind: Kind::McpNameMismatch,
-                tool: "unknown".into(),
-                fingerprint: Some(Fingerprint::of(name.as_bytes())),
+            self.rejections.push(Rejection {
+                finding: Finding {
+                    kind: Kind::McpNameMismatch,
+                    tool: "unknown".into(),
+                    fingerprint: Some(Fingerprint::of(name.as_bytes())),
+                },
+                receipt: None,
             });
         }
     }
 
     /// A native exec reached the unsupported branch: count it as received and prepare
-    /// the finding, which `native_rejected` confirms once the rejection was sent.
+    /// the finding, confirmed only if the throw is acknowledged.
     pub(super) fn native_received(&mut self, message: &[u8]) -> Option<Finding> {
         self.sink.as_ref()?;
         let oneof = wire::fields(message).ok().and_then(|fields| {
@@ -323,8 +332,25 @@ impl ToolObservation {
         })
     }
 
-    pub(super) fn native_rejected(&mut self, finding: Option<Finding>) {
-        self.confirmed.extend(finding);
+    pub(super) fn native_rejected(&mut self, finding: Finding, receipt: oneshot::Receiver<()>) {
+        self.rejections.push(Rejection {
+            finding,
+            receipt: Some(receipt),
+        });
+    }
+
+    fn take_confirmed_rejections(&mut self) -> impl Iterator<Item = Finding> + use<> {
+        std::mem::take(&mut self.rejections).into_iter().filter_map(
+            |Rejection {
+                 finding,
+                 mut receipt,
+             }| {
+                receipt
+                    .as_mut()
+                    .is_none_or(|ack| ack.try_recv().is_ok())
+                    .then_some(finding)
+            },
+        )
     }
 
     fn received(&mut self, tool_call_id: String) {
@@ -341,7 +367,7 @@ impl ToolObservation {
         if self.sink.is_none() {
             return;
         }
-        let mut findings = std::mem::take(&mut self.confirmed);
+        let mut findings: Vec<_> = self.take_confirmed_rejections().collect();
         findings.extend(self.unexecuted_notices());
         let advertised = self.sink.as_ref().map_or(&[][..], |s| &s.advertised[..]);
         let serialized = content.iter().find_map(|block| match block {
@@ -390,7 +416,7 @@ impl ToolObservation {
             .collect()
     }
 
-    fn emit_all(&self, findings: Vec<Finding>) {
+    fn emit_all(&self, findings: impl IntoIterator<Item = Finding>) {
         if let Some(sink) = self.sink.as_ref() {
             for finding in findings {
                 sink.emit(finding, self.model_calls.len());
@@ -402,7 +428,7 @@ impl ToolObservation {
 impl Drop for ToolObservation {
     /// Failure or drop: only already confirmed rejections are reported, never an absence.
     fn drop(&mut self) {
-        let findings = std::mem::take(&mut self.confirmed);
+        let findings = self.take_confirmed_rejections();
         self.emit_all(findings);
     }
 }
