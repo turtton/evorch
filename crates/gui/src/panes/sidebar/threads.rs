@@ -6,14 +6,6 @@ mod tests {
 
     use super::RowAttention;
 
-    /// The palette is process-wide; tests that install one take turns.
-    fn palette_lock() -> std::sync::MutexGuard<'static, ()> {
-        static PALETTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        PALETTE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     #[test]
     fn each_state_has_its_own_colors_in_both_themes() {
         use crate::theme::tokens::Palette;
@@ -50,7 +42,6 @@ mod tests {
     fn a_tinted_row_stays_distinct_resting_hovered_and_selected() {
         use crate::theme::tokens::Palette;
         use crate::theme::widgets::toned_row_target;
-        let _guard = palette_lock();
         for p in [Palette::tokyo_night(), Palette::graphite()] {
             crate::theme::tokens::install_palette(p);
             for state in [
