@@ -7,8 +7,10 @@ use workbench_protocol::commands::{Command, ComposerRole};
 use workbench_protocol::namespaces::ConversationCommand;
 
 use super::*;
+use crate::panes::model_picker::{APPLY_LABEL, EFFORT_HEADING, SEARCH_LABEL};
 
 const HEADING: &str = "What should we do in evorch?";
+const ROUTED_MODEL: &str = "fixture/default";
 
 impl Screen {
     fn open_new_conversation(&mut self, project: &str) -> Vec<Action> {
@@ -45,6 +47,27 @@ impl Screen {
             .get(thread)
             .map_or_else(String::new, |draft| draft.text.clone())
     }
+
+    fn open_effort_options(&mut self, button: &str, automatic: bool) {
+        self.harness.get_by_label(button).click();
+        self.harness.run_steps(2);
+        self.harness.get_by_label(SEARCH_LABEL);
+        if automatic {
+            self.press(Key::ArrowDown);
+        }
+        self.press(Key::Enter);
+        self.harness.get_by_label(EFFORT_HEADING);
+    }
+}
+
+fn offer_effort_models() {
+    composer::offer_models(ROUTED_MODEL);
+    MODEL_FIXTURE.with_borrow_mut(|(_, profiles)| {
+        profiles[0].effort_levels.insert(
+            "m1".into(),
+            ["low", "medium", "high"].map(str::to_owned).into(),
+        );
+    });
 }
 
 fn commands_of(actions: Vec<Action>) -> Vec<Command> {
@@ -55,6 +78,97 @@ fn commands_of(actions: Vec<Action>) -> Vec<Command> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn a_new_conversations_effort_is_only_sent_if_applied() {
+    // None cancels the offered draft; Some(None) explicitly applies provider Default.
+    for apply in [None, Some(Some("medium")), Some(Some("high")), Some(None)] {
+        let mut screen = screen(egui::vec2(1440.0, 900.0));
+        offer_effort_models();
+        screen.settle();
+        screen.open_new_conversation("evorch");
+        screen.open_effort_options(ROUTED_MODEL, true);
+        screen.harness.get_by_label("medium:");
+
+        if let Some(effort) = apply {
+            match effort {
+                Some("high") => screen.press(Key::ArrowRight),
+                None => {
+                    screen.press(Key::ArrowLeft);
+                    screen.press(Key::ArrowLeft);
+                }
+                _ => (),
+            }
+            screen.harness.get_by_label(APPLY_LABEL).click();
+            screen.harness.run_steps(2);
+            let button = effort.map_or_else(|| "p / m1".into(), |e| format!("p / m1 · {e}"));
+            screen.open_effort_options(&button, false);
+            screen
+                .harness
+                .get_by_label(&format!("{}:", effort.unwrap_or("Default")));
+        } else {
+            screen.press(Key::ArrowRight);
+            screen.harness.get_by_label("Back").click();
+            screen.harness.run_steps(2);
+            screen.harness.get_by_label(SEARCH_LABEL);
+            screen.press(Key::Enter);
+            screen.harness.get_by_label("medium:");
+        }
+        screen.press(Key::Escape);
+        screen.harness.get_by_label(SEARCH_LABEL);
+        screen.press(Key::Escape);
+        assert!(screen.harness.query_by_label(SEARCH_LABEL).is_none());
+        if apply.is_none() {
+            screen.harness.get_by_label(ROUTED_MODEL);
+        }
+        assert!(composer::model_choices_sent(&mut screen).is_empty());
+
+        screen.type_in_composer("hello");
+        screen.press(Key::Enter);
+        let sent = commands_of(screen.settle());
+        let [Command::Conversation(ConversationCommand::CreateExecution(chat))] = sent.as_slice()
+        else {
+            panic!("one creation expected: {sent:?}");
+        };
+        assert_eq!(
+            chat.model_preference.as_ref().map(|p| (
+                p.profile.as_str(),
+                p.model.as_deref(),
+                p.reasoning_effort.as_deref()
+            )),
+            apply.map(|effort| ("p", Some("m1"), effort))
+        );
+    }
+}
+
+#[test]
+fn an_open_new_draft_picker_closes_when_the_thread_starts_or_is_registered() {
+    for register_thread in [false, true] {
+        let mut screen = screen(egui::vec2(1440.0, 900.0));
+        offer_effort_models();
+        screen.settle();
+        screen.open_new_conversation("evorch");
+        let thread = screen.new_thread_of("proj-1");
+        screen.open_effort_options(ROUTED_MODEL, true);
+        screen.harness.get_by_label("medium:");
+        if register_thread {
+            let mut shared = screen.shared.lock().unwrap();
+            let mut summary = shared.cache.threads["thr-2"].clone();
+            summary.id = ThreadId::new(thread.as_str()).unwrap();
+            shared.cache.threads.insert(thread.clone(), summary);
+        } else {
+            screen.observe_root_run("run-elsewhere", &thread, "worker");
+        }
+
+        screen.harness.run_steps(2);
+        screen.harness.get_by_label(HEADING);
+        assert!(screen.harness.query_by_label(APPLY_LABEL).is_none());
+        assert!(screen.harness.query_by_label(SEARCH_LABEL).is_none());
+        assert!(composer::model_choices_sent(&mut screen).is_empty());
+        screen.open_effort_options(ROUTED_MODEL, true);
+        screen.harness.get_by_label("Default:");
+    }
 }
 
 // Given: the plus button of a project pressed, before anything is sent
@@ -175,6 +289,7 @@ fn the_new_conversation_becomes_the_thread_only_once_the_core_accepted_it() {
         (chat.thread.as_str(), chat.text.as_str()),
         (&*thread, "hello")
     );
+    assert_eq!(chat.model_preference, None);
     {
         let mut shared = screen.shared.lock().unwrap();
         let mut summary = shared.cache.threads["thr-2"].clone();

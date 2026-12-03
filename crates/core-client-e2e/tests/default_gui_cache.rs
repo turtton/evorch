@@ -22,6 +22,7 @@ use gui::core_client::{
     Shared,
     connection::{Action, serve},
 };
+use gui::model::model_picker::{ModelPickerState, PickerRow, ProfileSummary, picker_rows};
 use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -32,7 +33,7 @@ use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use recorder::storage_bridge::{OwnedStorageBridge, StorageBridge};
 use workbench_client::{ClientConfig, UnixTransport, WorkbenchClient};
-use workbench_host::areas::{AreaTasks, Areas, execution::ExecutionArea};
+use workbench_host::areas::{AreaTasks, Areas, execution::ExecutionArea, workspace::WorkspaceArea};
 use workbench_host::{CommandHost, commands::CommandService, projects::StaticProjects};
 use workbench_protocol::commands::{
     Command, CommandDisposition, CommandResult, ComposerRole, SendChat,
@@ -41,6 +42,7 @@ use workbench_protocol::events::{Subscribe, SubscriptionScope, UiEvent};
 use workbench_protocol::handshake::BuildInfo;
 use workbench_protocol::ids::{ClientId, OperationId, ProjectId, RunId, SubmissionId, ThreadId};
 use workbench_protocol::namespaces::execution::{AskBtw, GetBtw};
+use workbench_protocol::namespaces::settings::{SettingsQuery, SettingsReply};
 use workbench_protocol::namespaces::{
     ConversationCommand, ExecutionCommand, ExecutionEvent, ExecutionQuery, ExecutionReply,
     ExecutionResult,
@@ -48,6 +50,7 @@ use workbench_protocol::namespaces::{
 use workbench_protocol::operation::OperationState;
 use workbench_protocol::queries::{Query, QueryReply};
 use workbench_protocol::views::{MessageContent, MessageRole};
+use workspace_state::SidebarStore;
 
 fn chat(submission: &str, text: &str) -> SendChat {
     SendChat {
@@ -145,6 +148,14 @@ struct Core {
 impl Core {
     /// `skills` are written as repository skills of the one project, `(name, body)`.
     async fn start(responses: Vec<ScriptedResponse>, skills: &[(&str, &str)]) -> Self {
+        Self::start_with_workspace(responses, skills, false).await
+    }
+
+    async fn start_with_workspace(
+        responses: Vec<ScriptedResponse>,
+        skills: &[(&str, &str)],
+        persist_sidebar: bool,
+    ) -> Self {
         let dir = test_socket_dir::SplitDir::new();
         let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
             responses,
@@ -231,13 +242,22 @@ impl Core {
         let mut projects = StaticProjects::default();
         projects.insert(&ProjectId::new("project").unwrap(), dir.path().into());
         let host = CommandHost::new(service).with_projects(projects);
-        let areas = Areas {
+        let mut areas = Areas {
             execution: ExecutionArea::with_runtime(runtime.clone()).with_side_questions(
                 AreaTasks::new(tokio::runtime::Handle::current()),
                 host.projection().source("execution").unwrap(),
             ),
             ..Areas::default()
         };
+        if persist_sidebar {
+            areas.workspace = WorkspaceArea::with_store(
+                SidebarStore::new(dir.path().join("sidebar.json")),
+                Some(runtime.clone()),
+                vec![],
+                host.projection().source("workspace").ok(),
+                |_| false,
+            );
+        }
         let host = Arc::new(Mutex::new(host.with_areas(areas)));
         let identity = core_instance::ConfigIdentity::new(&dir.path().join("config")).unwrap();
         let instance = Instance::acquire(
@@ -565,7 +585,17 @@ fn user_texts(body: &serde_json::Value) -> Vec<String> {
 /// provider requests it made, as the core observed them. The wait is for the turn's own
 /// terminal event, not for a duration; a hang is the runner's to cut off.
 #[track_caller]
-fn turn_usage(events: &mut event_bus::EventReceiver) -> impl Future<Output = Vec<(u64, u64)>> + '_ {
+fn turn_usage(events: &mut event_bus::EventReceiver) -> impl Future<Output = TurnUsage> + '_ {
+    let turn = observed_turn(events);
+    async move { turn.await.1 }
+}
+
+type TurnUsage = Vec<(u64, u64)>;
+
+#[track_caller]
+fn observed_turn(
+    events: &mut event_bus::EventReceiver,
+) -> impl Future<Output = (String, TurnUsage)> + '_ {
     waiting_for("a turn to complete (and its usage)");
     async move {
         let mut usage = Vec::new();
@@ -576,8 +606,10 @@ fn turn_usage(events: &mut event_bus::EventReceiver) -> impl Future<Output = Vec
                     cache_read_tokens,
                     ..
                 }) => usage.push((input_tokens, cache_read_tokens)),
-                EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted { .. }) => {
-                    return usage;
+                EventKind::Lifecycle(event_bus::LifecycleEvent::TurnCompleted {
+                    run_id, ..
+                }) => {
+                    return (run_id, usage);
                 }
                 EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
                     to: event_bus::AgentRunPhase::Error,
@@ -588,6 +620,129 @@ fn turn_usage(events: &mut event_bus::EventReceiver) -> impl Future<Output = Vec
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_picker_suggestion_preserves_effort_and_cache_after_reconnect() {
+    picker_effort_after_reconnect(Some("medium")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_model_with_provider_default_keeps_effort_absent_after_reconnect() {
+    picker_effort_after_reconnect(None).await;
+}
+
+async fn picker_effort_after_reconnect(expected_effort: Option<&str>) {
+    let mut core = Core::start_with_workspace(
+        vec![
+            ScriptedResponse::text_stream("first", "mock-model", ["hello"]),
+            ScriptedResponse::text_stream("second", "mock-model", ["continued"]),
+        ],
+        &[],
+        true,
+    )
+    .await;
+    let client = protocol_client(&core, "picker-catalog").await;
+    let mut first = chat("one", "first prompt");
+    let QueryReply::Settings(SettingsReply::ModelChoices(catalog)) = client
+        .query(Query::Settings(SettingsQuery::ModelChoices {
+            project: first.project.clone(),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("expected the composer's model catalog");
+    };
+    drop(client);
+    let profiles: Vec<_> = catalog
+        .profiles
+        .into_iter()
+        .map(|profile| ProfileSummary {
+            name: profile.name,
+            provider_type: profile.provider_type,
+            models: profile.models,
+            default_model: profile.default_model,
+            effort_levels: profile.effort_levels,
+            attributes: profile.attributes,
+            details: Default::default(),
+        })
+        .collect();
+    let row = picker_rows(&profiles, "mock-model")
+        .into_iter()
+        .find(|row| matches!(row, PickerRow::Model(option) if option.preference.model.as_deref() == Some("mock-model")))
+        .expect("the configured model is offered");
+    let mut picker = ModelPickerState::default();
+    picker.open(None, &profiles);
+    assert_eq!(picker.choose_row(&row, None, &profiles, true), None);
+    if expected_effort.is_none() {
+        picker.draft_mut().unwrap().reasoning_effort = None;
+    }
+    let Some(Some(preference)) = picker.apply(&profiles) else {
+        panic!("expected the picker's applied model preference");
+    };
+    first.model_preference = Some(preference);
+
+    let (actions, _, first_window) = window(&core).await;
+    actions
+        .send(Action::Command {
+            command: Command::Conversation(ConversationCommand::CreateExecution(first)),
+            draft: None,
+        })
+        .await
+        .unwrap();
+    let (first_run, first_usage) = observed_turn(&mut core.turns).await;
+    actions.send(Action::Shutdown).await.unwrap();
+    window_ended(first_window).await;
+
+    // The replacement window relies on the workspace's saved choice, just like GUI SendChat.
+    let (actions, _, second_window) = window(&core).await;
+    actions
+        .send(Action::Command {
+            command: Command::Conversation(ConversationCommand::SendChat(chat(
+                "two",
+                "second prompt",
+            ))),
+            draft: None,
+        })
+        .await
+        .unwrap();
+    let (second_run, second_usage) = observed_turn(&mut core.turns).await;
+    assert_eq!(first_run, second_run);
+
+    let bodies: Vec<_> = core
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path.contains("completions"))
+        .map(|request| request.body)
+        .collect();
+    let [first, second] = bodies.as_slice() else {
+        panic!("expected one provider request per turn");
+    };
+    for body in [first, second] {
+        assert_eq!(
+            body.get("reasoning_effort"),
+            expected_effort.map(serde_json::Value::from).as_ref()
+        );
+    }
+    assert_append_only(CacheProtocol::OpenAi, first, second).unwrap();
+    assert_eq!(user_texts(first), ["first prompt"]);
+    assert_eq!(user_texts(second), ["first prompt", "second prompt"]);
+    let ([(first_input, 0)], [(_, second_cached)]) =
+        (first_usage.as_slice(), second_usage.as_slice())
+    else {
+        panic!(
+            "expected one request's usage per turn and a cold first request: {first_usage:?} {second_usage:?}"
+        );
+    };
+    assert!(
+        *first_input > 0 && second_cached >= first_input,
+        "{first_usage:?} {second_usage:?}"
+    );
+
+    actions.send(Action::Shutdown).await.unwrap();
+    window_ended(second_window).await;
+    core.finish();
 }
 
 const SKILL_BODY: &str = "Step one of the demo.\nStep two of the demo.\n";

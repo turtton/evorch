@@ -52,7 +52,7 @@ impl Screen {
         self.harness.run_steps(2);
     }
 
-    fn press(&mut self, key: Key) {
+    pub(super) fn press(&mut self, key: Key) {
         self.harness.key_press(key);
         self.harness.run_steps(2);
     }
@@ -905,7 +905,7 @@ fn shift_enter_with_the_list_open_inserts_a_newline() {
 
 /// Sets the model catalog the next [`Screen::settle`] of the screen built last answers: the role default model
 /// and one provider profile offering `m1` and `m2`.
-fn offer_models(default: &str) {
+pub(super) fn offer_models(default: &str) {
     use workbench_protocol::namespaces::settings::{ModelProfileChoice, ProviderKind};
     MODEL_FIXTURE.with_borrow_mut(|fixture| {
         *fixture = (
@@ -1053,6 +1053,54 @@ fn choosing_a_model_beside_the_role_button_saves_it_for_the_thread() {
     screen.harness.run_steps(2);
     let button = screen.harness.get_by_label("fixture/default");
     assert!(button.accesskit_node().is_disabled());
+}
+
+#[test]
+fn opening_effort_options_does_not_change_an_existing_threads_choice_or_send() {
+    use crate::panes::model_picker::{EFFORT_HEADING, SEARCH_LABEL};
+    use workbench_protocol::commands::{ModelChoice, ModelPreference};
+
+    for restored in [false, true] {
+        let mut screen = screen(egui::vec2(1440.0, 900.0));
+        offer_models_with_efforts("fixture/default");
+        screen.settle_with(&|_, reply| {
+            if restored && let WorkspaceReply::ThreadDetail(detail) = reply {
+                detail.model_choice = ModelChoice::Explicit(ModelPreference {
+                    profile: "p".into(),
+                    model: Some("m1".into()),
+                    reasoning_effort: Some("high".into()),
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                });
+            }
+        });
+        let (button, effort) = if restored {
+            ("p / m1 · high", "high:")
+        } else {
+            ("fixture/default", "Default:")
+        };
+        screen.harness.get_by_label(button).click();
+        screen.harness.run_steps(2);
+        if !restored {
+            screen.press(Key::ArrowDown);
+        }
+        screen.press(Key::Enter);
+        screen.harness.get_by_label(EFFORT_HEADING);
+        screen.harness.get_by_label(effort);
+        screen.press(Key::Escape);
+        screen.press(Key::Escape);
+        assert!(screen.harness.query_by_label(SEARCH_LABEL).is_none());
+        screen.harness.get_by_label(button);
+        assert!(model_choices_sent(&mut screen).is_empty());
+
+        screen.type_message("hello again");
+        screen.press(Key::Enter);
+        let sent = screen.commands();
+        let [Command::Conversation(ConversationCommand::SendChat(chat))] = sent.as_slice() else {
+            panic!("one follow-up expected: {sent:?}");
+        };
+        assert_eq!(chat.model_preference, None);
+    }
 }
 
 // Given: thr-1 on a core offering models, while the thread's message is being sent
@@ -1445,7 +1493,9 @@ fn the_composer_viewport_stays_within_the_cap_at_a_fractional_scale() {
 
 /// The thread model choices the screen sent to the core since the last call; it sent no other
 /// command (a role, a message).
-fn model_choices_sent(screen: &mut Screen) -> Vec<workbench_protocol::commands::ModelChoice> {
+pub(super) fn model_choices_sent(
+    screen: &mut Screen,
+) -> Vec<workbench_protocol::commands::ModelChoice> {
     use workbench_protocol::namespaces::workspace::WorkspaceCommand;
     let mut choices = Vec::new();
     while let Ok(action) = screen.actions.try_recv() {

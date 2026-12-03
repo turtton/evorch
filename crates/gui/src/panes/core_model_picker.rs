@@ -17,6 +17,12 @@ pub type ModelDetails = BTreeMap<String, Vec<ModelCapabilities>>;
 #[derive(Default)]
 pub struct CoreModelPicker {
     state: ModelPickerState,
+    opened_in_new_draft: bool,
+}
+
+pub struct PickerAvailability {
+    pub enabled: bool,
+    pub suggest_effort: bool,
 }
 
 /// The core's choices joined with what the model lists say of their models. A model list
@@ -83,8 +89,12 @@ impl CoreModelPicker {
         details: &ModelDetails,
         selected: &ModelChoice,
         orchestrator: bool,
-        enabled: bool,
+        availability: PickerAvailability,
     ) -> Option<ModelChoice> {
+        if self.state.open && self.opened_in_new_draft && !availability.suggest_effort {
+            // An unconfirmed draft must not become a write to a thread that just started.
+            self.close();
+        }
         let profiles = catalog
             .map(|catalog| profiles(catalog, details))
             .unwrap_or_default();
@@ -116,7 +126,8 @@ impl CoreModelPicker {
                 profiles: &profiles,
                 preference: preference.as_ref(),
                 default_model: default_label.as_deref(),
-                enabled,
+                enabled: availability.enabled,
+                suggest_effort: availability.suggest_effort,
             },
             &mut self.state,
             super::model_picker::ButtonStyle {
@@ -126,6 +137,7 @@ impl CoreModelPicker {
         )
         .map(choice);
         if self.state.open && !was_open {
+            self.opened_in_new_draft = availability.suggest_effort;
             // The model lists are asked for in the settings feature's next pass.
             ui.ctx().request_repaint();
         }
@@ -178,7 +190,10 @@ mod tests {
                                 &ModelDetails::new(),
                                 &ModelChoice::RoleDefault,
                                 false,
-                                true,
+                                PickerAvailability {
+                                    enabled: true,
+                                    suggest_effort: false,
+                                },
                             );
                         });
                     });
