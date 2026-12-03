@@ -451,7 +451,9 @@ impl AgentRuntime {
             && retained.is_none()
             && live
             && (authority.purpose.setup_binding().is_some()
-                || entry.config.purpose.setup_binding().is_some())
+                || entry.config.purpose.setup_binding().is_some()
+                || authority.purpose.discord_intake().is_some()
+                || entry.config.purpose.discord_intake().is_some())
             && (entry.config.purpose != authority.purpose
                 || authority.project_root != entry.config.project_root
                 || authority.model_preference != entry.config.model_preference
@@ -1738,6 +1740,13 @@ impl AgentRuntime {
         if Role::from_name(&record.role) != Ok(role) {
             return Err(fail(RunRestoreFailure::UnsupportedConfig(
                 "fork_seed: chat role differs from the source conversation".into(),
+            )));
+        }
+        let source_descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
+            .map_err(|error| fail(RunRestoreFailure::from_descriptor_decode(error)))?;
+        if source_descriptor.discord_intake.is_some() {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                crate::discord_intake::REFUSED.into(),
             )));
         }
         let mut restored = RestoredState::for_fork_seed(&record, seed.context_len)?;

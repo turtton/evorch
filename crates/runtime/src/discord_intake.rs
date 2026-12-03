@@ -1,0 +1,478 @@
+//! The reserved purpose of a Discord intake run and the checks that keep it reserved
+//! (ADR 0047 §1, D-08). The two tools it will be offered are named here; registering
+//! them is a later change. Nothing in this module can start a run.
+
+use std::{path::Path, sync::Arc};
+
+use config::ConnectionGeneration;
+
+use crate::{AgentRuntime, Role, RunConfig, RunId, RunPurpose, runtime::lock_runs};
+
+pub const DISCORD_READ: &str = "discord_read";
+pub const DISCORD_REPLY: &str = "discord_reply";
+/// Saved intake runs resume only through renewed host authority, like a setup run.
+pub(crate) const RENEWAL_REQUIRED: &str = "discord_intake_authority_renewal_required";
+pub(crate) const REFUSED: &str =
+    "A Discord intake conversation cannot be started, restored or derived this way.";
+
+/// What the runtime asks the host before it accepts or serves an intake run.
+#[derive(Debug, Clone, Copy)]
+pub struct IntakeClaim<'a> {
+    pub project_root: &'a Path,
+    pub thread: &'a str,
+    pub generation: ConnectionGeneration,
+}
+
+/// Implemented by the host over the user's configuration. A run's own saved purpose is
+/// never authority: it is compared with what this says now.
+pub trait DiscordIntakeAuthority: Send + Sync {
+    /// Whether the user's current, enabled binding for this project root names this
+    /// connection and this thread as its intake, and the thread holds no work history.
+    fn is_current(&self, claim: IntakeClaim<'_>) -> bool;
+}
+
+impl RunPurpose {
+    /// The connection an intake run was started for.
+    pub fn discord_intake(self) -> Option<ConnectionGeneration> {
+        match self {
+            Self::DiscordIntake { generation } => Some(generation),
+            _ => None,
+        }
+    }
+}
+
+/// The only shape of run that may carry the purpose: an interactive, long-lived
+/// Orchestrator root with nothing attached beyond a project.
+pub(crate) fn valid_config(config: &RunConfig, role: Role, parent: Option<RunId>) -> bool {
+    config.purpose.discord_intake().is_some()
+        && role == Role::Orchestrator
+        && parent.is_none()
+        && config.lane_scope.is_none()
+        && config.conversation
+        && config.interactive
+        && config.keep_alive
+        && config.project_root.is_some()
+        && config.category.is_none()
+        && config.load_skills.is_empty()
+        && config.allowed_skill_roots.is_empty()
+        && config.skill_mentions.is_empty()
+        && config.initial_thread_goal.is_none()
+        && config.review_basis.is_none()
+        && config.memory.is_none()
+        && config.task_id.is_none()
+        && !config.learning_internal
+}
+
+impl AgentRuntime {
+    /// Declared by host composition once. Without it no intake run is accepted.
+    pub fn declare_discord_intake(&self, authority: Arc<dyn DiscordIntakeAuthority>) {
+        let _ = self.shared.discord_intake.set(authority);
+    }
+
+    /// Whether `config` may be registered or restored with this purpose. Every other
+    /// purpose passes; an intake purpose needs the declared authority and a valid shape.
+    pub(crate) fn validate_discord_intake(
+        &self,
+        parent: Option<RunId>,
+        role: Role,
+        config: &RunConfig,
+        thread: Option<&str>,
+    ) -> Result<(), crate::RuntimeError> {
+        let Some(generation) = config.purpose.discord_intake() else {
+            return Ok(());
+        };
+        // The destination thread is part of the claim: without one, or with another
+        // project's or a working thread, nothing is accepted.
+        let current = valid_config(config, role, parent)
+            && config
+                .project_root
+                .as_deref()
+                .zip(thread)
+                .is_some_and(|(root, thread)| {
+                    self.shared.discord_intake.get().is_some_and(|authority| {
+                        authority.is_current(IntakeClaim {
+                            project_root: root,
+                            thread,
+                            generation,
+                        })
+                    })
+                });
+        if current {
+            Ok(())
+        } else {
+            Err(crate::RuntimeError::Model {
+                reason: REFUSED.into(),
+            })
+        }
+    }
+
+    /// The connection `run` serves, if `run` is a live intake root conversing on
+    /// `thread` and the host still holds that binding. A tool executes only on `Some`.
+    pub fn discord_intake_caller(&self, run: RunId, thread: &str) -> Option<ConnectionGeneration> {
+        let authority = self.shared.discord_intake.get()?;
+        let (generation, root) = {
+            let runs = lock_runs(&self.shared.runs);
+            let entry = runs.get(&run)?;
+            if !valid_config(&entry.config, entry.role, entry.parent) {
+                return None;
+            }
+            (
+                entry.config.purpose.discord_intake()?,
+                entry.config.project_root.clone()?,
+            )
+        };
+        (self.goal_thread(run).as_deref() == Some(thread)
+            && authority.is_current(IntakeClaim {
+                project_root: &root,
+                thread,
+                generation,
+            }))
+        .then_some(generation)
+    }
+
+    /// A saved intake marker identifies which authority must be renewed; it is not
+    /// authority. Err when it and the presented configuration disagree, or when the thread
+    /// being restored into is not the saved one and the current binding's intake.
+    pub(crate) fn verify_discord_intake_restore(
+        &self,
+        descriptor: Option<&crate::restore::RunRestoreDescriptor>,
+        config: &RunConfig,
+        role: Role,
+        parent: Option<RunId>,
+        thread: Option<&str>,
+    ) -> Result<bool, crate::RuntimeError> {
+        let saved = descriptor.and_then(|d| d.discord_intake);
+        if saved != config.purpose.discord_intake() {
+            return Err(crate::RuntimeError::Model {
+                reason: REFUSED.into(),
+            });
+        }
+        self.validate_discord_intake(parent, role, config, thread)?;
+        let Some(descriptor) = descriptor.filter(|_| saved.is_some()) else {
+            return Ok(false);
+        };
+        if descriptor.non_restorable_reason.as_deref() != Some(RENEWAL_REQUIRED)
+            || descriptor.restorable
+            || descriptor.parent_run_id.is_some()
+            || descriptor.role != Role::Orchestrator.name()
+            || descriptor.thread_id.as_deref() != thread
+            || config.project_root != descriptor.project_root
+            || descriptor
+                .mcp_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.tools.is_empty())
+            || descriptor.tool_names.as_slice() != [DISCORD_READ, DISCORD_REPLY]
+        {
+            return Err(crate::RuntimeError::Model {
+                reason: REFUSED.into(),
+            });
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::ExecutionPolicy;
+
+    const THREAD: &str = "thread-intake";
+
+    /// Current only while `0` is set and only for the one intake thread.
+    struct Authority(AtomicBool);
+
+    impl DiscordIntakeAuthority for Authority {
+        fn is_current(&self, claim: IntakeClaim<'_>) -> bool {
+            self.0.load(Ordering::SeqCst) && claim.thread == THREAD
+        }
+    }
+
+    fn generation(seed: u8) -> ConnectionGeneration {
+        ConnectionGeneration::from_u64(u64::from(seed))
+    }
+
+    fn intake_config() -> RunConfig {
+        RunConfig {
+            project_root: Some("/work/project".into()),
+            purpose: RunPurpose::DiscordIntake {
+                generation: generation(1),
+            },
+            interactive: true,
+            keep_alive: true,
+            conversation: true,
+            ..Default::default()
+        }
+    }
+
+    fn runtime() -> AgentRuntime {
+        let bus = Arc::new(event_bus::EventBus::new(32));
+        let model = Arc::new(crate::compose::UnconfiguredModel);
+        AgentRuntime::new(bus.clone(), Arc::new(tools::ToolExecutor::new(bus)), model)
+    }
+
+    fn tools_of(role: Role, config: &RunConfig, is_root: bool) -> Vec<String> {
+        let mut tools: Vec<String> = ExecutionPolicy::for_role(role)
+            .for_run_config(config, is_root)
+            .capabilities
+            .allowed_tools
+            .into_iter()
+            .collect();
+        tools.sort();
+        tools
+    }
+
+    #[test]
+    fn the_intake_catalog_is_exactly_the_two_tools_and_only_for_a_valid_root() {
+        assert_eq!(
+            tools_of(Role::Orchestrator, &intake_config(), true),
+            [DISCORD_READ, DISCORD_REPLY]
+        );
+        let invalid: Vec<(Role, RunConfig, bool)> = vec![
+            (Role::Orchestrator, intake_config(), false),
+            (Role::Worker, intake_config(), true),
+            (Role::Explorer, intake_config(), true),
+            (
+                Role::Orchestrator,
+                RunConfig {
+                    conversation: false,
+                    ..intake_config()
+                },
+                true,
+            ),
+            (
+                Role::Orchestrator,
+                RunConfig {
+                    interactive: false,
+                    ..intake_config()
+                },
+                true,
+            ),
+            (
+                Role::Orchestrator,
+                RunConfig {
+                    project_root: None,
+                    ..intake_config()
+                },
+                true,
+            ),
+            (
+                Role::Orchestrator,
+                RunConfig {
+                    load_skills: vec!["skill".into()],
+                    ..intake_config()
+                },
+                true,
+            ),
+            (
+                Role::Orchestrator,
+                RunConfig {
+                    lane_scope: Some(event_bus::lane::LaneScope::Lane),
+                    ..intake_config()
+                },
+                true,
+            ),
+        ];
+        for (role, config, root) in invalid {
+            assert!(
+                tools_of(role, &config, root).is_empty(),
+                "{role:?} root={root}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_runs_never_gain_the_intake_tools() {
+        for role in [
+            Role::Orchestrator,
+            Role::Worker,
+            Role::Explorer,
+            Role::Reviewer,
+        ] {
+            for config in [
+                RunConfig::default(),
+                RunConfig {
+                    conversation: true,
+                    ..Default::default()
+                },
+            ] {
+                for root in [true, false] {
+                    let tools = tools_of(role, &config, root);
+                    assert!(
+                        !tools
+                            .iter()
+                            .any(|t| t == DISCORD_READ || t == DISCORD_REPLY)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_is_accepted_only_through_the_declared_current_authority() {
+        let runtime = runtime();
+        let config = intake_config();
+        let refused = |runtime: &AgentRuntime, config: &RunConfig, role, parent| {
+            runtime
+                .validate_discord_intake(parent, role, config, Some(THREAD))
+                .is_err()
+        };
+        assert!(refused(&runtime, &config, Role::Orchestrator, None));
+        let authority = Arc::new(Authority(AtomicBool::new(false)));
+        runtime.declare_discord_intake(authority.clone());
+        assert!(refused(&runtime, &config, Role::Orchestrator, None));
+        authority.0.store(true, Ordering::SeqCst);
+        assert!(!refused(&runtime, &config, Role::Orchestrator, None));
+        assert!(refused(&runtime, &config, Role::Worker, None));
+        assert!(refused(
+            &runtime,
+            &config,
+            Role::Orchestrator,
+            Some(RunId::new(1))
+        ));
+        // The destination thread is part of the claim: unspecified or another thread fails.
+        for thread in [None, Some("thread-other"), Some("")] {
+            assert!(
+                runtime
+                    .validate_discord_intake(None, Role::Orchestrator, &config, thread)
+                    .is_err(),
+                "{thread:?}"
+            );
+        }
+        // Ordinary purposes are untouched by the declaration.
+        assert!(!refused(
+            &runtime,
+            &RunConfig::default(),
+            Role::Worker,
+            None
+        ));
+        assert!(
+            runtime
+                .discord_intake_caller(RunId::new(9), "thread")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_of_an_unauthorised_intake_root_is_refused() {
+        let runtime = runtime();
+        runtime.declare_discord_intake(Arc::new(Authority(AtomicBool::new(false))));
+        let run = runtime.delegate_background(Role::Orchestrator, "intake".into(), intake_config());
+        let error = runtime.wait(run).await.unwrap_err();
+        assert!(error.to_string().contains(REFUSED), "{error}");
+        assert!(runtime.list_agents().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_authorised_intake_root_without_a_destination_thread_is_refused() {
+        let runtime = runtime();
+        runtime.declare_discord_intake(Arc::new(Authority(AtomicBool::new(true))));
+        let run = runtime.delegate_background(Role::Orchestrator, "intake".into(), intake_config());
+        let error = runtime.wait(run).await.unwrap_err();
+        assert!(error.to_string().contains(REFUSED), "{error}");
+        assert!(runtime.list_agents().is_empty());
+    }
+
+    fn saved(config: &RunConfig) -> crate::restore::RunRestoreDescriptor {
+        serde_json::from_value(json!({
+            "role": "Orchestrator", "interactive": true, "keep_alive": true,
+            "load_skills": [], "restorable": false, "non_restorable_reason": RENEWAL_REQUIRED,
+            "project_root": config.project_root, "thread_id": THREAD,
+            "discord_intake": config.purpose.discord_intake(),
+            "tool_names": [DISCORD_READ, DISCORD_REPLY]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_saved_intake_marker_restores_only_with_the_same_renewed_authority() {
+        let runtime = runtime();
+        runtime.declare_discord_intake(Arc::new(Authority(AtomicBool::new(true))));
+        let config = intake_config();
+        let mut descriptor = saved(&config);
+        let verify = |descriptor: &crate::restore::RunRestoreDescriptor, config: &RunConfig| {
+            runtime.verify_discord_intake_restore(
+                Some(descriptor),
+                config,
+                Role::Orchestrator,
+                None,
+                Some(THREAD),
+            )
+        };
+        assert!(matches!(verify(&descriptor, &config), Ok(true)));
+        // The thread restored into must be the saved one, and the binding must name it.
+        for thread in [None, Some("thread-other")] {
+            assert!(
+                runtime
+                    .verify_discord_intake_restore(
+                        Some(&descriptor),
+                        &config,
+                        Role::Orchestrator,
+                        None,
+                        thread,
+                    )
+                    .is_err(),
+                "{thread:?}"
+            );
+        }
+        // The marker never turns into ordinary authority.
+        assert!(verify(&descriptor, &RunConfig::default()).is_err());
+        assert!(
+            verify(
+                &descriptor,
+                &RunConfig {
+                    purpose: RunPurpose::DiscordIntake {
+                        generation: generation(2)
+                    },
+                    ..config.clone()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            verify(
+                &descriptor,
+                &RunConfig {
+                    project_root: Some("/work/other".into()),
+                    ..config.clone()
+                }
+            )
+            .is_err()
+        );
+        // An ordinary saved run cannot be restored as an intake run.
+        let ordinary = saved(&RunConfig::default());
+        assert!(verify(&ordinary, &config).is_err());
+        descriptor.tool_names.push("shell".into());
+        assert!(verify(&descriptor, &config).is_err());
+        descriptor.tool_names = vec![DISCORD_READ.into(), DISCORD_REPLY.into()];
+        descriptor.non_restorable_reason = None;
+        descriptor.restorable = true;
+        assert!(verify(&descriptor, &config).is_err());
+    }
+
+    #[test]
+    fn an_intake_run_cannot_be_escalated() {
+        let runtime = runtime();
+        let error = runtime
+            .spawn_escalated_root(
+                crate::EscalationMemo {
+                    source_run_id: RunId::new(1),
+                    original_request: String::new(),
+                    findings: vec![],
+                    files_touched: vec![],
+                    blockers: vec![],
+                    workspace_state: String::new(),
+                    escalation_reason: String::new(),
+                    suggested_next: String::new(),
+                },
+                &intake_config(),
+                Default::default(),
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(error, REFUSED);
+    }
+}

@@ -4,6 +4,7 @@
 //! test is now named `<old_file>::<test>`.
 
 mod chain_migration_precedence;
+mod discord;
 mod issue_submission;
 mod load_candidate_text;
 mod load_file_overrides;
