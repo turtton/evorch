@@ -48,6 +48,8 @@ use workbench_protocol::{
 
 mod submission;
 
+pub use submission::{SETUP_DISABLED, SetupReport};
+
 const STATUSES: [ImprovementStatus; 3] = [
     ImprovementStatus::New,
     ImprovementStatus::Reviewed,
@@ -97,6 +99,9 @@ pub struct ImprovementFeature {
     update_line: String,
     update_failed: bool,
     reports: BTreeMap<submission::CandidateKey, submission::Tracked>,
+    /// The one setup report being prepared or shown, and the clicks that asked for more.
+    setup_report: Option<submission::Tracked>,
+    setup_intents: Vec<SetupReport>,
 }
 
 fn new_operation() -> OperationId {
@@ -319,6 +324,9 @@ impl Feature for ImprovementFeature {
         self.reports
             .values_mut()
             .for_each(submission::Tracked::invalidate);
+        self.setup_report
+            .iter_mut()
+            .for_each(submission::Tracked::invalidate);
         // A command in flight keeps its tag: its reply, or the loss of it, says
         // what became of the update. The others are asked for by operation id.
         self.pending
@@ -346,9 +354,17 @@ impl Feature for ImprovementFeature {
         self.reports
             .values_mut()
             .for_each(submission::Tracked::invalidate);
+        self.setup_report
+            .iter_mut()
+            .for_each(submission::Tracked::invalidate);
     }
 
-    fn maintain(&mut self, _ctx: &mut FeatureContext<'_>, visibility: Visibility) {
+    fn maintain(&mut self, ctx: &mut FeatureContext<'_>, visibility: Visibility) {
+        if visibility.available {
+            self.start_setup_reports(ctx);
+        } else {
+            self.setup_intents.clear();
+        }
         let shown = visibility.is_visible();
         if !shown {
             self.reports
@@ -499,6 +515,14 @@ impl Feature for ImprovementFeature {
             }
             _ => {}
         }
+    }
+
+    fn render_overlay(&mut self, egui_ctx: &egui::Context, ctx: &mut FeatureContext<'_>) {
+        self.draw_setup_report(egui_ctx, ctx);
+    }
+
+    fn as_improvement_mut(&mut self) -> Option<&mut ImprovementFeature> {
+        Some(self)
     }
 
     fn render(&mut self, ui: &mut egui::Ui, ctx: &mut FeatureContext<'_>) {
@@ -720,5 +744,7 @@ impl ImprovementFeature {
     }
 }
 
+#[cfg(test)]
+mod setup_tests;
 #[cfg(test)]
 mod tests;

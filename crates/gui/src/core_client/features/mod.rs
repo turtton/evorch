@@ -298,6 +298,8 @@ pub struct FeatureFrame {
     pub pull_requests: Vec<pull_requests::PullRequestIntent>,
     /// What a feature asked of the settings screens (the window applies it like a ⚙ menu entry).
     pub settings: Vec<settings::SettingsIntent>,
+    /// A setup report the Settings screen asked the improvement feature to prepare.
+    pub setup_reports: Vec<improvement::SetupReport>,
 }
 
 /// What asking the features for the selector came to.
@@ -415,6 +417,11 @@ impl FeatureContext<'_> {
     /// Ask the window to open a settings screen, applied after the frame.
     pub fn settings(&mut self, intent: settings::SettingsIntent) {
         self.frame.settings.push(intent);
+    }
+
+    /// Ask the improvement feature to prepare the setup report the person just chose.
+    pub fn setup_report(&mut self, intent: improvement::SetupReport) {
+        self.frame.setup_reports.push(intent);
     }
 
     /// Typed View-to-run intent, processed once after this composition pass.
@@ -617,6 +624,10 @@ pub trait Feature: Send {
     }
 
     fn as_pull_requests_mut(&mut self) -> Option<&mut pull_requests::PullRequestsFeature> {
+        None
+    }
+
+    fn as_improvement_mut(&mut self) -> Option<&mut improvement::ImprovementFeature> {
         None
     }
 
@@ -984,6 +995,12 @@ impl Features {
         self.features
             .iter_mut()
             .find_map(|f| f.as_pull_requests_mut())
+    }
+
+    pub fn improvement_mut(&mut self) -> Option<&mut improvement::ImprovementFeature> {
+        self.features
+            .iter_mut()
+            .find_map(|f| f.as_improvement_mut())
     }
 
     pub fn settings_mut(&mut self) -> Option<&mut settings::SettingsFeature> {
@@ -1669,6 +1686,7 @@ impl FeatureFrame {
         self.lanes.extend(other.lanes);
         self.pull_requests.extend(other.pull_requests);
         self.settings.extend(other.settings);
+        self.setup_reports.extend(other.setup_reports);
         if !other.observations.is_empty() {
             self.observations = other.observations;
         }

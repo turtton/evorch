@@ -64,6 +64,10 @@ pub fn samples() -> AreaSamples {
                 json!({"operation_id": "resolve-1", "project": "project-1", "draft_ref": "report-1", "expected_attempt_id": "attempt-1", "decision": {"type": "created", "issue_url": "https://github.com/owner/repo/issues/123"}}),
             ),
             command(
+                "prepare_setup_issue",
+                json!({"operation_id": "prepare-1", "summary_ref": "summary-1", "expected_settings": "c".repeat(64)}),
+            ),
+            command(
                 "mark_improvement_reviewed",
                 json!({"operation_id": "op-3", "project": "project-1",
                        "candidate": "cand-1", "expected_revision": "4"}),

@@ -40,6 +40,8 @@ pub mod services;
 #[cfg(test)]
 mod setup_diagnostics_tests;
 #[cfg(test)]
+mod setup_issue_tests;
+#[cfg(test)]
 mod tests;
 mod thread_index;
 use crate::areas::{AreaHandles, AreaTasks, Areas};

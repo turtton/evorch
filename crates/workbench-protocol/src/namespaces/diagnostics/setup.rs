@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ids::{OperationId, ProjectId, RunId, ThreadId},
+    namespaces::improvement::submission::IssueReporting,
     validation::{ValidationError, check_bytes, check_count, check_line},
 };
 
@@ -97,10 +98,17 @@ pub struct SetupSummaryView {
     pub summary_ref: OperationId,
     /// Host-rendered text, identical for display, copy and explicit consultation.
     pub text: String,
+    /// The user's setup reporting settings as the core read them. Absent when
+    /// they cannot be read, in which case no report can be prepared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_reporting: Option<IssueReporting>,
 }
 
 impl SetupSummaryView {
     pub(super) fn validate(&self) -> Result<(), ValidationError> {
-        check_bytes("text", &self.text, MAX_SETUP_SUMMARY_BYTES, false)
+        check_bytes("text", &self.text, MAX_SETUP_SUMMARY_BYTES, false)?;
+        self.issue_reporting
+            .as_ref()
+            .map_or(Ok(()), IssueReporting::validate)
     }
 }
