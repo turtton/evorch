@@ -131,6 +131,8 @@ pub(crate) fn collect(
                         lead_thread,
                         branch_origin,
                         lane: is_lane,
+                        lane_delivery_scan_stalled: runtime
+                            .lane_delivery_scan_stalled(&row.thread_id),
                         plan_progress: plan_counts.get(&row.thread_id).map(|counts| {
                             ThreadPlanProgress {
                                 completed: counts.completed,

@@ -40,9 +40,10 @@ impl ProtocolVersion {
     /// compaction (`MessageRole::Compaction`, `CommittedMessage::compaction`) and its settings
     /// (`FeatureValues::idle_compaction`, `FeatureSettingsPatch::idle_compaction`). Version 16
     /// adds the live sandbox escalation section to Feature settings. Version 17 removes the
-    /// Teams namespace and Team delegation. Earlier versions are not spoken at all, so a
+    /// Teams namespace and Team delegation. Version 18 adds the thread's stalled lane delivery
+    /// flag (`ThreadSummary::lane_delivery_scan_stalled`). Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(17);
+    pub const CURRENT: Self = Self(18);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

@@ -13,6 +13,7 @@ use workbench_protocol::lane_management::{
 };
 use workbench_protocol::namespaces::lanes::{LaneAttentionTag, LaneReportStatus};
 
+use crate::theme::icons;
 use crate::theme::text::{h3, medium, muted};
 use crate::theme::tokens::*;
 use crate::theme::widgets::{badge, ghost, primary_button, surface_frame};
@@ -358,6 +359,48 @@ pub fn status_badge(ui: &mut Ui, status: LaneReportStatus) -> egui::Response {
 pub fn close_record_badge(ui: &mut Ui, kind: LaneCloseRecordKind) -> egui::Response {
     let (fg, bg) = close_colors(kind);
     badge(ui, close_kind_label(kind), fg, bg)
+}
+
+/// What the banner of a thread whose notifications are not being scanned says.
+pub const DELIVERY_STALLED_BANNER: &str = "Scanning notifications for this thread keeps failing, so they are delayed. This clears when a scan succeeds.";
+
+/// The accessible name of that banner, and of the sidebar icon that shares its meaning.
+pub const DELIVERY_STALLED_BANNER_LABEL: &str = "Notification delivery stalled";
+pub const DELIVERY_STALLED_ICON_LABEL: &str = "Notification delivery stalled icon";
+
+/// The warning band under a thread's header while its notification scan keeps failing. It has
+/// no close control: it only reflects the core's current state.
+pub fn delivery_stalled_banner(ui: &mut Ui) {
+    let p = palette();
+    let response = egui::Frame::new()
+        .fill(p.WARNING_SURFACE)
+        .inner_margin(egui::Margin::symmetric(SP_2 as i8, SP_1 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!(
+                    "{} {DELIVERY_STALLED_BANNER}",
+                    icons::WARNING_CIRCLE
+                ))
+                .color(p.WARNING_FG),
+            )
+        })
+        .inner;
+    response.widget_info(|| {
+        WidgetInfo::labeled(WidgetType::Label, true, DELIVERY_STALLED_BANNER_LABEL)
+    });
+}
+
+/// The warning icon at the end of a thread's sidebar row while its notification scan keeps
+/// failing; hovering explains it.
+pub fn delivery_stalled_icon(ui: &mut Ui) {
+    let response = ui.add(
+        egui::Label::new(RichText::new(icons::WARNING_CIRCLE).color(palette().WARNING_FG))
+            .sense(Sense::hover()),
+    );
+    response
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, DELIVERY_STALLED_ICON_LABEL));
+    response.on_hover_text(DELIVERY_STALLED_BANNER);
 }
 
 /// A pill saying the lane's close stands. It is the ledger's record, drawn next to the run's

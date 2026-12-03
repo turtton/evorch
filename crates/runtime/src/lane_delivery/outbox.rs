@@ -121,9 +121,9 @@ impl DeliveryClaim {
         runtime: &AgentRuntime,
         target: &LaneDeliveryTarget,
         flush: bool,
-    ) -> Result<(), LaneDeliveryNack> {
+    ) -> Result<(), Refusal> {
         match self {
-            Self::Lane(c) => runtime.check_nudge_target(target, c, flush),
+            Self::Lane(c) => runtime.check_nudge_target_classified(target, c, flush),
             Self::PullRequest(_) | Self::Reminder(_) => Ok(()),
         }
     }

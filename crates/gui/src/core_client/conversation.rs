@@ -818,6 +818,14 @@ fn header(
             }
         });
     ui.separator();
+    if io
+        .cache
+        .threads
+        .get(thread.as_str())
+        .is_some_and(|summary| summary.lane_delivery_scan_stalled)
+    {
+        crate::panes::lane_widgets::delivery_stalled_banner(ui);
+    }
 }
 
 /// The lane card of a lane's conversation, under its header as in the embedded workbench.
@@ -1769,6 +1777,7 @@ mod tests {
                 lead_thread: None,
                 branch_origin: None,
                 lane: false,
+                lane_delivery_scan_stalled: false,
                 plan_progress: None,
                 revision: workbench_protocol::wire::Revision(1),
                 updated_at: workbench_protocol::wire::UnixMillis(1),
