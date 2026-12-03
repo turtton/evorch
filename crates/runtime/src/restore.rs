@@ -373,7 +373,7 @@ pub(crate) enum SnapshotError {
     #[error("unobserved shell effects require a durable checkpoint; resources retained")]
     UnrecordedShellEffects,
     #[error("assistant reference cannot be persisted: {0}")]
-    AssistantReference(String),
+    AssistantReference(#[source] Box<crate::RuntimeError>),
     #[error("復元コンテキストを直列化できません: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("復元コンテキストを保存できません: {0}")]
@@ -727,7 +727,7 @@ fn write_snapshot_gated(
         continuity: state.continuity.clone(),
         pending_reference_id: runtime
             .persist_pending_reference(state.caller_run_id())
-            .map_err(|error| SnapshotError::AssistantReference(error.to_string()))?
+            .map_err(|error| SnapshotError::AssistantReference(Box::new(error)))?
             .map(|pending| pending.reference_id),
         role: state.run_role().name().to_string(),
         name: config.name.clone(),

@@ -142,7 +142,6 @@ evorch_error_cause_stringified	crates/runtime/src/pull_requests/source.rs	pull_r
 evorch_error_cause_stringified	crates/runtime/src/pull_requests/source.rs	pull_requests::source::read_pipes	arg: ProcessError::Io(error.to_string()) [in closure > closure #6]	1
 evorch_error_cause_stringified	crates/runtime/src/quiesce.rs	quiesce::Coordinator::finish_intent_update	arg: storage::StorageError::Serialization(error.to_string()) [in closure #2 > if let Some(store) = store && (inner.persisted.contains(&run) || retry): then > closure #4]	1
 evorch_error_cause_stringified	crates/runtime/src/quiesce/dispatch.rs	quiesce::dispatch::<impl runtime::AgentRuntime>::seal_dispatch_fence	arg: RuntimeError::RestartStorage { reason: error.to_string(), } [in if !state.drained: then > if let Some(store) = self.shared.run_store.get() && let Err(error) = store.handle.b…: then > closure #2]	1
-evorch_error_cause_stringified	crates/runtime/src/restore.rs	restore::write_snapshot_gated	arg: SnapshotError::AssistantReference(error.to_string()) [in closure #6]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::bound_root_terminal	arg: StorageError::Io(error.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::host_input_origins	arg: StorageError::Io(e.to_string()) [in closure]	1
 evorch_error_cause_stringified	crates/runtime/src/run_store.rs	run_store::RunStore::latest_ledgers	arg: StorageError::Io(e.to_string()) [in closure]	1
