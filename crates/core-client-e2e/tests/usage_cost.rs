@@ -101,6 +101,7 @@ async fn until(window: &mut Window, shown: impl Fn(&Shared) -> bool) {
 
 fn completed(request_id: &str, run: &str, input_tokens: u64) -> event_bus::Event {
     event_bus::Event::new(event_bus::ProviderEvent::RequestCompleted {
+        cursor_transport: None,
         usage_reported: true,
         request_id: request_id.into(),
         provider: "e2e".into(),

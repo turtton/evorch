@@ -824,6 +824,7 @@ fn retention_preview_matches_apply_and_disabled_retention_preserves_observations
             run_id: Some("a".into()),
         }),
         provider(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported: true,
             request_id: "req".into(),
             provider: "mock".into(),

@@ -509,6 +509,7 @@ mod tests {
             (
                 "RequestCompleted.finish_reason",
                 ProviderEvent::RequestCompleted {
+                    cursor_transport: None,
                     usage_reported: true,
                     request_id: "q".into(),
                     provider: "p".into(),
@@ -651,6 +652,7 @@ mod tests {
         let guard = SecretGuard::with_known_values([KNOWN_VALUE.to_owned()]);
         let failed = |detail: Option<String>| {
             EventKind::Provider(ProviderEvent::RequestFailed {
+                cursor_transport: None,
                 request_id: "req-1".into(),
                 provider: "kimi-subscription".into(),
                 profile: Some("kimi".into()),

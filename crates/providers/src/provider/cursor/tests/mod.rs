@@ -4,6 +4,7 @@ mod cache;
 mod diagnostics;
 mod models;
 mod models_admin;
+mod observation;
 mod quota;
 mod streaming;
 

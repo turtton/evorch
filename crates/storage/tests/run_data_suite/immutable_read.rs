@@ -7,6 +7,7 @@ use tempfile::TempDir;
 
 fn request(id: &str) -> UsageRequestRecord {
     UsageRequestRecord {
+        context_tokens: None,
         usage_reported: true,
         request_id: id.into(),
         at_ns: 1,

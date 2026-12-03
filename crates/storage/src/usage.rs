@@ -55,6 +55,9 @@ pub struct UsageRequestRecord {
     /// `None` when the provider did not report a reasoning breakdown.
     pub reasoning_tokens: Option<u64>,
     pub ttft_ms: Option<u64>,
+    /// Context the provider reported as occupied when the request ended (not the billed tokens).
+    /// `None` when none was reported, and for rows written before it was recorded.
+    pub context_tokens: Option<u64>,
     pub duration_ms: u64,
     /// Price at record time. `None` when the model had no known price, or when the
     /// provider reported no usage (`usage_reported == false`).

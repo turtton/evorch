@@ -97,6 +97,7 @@ impl UsageRecorder {
             cache_write_tokens: 0,
             reasoning_tokens: None,
             ttft_ms: self.first_token_ms.remove(request_id),
+            context_tokens: None,
             duration_ms: 0,
             cost_usd: None,
             service_tier: None,
@@ -113,8 +114,12 @@ impl UsageRecorder {
                 reasoning_tokens,
                 service_tier,
                 usage_reported,
+                cursor_transport,
                 ..
             }) => {
+                record.context_tokens = cursor_transport
+                    .as_ref()
+                    .and_then(|observation| observation.context_tokens);
                 record.duration_ms = *duration_ms;
                 record.input_tokens = *input_tokens;
                 record.output_tokens = *output_tokens;
@@ -146,14 +151,23 @@ impl UsageRecorder {
             EventKind::Provider(ProviderEvent::RequestFailed {
                 duration_ms,
                 failure,
+                cursor_transport,
                 ..
             }) => {
                 record.status = UsageStatus::Failed;
+                record.context_tokens = cursor_transport
+                    .as_ref()
+                    .and_then(|observation| observation.context_tokens);
                 record.duration_ms = *duration_ms;
                 record.failure = Some(failure_label(*failure));
             }
             _ => {}
         }
+        // SQLite INTEGER cannot hold every checkpoint u64. Discard only an
+        // unrepresentable occupancy, not the request's otherwise valid usage.
+        record.context_tokens = record
+            .context_tokens
+            .filter(|&tokens| i64::try_from(tokens).is_ok());
         Some(record)
     }
 }

@@ -81,6 +81,7 @@ fn record(
 ) -> UsageRequestRecord {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     UsageRequestRecord {
+        context_tokens: None,
         request_id: id.into(),
         at_ns: i64::try_from(now.as_nanos()).unwrap(),
         provider: "main".into(),

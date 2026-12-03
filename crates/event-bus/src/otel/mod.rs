@@ -615,6 +615,7 @@ mod tests {
 
     fn completed_event(provider: &str, profile: Option<&str>, duration_ms: u64) -> Event {
         Event::new(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported: true,
             request_id: "req-1".to_owned(),
             provider: provider.to_owned(),
@@ -643,6 +644,7 @@ mod tests {
         failure: ProviderFailureKind,
     ) -> Event {
         Event::new(ProviderEvent::RequestFailed {
+            cursor_transport: None,
             detail: None,
             request_id: "req-1".to_owned(),
             provider: provider.to_owned(),
@@ -1197,6 +1199,7 @@ mod tests {
 
     fn completed_event_with_model(model: &str) -> Event {
         Event::new(ProviderEvent::RequestCompleted {
+            cursor_transport: None,
             usage_reported: true,
             request_id: "req-1".to_owned(),
             provider: "openai".to_owned(),

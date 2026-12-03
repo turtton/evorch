@@ -18,6 +18,8 @@ pub use conversation_plan::{
     PlanChange, PlanChangeCause, PlanProgress, PlanStatusValues, PlanTaskStatus, PlanWeight,
     PlanWeightRange,
 };
+pub mod cursor_transport;
+pub use cursor_transport::{CursorHttpVersion, CursorTransportObservation, CursorTransportPath};
 pub mod event;
 pub mod lane;
 #[cfg(test)]

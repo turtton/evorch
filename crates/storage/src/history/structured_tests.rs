@@ -200,6 +200,7 @@ fn notices_errors_and_reasoning_are_rows_of_a_closed_set() {
     let db = Database::open_in_memory().unwrap();
     scope(&db, &["run"]);
     let request_failed = |detail: Option<&str>| ProviderEvent::RequestFailed {
+        cursor_transport: None,
         request_id: "r".into(),
         provider: "anthropic".into(),
         profile: None,

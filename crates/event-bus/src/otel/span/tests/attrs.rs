@@ -206,6 +206,7 @@ fn every_mapper_emitted_key_is_whitelisted() {
         request_started("req-1", "run-1", 5),
         event(
             ProviderEvent::RequestCompleted {
+                cursor_transport: None,
                 usage_reported: true,
                 request_id: "req-1".to_owned(),
                 provider: "anthropic".to_owned(),
@@ -230,6 +231,7 @@ fn every_mapper_emitted_key_is_whitelisted() {
         request_started("req-2", "run-1", 7),
         event(
             ProviderEvent::RequestFailed {
+                cursor_transport: None,
                 detail: None,
                 request_id: "req-2".to_owned(),
                 provider: "anthropic".to_owned(),

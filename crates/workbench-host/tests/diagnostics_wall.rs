@@ -241,6 +241,7 @@ fn the_ledger_retention_does_not_bound_the_wall_time_and_a_deleted_run_is_not_co
 
 fn old_request(id: &str, run: &str, at_ns: i64) -> UsageRequestRecord {
     UsageRequestRecord {
+        context_tokens: None,
         request_id: id.into(),
         at_ns,
         provider: "main".into(),

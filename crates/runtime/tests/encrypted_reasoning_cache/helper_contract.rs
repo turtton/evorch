@@ -26,6 +26,7 @@ fn started(id: &str) -> Event {
 
 fn completed(id: &str, input_tokens: u64, cache_read_tokens: u64) -> Event {
     Event::new(EventKind::Provider(ProviderEvent::RequestCompleted {
+        cursor_transport: None,
         usage_reported: true,
         request_id: id.into(),
         provider: "openai-codex".into(),
@@ -49,6 +50,7 @@ fn completed(id: &str, input_tokens: u64, cache_read_tokens: u64) -> Event {
 
 fn failed(id: &str) -> Event {
     Event::new(ProviderEvent::RequestFailed {
+        cursor_transport: None,
         detail: None,
         request_id: id.into(),
         provider: "openai-codex".into(),
