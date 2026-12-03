@@ -361,6 +361,8 @@ use super::settings::SettingsRevision;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartSetup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_ref: Option<crate::ids::OperationId>,
     pub thread: ThreadId,
     pub submission_id: SubmissionId,
     pub expected_revision: SettingsRevision,

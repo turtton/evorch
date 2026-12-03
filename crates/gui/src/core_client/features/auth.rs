@@ -1104,8 +1104,13 @@ impl AuthFeature {
     /// `shown`: the Providers section is open. The credential status is read for it; a login
     /// being completed and the operations whose end was not seen are looked up whatever is shown,
     /// so a sign-in does not stall behind a closed modal.
-    pub(super) fn maintain(&mut self, ctx: &mut FeatureContext<'_>, shown: bool) {
-        if shown && !self.trusted && self.trusting.is_none() && !self.running() {
+    pub(super) fn maintain(
+        &mut self,
+        ctx: &mut FeatureContext<'_>,
+        shown: bool,
+        auto_refresh: bool,
+    ) {
+        if auto_refresh && shown && !self.trusted && self.trusting.is_none() && !self.running() {
             self.refresh(ctx);
         }
         if shown && self.status_stale && !self.status_in_flight {

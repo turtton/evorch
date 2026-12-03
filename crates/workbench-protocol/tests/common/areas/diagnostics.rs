@@ -30,10 +30,16 @@ fn reply(kind: &str, payload: Value) -> QueryReply {
 }
 
 pub fn samples() -> AreaSamples {
+    let scope = json!({"project": "project-1", "thread": "thr-1", "run": "run-1"});
     AreaSamples {
         name: "diagnostics",
         commands: Vec::<Command>::new(),
         queries: vec![
+            query("list_setup_failures", scope.clone()),
+            query(
+                "get_setup_summary",
+                json!({"selection": {"scope": scope, "list_ref": "list-1", "failure_ref": "failure-1"}}),
+            ),
             query(
                 "get_usage_summary",
                 json!({"operation_id": "op-1", "range": "last7_days"}),
@@ -64,6 +70,14 @@ pub fn samples() -> AreaSamples {
                 "type": "usage_changed", "payload": {"change": {"runs": ["run-1", "run-2"], "all_runs": false}}}})),
         ],
         query_replies: vec![
+            reply(
+                "setup_failures",
+                json!({"list_ref":"list-1", "candidates":[{"failure_ref":"failure-1", "class":"timeout", "at_utc":"2026-01-01T12:45:01Z"}]}),
+            ),
+            reply(
+                "setup_summary",
+                json!({"summary_ref": "summary-1", "text":"Host rendered summary"}),
+            ),
             reply(
                 "provider_quotas",
                 json!({"profiles": [{"profile": "work", "provider": "codex", "state": "stale", "fetched_at_ms": 1700000000000u64, "windows": [{"id": "primary", "label": "5h", "remaining_basis_points": 7500, "resets_at_ms": 1700010000000u64, "duration_seconds": 18000, "usage_label": null}], "issue": {"code": "http", "http_status": 503}}]}),

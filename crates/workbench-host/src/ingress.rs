@@ -23,6 +23,8 @@ pub use retained::DeferredCommand;
 use retained::{DeferredWork, persist_submission};
 mod restart;
 mod setup;
+mod setup_diagnostics;
+use workbench_authority::IngressContext;
 
 use workbench_protocol::commands::{
     Command, CommandDisposition, CommandReply, ComposerRole as WireRole, Delegation,
@@ -56,6 +58,7 @@ pub struct CommandHost {
     /// The services behind the namespaces that later PRs fill in; see [`crate::areas`].
     pub(crate) areas: crate::areas::Areas,
     status: std::sync::Arc<HostStatusProbe>,
+    setup_diagnostics: setup_diagnostics::SetupDiagnostics,
 }
 
 /// What the handshake reports about the host, read without taking the host lock.
@@ -458,6 +461,7 @@ impl CommandHost {
         });
         Self {
             status,
+            setup_diagnostics: Default::default(),
             service,
             admin: None,
             attachments: None,
@@ -560,7 +564,7 @@ impl CommandHost {
         &mut self,
         command: Command,
         provenance: Provenance,
-        verified: Option<crate::issue_submission::VerifiedLocal>,
+        context: Option<&IngressContext>,
         deferred: Option<&mut Option<DeferredCommand>>,
     ) -> Result<CommandReply, WorkbenchError> {
         let _retention_admission = self.service.runtime().retention_workspace_admission();
@@ -584,13 +588,13 @@ impl CommandHost {
             return Ok(CommandReply::accepted());
         }
         let Some(slot) = deferred else {
-            return self.dispatch_command(command, &provenance, verified, permit, None);
+            return self.dispatch_command(command, &provenance, context, permit, None);
         };
         let mut archive_waiting = None;
         let result = self.dispatch_command(
             command,
             &provenance,
-            verified,
+            context,
             permit.clone(),
             Some(&mut archive_waiting),
         );
@@ -658,7 +662,7 @@ impl CommandHost {
         request: &RequestId,
         command: Command,
         provenance: Provenance,
-        verified: Option<crate::issue_submission::VerifiedLocal>,
+        context: Option<&IngressContext>,
     ) -> (
         Result<CommandReply, WorkbenchError>,
         Option<DeferredCommand>,
@@ -669,7 +673,7 @@ impl CommandHost {
             request,
             command,
             provenance,
-            verified,
+            context,
             Some(&mut deferred),
         );
         (reply, deferred)
@@ -681,7 +685,7 @@ impl CommandHost {
         request: &RequestId,
         command: Command,
         provenance: Provenance,
-        verified: Option<crate::issue_submission::VerifiedLocal>,
+        context: Option<&IngressContext>,
         mut deferred: Option<&mut Option<DeferredCommand>>,
     ) -> Result<CommandReply, WorkbenchError> {
         let acknowledgement = matches!(
@@ -722,7 +726,7 @@ impl CommandHost {
             .handle_command_preparing_archive(
                 command,
                 provenance.clone(),
-                verified,
+                context,
                 deferred.as_deref_mut(),
             )
             .map_err(|error| error.for_request(request.clone()));
@@ -813,10 +817,10 @@ impl CommandHost {
         session: &SessionId,
         query: &Query,
         provenance: &Provenance,
-        verified: Option<crate::issue_submission::VerifiedLocal>,
+        context: Option<&IngressContext>,
     ) -> Result<QueryReply, WorkbenchError> {
         provenance.validate()?;
-        self.dispatch_query(session, query, provenance, verified)
+        self.dispatch_query(session, query, provenance, context)
     }
 
     /// Complete immutable arguments for an authenticated human's confirmation.

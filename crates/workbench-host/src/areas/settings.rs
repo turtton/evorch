@@ -113,6 +113,7 @@ struct Inner {
 struct State {
     operations: Operations<SettingsOperationView>,
     snapshot: SettingsSnapshot,
+    diagnostic_routes: crate::setup_diagnostics::Routes,
     /// The Features values the files held when they were last read.
     features: feature_options::SavedFeatures,
     /// The file the Routing and Agent roles views are made from, as it was last read.
@@ -216,7 +217,7 @@ impl SettingsArea {
         let store = Arc::new(ConfigStore::new(parts.config_dir, parts.startup));
         let applied = store.revision().unwrap_or_else(|_| revision_of(&[]));
         let saved = store.saved_text();
-        let snapshot = store.snapshot_of(&saved, Some(&applied));
+        let (snapshot, diagnostic_routes) = store.snapshot_of(&saved, Some(&applied));
         let bindings = bindings::SavedBindings::of(&saved);
         let features = feature_options::SavedFeatures::read(&store);
         Self {
@@ -230,6 +231,7 @@ impl SettingsArea {
                 state: Mutex::new(State {
                     operations: Operations::new(MAX_OPERATIONS),
                     snapshot,
+                    diagnostic_routes,
                     features,
                     bindings,
                     reads_started: 0,
@@ -243,6 +245,16 @@ impl SettingsArea {
                 before_snapshot_publish: Mutex::default(),
             })),
         }
+    }
+
+    pub(crate) fn setup_evidence(&self) -> crate::setup_diagnostics::SettingsEvidence {
+        use crate::setup_diagnostics::SettingsEvidence;
+        self.inner
+            .as_ref()
+            .map_or_else(SettingsEvidence::default, |inner| {
+                let state = lock(&inner.state);
+                SettingsEvidence::from_snapshot(&state.snapshot, state.diagnostic_routes)
+            })
     }
 
     /// Internal invalidation only; consumers re-read through ConfigStore on a worker.
@@ -714,7 +726,7 @@ impl Inner {
         let store = self.store.clone();
         // The snapshot and the binding view are made from one read of the file, so the
         // revision a client quotes from either is the one of the same bytes.
-        let (mut fresh, saved_bindings) = Self::blocking(move || {
+        let ((mut fresh, routes), saved_bindings) = Self::blocking(move || {
             let saved = store.saved_text();
             (
                 store.snapshot_of(&saved, applied.as_ref()),
@@ -759,6 +771,7 @@ impl Inner {
         let announce = (state.snapshot.revision != fresh.revision
             || state.snapshot.applied_revision != fresh.applied_revision)
             .then(|| (fresh.revision.clone(), fresh.applied_revision.clone()));
+        state.diagnostic_routes = routes;
         state.snapshot = fresh;
         if let Some((revision, applied_revision)) = announce {
             self.publish(SettingsEvent::SettingsSnapshotChanged {

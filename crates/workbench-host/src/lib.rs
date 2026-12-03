@@ -37,6 +37,7 @@ pub mod queries;
 pub mod receipts;
 pub mod scratch_archive;
 mod setup;
+mod setup_diagnostics;
 pub mod subscriptions;
 pub mod thread_retention;
 

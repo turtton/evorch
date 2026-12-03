@@ -11,12 +11,14 @@ use crate::TopicFacts;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Producer {
     SelfImprovement,
+    SetupSupport,
 }
 
 impl Producer {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SelfImprovement => "self_improvement",
+            Self::SetupSupport => "setup_support",
         }
     }
 }
@@ -27,6 +29,7 @@ pub enum ObservationSource {
     RunError,
     SkillDiagnostic,
     Lesson,
+    SetupSummary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,21 @@ classes!(SkillDiagnosticKind {
     Shadowed => "Shadowed",
 });
 
+classes!(SetupProblemClass {
+    ConfigInvalid => "config_invalid",
+    ConfigUnreadable => "config_unreadable",
+    ConfigTooLarge => "config_too_large",
+    ConfigReloadFailed => "config_reload_failed",
+    RouteUnresolved => "route_unresolved",
+    ProviderAuth => "provider_auth",
+    ProviderTransport => "provider_transport",
+    ProviderTimeout => "provider_timeout",
+    ProviderInvalidResponse => "provider_invalid_response",
+    ProviderServer => "provider_server",
+    ProviderHttp => "provider_http",
+    ProviderOther => "provider_other",
+});
+
 macro_rules! registry {
     ($($topic:ident : $id:literal, $title:literal, $excerpt:expr;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +103,7 @@ macro_rules! registry {
             $($topic,)+
             RunError { class: RunErrorClass },
             SkillDiagnostic { kind: SkillDiagnosticKind },
+            SetupDiagnostic { class: SetupProblemClass },
             LessonPromoted,
         }
 
@@ -94,6 +113,7 @@ macro_rules! registry {
             $($topic {},)+
             RunError { class: RunErrorClass },
             SkillDiagnostic { kind: SkillDiagnosticKind },
+            SetupDiagnostic { class: SetupProblemClass },
             LessonPromoted {},
         }
 
@@ -103,6 +123,7 @@ macro_rules! registry {
                     $(RawTopic::$topic {} => Self::$topic,)+
                     RawTopic::RunError { class } => Self::RunError { class },
                     RawTopic::SkillDiagnostic { kind } => Self::SkillDiagnostic { kind },
+                    RawTopic::SetupDiagnostic { class } => Self::SetupDiagnostic { class },
                     RawTopic::LessonPromoted {} => Self::LessonPromoted,
                 }
             }
@@ -124,10 +145,11 @@ macro_rules! registry {
 
             pub const fn registration(self) -> Registration {
                 match self {
-                    $(Self::$topic => entry($id, stringify!($topic), $title, ObservationSource::Diagnostic, $excerpt),)+
-                    Self::RunError { .. } => entry("run-error", "RunError", "Run failed: ", ObservationSource::RunError, Some(ExcerptField::Reason)),
-                    Self::SkillDiagnostic { .. } => entry("skill-diagnostic", "SkillDiagnostic", "Skill diagnostic: ", ObservationSource::SkillDiagnostic, Some(ExcerptField::Detail)),
-                    Self::LessonPromoted => entry("lesson-promoted", "LessonPromoted", "Harness improvement lesson detected", ObservationSource::Lesson, Some(ExcerptField::Content)),
+                    $(Self::$topic => entry(Producer::SelfImprovement, $id, stringify!($topic), $title, ObservationSource::Diagnostic, $excerpt),)+
+                    Self::RunError { .. } => entry(Producer::SelfImprovement, "run-error", "RunError", "Run failed: ", ObservationSource::RunError, Some(ExcerptField::Reason)),
+                    Self::SkillDiagnostic { .. } => entry(Producer::SelfImprovement, "skill-diagnostic", "SkillDiagnostic", "Skill diagnostic: ", ObservationSource::SkillDiagnostic, Some(ExcerptField::Detail)),
+                    Self::SetupDiagnostic { .. } => entry(Producer::SetupSupport, "setup-diagnostic", "SetupDiagnostic", "Setup diagnostic: ", ObservationSource::SetupSummary, None),
+                    Self::LessonPromoted => entry(Producer::SelfImprovement, "lesson-promoted", "LessonPromoted", "Harness improvement lesson detected", ObservationSource::Lesson, Some(ExcerptField::Content)),
                 }
             }
         }
@@ -151,6 +173,7 @@ registry! {
 }
 
 const fn entry(
+    producer: Producer,
     id: &'static str,
     code: &'static str,
     title: &'static str,
@@ -158,7 +181,7 @@ const fn entry(
     excerpt: Option<ExcerptField>,
 ) -> Registration {
     Registration {
-        producer: Producer::SelfImprovement,
+        producer,
         id,
         code,
         title,
@@ -171,6 +194,7 @@ impl ReportTopic {
     pub const fn subtype(self) -> Option<&'static str> {
         match self {
             Self::RunError { class } => Some(class.as_str()),
+            Self::SetupDiagnostic { class } => Some(class.as_str()),
             Self::SkillDiagnostic { kind } => Some(kind.as_str()),
             _ => None,
         }

@@ -6,6 +6,7 @@
         "model": "local-chat",
         "provider": "local",
         "submission_id": "sub-setup",
+        "summary_ref": "diagnosis-1",
         "thread": "setup-1"
       },
       "type": "start_setup"

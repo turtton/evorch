@@ -17,6 +17,7 @@ use workbench_protocol::{
 #[derive(Default)]
 pub(super) struct SetupState {
     pub(super) open: bool,
+    pub(super) with_diagnostics: bool,
     chosen: Option<(String, String)>,
     availability: Option<bool>,
     asked_availability: bool,
@@ -46,6 +47,7 @@ impl SettingsFeature {
     pub(in crate::core_client) fn open_setup(&mut self) {
         self.open_modal(SettingsTab::Providers);
         self.setup.open = true;
+        self.setup.with_diagnostics = false;
     }
 
     pub(super) fn maintain_setup(&mut self, ctx: &mut FeatureContext<'_>) {
@@ -181,6 +183,24 @@ impl SettingsFeature {
             }
             return;
         }
+        let with_diagnostics = self.setup.with_diagnostics;
+        let mut summary_ref = None;
+        if with_diagnostics {
+            if let super::setup_diagnostics::DiagnosticView::Summary { view, current } =
+                &self.diagnostic_view
+            {
+                super::setup_diagnostics::summary_text(ui, view);
+                if *current {
+                    summary_ref = Some(view.summary_ref.clone());
+                } else {
+                    ui.label("The connection changed. Open a fresh summary to consult the setup assistant.");
+                }
+            }
+            if ui.button("Back to summary").clicked() {
+                self.request_close();
+                return;
+            }
+        }
         let Some(snapshot) = self.snapshot.clone() else {
             return;
         };
@@ -252,10 +272,15 @@ impl SettingsFeature {
                     .credential_of(&provider.name, &provider.credential),
                 auth_controller::CredentialNow::Settled(_)
             );
+        if with_diagnostics && !verified && self.setup.availability == Some(false) {
+            ui.label(
+                "Use Refresh credentials to check the selected provider before starting setup.",
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             if self.setup.availability == Some(true) {
                 ui.label("Restart the core to start setup");
-                if ctx.has(Capability::SafeRestart) {
+                if !with_diagnostics && ctx.has(Capability::SafeRestart) {
                     if ui
                         .add_enabled(ready, egui::Button::new("Restart now"))
                         .clicked()
@@ -268,8 +293,15 @@ impl SettingsFeature {
                 }
             } else if ui
                 .add_enabled(
-                    ready && verified && self.setup.availability == Some(false),
-                    egui::Button::new("Start setup with this model"),
+                    ready
+                        && verified
+                        && self.setup.availability == Some(false)
+                        && (!with_diagnostics || summary_ref.is_some()),
+                    egui::Button::new(if with_diagnostics {
+                        "Start setup with this summary"
+                    } else {
+                        "Start setup with this model"
+                    }),
                 )
                 .clicked()
             {
@@ -278,6 +310,7 @@ impl SettingsFeature {
                 ctx.command(
                     tag,
                     Command::Conversation(ConversationCommand::StartSetup(StartSetup {
+                        summary_ref,
                         thread: ThreadId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
                         submission_id: SubmissionId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
                         expected_revision: snapshot.revision.clone(),
@@ -307,7 +340,7 @@ impl SettingsFeature {
                     }),
                 );
             }
-            if ui.button("Later").clicked() {
+            if !with_diagnostics && ui.button("Later").clicked() {
                 self.setup.open = false;
             }
         });

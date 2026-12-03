@@ -6,7 +6,7 @@ use workbench_protocol::errors::WorkbenchError;
 use workbench_protocol::namespaces::diagnostics::{
     DiagnosticsCommand, DiagnosticsQuery, DiagnosticsReply,
 };
-use workbench_protocol::queries::{Query, QueryReply};
+use workbench_protocol::queries::QueryReply;
 
 use crate::ingress::CommandHost;
 
@@ -22,11 +22,17 @@ impl CommandHost {
 
     pub(in crate::ingress) fn diagnostics_query(
         &self,
-        _query: &Query,
         query: &DiagnosticsQuery,
+        context: Option<&workbench_authority::IngressContext>,
     ) -> Result<QueryReply, WorkbenchError> {
         let diagnostics = &self.areas.diagnostics;
         Ok(QueryReply::Diagnostics(match query {
+            DiagnosticsQuery::ListSetupFailures(scope) => {
+                DiagnosticsReply::SetupFailures(self.list_setup_failures(scope, context)?)
+            }
+            DiagnosticsQuery::GetSetupSummary(request) => {
+                DiagnosticsReply::SetupSummary(self.get_setup_summary(request, context)?)
+            }
             DiagnosticsQuery::GetUsageSummary(get) => {
                 DiagnosticsReply::Usage(Box::new(diagnostics.usage(get)?))
             }

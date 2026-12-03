@@ -47,6 +47,23 @@
     },
     "type": "diagnostics"
   },
+  "query/diagnostics/get_setup_summary": {
+    "payload": {
+      "payload": {
+        "selection": {
+          "failure_ref": "failure-1",
+          "list_ref": "list-1",
+          "scope": {
+            "project": "project-1",
+            "run": "run-1",
+            "thread": "thr-1"
+          }
+        }
+      },
+      "type": "get_setup_summary"
+    },
+    "type": "diagnostics"
+  },
   "query/diagnostics/get_thread_usage": {
     "payload": {
       "payload": {
@@ -64,6 +81,17 @@
         "range": "last7_days"
       },
       "type": "get_usage_summary"
+    },
+    "type": "diagnostics"
+  },
+  "query/diagnostics/list_setup_failures": {
+    "payload": {
+      "payload": {
+        "project": "project-1",
+        "run": "run-1",
+        "thread": "thr-1"
+      },
+      "type": "list_setup_failures"
     },
     "type": "diagnostics"
   },
@@ -288,6 +316,32 @@
         }
       },
       "type": "run_usage"
+    },
+    "type": "diagnostics"
+  },
+  "query_reply/diagnostics/setup_failures": {
+    "payload": {
+      "payload": {
+        "candidates": [
+          {
+            "at_utc": "2026-01-01T12:45:01Z",
+            "class": "timeout",
+            "failure_ref": "failure-1"
+          }
+        ],
+        "list_ref": "list-1"
+      },
+      "type": "setup_failures"
+    },
+    "type": "diagnostics"
+  },
+  "query_reply/diagnostics/setup_summary": {
+    "payload": {
+      "payload": {
+        "summary_ref": "summary-1",
+        "text": "Host rendered summary"
+      },
+      "type": "setup_summary"
     },
     "type": "diagnostics"
   },

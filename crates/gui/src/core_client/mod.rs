@@ -1482,7 +1482,7 @@ impl CoreClientScreen {
         self.conversation.end_frame();
         launch_progress::show(ui.ctx(), workspace_rect, &shared, &mut effects);
         self.window_rects.track(&self.dock, ui.ctx());
-        effects.extend(frame.settings.iter().copied().map(shell::Effect::Settings));
+        effects.extend(frame.settings.iter().cloned().map(shell::Effect::Settings));
         if !frame.lanes.is_empty() || !frame.pull_requests.is_empty() {
             // What a lane menu chose is sent in the lanes feature's next pass.
             ui.ctx().request_repaint();
@@ -1853,6 +1853,11 @@ fn apply_effect(
             // Model Settings is the settings feature's own overlay: no tab is created or selected.
             shell::Effect::Settings(features::settings::SettingsIntent::ChooseNormalProject) => {
                 shell::focus(dock, shell::CoreTab::Projects);
+            }
+            shell::Effect::Settings(features::settings::SettingsIntent::DiagnoseSetup(scope)) => {
+                if let Some(settings) = shared.features.settings_mut() {
+                    settings.diagnose_setup(scope);
+                }
             }
             shell::Effect::Settings(features::settings::SettingsIntent::SetupAssistant) => {
                 if let Some(settings) = shared.features.settings_mut() {

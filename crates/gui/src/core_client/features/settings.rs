@@ -57,6 +57,7 @@ mod roles;
 mod routing;
 mod rows;
 mod setup;
+mod setup_diagnostics;
 use self::providers::{LoginAfterSave, ProviderAction};
 pub(in crate::core_client) use feature_options::EscalationView;
 use feature_options::FeatureOptions;
@@ -67,7 +68,7 @@ use provider_policy::Operation as ProviderOperation;
 
 /// What a menu or a button elsewhere asks of the settings screens. It is applied by the
 /// window (`apply_effect`); nothing of it is a protocol message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsIntent {
     /// Open Model Settings on a section, without touching the dock.
     ModelSettings(SettingsTab),
@@ -80,6 +81,7 @@ pub enum SettingsIntent {
     /// Bring the Restart tab forward (from the Features modal's band).
     RestartCore,
     SetupAssistant,
+    DiagnoseSetup(Option<workbench_protocol::namespaces::diagnostics::SetupFailureScope>),
     ChooseNormalProject,
 }
 
@@ -97,6 +99,7 @@ enum Pending {
     ProviderModels(OperationId),
     InitialRoutingPreview(OperationId),
     SetupStart,
+    SetupDiagnostics,
     SetupAvailability,
     SetupReview(workbench_protocol::ids::ThreadId),
     /// The view of one role profile the Routing and Agent roles screens edit.
@@ -139,6 +142,7 @@ impl Draft {
 
 pub struct SettingsFeature {
     setup: setup::SetupState,
+    diagnostic_view: setup_diagnostics::DiagnosticView,
     next_tag: u64,
     pending: BTreeMap<u64, Pending>,
     snapshot: Option<SettingsSnapshot>,
@@ -203,6 +207,7 @@ impl Default for SettingsFeature {
         Self {
             next_tag: 0,
             setup: Default::default(),
+            diagnostic_view: Default::default(),
             pending: BTreeMap::new(),
             snapshot: None,
             draft: None,
@@ -780,6 +785,7 @@ impl Feature for SettingsFeature {
     fn reset(&mut self) {
         self.auth.reset();
         self.setup.reset_connection();
+        self.diagnostic_view.connection_reset();
         self.initial_routing = Default::default();
         self.read_initial_routing = None;
         if let Some(save) = &mut self.provider_saving {
@@ -860,6 +866,9 @@ impl Feature for SettingsFeature {
             return;
         };
         match (pending, reply) {
+            (Pending::SetupDiagnostics, FeatureReply::Query(result)) => {
+                self.setup_diagnostic_reply(tag, result)
+            }
             (Pending::SetupStart, FeatureReply::Command(result)) => self.setup_started(result),
             (Pending::SetupAvailability, FeatureReply::Query(result)) => {
                 self.setup_availability(result)
@@ -996,9 +1005,11 @@ impl Feature for SettingsFeature {
         self.auth.maintain(
             ctx,
             self.modal_tab() == Some(SettingsTab::Providers) || wanted,
+            !(self.setup.open && self.setup.with_diagnostics),
         );
         self.start_login_after_save(ctx);
         self.maintain_setup(ctx);
+        self.maintain_setup_diagnostics(ctx);
         for id in std::mem::take(&mut self.read_models) {
             let tag = self.tag(Pending::ProviderModels(id.clone()));
             ctx.query(
@@ -1060,6 +1071,7 @@ impl Feature for SettingsFeature {
     fn render_overlay(&mut self, egui_ctx: &egui::Context, ctx: &mut FeatureContext<'_>) {
         self.render_model_settings(egui_ctx, ctx);
         self.render_features(egui_ctx, ctx);
+        self.render_setup_diagnostics(egui_ctx, ctx);
     }
 
     fn as_settings_mut(&mut self) -> Option<&mut SettingsFeature> {
