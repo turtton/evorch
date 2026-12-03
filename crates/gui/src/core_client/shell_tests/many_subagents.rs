@@ -31,7 +31,7 @@ fn subagent(index: usize) -> RunSummary {
 
 fn detail(index: usize) -> serde_json::Value {
     json!({"summary": serde_json::to_value(subagent(index)).unwrap(),
-        "name": format!("kid {index}"), "lifecycle": "active", "source": "live",
+        "name": format!("kid {index}"), "model": "work/child", "lifecycle": "active", "source": "live",
         "child_count": 0, "revision": "4"})
 }
 
@@ -40,6 +40,7 @@ fn detail(index: usize) -> serde_json::Value {
 fn listed(index: usize) -> serde_json::Value {
     let mut detail = detail(index);
     detail["name"] = json!("");
+    detail["model"] = json!(null);
     detail
 }
 
@@ -74,8 +75,18 @@ fn answer_query(query: &Query, rows: usize) -> Option<QueryReply> {
             execution(json!({"type": "run_details", "payload": page}))
         }
         Query::Execution(ExecutionQuery::GetRun(target)) => {
-            let index = target.run.as_str()["run-1-".len()..].parse().unwrap();
-            execution(json!({"type": "run", "payload": detail(index)}))
+            let run = if target.run.as_str() == "run-1" {
+                json!({
+                    "summary": {"id": "run-1", "thread": "thr-1", "role": "worker",
+                        "phase": "waiting_for_approval", "revision": "4"},
+                    "name": "Root", "model": "work/root", "lifecycle": "active", "source": "live",
+                    "child_count": rows, "revision": "4",
+                })
+            } else {
+                let index = target.run.as_str()["run-1-".len()..].parse().unwrap();
+                detail(index)
+            };
+            execution(json!({"type": "run", "payload": run}))
         }
         Query::Execution(ExecutionQuery::GetThreadExecution(_)) => {
             execution(json!({"type": "thread_execution", "payload": {
@@ -104,13 +115,6 @@ fn answer_query(query: &Query, rows: usize) -> Option<QueryReply> {
 }
 
 impl Screen {
-    /// Two frames, then every query asked is answered, as the e2e's connection does.
-    /// Returns how many requests the frames left in the client's queue.
-    fn flush_answering(&mut self) -> usize {
-        let (queued, _) = self.flush_recording(COUNT);
-        queued
-    }
-
     /// Two frames, the client's queue emptied and answered after each, as its connection
     /// does between frames. Returns the most requests a frame left in the queue.
     fn flush_recording(&mut self, rows: usize) -> (usize, Vec<(u64, Query)>) {
@@ -163,9 +167,11 @@ impl Screen {
     /// Flushes until `done`, each time checking that the client's queue kept room. The
     /// bound is on flushes, not on time: enough for every subagent's name to be read a
     /// few at a time.
-    fn flush_until(&mut self, what: &str, done: impl Fn(&Screen) -> bool) {
+    fn flush_until(&mut self, what: &str, done: impl Fn(&Screen) -> bool) -> Vec<Query> {
+        let mut asked = Vec::new();
         for _ in 0..COUNT {
-            let queued = self.flush_answering();
+            let (queued, queries) = self.flush_recording(COUNT);
+            asked.extend(queries.into_iter().map(|(_, query)| query));
             assert!(
                 queued < OUTBOX,
                 "{queued} requests filled the client's queue"
@@ -173,7 +179,7 @@ impl Screen {
             let status = self.shared.lock().unwrap().status.clone();
             assert_ne!(status, QUEUE_FULL, "a request was refused");
             if done(self) {
-                return;
+                return asked;
             }
         }
         panic!("{what} was not shown");
@@ -222,7 +228,7 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
             shared.cache.runs.insert(run.id.as_str().into(), run);
         }
     });
-    screen.flush_until("the goal", |s| {
+    let mut asked = screen.flush_until("the goal", |s| {
         s.harness.query_by_label("Show goal details").is_some()
     });
     let run_tabs = screen
@@ -236,7 +242,22 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
     screen
         .harness
         .get_by_label(&format!("Subagents({COUNT}) tab"));
-    screen.flush_until("every subagent's name", |s| s.unnamed_runs() == 0);
+    asked.extend(
+        screen.flush_until("the models and every subagent's name", |s| {
+            s.unnamed_runs() == 0 && s.harness.query_by_label("work/root").is_some()
+        }),
+    );
+    let mut read_counts = std::collections::BTreeMap::new();
+    for query in asked {
+        if let Query::Execution(ExecutionQuery::GetRun(target)) = query {
+            *read_counts.entry(target.run).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(read_counts.len(), COUNT + 1, "one root and every child");
+    assert!(
+        read_counts.values().all(|count| *count == 1),
+        "repeated run detail reads: {read_counts:?}"
+    );
     {
         let shared = screen.shared.lock().unwrap();
         for index in 0..COUNT {
