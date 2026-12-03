@@ -160,6 +160,20 @@ impl crate::Database {
         crate::repo::reminders::counts(&self.conn, thread_ids)
     }
 
+    /// [`Database::reminder_counts`] without the threads whose aggregate does not decode.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails.
+    pub fn reminder_counts_lenient(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<
+        crate::lenient::Lenient<std::collections::BTreeMap<String, ReminderCounts>>,
+        crate::StorageError,
+    > {
+        crate::repo::reminders::counts_lenient(&self.conn, thread_ids)
+    }
+
     pub fn reminder_delivery(
         &self,
         prompt_id: &str,

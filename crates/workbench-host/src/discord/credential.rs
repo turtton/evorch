@@ -1,0 +1,249 @@
+//! Reading the bot token from the OS keyring and nowhere else (ADR 0047 §5, D-10).
+//!
+//! A binding names a keyring entry; only this module turns the name into a value, and
+//! only the REST transport ever sees the value. There is no environment, file or
+//! plaintext fallback: a locked, missing, denied or unsupported keyring stops the
+//! connection. Every failure here is a fixed kind with no keyring detail, because the
+//! detail of a platform error can name the entry or the service.
+
+use std::fmt;
+use std::sync::Arc;
+
+use config::{DISCORD_KEYRING_SERVICE, DiscordCredentialKind, DiscordCredentialRef};
+use sandbox::{CredentialError, CredentialStore, Secret};
+
+/// The longest token accepted. Real bot tokens are about 70 characters.
+const MAX_TOKEN_BYTES: usize = 256;
+
+/// Why the token is not usable. Deliberately coarse and free of secrets and of keyring
+/// detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialFailure {
+    /// The reference does not name the OS keyring entry service evorch reads.
+    #[error("the Discord credential reference is not an OS keyring entry")]
+    NotKeyringReference,
+    /// The OS keyring is locked.
+    #[error("the OS keyring is locked")]
+    Locked,
+    /// The OS keyring request was cancelled or denied.
+    #[error("the OS keyring request was denied")]
+    Denied,
+    /// There is no usable OS keyring.
+    #[error("the OS keyring is not available")]
+    Unavailable,
+    /// The keyring has no entry under the referenced account.
+    #[error("the Discord bot token is not stored in the OS keyring")]
+    Missing,
+    /// The stored value cannot be a bot token.
+    #[error("the stored Discord bot token is malformed")]
+    Malformed,
+}
+
+impl From<&CredentialError> for CredentialFailure {
+    fn from(error: &CredentialError) -> Self {
+        match error {
+            CredentialError::KeychainLocked => Self::Locked,
+            CredentialError::KeychainCancelled => Self::Denied,
+            CredentialError::Io { .. }
+            | CredentialError::Malformed { .. }
+            | CredentialError::KeychainUnavailable { .. } => Self::Unavailable,
+        }
+    }
+}
+
+/// A resolved bot token. It cannot be printed, serialized or compared by content.
+#[derive(Clone)]
+pub struct BotToken(Secret);
+
+impl BotToken {
+    /// A token is one run of visible ASCII: it goes into one header value, so anything
+    /// else (whitespace, control characters, a pasted `Bot ` prefix) is refused.
+    pub(crate) fn from_secret(secret: Secret) -> Result<Self, CredentialFailure> {
+        let text = secret.expose();
+        if text.is_empty()
+            || text.len() > MAX_TOKEN_BYTES
+            || !text.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(CredentialFailure::Malformed);
+        }
+        Ok(Self(secret))
+    }
+
+    /// The only way to read the value: the transport's `Authorization` header and the
+    /// redactor's list of known values.
+    pub(crate) fn expose(&self) -> &str {
+        self.0.expose()
+    }
+
+    /// A token for tests that run against a mock Discord.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(value: &str) -> Self {
+        Self::from_secret(Secret::from(value.to_owned())).expect("a well-formed test token")
+    }
+}
+
+impl fmt::Debug for BotToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("BotToken(<redacted>)")
+    }
+}
+
+/// Read the token a binding names from `store`, off the async runtime: the keyring
+/// worker can wait on an OS prompt.
+///
+/// # Errors
+/// [`CredentialFailure`] naming only the kind of problem.
+pub async fn resolve_token(
+    store: Arc<dyn CredentialStore>,
+    credential: &DiscordCredentialRef,
+) -> Result<BotToken, CredentialFailure> {
+    if credential.kind != DiscordCredentialKind::Keyring
+        || credential.service != DISCORD_KEYRING_SERVICE
+    {
+        return Err(CredentialFailure::NotKeyringReference);
+    }
+    let account = credential.account.clone();
+    let read = tokio::task::spawn_blocking(move || store.get(&account))
+        .await
+        .map_err(|_| CredentialFailure::Unavailable)?;
+    match read {
+        Ok(Some(secret)) => BotToken::from_secret(secret),
+        Ok(None) => Err(CredentialFailure::Missing),
+        Err(error) => Err(CredentialFailure::from(&error)),
+    }
+}
+
+/// Open the OS keyring, and only the OS keyring. This never opens the file store that
+/// the provider credentials may fall back to.
+///
+/// # Errors
+/// [`CredentialFailure`] when the keyring cannot be used.
+pub async fn open_keyring() -> Result<Arc<dyn CredentialStore>, CredentialFailure> {
+    tokio::task::spawn_blocking(sandbox::credential::open_keychain_only)
+        .await
+        .map_err(|_| CredentialFailure::Unavailable)?
+        .map_err(|error| CredentialFailure::from(&error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// A store that answers from a map or fails the way a keyring does.
+    enum Fake {
+        Entries(Mutex<HashMap<String, String>>),
+        Failing(fn() -> CredentialError),
+    }
+
+    impl CredentialStore for Fake {
+        fn get(&self, key: &str) -> Result<Option<Secret>, CredentialError> {
+            match self {
+                Self::Entries(map) => Ok(map.lock().unwrap().get(key).cloned().map(Secret::from)),
+                Self::Failing(error) => Err(error()),
+            }
+        }
+        fn set(&self, _: &str, _: &Secret) -> Result<(), CredentialError> {
+            unreachable!("the adapter never writes credentials")
+        }
+        fn delete(&self, _: &str) -> Result<(), CredentialError> {
+            unreachable!("the adapter never deletes credentials")
+        }
+    }
+
+    fn reference(account: &str) -> DiscordCredentialRef {
+        DiscordCredentialRef {
+            kind: DiscordCredentialKind::Keyring,
+            service: DISCORD_KEYRING_SERVICE.into(),
+            account: account.into(),
+        }
+    }
+
+    fn with_entry(account: &str, value: &str) -> Arc<dyn CredentialStore> {
+        Arc::new(Fake::Entries(Mutex::new(HashMap::from([(
+            account.to_owned(),
+            value.to_owned(),
+        )]))))
+    }
+
+    #[tokio::test]
+    async fn the_referenced_account_resolves_and_never_prints() {
+        let token = resolve_token(
+            with_entry("discord-bot", "MTIzNDU2.abcdef.ghijklmnop"),
+            &reference("discord-bot"),
+        )
+        .await
+        .expect("resolves");
+        assert_eq!(token.expose(), "MTIzNDU2.abcdef.ghijklmnop");
+        assert_eq!(format!("{token:?}"), "BotToken(<redacted>)");
+        assert_eq!(format!("{token:#?}"), "BotToken(<redacted>)");
+    }
+
+    #[tokio::test]
+    async fn locked_missing_denied_and_unavailable_keyrings_each_stop_with_a_fixed_kind() {
+        let cases: [(Arc<dyn CredentialStore>, CredentialFailure); 5] = [
+            (with_entry("other", "x.y.z"), CredentialFailure::Missing),
+            (
+                Arc::new(Fake::Failing(|| CredentialError::KeychainLocked)),
+                CredentialFailure::Locked,
+            ),
+            (
+                Arc::new(Fake::Failing(|| CredentialError::KeychainCancelled)),
+                CredentialFailure::Denied,
+            ),
+            (
+                Arc::new(Fake::Failing(|| CredentialError::KeychainUnavailable {
+                    detail: "secret-service entry evorch/discord-bot".into(),
+                })),
+                CredentialFailure::Unavailable,
+            ),
+            (
+                Arc::new(Fake::Failing(|| CredentialError::Io {
+                    detail: "disk".into(),
+                })),
+                CredentialFailure::Unavailable,
+            ),
+        ];
+        for (store, expected) in cases {
+            let failure = resolve_token(store, &reference("discord-bot"))
+                .await
+                .unwrap_err();
+            assert_eq!(failure, expected);
+            // The message is fixed text; it carries nothing of the platform's detail.
+            let text = format!("{failure} {failure:?}");
+            assert!(!text.contains("secret-service") && !text.contains("discord-bot"));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_evorch_keyring_service_is_read() {
+        let mut other_service = reference("discord-bot");
+        other_service.service = "someone-else".into();
+        assert_eq!(
+            resolve_token(with_entry("discord-bot", "a.b.c"), &other_service)
+                .await
+                .unwrap_err(),
+            CredentialFailure::NotKeyringReference
+        );
+    }
+
+    #[tokio::test]
+    async fn a_value_that_cannot_be_a_header_token_is_malformed_without_echoing_it() {
+        for value in [
+            "",
+            " ",
+            "Bot abc.def.ghi",
+            "abc.def\n.ghi",
+            "tökén.with.unicode",
+            &"a".repeat(MAX_TOKEN_BYTES + 1),
+        ] {
+            let failure = resolve_token(with_entry("a", value), &reference("a"))
+                .await
+                .unwrap_err();
+            assert_eq!(failure, CredentialFailure::Malformed, "{value:?}");
+            assert!(!format!("{failure} {failure:?}").contains("abc.def"));
+        }
+    }
+}

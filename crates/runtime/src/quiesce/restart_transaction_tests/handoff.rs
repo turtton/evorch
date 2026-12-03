@@ -67,11 +67,13 @@ fn admit(queue: &LearningJobQueue, id: &str) {
             task_id: id.into(),
             roots: vec![id.into()],
             goal: false,
+            boundary: false,
             daily_limit: 20,
             project: "p".into(),
             source_run_id: id.into(),
             prompt: "fixed".into(),
             evidence_json: "{}".into(),
+            progress: Vec::new(),
         })
         .unwrap();
 }
@@ -231,6 +233,7 @@ async fn planned_learning_dispatch_opens_only_after_ready_and_starts_a_fresh_att
             task_id: "fresh".into(),
             roots: vec![source.to_string()],
             goal: false,
+            boundary: false,
             daily_limit: 20,
             project: "p".into(),
             source_run_id: source.to_string(),
@@ -241,6 +244,7 @@ async fn planned_learning_dispatch_opens_only_after_ready_and_starts_a_fresh_att
                 .unwrap()
                 .to_json()
                 .unwrap(),
+            progress: Vec::new(),
         })
         .unwrap();
     let started = queue

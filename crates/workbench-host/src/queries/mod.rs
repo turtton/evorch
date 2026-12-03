@@ -4,6 +4,7 @@ pub(crate) mod approval;
 mod history;
 pub(crate) mod input_draft;
 mod models;
+mod skips;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -18,6 +19,7 @@ use workbench_protocol::{
 
 pub(crate) use history::{Bodies, CommitScanner};
 pub(crate) use models::*;
+pub(crate) use skips::ReadSkips;
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]

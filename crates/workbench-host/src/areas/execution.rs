@@ -14,9 +14,9 @@ use workbench_protocol::errors::{ErrorCode, WorkbenchError};
 use workbench_protocol::events::UiEvent;
 use workbench_protocol::ids::{GoalId, RunId, ThreadId};
 use workbench_protocol::namespaces::execution::{
-    GoalCheckView, GoalPhase, GoalView, LedgerView, MAX_EXECUTION_ITEMS, MAX_ITEM_TEXT_BYTES,
-    MAX_LEDGER_BYTES, RunDetail, RunDetailsQuery, RunLifecycle, RunRef, RunScope, RunSource,
-    RunTerminalReason, ThreadExecution,
+    GoalCheckView, GoalPhase, GoalView, LearningStage, LearningStageView, LedgerView,
+    MAX_EXECUTION_ITEMS, MAX_ITEM_TEXT_BYTES, MAX_LEARNING_STAGES, MAX_LEDGER_BYTES, RunDetail,
+    RunDetailsQuery, RunLifecycle, RunRef, RunScope, RunSource, RunTerminalReason, ThreadExecution,
 };
 use workbench_protocol::namespaces::{ExecutionEvent, ExecutionQuery, ExecutionReply};
 use workbench_protocol::queries::{Query, QueryReply};
@@ -44,19 +44,28 @@ impl ExecutionArea {
         let area = Self::with_runtime(handles.runtime.clone())
             .with_side_questions(handles.tasks.clone(), source.clone());
         let runtime = handles.runtime.clone();
+        let mut learning = runtime.subscribe_learning_changes();
         let mut events = handles.bus.subscribe();
+        // One task serves both what the bus reports and what learning jobs change.
         handles
             .tasks
             .spawn("execution-events", move |mut stop| async move {
+                let mut seen = BTreeMap::new();
+                publish_learning_changes(&runtime, &source, &mut seen);
                 loop {
-                    let event = tokio::select! {
+                    tokio::select! {
                         () = stop.stopped() => break,
-                        event = events.recv() => event,
-                    };
-                    match event {
-                        Ok(event) => publish_change(&runtime, &source, &event.kind),
-                        Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break,
+                        event = events.recv() => match event {
+                            Ok(event) => publish_change(&runtime, &source, &event.kind),
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        },
+                        changed = learning.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            publish_learning_changes(&runtime, &source, &mut seen);
+                        }
                     }
                 }
                 Ok(())
@@ -560,6 +569,7 @@ fn thread_execution(
             .thread_goal(thread.as_str())
             .and_then(|goal| goal_view(&goal)),
         ledger,
+        learning: learning_stages(runtime, &runs)?,
     })
 }
 
@@ -641,5 +651,99 @@ mod layout_text_tests {
         }))
         .unwrap();
         assert!(goal_view(&snapshot).unwrap().objective.contains(&secret));
+    }
+}
+
+fn learning_stage(job: &storage::learning_jobs::LearningJob) -> LearningStage {
+    use storage::learning_jobs::LearningJobState as State;
+    match job.state {
+        State::Pending => LearningStage::Waiting,
+        State::Started if job.review_run.is_some() => LearningStage::Reviewing,
+        State::Started => LearningStage::Extracting,
+        State::Finished => LearningStage::Done,
+        State::Interrupted | State::Failed | State::Abandoned => LearningStage::Failed,
+    }
+}
+
+/// The learning jobs of the thread's own root conversations, newest first. Only the stage
+/// and the source run are named: no evidence, no internal run and no other thread's job.
+fn learning_stages(
+    runtime: &AgentRuntime,
+    runs: &[RunDetail],
+) -> Result<Vec<LearningStageView>, WorkbenchError> {
+    let roots: Vec<String> = runs
+        .iter()
+        .filter(|detail| detail.summary.parent_run.is_none())
+        .map(|detail| detail.summary.id.as_str().to_owned())
+        .collect();
+    let jobs = runtime
+        .with_storage_reader(|db| db.learning_jobs_of_sources(&roots, MAX_LEARNING_STAGES))
+        .map_err(storage_error)?
+        .unwrap_or_default();
+    Ok(jobs
+        .iter()
+        .filter_map(|job| {
+            Some(LearningStageView {
+                source_run: RunId::new(&job.source_run_id).ok()?,
+                stage: learning_stage(job),
+            })
+        })
+        .collect())
+}
+
+/// Tells the thread of every learning job whose stage changed since the last call. A job
+/// that left the open states is read once more for its final stage.
+fn publish_learning_changes(
+    runtime: &AgentRuntime,
+    source: &ProjectionSource,
+    seen: &mut BTreeMap<String, (String, LearningStage)>,
+) {
+    use storage::learning_jobs::LearningJobState as State;
+    let open = match runtime.with_storage_reader(|db| {
+        let open =
+            db.learning_jobs_listed(&[State::Pending, State::Started, State::Interrupted])?;
+        let mut ended = Vec::new();
+        for task in seen.keys() {
+            if !open.iter().any(|job| &job.task_id == task) {
+                ended.extend(db.learning_job(task)?);
+            }
+        }
+        Ok((open, ended))
+    }) {
+        Ok(Some(read)) => read,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, "learning stages could not be read for invalidation");
+            return;
+        }
+    };
+    let mut threads = BTreeSet::new();
+    let mut now = BTreeMap::new();
+    for job in open.0.iter().chain(&open.1) {
+        let stage = learning_stage(job);
+        let current = (job.source_run_id.clone(), stage);
+        if seen.get(&job.task_id) != Some(&current)
+            && let Some(thread) = thread_of_run(runtime, &job.source_run_id)
+        {
+            threads.insert(thread);
+        }
+        if !matches!(stage, LearningStage::Done | LearningStage::Failed) {
+            now.insert(job.task_id.clone(), current);
+        }
+    }
+    *seen = now;
+    for thread in threads {
+        let Ok(thread_id) = ThreadId::new(&thread) else {
+            continue;
+        };
+        let event = ExecutionEvent::ThreadExecutionChanged {
+            thread: thread_id,
+            goal: runtime
+                .thread_goal(&thread)
+                .and_then(|goal| goal_view(&goal)),
+        };
+        if let Err(error) = source.publish(UiEvent::Execution(event)) {
+            tracing::warn!(?error.code, "learning invalidation was not published");
+        }
     }
 }

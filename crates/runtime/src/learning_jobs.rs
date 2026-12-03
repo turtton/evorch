@@ -152,11 +152,15 @@ pub struct AdmitRequest {
     pub task_id: String,
     pub roots: Vec<String>,
     pub goal: bool,
+    /// A close or idle pass over a live root (see `learning_boundary`).
+    pub boundary: bool,
     pub daily_limit: u32,
     pub project: String,
     pub source_run_id: String,
     pub prompt: String,
     pub evidence_json: String,
+    /// What the admission records as seen, in the same transaction.
+    pub progress: Vec<storage::learning_progress::ProgressWrite>,
 }
 
 /// A job a core took over, with its verified evidence.
@@ -222,15 +226,44 @@ impl LearningJobQueue {
                 task_id: request.task_id,
                 roots: request.roots,
                 goal: request.goal,
+                boundary: request.boundary,
                 daily_limit: request.daily_limit,
                 origin: self.origin.clone(),
                 project: request.project,
                 source_run_id: request.source_run_id,
                 prompt: request.prompt,
                 evidence_json: request.evidence_json,
+                progress: request.progress,
             },
             self.now(),
         )
+    }
+
+    /// Whether a job that has not ended names `root` as its source.
+    pub fn source_has_open_job(&self, root: &str) -> Result<bool, StorageError> {
+        Database::open(&self.storage)?.learning_source_has_open_job(root)
+    }
+
+    /// Whether a Done claim already took `root`.
+    pub fn root_done_claimed(&self, root: &str) -> Result<bool, StorageError> {
+        Database::open(&self.storage)?.learning_root_done_claimed(root)
+    }
+
+    /// Whether today's admissions already reach `daily_limit`. Only a hint before the
+    /// evidence is read: admission decides again, atomically.
+    pub fn quota_exhausted(&self, daily_limit: u32) -> Result<bool, StorageError> {
+        let now = storage::system_time_to_ns(self.now())?;
+        let day = now.div_euclid(86_400_000_000_000);
+        Ok(Database::open(&self.storage)?.learning_claims_on_day(day)? >= daily_limit)
+    }
+
+    /// Records roots as seen without a job, a claim or quota. `false` when the stored
+    /// progress moved since it was read.
+    pub fn record_baseline(
+        &self,
+        writes: Vec<storage::learning_progress::ProgressWrite>,
+    ) -> Result<bool, StorageError> {
+        self.writer.record_learning_baseline(writes)
     }
 
     pub fn start_attempt(

@@ -23,6 +23,7 @@ pub mod attachments;
 pub mod bootstrap;
 pub mod commands;
 pub mod connections;
+pub mod discord;
 pub mod discord_binding;
 pub mod discord_epoch_store;
 pub mod ingress;

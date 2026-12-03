@@ -45,6 +45,8 @@ pub struct ImprovementPolicy {
     pub max_candidates: u32,
     pub collect_diagnostics: bool,
     pub collect_lessons: bool,
+    /// Learn from a lane close and from a long idle (see `learning_boundary`). Off by default.
+    pub auto_on_boundaries: bool,
 }
 
 impl Default for ImprovementPolicy {
@@ -57,6 +59,7 @@ impl Default for ImprovementPolicy {
             max_candidates: 200,
             collect_diagnostics: true,
             collect_lessons: true,
+            auto_on_boundaries: false,
         }
     }
 }
@@ -77,6 +80,7 @@ impl ImprovementPolicy {
             max_candidates: cfg.max_candidates,
             collect_diagnostics: cfg.collect_diagnostics,
             collect_lessons: cfg.collect_lessons,
+            auto_on_boundaries: cfg.auto_on_boundaries,
         }
     }
 
@@ -155,6 +159,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // run output: the user accepted a review route shared with the Worker chain;
         // a configuration choice, not a harness fault.
         REVIEW_ROUTE_OVERLAP => Ignored,
+        // workbench projection: stored rows that did not decode were left out of the GUI
+        // models; a record of data damage for the user, not an input about the model.
+        WORKBENCH_MODEL_ROW_SKIPPED => Ignored,
         // A removed build-owned description target is expected catalog-change telemetry,
         // not evidence of a model or harness failure.
         SAVED_TOOL_DESCRIPTION_TARGET_REMOVED => Ignored,

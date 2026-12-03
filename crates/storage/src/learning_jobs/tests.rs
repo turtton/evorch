@@ -24,12 +24,14 @@ fn job(task: &str, root: &str, goal: bool, owner: &LearningOrigin) -> NewLearnin
         task_id: task.into(),
         roots: vec![root.into()],
         goal,
+        boundary: false,
         daily_limit: 10,
         origin: owner.clone(),
         project: "project".into(),
         source_run_id: root.into(),
         prompt: format!("prompt for {task}"),
         evidence_json: format!("{{\"task\":\"{task}\"}}"),
+        progress: Vec::new(),
     }
 }
 
@@ -466,4 +468,324 @@ fn abandon_learning_job(
         },
         at,
     )
+}
+
+fn boundary_job(task: &str, root: &str, owner: &LearningOrigin) -> NewLearningJob {
+    let mut job = job(task, root, false, owner);
+    job.boundary = true;
+    job
+}
+
+#[test]
+fn a_boundary_claims_no_root_but_spends_the_shared_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, _config) = open(&dir, "boundary-claims.db");
+    let writer = storage.handle();
+    let owner = origin(LearningOriginKind::Core, "a");
+    // Given: boundary passes over two roots, a goal and a done after them (the goal and
+    // the done exclude each other on one root, as before, so they use different ones)
+    for (task, expected) in [
+        ("b1", LearningAdmission::Admitted),
+        ("b2", LearningAdmission::Admitted),
+        ("b1", LearningAdmission::Duplicate),
+    ] {
+        let mut pass = boundary_job(task, "run-1", &owner);
+        pass.daily_limit = 6;
+        assert_eq!(writer.admit_learning_job(pass, day(5)).unwrap(), expected);
+    }
+    let mut other_root = boundary_job("b4", "run-3", &owner);
+    other_root.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(other_root, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    // Then: neither is blocked by the boundary claims of their root
+    let mut goal = job("g1", "run-1", true, &owner);
+    goal.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(goal, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    let mut done = job("d1", "run-3", false, &owner);
+    done.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(done, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    // And: the quota is shared, so a boundary can use the last slot of the day
+    let mut last = boundary_job("b3", "run-2", &owner);
+    last.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(last, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    let mut late_goal = job("g2", "run-9", true, &owner);
+    late_goal.daily_limit = 6;
+    assert_eq!(
+        writer.admit_learning_job(late_goal, day(5)).unwrap(),
+        LearningAdmission::QuotaExhausted
+    );
+}
+
+#[test]
+fn admission_stores_progress_with_the_job_and_a_stale_cas_stores_nothing() {
+    use crate::learning_progress::{ProgressRun, ProgressWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, config) = open(&dir, "admit-progress.db");
+    let writer = storage.handle();
+    let owner = origin(LearningOriginKind::Core, "a");
+    let progress = |expected| ProgressWrite {
+        root: "run-1".into(),
+        expected_revision: expected,
+        runs: vec![ProgressRun {
+            run_id: "run-1".into(),
+            snapshot_revision: 1,
+            hashes: vec![[7; 32]],
+            accepted: vec![true],
+        }],
+    };
+    let mut first = boundary_job("b1", "run-1", &owner);
+    first.progress = vec![progress(Some(None))];
+    assert_eq!(
+        writer.admit_learning_job(first, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    let db = Database::open(&config).unwrap();
+    assert!(db.learning_progress_exists("run-1").unwrap());
+
+    // A writer that read no progress cannot admit over the first one's.
+    let mut stale = boundary_job("b2", "run-1", &owner);
+    stale.progress = vec![progress(Some(None))];
+    assert_eq!(
+        writer.admit_learning_job(stale, day(5)).unwrap(),
+        LearningAdmission::ProgressConflict
+    );
+    assert!(db.learning_job("b2").unwrap().is_none());
+    let claimed: u32 = db
+        .conn
+        .query_row(
+            "SELECT count(*) FROM learning_claims WHERE utc_day=5",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        claimed, 1,
+        "a refused admission leaves no claim or quota use"
+    );
+
+    // A baseline records progress for another root without a job, claim or quota.
+    let mut baseline = progress(Some(None));
+    baseline.root = "run-2".into();
+    baseline.runs[0].run_id = "run-2".into();
+    assert!(
+        writer
+            .record_learning_baseline(vec![baseline.clone()])
+            .unwrap()
+    );
+    assert!(!writer.record_learning_baseline(vec![baseline]).unwrap());
+    assert!(db.learning_progress_exists("run-2").unwrap());
+    let claimed: u32 = db
+        .conn
+        .query_row("SELECT count(*) FROM learning_claims", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(claimed, 1);
+}
+
+#[test]
+fn a_done_claim_ends_its_root_for_boundaries_while_boundaries_leave_done_and_goals_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, config) = open(&dir, "done-boundary.db");
+    let writer = storage.handle();
+    let owner = origin(LearningOriginKind::Core, "a");
+    // Done, then a boundary over the same root: refused as a repeat, with no quota used.
+    assert_eq!(
+        writer
+            .admit_learning_job(job("d1", "run-1", false, &owner), day(5))
+            .unwrap(),
+        LearningAdmission::Admitted
+    );
+    assert!(
+        Database::open(&config)
+            .unwrap()
+            .learning_root_done_claimed("run-1")
+            .unwrap()
+    );
+    assert_eq!(
+        writer
+            .admit_learning_job(boundary_job("b1", "run-1", &owner), day(5))
+            .unwrap(),
+        LearningAdmission::Duplicate
+    );
+    // A boundary, then Done and a goal over another root: neither is closed by it.
+    assert_eq!(
+        writer
+            .admit_learning_job(boundary_job("b2", "run-2", &owner), day(5))
+            .unwrap(),
+        LearningAdmission::Admitted
+    );
+    assert!(
+        !Database::open(&config)
+            .unwrap()
+            .learning_root_done_claimed("run-2")
+            .unwrap()
+    );
+    assert_eq!(
+        writer
+            .admit_learning_job(job("g2", "run-2", true, &owner), day(5))
+            .unwrap(),
+        LearningAdmission::Admitted
+    );
+    assert_eq!(
+        writer
+            .admit_learning_job(job("d2", "run-3", false, &owner), day(5))
+            .unwrap(),
+        LearningAdmission::Admitted
+    );
+    let claimed: u32 = Database::open(&config)
+        .unwrap()
+        .conn
+        .query_row("SELECT count(*) FROM learning_claims", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(claimed, 4, "the refused boundary used no quota");
+}
+
+fn progress_of(
+    root: &str,
+    expected: Option<Option<u64>>,
+    hash: u8,
+) -> crate::learning_progress::ProgressWrite {
+    use crate::learning_progress::{ProgressRun, ProgressWrite};
+    ProgressWrite {
+        root: root.into(),
+        expected_revision: expected,
+        runs: vec![ProgressRun {
+            run_id: root.into(),
+            snapshot_revision: 1,
+            hashes: vec![[hash; 32]],
+            accepted: vec![true],
+        }],
+    }
+}
+
+fn stored_revision(config: &StorageConfig, root: &str) -> Option<u64> {
+    Database::open(config)
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT revision FROM learning_progress WHERE source_root=?1",
+            [root],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+#[test]
+fn an_idle_and_a_close_that_read_the_same_progress_race_and_exactly_one_is_admitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, config) = open(&dir, "boundary-race.db");
+    let owner = origin(LearningOriginKind::Core, "a");
+    let barrier = Arc::new(Barrier::new(2));
+    let racers: Vec<_> = [("idle", 1_u8), ("close", 2_u8)]
+        .into_iter()
+        .map(|(task, hash)| {
+            let writer = storage.handle();
+            let barrier = Arc::clone(&barrier);
+            let owner = owner.clone();
+            std::thread::spawn(move || {
+                let mut pass = boundary_job(task, "run-1", &owner);
+                pass.progress = vec![progress_of("run-1", Some(None), hash)];
+                pass.daily_limit = 1;
+                barrier.wait();
+                (task, hash, writer.admit_learning_job(pass, day(5)).unwrap())
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = racers.into_iter().map(|r| r.join().unwrap()).collect();
+    let admitted: Vec<_> = outcomes
+        .iter()
+        .filter(|(_, _, outcome)| *outcome == LearningAdmission::Admitted)
+        .collect();
+    assert_eq!(admitted.len(), 1, "{outcomes:?}");
+    assert!(
+        outcomes
+            .iter()
+            .filter(|(_, _, outcome)| *outcome != LearningAdmission::Admitted)
+            .all(|(_, _, outcome)| matches!(
+                outcome,
+                LearningAdmission::ProgressConflict | LearningAdmission::QuotaExhausted
+            )),
+        "{outcomes:?}"
+    );
+    let db = Database::open(&config).unwrap();
+    let claims: u32 = db
+        .conn
+        .query_row("SELECT count(*) FROM learning_claims", [], |r| r.get(0))
+        .unwrap();
+    let jobs: u32 = db
+        .conn
+        .query_row("SELECT count(*) FROM learning_jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((claims, jobs), (1, 1), "one claim, one job, one quota use");
+    // The progress is the winner's alone.
+    let (winner, hash, _) = admitted[0];
+    let stored: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT msg_sha256 FROM learning_progress_messages WHERE source_root='run-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, vec![*hash; 32], "{winner}");
+}
+
+#[test]
+fn progress_is_neither_early_nor_rolled_back_across_a_failed_job_and_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, config) = open(&dir, "boundary-restart.db");
+    let owner = origin(LearningOriginKind::Core, "a");
+    let writer = storage.handle();
+
+    // A refused or skipped pass writes nothing: a stale read stores no progress.
+    let mut early = boundary_job("early", "run-1", &owner);
+    early.progress = vec![progress_of("run-1", Some(Some(9)), 1)];
+    assert_eq!(
+        writer.admit_learning_job(early, day(5)).unwrap(),
+        LearningAdmission::ProgressConflict
+    );
+    assert_eq!(stored_revision(&config, "run-1"), None);
+
+    // Admission writes it with the job; the job then fails and the progress stays.
+    let mut first = boundary_job("first", "run-1", &owner);
+    first.progress = vec![progress_of("run-1", Some(None), 1)];
+    assert_eq!(
+        writer.admit_learning_job(first, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    let revision = stored_revision(&config, "run-1").expect("written with the admission");
+    assert!(abandon_learning_job(&writer, &config, "first", "a", "interrupted", day(5)).unwrap());
+    assert_eq!(stored_revision(&config, "run-1"), Some(revision));
+
+    // A restart: the progress is read back as it was, and only a writer that read it wins.
+    drop(storage);
+    let (storage, config) = {
+        let config = config.clone();
+        (Storage::open(config.clone()).unwrap(), config)
+    };
+    let writer = storage.handle();
+    assert_eq!(stored_revision(&config, "run-1"), Some(revision));
+    let mut stale = boundary_job("stale", "run-1", &owner);
+    stale.progress = vec![progress_of("run-1", Some(None), 2)];
+    assert_eq!(
+        writer.admit_learning_job(stale, day(5)).unwrap(),
+        LearningAdmission::ProgressConflict
+    );
+    let mut next = boundary_job("next", "run-1", &owner);
+    next.progress = vec![progress_of("run-1", Some(Some(revision)), 2)];
+    assert_eq!(
+        writer.admit_learning_job(next, day(5)).unwrap(),
+        LearningAdmission::Admitted
+    );
+    assert!(stored_revision(&config, "run-1").unwrap() > revision);
 }

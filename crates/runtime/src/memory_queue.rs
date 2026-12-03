@@ -123,11 +123,13 @@ impl LearningQueue {
             task_id: task.id.into(),
             roots: vec![source_run_id.to_string()],
             goal: false,
+            boundary: false,
             daily_limit: 20,
             project: task.project.into(),
             source_run_id: source_run_id.to_string(),
             prompt: task.prompt.into(),
             evidence_json: snapshot.to_json().map_err(LearningError::Stage)?,
+            progress: Vec::new(),
         })?;
         if admission != crate::learning_jobs::LearningAdmission::Admitted {
             return Ok(Vec::new());
