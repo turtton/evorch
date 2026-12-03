@@ -186,6 +186,9 @@ impl ArtifactsFeature {
             return;
         };
         let after = if append { self.next.clone() } else { None };
+        if append && after.is_none() {
+            return;
+        }
         if !append {
             self.items.clear();
             self.next = None;

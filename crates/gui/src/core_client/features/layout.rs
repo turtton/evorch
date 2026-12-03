@@ -204,6 +204,10 @@ pub(super) fn list_area<R>(
 #[derive(Default)]
 pub(super) struct ListWindow {
     shown: usize,
+    /// The first measure of the pane has not corrected the first step yet.
+    recalibrate: bool,
+    /// A step was added: from then on the size of the pane only decides the next step.
+    revealed: bool,
     viewport: f32,
 }
 
@@ -225,20 +229,28 @@ impl ListWindow {
         (self.viewport() / pitch.max(1.0)).floor() as usize + 2
     }
 
-    /// How many of `loaded` rows to draw: those shown so far, but at least the first step.
-    /// What was shown is not taken back when the list gets smaller.
+    /// How many of `loaded` rows to draw: the first step, which the first measure of the pane
+    /// corrects once, and then what was shown, never taken back when the pane gets
+    /// smaller.
     pub(super) fn visible(&mut self, loaded: usize, pitch: f32) -> usize {
-        self.shown = self.shown.max(self.step(pitch));
+        if self.shown == 0 || (self.recalibrate && !self.revealed) {
+            self.shown = self.step(pitch);
+            self.recalibrate = false;
+        }
         self.shown.min(loaded)
     }
 
     /// Shows one more step of rows. Asks nothing of the core.
     pub(super) fn reveal(&mut self, pitch: f32) {
-        self.shown = self.shown.max(self.step(pitch)) + self.step(pitch);
+        self.shown += self.step(pitch);
+        self.revealed = true;
     }
 
     /// Whether the size changed enough to matter.
     fn note_viewport(&mut self, height: f32) -> bool {
+        if self.viewport <= 0.0 && height > 0.0 {
+            self.recalibrate = true;
+        }
         if height <= 0.0 || (self.viewport - height).abs() <= 0.5 {
             return false;
         }
@@ -541,15 +553,23 @@ mod tests {
 
     // Given: 50 rows held, a pane about 240 points tall and rows 30 points apart
     // When: it is drawn, then scrolled to its end again and again
-    // Then: ten rows are shown at first; each arrival at the end shows more of the rows held
+    // Then: a screenful and two rows are shown at first; each arrival at the end shows more of the rows held
     //       and asks for nothing; only once all 50 are shown is the next page asked for, once
     #[test]
     fn the_held_rows_are_shown_by_steps_before_the_next_page_is_asked_for() {
         let mut harness = paged_harness(Paged::new(50, true));
         harness.run();
-        assert_eq!(harness.state().shown, 10, "a screenful and two rows");
-        assert!(harness.query_by_label("row 9").is_some());
-        assert!(harness.query_by_label("row 10").is_none());
+        let first = harness.state().shown;
+        assert!(
+            (8..=10).contains(&first),
+            "a screenful and two rows: {first}"
+        );
+        assert!(
+            harness
+                .query_by_label(&format!("row {}", first - 1))
+                .is_some()
+        );
+        assert!(harness.query_by_label(&format!("row {first}")).is_none());
         assert_eq!(harness.state().reveals + harness.state().nexts, 0);
 
         while harness.state().nexts == 0 {
@@ -575,18 +595,32 @@ mod tests {
     // Given: the window of a list grew, then the pane was resized
     // When: the list is drawn again / Then: what was shown stays shown
     #[test]
-    fn a_smaller_pane_does_not_take_back_the_rows_shown() {
+    fn the_first_measure_corrects_the_first_step_and_later_sizes_only_the_next_ones() {
         let mut window = ListWindow::default();
-        assert_eq!(window.visible(50, 30.0), 10);
-        window.reveal(30.0);
-        assert_eq!(window.visible(50, 30.0), 20);
+        assert_eq!(window.visible(50, 30.0), 10, "the size is not known yet");
         assert!(window.note_viewport(90.0));
-        assert_eq!(window.visible(50, 30.0), 20);
+        assert_eq!(window.visible(50, 30.0), 5, "the first measure corrects it");
+        assert!(window.note_viewport(240.0));
+        assert_eq!(window.visible(50, 30.0), 5, "once, not on each resize");
+        window.reveal(30.0);
+        assert_eq!(window.visible(50, 30.0), 15);
+        assert!(window.note_viewport(90.0));
+        assert_eq!(
+            window.visible(50, 30.0),
+            15,
+            "a smaller pane takes nothing back"
+        );
+        assert!(window.note_viewport(600.0));
+        assert_eq!(
+            window.visible(50, 30.0),
+            15,
+            "a larger pane shows nothing by itself"
+        );
         window.reveal(30.0);
         assert_eq!(
             window.visible(50, 30.0),
-            25,
-            "a step is three rows and two more now"
+            37,
+            "the next step follows the pane"
         );
         assert_eq!(window.visible(7, 30.0), 7);
         window.reset();

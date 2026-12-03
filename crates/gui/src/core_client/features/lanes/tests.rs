@@ -1509,3 +1509,98 @@ fn an_opened_lane_is_in_view_in_a_pane_with_both_lists() {
         "the detached list is still drawn"
     );
 }
+
+// Given: a pane too short to show a lane's detail beside the two lists, the detail opened
+// When: another thread is selected, then the lead again, and the same lane is opened again
+// Then: the detail's top is scrolled into view again, by that opening and not by the lane's id
+#[test]
+fn opening_the_same_lane_again_after_a_thread_switch_scrolls_to_its_detail() {
+    const HEIGHT: f32 = 120.0;
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(800.0, HEIGHT));
+    let populate = |screen: &mut egui_kittest::Harness<
+        'static,
+        crate::core_client::features::execution::tests::Screen,
+    >,
+                    first: &[FeatureAction]| {
+        answer(screen, tag_of(first, is_roots), roots(vec!["run-lead"]));
+        answer(
+            screen,
+            tag_of(first, is_list),
+            lanes(
+                (0..10)
+                    .map(|n| summary(&format!("m{n}"), "attached", 3))
+                    .collect(),
+            ),
+        );
+        answer(
+            screen,
+            tag_of(first, is_detached_list),
+            lanes(
+                (0..10)
+                    .map(|n| summary(&format!("d{n}"), "detached", 3))
+                    .collect(),
+            ),
+        );
+        screen.run();
+    };
+    let open = |screen: &mut egui_kittest::Harness<
+        'static,
+        crate::core_client::features::execution::tests::Screen,
+    >| {
+        screen.get_by_label("objective m0").click();
+        let detail_ask = asked(screen);
+        answer(screen, detail_ask[0].tag, detail("m0", false, 3));
+        screen.run_steps(4);
+        let heading = screen.get_by_label("Lane m0").rect();
+        assert!(
+            heading.top() >= 0.0 && heading.center().y <= HEIGHT,
+            "the detail's top is in view: {heading:?}"
+        );
+    };
+    let first = asked(&mut screen);
+    populate(&mut screen, &first);
+    open(&mut screen);
+
+    screen.state_mut().selection.thread = Some(ThreadId::new("other").unwrap());
+    asked(&mut screen);
+    screen.state_mut().selection.thread = Some(ThreadId::new("lead").unwrap());
+    let back = asked(&mut screen);
+    populate(&mut screen, &back);
+    open(&mut screen);
+}
+
+// Given: the first read of the managed lanes and of the detached ones failed
+// When: the tab is drawn / Then: each has a button that reads it again from the first page, and
+//       the empty list is not claimed to be empty
+#[test]
+fn a_failed_first_read_has_a_retry_and_is_not_told_as_an_empty_list() {
+    let mut screen = screen(Box::<LanesFeature>::default(), Some("lead"));
+    let first = asked(&mut screen);
+    answer(
+        &mut screen,
+        tag_of(&first, is_roots),
+        roots(vec!["run-lead"]),
+    );
+    let failure = || FeatureReply::Query(Err(FeatureError::new("the core went away")));
+    answer(&mut screen, tag_of(&first, is_list), failure());
+    answer(&mut screen, tag_of(&first, is_detached_list), failure());
+    assert!(
+        screen
+            .query_by_label("This thread manages no lanes.")
+            .is_none()
+    );
+    screen.get_by_label("Retry loading detached lanes");
+    screen.get_by_label("Retry loading lanes").click();
+    let again = asked(&mut screen);
+    assert!(
+        again
+            .iter()
+            .any(|a| matches!(&a.request, FeatureRequest::Query(q) if is_list(q)))
+    );
+    assert!(
+        screen.query_by_label("Retry loading lanes").is_none(),
+        "the button waits for the new read"
+    );
+}

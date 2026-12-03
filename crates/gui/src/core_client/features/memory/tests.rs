@@ -751,3 +751,79 @@ fn an_opened_lesson_is_in_view_in_a_pane_without_scrolling() {
         "the detail is in the pane: {action:?}"
     );
 }
+
+// Given: a pane too short to show a lesson's detail beside the list, the detail opened
+// When: the window is scrolled back up and the same lesson is selected again
+// Then: its detail is scrolled into view again, by that selection and not by the lesson's id
+#[test]
+fn selecting_the_same_lesson_again_scrolls_to_its_detail() {
+    let mut screen = screen(Box::<MemoryFeature>::default(), None);
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(800.0, 120.0));
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_reply(
+            &list.operation_id,
+            (0..40)
+                .map(|n| summary(&format!("lesson-{n:02}"), false))
+                .collect(),
+        ),
+    );
+    screen.run();
+    for _ in 0..2 {
+        let unscrolled = screen
+            .get_all_by_label("lesson-00")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        screen.get_all_by_label("lesson-00").next().unwrap().click();
+        let detail = asked(&mut screen);
+        let Query::Memory(MemoryQuery::GetMemory(get)) = query_of(&detail[0]) else {
+            panic!("a detail was expected");
+        };
+        let text = |text: &str| BoundedText {
+            text: text.into(),
+            total_bytes: text.len() as u64,
+            truncated: false,
+        };
+        answer(
+            &mut screen,
+            detail[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Memory(MemoryReply::Detail(Box::new(
+                ReadOutcome {
+                    operation: view(&get.operation_id, OperationState::Ready),
+                    data: Some(MemoryDetail {
+                        state: summary("lesson-00", false).state,
+                        scope: MemoryScope::Project,
+                        task_id: "task-1".into(),
+                        content: text("content"),
+                        evidence: text("evidence"),
+                    }),
+                },
+            ))))),
+        );
+        screen.run_steps(4);
+        let scrolled = screen
+            .get_all_by_label("lesson-00")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        assert!(
+            scrolled < unscrolled - 1.0,
+            "the selection scrolled the detail into view: {unscrolled} -> {scrolled}"
+        );
+        screen.hover_at(egui::pos2(100.0, 60.0));
+        screen.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.run_steps(4);
+    }
+}

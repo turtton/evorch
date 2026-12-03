@@ -87,6 +87,8 @@ pub struct MemoryFeature {
     shown: bool,
     more_requested: bool,
     window: ListWindow,
+    /// Counts the selections, so that each one scrolls its detail into view once.
+    reveal_serial: u64,
     selected: Option<MemoryId>,
     detail_read: Read,
     detail_request: Option<GetMemory>,
@@ -556,18 +558,24 @@ impl Feature for MemoryFeature {
 
         self.toolbar(ui);
 
+        let mut first_page = false;
         if std::mem::take(&mut self.list_due) {
+            first_page = true;
             self.begin_list(ctx, project.clone());
         } else if self.list_read.take_ask_again()
             && let Some(request) = self.list_request.clone()
         {
+            first_page = true;
             self.ask_list(ctx, request, None);
         }
+        // A page past the ones read is asked for with the cursor that is current, and not in
+        // the frame that reads the list again from its first page.
         if std::mem::take(&mut self.more_requested)
+            && !first_page
             && let Some(request) = self.list_request.clone()
+            && let Some(cursor) = self.next_cursor.clone()
         {
-            let cursor = self.next_cursor.clone();
-            self.ask_list(ctx, request, cursor);
+            self.ask_list(ctx, request, Some(cursor));
         }
         if std::mem::take(&mut self.detail_due)
             && let Some(id) = self.selected.clone()
@@ -599,16 +607,17 @@ impl Feature for MemoryFeature {
         let followed = self.selected.is_some() || !self.update_line.is_empty();
         if let Some(id) = self.lesson_list(ui, followed) {
             self.selected = Some(id);
+            self.reveal_serial += 1;
             self.confirm_reject = None;
             self.detail_due = true;
         }
 
         if followed {
             following(ui, "memory-follow", |ui| {
-                if let Some(selected) = self.selected.clone() {
+                if self.selected.is_some() {
                     ui.separator();
                     let top = ui.cursor().min;
-                    let token = egui::Id::new(selected.as_str()).value();
+                    let token = self.reveal_serial;
                     let height = ui.spacing().interact_size.y;
                     reveal_once(
                         ui,

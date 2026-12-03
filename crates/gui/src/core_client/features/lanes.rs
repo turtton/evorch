@@ -306,6 +306,8 @@ pub struct LanesFeature {
     detached_more_requested: bool,
     /// How many of the lanes held each list shows, and why the last read of each failed.
     managed_window: ListWindow,
+    /// Counts the lanes the person opened, so that each opening scrolls its detail into view once.
+    reveal_serial: u64,
     detached_window: ListWindow,
     list_failure: Option<String>,
     detached_failure: Option<String>,
@@ -905,6 +907,7 @@ impl LanesFeature {
                 ui.set_width(ui.available_width());
                 if ui.add(ghost(medium(&lane.objective_preview))).clicked() {
                     self.opened = Some(lane.lane_id.clone());
+                    self.reveal_serial += 1;
                     self.detail = None;
                     self.detail_stale = true;
                 }
@@ -993,7 +996,7 @@ impl LanesFeature {
         reveal_once(
             ui,
             "lanes-detail",
-            egui::Id::new(detail.summary.lane_id.as_str()).value(),
+            self.reveal_serial,
             egui::Rect::from_min_size(top, egui::vec2(1.0, ui.spacing().interact_size.y)),
         );
         surface_frame(palette().SURFACE_RAISED).show(ui, |ui| {
@@ -1514,8 +1517,24 @@ impl Feature for LanesFeature {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+        // A failed first read says why in the status above; the list has no end to hold the
+        // button that reads it again, so it is here, and no empty-list claim is made.
         if self.lanes.is_empty() {
-            ui.label(muted("This thread manages no lanes."));
+            if self.list_failure.is_some() {
+                if ui.button("Retry loading lanes").clicked() {
+                    self.list_failure = None;
+                    self.list_stale = true;
+                }
+            } else {
+                ui.label(muted("This thread manages no lanes."));
+            }
+        }
+        if self.detached.is_empty()
+            && self.detached_failure.is_some()
+            && ui.button("Retry loading detached lanes").clicked()
+        {
+            self.detached_failure = None;
+            self.detached_stale = true;
         }
         let detail_here = self.detail.is_some();
         let follows: &[&str] = if detail_here { &["lanes-detail"] } else { &[] };

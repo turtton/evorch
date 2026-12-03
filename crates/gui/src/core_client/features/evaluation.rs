@@ -373,18 +373,24 @@ impl Feature for EvaluationFeature {
             self.go(go);
         }
 
+        let mut first_page = false;
         if std::mem::take(&mut self.list_due) {
+            first_page = true;
             self.begin_list(ctx);
         } else if self.list_read.take_ask_again()
             && let Some(request) = self.list_request.clone()
         {
+            first_page = true;
             self.ask_list(ctx, request, None);
         }
+        // A page past the ones read is asked for with the cursor that is current, and not in
+        // the frame that reads the list again from its first page.
         if std::mem::take(&mut self.more_requested)
+            && !first_page
             && let Some(request) = self.list_request.clone()
+            && let Some(cursor) = self.next_cursor.clone()
         {
-            let cursor = self.next_cursor.clone();
-            self.ask_list(ctx, request, cursor);
+            self.ask_list(ctx, request, Some(cursor));
         }
         if std::mem::take(&mut self.group_due)
             && let Some(group) = self.selected.clone()

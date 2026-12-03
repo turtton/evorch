@@ -619,14 +619,22 @@ impl DiagnosticsFeature {
             )));
         }
         ui.separator();
+        let mut first_page = false;
         if std::mem::take(&mut self.context_due) || refresh {
+            first_page = true;
             self.begin_context(ctx);
         } else if self.context_read.take_ask_again() {
+            first_page = true;
             self.ask_context(ctx, None);
         }
-        if std::mem::take(&mut self.more_requested) && !self.paging() {
-            let cursor = self.next_cursor.clone();
-            self.ask_context(ctx, cursor);
+        // A page past the ones read is asked for with the cursor that is current, and not in
+        // the frame that reads the context again from its first page.
+        if std::mem::take(&mut self.more_requested)
+            && !first_page
+            && !self.paging()
+            && let Some(cursor) = self.next_cursor.clone()
+        {
+            self.ask_context(ctx, Some(cursor));
         }
         self.context_body(ui);
     }
