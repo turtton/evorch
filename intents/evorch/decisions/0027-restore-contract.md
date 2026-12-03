@@ -11,6 +11,8 @@ Accepted（2026-09-21）。root履歴の明示的な権限更新と終端処理�
 2026-10-25、利用者の明示決定により、Done/Error の root も子孫を動かしたまま
 継続でき、同じ thread に複数の live root を許す契約へ改訂した（末尾の追補）。
 
+> **PR #1346 後の注記**: Team root の権限更新による復元は廃止済み。旧 Team run は再開不可。通常 root の会話継続で使う `memory` / `finding_store` は現在の呼出元の権限・設定に従い、旧保存先・権限は復元しない。ディスク配送だけでは権限を更新できない。
+
 ## Context
 
 run-29ではGUIが現在のownership permitを再発行するにもかかわらず、保存済みの

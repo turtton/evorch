@@ -128,7 +128,7 @@ replace this recorded value. Limits outside the benchmark's `u32` generation
 range are reported as unsupported rather than truncated.
 
 The first version targets sequential, self-contained delegations. A recording
-that needs a live parent, concurrent agents, pending shell jobs or team state
+that needs a live parent, concurrent agents or pending shell jobs
 is not a portable local trial. Startup project rules and loaded skills are
 frozen with the recorded input. Dynamic rule discovery, skill loading, manual
 compaction and parent-dependent actions are unsupported in a recorded leaf.

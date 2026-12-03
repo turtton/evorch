@@ -13,7 +13,7 @@ workflow は固定しない。Agent の責任・認知モード・権限・実�
 - **Intent Gate**: task type / required capabilities / mutation allowed? / scope / uncertainty / expected output / completion criteria / likely need for delegation を抽出する。workflow は決めない
 - **Execution Shape**: Direct（単純な質問・局所的修正）または Coordinated（複雑な調査・実装・並列探索）だけを決める
 - **Role 分離**: Orchestrator / Explorer / Librarian / Advisor / Planner / Reviewer / Worker / Multimodal Looker を capability boundary として分離する。cognitive isolation（生成と独立レビューの分離）を徹底する（Advisor は旧 Oracle、相談専用。ADR 0035）
-- **Team mode（opt-in、v0.7 Bundle E2）**: `ExecutionShape::Coordinated(DynamicTeam)` として実装する。root coordinator + 最大 3 worker、capability role、atomic task claim + lease / heartbeat、append-only finding log、artifact ownership、failure recovery、visibility。固定 leader/member workflow は採用しない（ADR 0001 遵守）。worker 同士の直接通信は許可するが必須ではない。単一 agent 代替ではなく、delegation value 明示時のみ有効
+- **Team mode（旧 v0.7 Bundle E2）**: [PR #1346](https://github.com/turtton/evorch/pull/1346) で廃止。`delegate` の `task` 引数、`task_claim` / `task_complete` / `finding_append`、TeamBoard、Teams protocol、GUI の Teams タブと `/team`、`Delegation::Team` を削除した。Team 専用の代替機能はなく、作業の委譲・並行実行には lane と `delegate` を使う。旧版からの切り替えは [更新手順](../../../../docs/single-core-integration.md#team-廃止を含む-build-への更新pr-1346) を参照。
 - **役割別評価 / arena（v0.7 Bundle E4）**: role ごとに task type・model・prompt version・topology を測る評価系を導入する。同一 task / budget の arena、hard gate → Pareto → pairwise、train / validation / holdout / redteam 分割、failure attribution、promotion gate。結果は Router の model candidate へ段階的に反映する（観測のみ → 固定 arena → role matrix → optimizer → online feedback）。arena は使われないまま削除し、過去の thread の再実行と LLM 採点による評価へ置き換える（ADR 0036）
 
 - **Orchestrator の tool 制限**: delegate / send_message / wait / cancel / list_agents / inspect_agent / read / grep / git_diff / compact / finish のみ（委譲は単一 `delegate` tool で、`background: bool`（既定 false は完了を待つ同期実行、true は即時 run_id 返却の背景起動）で切替、`role` は省略時 worker、`interactive: true` は `background: true` を必須とする）。write / edit / apply_patch / arbitrary shell / git commit は持たせない
@@ -132,7 +132,6 @@ Intent Gate の判定ロジックを prompt 内固定文字列から型付きポ
 
 - ~~Explorer / Librarian / Reviewer の runtime レベル capability 制限の具体設定（network の role-dependent 扱いの細部）~~ → 2026-09-10 確定。Bundle B で Librarian / Oracle / Planner / Multimodal Looker を追加する。capability 行列は ADR 0002 の方針のまま詳細化する
 - Category（quick / deep / high-reasoning / visual / writing / research）のモデル routing との対応表
-- Team mode の実装時の claim / lease / heartbeat 詳細、shared finding log の schema
 
 
 ## v0.2 確定（PR #72、issue #71）: entry pre-routing

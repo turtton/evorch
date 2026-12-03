@@ -66,7 +66,7 @@ models = [
 
 解決順は model entry > profile > 既定判定。モデル ID は model entry の `id` と完全一致で照合され、`+fast` は特別扱いしない（残った `+fast` は literal な別モデル ID として扱う）。`speed` / `daybreak` 属性は `edit_tool` に影響しない。既定判定は、provider type が `openai` または `openai-codex` で、モデル ID が `gpt-<N>`（`gpt-` 直後の数字列で N≥5。例: `gpt-5`・`gpt-5.1-codex`・`gpt-6-astra`）のときだけ `apply-patch`、それ以外（`gpt-4.1`・`o3`・`gpt-oss-120b`、openai-compatible など他の type）は `edit`。モデル ID の `gpt-` 判定は大文字小文字を区別しない（runtime の model family 判定と同じく `GPT-5` も対象）。model entry の `id` との照合は完全一致。
 
-GUI からの profile 保存・改名では、手書きの profile 直下の `edit_tool` は引き継がれる。モデルに見せるツール、履歴の再生、承認ポリシー、境界とチームの扱いは `docs/apply-patch.md` を参照。
+GUI からの profile 保存・改名では、手書きの profile 直下の `edit_tool` は引き継がれる。モデルに見せるツール、履歴の再生、承認ポリシー、ファイル境界は `docs/apply-patch.md` を参照。
 
 ### credential (`CredentialRefConfig`、`type` タグ付き、kebab-case)
 

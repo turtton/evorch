@@ -3,6 +3,10 @@
 Status: approved by the operator on 2026-09-23 and incorporated into
 [ADR 0027](../intents/evorch/decisions/0027-restore-contract.md).
 
+> **Superseded for Team renewal:** [PR #1346](https://github.com/turtton/evorch/pull/1346)
+> removed Team coordination. Old Team runs cannot be resumed. See
+> [the update procedure](single-core-integration.md#team-廃止を含む-build-への更新pr-1346).
+
 The user requested reconsideration of ADR 0027's blanket rejection of DynamicTeam
 restoration. This revision preserves ADR 0026's existing run/task substrate and
 separates **reusing conversation history** from **reviving execution authority**.

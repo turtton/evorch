@@ -137,6 +137,9 @@ test harness instance
 - 関連 ADR 0024: lease/generation による registry と handoff
 
 ### Bundle E2: team mode（opt-in、v0.7）
+
+> **廃止済み（PR #1346）**: 以下は導入時の記録。現在は lane と `delegate` を使う。
+
 - `ExecutionShape::Coordinated(DynamicTeam)` として実装。root coordinator + 最大 3 worker、capability role、atomic task claim / lease / heartbeat、append-only finding log、artifact ownership、failure recovery、可視化。固定 pipeline / 常時 verifier / 全文 broadcast / 自動 merge は採用しない
 - 有効性は delegation value 明示時のみ。直接実行の代替にしない
 

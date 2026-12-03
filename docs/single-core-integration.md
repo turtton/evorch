@@ -843,6 +843,13 @@ v3/v4 の旧 core は `evorch core stop`（protocol v5）を持たないため�
 
 > **PR 20 以前（`owners.db` 等を含む旧 core）からの切り替え補足**: 設定ファイルに `[ownership]` 節が残っていると新 binary は `InvalidField` で起動を拒否するため、切り替え前に節ごと削除する。初回起動で storage migration v81 が適用され downgrade 不可のため、戻す可能性がある場合は事前に `evorch-events.db*`（`-wal` / `-shm` 含む）を退避する。`owners.db` は新コアが触らないため残っていても害はなく、`.ownership-lock` と `.ownership-writer-lock` は新コアも使い続けるため削除しない。
 
+### Team 廃止を含む build への更新（PR #1346）
+
+1. 旧 build で Team 作業を終え、必要な board の情報を別途保存する。初回起動時の storage migration v97 で `team_ledger` が削除され、旧 Team run は再開できない。
+2. 設定から `[team]` を削除する。残っていても通常のロードでは未知キーとして警告され、無視される。
+3. 旧 core を停止し、完全終了を待ってから core とクライアント（GUI / CLI）を揃えて更新し、cold 起動する。Workbench protocol は v17 になり、旧クライアントは混在できない。
+4. 通常の run は旧 clean-stop seal による自動再開ではなく、保存済み snapshot から通常の再開操作（non-handoff）で継続する。
+
 ## Review and acceptance policy for this migration
 
 - A must finding is limited to product malfunction, data corruption, security,

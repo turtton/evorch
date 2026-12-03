@@ -4,6 +4,8 @@
 
 Accepted（2026-10-13）。利用者との設計相談で方針に合意した。[features/agent-runtime-kernel](../features/agent-runtime-kernel/overview.md) の `RunConfig.workspace_mode` と git worktree backend、[features/orchestration](../features/orchestration/overview.md) の「isolated workspace の正式運用」、[features/gui-workbench](../features/gui-workbench/overview.md) の Git snapshot undo/redo を置き換える。[ADR 0025](0025-agent-experience-evaluation.md) が残した論点「並列書き込み時の Shared/Isolated 既定ポリシー」は、この ADR で閉じる。
 
+> **PR #1346 後の注記**: 本文の「team task の進捗と checkpoint を残す」は Team task 廃止により失効した。[ADR 0026](0026-durable-execution-substrate.md) の汎用 durable task の進捗・checkpoint は残る。
+
 ## Context
 
 isolated workspace は「委譲した run ごとに runtime が git worktree を作り、その中で実行させる」仕組みである（`crates/runtime/src/workspace.rs`、`<root>/.evorch/worktrees/<run>`、ブランチ `evorch/task/<run>`）。2026-10-13 時点の状態は次のとおりで、効いている範囲が狭い。

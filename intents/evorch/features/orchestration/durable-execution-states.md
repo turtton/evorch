@@ -37,10 +37,9 @@ replay・GUI が同一の typed representation を共有する。goal レベル�
 ような実行状態列挙の一部ではなく、終端スナップショットの設定フィールドごとの
 性質（renewable / blocking / security）を記録する独立した軸である。同じ実行状態の
 間でも run の設定内容によって復元可否は変化する。ownership のみの記録に加え、
-停止済みrootのmemory/findingやDynamicTeam履歴も、現在の呼出元が権限と設定を
-明示し、子孫停止・claimなし・未確認副作用なしの条件を満たすcontinue/delegate入口で
-継続できる。旧worker・lease・process・workspace branchは復元しない。diskだけに
-基づく入口はrenewable記録を拒否し、hard blockerや安全系の拒否も維持する。分類と入口ごとの適否は
+通常 root の memory/finding を伴う会話履歴は、現在の呼出元の権限と設定で継続できる。
+旧 Team run は PR #1346 で再開不可になった。旧 worker・process・workspace branch は復元しない。
+disk だけに基づく入口は renewable 記録を拒否し、hard blocker や安全系の拒否も維持する。分類と入口ごとの適否は
 [ADR 0027: 復元契約と実行状態の分離](../../decisions/0027-restore-contract.md) を参照。
 
 ## フェンス

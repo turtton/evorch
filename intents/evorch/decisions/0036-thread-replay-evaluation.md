@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+> **PR #1346 後の注記**: 本文にある動的な Team tool は廃止済み。
+
 ## Context
 
 agent 構成（role ごとの model chain・prompt preset・生成設定）の良し悪しを、実際の作業で比べたい。

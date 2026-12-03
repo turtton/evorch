@@ -4,6 +4,8 @@
 
 Accepted（PR #119 / issue #118 / execution unit v07-durable-execution-substrate で実装済み）
 
+> **PR #1346 後の注記**: Team task（`team_task`）経由の記述は廃止済み。汎用 durable task（`RunConfig.task_id`）の進捗・checkpoint は Team と別で、この変更では廃止していない。
+
 ## Context
 
 cache/queue 前提の agent 実行は in-memory で、`evorch` プロセスや pane の死活に

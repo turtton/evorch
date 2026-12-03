@@ -95,11 +95,6 @@ extension/magic and decode validity. References larger than 2048 pixels on the
 longest side are downscaled to PNG before transmission. Output writes validate
 the caller run's artifact-mutation authority (`validate_artifact_mutation`; the ADR 0024 ownership permit it used to check was removed in PR 20) and writable boundary, and use a temporary file
 and rename in the destination directory. Symlinks cannot redirect writes.
-Team Workers must have their own unexpired path claims for both the original
-and the derived variant, just as for `write`. Claims are checked before the
-paid generation request and again immediately before publication. Absolute
-workspace paths use the same workspace-relative claims; thread scratch paths
-are not claimable by team Workers.
 
 The variant is `<stem>.<max_side>.jpg` or `.png` beside the original, never
 upscaled, with JPEG quality 85. JPEG with `transparent_background: true` is
@@ -116,7 +111,7 @@ when overwriting), and any previous variant is unchanged.
 
 Cancellation aborts an in-flight request. Each execution has its own fixed
 cancellation channel and publication gate. Resuming the same run ID creates a
-new execution; its generation is independent of provider turns and team leases.
+new execution; its generation is independent of provider turns.
 Ordinary cancellation rechecks the current execution under the registration
 locks after taking its gate, and retries if a resume replaced it. It therefore
 cancels the execution current at that check, never an old gate paired with a

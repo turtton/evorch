@@ -177,7 +177,7 @@ executor.set_policy(policy);
 The post-edit comment checker is a separate process with its own decision; see
 [Post-edit comment checker](comment-checker.md).
 
-## Paths, the sandbox boundary and team workers
+## Paths and the sandbox boundary
 
 Relative paths resolve against the run's workspace, never against the process
 directory. Without a workspace, relative paths are rejected. A workspace given
@@ -214,18 +214,6 @@ Distinct source and destination symlinks that independently point to one
 referent still move normally: only the source symlink is unlinked. In all
 cases, the summary keeps the raw move destination from the patch.
 
-Team workers may only patch paths owned by their live task claims. The team
-guard checks every path of the patch in the same way, including move sources
-and deletions. A single path that the worker does not own, or that is outside
-the workspace, rejects the whole call before any file changes. A patch that
-does not parse is passed to the tool, which rejects it without changing
-anything. The guard judges the `path` of team workers' `write` and `edit`
-calls the same way: relative paths resolve against the run's workspace,
-absolute paths must lie inside it, and without a workspace, or with one that
-is still relative, the call is rejected. For both, symlinks are looked for
-between the workspace root and the file, not below the process directory, and
-a path through a symlink is rejected.
-
 ## Concurrency
 
 `apply_patch` runs exclusively: when a model requests several tool calls at
@@ -233,8 +221,7 @@ once, an `apply_patch` call in that batch runs alone. This only orders the
 calls of one run. It is not a lock between runs or processes. Files are not
 locked, and a change made by another run, a shell command or an editor between
 checking and writing the patch is not detected; the later write wins. Do not
-let two runs change the same files at the same time; team task claims divide
-paths among workers.
+let two runs change the same files at the same time.
 
 This is also a TOCTOU limitation of the boundary checks: a process that swaps a
 symlink or ancestor directory after validation can redirect a later read,
