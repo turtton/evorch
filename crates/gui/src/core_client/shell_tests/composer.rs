@@ -933,28 +933,26 @@ fn offer_models_with_efforts(default: &str) {
 
 // Given: the composer of thr-1 at a normal width
 // When: it is drawn
-// Then: the role button, the model button and the team toggle are one row in that
-//       order, the input follows that row directly (no row of its own for the model
-//       or its note), and the note is the model button's hover text
+// Then: the role button and model button are one row in that order, the input
+//       follows that row directly (no row of its own for the model or its note),
+//       the note is the model button's hover text, and the team toggle is absent
 #[test]
-fn the_model_button_sits_between_the_role_and_team_buttons_on_one_row() {
+fn the_model_button_sits_beside_the_role_button_on_one_row() {
     let mut screen = composer();
     screen.harness.run_steps(2);
     let harness = &screen.harness;
     let role = harness.get_by_label("Role: Worker").rect();
     let model = harness.get_by_label("fixture/default").rect();
-    let team = harness.get_by_label_contains("Team objective").rect();
     let input = harness.get_by_label("Message").rect();
+    assert!(role.max.x <= model.min.x, "{role:?} {model:?}");
     assert!(
-        role.max.x <= model.min.x && model.max.x <= team.min.x,
-        "{role:?} {model:?} {team:?}"
+        model.center().y > role.min.y && model.center().y < role.max.y,
+        "one row: {role:?} {model:?}"
     );
-    for other in [model, team] {
-        assert!(
-            other.center().y > role.min.y && other.center().y < role.max.y,
-            "one row: {role:?} {other:?}"
-        );
-    }
+    assert!(
+        harness.query_by_label_contains("Team objective").is_none(),
+        "the Team objective toggle is removed"
+    );
     // A row of the model (or of its note) between the buttons and the input would put
     // the input a button's height lower.
     assert!(
@@ -970,10 +968,9 @@ fn the_model_button_sits_between_the_role_and_team_buttons_on_one_row() {
 
 // Given: the same composer, with a model name far wider than the button may be
 // When: it is drawn at a normal and at a narrow width
-// Then: the model button is capped and stays inside the window, and the team toggle
-//       moves to the next row when the three no longer fit
+// Then: the model button is capped and stays inside the window at either width
 #[test]
-fn a_long_model_name_is_capped_and_the_row_wraps_in_a_narrow_composer() {
+fn a_long_model_name_is_capped_and_stays_inside_the_window() {
     let long = "a-provider/an-extraordinarily-long-model-name-that-keeps-going-and-going-and-going";
     let width = |size| {
         let mut screen = screen(size);
@@ -983,33 +980,21 @@ fn a_long_model_name_is_capped_and_the_row_wraps_in_a_narrow_composer() {
         let harness = &screen.harness;
         let role = harness.get_by_label("Role: Worker").rect();
         let model = harness.get_by_label_contains("a-provider").rect();
-        let team = harness.get_by_label_contains("Team objective").rect();
         let input = harness.get_by_label("Message").rect();
         assert!(
             model.width() <= crate::panes::core_model_picker::MAX_BUTTON_WIDTH + 1.0,
             "{model:?}"
         );
         assert!(
-            team.max.x <= size.x && model.max.x <= size.x,
-            "{model:?} {team:?}"
+            role.max.x <= size.x && model.max.x <= size.x,
+            "{role:?} {model:?}"
         );
-        (role, model, team, input)
+        (role, model, input)
     };
-    let (role, model, team, _) = width(egui::vec2(1440.0, 900.0));
-    assert!(
-        model.center().y > role.min.y
-            && team.center().y > role.min.y
-            && team.center().y < role.max.y
-    );
-    let (role, model, team, input) = width(egui::vec2(620.0, 600.0));
-    assert!(
-        team.min.y >= role.max.y || model.min.y >= role.max.y,
-        "wraps: {role:?} {model:?} {team:?}"
-    );
-    assert!(
-        input.min.y >= team.max.y.min(model.max.y),
-        "{team:?} {input:?}"
-    );
+    let (role, model, _) = width(egui::vec2(1440.0, 900.0));
+    assert!(model.center().y > role.min.y && model.center().y < role.max.y);
+    let (role, model, input) = width(egui::vec2(620.0, 600.0));
+    assert!(input.min.y >= role.max.y.max(model.max.y));
 }
 
 // Given: a core offering the model m1 of provider p, and thr-1 on the role default
@@ -1315,20 +1300,13 @@ fn a_clicked_or_shift_tabbed_candidate_fills_the_draft() {
     assert_eq!(screen.draft("thr-1"), "/btw ");
 }
 
-// Given: the Team objective toggled on, and a branch of thr-1 that has not had its first
-//        message (the core refuses a goal there)
+// Given: a branch of thr-1 that has not had its first message
 // When: a message is typed in the branch and sent
-// Then: the toggle is not offered in it and the message goes as a chat of the branch's own
-//       thread with the role of the conversation it was made from, with no goal and no seed;
-//       back in thr-1 the toggle is still on
+// Then: it goes as a chat of the branch's own thread with the role of the conversation it was
+//       made from, with no goal and no seed
 #[test]
-fn an_unsent_branch_sends_its_first_message_as_a_chat_whatever_the_team_toggle_says() {
+fn an_unsent_branch_sends_its_first_message_as_a_chat() {
     let mut screen = composer();
-    screen
-        .harness
-        .get_by_label_contains("Team objective")
-        .click();
-    screen.harness.run_steps(2);
     let source = {
         let mut shared = screen.shared.lock().unwrap();
         let source = shared
@@ -1365,19 +1343,6 @@ fn an_unsent_branch_sends_its_first_message_as_a_chat_whatever_the_team_toggle_s
     assert_eq!(chat.text, "go on");
     assert_eq!(chat.composer_role, ComposerRole::Worker);
     assert_eq!(chat.fork_seed, None);
-
-    screen.harness.state_mut().selected = Some(ThreadId::new("thr-1").unwrap());
-    screen.harness.run_steps(3);
-    screen.type_message("goal");
-    screen.press(Key::Enter);
-    let commands = screen.commands();
-    assert!(
-        matches!(
-            commands.as_slice(),
-            [Command::Execution(ExecutionCommand::SubmitGoal(_))]
-        ),
-        "the toggle is still on in an ordinary thread: {commands:?}"
-    );
 }
 
 /// Types `glyph` into the composer one character at a time and asserts that, from the

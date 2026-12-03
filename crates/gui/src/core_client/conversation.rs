@@ -88,7 +88,6 @@ pub struct ConversationPane {
     pub(super) attachment_io: AttachmentIo,
     pub(super) attachment_imports: BTreeMap<String, (ProjectId, ThreadId)>,
     composer_role: ComposerRole,
-    team: bool,
     completion: CompletionState,
     /// The thread the composer was last drawn for: Esc's dismissal does not carry
     /// over to another thread, as the embedded workbench clears it on a switch.
@@ -132,7 +131,6 @@ impl Default for ConversationPane {
             attachment_io: AttachmentIo::default(),
             attachment_imports: BTreeMap::new(),
             composer_role: ComposerRole::Worker,
-            team: false,
             completion: CompletionState::default(),
             completion_thread: None,
             was_focused: false,
