@@ -1015,6 +1015,19 @@ mod tests {
     use providers::wire::responses::{ResponsesRequestOptions, to_wire_request};
     use providers::{ChatRequest, CodexModelCapabilities, ResponsesDialect, ToolSpec};
 
+    #[test]
+    fn sandbox_escalation_changes_are_not_a_tools_only_handoff() {
+        use config::EscalationApproval::{Auto, Off};
+        let original = crate::ExecutionPolicy::for_role(crate::Role::Worker)
+            .with_escalation_approval(Auto)
+            .with_escalate_to_user_on_deny(false);
+        let fingerprint = policy_fingerprint(&original).unwrap();
+        let mode = original.clone().with_escalation_approval(Off);
+        let fallback = original.with_escalate_to_user_on_deny(true);
+        assert_ne!(fingerprint, policy_fingerprint(&mode).unwrap());
+        assert_ne!(fingerprint, policy_fingerprint(&fallback).unwrap());
+    }
+
     fn sent(tool: &ToolSpec, lite: bool) -> serde_json::Value {
         let mut request: ChatRequest = serde_json::from_value(serde_json::json!({
             "model": "gpt-6-astra",

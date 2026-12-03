@@ -1,5 +1,4 @@
-//! Edits the Features settings (`pull_requests`, `sandbox.web_tools_enabled`,
-//! `tools.browser`, `storage.thread_retention`) inside a configuration text.
+//! Edits the Features settings inside a configuration text.
 //!
 //! The edit is a pure text transformation: the caller (the settings area of the
 //! core) holds the writer lock, compares the revision, checks the result against
@@ -10,8 +9,8 @@
 use toml_edit::{DocumentMut, Item, Value};
 
 use crate::{
-    BrowserToolsConfig, Config, ConfigError, IdleCompactionConfig, IdleDelay, PullRequestsConfig,
-    ThreadRetentionConfig, save_agent_features::table_at,
+    BrowserToolsConfig, Config, ConfigError, EscalationApproval, IdleCompactionConfig, IdleDelay,
+    PullRequestsConfig, ThreadRetentionConfig, save_agent_features::table_at,
 };
 
 /// The sections of the Features screen a save may replace. `None` leaves a section alone.
@@ -20,6 +19,8 @@ pub struct FeatureSettingsEdit {
     pub pull_requests: Option<PullRequestsConfig>,
     /// `sandbox.web_tools_enabled`.
     pub web_tools_enabled: Option<bool>,
+    pub escalation_approval: Option<EscalationApproval>,
+    pub escalate_to_user_on_deny: Option<bool>,
     pub browser: Option<BrowserToolsConfig>,
     pub thread_retention: Option<ThreadRetentionConfig>,
     pub idle_compaction: Option<IdleCompactionEdit>,
@@ -183,6 +184,30 @@ pub fn edit_feature_settings_text(
             baseline.sandbox.web_tools_enabled == enabled,
         )?;
     }
+    if let Some(mode) = edit.escalation_approval {
+        let name = match mode {
+            EscalationApproval::Auto => "auto",
+            EscalationApproval::User => "user",
+            EscalationApproval::Off => "off",
+            EscalationApproval::Yolo => "yolo",
+        };
+        put(
+            &mut doc,
+            &["sandbox"],
+            "escalation_approval",
+            &Scalar::Text(name.into()),
+            baseline.sandbox.escalation_approval == mode,
+        )?;
+    }
+    if let Some(fallback) = edit.escalate_to_user_on_deny {
+        put(
+            &mut doc,
+            &["sandbox"],
+            "escalate_to_user_on_deny",
+            &Scalar::Bool(fallback),
+            baseline.sandbox.escalate_to_user_on_deny == fallback,
+        )?;
+    }
     if let Some(browser) = &edit.browser {
         let was = &baseline.tools.browser;
         let table = ["tools", "browser"];
@@ -265,6 +290,18 @@ impl FeatureSettingsEdit {
             .is_some_and(|enabled| enabled != config.sandbox.web_tools_enabled)
         {
             found.push("sandbox.web_tools_enabled");
+        }
+        if self
+            .escalation_approval
+            .is_some_and(|mode| mode != config.sandbox.escalation_approval)
+        {
+            found.push("sandbox.escalation_approval");
+        }
+        if self
+            .escalate_to_user_on_deny
+            .is_some_and(|fallback| fallback != config.sandbox.escalate_to_user_on_deny)
+        {
+            found.push("sandbox.escalate_to_user_on_deny");
         }
         if self
             .browser

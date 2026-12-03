@@ -1,18 +1,5 @@
-//! Features: the settings of the four features the Features screen owns (PR
-//! view, Agent web tools, Agent browser, Thread cleanup), saved together and
-//! read back with what the running core uses.
-//!
-//! * `save_feature_settings` is one command for all four sections. The sections
-//!   named in the patch are written in one atomic write of `config.toml`, with
-//!   the checks every settings save makes (revision, `core.restart.targets`,
-//!   strict and effective load). An empty patch is refused.
-//! * `get_feature_settings` answers with the saved values, the values the
-//!   running core uses and the sections where they differ. A section whose
-//!   saved value is not the running one is waiting for a core restart; the PR
-//!   view and Agent web tools follow a save at once, so they only wait when the
-//!   core could not apply them.
-//! * Nothing here changes `applied_revision` or `apply_failure`: those describe
-//!   the models (`reload_models`), not these sections.
+//! Feature settings are saved with a revision-checked, atomic partial edit of config.toml.
+//! The view distinguishes saved values from the running core's. Model application is separate.
 use super::{SettingsProblem, SettingsRevision};
 use crate::{
     ids::OperationId,
@@ -27,8 +14,8 @@ pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
 pub const MAX_RETENTION_DAYS: u32 = 36_500;
 /// Most browser tabs a client may ask for.
 pub const MAX_BROWSER_TABS: u32 = 1024;
-/// Sections a Features view can list (there are five).
-pub const MAX_FEATURE_SECTIONS: usize = 5;
+/// Sections a Features view can list.
+pub const MAX_FEATURE_SECTIONS: usize = 6;
 /// Most delay rows one save may change.
 pub const MAX_IDLE_DELAY_CHANGES: usize = 1024;
 /// The minutes a Custom delay may hold, and the percent of the context window an idle
@@ -156,23 +143,59 @@ pub struct IdleCompactionPatch {
     pub delays: Vec<IdleDelayChange>,
 }
 
-/// All five sections, as saved or as the running core has them.
+/// The global review route for operations subject to escalation policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxEscalationMode {
+    #[default]
+    Auto,
+    User,
+    Off,
+    Yolo,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxEscalationFeature {
+    pub mode: SandboxEscalationMode,
+    pub escalate_to_user_on_deny: bool,
+}
+
+/// Only named keys in `[sandbox]` are edited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxEscalationPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SandboxEscalationMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_to_user_on_deny: Option<bool>,
+}
+
+impl SandboxEscalationPatch {
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none() && self.escalate_to_user_on_deny.is_none()
+    }
+}
+
+/// All sections, as saved or as the running core has them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeatureValues {
     pub pull_requests: PullRequestFeature,
     pub agent_web_tools: bool,
+    pub sandbox_escalation: SandboxEscalationFeature,
     pub browser: BrowserFeature,
     pub thread_cleanup: ThreadCleanupFeature,
     pub idle_compaction: IdleCompactionFeature,
 }
 
-/// One of the five sections.
+/// One of the feature settings sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureSection {
     PullRequests,
     AgentWebTools,
+    SandboxEscalation,
     Browser,
     ThreadCleanup,
     IdleCompaction,
@@ -187,6 +210,8 @@ pub struct FeatureSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_web_tools: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_escalation: Option<SandboxEscalationPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_cleanup: Option<ThreadCleanupFeature>,
@@ -198,6 +223,10 @@ impl FeatureSettingsPatch {
     pub fn is_empty(&self) -> bool {
         self.pull_requests.is_none()
             && self.agent_web_tools.is_none()
+            && self
+                .sandbox_escalation
+                .as_ref()
+                .is_none_or(SandboxEscalationPatch::is_empty)
             && self.browser.is_none()
             && self.thread_cleanup.is_none()
             && self.idle_compaction.as_ref().is_none_or(|idle| {
@@ -213,6 +242,12 @@ impl FeatureSettingsPatch {
         }
         if self.agent_web_tools.is_some() {
             sections.push(FeatureSection::AgentWebTools);
+        }
+        if self
+            .sandbox_escalation
+            .is_some_and(|patch| !patch.is_empty())
+        {
+            sections.push(FeatureSection::SandboxEscalation);
         }
         if self.browser.is_some() {
             sections.push(FeatureSection::Browser);
@@ -316,8 +351,7 @@ pub struct FeatureSettingsView {
     pub revision: SettingsRevision,
     /// What the files hold.
     pub saved: FeatureValues,
-    /// What the running core uses: the PR view and Agent web tools as they are
-    /// set now, the browser and thread cleanup as the core started with them.
+    /// What the running core uses, including the live global escalation policy.
     pub running: FeatureValues,
     /// The sections where `saved` and `running` differ: they take effect after
     /// a core restart.
@@ -334,6 +368,30 @@ pub struct FeatureSettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escalation_patch_is_strict_partial_and_cannot_be_empty() {
+        let decode = |patch| serde_json::from_value::<FeatureSettingsPatch>(patch);
+        assert!(
+            decode(serde_json::json!({"sandbox_escalation": {}}))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        for denied in [
+            serde_json::json!({"mode": "quick"}),
+            serde_json::json!({"mode": "auto", "extra": true}),
+            serde_json::json!({"escalate_to_user_on_deny": "true"}),
+        ] {
+            assert!(decode(serde_json::json!({"sandbox_escalation": denied})).is_err());
+        }
+        let fallback_only =
+            serde_json::json!({"sandbox_escalation": {"escalate_to_user_on_deny": true}});
+        let patch = decode(fallback_only.clone()).unwrap();
+        assert!(patch.validate().is_ok());
+        assert_eq!(patch.sections(), [FeatureSection::SandboxEscalation]);
+        assert_eq!(serde_json::to_value(patch).unwrap(), fallback_only);
+    }
 
     fn browser() -> BrowserFeature {
         BrowserFeature {

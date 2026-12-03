@@ -656,7 +656,7 @@ async fn saving_the_features_leaves_the_sent_prefix_of_a_running_conversation_al
                     agent_web_tools: Some(!web_tools_before),
                     browser: Some(browser),
                     thread_cleanup: Some(cleanup),
-                    idle_compaction: None,
+                    ..Default::default()
                 },
             }),
         )
@@ -1067,4 +1067,280 @@ async fn saving_a_route_and_a_role_leaves_the_sent_prefix_of_a_running_conversat
         .unwrap();
     core.runtime.wait(run).await.unwrap();
     core.shutdown().await.unwrap();
+}
+
+/// A shield-only save changes the next escalation in another live conversation, not a
+/// single byte of that conversation's sent provider input.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_escalation_changes_a_live_thread_without_resetting_its_provider_cache() {
+    use config::EscalationApproval;
+    use workbench_protocol::namespaces::settings::{
+        FeatureSettingsPatch, FeatureSettingsView, SandboxEscalationMode, SandboxEscalationPatch,
+        SaveFeatureSettings,
+    };
+
+    let project = cache::Project::new();
+    let provider = cache::Provider::new(false).await;
+    let root = project.root().canonicalize().unwrap();
+    let user = root.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        format!(
+            "version = {}\n[sandbox]\nescalation_approval = 'user'\n",
+            config::CURRENT_VERSION
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("evidence.txt"),
+        "retained escalation cache evidence",
+    )
+    .unwrap();
+    let store = SidebarStore::new(user.join("sidebar.json"));
+    let mut document = SidebarDocument::default();
+    document
+        .sidebar
+        .add_project(StateProject::new("p"), "repo", &root)
+        .unwrap();
+    for thread in ["t1", "t2"] {
+        document.sidebar.threads.push(ThreadRecord::new(
+            StateThread::new(thread),
+            StateProject::new("p"),
+            thread,
+        ));
+    }
+    document.sidebar.refresh_derived();
+    store.write(&store.lock().unwrap(), &document).unwrap();
+
+    let provider_bus = Arc::new(event_bus::EventBus::new(4096));
+    let mut provider_events = provider_bus.subscribe();
+    let model = workbench_host::bootstrap::models::compose_production_model(
+        &cache::configuration(&provider),
+        &workbench_host::bootstrap::models::ProductionModel {
+            load_options: config::LoadOptions {
+                user_config_dir: Some(user.clone()),
+                ..Default::default()
+            },
+            credential_store: project.secrets.clone(),
+            bus: provider_bus.clone(),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "MCP_CACHE_KEY",
+                "fixture-key",
+            )])),
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+        },
+    )
+    .unwrap();
+    let open = || {
+        BootstrappedHost::open_with_test_seams(
+            BootstrapOptions {
+                config_dir: user.clone(),
+                project_root: root.clone(),
+                ownership_root: project.sockets().to_path_buf(),
+            },
+            TestSeams {
+                model: model.clone(),
+                sandbox: Arc::new(Unisolated),
+            },
+        )
+    };
+    let mut core = open().await.unwrap();
+    let mut events = core.runtime.event_bus().subscribe();
+    let send = |core: &BootstrappedHost, thread: &str, submission_id: &str| -> runtime::RunId {
+        let send = SendChat {
+            project: ProjectId::new("p").unwrap(),
+            thread: ThreadId::new(thread).unwrap(),
+            submission_id: SubmissionId::new(submission_id).unwrap(),
+            composer_role: ComposerRole::Worker,
+            text: cache::GOAL.into(),
+            skills: vec![],
+            attachments: vec![],
+            model_preference: None,
+            fork_seed: None,
+        };
+        let mut host = core.host.lock().unwrap();
+        host.reserve_new_chat_thread(&send).unwrap();
+        host.handle_command(
+            Command::Conversation(
+                workbench_protocol::namespaces::ConversationCommand::SendChat(send),
+            ),
+            local_desktop(),
+        )
+        .unwrap()
+        .run_id
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+    };
+    let settings = |core: &BootstrappedHost| -> FeatureSettingsView {
+        match core
+            .host
+            .lock()
+            .unwrap()
+            .handle_query(
+                &SessionId::new("escalation-cache").unwrap(),
+                &Query::Settings(SettingsQuery::GetFeatureSettings {}),
+                &local_desktop(),
+            )
+            .unwrap()
+        {
+            QueryReply::Settings(SettingsReply::FeatureSettings(view)) => *view,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // The settings surface isn't tied to the first thread (or to any conversation).
+    provider.enqueue(vec![cache::answer()]);
+    let first = send(&core, "t1", "00000000-0000-4000-8000-000000000010");
+    cache::through(&mut events, first, AgentRunPhase::Waiting).await;
+    provider.enqueue(vec![
+        cache::call_with(
+            &provider.tool_name("read"),
+            serde_json::json!({"file_path": "evidence.txt"}),
+        ),
+        cache::answer(),
+    ]);
+    let other = send(&core, "t2", "00000000-0000-4000-8000-000000000011");
+    cache::through(&mut events, other, AgentRunPhase::Waiting).await;
+    let before = provider.requests();
+    assert_eq!(before.len(), 3);
+    assert!(
+        before[2]["messages"]
+            .to_string()
+            .contains("retained escalation cache evidence"),
+        "the already sent prefix includes a ToolResult"
+    );
+    let view = settings(&core);
+    assert_eq!(
+        view.running.sandbox_escalation.mode,
+        SandboxEscalationMode::User
+    );
+
+    let id = OperationId::new("shield-save").unwrap();
+    assert_eq!(
+        settle(
+            &core,
+            &id,
+            SettingsCommand::SaveFeatureSettings(SaveFeatureSettings {
+                operation_id: id.clone(),
+                expected_revision: view.revision,
+                changes: FeatureSettingsPatch {
+                    sandbox_escalation: Some(SandboxEscalationPatch {
+                        mode: Some(SandboxEscalationMode::Off),
+                        escalate_to_user_on_deny: None
+                    }),
+                    ..Default::default()
+                },
+            })
+        )
+        .await,
+        OperationState::Ready
+    );
+    assert_eq!(
+        settings(&core).running.sandbox_escalation.mode,
+        SandboxEscalationMode::Off
+    );
+
+    // Under the prior User mode this call would wait for approval. Off instead
+    // feeds the denial back without executing the command or asking the operator.
+    provider.enqueue(vec![
+        cache::call_with(&provider.tool_name("shell"), serde_json::json!({
+            "command": "printf shield-cache-canary", "sandbox_access": "unsandboxed", "justification": "exercise the changed review route"
+        })),
+        cache::answer(),
+    ]);
+    core.runtime
+        .send_message(other, "Continue after the shield save".into())
+        .unwrap();
+    loop {
+        use event_bus::{EventKind, LifecycleEvent, ToolEvent};
+        match events.recv().await.unwrap().kind {
+            EventKind::Tool(ToolEvent::ApprovalRequested { .. }) => {
+                panic!("Off must not request human approval")
+            }
+            EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, to, .. })
+                if run_id == other.to_string() =>
+            {
+                match to {
+                    AgentRunPhase::Waiting => break,
+                    AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                        panic!("unexpected terminal state {to:?}")
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    provider.enqueue(vec![cache::answer()]);
+    core.runtime
+        .send_message(other, "Continue once more".into())
+        .unwrap();
+    cache::through(&mut events, other, AgentRunPhase::Waiting).await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests[4]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("shell escalation is disabled"))
+            }),
+        "the still-running thread received the denial, not the command's output"
+    );
+    cache::assert_frozen(&provider, &requests[1..]);
+    let mut completions = Vec::new();
+    while completions.len() < requests.len() {
+        let event = provider_events.recv().await.unwrap();
+        if matches!(
+            event.kind,
+            event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted { .. })
+        ) {
+            completions.push(event);
+        }
+    }
+    // The first thread can warm the shared initial prefix. Only compare sequential
+    // requests from the second run, including the first and second turns after the save.
+    let usage = |event: &event_bus::Event| match event.kind {
+        event_bus::EventKind::Provider(event_bus::ProviderEvent::RequestCompleted {
+            input_tokens,
+            cache_read_tokens,
+            ..
+        }) => (input_tokens, cache_read_tokens),
+        _ => unreachable!("filtered to request completions"),
+    };
+    for pair in completions[1..].windows(2) {
+        assert!(
+            usage(&pair[1]).1 >= usage(&pair[0]).0,
+            "the complete prior request must be reused"
+        );
+    }
+    provider.assert_drained();
+    for run in [first, other] {
+        core.runtime
+            .stop(run, runtime::StopScope::SelfOnly)
+            .unwrap();
+        core.runtime.wait(run).await.unwrap();
+    }
+    core.shutdown().await.unwrap();
+    drop(core); // Release the storage writer lease before the next core opens.
+    let mut restarted = open().await.unwrap();
+    assert_eq!(
+        settings(&restarted).saved.sandbox_escalation.mode,
+        SandboxEscalationMode::Off
+    );
+    assert_eq!(
+        restarted
+            .runtime
+            .execution_policy(runtime::Role::Worker)
+            .escalation_approval,
+        EscalationApproval::Off
+    );
+    restarted.shutdown().await.unwrap();
 }

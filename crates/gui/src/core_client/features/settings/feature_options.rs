@@ -15,11 +15,14 @@ use crate::theme::{
 };
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
-    IdleCompactionPatch, PullRequestFeature, SaveFeatureSettings, ThreadCleanupFeature,
+    IdleCompactionPatch, PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode,
+    SandboxEscalationPatch, SaveFeatureSettings, ThreadCleanupFeature,
 };
 
 /// Days a step starts with when it is turned on after being off.
 const DEFAULT_DAYS: u32 = 7;
+const ESCALATION_RESELECT: &str =
+    "Escalation settings changed elsewhere. Select again after they refresh.";
 /// Room kept at the right of a card for its switch.
 const SWITCH_GUTTER: f32 = 56.0;
 const MODAL_WIDTH: f32 = 720.0;
@@ -121,6 +124,7 @@ impl Draft {
             pull_requests: (self.pull_requests != saved.pull_requests)
                 .then_some(self.pull_requests),
             agent_web_tools: (self.web_tools != saved.agent_web_tools).then_some(self.web_tools),
+            sandbox_escalation: None,
             browser: (self.browser.wire() != saved.browser).then(|| self.browser.wire()),
             thread_cleanup: (self.cleanup() != saved.thread_cleanup).then(|| self.cleanup()),
             idle_compaction: (self.idle_enabled != saved.idle_compaction.enabled).then(|| {
@@ -160,9 +164,28 @@ impl Draft {
     }
 }
 
-/// The Features modal's state.
+/// A global projection, never kept in a conversation or draft.
+#[derive(Default)]
+pub(in crate::core_client) struct EscalationView {
+    pub running: Option<SandboxEscalationFeature>,
+    pub saved_mode: Option<SandboxEscalationMode>,
+    pub editable: bool,
+    pub saving: bool,
+    pub status: String,
+}
+
+#[derive(Default)]
+struct EscalationControl {
+    queued: Option<SandboxEscalationPatch>,
+    saving: Option<OperationId>,
+    status: String,
+    read_failed: bool,
+}
+
+/// The Features settings shared by the modal and the global shield.
 pub(super) struct FeatureOptions {
     open: bool,
+    escalation: EscalationControl,
     stale: bool,
     in_flight: bool,
     pub(super) view: Option<FeatureSettingsView>,
@@ -180,6 +203,7 @@ impl Default for FeatureOptions {
     fn default() -> Self {
         Self {
             open: false,
+            escalation: EscalationControl::default(),
             stale: true,
             in_flight: false,
             view: None,
@@ -206,6 +230,7 @@ impl FeatureOptions {
     pub(super) fn reset(&mut self) {
         self.stale = true;
         self.in_flight = false;
+        self.escalation.queued = None;
     }
 
     pub(super) fn changed_elsewhere(&mut self) {
@@ -214,6 +239,7 @@ impl FeatureOptions {
 
     fn view_arrived(&mut self, result: Result<QueryReply, FeatureError>) {
         self.in_flight = false;
+        self.escalation.read_failed = true;
         let view = match result {
             Ok(QueryReply::Settings(SettingsReply::FeatureSettings(view))) => *view,
             Ok(_) => return,
@@ -222,6 +248,7 @@ impl FeatureOptions {
                 return;
             }
         };
+        self.escalation.read_failed = false;
         // What tracking is now on in the running core decides what the PR tab shows.
         if self.view.as_ref().is_some_and(|old| {
             old.running.pull_requests.enabled != view.running.pull_requests.enabled
@@ -255,6 +282,68 @@ impl FeatureOptions {
 }
 
 impl SettingsFeature {
+    pub(in crate::core_client) fn escalation_view(&self) -> EscalationView {
+        let features = &self.features;
+        let escalation = &features.escalation;
+        let saving = escalation.saving.is_some() || escalation.queued.is_some();
+        let ready = !features.stale && !features.in_flight && !escalation.read_failed && !saving;
+        let view = features.view.as_ref().filter(|_| ready);
+        EscalationView {
+            running: view.map(|view| view.running.sandbox_escalation),
+            saved_mode: view.map(|view| view.saved.sandbox_escalation.mode),
+            editable: features.saving.is_none() && view.is_some_and(|view| view.problem.is_none()),
+            saving,
+            status: if escalation.read_failed {
+                "Could not read the running escalation settings."
+            } else if view.is_some_and(|view| view.problem.is_some()) {
+                "The configuration could not be read. Fix it before changing escalation."
+            } else {
+                &escalation.status
+            }
+            .to_owned(),
+        }
+    }
+
+    pub(in crate::core_client) fn queue_escalation(&mut self, patch: SandboxEscalationPatch) {
+        if self.escalation_view().editable && !patch.is_empty() {
+            self.features.escalation.queued = Some(patch);
+        }
+    }
+
+    fn send_queued_escalation(&mut self, ctx: &mut FeatureContext<'_>) {
+        let Some(patch) = self.features.escalation.queued.take() else {
+            return;
+        };
+        if !self.escalation_view().editable {
+            self.features.escalation.status = ESCALATION_RESELECT.into();
+            return;
+        }
+        let Some(view) = &self.features.view else {
+            return;
+        };
+        // A mode selection changes only that key; fallback is available only in Auto.
+        if patch.escalate_to_user_on_deny.is_some()
+            && view.running.sandbox_escalation.mode != SandboxEscalationMode::Auto
+        {
+            return;
+        }
+        let operation_id = new_operation();
+        let expected_revision = view.revision.clone();
+        self.features.escalation.saving = Some(operation_id.clone());
+        self.features.escalation.status.clear();
+        self.send(
+            ctx,
+            SettingsCommand::SaveFeatureSettings(SaveFeatureSettings {
+                operation_id,
+                expected_revision,
+                changes: FeatureSettingsPatch {
+                    sandbox_escalation: Some(patch),
+                    ..Default::default()
+                },
+            }),
+        );
+    }
+
     /// Opens the Features modal, with what the core holds read again.
     pub fn open_features(&mut self) {
         let features = &mut self.features;
@@ -277,6 +366,12 @@ impl SettingsFeature {
 
     /// The ends of a save that did not reach the core, or whose outcome was lost.
     pub(super) fn feature_save_dropped(&mut self, id: &OperationId, note: Option<String>) {
+        if self.features.escalation.saving.as_ref() == Some(id) {
+            self.features.escalation.saving = None;
+            self.features.stale = true;
+            self.features.escalation.status = note.unwrap_or_default();
+            return;
+        }
         if self.compaction_save_dropped(id, note.clone()) {
             return;
         }
@@ -296,6 +391,20 @@ impl SettingsFeature {
         state: OperationState,
         message: Option<String>,
     ) {
+        if self.features.escalation.saving.as_ref() == Some(id) {
+            self.features.escalation.saving = None;
+            self.features.stale = true;
+            self.features.escalation.status = match state {
+                OperationState::Ready => message.unwrap_or_default(),
+                OperationState::Failed {
+                    code: ErrorCode::StaleRevision,
+                } => ESCALATION_RESELECT.into(),
+                OperationState::Failed { code } => super::failed_text(code, message.as_deref()),
+                OperationState::Cancelled { reason } => super::cancelled_text(reason).into(),
+                OperationState::Pending => unreachable!("only final states are handled here"),
+            };
+            return;
+        }
         if self.compaction_save_ended(id, state, message.clone()) {
             return;
         }
@@ -334,7 +443,9 @@ impl SettingsFeature {
         if std::mem::take(&mut self.features.refresh_pull_requests) {
             ctx.pull_request(PullRequestIntent::Refresh);
         }
-        if (self.features.open || self.modal.is_some())
+        self.send_queued_escalation(ctx);
+        // The composer uses the same projection even when neither settings modal is open.
+        if (self.composer_shield || self.features.open || self.modal.is_some())
             && self.features.stale
             && !self.features.in_flight
         {
@@ -417,6 +528,7 @@ fn section_name(section: FeatureSection) -> &'static str {
     match section {
         FeatureSection::PullRequests => "PR view",
         FeatureSection::AgentWebTools => "Agent web tools",
+        FeatureSection::SandboxEscalation => "Sandbox escalation",
         FeatureSection::Browser => "Agent browser",
         FeatureSection::ThreadCleanup => "Thread cleanup",
         FeatureSection::IdleCompaction => "Idle compaction",

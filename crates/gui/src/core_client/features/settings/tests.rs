@@ -1652,6 +1652,7 @@ pub(in crate::core_client::features) fn feature_view(
             timeout_seconds: 30,
         },
         agent_web_tools: web_tools,
+        sandbox_escalation: Default::default(),
         browser: BrowserFeature {
             enabled: true,
             executable: None,
@@ -3481,4 +3482,77 @@ mod account {
         screen.run_steps(4);
         assert!(fetches(&mut screen).is_empty());
     }
+}
+
+#[test]
+fn an_unapplied_shield_save_keeps_the_running_mode_and_the_unsaved_config_document() {
+    use workbench_protocol::namespaces::settings::{SandboxEscalationMode, SandboxEscalationPatch};
+    let mut screen = screen(Box::new(SettingsFeature::with_composer_shield()), None);
+    for request in asked(&mut screen) {
+        let reply = match query_of(&request) {
+            Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => snapshot('a', 'a'),
+            Query::Settings(SettingsQuery::GetFeatureSettings {}) => feature_view('a', true),
+            other => panic!("{other:?}"),
+        };
+        answer(&mut screen, request.tag, reply);
+    }
+    let draft = "# unfinished unrelated edit\n";
+    type_into_document(&mut screen, draft);
+    screen
+        .state_mut()
+        .feature
+        .as_settings_mut()
+        .unwrap()
+        .queue_escalation(SandboxEscalationPatch {
+            mode: Some(SandboxEscalationMode::Off),
+            ..Default::default()
+        });
+    let sent = asked(&mut screen);
+    let [action] = sent.as_slice() else {
+        panic!("one shield save is expected");
+    };
+    let SettingsCommand::SaveFeatureSettings(save) = settings_command(action) else {
+        panic!("not a shield save");
+    };
+    let mut done = view(
+        &save.operation_id,
+        SettingsOperationKind::SaveFeatureSettings,
+        OperationState::Ready,
+    );
+    done.revision = Some(revision('b'));
+    let notice = "Saved, but not applied to the running core";
+    done.message = Some(notice.into());
+    screen.state_mut().feature.event(&completed(done));
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Settings(SettingsEvent::SettingsSnapshotChanged {
+            revision: revision('b'),
+            applied_revision: Some(revision('a')),
+        }));
+    for request in asked(&mut screen) {
+        let reply = match query_of(&request) {
+            Query::Settings(SettingsQuery::GetSettingsSnapshot {}) => snapshot('b', 'a'),
+            Query::Settings(SettingsQuery::GetFeatureSettings {}) => {
+                let mut reply = feature_view('b', true);
+                let FeatureReply::Query(Ok(QueryReply::Settings(SettingsReply::FeatureSettings(
+                    view,
+                )))) = &mut reply
+                else {
+                    unreachable!()
+                };
+                view.saved.sandbox_escalation.mode = SandboxEscalationMode::Off;
+                reply
+            }
+            other => panic!("unexpected command or query: {other:?}"),
+        };
+        answer(&mut screen, request.tag, reply);
+    }
+    let feature = screen.state_mut().feature.as_settings_mut().unwrap();
+    let view = feature.escalation_view();
+    assert_eq!(view.running.unwrap().mode, SandboxEscalationMode::Auto);
+    assert_eq!(view.status, notice);
+    let document = feature.draft.as_ref().unwrap();
+    assert!(document.text.contains(draft));
+    assert_eq!(document.based_on, revision('a'));
 }

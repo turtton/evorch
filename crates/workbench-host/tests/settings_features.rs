@@ -38,6 +38,9 @@ fn op(id: &str) -> OperationId {
 struct FakeCore {
     pull_requests: Mutex<Option<config::PullRequestsConfig>>,
     web_tools: AtomicBool,
+    escalation: Mutex<Option<(config::EscalationApproval, bool)>>,
+    escalation_applied: Mutex<Vec<(config::EscalationApproval, bool)>>,
+    refuse_escalation: AtomicBool,
     pr_applied: Mutex<Vec<config::PullRequestsConfig>>,
     /// The PR service does not take settings.
     refuse_pull_requests: AtomicBool,
@@ -51,6 +54,9 @@ impl FakeCore {
         Arc::new(Self {
             pull_requests: Mutex::new(Some(config::PullRequestsConfig::default())),
             web_tools: AtomicBool::new(true),
+            escalation: Mutex::default(),
+            escalation_applied: Mutex::default(),
+            refuse_escalation: AtomicBool::new(false),
             pr_applied: Mutex::default(),
             refuse_pull_requests: AtomicBool::new(false),
             idle: Mutex::default(),
@@ -79,6 +85,26 @@ impl FeatureRuntime for FakeCore {
 
     fn set_web_tools_enabled(&self, enabled: bool) {
         self.web_tools.store(enabled, Ordering::SeqCst);
+    }
+
+    fn sandbox_escalation(&self) -> Option<(config::EscalationApproval, bool)> {
+        *self.escalation.lock().unwrap()
+    }
+
+    fn apply_sandbox_escalation(
+        &self,
+        mode: config::EscalationApproval,
+        fallback: bool,
+    ) -> Result<(), String> {
+        if self.refuse_escalation.load(Ordering::SeqCst) {
+            return Err("not available".into());
+        }
+        self.escalation_applied
+            .lock()
+            .unwrap()
+            .push((mode, fallback));
+        *self.escalation.lock().unwrap() = Some((mode, fallback));
+        Ok(())
     }
 
     fn idle_compaction(&self) -> Option<config::IdleCompactionConfig> {
@@ -246,7 +272,7 @@ fn all_sections() -> FeatureSettingsPatch {
         agent_web_tools: Some(false),
         browser: Some(browser(2)),
         thread_cleanup: Some(cleanup(0)),
-        idle_compaction: None,
+        ..Default::default()
     }
 }
 
@@ -477,10 +503,7 @@ async fn a_reload_that_was_already_waiting_keeps_waiting_after_a_features_save()
     f.save_features(
         "features",
         revision,
-        FeatureSettingsPatch {
-            agent_web_tools: Some(false),
-            ..Default::default()
-        },
+        escalation(Some(SandboxEscalationMode::Off), None),
     )
     .await;
 
@@ -595,6 +618,7 @@ async fn a_file_that_does_not_load_is_a_problem_of_the_view() {
 #[tokio::test]
 async fn the_agent_runtime_follows_the_web_tools_switch_and_says_when_it_has_no_pr_service() {
     let runtime = common::runtime();
+    runtime.set_sandbox_escalation(config::EscalationApproval::User, false);
     let mut f = Fixture::new(START, Arc::new(runtime.clone()));
     let revision = f.view().revision;
     assert!(runtime.web_tools_enabled());
@@ -870,4 +894,230 @@ async fn the_agent_runtime_follows_a_saved_idle_compaction_at_once() {
     let after = f.view();
     assert!(after.restart_pending.is_empty());
     assert_eq!(after.running.idle_compaction.threshold_percent, 25);
+}
+
+fn escalation(mode: Option<SandboxEscalationMode>, fallback: Option<bool>) -> FeatureSettingsPatch {
+    FeatureSettingsPatch {
+        sandbox_escalation: Some(SandboxEscalationPatch {
+            mode,
+            escalate_to_user_on_deny: fallback,
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn escalation_patches_only_the_named_key_and_applies_the_pair_once() {
+    use SandboxEscalationMode::{Auto, Off, User, Yolo};
+    use config::EscalationApproval;
+    const BASE: &str = "version = 3\n\n[sandbox] # policy\ncpu_limit = 2\nweb_tools_enabled = true # web\n  escalation_approval   = 'user' # mode\n  escalate_to_user_on_deny = false # fallback\n\n[tools.run_js]\nenabled = true\n";
+    let core = FakeCore::new();
+    let mut f = Fixture::new(BASE, core.clone());
+    let mut quote = f.view().revision;
+    let mut expected = BASE.to_owned();
+    let mut previous_spelling = "'user'".to_owned();
+    let mut applications = vec![];
+    for (mode, runtime, name) in [
+        (Auto, EscalationApproval::Auto, "auto"),
+        (Off, EscalationApproval::Off, "off"),
+        (Yolo, EscalationApproval::Yolo, "yolo"),
+        (User, EscalationApproval::User, "user"),
+    ] {
+        let done = f
+            .save_features(name, quote, escalation(Some(mode), None))
+            .await;
+        assert_eq!(done.operation.state, OperationState::Ready);
+        assert_eq!(done.message, None);
+        let spelling = format!("\"{name}\"");
+        expected = expected.replace(&previous_spelling, &spelling);
+        assert_eq!(f.file(), expected);
+        previous_spelling = spelling;
+        // Write fallback once in Auto; mode-only patches must keep it even outside Auto.
+        if mode == Auto {
+            applications.push((runtime, false));
+            let done = f
+                .save_features("fallback", f.view().revision, escalation(None, Some(true)))
+                .await;
+            assert_eq!(done.operation.state, OperationState::Ready);
+            expected = expected.replace("false # fallback", "true # fallback");
+            assert_eq!(f.file(), expected);
+        }
+        applications.push((runtime, true));
+        let view = f.view();
+        assert_eq!(
+            view.saved.sandbox_escalation,
+            SandboxEscalationFeature {
+                mode,
+                escalate_to_user_on_deny: true
+            }
+        );
+        assert_eq!(
+            view.running.sandbox_escalation,
+            view.saved.sandbox_escalation
+        );
+        assert!(view.restart_pending.is_empty());
+        assert_eq!(*core.escalation_applied.lock().unwrap(), applications);
+        quote = view.revision;
+    }
+    assert!(core.pr_applied.lock().unwrap().is_empty());
+    assert!(core.web_tools.load(Ordering::SeqCst));
+    assert_eq!(f.reloads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_competing_escalation_save_cannot_overwrite_the_published_choice() {
+    use SandboxEscalationMode::{Off, Yolo};
+    let core = FakeCore::new();
+    let mut f = Fixture::new(START, core.clone());
+    let revision = f.view().revision;
+    for (id, client, mode) in [
+        ("first", common::web(), Off),
+        ("second", common::cli(), Yolo),
+    ] {
+        f.host
+            .handle_command(
+                Command::Settings(SettingsCommand::SaveFeatureSettings(SaveFeatureSettings {
+                    operation_id: op(id),
+                    expected_revision: revision.clone(),
+                    changes: escalation(Some(mode), None),
+                })),
+                client,
+            )
+            .unwrap();
+    }
+    let first = f.settings.wait_operation(&op("first")).await.unwrap();
+    let second = f.settings.wait_operation(&op("second")).await.unwrap();
+    let stale = OperationState::Failed {
+        code: ErrorCode::StaleRevision,
+    };
+    let winner = match (first.operation.state, second.operation.state) {
+        (OperationState::Ready, state) if state == stale => Off,
+        (state, OperationState::Ready) if state == stale => Yolo,
+        other => panic!("expected one success and one stale save: {other:?}"),
+    };
+    let after = f.view();
+    assert_eq!(after.saved.sandbox_escalation.mode, winner);
+    assert_eq!(after.running.sandbox_escalation.mode, winner);
+    assert_eq!(core.escalation_applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_drop_in_override_prevents_escalation_save_and_apply() {
+    let core = FakeCore::new();
+    let mut f = Fixture::new(START, core.clone());
+    let dir = f.dir.path().join("config.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("10-escalation.toml"),
+        "version = 3\n[sandbox]\nescalation_approval = 'off'\n",
+    )
+    .unwrap();
+    let done = f
+        .save_features(
+            "overridden-escalation",
+            f.view().revision,
+            escalation(Some(SandboxEscalationMode::Yolo), None),
+        )
+        .await;
+    assert_eq!(
+        done.operation.state,
+        OperationState::Failed {
+            code: ErrorCode::InvalidRequest
+        }
+    );
+    assert!(
+        done.message
+            .unwrap()
+            .contains("sandbox.escalation_approval")
+    );
+    assert_eq!(f.file(), START);
+    assert!(core.escalation_applied.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn escalation_write_failure_does_not_reach_the_running_core() {
+    use std::os::unix::fs::PermissionsExt;
+    let core = FakeCore::new();
+    let mut f = Fixture::new(START, core.clone());
+    let revision = f.view().revision;
+    std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let done = f
+        .save_features(
+            "failed-write",
+            revision.clone(),
+            escalation(Some(SandboxEscalationMode::Off), None),
+        )
+        .await;
+    std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        done.operation.state,
+        OperationState::Failed {
+            code: ErrorCode::StorageUnavailable
+        }
+    );
+    assert_eq!(f.file(), START);
+    assert_eq!(f.view().revision, revision);
+    assert!(core.escalation_applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn escalation_apply_failure_keeps_the_file_but_reports_the_running_mode() {
+    let core = FakeCore::new();
+    core.refuse_escalation.store(true, Ordering::SeqCst);
+    let mut f = Fixture::new(START, core.clone());
+    let done = f
+        .save_features(
+            "not-applied",
+            f.view().revision,
+            escalation(Some(SandboxEscalationMode::Off), None),
+        )
+        .await;
+    assert_eq!(done.operation.state, OperationState::Ready);
+    assert!(done.message.unwrap().contains("Saved, but not applied"));
+    let after = f.view();
+    assert_eq!(
+        after.saved.sandbox_escalation.mode,
+        SandboxEscalationMode::Off
+    );
+    assert_eq!(
+        after.running.sandbox_escalation.mode,
+        SandboxEscalationMode::User
+    );
+    assert_eq!(after.restart_pending, [FeatureSection::SandboxEscalation]);
+    assert!(core.escalation_applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_shield_quote_refreshes_saved_values_after_a_hand_edit_without_applying() {
+    let core = FakeCore::new();
+    let mut f = Fixture::new(START, core.clone());
+    let quoted = f.view().revision;
+    let external = START.replace("\"user\"", "\"off\"");
+    std::fs::write(f.dir.path().join("config.toml"), &external).unwrap();
+    let done = f
+        .save_features(
+            "hand-edit",
+            quoted.clone(),
+            escalation(Some(SandboxEscalationMode::Yolo), None),
+        )
+        .await;
+    assert_eq!(
+        done.operation.state,
+        OperationState::Failed {
+            code: ErrorCode::StaleRevision
+        }
+    );
+    let reread = f.view();
+    assert_ne!(reread.revision, quoted);
+    assert_eq!(
+        reread.saved.sandbox_escalation.mode,
+        SandboxEscalationMode::Off
+    );
+    assert_eq!(
+        reread.running.sandbox_escalation.mode,
+        SandboxEscalationMode::User
+    );
+    assert_eq!(f.file(), external);
+    assert!(core.escalation_applied.lock().unwrap().is_empty());
 }

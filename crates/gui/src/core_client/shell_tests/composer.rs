@@ -1768,3 +1768,218 @@ fn the_open_model_list_follows_the_window_as_it_is_resized() {
     assert!(short.list_height() < tall.list_height() - 200.0);
     assert!(tall_again.list_height() > short.list_height() + 200.0);
 }
+
+fn answer_escalation(
+    screen: &mut Screen,
+    mut view: workbench_protocol::namespaces::settings::FeatureSettingsView,
+) {
+    use workbench_protocol::namespaces::settings::{SettingsQuery, SettingsReply};
+    let reads: Vec<_> = screen
+        .settle()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Feature(FeatureAction {
+                feature: FeatureId::Settings,
+                tag,
+                request:
+                    FeatureRequest::Query(Query::Settings(SettingsQuery::GetFeatureSettings {})),
+            }) => Some(tag),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), 1, "one read for the new settings cut");
+    // The saved settings can differ after an unsuccessful live apply.
+    view.saved.sandbox_escalation.mode =
+        workbench_protocol::namespaces::settings::SandboxEscalationMode::Yolo;
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Settings,
+        reads[0],
+        FeatureReply::Query(Ok(workbench_protocol::queries::QueryReply::Settings(
+            SettingsReply::FeatureSettings(Box::new(view)),
+        ))),
+    );
+    assert!(
+        !screen.settle().iter().any(|action| matches!(
+            action,
+            Action::Feature(FeatureAction {
+                request: FeatureRequest::Query(Query::Settings(
+                    SettingsQuery::GetFeatureSettings {}
+                )),
+                ..
+            })
+        )),
+        "no per-frame settings read"
+    );
+}
+
+fn take_escalation_save(
+    screen: &mut Screen,
+) -> Vec<workbench_protocol::namespaces::settings::SaveFeatureSettings> {
+    use workbench_protocol::namespaces::settings::SettingsCommand;
+    // The click is rendered first, then the settings owner sends in its next pass.
+    screen.harness.run_steps(2);
+    screen
+        .settle()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Feature(FeatureAction {
+                request:
+                    FeatureRequest::Command(Command::Settings(SettingsCommand::SaveFeatureSettings(
+                        save,
+                    ))),
+                ..
+            }) => Some(save),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_global_shield_is_explicit_and_follows_the_running_value_in_new_and_existing_threads() {
+    use workbench_protocol::events::UiEvent;
+    use workbench_protocol::namespaces::settings::{
+        SandboxEscalationMode::{Auto, User, Yolo},
+        SandboxEscalationPatch, SettingsEvent, SettingsOperationKind, SettingsOperationView,
+    };
+    use workbench_protocol::operation::{OperationState, OperationView};
+    use workbench_protocol::wire::Revision;
+    let size = egui::vec2(620.0, 700.0);
+    let mut screen = screen(size);
+    let initial = super::features::view('a', super::features::values(false), &[]);
+    answer_escalation(&mut screen, initial.clone());
+    let draft = "keep this draft through the shield save";
+    screen.type_message(draft);
+    let shield = screen.harness.get_by_label("Escalation: Auto");
+    assert!(shield.rect().max.x <= size.x);
+    shield.click();
+    assert!(
+        take_escalation_save(&mut screen).is_empty(),
+        "opening does not change the mode"
+    );
+    screen.harness.get_by_label(
+        "Warning: Yolo skips execution review globally. Independent safety checks still apply.",
+    );
+    screen
+        .harness
+        .get_by_label("Yolo — No review or confirmation")
+        .click();
+    let saves = take_escalation_save(&mut screen);
+    let [save] = saves.as_slice() else {
+        panic!("expected a single patch: {saves:?}");
+    };
+    assert_eq!(save.expected_revision, initial.revision);
+    assert_eq!(
+        save.changes.sandbox_escalation,
+        Some(SandboxEscalationPatch {
+            mode: Some(Yolo),
+            escalate_to_user_on_deny: None
+        })
+    );
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: saving…")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let completion = |id, state, message| {
+        UiEvent::Settings(SettingsEvent::SettingsOperationCompleted {
+            operation: SettingsOperationView {
+                operation: OperationView {
+                    operation_id: id,
+                    state,
+                    revision: Revision(1),
+                    result: None,
+                },
+                kind: SettingsOperationKind::SaveFeatureSettings,
+                revision: None,
+                message,
+            },
+        })
+    };
+    screen.shared.lock().unwrap().features.event(&completion(
+        workbench_protocol::ids::OperationId::new("some-other-operation").unwrap(),
+        OperationState::Failed {
+            code: workbench_protocol::errors::ErrorCode::InvalidRequest,
+        },
+        None,
+    ));
+    screen.harness.run_steps(1);
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: saving…")
+            .accesskit_node()
+            .is_disabled()
+    );
+    screen.shared.lock().unwrap().features.event(&completion(
+        save.operation_id.clone(),
+        OperationState::Failed {
+            code: workbench_protocol::errors::ErrorCode::StaleRevision,
+        },
+        None,
+    ));
+    let mut latest = super::features::view('b', super::features::values(false), &[]);
+    latest.running.sandbox_escalation.mode = User;
+    latest.running.sandbox_escalation.escalate_to_user_on_deny = true;
+    answer_escalation(&mut screen, latest);
+    assert_eq!(screen.draft("thr-1"), draft);
+    assert!(
+        take_escalation_save(&mut screen).is_empty(),
+        "do not resend a stale choice"
+    );
+    screen.harness.get_by_label("Escalation: Ask me").click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Escalation settings changed elsewhere. Select again after they refresh.");
+    let fallback = screen
+        .harness
+        .get_by_label("Ask me when automatic review denies a call");
+    assert!(fallback.accesskit_node().is_disabled());
+    screen.harness.key_press(Key::Escape);
+    screen.harness.run_steps(1);
+
+    screen.shared.lock().unwrap().disconnect();
+    screen.harness.run_steps(2);
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: disconnected")
+            .accesskit_node()
+            .is_disabled()
+    );
+    super::history_refresh::replace_with_snapshot(&screen, |_| {});
+    screen.harness.run_steps(1);
+    assert!(
+        screen
+            .harness
+            .get_by_label("Escalation: unavailable")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let mut reconnected = super::features::view('c', super::features::values(false), &[]);
+    reconnected.running.sandbox_escalation.mode = Auto;
+    answer_escalation(&mut screen, reconnected.clone());
+    screen.harness.get_by_label("New thread in evorch").click();
+    screen.settle();
+    screen.harness.get_by_label("Escalation: Auto").click();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_label("Ask me when automatic review denies a call")
+        .click();
+    let saves = take_escalation_save(&mut screen);
+    let [save] = saves.as_slice() else {
+        panic!("expected a fallback-only patch: {saves:?}");
+    };
+    assert_eq!(save.expected_revision, reconnected.revision);
+    assert_eq!(
+        save.changes.sandbox_escalation,
+        Some(SandboxEscalationPatch {
+            mode: None,
+            escalate_to_user_on_deny: Some(true)
+        })
+    );
+    assert_eq!(screen.draft("thr-1"), draft);
+}

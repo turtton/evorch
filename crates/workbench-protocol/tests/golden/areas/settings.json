@@ -90,6 +90,9 @@
       "payload": {
         "changes": {
           "agent_web_tools": false,
+          "sandbox_escalation": {
+            "mode": "user"
+          },
           "browser": {
             "coordinate_actions": false,
             "enabled": true,
@@ -401,6 +404,10 @@
         "revision": "2222222222222222222222222222222222222222222222222222222222222222",
         "running": {
           "agent_web_tools": true,
+          "sandbox_escalation": {
+            "mode": "auto",
+            "escalate_to_user_on_deny": false
+          },
           "browser": {
             "coordinate_actions": false,
             "enabled": true,
@@ -451,6 +458,10 @@
         },
         "saved": {
           "agent_web_tools": true,
+          "sandbox_escalation": {
+            "mode": "auto",
+            "escalate_to_user_on_deny": false
+          },
           "browser": {
             "coordinate_actions": false,
             "enabled": false,

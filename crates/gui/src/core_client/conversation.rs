@@ -232,6 +232,7 @@ pub struct ConversationIo<'a> {
     pub cache: &'a Cache,
     pub held_transcript: Option<&'a Cache>,
     pub connected: bool,
+    pub(super) escalation: super::features::settings::EscalationView,
     pub drafts: &'a mut BTreeMap<String, Draft>,
     pub attachment_drafts: &'a BTreeMap<String, Vec<ClientAttachmentDraft>>,
     /// The conversations opened and not yet sent, by project: the selected thread is
@@ -1971,6 +1972,7 @@ mod tests {
                         cache: &cache,
                         held_transcript: None,
                         connected: true,
+                        escalation: Default::default(),
                         drafts: &mut drafts,
                         attachment_drafts: &attachments,
                         new_conversations: &new_conversations,
