@@ -733,6 +733,9 @@ impl IndexJob {
                 None
             }
         };
+        if owner.lease.is_none() {
+            self.rt.wal_wait = None;
+        }
         if owner.lease.is_some() {
             self.maybe_work = true;
             match work::resume_pending_wal_request(conn, &mut self.rt) {
@@ -881,6 +884,7 @@ fn run_step(job: &mut IndexJob, conn: &Connection, config: &StorageConfig, idle:
                 owner.lease = None;
                 owner.next_heartbeat = now + HEARTBEAT;
             }
+            job.rt.wal_wait = None;
         }
         Ok(work::Action::Paused(_) | work::Action::Progress) => {}
         Err(error) => {

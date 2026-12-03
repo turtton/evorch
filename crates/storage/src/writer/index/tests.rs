@@ -2480,6 +2480,65 @@ fn wal_wait_owner_handoff_inherits_since_without_extending_the_deadline() {
 }
 
 #[test]
+fn background_owner_reloads_wal_wait_since_after_reacquiring_lease() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    use std::time::Instant;
+
+    let mut fx = Fixture::new(512 * MIB);
+    fx.save(&verified("run-a", "lease reacquire source", 1));
+    let lease = fx.lease(&gui(), S);
+    let pin = StatementPin::new(&fx.config.db_path);
+    pressure_for_wait(&mut fx, &lease);
+    let old_since = 2 * S;
+    waiting(fx.drive(&lease, old_since));
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(old_since));
+
+    let mut job = super::IndexJob::inert();
+    std::mem::swap(&mut job.rt, &mut fx.rt);
+    let (sender, _receiver) = mpsc::sync_channel(1);
+    let clock = Arc::new(AtomicI64::new(4 * S));
+    job.clock = Some(clock.clone());
+    job.owner = Some(super::OwnerState {
+        owner: gui(),
+        lease: Some(lease.clone()),
+        next_heartbeat: Instant::now(),
+        next_heartbeat_ns: 0,
+        sender,
+    });
+
+    fx.control(3 * S).release_lease(&lease).unwrap();
+    let mut peer = fx.peer();
+    let successor = peer.lease(&cli(), 3 * S);
+    assert!(successor.epoch > lease.epoch);
+    super::wait::clear_since(peer.conn()).unwrap();
+    let new_since = 6 * S;
+    assert_eq!(
+        super::wait::set_since(peer.conn(), new_since).unwrap(),
+        new_since
+    );
+
+    super::run_due(&mut job, fx.conn(), &fx.config, true);
+    assert!(job.owner.as_ref().unwrap().lease.is_none());
+    assert!(job.rt.wal_wait.is_none());
+    assert_eq!(super::wait::get_since(fx.conn()).unwrap(), Some(new_since));
+
+    peer.control(7 * S).release_lease(&successor).unwrap();
+    clock.store(8 * S, Ordering::SeqCst);
+    let owner = job.owner.as_mut().unwrap();
+    owner.next_heartbeat = Instant::now();
+    owner.next_heartbeat_ns = 0;
+    super::run_due(&mut job, fx.conn(), &fx.config, true);
+
+    let reacquired = job.owner.as_ref().unwrap().lease.as_ref().unwrap();
+    assert!(reacquired.epoch > successor.epoch);
+    assert_eq!(job.rt.wal_wait.unwrap().since_ns, new_since);
+    drop(pin);
+}
+
+#[test]
 fn a_stale_owner_cannot_clear_the_wal_wait_a_successor_recorded() {
     let mut fx = Fixture::new(512 * MIB);
     let lease = fx.lease(&gui(), S);
