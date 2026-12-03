@@ -299,6 +299,17 @@ mod tests {
             ],
         );
         let sent = asked(&mut screen);
+        let settings_tag = sent
+            .iter()
+            .find(|action| {
+                matches!(
+                    action.request,
+                    FeatureRequest::Query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+                )
+            })
+            .unwrap()
+            .tag;
+        answer(&mut screen, settings_tag, snapshot('a', 'a'));
         let tag = sent.iter().find(|a| matches!(&a.request, FeatureRequest::Query(Query::Diagnostics(DiagnosticsQuery::ListSetupFailures(asked))) if asked == &scope)).unwrap().tag;
         let list_ref = OperationId::new("host-list").unwrap();
         let failure_ref = OperationId::new("host-row").unwrap();
@@ -344,19 +355,131 @@ mod tests {
         screen
             .get_by_label("Ask setup assistant with this summary…")
             .click();
-        let sent = asked(&mut screen);
+        use crate::core_client::features::settings::tests::{
+            feature_view, provider, revision, snapshot,
+        };
+        use workbench_protocol::{
+            commands::{Command, CommandReply, CommandResult},
+            conversation::{ConversationCommand, ConversationQuery, ConversationReply},
+            namespaces::{
+                auth::{
+                    AuthCommand, AuthOperationKind, AuthOperationView, AuthQuery, AuthReply,
+                    AuthResult, AuthStatus, CredentialFingerprint, CredentialSlot, CredentialState,
+                },
+                settings::SettingsQuery,
+            },
+            operation::{OperationState, OperationView},
+            wire::Revision,
+        };
+        let model = provider("local");
+        let status = FeatureReply::Query(Ok(QueryReply::Auth(AuthReply::Status(AuthStatus {
+            revision: Revision(1),
+            slots: vec![CredentialSlot {
+                profile: model.name,
+                kind: model.kind,
+                storage: model.credential,
+                state: CredentialState::Present {
+                    expires_at_unix: None,
+                },
+                login: None,
+                fingerprint: Some(CredentialFingerprint(7)),
+            }],
+        }))));
+        let answer_reads = |screen: &mut egui_kittest::Harness<
+            '_,
+            crate::core_client::features::execution::tests::Screen,
+        >| {
+            for action in asked(screen) {
+                let reply = match action.request {
+                    FeatureRequest::Query(Query::Settings(
+                        SettingsQuery::GetSettingsSnapshot {},
+                    )) => snapshot('a', 'a'),
+                    FeatureRequest::Query(Query::Settings(
+                        SettingsQuery::GetFeatureSettings {},
+                    )) => feature_view('a', true),
+                    FeatureRequest::Query(Query::Conversation(
+                        ConversationQuery::GetSetupAvailability {},
+                    )) => FeatureReply::Query(Ok(QueryReply::Conversation(
+                        ConversationReply::SetupAvailability {
+                            started_without_providers: false,
+                        },
+                    ))),
+                    FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
+                        status.clone()
+                    }
+                    other => {
+                        panic!("unexpected request while showing the local summary: {other:?}")
+                    }
+                };
+                answer(screen, action.tag, reply);
+            }
+        };
+        answer_reads(&mut screen);
         assert!(
-            sent.iter()
-                .all(|a| matches!(&a.request, FeatureRequest::Query(_)))
+            screen
+                .get_by_label("Start setup with this summary")
+                .accesskit_node()
+                .is_disabled()
         );
-        // Feed the rejection through the same reply handler a StartSetup uses.
-        let settings = screen.state_mut().feature.as_settings_mut().unwrap();
-        let tag = settings.tag(Pending::SetupStart);
+        // A credential check is separately explicit; opening or copying the
+        // summary and opening the picker did not trigger one.
+        screen.get_by_label("Refresh credentials").click_accesskit();
+        let mut refresh = None;
+        for action in asked(&mut screen) {
+            match action.request {
+                FeatureRequest::Command(Command::Auth(AuthCommand::RefreshCredentials(cmd))) => {
+                    assert!(refresh.replace((action.tag, cmd.operation_id)).is_none());
+                }
+                FeatureRequest::Query(Query::Auth(AuthQuery::GetCredentialStatus {})) => {
+                    answer(&mut screen, action.tag, status.clone());
+                }
+                other => panic!("unexpected request from the credential check: {other:?}"),
+            }
+        }
+        let (tag, refresh_id) = refresh.expect("explicit credential check");
         answer(
             &mut screen,
             tag,
-            FeatureReply::Command(Err(FeatureError::new("Provider unavailable"))),
+            FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Auth(
+                AuthResult::Operation(AuthOperationView {
+                    operation: OperationView {
+                        operation_id: refresh_id,
+                        state: OperationState::Ready,
+                        revision: Revision(1),
+                        result: None,
+                    },
+                    kind: AuthOperationKind::RefreshStatus,
+                    profile: None,
+                    message: None,
+                }),
+            )))),
         );
+        answer_reads(&mut screen);
+        for reason in ["Provider rejected the request", "Provider timed out"] {
+            screen
+                .get_by_label("Start setup with this summary")
+                .click_accesskit();
+            let sent = asked(&mut screen);
+            assert_eq!(sent.len(), 1);
+            let FeatureRequest::Command(Command::Conversation(ConversationCommand::StartSetup(
+                cmd,
+            ))) = &sent[0].request
+            else {
+                panic!(
+                    "expected explicit setup consultation, got {:?}",
+                    sent[0].request
+                );
+            };
+            assert_eq!(cmd.summary_ref.as_ref(), Some(&view.summary_ref));
+            assert_eq!(cmd.expected_revision, revision('a'));
+            answer(
+                &mut screen,
+                sent[0].tag,
+                FeatureReply::Command(Err(FeatureError::new(reason))),
+            );
+            copy(&mut screen, &view);
+            assert!(asked(&mut screen).is_empty());
+        }
         // The local overlay reappears when leaving the model picker, with the same bytes.
         screen
             .state_mut()

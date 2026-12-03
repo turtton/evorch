@@ -104,7 +104,7 @@ pub(super) fn provider(name: &str) -> ProviderView {
     }
 }
 
-fn snapshot(saved: char, applied: char) -> FeatureReply {
+pub(super) fn snapshot(saved: char, applied: char) -> FeatureReply {
     snapshot_of(saved, Some(applied), None)
 }
 

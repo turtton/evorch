@@ -281,7 +281,7 @@ repository = "fixture/never-send"
         std::fs::read(config_dir.join("sidebar.json")).unwrap(),
         sidebar_before
     );
-    assert!(workspace.read_dir().unwrap().next().is_none());
+    assert!(!workspace.try_exists().unwrap());
     let revision = core
         .host
         .lock()
