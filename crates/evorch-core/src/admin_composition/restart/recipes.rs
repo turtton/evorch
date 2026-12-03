@@ -276,6 +276,14 @@ impl HostRecipeSource {
             if member.internal {
                 return Err(unsupported(member.run, "internal run"));
             }
+            if member.setup
+                && (member.parent.is_some()
+                    || member.role != "Worker"
+                    || member.lane
+                    || !member.conversation)
+            {
+                return Err(unsupported(member.run, "setup root identity changed"));
+            }
             let thread = member
                 .thread
                 .as_ref()
@@ -571,6 +579,7 @@ fn read_recipes(
         if descriptor.parent_run_id != member.parent
             || descriptor.thread_id.as_deref() != Some(thread)
             || descriptor.role != member.role
+            || descriptor.setup_binding.is_some() != member.setup
             || record.role != member.role
             || record.parent_run_id != member.parent.map(|run| run.to_string())
         {

@@ -331,6 +331,7 @@ impl ReplyGate {
 }
 pub(super) enum Scenario {
     SameCatalog,
+    BeforeSetupCatalog,
     ChangedCatalog,
     DisconnectedMcp,
     ArchivedCatalog,
@@ -360,6 +361,7 @@ pub(super) async fn check(scenario: Scenario) {
             | Scenario::RetiredIdleCatalog
     );
     let disconnected_mcp = matches!(scenario, Scenario::DisconnectedMcp);
+    let before_setup_catalog = matches!(scenario, Scenario::BeforeSetupCatalog);
     let archived = matches!(
         scenario,
         Scenario::ArchivedCatalog | Scenario::ArchivedChild | Scenario::RetiredIdleCatalog
@@ -461,7 +463,13 @@ pub(super) async fn check(scenario: Scenario) {
             .env("EVORCH_EXEC_CACHE_PRODUCT", &product)
             .env(
                 "EVORCH_EXEC_CACHE_OLD_CATALOG",
-                if changed_catalog { "1" } else { "0" },
+                if changed_catalog {
+                    "1"
+                } else if before_setup_catalog {
+                    "before-setup"
+                } else {
+                    "0"
+                },
             )
             .env("EVORCH_EXEC_CACHE_KEY", "offline-exec-cache-key")
             .env(
@@ -876,7 +884,7 @@ pub(super) async fn check(scenario: Scenario) {
             );
             assert_eq!(
                 evidence.old_catalog_fingerprint != evidence.new_catalog_fingerprint,
-                changed_catalog
+                changed_catalog || before_setup_catalog
             );
         }
     }

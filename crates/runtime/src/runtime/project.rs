@@ -116,6 +116,36 @@ impl Shared {
         )
     }
 
+    pub(crate) fn validate_setup_project(
+        &self,
+        parent: Option<RunId>,
+        role: Role,
+        config: &RunConfig,
+    ) -> Result<(), RuntimeError> {
+        let reserved = self.setup.get().map(|(root, _)| root);
+        let in_reserved =
+            config
+                .project_root
+                .as_ref()
+                .zip(reserved)
+                .is_some_and(|(requested, reserved)| {
+                    requested == reserved || canonical_root(requested) == *reserved
+                });
+        let setup = config.purpose.setup_binding().is_some();
+        if setup == in_reserved
+            && (!setup
+                || (config.project_root.as_ref() == reserved
+                    && reserved
+                        .is_some_and(|root| root.canonicalize().is_ok_and(|path| path == *root))
+                    && crate::setup::valid_config(config, role, parent)))
+        {
+            return Ok(());
+        }
+        Err(RuntimeError::Model {
+            reason: crate::setup::START_AGAIN.into(),
+        })
+    }
+
     /// Children inherit their parent's project; roots fall back to the active one.
     pub(crate) fn bind_project(&self, parent: Option<RunId>, config: &mut RunConfig) {
         if let Some(parent) = parent
@@ -150,6 +180,11 @@ impl AgentRuntime {
     /// `.agents/evorch/skills`) may reach its runs. Applies to runs started afterwards.
     pub fn set_project_trust(&self, root: PathBuf, trust: ProjectTrust) {
         let root = canonical_root(&root);
+        let trust = if self.setup_workspace() == Some(root.as_path()) {
+            ProjectTrust::Unapproved
+        } else {
+            trust
+        };
         self.shared
             .project_trust
             .lock()
@@ -168,6 +203,12 @@ impl AgentRuntime {
     /// background shell job keeps the mounts it started with. Missing paths are
     /// skipped so they never block a run.
     pub fn set_project_allowed_directories(&self, root: PathBuf, directories: Vec<PathBuf>) {
+        if self
+            .setup_workspace()
+            .is_some_and(|reserved| canonical_root(&root) == reserved)
+        {
+            return;
+        }
         let mut paths = Vec::with_capacity(directories.len());
         for directory in directories {
             match directory.canonicalize() {

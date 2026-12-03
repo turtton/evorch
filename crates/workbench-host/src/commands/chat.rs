@@ -148,6 +148,55 @@ impl CommandService {
             initial.skill_mentions.clone_from(&submission.skills);
         }
         let thread_id = submission.thread_id;
+        let setup = submission
+            .project_root
+            .as_deref()
+            .is_some_and(|requested| self.runtime.setup_workspace() == Some(requested));
+        if setup {
+            let renewed = (|| {
+                let sidebar = self
+                    .sidebar_path
+                    .as_deref()
+                    .ok_or_else(crate::setup::unavailable)?;
+                let bound = crate::setup::binding(sidebar, &thread_id)?
+                    .ok_or_else(crate::setup::unavailable)?;
+                let config = crate::setup::config_dir_load(
+                    sidebar.parent().ok_or_else(crate::setup::unavailable)?,
+                )?;
+                let mut authority =
+                    crate::setup::run_config(&self.runtime, sidebar, &config, &bound)?;
+                if submission.composer_role != ComposerRole::Worker
+                    || self.automatic_resume
+                    || submission.fork_seed.is_some()
+                    || !submission.skills.is_empty()
+                    || submission
+                        .model_preference
+                        .selection()
+                        .flatten()
+                        .is_some_and(|p| Some(p) != authority.model_preference)
+                {
+                    return Err(crate::setup::denied());
+                }
+                if bound.submission_id == submission.submission_id {
+                    authority.setup_summary = Some(crate::setup::summary(&config, &bound));
+                }
+                authority.initial_prompt_id = initial.initial_prompt_id.clone();
+                Ok(authority)
+            })();
+            match renewed {
+                Ok(authority) => initial = authority,
+                Err(error) => {
+                    if error.code == workbench_protocol::errors::ErrorCode::Conflict {
+                        let _ = self.stop_chat(thread_id.clone());
+                    }
+                    return vec![HostEvent::chat_rejected(
+                        &thread_id,
+                        RejectKind::Fenced,
+                        error.message,
+                    )];
+                }
+            }
+        }
         let requested_project = initial
             .project_root
             .as_deref()
@@ -186,7 +235,9 @@ impl CommandService {
                 .thread_roots
                 .insert(thread_id.clone(), root.clone());
         }
-        initial.memory = self.capture_memory(initial.project_root.as_deref());
+        if !setup {
+            initial.memory = self.capture_memory(initial.project_root.as_deref());
+        }
         // A lane thread has one conversation root, the lane ledger's, which report and close
         // are authorized against. Resolve it ahead of every binding and saved-chat lookup, and
         // never answer a failure here by starting another root.
@@ -313,7 +364,11 @@ impl CommandService {
                 .copied()
                 .unwrap_or(run_id);
             let authority = RunConfig {
-                model_preference: submission.model_preference.selection().flatten(),
+                model_preference: if setup {
+                    initial.model_preference.clone()
+                } else {
+                    submission.model_preference.selection().flatten()
+                },
                 ..initial.clone()
             };
             let _guard = self.handle.enter();
@@ -348,6 +403,7 @@ impl CommandService {
                 }
                 Err(error)
                     if !resume_only
+                        && !setup
                         && !lane_thread
                         && self.can_restart_stopped(&thread_id, &error) =>
                 {
@@ -378,8 +434,12 @@ impl CommandService {
             let worker = saved_role.as_deref() == Some(Role::Worker.name());
             let authority = RunConfig {
                 conversation,
-                category: worker.then(|| CategoryId::Conversation.to_string()),
-                model_preference: submission.model_preference.selection().flatten(),
+                category: (worker && !setup).then(|| CategoryId::Conversation.to_string()),
+                model_preference: if setup {
+                    initial.model_preference.clone()
+                } else {
+                    submission.model_preference.selection().flatten()
+                },
                 ..initial.clone()
             };
             let _guard = self.handle.enter();
@@ -413,6 +473,7 @@ impl CommandService {
                 }
                 Err(error)
                     if !resume_only
+                        && !setup
                         && !lane_thread
                         && self.can_restart_stopped(&thread_id, &error) =>
                 {
@@ -435,6 +496,13 @@ impl CommandService {
                 thread_id,
                 text: "No conversation to continue; send a message first".into(),
             }];
+        }
+        if setup && initial.setup_summary.is_none() {
+            return vec![HostEvent::chat_rejected(
+                &thread_id,
+                RejectKind::Fenced,
+                crate::setup::unavailable().message,
+            )];
         }
         // Existing live and recoverable roots returned above. A stopped root
         // that never saved context may fall through here even with a binding.
@@ -461,10 +529,14 @@ impl CommandService {
             submission.text,
             RunConfig {
                 conversation: true,
-                category: worker.then(|| CategoryId::Conversation.to_string()),
+                category: (worker && !setup).then(|| CategoryId::Conversation.to_string()),
                 interactive: true,
                 keep_alive: true,
-                model_preference: submission.model_preference.selection().flatten(),
+                model_preference: if setup {
+                    initial.model_preference.clone()
+                } else {
+                    submission.model_preference.selection().flatten()
+                },
                 ..initial
             },
             seed,

@@ -25,6 +25,8 @@ description: evorchの組み込みskillを追加・更新するときに参照�
 
 ## 2. 配布範囲を決める
 
+`evorch-setup` は製品のユーザー全員に配布するサポート用 builtin。公式セットアップの開始時だけ同梱本文を固定で使う。製品の操作案内は含めるが、開発・Git・委譲規則は含めない。汎用 builtin と同様、skill 自体は実行権限を付与しない。
+
 - **汎用builtin**: evorchを使う他のプロジェクトでも役立つ内容。`crates/runtime/skills/builtin/<name>/` に配置し、バイナリに同梱する。
 - **evorch開発専用skill**: このガイドのような実装手順・repo固有情報。`.agents/evorch/skills/<name>/` に配置する。全ユーザー向けbuiltinには登録しない。
 - builtin本文にevorch固有のロール名、ツール呼び出し構文、リポジトリ方針を入れない。必要な利用方法は `crates/runtime/skills/builtin/README.md` 等の開発文書へ分離する。

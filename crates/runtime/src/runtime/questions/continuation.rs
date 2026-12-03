@@ -232,7 +232,7 @@ impl AgentRuntime {
             budget,
             ..RunConfig::default()
         };
-        self.validate_history_restore(&record, &descriptor)
+        self.validate_history_restore(&record, &descriptor, &config)
             .map_err(|error| error.to_string())?;
         if terminal.is_none() {
             restored.saved_children = self

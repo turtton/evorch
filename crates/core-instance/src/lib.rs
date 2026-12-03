@@ -122,23 +122,7 @@ impl ConfigIdentity {
         &self.identity
     }
     pub fn socket(&self, parent: &Path) -> io::Result<PathBuf> {
-        if !parent.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "IPC parent must be absolute",
-            ));
-        }
-        let parent = fs::canonicalize(parent)?;
-        let dir = parent.join(format!(
-            "evorch-core-{}",
-            rustix::process::geteuid().as_raw()
-        ));
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e),
-        }
-        check(&dir, true)?;
+        let dir = private_runtime_directory(parent)?;
         let socket = dir.join(format!("{}.sock", &self.identity[..32]));
         if socket.as_os_str().as_bytes().len() >= 104 {
             return Err(io::Error::new(
@@ -153,25 +137,21 @@ impl ConfigIdentity {
         runtime: Option<&Path>,
         fallback: &Path,
     ) -> io::Result<PathBuf> {
-        let parent = match runtime {
-            Some(p) => {
-                if !p.is_absolute() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "XDG_RUNTIME_DIR must be absolute",
-                    ));
-                }
-                check(p, true)?;
-                fs::canonicalize(p)?
-            }
-            None => fallback.to_path_buf(),
-        };
-        self.socket(&parent)
+        self.socket(&runtime_parent(runtime, fallback)?)
     }
     pub fn default_socket(&self) -> io::Result<PathBuf> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         self.socket_with_runtime_dir(runtime.as_deref(), Path::new("/tmp"))
     }
+    /// Reserved workspace identity. Only the empty leaf can be mounted.
+    pub fn support_workspace_path(&self) -> io::Result<PathBuf> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let parent = runtime_parent(runtime.as_deref(), Path::new("/tmp"))?;
+        Ok(private_runtime_directory(&parent)?
+            .join(&self.identity)
+            .join("support-workspace"))
+    }
+
     fn launch_path(&self) -> PathBuf {
         self.config.join(".evorch-core.launch")
     }
@@ -686,5 +666,96 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.path().join(".evorch-core.lock")).unwrap();
         assert!(MaintenanceGuard::inspect(dir.path()).is_err());
         assert!(MaintenanceGuard::acquire(dir.path()).is_err());
+    }
+}
+
+/// Prepare only the config-scoped workspace leaf, never adopt an existing tree.
+/// This also recreates a removed leaf without changing its identity.
+pub fn prepare_support_workspace(path: &Path) -> io::Result<()> {
+    let directory = path.parent().ok_or_else(unsafe_path)?;
+    let private = directory.parent().ok_or_else(unsafe_path)?;
+    check(private, true)?;
+    for root in [directory, path] {
+        match fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+        check(root, true)?;
+        if fs::canonicalize(root)? != root {
+            return Err(unsafe_path());
+        }
+    }
+    if fs::read_dir(path)?.next().is_some() {
+        return Err(unsafe_path());
+    }
+    Ok(())
+}
+
+fn runtime_parent(runtime: Option<&Path>, fallback: &Path) -> io::Result<PathBuf> {
+    match runtime {
+        Some(path) => {
+            if !path.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "XDG_RUNTIME_DIR must be absolute",
+                ));
+            }
+            check(path, true)?;
+            fs::canonicalize(path)
+        }
+        None => Ok(fallback.to_path_buf()),
+    }
+}
+
+fn private_runtime_directory(parent: &Path) -> io::Result<PathBuf> {
+    if !parent.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPC parent must be absolute",
+        ));
+    }
+    let dir = fs::canonicalize(parent)?.join(format!(
+        "evorch-core-{}",
+        rustix::process::geteuid().as_raw()
+    ));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    check(&dir, true)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod support_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn private_support_leaf_is_reusable_but_ignores_no_content_or_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = ConfigIdentity::new(&dir.path().join("config")).unwrap();
+        let private = private_runtime_directory(dir.path()).unwrap();
+        let root = private.join(identity.identity()).join("support-workspace");
+        prepare_support_workspace(&root).unwrap();
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(std::fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        let unexpected = root.join("keep-me");
+        fs::write(&unexpected, "contents").unwrap();
+        assert!(prepare_support_workspace(&root).is_err());
+        assert_eq!(fs::read_to_string(&unexpected).unwrap(), "contents");
+        fs::remove_file(&unexpected).unwrap();
+        fs::remove_dir(&root).unwrap();
+        let unrelated = dir.path().join("unrelated");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&unrelated)
+            .unwrap();
+        std::os::unix::fs::symlink(&unrelated, &root).unwrap();
+        assert!(prepare_support_workspace(&root).is_err());
+        fs::remove_file(&root).unwrap();
+        prepare_support_workspace(&root).unwrap();
+        assert!(root.read_dir().unwrap().next().is_none());
     }
 }

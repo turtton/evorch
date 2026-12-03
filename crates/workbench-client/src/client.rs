@@ -70,6 +70,7 @@ impl ClientConfig {
                 Capability::Questions,
                 Capability::CommittedBodies,
                 Capability::SafeRestart,
+                Capability::SetupAssistant,
             ],
             desired_core: None,
             local_surface: None,

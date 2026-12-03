@@ -178,7 +178,7 @@ fn phase_in_snapshot(subscription: &Subscription, run: &str, phase: RunPhase) ->
 
 pub use workbench_client::Subscription;
 
-fn ready_line(line: &str) -> Option<Value> {
+pub fn ready_line(line: &str) -> Option<Value> {
     serde_json::from_str::<Value>(line)
         .ok()
         .filter(|v| v["status"] == "ready")

@@ -83,6 +83,31 @@ impl CurrentAuthorityProvider<'_> {
             if roots.contains_key(&binding.root) {
                 continue;
             }
+            let sidebar = self.config_dir.join("sidebar.json");
+            let setup = crate::setup::binding(&sidebar, thread)
+                .map_err(|_| CurrentAuthorityProblem::CurrentBindingRequired)?;
+            if let Some(bound) = setup {
+                if record.run_id != record.root || root_record.role != runtime::Role::Worker.name()
+                {
+                    return Err(CurrentAuthorityProblem::CurrentBindingRequired);
+                }
+                let config = crate::setup::config_dir_load(self.config_dir)
+                    .map_err(|_| CurrentAuthorityProblem::CurrentSettingsRequired)?;
+                let authority = crate::setup::run_config(self.runtime, &sidebar, &config, &bound)
+                    .map_err(|_| CurrentAuthorityProblem::CurrentBindingRequired)?;
+                if authority.project_root != binding.project_root
+                    || root_record
+                        .recipe
+                        .descriptor
+                        .as_ref()
+                        .and_then(|d| d.setup_binding)
+                        != authority.purpose.setup_binding()
+                {
+                    return Err(CurrentAuthorityProblem::CurrentBindingRequired);
+                }
+                roots.insert(binding.root, authority);
+                continue;
+            }
             let project = crate::lane::current_thread_project(
                 self.runtime,
                 Some(&self.config_dir.join("sidebar.json")),
@@ -137,6 +162,12 @@ impl CurrentAuthorityProvider<'_> {
                     .descriptor
                     .as_ref()
                     .ok_or(CurrentAuthorityProblem::CurrentBindingRequired)?;
+                if current.purpose.setup_binding().is_some() {
+                    if current.model_preference != descriptor.model_preference {
+                        return Err(CurrentAuthorityProblem::CurrentSettingsRequired);
+                    }
+                    return Ok((record.run_id, current));
+                }
                 current
                     .model_preference
                     .clone_from(&descriptor.model_preference);

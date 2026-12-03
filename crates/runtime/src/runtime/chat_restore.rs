@@ -445,6 +445,24 @@ impl AgentRuntime {
                 "archived wait has no matching delivery authority".into(),
             )));
         }
+        if let Some(entry) = lock_runs(&self.shared.runs).get(&run_id)
+            && retained.is_none()
+            && live
+            && (authority.purpose.setup_binding().is_some()
+                || entry.config.purpose.setup_binding().is_some())
+            && (entry.config.purpose != authority.purpose
+                || authority.project_root != entry.config.project_root
+                || authority.model_preference != entry.config.model_preference
+                || !mentions.is_empty()
+                || authority.initial_thread_goal.is_some()
+                || update
+                    .selection()
+                    .is_some_and(|p| p != entry.config.model_preference))
+        {
+            return Err(fail(RunRestoreFailure::UnsupportedConfig(
+                crate::setup::START_AGAIN.into(),
+            )));
+        }
         if retained.is_none()
             && matches!(
                 previous,
@@ -497,9 +515,9 @@ impl AgentRuntime {
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
             .map_err(|error| fail(RunRestoreFailure::from_descriptor_decode(error)))?;
         if retained.is_some() {
-            self.validate_retained_history_restore(&record, &descriptor)?;
+            self.validate_retained_history_restore(&record, &descriptor, &authority)?;
         } else {
-            self.validate_history_restore(&record, &descriptor)?;
+            self.validate_history_restore(&record, &descriptor, &authority)?;
         }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
@@ -522,8 +540,11 @@ impl AgentRuntime {
                 &execution,
             );
         }
-        let role = Role::from_name(&descriptor.role)
-            .map_err(|error| fail(RunRestoreFailure::UnsupportedConfig(error.to_string())))?;
+        let role = Role::from_name(&descriptor.role).map_err(|_| {
+            fail(RunRestoreFailure::CorruptContext(
+                CorruptContextError::goal_identity(),
+            ))
+        })?;
         if previous.is_some_and(|(previous_role, _)| previous_role != role)
             || record.role != descriptor.role
             || descriptor.parent_run_id.is_some()
@@ -1319,7 +1340,7 @@ impl AgentRuntime {
                             serde_json::from_str(&record.config_json).map_err(|error| {
                                 fail(RunRestoreFailure::from_descriptor_decode(error))
                             })?;
-                        self.validate_history_restore(&record, &descriptor)?;
+                        self.validate_history_restore(&record, &descriptor, &config)?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                         config.spawn_credits = descriptor.spawn_credits.clone();
                         if Role::from_name(&record.role) != Ok(role)

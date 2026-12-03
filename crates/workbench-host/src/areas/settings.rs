@@ -18,7 +18,7 @@
 mod bindings;
 pub(crate) use bindings::claude_subscription_effort_levels;
 pub mod feature_options;
-mod initial_routing;
+pub(crate) mod initial_routing;
 pub(in crate::areas) mod operations;
 pub mod provider_models;
 pub(in crate::areas) mod store;
@@ -57,6 +57,23 @@ impl Tracked for SettingsOperationView {
 #[derive(Default, Clone)]
 pub struct SettingsArea {
     inner: Option<Arc<Inner>>,
+}
+
+// Runtime stores a proposal sink, not ownership of settings (which owns a runtime).
+pub(crate) struct WeakSettingsArea(std::sync::Weak<Inner>);
+
+impl WeakSettingsArea {
+    pub(crate) fn upgrade(&self) -> Option<SettingsArea> {
+        Some(SettingsArea {
+            inner: Some(self.0.upgrade()?),
+        })
+    }
+}
+
+impl SettingsArea {
+    pub(crate) fn downgrade(&self) -> Option<WeakSettingsArea> {
+        Some(WeakSettingsArea(Arc::downgrade(self.inner.as_ref()?)))
+    }
 }
 
 /// What a service needs, all of it from the bootstrap's handles.
@@ -260,6 +277,16 @@ impl SettingsArea {
         accepted: Option<HostCommandPermit>,
         verified: Option<crate::issue_submission::VerifiedLocal>,
     ) -> Result<Submitted, WorkbenchError> {
+        self.submit_inner(command, accepted, verified, None)
+    }
+
+    fn submit_inner(
+        &self,
+        command: SettingsCommand,
+        accepted: Option<HostCommandPermit>,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
+        proposal: Option<initial_routing::SetupProposal>,
+    ) -> Result<Submitted, WorkbenchError> {
         let inner = self.inner()?;
         let id = command.operation_id().clone();
         let digest = digest_of(&[serde_json::to_vec(&command).unwrap_or_default().as_slice()]);
@@ -309,7 +336,7 @@ impl SettingsArea {
             inner
                 .tasks
                 .spawn_counted_tracked("settings-operation", accepted, move |_stop| {
-                    task.run(task_id, command, verified)
+                    task.run(task_id, command, verified, proposal)
                 });
         if let Err(refused) = spawned {
             lock(&inner.state).operations.forget(&id);
@@ -431,8 +458,15 @@ impl Inner {
         id: OperationId,
         command: SettingsCommand,
         verified: Option<crate::issue_submission::VerifiedLocal>,
+        proposal: Option<initial_routing::SetupProposal>,
     ) -> Result<(), BootstrapError> {
+        let review = proposal
+            .as_ref()
+            .map(|p| (p.source.clone(), p.review.clone()));
         let (outcome, written) = match command {
+            SettingsCommand::PrepareInitialRouting(prepare) => {
+                (self.prepare_initial_routing(prepare, proposal).await, None)
+            }
             SettingsCommand::ResolveInitialRouting(resolve) => {
                 match self.resolve_initial_routing(resolve).await {
                     Ok(done) => (Ok(done), None),
@@ -441,7 +475,13 @@ impl Inner {
             }
             command => (self.execute(command, verified).await, None),
         };
+        let ready = outcome.is_ok();
         self.finish(&id, outcome, written);
+        if ready && let Some((source, review)) = review {
+            let _ = source.publish(UiEvent::Conversation(
+                workbench_protocol::conversation::ConversationEvent::SetupReviewReady { review },
+            ));
+        }
         Ok(())
     }
 
@@ -502,9 +542,7 @@ impl Inner {
                 })
             }
             SettingsCommand::FetchProviderModels(fetch) => self.fetch_provider_models(fetch).await,
-            SettingsCommand::PrepareInitialRouting(prepare) => {
-                self.prepare_initial_routing(prepare).await
-            }
+            SettingsCommand::PrepareInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::ResolveInitialRouting(_) => unreachable!("handled in run"),
             SettingsCommand::DeleteProvider(delete) => {
                 let store = self.store.clone();

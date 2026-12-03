@@ -67,11 +67,13 @@ pub enum Capability {
     CommittedBodies,
     #[serde(rename = "safe_restart.v1")]
     SafeRestart,
+    #[serde(rename = "setup_assistant.v1")]
+    SetupAssistant,
 }
 
 impl Capability {
     /// Every capability this crate can name, in canonical order.
-    pub const ALL: [Capability; 9] = [
+    pub const ALL: [Capability; 10] = [
         Self::Commands,
         Self::Queries,
         Self::SnapshotEvents,
@@ -80,6 +82,7 @@ impl Capability {
         Self::Questions,
         Self::CommittedBodies,
         Self::SafeRestart,
+        Self::SetupAssistant,
         Self::Conversation,
     ];
 
@@ -110,6 +113,7 @@ impl Capability {
             Self::Questions => "questions.v1",
             Self::CommittedBodies => "committed_bodies.v1",
             Self::SafeRestart => "safe_restart.v1",
+            Self::SetupAssistant => "setup_assistant.v1",
             Self::Conversation => "conversation.v1",
         }
     }

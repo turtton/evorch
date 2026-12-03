@@ -87,6 +87,7 @@ mod sandbox_settings;
 pub mod scope;
 pub mod scratch;
 pub mod self_improvement;
+pub mod setup;
 pub mod skill;
 pub mod skill_source;
 pub mod snapshot;

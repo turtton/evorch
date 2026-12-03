@@ -7,5 +7,6 @@
   "queries.v1": "queries.v1",
   "questions.v1": "questions.v1",
   "safe_restart.v1": "safe_restart.v1",
+  "setup_assistant.v1": "setup_assistant.v1",
   "snapshot_events.v1": "snapshot_events.v1"
 }

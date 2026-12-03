@@ -227,6 +227,9 @@ impl crate::agent_loop::LoopState {
         self.reconcile_root_plan();
     }
     pub(crate) fn reconcile_root_plan(&self) {
+        if self.run_config().purpose.setup_binding().is_some() {
+            return;
+        }
         if let Some(runtime) = self.runtime() {
             runtime.reconcile_plan_or_report(&Caller {
                 run: self.caller_run_id(),

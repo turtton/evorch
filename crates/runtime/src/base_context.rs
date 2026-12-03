@@ -464,3 +464,12 @@ pub(crate) fn resolve_preset_origins(
         };
     }
 }
+
+pub(crate) fn setup_section(summary: Option<&str>) -> ContextSection {
+    let mut text = crate::skill::setup_body().to_owned();
+    if let Some(summary) = summary {
+        text.push_str("\n\n## Current setup choices\n");
+        text.push_str(summary);
+    }
+    ContextSection::new(ContextSectionKind::Skills, ContextSource::Generated, text)
+}

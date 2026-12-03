@@ -31,6 +31,7 @@ impl CommandHost {
         restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
         let result = match input {
+            ConversationCommand::StartSetup(start) => return self.start_setup(start, provenance),
             ConversationCommand::SendChat(send) => return self.send_chat(&send, provenance),
             ConversationCommand::BranchThread {
                 project,
@@ -202,8 +203,19 @@ impl CommandHost {
     pub(in crate::ingress) fn conversation_query(
         &self,
         query: &workbench_protocol::queries::Query,
-        _namespace_query: &workbench_protocol::namespaces::ConversationQuery,
+        namespace_query: &workbench_protocol::namespaces::ConversationQuery,
     ) -> Result<workbench_protocol::queries::QueryReply, WorkbenchError> {
-        self.projection.query(query)
+        use workbench_protocol::conversation::{ConversationQuery, ConversationReply};
+        use workbench_protocol::queries::QueryReply;
+        let reply = match namespace_query {
+            ConversationQuery::GetSetupReview(target) => ConversationReply::SetupReview {
+                review: self.areas.settings.setup_review(&target.thread)?,
+            },
+            ConversationQuery::GetSetupAvailability {} => ConversationReply::SetupAvailability {
+                started_without_providers: self.areas.settings.started_without_providers()?,
+            },
+            _ => return self.projection.query(query),
+        };
+        Ok(QueryReply::Conversation(reply))
     }
 }

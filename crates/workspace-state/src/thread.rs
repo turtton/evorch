@@ -149,6 +149,8 @@ pub enum ThreadChatRole {
 pub struct ThreadRecord {
     pub id: ThreadId,
     pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<SetupThreadBinding>,
     pub title: String,
     /// `title` is a placeholder the app generated, not one the user chose, so the
     /// first message may replace it. Cleared by any rename or applied auto-title.
@@ -253,6 +255,7 @@ impl ThreadRecord {
     ) -> Self {
         Self {
             id,
+            setup: None,
             project_id,
             title: title.into(),
             title_is_placeholder: false,
@@ -592,4 +595,15 @@ mod stop_tests {
             "\"stopped\""
         );
     }
+}
+
+/// Host-owned identity of a setup conversation; never a client model choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupThreadBinding {
+    pub binding: String,
+    pub provider: String,
+    pub model: String,
+    pub submission_id: String,
+    pub expected_revision: String,
 }

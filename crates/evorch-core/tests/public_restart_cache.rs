@@ -293,3 +293,260 @@ fn excluded_worker_is_observable_after_full_seal_refusal_and_restarts_only_on_se
 fn excluded_worker_is_observable_beside_an_adopted_component_and_restarts_only_on_send() {
     public_saved_children::drive(&ProductArtifact::require(), true);
 }
+
+#[test]
+fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
+    use mock_openai::{ResponseGate, ScriptedResponse};
+    use product_exec::{
+        env::IsolatedEnv,
+        launch::{KEY_ENV, ProductLaunch},
+        wire::MockProvider,
+    };
+    use public_restart_product::{ReleaseOnDrop, connect, finish_turn, ready_line};
+    use workbench_client::restart::{
+        confirmation::confirm,
+        intent::{TargetSelector, plan_restart, request_restart},
+        session::RestartAdmin,
+    };
+    use workbench_protocol::{
+        commands::{Command, CommandResult, ComposerRole, SendChat},
+        conversation::{ConversationCommand, ConversationResult, StartSetup},
+        handshake::{Capability, LocalSurface},
+        ids::{SubmissionId, ThreadId},
+        namespaces::{
+            lifecycle::AdminId,
+            settings::{SettingsQuery, SettingsReply},
+        },
+        queries::{Query, QueryReply},
+    };
+    let artifact = ProductArtifact::require();
+    let env = IsolatedEnv::new();
+    let (first_gate, first_arrived) = ResponseGate::new();
+    let (after_gate, after_arrived) = ResponseGate::new();
+    let (next_gate, next_arrived) = ResponseGate::new();
+    let mock = MockProvider::scripted(vec![
+        ScriptedResponse::tool_call(
+            "proposal",
+            "mock-model",
+            0,
+            "setup-call",
+            "setup_propose_routing",
+            [r#"{"overrides":[]}"#],
+        ),
+        ScriptedResponse::text_stream(
+            "before",
+            "mock-model",
+            ["The proposal is ready for review."],
+        )
+        .with_gate(first_gate.clone()),
+        ScriptedResponse::text_stream("after", "mock-model", ["The setup session continues."])
+            .with_gate(after_gate.clone()),
+        ScriptedResponse::text_stream(
+            "next",
+            "mock-model",
+            ["The next turn preserves the context."],
+        )
+        .with_gate(next_gate.clone()),
+    ]);
+    let _release = [
+        ReleaseOnDrop(first_gate.clone()),
+        ReleaseOnDrop(after_gate.clone()),
+        ReleaseOnDrop(next_gate.clone()),
+    ];
+    env.write_product_config(&mock.base_url(), KEY_ENV);
+    let path = env.config_dir().join("config.toml");
+    let provider_text = format!(
+        r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "{}"
+api_key_env = "{KEY_ENV}"
+models = ["mock-model"]
+default_model = "mock-model"
+[compaction]
+context_window_tokens = 1000000
+"#,
+        mock.base_url()
+    );
+    std::fs::write(&path, &provider_text).unwrap();
+    let mut product = ProductLaunch::new(&artifact, &env).start().unwrap();
+    let ready = product.wait_ready_event().unwrap();
+    let identity = core_instance::ConfigIdentity::new(&env.config_dir()).unwrap();
+    let root = ready
+        .socket
+        .parent()
+        .unwrap()
+        .join(identity.identity())
+        .join("support-workspace");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let thread = ThreadId::new("public-setup-thread").unwrap();
+    let (run, project, epoch, clients) = runtime.block_on(async {
+        let desktop = connect(&ready.socket, "setup-desktop", LocalSurface::Desktop).await;
+        assert!(
+            desktop
+                .server_hello()
+                .capabilities
+                .contains(&Capability::SetupAssistant)
+        );
+        let QueryReply::Settings(SettingsReply::Settings(snapshot)) = desktop
+            .query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+            .await
+            .unwrap()
+        else {
+            panic!("settings snapshot");
+        };
+        let reply = desktop
+            .command(Command::Conversation(ConversationCommand::StartSetup(
+                StartSetup {
+                    thread: thread.clone(),
+                    submission_id: SubmissionId::new("setup-before").unwrap(),
+                    expected_revision: snapshot.revision,
+                    provider: "local".into(),
+                    model: "mock-model".into(),
+                },
+            )))
+            .await
+            .unwrap();
+        let Some(CommandResult::Conversation(ConversationResult::SetupStarted {
+            project,
+            thread: returned,
+        })) = reply.result.as_deref()
+        else {
+            panic!("setup receipt: {reply:?}");
+        };
+        assert_eq!(returned, &thread);
+        let run = reply.run_id.unwrap().to_string();
+        finish_turn(&desktop, &run, &first_gate, &first_arrived).await;
+        assert!(root.read_dir().unwrap().next().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_text);
+        let cli = connect(&ready.socket, "setup-admin", LocalSurface::Cli).await;
+        let admin = RestartAdmin::new(&cli);
+        let targets = admin.targets().await.unwrap();
+        let operation = AdminId::new("setup-planned-restart").unwrap();
+        let binding = plan_restart(&targets, &TargetSelector::Current, operation, false).unwrap();
+        admin
+            .send(request_restart(
+                binding,
+                confirm(false, true, false).unwrap(),
+            ))
+            .await
+            .unwrap();
+        (
+            run,
+            project.clone(),
+            desktop.server_hello().instance_epoch,
+            (desktop, cli),
+        )
+    });
+    let (line, _) = product
+        .process
+        .wait_for_event(ready_line)
+        .unwrap_or_else(|error| {
+            panic!(
+                "setup blocked planned restart: {error:?}\n{}",
+                product.process.stderr()
+            );
+        });
+    drop(clients);
+    assert_eq!(line["socket"], ready.socket.to_string_lossy().as_ref());
+    runtime.block_on(async {
+        let desktop = connect(&ready.socket, "setup-successor", LocalSurface::Desktop).await;
+        assert!(desktop.server_hello().instance_epoch > epoch);
+        // A quiet conversation is retained across exec. Its first explicit
+        // input claims the retained wait; there is no live run to wait for yet.
+        for (id, text, gate, arrived) in [
+            (
+                "setup-after",
+                "Continue after the restart",
+                &after_gate,
+                &after_arrived,
+            ),
+            ("setup-next", "Continue again", &next_gate, &next_arrived),
+        ] {
+            let reply = desktop
+                .command(Command::Conversation(ConversationCommand::SendChat(
+                    SendChat {
+                        project: project.clone(),
+                        thread: thread.clone(),
+                        submission_id: SubmissionId::new(id).unwrap(),
+                        composer_role: ComposerRole::Worker,
+                        text: text.into(),
+                        skills: vec![],
+                        attachments: vec![],
+                        model_preference: None,
+                        fork_seed: None,
+                    },
+                )))
+                .await
+                .unwrap();
+            assert_eq!(reply.run_id.unwrap().as_str(), run);
+            finish_turn(&desktop, &run, gate, arrived).await;
+            assert!(root.read_dir().unwrap().next().is_none());
+        }
+    });
+    let requests: Vec<_> = mock.chat_requests().into_iter().map(|r| r.body).collect();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        messages(&requests[1])
+            .iter()
+            .any(|message| message["role"] == "tool")
+    );
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        assert_eq!(messages(&pair[0])[0], messages(&pair[1])[0]);
+    }
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        requests[0]["tools"][0]["function"]["name"],
+        "setup_propose_routing"
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        env.config_dir().join("evorch-events.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let evidence = db.prepare("SELECT evidence_json FROM restart_run_tools WHERE run_id=?1 AND evidence_json IS NOT NULL").unwrap()
+        .query_map([&run], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    if evidence.len() != 1 {
+        let dispositions = db
+            .prepare(
+                "SELECT t.phase, c.disposition, c.reason FROM restart_transactions t \
+             JOIN restart_components c USING (restart_id)",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        panic!(
+            "missing planned tool comparison: {dispositions:?}\n{}",
+            product.process.stderr()
+        );
+    }
+    let evidence: Value = serde_json::from_str(&evidence[0]).unwrap();
+    assert_eq!(evidence["boundary"], false);
+    let usages = db.prepare("SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 ORDER BY at_ns, rowid").unwrap()
+        .query_map([&run], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(usages.len(), requests.len());
+    assert_eq!(usages[0].1, 0);
+    for pair in usages.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(pair[1].1, pair[0].0);
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_text);
+    drop(db);
+    let (report, footprint) = product.stop();
+    assert!(report.success(), "{}", report.stderr);
+    drop(env);
+    assert!(footprint.remains().is_empty());
+}

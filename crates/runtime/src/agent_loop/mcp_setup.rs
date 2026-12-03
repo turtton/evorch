@@ -28,6 +28,17 @@ impl LoopState {
             .map(|status| status.scope.canonical_root.clone())
     }
     pub(super) async fn prepare_mcp_run(&mut self, root: Option<PathBuf>, restore: bool) -> bool {
+        if self.task.config.purpose.setup_binding().is_some() {
+            if self
+                .inherited_mcp_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.tools.is_empty())
+            {
+                self.finish_error(crate::setup::START_AGAIN.into());
+                return false;
+            }
+            return true;
+        }
         let Some(runtime) = self.runtime() else {
             return true;
         };

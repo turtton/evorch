@@ -770,16 +770,18 @@ pub(crate) async fn run_agent(
             let executor = if benchmark_mode {
                 crate::runtime::benchmark_executor(Arc::clone(&state.shared.bus), root)
             } else {
-                state.allowed_directories =
-                    state
-                        .shared
-                        .runtime
-                        .upgrade()
-                        .map(|runtime| sandbox::AllowedRegions {
-                            paths: runtime.project_allowed_directories(&root),
-                            access: state.policy.allowed_access(),
-                        });
-                state.thread_read_dirs = state.thread_read_dirs_to_mount(&root);
+                if state.task.config.purpose.setup_binding().is_none() {
+                    state.allowed_directories =
+                        state
+                            .shared
+                            .runtime
+                            .upgrade()
+                            .map(|runtime| sandbox::AllowedRegions {
+                                paths: runtime.project_allowed_directories(&root),
+                                access: state.policy.allowed_access(),
+                            });
+                    state.thread_read_dirs = state.thread_read_dirs_to_mount(&root);
+                }
                 let attachment_directories = match state
                     .runtime()
                     .map(|runtime| runtime.attachment_read_directories_for_run(state.task.run_id))
@@ -1170,10 +1172,13 @@ pub(crate) async fn run_agent(
         if let Some(root) = &active_root
             && !benchmark_replay
             && !history_only
+            && state.task.config.purpose.setup_binding().is_none()
         {
             update_workspace_system_message(&mut state.context, root);
         }
-        if let Some(scratch) = state.scratch.as_mut() {
+        if state.task.config.purpose.setup_binding().is_none()
+            && let Some(scratch) = state.scratch.as_mut()
+        {
             scratch.attach(&mut state.context, is_restored);
         }
         if let Some(runtime) = shared.upgrade()
@@ -1280,7 +1285,7 @@ fn push_initial_system_message(
     injections: &mut crate::rules::ProjectRuleInjections,
     selected: Option<&crate::InitialPromptSelection>,
 ) -> Result<(), InitialSystemPromptError> {
-    let (sections, prepared_injections, table) = base_context::prepare_system_sections(
+    let (mut sections, prepared_injections, table) = base_context::prepare_system_sections(
         shared,
         &base_context::SystemInputs {
             role: task.role,
@@ -1293,6 +1298,11 @@ fn push_initial_system_message(
         },
         selected,
     )?;
+    if task.config.purpose.setup_binding().is_some() {
+        sections.push(base_context::setup_section(
+            task.config.setup_summary.as_deref(),
+        ));
+    }
     let composed = if let Some((table, selected)) = table.zip(selected) {
         let (frozen, text) = base_context::assemble_model_system(&sections, table, selected)?;
         context.model_system = Some(frozen);

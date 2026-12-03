@@ -77,6 +77,10 @@ impl HostBackend {
                 host.status_probe(),
             )
         };
+        let mut capabilities = Capability::IMPLEMENTED.to_vec();
+        if runtime.setup_workspace().is_some() {
+            capabilities.push(Capability::SetupAssistant);
+        }
         let status_reader = Arc::new(StatusReader::default());
         status_reader.open(&runtime);
         Self {
@@ -97,7 +101,7 @@ impl HostBackend {
             blocking_hooks: Default::default(),
             hello: ServerHello {
                 protocol_version: ProtocolVersion::CURRENT,
-                capabilities: Capability::IMPLEMENTED.to_vec(),
+                capabilities,
                 server_build: BuildInfo {
                     name: "evorch-core".into(),
                     version: env!("CARGO_PKG_VERSION").into(),

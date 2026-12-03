@@ -384,3 +384,698 @@ async fn startup_flow_fixture() {
     mock.abort();
     assert!(mock.await.unwrap_err().is_cancelled());
 }
+
+#[test]
+fn setup_conversation_routes_without_writing_until_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "bootstrap::initial_routing_tests::setup_flow_fixture",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(KEY, "fixture-token")
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/evorch-test-bus",
+        )
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked with an isolated fixture credential by the parent test"]
+async fn setup_flow_fixture() {
+    use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, ProviderEvent, WaitingCause};
+    use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
+    use workbench_protocol::{
+        commands::{CommandDisposition, CommandResult, SendChat},
+        conversation::{ConversationCommand, ConversationResult, StartSetup},
+        ids::{SubmissionId, ThreadId},
+    };
+
+    const ALTERNATE: &str = "setup-alternate-chat";
+    let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
+        vec![
+            ScriptedResponse::text_stream("setup-question", MODEL, ["What matters to you?"]),
+            ScriptedResponse::tool_call(
+                "setup-proposal",
+                MODEL,
+                0,
+                "proposal-call",
+                "setup_propose_routing",
+                [format!(
+                    "{{\"overrides\":[{{\"role\":\"explorer\",\"provider\":\"local\",\"model\":\"{ALTERNATE}\"}}]}}"
+                )],
+            ),
+            ScriptedResponse::text_stream("setup-ready", MODEL, ["Review the proposal."]),
+        ],
+        vec![MODEL.into(), ALTERNATE.into()],
+    );
+    let dir = test_socket_dir::SplitDir::new();
+    let project = dir.path().join("project");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&config_dir).unwrap();
+    let options = BootstrapOptions {
+        project_root: project.canonicalize().unwrap(),
+        config_dir,
+        ownership_root: dir.sockets().into(),
+    };
+    let path = options.config_dir.join("config.toml");
+    std::fs::write(&path, "version = 3\n").unwrap();
+    std::fs::write(
+        options.config_dir.join("AGENTS.md"),
+        "user-level setup fixture guidance",
+    )
+    .unwrap();
+    let shadow = options.config_dir.join("skills/evorch-setup");
+    std::fs::create_dir_all(&shadow).unwrap();
+    std::fs::write(shadow.join("SKILL.md"), "---\nname: evorch-setup\ndescription: A user-level override.\n---\nUSER SKILL OVERRIDE BODY\n").unwrap();
+    let mut core = boot(&options).await;
+    let start = |core: &BootstrappedHost, revision: SettingsRevision| {
+        core.host.lock().unwrap().handle_command(
+            Command::Conversation(ConversationCommand::StartSetup(StartSetup {
+                thread: ThreadId::new("setup-thread").unwrap(),
+                submission_id: SubmissionId::new("setup-start").unwrap(),
+                expected_revision: revision,
+                provider: "local".into(),
+                model: MODEL.into(),
+            })),
+            crate::provenance::local_desktop(),
+        )
+    };
+    let reduced = start(&core, snapshot(&core).revision).unwrap_err();
+    assert!(reduced.message.contains("Restart"), "{reduced:?}");
+    assert!(mock.recorded_requests().is_empty());
+    let provider_only = format!(
+        r#"version = 3
+[providers.local]
+type = "openai-compatible"
+base_url = "{}"
+api_key_env = "{KEY}"
+models = ["{MODEL}", "{ALTERNATE}"]
+default_model = "{MODEL}"
+"#,
+        mock.base_url()
+    );
+    // External edit emulates writing and reloading a provider on this reduced core.
+    std::fs::write(&path, &provider_only).unwrap();
+    operation(
+        &core,
+        SettingsCommand::RefreshSettings(RefreshSettings {
+            operation_id: op("read-provider"),
+        }),
+    )
+    .await;
+    operation(
+        &core,
+        SettingsCommand::ReloadModels(ReloadModels {
+            operation_id: op("apply-provider"),
+        }),
+    )
+    .await;
+    assert!(start(&core, snapshot(&core).revision).is_err());
+    assert!(mock.recorded_requests().is_empty());
+    core.shutdown().await.unwrap();
+    drop(core);
+
+    let core = boot(&options).await;
+    assert!(core.config.routing.routes.is_empty());
+    let mut events = core.runtime.event_bus().subscribe();
+    let revision = snapshot(&core).revision;
+    let stale = SettingsRevision::new("0".repeat(64)).unwrap();
+    assert!(start(&core, stale).is_err());
+    assert!(mock.recorded_requests().is_empty());
+    let reply = start(&core, revision.clone()).unwrap();
+    let Some(CommandResult::Conversation(ConversationResult::SetupStarted { project, thread })) =
+        reply.result.as_deref()
+    else {
+        panic!("unexpected reply {reply:?}");
+    };
+    assert_eq!(project.as_str(), crate::setup::PROJECT);
+    let wire_run = reply.run_id.unwrap();
+    let run = wire_run.as_str().parse::<runtime::RunId>().unwrap();
+    let mut cache_reads = Vec::new();
+    async fn waiting(
+        core: &BootstrappedHost,
+        events: &mut event_bus::EventReceiver,
+        run: runtime::RunId,
+        tokens: &mut Vec<(u64, u64)>,
+    ) {
+        let id = run.to_string();
+        loop {
+            let event = tokio::select! {
+                done = core.runtime.wait(run) => panic!("setup terminated early: {done:?}, {:?}", core.runtime.inspect_agent(run)),
+                event = events.recv() => event.unwrap(),
+            };
+            match event.kind {
+                EventKind::Provider(ProviderEvent::RequestCompleted {
+                    run_id: Some(run_id),
+                    input_tokens,
+                    cache_read_tokens,
+                    ..
+                }) if run_id == id => tokens.push((input_tokens, cache_read_tokens)),
+                EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
+                    run_id,
+                    to: AgentRunPhase::Waiting,
+                    waiting: Some(WaitingCause::TurnCompleted),
+                    ..
+                }) if run_id == id => break,
+                _ => {}
+            }
+        }
+    }
+    waiting(&core, &mut events, run, &mut cache_reads).await;
+    let duplicate = start(&core, revision.clone()).unwrap();
+    assert_eq!(duplicate.disposition, CommandDisposition::AlreadyApplied);
+    assert_eq!(duplicate.run_id.as_ref(), Some(&wire_run));
+    let root = core.runtime.setup_workspace().unwrap();
+    assert!(root.read_dir().unwrap().next().is_none());
+    let send = |id: &str, text: &str| SendChat {
+        thread: thread.clone(),
+        project: project.clone(),
+        submission_id: SubmissionId::new(id).unwrap(),
+        composer_role: Default::default(),
+        text: text.into(),
+        skills: Vec::new(),
+        attachments: Vec::new(),
+        model_preference: None,
+        fork_seed: None,
+    };
+    let command = |core: &BootstrappedHost, command: Command| {
+        core.host
+            .lock()
+            .unwrap()
+            .handle_command(command, crate::provenance::local_desktop())
+    };
+    let mut tampered = send("tamper", "Do not send this");
+    tampered.composer_role = workbench_protocol::commands::ComposerRole::Orchestrator;
+    let mut moved = send("wrong-project", "Do not send this");
+    moved.project = workbench_protocol::ids::ProjectId::new("ordinary-project").unwrap();
+    let mut fork = send("fork", "Do not fork this");
+    fork.fork_seed = Some(workbench_protocol::commands::ForkSeed {
+        source_run_id: wire_run.clone(),
+        context_len: workbench_protocol::wire::MessageCount(1),
+    });
+    let preference = |model| workbench_protocol::commands::ModelPreference {
+        profile: "local".into(),
+        model,
+        speed: Default::default(),
+        daybreak: Default::default(),
+        reasoning_effort: None,
+    };
+    let mut changed = send("change", "Do not change the model");
+    changed.model_preference = Some(preference(Some(ALTERNATE.into())));
+    let mut cleared = send("clear", "Do not clear the model");
+    cleared.model_preference = Some(preference(None));
+    for invalid in [
+        tampered,
+        moved,
+        fork,
+        changed,
+        cleared,
+        send("goal", "/goal test"),
+    ] {
+        assert!(
+            command(
+                &core,
+                Command::Conversation(ConversationCommand::SendChat(invalid))
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        command(
+            &core,
+            Command::Conversation(ConversationCommand::ContinueChat(
+                workbench_protocol::commands::ContinueChat {
+                    project: project.clone(),
+                    thread: thread.clone(),
+                    composer_role: Default::default(),
+                    model_preference: Some(preference(Some(ALTERNATE.into()))),
+                },
+            )),
+        )
+        .is_err()
+    );
+    command(
+        &core,
+        Command::Conversation(ConversationCommand::SendChat(send(
+            "setup-follow-up",
+            "Please prioritize speed for Explorer.",
+        ))),
+    )
+    .unwrap();
+    waiting(&core, &mut events, run, &mut cache_reads).await;
+    let requests: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .map(|r| r.body)
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(cache_reads.len(), 3);
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("user-level setup fixture guidance"));
+    assert!(system.contains("You are the evorch setup assistant"));
+    assert!(!system.contains("USER SKILL OVERRIDE BODY"));
+    assert_eq!(cache_reads[0].1, 0);
+    for pair in cache_reads.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(pair[1].1, pair[0].0);
+    }
+    for r in &requests {
+        assert_eq!(r["model"], MODEL);
+        let tools = r["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "setup_propose_routing");
+        assert_eq!(r["tools"], requests[0]["tools"]);
+        assert!(!r.to_string().contains("fixture-token"));
+        assert!(!r.to_string().contains(&mock.base_url()));
+        assert!(!r.to_string().contains(&root.display().to_string()));
+    }
+    for pair in requests.windows(2) {
+        assert!(
+            pair[1]["messages"]
+                .as_array()
+                .unwrap()
+                .starts_with(pair[0]["messages"].as_array().unwrap())
+        );
+        assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+    }
+    assert!(
+        requests[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool"
+                && m["content"].to_string().contains("submitted for review")),
+        "{:?}",
+        requests[2]["messages"]
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_only);
+    // Keep a normal Worker with sent tool history alive while setup is approved
+    // and applies new routes. A same-name user skill cannot authorize the tool.
+    mock.enqueue([
+        ScriptedResponse::tool_call(
+            "ordinary-forged-setup",
+            MODEL,
+            0,
+            "ordinary-call",
+            "setup_propose_routing",
+            [r#"{"overrides":[]}"#],
+        ),
+        ScriptedResponse::text_stream("ordinary-first", MODEL, ["Ordinary conversation."]),
+    ]);
+    let ordinary_input = "This is an ordinary conversation.";
+    let ordinary = core
+        .runtime
+        .delegate_chat(
+            "ordinary-with-setup-skill",
+            Role::Worker,
+            ordinary_input.into(),
+            RunConfig {
+                project_root: Some(options.project_root.clone()),
+                model_preference: Some(runtime::ModelPreference {
+                    profile: "local".into(),
+                    model: Some(MODEL.into()),
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                    reasoning_effort: None,
+                }),
+                load_skills: vec!["evorch-setup".into()],
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut ordinary_cache = Vec::new();
+    waiting(&core, &mut events, ordinary, &mut ordinary_cache).await;
+    let ordinary_requests = || {
+        mock.recorded_requests()
+            .into_iter()
+            .filter(|r| {
+                r.path == "/v1/chat/completions"
+                    && r.body["messages"].as_array().is_some_and(|messages| {
+                        messages.iter().any(|message| {
+                            message["role"] == "user"
+                                && message["content"].as_str() == Some(ordinary_input)
+                        })
+                    })
+            })
+            .map(|r| r.body)
+            .collect::<Vec<_>>()
+    };
+    let before = ordinary_requests();
+    assert_eq!(before.len(), 2);
+    let ordinary_system = before[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(ordinary_system.contains("USER SKILL OVERRIDE BODY"));
+    assert!(!ordinary_system.contains("You are the evorch setup assistant"));
+    assert!(
+        before[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| { tool["function"]["name"] != "setup_propose_routing" })
+    );
+    assert!(
+        before[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["tool_call_id"] == "ordinary-call"
+                    && !message["content"]
+                        .to_string()
+                        .contains("submitted for review")
+            })
+    );
+    let settings = core.host.lock().unwrap().areas.settings.clone();
+    let proposals: Vec<_> = settings
+        .operations()
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.kind == SettingsOperationKind::PrepareInitialRouting)
+        .collect();
+    assert_eq!(proposals.len(), 1);
+    let id = proposals[0].operation.operation_id.clone();
+    let operation_view = settings.wait_operation(&id).await.unwrap();
+    assert_eq!(operation_view.operation.state, OperationState::Ready);
+    let notice = settings.setup_review(thread).unwrap().unwrap();
+    assert_eq!(notice.prepare_id, id);
+    let preview = settings.initial_routing_preview(&id).unwrap();
+    assert!(preview.can_approve(), "{preview:?}");
+    assert!(
+        preview
+            .rows
+            .iter()
+            .any(|row| row.role == "explorer" && row.after.contains(ALTERNATE))
+    );
+    operation(
+        &core,
+        SettingsCommand::ResolveInitialRouting(ResolveInitialRouting {
+            operation_id: op("approve-setup"),
+            prepare_id: id,
+            approved: true,
+        }),
+    )
+    .await;
+    mock.enqueue([ScriptedResponse::text_stream(
+        "ordinary-after-reload",
+        MODEL,
+        ["Ordinary follow-up after approval."],
+    )]);
+    core.runtime
+        .send_message(ordinary, "Continue the ordinary conversation.".into())
+        .unwrap();
+    waiting(&core, &mut events, ordinary, &mut ordinary_cache).await;
+    let after = ordinary_requests();
+    assert_eq!(after.len(), 3);
+    assert_eq!(&after[..2], &before);
+    assert_eq!(ordinary_cache.len(), 3);
+    for pair in ordinary_cache.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(pair[1].1, pair[0].0);
+    }
+    for pair in after.windows(2) {
+        use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with(&provider_only));
+    assert!(saved.contains(&format!("model = \"{ALTERNATE}\"")));
+    let applied = snapshot(&core);
+    assert!(!applied.pending_apply());
+    let config = crate::setup::config_dir_load(&options.config_dir).unwrap();
+    assert_eq!(config.routing.routes.len(), 9);
+    let model = core.runtime.project_model_snapshot(&options.project_root);
+    for role in [
+        Role::Worker,
+        Role::Explorer,
+        Role::Orchestrator,
+        Role::Reviewer,
+        Role::WebResearcher,
+        Role::Planner,
+        Role::Advisor,
+        Role::MultimodalLooker,
+        Role::Evaluator,
+    ] {
+        let role_name = role.config_key();
+        if config::binding_change::INITIAL_ROLES.contains(&role_name) {
+            let expected = if role == runtime::Role::Explorer {
+                ALTERNATE
+            } else {
+                MODEL
+            };
+            assert_eq!(
+                model.selected_model(role, None),
+                format!("local/{expected}")
+            );
+        }
+    }
+    assert!(root.read_dir().unwrap().next().is_none());
+    let root = root.to_path_buf();
+    drop(settings);
+    mock.enqueue([ScriptedResponse::text_stream(
+        "setup-followup",
+        MODEL,
+        ["The setup is still here."],
+    )]);
+    verify_setup_reuse(core, &options, &mock, project, thread, run, root).await;
+}
+
+async fn verify_setup_reuse(
+    mut core: BootstrappedHost,
+    options: &BootstrapOptions,
+    mock: &mock_openai::StreamingMockOpenAi,
+    project: &workbench_protocol::ids::ProjectId,
+    thread: &workbench_protocol::ids::ThreadId,
+    run: runtime::RunId,
+    root: PathBuf,
+) {
+    use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, WaitingCause};
+    use workbench_protocol::{
+        commands::{CommandReply, CommandResult, ContinueChat, SendChat, ThreadTarget},
+        conversation::{ConversationCommand as C, ConversationResult, StartSetup},
+        ids::{SubmissionId, ThreadId},
+        namespaces::ExecutionCommand,
+    };
+    fn send(core: &BootstrappedHost, command: Command) -> CommandReply {
+        core.host
+            .lock()
+            .unwrap()
+            .handle_command(command, crate::provenance::local_desktop())
+            .unwrap()
+    }
+    async fn turn(
+        core: &BootstrappedHost,
+        reader: &mut event_bus::EventReceiver,
+        run: runtime::RunId,
+    ) {
+        loop {
+            tokio::select! {
+                done = core.runtime.wait(run) => panic!("setup run terminated: {done:?}"),
+                event = reader.recv() => {
+                    if matches!(event.unwrap().kind, EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged { run_id, waiting: Some(WaitingCause::TurnCompleted), .. }) if run_id == run.to_string()) { break; }
+                }
+            }
+        }
+    }
+    let mut events = core.runtime.event_bus().subscribe();
+    let reply = send(
+        &core,
+        Command::Conversation(C::BeginAttachment {
+            project: project.clone(),
+            thread: thread.clone(),
+            client_upload_id: "setup-notes".into(),
+            filename: "notes.txt".into(),
+            media_type_hint: "text/plain".into(),
+            byte_length: 4,
+        }),
+    );
+    let Some(CommandResult::Conversation(ConversationResult::AttachmentBegun {
+        upload_id, ..
+    })) = reply.result.as_deref()
+    else {
+        panic!("attachment receipt: {reply:?}");
+    };
+    send(
+        &core,
+        Command::Conversation(C::AppendAttachment {
+            upload_id: upload_id.clone(),
+            offset: 0,
+            data_base64: "ZGF0YQ==".into(),
+        }),
+    );
+    send(
+        &core,
+        Command::Conversation(C::FinishAttachment {
+            upload_id: upload_id.clone(),
+        }),
+    );
+    let follow_up = |submission: &str, attachments| {
+        Command::Conversation(C::SendChat(SendChat {
+            project: project.clone(),
+            thread: thread.clone(),
+            submission_id: SubmissionId::new(submission).unwrap(),
+            composer_role: Default::default(),
+            text: "Follow-up after setup".into(),
+            model_preference: None,
+            skills: vec![],
+            fork_seed: None,
+            attachments,
+        }))
+    };
+    send(&core, follow_up("with-attachment", vec![upload_id.clone()]));
+    turn(&core, &mut events, run).await;
+    assert!(root.read_dir().unwrap().next().is_none());
+    let stop = Command::Execution(ExecutionCommand::StopChat(ThreadTarget {
+        thread: thread.clone(),
+    }));
+    let resume = Command::Conversation(C::ContinueChat(ContinueChat {
+        project: project.clone(),
+        thread: thread.clone(),
+        composer_role: Default::default(),
+        model_preference: None,
+    }));
+    send(&core, stop.clone());
+    assert_eq!(
+        core.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+    let saved = core.runtime.restore_diagnostics(run).unwrap().unwrap();
+    assert_eq!(saved.role_name, Role::Worker.name());
+    assert!(
+        core.runtime
+            .continue_goal(
+                run,
+                "Unauthorized restore".into(),
+                RunConfig {
+                    project_root: Some(root.clone()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    send(&core, resume.clone());
+    turn(&core, &mut events, run).await;
+    mock.enqueue([mock_openai::ScriptedResponse::text_stream(
+        "continued",
+        MODEL,
+        ["Continued with restricted setup authority."],
+    )]);
+    send(&core, follow_up("after-continue", vec![]));
+    turn(&core, &mut events, run).await;
+    assert!(root.read_dir().unwrap().next().is_none());
+    send(&core, stop);
+    assert_eq!(
+        core.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Stopped
+    );
+    core.shutdown().await.unwrap();
+    drop(core);
+    std::fs::remove_dir(&root).unwrap();
+    let mut cold = boot(options).await;
+    assert_eq!(cold.runtime.setup_workspace(), Some(root.as_path()));
+    let mut events = cold.runtime.event_bus().subscribe();
+    send(&cold, resume.clone());
+    turn(&cold, &mut events, run).await;
+    assert!(root.read_dir().unwrap().next().is_none());
+    mock.enqueue([mock_openai::ScriptedResponse::text_stream(
+        "cold",
+        MODEL,
+        ["Restored after core startup."],
+    )]);
+    send(&cold, follow_up("after-cold-boot", vec![]));
+    turn(&cold, &mut events, run).await;
+    mock.enqueue([mock_openai::ScriptedResponse::text_stream(
+        "second",
+        MODEL,
+        ["Started a second setup conversation."],
+    )]);
+    let reply = send(
+        &cold,
+        Command::Conversation(C::StartSetup(StartSetup {
+            thread: ThreadId::new("second-setup-thread").unwrap(),
+            submission_id: SubmissionId::new("setup-second").unwrap(),
+            expected_revision: snapshot(&cold).revision,
+            provider: "local".into(),
+            model: MODEL.into(),
+        })),
+    );
+    let second = reply.run_id.unwrap().as_str().parse().unwrap();
+    assert_ne!(second, run);
+    turn(&cold, &mut events, second).await;
+    let setups = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| {
+            r.path == "/v1/chat/completions"
+                && r.body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("You are the evorch setup assistant"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(setups.len(), 7);
+    for req in setups {
+        assert_eq!(req.body["model"], MODEL);
+        assert_eq!(req.body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            req.body["tools"][0]["function"]["name"],
+            "setup_propose_routing"
+        );
+    }
+    assert!(root.read_dir().unwrap().next().is_none());
+    cold.shutdown().await.unwrap();
+    drop(cold);
+
+    // A checkpoint alone cannot reissue authority on the next boot.
+    let sidebar = workspace_state::SidebarStore::new(options.config_dir.join("sidebar.json"));
+    let lock = sidebar.lock().unwrap();
+    let mut doc = sidebar.read(&lock).unwrap();
+    let saved = doc
+        .sidebar
+        .threads
+        .iter_mut()
+        .find(|row| row.id == workspace_state::ThreadId::new(thread.as_str()))
+        .unwrap();
+    assert!(saved.setup.take().is_some());
+    sidebar.write(&lock, &doc).unwrap();
+    drop(lock);
+    let count = mock.recorded_requests().len();
+    let mut no_authority = boot(options).await;
+    let refused = no_authority
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(resume, crate::provenance::local_desktop())
+        .unwrap_err();
+    assert!(refused.message.contains("Start a new setup conversation"));
+    assert!(!no_authority.runtime.list_agents().iter().any(|agent| {
+        agent.run_id == run
+            && matches!(
+                agent.phase,
+                AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
+            )
+    }));
+    no_authority.shutdown().await.unwrap();
+    assert_eq!(mock.recorded_requests().len(), count);
+}

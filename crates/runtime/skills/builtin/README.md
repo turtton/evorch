@@ -22,6 +22,13 @@ to a Worker with `delegate(..., load_skills=["git-best-practices"])`.
 This is guidance, not a commit hook, mandatory automatic loading, or permission
 to execute Git operations.
 
+`evorch-setup` is a product support skill for all evorch users, not a guide
+for developing this repository. Normal discovery and explicit loading follow
+the same filesystem precedence. The official Setup assistant starts in a
+reserved workspace and uses the embedded body on its first turn, independent
+of a same-name filesystem skill. Loading the skill is not an authorization to
+prepare or approve changes.
+
 ## evorch development guide
 
 The repository-local skill

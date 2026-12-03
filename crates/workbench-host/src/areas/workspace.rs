@@ -388,8 +388,20 @@ impl WorkspaceArea {
             return Ok(());
         };
         service
-            .register_thread(new)
+            .register_thread(new, None)
             .map_err(|reason| internal(&reason))
+    }
+
+    pub(crate) fn register_setup_thread(
+        &self,
+        new: &NewThread<'_>,
+        binding: workspace_state::SetupThreadBinding,
+    ) -> Result<(), WorkbenchError> {
+        self.inner
+            .as_ref()
+            .ok_or_else(crate::setup::unavailable)?
+            .register_thread(new, Some(binding))
+            .map_err(|_| crate::setup::unavailable())
     }
 
     pub(crate) fn retained_send_workspace(&self) -> Self {
@@ -738,13 +750,18 @@ impl Service {
         Ok(true)
     }
 
-    fn register_thread(&self, new: &NewThread<'_>) -> Result<(), String> {
+    fn register_thread(
+        &self,
+        new: &NewThread<'_>,
+        setup: Option<workspace_state::SetupThreadBinding>,
+    ) -> Result<(), String> {
         let id = ThreadId::new(new.thread.as_str());
-        if self
-            .registered
-            .lock()
-            .unwrap()
-            .contains(new.thread.as_str())
+        if setup.is_none()
+            && self
+                .registered
+                .lock()
+                .unwrap()
+                .contains(new.thread.as_str())
         {
             return Ok(());
         }
@@ -755,7 +772,10 @@ impl Service {
         let lock = self.store.lock().map_err(|e| e.to_string())?;
         let mut document = self.store.read(&lock).map_err(|e| e.to_string())?;
         document.prune_threads(&*deleted);
-        if document.sidebar.threads.iter().any(|t| t.id == id) {
+        if let Some(existing) = document.sidebar.threads.iter().find(|t| t.id == id) {
+            if setup.is_some() && existing.setup != setup {
+                return Err("setup thread identity conflict".into());
+            }
             self.registered
                 .lock()
                 .unwrap()
@@ -826,6 +846,16 @@ impl Service {
             .map_or_else(now_seconds, |lane| lane.created_at);
         if let Some(record) = document.sidebar.threads.iter_mut().find(|t| t.id == id) {
             record.model_preference = parent_preference;
+            if let Some(binding) = setup {
+                record.model_preference = Some(workspace_state::ModelPreference {
+                    profile: binding.provider.clone(),
+                    model: Some(binding.model.clone()),
+                    speed: Default::default(),
+                    daybreak: Default::default(),
+                    reasoning_effort: None,
+                });
+                record.setup = Some(binding);
+            }
             record.title_is_placeholder =
                 lane.is_none() && (new.title_by_model || title.is_empty());
             record.created_at = now;
@@ -1573,6 +1603,11 @@ impl Service {
             return;
         };
         for project in &document.sidebar.projects {
+            if project.id == workspace_state::ProjectId::new(crate::setup::PROJECT)
+                || runtime.setup_workspace() == Some(project.repo_root.as_path())
+            {
+                continue;
+            }
             runtime.set_project_trust(
                 project.repo_root.clone(),
                 match project.trust {

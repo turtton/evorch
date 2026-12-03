@@ -232,6 +232,9 @@ pub struct RunRestoreDescriptor {
     /// Conversation identity only; legacy snapshots did not record it.
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Comparison material only; a snapshot never grants Setup authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_binding: Option<uuid::Uuid>,
     #[serde(default)]
     pub lane_scope: Option<event_bus::LaneScope>,
     #[serde(default)]
@@ -689,15 +692,16 @@ fn write_snapshot_gated(
     }
     // Tool uncertainty is diagnostic history, not an execution configuration.
     // Preserve the independent authority-renewal reason even for interrupted runs.
-    let non_restorable_reason =
-        if state.task.parent.is_none() && unsupported.as_slice() == ["memory"] {
-            Some(ROOT_CONTEXT_RENEWAL_REQUIRED_REASON.into())
-        } else {
-            match unsupported.as_slice() {
-                [] => None,
-                _ => Some(format!("復元対象外の実行状態: {}", unsupported.join(", "))),
-            }
-        };
+    let non_restorable_reason = if config.purpose.setup_binding().is_some() {
+        Some(crate::setup::RENEWAL_REQUIRED.into())
+    } else if state.task.parent.is_none() && unsupported.as_slice() == ["memory"] {
+        Some(ROOT_CONTEXT_RENEWAL_REQUIRED_REASON.into())
+    } else {
+        match unsupported.as_slice() {
+            [] => None,
+            _ => Some(format!("復元対象外の実行状態: {}", unsupported.join(", "))),
+        }
+    };
     let (lifecycle_receipts, shutdown_dispatch_joins) = lifecycle::recoverable_receipts(
         &context.messages[..end],
         &context.provenance.lifecycle_receipts,
@@ -719,6 +723,7 @@ fn write_snapshot_gated(
         responses_replay: Some(context.responses_replay.for_saved_end(end)),
         admission_reservation_id: None,
         thread_id: state.thread_id.clone(),
+        setup_binding: config.purpose.setup_binding(),
         lane_scope: config.lane_scope,
         spawn_credits: state.budget.spawn_credits.clone(),
         harness_notice_pending: context.harness_notice_pending,

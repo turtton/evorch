@@ -228,7 +228,7 @@ pub(super) fn success(content: impl Into<String>) -> DispatchResult {
 /// An error message may be one line of serialized JSON (`{"code": ...}`), which
 /// the producers pass on as a `String`; the shape decides. Such a body is marked
 /// like [`serialize`] does. Any other message is plain text.
-pub(super) fn error(content: impl Into<String>) -> DispatchResult {
+pub(crate) fn error(content: impl Into<String>) -> DispatchResult {
     let mut result = ToolResult::error(content);
     let one_line_object = result.content.starts_with('{')
         && !result.content.contains('\n')

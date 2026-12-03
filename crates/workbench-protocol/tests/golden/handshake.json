@@ -10,6 +10,7 @@
         "questions.v1",
         "committed_bodies.v1",
         "safe_restart.v1",
+        "setup_assistant.v1",
         "conversation.v1"
       ],
       "core": "core-abc",

@@ -345,7 +345,7 @@ async fn saved_root_history_cannot_be_reused_while_its_incarnation_is_live() {
             .send_replace(phase);
         let error = fixture
             .runtime
-            .validate_history_restore(&record, &descriptor)
+            .validate_history_restore(&record, &descriptor, &RunConfig::default())
             .unwrap_err();
         assert!(error.to_string().contains("root_reconciliation_required"));
     }
@@ -357,7 +357,7 @@ async fn saved_root_history_cannot_be_reused_while_its_incarnation_is_live() {
         .send_replace(AgentRunPhase::Done);
     fixture
         .runtime
-        .validate_history_restore(&record, &descriptor)
+        .validate_history_restore(&record, &descriptor, &RunConfig::default())
         .unwrap();
 }
 

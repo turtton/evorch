@@ -282,6 +282,7 @@ pub(crate) struct Shared {
     /// in it.
     pub(crate) spawn_ledger: OnceLock<sandbox::SpawnLedger>,
     /// Trust the host declared per canonical project root; undeclared roots keep the shared rules' trust.
+    pub(crate) setup: OnceLock<(PathBuf, Arc<dyn crate::setup::SetupProposalSink>)>,
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
     pub(crate) allowed_directories: Mutex<HashMap<PathBuf, sandbox::LivePaths>>,
@@ -947,6 +948,7 @@ impl AgentRuntime {
                 run_ids: crate::run_ids::RunIds::default(),
                 active_project_root: Mutex::new(None),
                 projects: Mutex::new(HashMap::new()),
+                setup: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
@@ -1400,6 +1402,7 @@ impl AgentRuntime {
                 run_ids: crate::run_ids::RunIds::default(),
                 active_project_root: Mutex::new(None),
                 projects: Mutex::new(HashMap::new()),
+                setup: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
@@ -1777,6 +1780,10 @@ impl AgentRuntime {
             })
             .or(config.lane_scope);
         self.shared.bind_project(parent, &mut config);
+        if let Err(error) = self.shared.validate_setup_project(parent, role, &config) {
+            self.fail_admission(run_id, parent, &config, error.clone());
+            return Err(error);
+        }
         let scratch_admission = if self
             .shared
             .sandbox_root
@@ -2085,6 +2092,13 @@ impl AgentRuntime {
             config.budget = config.budget.clone().with_unlimited_resources();
         }
         self.shared.bind_project(parent, &mut config);
+        if self
+            .shared
+            .validate_setup_project(parent, role, &config)
+            .is_err()
+        {
+            return None;
+        }
         let start_capture = start_thread.zip(
             self.shared
                 .run_project(&config)
@@ -4030,9 +4044,15 @@ impl AgentRuntime {
         preference: Option<crate::ModelPreference>,
     ) -> Result<(), RuntimeError> {
         self.validate_run_mutation(run_id)?;
-        self.entry(run_id)?
-            .model_preference_tx
-            .send_replace(preference);
+        let entry = self.entry(run_id)?;
+        if entry.config.purpose.setup_binding().is_some()
+            && entry.config.model_preference != preference
+        {
+            return Err(RuntimeError::Model {
+                reason: "The model of a setup conversation cannot be changed.".into(),
+            });
+        }
+        entry.model_preference_tx.send_replace(preference);
         Ok(())
     }
 

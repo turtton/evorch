@@ -963,6 +963,11 @@ fn settings_menu(ui: &mut Ui, state: &FooterState<'_>, effects: &mut Vec<Effect>
     {
         open(effects, FeatureId::Evaluation);
     }
+    if shown(FeatureId::Settings)
+        && menu_item(ui, icons::STACK_SIMPLE, "Setup assistant…", Some("Help"))
+    {
+        effects.push(Effect::Settings(SettingsIntent::SetupAssistant));
+    }
     panels_menu(ui, state, effects);
     if menu_item(ui, icons::ARROW_COUNTER_CLOCKWISE, "Reset layout", None) {
         effects.push(Effect::ResetLayout);

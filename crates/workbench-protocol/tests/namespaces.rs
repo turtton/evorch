@@ -202,12 +202,20 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
 }
 
 #[test]
-fn the_core_offers_an_explicit_implemented_set_without_safe_restart() {
-    assert!(!Capability::IMPLEMENTED.contains(&Capability::SafeRestart));
+fn the_core_offers_an_explicit_set_with_restart_and_setup_conditional_on_composition() {
+    let conditional = [Capability::SafeRestart, Capability::SetupAssistant];
+    assert!(
+        conditional
+            .iter()
+            .all(|c| !Capability::IMPLEMENTED.contains(c))
+    );
     for capability in Capability::IMPLEMENTED {
         assert!(Capability::ALL.contains(&capability));
     }
-    assert_eq!(Capability::IMPLEMENTED.len(), Capability::ALL.len() - 1);
+    assert_eq!(
+        Capability::IMPLEMENTED.len(),
+        Capability::ALL.len() - conditional.len()
+    );
     // A reserved namespace has no operation, so none has a capability to
     // advertise; whatever an implemented one asks for must be offered.
     for info in NAMESPACES {
@@ -216,10 +224,16 @@ fn the_core_offers_an_explicit_implemented_set_without_safe_restart() {
         }
     }
     for command in all_commands() {
-        assert!(Capability::IMPLEMENTED.contains(&command.required_capability()));
+        assert!(
+            Capability::IMPLEMENTED.contains(&command.required_capability())
+                || conditional.contains(&command.required_capability())
+        );
     }
     for query in all_queries() {
-        assert!(Capability::IMPLEMENTED.contains(&query.required_capability()));
+        assert!(
+            Capability::IMPLEMENTED.contains(&query.required_capability())
+                || conditional.contains(&query.required_capability())
+        );
     }
 }
 

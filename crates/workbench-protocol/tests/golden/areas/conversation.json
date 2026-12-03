@@ -1,4 +1,17 @@
 {
+  "command/conversation/start_setup": {
+    "payload": {
+      "payload": {
+        "expected_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "local-chat",
+        "provider": "local",
+        "submission_id": "sub-setup",
+        "thread": "setup-1"
+      },
+      "type": "start_setup"
+    },
+    "type": "conversation"
+  },
   "query/conversation/get_input_draft": {
     "payload": {
       "payload": {
@@ -6,6 +19,25 @@
         "thread": "thread-1"
       },
       "type": "get_input_draft"
+    },
+    "type": "conversation"
+  },
+  "query/conversation/get_setup_availability": {
+    "payload": {
+      "payload": {},
+      "type": "get_setup_availability"
+    },
+    "type": "conversation"
+  },
+  "query/conversation/get_setup_review": {
+    "payload": {
+      "payload": {
+        "page": {
+          "limit": 50
+        },
+        "thread": "setup-1"
+      },
+      "type": "get_setup_review"
     },
     "type": "conversation"
   },
@@ -21,6 +53,43 @@
         "thread": "thread-1"
       },
       "type": "input_draft"
+    },
+    "type": "conversation"
+  },
+  "query_reply/conversation/setup_availability": {
+    "payload": {
+      "payload": {
+        "started_without_providers": true
+      },
+      "type": "setup_availability"
+    },
+    "type": "conversation"
+  },
+  "query_reply/conversation/setup_review": {
+    "payload": {
+      "payload": {
+        "review": {
+          "prepare_id": "proposal-1",
+          "provider": "local",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "thread": "setup-1"
+        }
+      },
+      "type": "setup_review"
+    },
+    "type": "conversation"
+  },
+  "ui_event/conversation/setup_review_ready": {
+    "payload": {
+      "payload": {
+        "review": {
+          "prepare_id": "proposal-1",
+          "provider": "local",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "thread": "setup-1"
+        }
+      },
+      "type": "setup_review_ready"
     },
     "type": "conversation"
   }

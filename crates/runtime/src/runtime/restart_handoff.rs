@@ -529,6 +529,14 @@ impl AgentRuntime {
         ),
         RuntimeError,
     > {
+        let mcp = if config.purpose.setup_binding().is_some() {
+            if mcp.is_some_and(|snapshot| !snapshot.tools.is_empty()) {
+                return Err(error(crate::setup::START_AGAIN));
+            }
+            None
+        } else {
+            mcp
+        };
         let project = self.shared.run_project(config);
         let shared =
             super::loop_shared_for(&Arc::downgrade(&self.shared), project.as_deref(), None)
@@ -573,15 +581,21 @@ impl AgentRuntime {
             },
         );
         // Compare provider-visible tools, not the wider authorized catalog.
-        let effective = match validated_edit {
-            Some(edit) => crate::edit_tools::narrow(&effective, edit),
-            None => crate::edit_tools::preview(
-                model.as_ref(),
-                &run.to_string(),
-                role,
-                config.category.as_deref(),
-                &effective,
-            )?,
+        let effective = if config.purpose.setup_binding().is_some() {
+            // Setup has no editing interface and may have no Worker route.
+            // Recovery already validated its explicit model against the wire.
+            effective
+        } else {
+            match validated_edit {
+                Some(edit) => crate::edit_tools::narrow(&effective, edit),
+                None => crate::edit_tools::preview(
+                    model.as_ref(),
+                    &run.to_string(),
+                    role,
+                    config.category.as_deref(),
+                    &effective,
+                )?,
+            }
         };
         let catalog = self.validated_restart_builtin_catalog(&shared.executor, &effective)?;
         let mut candidate = input.clone();

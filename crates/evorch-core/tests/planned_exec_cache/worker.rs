@@ -106,7 +106,9 @@ async fn run_async(root: PathBuf) {
         },
     )
     .unwrap();
-    let old_catalog = std::env::var("EVORCH_EXEC_CACHE_OLD_CATALOG").unwrap() == "1";
+    let predecessor_catalog = std::env::var("EVORCH_EXEC_CACHE_OLD_CATALOG").unwrap();
+    let old_catalog = predecessor_catalog == "1";
+    let before_setup_catalog = predecessor_catalog == "before-setup";
     let model = Arc::new(WithoutArtifactTool(
         model,
         Arc::new(AtomicBool::new(old_catalog)),
@@ -160,11 +162,16 @@ async fn run_async(root: PathBuf) {
             None,
         )
     };
-    if old_catalog {
+    if old_catalog || before_setup_catalog {
         // The fixture ELF represents a different compiled builtin catalog. Both
         // the live model and the M2 factory must agree on the missing tool.
         let mut catalog = host.runtime.restart_builtin_tool_catalog(&[]);
-        catalog.retain(|tool| tool.name != "inspect_artifact");
+        let omitted = if before_setup_catalog {
+            "setup_propose_routing"
+        } else {
+            "inspect_artifact"
+        };
+        catalog.retain(|tool| tool.name != omitted);
         host.runtime
             .set_restart_builtin_catalog_for_fixture(catalog)
             .unwrap();

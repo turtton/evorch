@@ -15,6 +15,11 @@ mod without_artifact_tool;
 use planned_exec_cache::{Scenario, check};
 
 #[tokio::test(flavor = "multi_thread")]
+async fn raw_exec_adding_hidden_setup_tool_is_not_a_tools_only_boundary() {
+    check(Scenario::BeforeSetupCatalog).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn raw_exec_different_build_unchanged_catalog_preserves_cache_prefix() {
     check(Scenario::SameCatalog).await;
 }
