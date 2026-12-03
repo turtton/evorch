@@ -37,6 +37,9 @@ serde_json = { workspace = true }
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 thiserror = { workspace = true }
 toml = { workspace = true }
+# The Config file editor colours TOML from the error-recovering lexer and event parser that
+# `toml` already links; see crates/gui/src/core_client/features/settings/config_file/syntax.rs.
+toml_parser = "1.1"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }

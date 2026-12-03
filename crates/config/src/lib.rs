@@ -10,6 +10,7 @@ pub mod binding_change;
 pub mod discord_contract;
 pub mod discord_epoch;
 pub mod discord_trust;
+mod editor_catalog;
 mod env;
 pub mod error;
 pub mod load;
@@ -40,6 +41,7 @@ pub use discord_contract::{
 };
 pub use discord_epoch::{ConnectionGeneration, DiscordEpochLedger, DiscordEpochs, PolicyVersion};
 pub use discord_trust::{MessageMentions, RoleResolution, TrustDecision, Visibility};
+pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, project_cpu_limit, project_main_config_path,

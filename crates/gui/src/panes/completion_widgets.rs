@@ -73,6 +73,7 @@ pub fn completion_list(
                     CompletionKind::File => icons::FILE,
                     CompletionKind::Dir => icons::FOLDER,
                     CompletionKind::Skill => icons::SPARKLE,
+                    CompletionKind::Setting => icons::GEAR,
                 };
                 ui.label(egui::RichText::new(icon).color(palette().TEXT_MUTED));
                 // The theme's selection fill hides default text; keep the label legible.
