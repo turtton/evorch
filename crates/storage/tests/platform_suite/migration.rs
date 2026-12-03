@@ -156,7 +156,9 @@ const EXPECTED_TABLES: [&str; 139] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 127] = [
+const EXPECTED_INDICES: [&str; 129] = [
+    "idx_issue_submission_previews",
+    "idx_issue_submission_problem",
     "reminder_creation",
     "reminder_due",
     "reminder_history",
@@ -474,7 +476,7 @@ fn newer_schema_version_is_rejected() {
     let path = database_path(&temp_dir);
     let connection = Connection::open(&path).expect("raw database must open");
     connection
-        .pragma_update(None, "user_version", 99_u32)
+        .pragma_update(None, "user_version", LATEST_SCHEMA + 1)
         .expect("user_version must be writable");
     drop(connection);
 
@@ -485,7 +487,7 @@ fn newer_schema_version_is_rejected() {
     assert_eq!(
         error,
         StorageError::SchemaTooNew {
-            found: 99,
+            found: LATEST_SCHEMA + 1,
             supported: LATEST_SCHEMA,
         }
     );
