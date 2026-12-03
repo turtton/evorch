@@ -314,7 +314,10 @@ pub mod test_support {
         )
     }
     pub fn local() -> (TransportAuthority, Lease) {
-        let (proof, lease) = issue(Source::Local, "local-contract", None);
+        local_as("local-contract")
+    }
+    pub fn local_as(subject: &str) -> (TransportAuthority, Lease) {
+        let (proof, lease) = issue(Source::Local, subject, None);
         (TransportAuthority(Some(proof)), lease)
     }
     pub fn web(subject: &str, deadline: tokio::time::Instant) -> (VerifiedWebPrincipal, Lease) {

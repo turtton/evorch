@@ -170,6 +170,63 @@ fn conflict(role: &str, reason: String) -> InitialRoutingRow {
     }
 }
 
+enum RouteCheck<'a> {
+    Missing,
+    MissingProvider(&'a str),
+    InvalidModel,
+}
+
+// PR2's routing preview and the diagnostic projection use the same target
+// resolution, but only the preview needs to name the user's routes or models.
+fn checked_route<'a>(
+    config: &'a Config,
+    route: &str,
+) -> Result<&'a [RouteCandidateConfig], RouteCheck<'a>> {
+    let candidates = config
+        .routing
+        .routes
+        .get(route)
+        .filter(|c| !c.is_empty())
+        .ok_or(RouteCheck::Missing)?;
+    for candidate in candidates {
+        if !config.providers.contains_key(&candidate.profile) {
+            return Err(RouteCheck::MissingProvider(&candidate.profile));
+        }
+        if candidate
+            .model_id(&config.providers)
+            .is_none_or(str::is_empty)
+            || candidate.kind(&config.providers) != Some(ModelKind::Chat)
+        {
+            return Err(RouteCheck::InvalidModel);
+        }
+    }
+    Ok(candidates)
+}
+
+pub(super) fn diagnostic_routes(config: &Config) -> crate::setup_diagnostics::Routes {
+    use crate::setup_diagnostics::RouteState;
+    INITIAL_ROLES.map(|role| {
+        let Ok(binding) = config.agents.binding_for(role, None) else {
+            return RouteState::Unknown;
+        };
+        let mut state = RouteState::ResolvedInConfig;
+        for entry in binding.models {
+            match checked_route(config, &entry.route) {
+                Ok(candidates)
+                    if candidates.iter().all(|candidate| {
+                        enabled_chat(
+                            &config.providers[&candidate.profile],
+                            candidate.model_id(&config.providers).unwrap_or_default(),
+                        )
+                    }) => {}
+                Err(RouteCheck::Missing) => state = RouteState::Missing,
+                _ => return RouteState::InvalidTarget,
+            }
+        }
+        state
+    })
+}
+
 fn chain_view(
     config: &Config,
     local: &Config,
@@ -178,23 +235,18 @@ fn chain_view(
     let mut chains = Vec::new();
     for entry in entries {
         let route = &entry.route;
-        let Some(candidates) = config.routing.routes.get(route).filter(|c| !c.is_empty()) else {
-            return Err(format!("routing.routes.{route} is missing or empty."));
-        };
+        let candidates = checked_route(config, route).map_err(|why| match why {
+            RouteCheck::Missing => format!("routing.routes.{route} is missing or empty."),
+            RouteCheck::MissingProvider(profile) => {
+                format!("routing.routes.{route} refers to missing provider {profile:?}.")
+            }
+            RouteCheck::InvalidModel => {
+                format!("routing.routes.{route} must resolve to chat models.")
+            }
+        })?;
         let mut chain = Vec::new();
         for candidate in candidates {
-            if !config.providers.contains_key(&candidate.profile) {
-                return Err(format!(
-                    "routing.routes.{route} refers to missing provider {:?}.",
-                    candidate.profile
-                ));
-            }
             let model = candidate.model_id(&config.providers).unwrap_or_default();
-            if model.is_empty() || candidate.kind(&config.providers) != Some(ModelKind::Chat) {
-                return Err(format!(
-                    "routing.routes.{route} must resolve to chat models."
-                ));
-            }
             chain.push(format!(
                 "{:?}/{model:?} ({}; speed: {}; daybreak: {}; auto: {})",
                 candidate.profile,
@@ -208,7 +260,12 @@ fn chain_view(
                 candidate.auto
             ));
         }
-        let source = if local.routing.routes.get(route) == Some(candidates) {
+        let source = if local
+            .routing
+            .routes
+            .get(route)
+            .is_some_and(|local| local.as_slice() == candidates)
+        {
             "config.toml"
         } else {
             "effective layers (config.d)"

@@ -597,6 +597,24 @@ impl DiagnosticsFeature {
             self.run = Some(run);
             self.context_due = true;
         }
+        let selected = ctx.selection();
+        if let (Some(project), Some(run)) = (&selected.project, &self.run)
+            && project.as_str() != workbench_protocol::conversation::SETUP_PROJECT_ID
+            && ui
+                .add_enabled(
+                    ctx.connected(),
+                    egui::Button::new("Choose a failure for setup support…"),
+                )
+                .clicked()
+        {
+            ctx.settings(super::settings::SettingsIntent::DiagnoseSetup(Some(
+                workbench_protocol::namespaces::diagnostics::SetupFailureScope {
+                    project: project.clone(),
+                    thread,
+                    run: run.clone(),
+                },
+            )));
+        }
         ui.separator();
         if std::mem::take(&mut self.context_due) || refresh {
             self.begin_context(ctx);

@@ -8615,6 +8615,7 @@ dependencies = [
  "base64 0.22.1",
  "browser",
  "catalog",
+ "chrono",
  "config",
  "core-instance",
  "eval",

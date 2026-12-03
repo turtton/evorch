@@ -293,7 +293,6 @@ impl HostBackend {
                     "management facade not registered",
                 ));
             }
-            let verified = workbench_host::issue_submission::verified_local(&context);
             let provenance = context.provenance().clone();
             if self.closing.load(Ordering::SeqCst) {
                 return Err(error(ErrorCode::Busy, "core is draining"));
@@ -312,7 +311,7 @@ impl HostBackend {
                         &id,
                         command,
                         provenance,
-                        verified,
+                        Some(&context),
                     );
                     drop(host);
                     deferred = archive_waiting;
@@ -334,21 +333,26 @@ impl HostBackend {
                     }
                     // The transport's provenance, as for commands: never a surface
                     // or owner the request body names.
-                    host.handle_verified_query(&request.session_id, &query, &provenance, verified)
-                        .map(|reply| {
-                            ReplyPayload::Query(match reply {
-                                workbench_protocol::queries::QueryReply::Lifecycle(
-                                    LifecycleReply::CoreStatus(status),
-                                ) => workbench_protocol::queries::QueryReply::Lifecycle(
-                                    LifecycleReply::CoreStatus(self.transport_status(
-                                        status,
-                                        host.renderer_reconnect_grace(),
-                                        host.service().restart_gate().running_invocations(),
-                                    )),
-                                ),
-                                reply => reply,
-                            })
+                    host.handle_verified_query(
+                        &request.session_id,
+                        &query,
+                        &provenance,
+                        Some(&context),
+                    )
+                    .map(|reply| {
+                        ReplyPayload::Query(match reply {
+                            workbench_protocol::queries::QueryReply::Lifecycle(
+                                LifecycleReply::CoreStatus(status),
+                            ) => workbench_protocol::queries::QueryReply::Lifecycle(
+                                LifecycleReply::CoreStatus(self.transport_status(
+                                    status,
+                                    host.renderer_reconnect_grace(),
+                                    host.service().restart_gate().running_invocations(),
+                                )),
+                            ),
+                            reply => reply,
                         })
+                    })
                 }
                 RequestBody::Control(_) => Err(error(
                     ErrorCode::InvalidRequest,

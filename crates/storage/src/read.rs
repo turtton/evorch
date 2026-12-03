@@ -777,6 +777,24 @@ impl Database {
     ///
     /// # Errors
     /// Returns an error if SQLite access or row decoding fails.
+    pub fn scoped_failed_attempts(
+        &self,
+        project_id: &str,
+        project_root: &str,
+        thread: &str,
+        run: &str,
+        exact: Option<&str>,
+    ) -> Result<Option<Vec<crate::usage::FailedAttempt>>, StorageError> {
+        crate::repo::usage::scoped_failed_attempts(
+            &self.conn,
+            project_id,
+            project_root,
+            thread,
+            run,
+            exact,
+        )
+    }
+
     pub fn usage_requests_for_runs(
         &self,
         run_ids: &[String],

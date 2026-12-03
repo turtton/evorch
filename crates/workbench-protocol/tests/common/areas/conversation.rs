@@ -19,7 +19,7 @@ pub fn samples() -> AreaSamples {
         name: "conversation",
         commands: vec![de::<Command>(json!({"type": "conversation", "payload": {
             "type": "start_setup", "payload": { "thread": "setup-1", "submission_id": "sub-setup",
-                "expected_revision": revision, "provider": "local", "model": "local-chat" }}}))],
+                "expected_revision": revision, "provider": "local", "model": "local-chat", "summary_ref": "diagnosis-1" }}}))],
         queries: vec![
             de::<Query>(
                 json!({"type": "conversation", "payload": { "type": "get_setup_availability", "payload": {} }}),

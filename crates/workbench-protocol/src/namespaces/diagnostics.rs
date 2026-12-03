@@ -7,7 +7,7 @@
 //! shared files of the protocol belong to the integration PRs:
 //!
 //! * [`ReadOutcome`] is how a *read operation* answers. Every query of these
-//!   namespaces that may touch a file or a database names a client-chosen
+//!   namespaces that runs as a background operation names a client-chosen
 //!   [`OperationId`]. The core answers at once with the operation's
 //!   [`OperationView`] and, once it is `Ready`, with the data. Asking again with
 //!   the same id and the same request joins the operation (and returns the
@@ -20,6 +20,11 @@
 //!
 //! The operation table is memory only: an operation does not survive a restart
 //! of the core (the instance epoch changes) and a read is simply asked again.
+//! Setup diagnostics instead return a bounded, connection-scoped local view
+//! directly; neither evidence nor selection refs appear in events/receipts.
+mod setup;
+pub use setup::*;
+
 use crate::{
     handshake::{Capability, WireLimits},
     ids::{OperationId, RunId},
@@ -49,6 +54,8 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_run_usage",
     "get_live_usage",
     "get_provider_quotas",
+    "get_setup_summary",
+    "list_setup_failures",
 ];
 pub const EVENT_TYPES: &[&str] = &[
     "diagnostics_operation_changed",
@@ -332,6 +339,8 @@ pub struct GetRunContext {
     deny_unknown_fields
 )]
 pub enum DiagnosticsQuery {
+    ListSetupFailures(SetupFailureScope),
+    GetSetupSummary(GetSetupSummary),
     GetUsageSummary(GetUsageSummary),
     GetRunContext(GetRunContext),
     GetDiagnosticsOperation(OperationTarget),
@@ -348,6 +357,7 @@ impl DiagnosticsQuery {
 
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
+            Self::ListSetupFailures(_) | Self::GetSetupSummary(_) => Ok(()),
             Self::GetUsageSummary(_)
             | Self::GetDiagnosticsOperation(_)
             | Self::GetThreadUsage(_)
@@ -367,6 +377,8 @@ impl DiagnosticsQuery {
     deny_unknown_fields
 )]
 pub enum DiagnosticsReply {
+    SetupFailures(SetupFailureList),
+    SetupSummary(SetupSummaryView),
     Usage(Box<ReadOutcome<UsageSummary>>),
     Context(Box<ReadOutcome<RunContext>>),
     Operation(OperationView),
@@ -379,6 +391,8 @@ pub enum DiagnosticsReply {
 impl DiagnosticsReply {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
+            Self::SetupFailures(list) => list.validate(),
+            Self::SetupSummary(summary) => summary.validate(),
             Self::Usage(outcome) => outcome.validate_with(UsageSummary::validate),
             Self::Context(outcome) => outcome.validate_with(RunContext::validate),
             Self::Operation(view) => view.validate(),

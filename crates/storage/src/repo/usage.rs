@@ -379,3 +379,129 @@ fn to_i64(value: u64, name: &'static str) -> Result<i64, StorageError> {
 fn from_i64(value: i64, name: &'static str) -> Result<u64, StorageError> {
     u64::try_from(value).map_err(|_| StorageError::OutOfRange(name))
 }
+
+/// Resolve ownership and read evidence in the same SQLite snapshot. An empty
+/// result for a valid run differs from an absent/unknown binding. The mutable
+/// usage attribution table is deliberately not consulted.
+pub fn scoped_failed_attempts(
+    conn: &Connection,
+    project_id: &str,
+    project_root: &str,
+    thread: &str,
+    run: &str,
+    exact: Option<&str>,
+) -> Result<Option<Vec<crate::usage::FailedAttempt>>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT u.request_id, u.at_ns,
+                CASE WHEN length(CAST(u.failure AS BLOB)) <= 32 THEN u.failure END,
+                CASE WHEN length(CAST(u.role AS BLOB)) <= 32 THEN u.role END
+           FROM thread_runs tr JOIN threads t ON t.thread_id = tr.thread_id
+           LEFT JOIN usage_requests u ON u.run_id = tr.run_id AND u.status = 'failed'
+             AND length(CAST(u.request_id AS BLOB)) BETWEEN 1 AND 128
+             AND (?5 IS NULL OR u.request_id = ?5)
+          WHERE tr.run_id = ?1 AND t.thread_id = ?2 AND t.project_root = ?3
+            AND (t.project_id IS NULL OR t.project_id = ?4)
+            AND NOT EXISTS (SELECT 1 FROM thread_tombstones WHERE thread_id = t.thread_id)
+            AND NOT EXISTS (SELECT 1 FROM run_tombstones WHERE run_id = tr.run_id)
+          ORDER BY u.at_ns DESC, u.request_id DESC LIMIT ?6",
+    )?;
+    let mut rows = stmt.query(params![
+        run,
+        thread,
+        project_root,
+        project_id,
+        exact,
+        if exact.is_some() { 1 } else { 20 }
+    ])?;
+    let mut attempts = None;
+    while let Some(row) = rows.next()? {
+        let attempts = attempts.get_or_insert_with(Vec::new);
+        if let Some(request_id) = row.get(0)? {
+            attempts.push(crate::usage::FailedAttempt {
+                request_id,
+                at_ns: row.get(1)?,
+                failure: row.get(2)?,
+                role: row.get(3)?,
+            });
+        }
+    }
+    Ok(attempts)
+}
+
+#[cfg(test)]
+mod setup_evidence_tests {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn setup_reader_uses_only_authoritative_binding_and_failed_attempt_columns() {
+        let db = crate::Database::open_in_memory().unwrap();
+        db.conn.execute_batch("INSERT INTO threads (thread_id,project_id,project_root,created_at_ns,updated_at_ns,source) VALUES
+              ('t','p','/registered',0,0,'host'), ('u','q','/alternate',0,0,'host'), ('unknown','p',NULL,0,0,'host');
+            INSERT INTO thread_runs VALUES ('r','t','r',0), ('other','u','other',0), ('unbound','unknown','unbound',0);
+            INSERT INTO usage_run_threads (run_id,thread_id,project_id) VALUES ('other','t','p');
+            INSERT INTO usage_requests(request_id,at_ns,provider,model,run_id,status,failure,role)
+                VALUES ('ok',3,'private','private','r','ok',NULL,NULL),
+                       ('f',2,'private','private','r','failed','Auth','worker'),
+                       ('g',1,'private','private','r','failed','Timeout','worker'),
+                       ('other-f',5,'private','private','other','failed','Auth','worker');
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<22)
+                INSERT INTO usage_requests(request_id,at_ns,provider,model,run_id,status,failure)
+                SELECT printf('older%02d',i), 0, 'private', 'private', 'r', 'failed', 'Transport' FROM n;").unwrap();
+        db.conn
+            .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Select | AuthAction::Function { .. } | AuthAction::Recursive => {
+                    Authorization::Allow
+                }
+                AuthAction::Read {
+                    table_name,
+                    column_name,
+                } => match (table_name, column_name) {
+                    (
+                        "usage_requests",
+                        "request_id" | "at_ns" | "failure" | "role" | "run_id" | "status",
+                    )
+                    | ("threads", "thread_id" | "project_id" | "project_root")
+                    | ("thread_runs", "run_id" | "thread_id")
+                    | ("thread_tombstones", "thread_id")
+                    | ("run_tombstones", "run_id") => Authorization::Allow,
+                    _ => Authorization::Deny,
+                },
+                _ => Authorization::Deny,
+            }))
+            .unwrap();
+        let read = |root, thread, run, exact| {
+            db.scoped_failed_attempts("p", root, thread, run, exact)
+                .unwrap()
+        };
+        let rows = read("/registered", "t", "r", None).unwrap();
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows[0].request_id, "f");
+        assert_eq!(rows[1].request_id, "g");
+        assert_eq!(
+            read("/registered", "t", "r", Some("g")).unwrap()[0].at_ns,
+            1
+        );
+        assert!(
+            read("/registered", "t", "r", Some("ok"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read("/registered", "t", "r", Some("other-f"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(read("/registered", "t", "other", None).is_none());
+        assert!(read("/alternate", "t", "r", None).is_none());
+        assert!(read("/registered", "unknown", "unbound", None).is_none());
+        db.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert!(super::roll_up_before(&db.conn, 2).unwrap() > 0);
+        assert!(read("/registered", "t", "r", Some("g")).unwrap().is_empty());
+        db.conn
+            .execute("INSERT INTO thread_tombstones VALUES ('t','t',0)", [])
+            .unwrap();
+        assert!(read("/registered", "t", "r", None).is_none());
+    }
+}

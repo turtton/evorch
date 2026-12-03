@@ -312,8 +312,12 @@ fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
         commands::{Command, CommandResult, ComposerRole, SendChat},
         conversation::{ConversationCommand, ConversationResult, StartSetup},
         handshake::{Capability, LocalSurface},
-        ids::{SubmissionId, ThreadId},
+        ids::{OperationId, ProjectId, SubmissionId, ThreadId},
         namespaces::{
+            diagnostics::{
+                DiagnosticsQuery, DiagnosticsReply, GetSetupSummary, SetupFailureScope,
+                SetupFailureSelection,
+            },
             lifecycle::AdminId,
             settings::{SettingsQuery, SettingsReply},
         },
@@ -321,10 +325,18 @@ fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
     };
     let artifact = ProductArtifact::require();
     let env = IsolatedEnv::new();
+    const ORDINARY: &str = "Fixture private original conversation body";
+    const SECRET: &str = "f4p-offline-key";
+    const TIME: &str = "2023-11-14T22:13:20Z";
+    let (ordinary_gate, ordinary_arrived) = ResponseGate::new();
+    let (ordinary_next, ordinary_next_arrived) = ResponseGate::new();
+    let (ordinary_after, ordinary_after_arrived) = ResponseGate::new();
     let (first_gate, first_arrived) = ResponseGate::new();
     let (after_gate, after_arrived) = ResponseGate::new();
     let (next_gate, next_arrived) = ResponseGate::new();
     let mock = MockProvider::scripted(vec![
+        ScriptedResponse::text_stream("ordinary-first", "mock-model", ["Local ordinary session."])
+            .with_gate(ordinary_gate.clone()),
         ScriptedResponse::tool_call(
             "proposal",
             "mock-model",
@@ -339,6 +351,12 @@ fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
             ["The proposal is ready for review."],
         )
         .with_gate(first_gate.clone()),
+        ScriptedResponse::text_stream(
+            "ordinary-next",
+            "mock-model",
+            ["The ordinary session continues."],
+        )
+        .with_gate(ordinary_next.clone()),
         ScriptedResponse::text_stream("after", "mock-model", ["The setup session continues."])
             .with_gate(after_gate.clone()),
         ScriptedResponse::text_stream(
@@ -347,8 +365,17 @@ fn waiting_setup_survives_public_restart_without_a_tools_boundary() {
             ["The next turn preserves the context."],
         )
         .with_gate(next_gate.clone()),
+        ScriptedResponse::text_stream(
+            "ordinary-after",
+            "mock-model",
+            ["Ordinary session restored."],
+        )
+        .with_gate(ordinary_after.clone()),
     ]);
     let _release = [
+        ReleaseOnDrop(ordinary_gate.clone()),
+        ReleaseOnDrop(ordinary_next.clone()),
+        ReleaseOnDrop(ordinary_after.clone()),
         ReleaseOnDrop(first_gate.clone()),
         ReleaseOnDrop(after_gate.clone()),
         ReleaseOnDrop(next_gate.clone()),
@@ -363,6 +390,13 @@ base_url = "{}"
 api_key_env = "{KEY_ENV}"
 models = ["mock-model"]
 default_model = "mock-model"
+[[routing.routes.orchestrator]]
+profile = "local"
+[[routing.routes.worker]]
+profile = "local"
+# Keep the fixed-time failure until the scope tests are finished.
+[metrics]
+retention_days = 0
 [compaction]
 context_window_tokens = 1000000
 "#,
@@ -383,7 +417,7 @@ context_window_tokens = 1000000
         .build()
         .unwrap();
     let thread = ThreadId::new("public-setup-thread").unwrap();
-    let (run, project, epoch, clients) = runtime.block_on(async {
+    let (run, ordinary_run, project, epoch, clients, summary) = runtime.block_on(async {
         let desktop = connect(&ready.socket, "setup-desktop", LocalSurface::Desktop).await;
         assert!(
             desktop
@@ -398,18 +432,41 @@ context_window_tokens = 1000000
         else {
             panic!("settings snapshot");
         };
-        let reply = desktop
-            .command(Command::Conversation(ConversationCommand::StartSetup(
-                StartSetup {
-                    thread: thread.clone(),
-                    submission_id: SubmissionId::new("setup-before").unwrap(),
-                    expected_revision: snapshot.revision,
-                    provider: "local".into(),
-                    model: "mock-model".into(),
-                },
-            )))
-            .await
-            .unwrap();
+        let ordinary = desktop.command(public_restart_product::chat("ordinary-before", ORDINARY)).await.unwrap();
+        let ordinary_run = ordinary.run_id.unwrap();
+        finish_turn(&desktop, ordinary_run.as_str(), &ordinary_gate, &ordinary_arrived).await;
+        // Seed one previous failed attempt for this real, registered run. The
+        // provider script remains reserved for the cache-sensitive turns.
+        let db = rusqlite::Connection::open(env.config_dir().join("evorch-events.db")).unwrap();
+        db.execute("INSERT INTO usage_requests (request_id, at_ns, provider, model, run_id, role, status, failure)
+          VALUES ('fixture-attempt', 1700000000000000000, 'https://user:fixture-url-password@provider.invalid', 'fixture-bad-model', ?1, 'orchestrator', 'failed', 'Timeout')", [ordinary_run.as_str()]).unwrap();
+        drop(db);
+        let request_count = mock.0.recorded_requests().len();
+        let scope = SetupFailureScope { project: ProjectId::new("p").unwrap(), thread: ThreadId::new("restart-thread").unwrap(), run: ordinary_run.clone() };
+        let QueryReply::Diagnostics(DiagnosticsReply::SetupFailures(list)) = desktop.query(Query::Diagnostics(DiagnosticsQuery::ListSetupFailures(scope.clone()))).await.unwrap() else { panic!("candidate list"); };
+        assert_eq!(list.candidates.len(), 1);
+        assert_eq!(list.candidates[0].at_utc.as_deref(), Some(TIME));
+        let selection = SetupFailureSelection { scope, list_ref: list.list_ref, failure_ref: list.candidates[0].failure_ref.clone() };
+        let get = Query::Diagnostics(DiagnosticsQuery::GetSetupSummary(GetSetupSummary { selection: Some(selection) }));
+        let QueryReply::Diagnostics(DiagnosticsReply::SetupSummary(summary)) = desktop.query(get.clone()).await.unwrap() else { panic!("setup summary"); };
+        let QueryReply::Diagnostics(DiagnosticsReply::SetupSummary(same_text)) = desktop.query(get).await.unwrap() else { panic!("second summary"); };
+        assert_eq!(same_text.text, summary.text);
+        assert_ne!(summary.summary_ref, same_text.summary_ref);
+        let cmd = StartSetup {
+            summary_ref: Some(summary.summary_ref.clone()),
+            thread: thread.clone(),
+            submission_id: SubmissionId::new("setup-before").unwrap(),
+            expected_revision: snapshot.revision,
+            provider: "local".into(),
+            model: "mock-model".into(),
+        };
+        let start = |cmd| Command::Conversation(ConversationCommand::StartSetup(cmd));
+        assert!(desktop.command(start(StartSetup { summary_ref: Some(OperationId::new("made-up").unwrap()), ..cmd.clone() })).await.is_err());
+        let other = connect(&ready.socket, "another-connection", LocalSurface::Desktop).await;
+        assert!(other.command(start(cmd.clone())).await.is_err());
+        drop(other);
+        assert_eq!(mock.0.recorded_requests().len(), request_count);
+        let reply = desktop.command(start(cmd.clone())).await.unwrap();
         let Some(CommandResult::Conversation(ConversationResult::SetupStarted {
             project,
             thread: returned,
@@ -420,6 +477,14 @@ context_window_tokens = 1000000
         assert_eq!(returned, &thread);
         let run = reply.run_id.unwrap().to_string();
         finish_turn(&desktop, &run, &first_gate, &first_arrived).await;
+        let duplicate = desktop.command(start(cmd.clone())).await.unwrap();
+        assert_eq!(duplicate.disposition, workbench_protocol::commands::CommandDisposition::AlreadyApplied);
+        assert_eq!(duplicate.run_id.as_ref().unwrap().as_str(), run);
+        assert_eq!(duplicate.result, reply.result);
+        assert!(desktop.command(start(StartSetup { summary_ref: Some(same_text.summary_ref), ..cmd })).await.is_err());
+        let reply = desktop.command(public_restart_product::chat("ordinary-next", "Continue the ordinary task after diagnosis.")).await.unwrap();
+        assert_eq!(reply.run_id.as_ref(), Some(&ordinary_run));
+        finish_turn(&desktop, ordinary_run.as_str(), &ordinary_next, &ordinary_next_arrived).await;
         assert!(root.read_dir().unwrap().next().is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_text);
         let cli = connect(&ready.socket, "setup-admin", LocalSurface::Cli).await;
@@ -436,9 +501,11 @@ context_window_tokens = 1000000
             .unwrap();
         (
             run,
+            ordinary_run,
             project.clone(),
             desktop.server_hello().instance_epoch,
             (desktop, cli),
+            summary,
         )
     });
     let (line, _) = product
@@ -455,6 +522,31 @@ context_window_tokens = 1000000
     runtime.block_on(async {
         let desktop = connect(&ready.socket, "setup-successor", LocalSurface::Desktop).await;
         assert!(desktop.server_hello().instance_epoch > epoch);
+        let QueryReply::Settings(SettingsReply::Settings(snapshot)) = desktop
+            .query(Query::Settings(SettingsQuery::GetSettingsSnapshot {}))
+            .await
+            .unwrap()
+        else {
+            panic!("settings snapshot");
+        };
+        let stale = StartSetup {
+            summary_ref: Some(summary.summary_ref.clone()),
+            thread: ThreadId::new("should-not-start-after-restart").unwrap(),
+            submission_id: SubmissionId::new("stale-summary").unwrap(),
+            expected_revision: snapshot.revision,
+            provider: "local".into(),
+            model: "mock-model".into(),
+        };
+        let requests = mock.0.recorded_requests().len();
+        assert!(
+            desktop
+                .command(Command::Conversation(ConversationCommand::StartSetup(
+                    stale
+                )))
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.0.recorded_requests().len(), requests);
         // A quiet conversation is retained across exec. Its first explicit
         // input claims the retained wait; there is no live run to wait for yet.
         for (id, text, gate, arrived) in [
@@ -486,19 +578,92 @@ context_window_tokens = 1000000
             finish_turn(&desktop, &run, gate, arrived).await;
             assert!(root.read_dir().unwrap().next().is_none());
         }
+        let reply = desktop
+            .command(public_restart_product::chat(
+                "ordinary-after",
+                "Continue the ordinary session after restart.",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reply.run_id.as_ref(), Some(&ordinary_run));
+        finish_turn(
+            &desktop,
+            ordinary_run.as_str(),
+            &ordinary_after,
+            &ordinary_after_arrived,
+        )
+        .await;
     });
-    let requests: Vec<_> = mock.chat_requests().into_iter().map(|r| r.body).collect();
+    let (ordinary, requests): (Vec<_>, Vec<_>) = mock
+        .chat_requests()
+        .into_iter()
+        .map(|r| r.body)
+        .partition(|r| {
+            messages(r)
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == ORDINARY)
+        });
+    assert_eq!(ordinary.len(), 3);
     assert_eq!(requests.len(), 4);
+    let setup_user = messages(&requests[0])
+        .iter()
+        .find(|msg| {
+            msg["role"] == "user"
+                && msg["content"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("evorch setup diagnostic summary"))
+        })
+        .expect("first setup input carries summary")["content"]
+        .as_str()
+        .unwrap();
+    let (_, sent_summary) = setup_user
+        .split_once("\n\nevorch setup diagnostic summary\n")
+        .unwrap();
+    assert_eq!(
+        format!("evorch setup diagnostic summary\n{sent_summary}"),
+        summary.text
+    );
+    assert!(sent_summary.contains(TIME));
+    for private in [
+        ORDINARY,
+        SECRET,
+        "fixture-url-password",
+        "fixture-bad-model",
+        "fixture-attempt",
+        "restart-thread",
+        ordinary_run.as_str(),
+    ] {
+        assert!(!sent_summary.contains(private));
+    }
+    for turn in &requests {
+        assert_eq!(
+            messages(turn)
+                .iter()
+                .filter(|m| m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("evorch setup diagnostic summary")))
+                .count(),
+            1
+        );
+    }
+    for turns in [&ordinary, &requests] {
+        for pair in turns.windows(2) {
+            assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+            assert!(messages(&pair[1]).starts_with(messages(&pair[0])));
+            let without_messages = |r: &Value| {
+                let mut r = r.clone();
+                r.as_object_mut().unwrap().remove("messages");
+                r
+            };
+            assert_eq!(without_messages(&pair[0]), without_messages(&pair[1]));
+        }
+    }
     assert!(
         messages(&requests[1])
             .iter()
             .any(|message| message["role"] == "tool")
     );
-    for pair in requests.windows(2) {
-        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
-        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
-        assert_eq!(messages(&pair[0])[0], messages(&pair[1])[0]);
-    }
     assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
     assert_eq!(
         requests[0]["tools"][0]["function"]["name"],
@@ -535,13 +700,24 @@ context_window_tokens = 1000000
     }
     let evidence: Value = serde_json::from_str(&evidence[0]).unwrap();
     assert_eq!(evidence["boundary"], false);
-    let usages = db.prepare("SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 ORDER BY at_ns, rowid").unwrap()
-        .query_map([&run], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-    assert_eq!(usages.len(), requests.len());
-    assert_eq!(usages[0].1, 0);
-    for pair in usages.windows(2) {
-        assert!(pair[0].0 > 0);
-        assert_eq!(pair[1].1, pair[0].0);
+    for (id, count) in [
+        (run.as_str(), requests.len()),
+        (ordinary_run.as_str(), ordinary.len()),
+    ] {
+        let usages = db.prepare("SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE status='ok' AND run_id=?1 ORDER BY at_ns, rowid").unwrap()
+            .query_map([id], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(usages.len(), count);
+        if id == ordinary_run.as_str() {
+            assert_eq!(usages[0].1, 0);
+        } else {
+            // Chat Completions carries no distinct wire cache key. The
+            // ordinary run can warm a common prefix of the mock request.
+            assert!(usages[0].1 < usages[0].0);
+        }
+        for pair in usages.windows(2) {
+            assert!(pair[0].0 > 0);
+            assert_eq!(pair[1].1, pair[0].0);
+        }
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_text);
     drop(db);

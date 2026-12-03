@@ -243,7 +243,7 @@ impl ConfigStore {
         &self,
         saved: &(SettingsRevision, Result<String, SettingsProblem>),
         applied: Option<&SettingsRevision>,
-    ) -> SettingsSnapshot {
+    ) -> (SettingsSnapshot, crate::setup_diagnostics::Routes) {
         let (revision, text) = saved;
         let mut problem = None;
         let mut document = String::new();
@@ -252,22 +252,29 @@ impl ConfigStore {
             Err(why) => problem = Some(*why),
         }
         let mut providers = Vec::new();
+        let mut routes = crate::setup_diagnostics::UNKNOWN_ROUTES;
         if problem.is_none() {
             match Config::load_unresolved_with_file_text(&self.options(), &self.path(), &document) {
-                Ok(config) => providers = config.providers.iter().map(provider_view).collect(),
+                Ok(config) => {
+                    routes = super::initial_routing::diagnostic_routes(&config);
+                    providers = config.providers.iter().map(provider_view).collect();
+                }
                 Err(_) => problem = Some(SettingsProblem::InvalidConfig),
             }
         }
         let revision = revision.clone();
-        SettingsSnapshot {
-            revision,
-            applied_revision: applied.cloned(),
-            apply_failure: None,
-            document,
-            providers,
-            provider_templates: provider_templates(),
-            problem,
-        }
+        (
+            SettingsSnapshot {
+                revision,
+                applied_revision: applied.cloned(),
+                apply_failure: None,
+                document,
+                providers,
+                provider_templates: provider_templates(),
+                problem,
+            },
+            routes,
+        )
     }
 
     /// Replace the whole file with `text`.
