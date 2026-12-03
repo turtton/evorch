@@ -205,7 +205,7 @@ impl Fixture {
         f.transaction(threads);
         let (revision, _) = f.db().restart_revision_phase(TX).unwrap().unwrap();
         f.handle()
-            .quarantine_cold_restart(TX.into(), revision)
+            .quarantine_cold_restart(TX.into(), revision, None)
             .unwrap();
         (f, activation)
     }

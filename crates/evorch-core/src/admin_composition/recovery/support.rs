@@ -156,7 +156,9 @@ pub(in crate::admin_composition) fn seed(
         .restart_revision_phase(TX)
         .unwrap()
         .unwrap();
-    handle.quarantine_cold_restart(TX.into(), revision).unwrap();
+    handle
+        .quarantine_cold_restart(TX.into(), revision, None)
+        .unwrap();
 }
 
 /// One raw verified-local connection.

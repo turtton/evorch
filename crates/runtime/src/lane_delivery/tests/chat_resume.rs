@@ -559,7 +559,7 @@ async fn a_quarantined_cold_restart_member_still_gets_the_chat_resume_guidance()
             );
             s.f.storage
                 .handle()
-                .quarantine_cold_restart("cold".into(), tx.revision)
+                .quarantine_cold_restart("cold".into(), tx.revision, None)
                 .unwrap();
             assert!(!db.recovery_graph_owns_run(&run).unwrap());
             assert_eq!(

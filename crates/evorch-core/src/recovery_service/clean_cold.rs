@@ -166,7 +166,7 @@ pub(super) fn classify(
             };
             inputs
                 .writer
-                .quarantine_cold_restart_with_reason(id, revision, rejection)?;
+                .quarantine_cold_restart(id, revision, rejection)?;
             if let Some(reason) = rejection {
                 log_seal_rejection(reason);
             }

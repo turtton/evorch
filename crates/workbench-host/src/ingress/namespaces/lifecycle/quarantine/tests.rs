@@ -168,7 +168,9 @@ fn seed(storage: &Storage, config: &StorageConfig, claimed: bool, threads: bool)
         .restart_revision_phase(TX)
         .unwrap()
         .unwrap();
-    handle.quarantine_cold_restart(TX.into(), revision).unwrap();
+    handle
+        .quarantine_cold_restart(TX.into(), revision, None)
+        .unwrap();
 }
 
 /// Delegates to the real store and counts or perturbs each call.
