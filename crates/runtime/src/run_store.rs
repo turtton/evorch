@@ -992,9 +992,31 @@ impl RunStore {
         if bundle.record.messages_json != messages_json {
             return Err("snapshot changed".into());
         }
+        // A history without a usable sidecar predates provenance and holds no notice, except
+        // an intake conversation's: that one cannot be shown without knowing which messages
+        // are outside activity.
+        let intake = serde_json::from_str::<serde_json::Value>(&bundle.record.config_json)
+            .ok()
+            .is_none_or(|config| {
+                config
+                    .get("discord_intake")
+                    .is_some_and(|value| !value.is_null())
+            });
         let Some(sidecar) = bundle.provenance else {
-            return Ok(std::collections::BTreeSet::new());
+            return if intake {
+                Err("provenance missing".into())
+            } else {
+                Ok(std::collections::BTreeSet::new())
+            };
         };
+        if intake
+            && matches!(
+                sidecar.status,
+                storage::thread_index::ProvenanceStatus::Unknown { .. }
+            )
+        {
+            return Err("provenance unverified".into());
+        }
         Ok(sidecar
             .map
             .messages

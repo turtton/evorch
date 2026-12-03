@@ -206,16 +206,7 @@ threshold=0.95
                 THREAD,
                 Role::Orchestrator,
                 "coordinate and keep the immutable prefix. ".repeat(1000),
-                RunConfig {
-                    project_root: Some(project.clone()),
-                    purpose: RunPurpose::DiscordIntake {
-                        generation: ConnectionGeneration::from_u64(1),
-                    },
-                    interactive: true,
-                    keep_alive: true,
-                    conversation: true,
-                    ..Default::default()
-                },
+                Self::intake_config(project.clone()),
             )
             .unwrap();
         let binding = DiscordBinding {
@@ -504,25 +495,27 @@ threshold=0.95
         }
     }
 
-    fn start_intake(&mut self) {
-        self.run = self
-            .runtime
-            .delegate_chat(
-                THREAD,
-                Role::Orchestrator,
-                "the owner resumes the intake. ".repeat(1000),
-                RunConfig {
-                    project_root: Some(self.binding.project_root.clone()),
-                    purpose: RunPurpose::DiscordIntake {
-                        generation: ConnectionGeneration::from_u64(1),
-                    },
-                    interactive: true,
-                    keep_alive: true,
-                    conversation: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+    fn intake_config(project_root: std::path::PathBuf) -> RunConfig {
+        RunConfig {
+            project_root: Some(project_root),
+            purpose: RunPurpose::DiscordIntake {
+                generation: ConnectionGeneration::from_u64(1),
+            },
+            interactive: true,
+            keep_alive: true,
+            conversation: true,
+            ..Default::default()
+        }
+    }
+
+    /// The owner explicitly resumes the saved intake conversation: the same run, restored
+    /// from its snapshot under the current authority, with no new input.
+    fn resume_intake(&self) {
+        let config = Self::intake_config(self.binding.project_root.clone());
+        assert_eq!(
+            self.runtime.resume_chat(self.run, config).unwrap(),
+            self.run
+        );
     }
 
     async fn finish(self) {
@@ -776,39 +769,102 @@ async fn suppressed_authors_leave_no_row_no_count_and_no_wake() {
     w.finish().await;
 }
 
-#[tokio::test]
-async fn a_new_core_holds_notices_until_the_owner_resumes_the_intake_and_adopts_them_once() {
-    let w = World::new().await;
+fn assert_prefix_chain(requests: &[Value]) {
+    for pair in requests.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+        assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+        assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+        assert_eq!(pair[0]["model"], pair[1]["model"]);
+    }
+}
+
+fn notice_receipts(w: &World, message: &str) -> i64 {
+    let notification = storage::discord_notice::discord_notification_id(CHANNEL, 1, message);
+    w.sql()
+        .query_row(
+            "SELECT COUNT(*) FROM host_input_receipts WHERE run_id=?1 AND prompt_id=?2
+               AND json_extract(provenance_json,'$.kind')='discord_notice'",
+            [w.run.to_string(), format!("discord-notice:{notification}")],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn occurrences(request: &Value, needle: &str) -> usize {
+    request.to_string().matches(needle).count()
+}
+
+/// After a restart the saved intake is resumed by the owner (same run ID, no input), and
+/// only then is the pending notice adopted, once, behind the same prefix.
+async fn resume_after_restart(exhausted: bool) {
+    let mut w = World::new().await;
     w.baseline();
-    assert_eq!(w.arrive(&["2001"], "2001"), 1);
-    let requests = w.requests().len();
+    let mut next = 2000_u64;
+    let adopt_rounds = if exhausted {
+        DISCORD_MAX_UNATTENDED_BATCHES
+    } else {
+        0
+    };
+    for _ in 0..adopt_rounds {
+        next += 1;
+        let message = next.to_string();
+        w.mock.enqueue(vec![text("handled notice")]);
+        assert_eq!(w.arrive(&[&message], &message), 1);
+        assert_eq!(
+            w.drive().await.unwrap().unwrap(),
+            DiscordDeliveryOutcome::Delivered { notices: 1 }
+        );
+        w.phase(AgentRunPhase::Waiting).await;
+    }
+    next += 1;
+    let message = next.to_string();
+    assert_eq!(w.arrive(&[&message], &message), 1);
+    if exhausted {
+        assert_eq!(
+            w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
+            DiscordDeliveryOutcome::Held(DiscordHold::Paused)
+        );
+    }
+    let before = w.requests();
+    let saved_run = w.run;
     let mut w = w.restart();
-    // The backlog survived the restart, but nothing starts or wakes anything on its own.
-    for _ in 0..2 {
+    assert_eq!(w.run, saved_run);
+    let state = w
+        .store
+        .handle()
+        .discord_delivery_state(THREAD.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.pending, 1);
+    assert_eq!(state.paused(), exhausted);
+    // The backlog is intact, but nothing starts or wakes anything: not a budget effect, not
+    // a restored run, not a provider request.
+    for _ in 0..3 {
         assert_eq!(
             w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
             DiscordDeliveryOutcome::Held(DiscordHold::NoLiveIntake)
         );
         w.runtime.drive_pending_lane_deliveries().await.unwrap();
     }
+    assert_eq!(w.requests().len(), before.len());
+    assert!(w.runtime.list_agents().is_empty(), "no run was restored");
+    assert_eq!(notice_receipts(&w, &message), 0);
+    // The owner resumes the same conversation. Nothing is sent to the provider, and the
+    // resume is what lifts the limit.
+    w.resume_intake();
+    w.phase(AgentRunPhase::Waiting).await;
     assert_eq!(
         w.requests().len(),
-        requests,
-        "no provider request before the owner acts"
+        before.len(),
+        "a completed turn is not re-run"
     );
-    assert!(
-        w.runtime.list_agents().is_empty(),
-        "no run was started or restored"
-    );
-    assert_eq!(
-        w.count("SELECT COUNT(*) FROM discord_notices WHERE state='pending'"),
-        1
-    );
-    assert_eq!(w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice'"), 0);
-    // The owner starts the intake again: the pending notice is adopted, once.
-    w.mock.enqueue(vec![text("fresh intake")]);
-    w.start_intake();
-    w.phase(AgentRunPhase::Waiting).await;
+    let state = w
+        .store
+        .handle()
+        .discord_delivery_state(THREAD.into())
+        .unwrap()
+        .unwrap();
+    assert_eq!((state.unattended_batches, state.pending), (0, 1));
     w.mock.enqueue(vec![text("handled notice")]);
     assert_eq!(
         w.drive().await.unwrap().unwrap(),
@@ -819,14 +875,22 @@ async fn a_new_core_holds_notices_until_the_owner_resumes_the_intake_and_adopts_
         w.runtime.drive_discord_delivery(THREAD).await.unwrap(),
         DiscordDeliveryOutcome::Empty
     );
-    assert_eq!(w.count("SELECT COUNT(*) FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='discord_notice'"), 1);
-    let last = w.requests().pop().unwrap();
-    let notices = last["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m.to_string().contains(DISCORD_NOTICE_SENTENCE))
-        .count();
-    assert_eq!(notices, 1);
+    let after = w.requests();
+    assert_eq!(after.len(), before.len() + 1);
+    let notification = storage::discord_notice::discord_notification_id(CHANNEL, 1, &message);
+    assert_eq!(occurrences(after.last().unwrap(), &notification), 1);
+    assert_eq!(occurrences(before.last().unwrap(), &notification), 0);
+    assert_eq!(notice_receipts(&w, &message), 1);
+    assert_prefix_chain(&after);
     w.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_core_holds_notices_until_the_owner_resumes_the_saved_intake() {
+    resume_after_restart(false).await;
+}
+
+#[tokio::test]
+async fn resuming_the_saved_intake_after_a_restart_lifts_an_exhausted_limit() {
+    resume_after_restart(true).await;
 }

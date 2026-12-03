@@ -411,7 +411,12 @@ fn last_exchanges(run: &NormalizedRun, count: usize) -> Vec<Exchange> {
         .rev()
         .filter_map(|(turn, &position)| {
             let (block, text) = text_of(&run.messages[position].blocks)?;
-            let end = turns.get(turn + 1).copied().unwrap_or(run.messages.len());
+            let next_turn = turns.get(turn + 1).copied().unwrap_or(run.messages.len());
+            // A Discord notice is not this turn's answer and not a turn of its own: what
+            // follows it answers the notice, so the search for an answer stops before it.
+            let end = (position + 1..next_turn)
+                .find(|&candidate| run.messages[candidate].discord_notice)
+                .unwrap_or(next_turn);
             let assistant = (position + 1..end).rev().find_map(|candidate| {
                 let message = &run.messages[candidate];
                 if message.role != providers::Role::Assistant {
@@ -553,7 +558,11 @@ fn messages(
     'messages: for message in &run.messages[start.ordinal.min(to)..to] {
         out.push(json!({
             "ordinal": message.ordinal,
-            "role": role_label(message.role),
+            "role": if message.discord_notice {
+                "discord_notice"
+            } else {
+                role_label(message.role)
+            },
             "blocks": [],
         }));
         if !fits(&out) {

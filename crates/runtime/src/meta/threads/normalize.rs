@@ -29,6 +29,10 @@ pub(crate) struct NormalizedMessage {
     pub(crate) ordinal: usize,
     pub(crate) role: Role,
     pub(crate) blocks: Vec<Block>,
+    /// Outside activity the stored provenance names as a Discord notice. Its content is
+    /// hidden; it still ends the span an answer is looked for in.
+    #[serde(skip)]
+    pub(crate) discord_notice: bool,
 }
 
 /// Safe searchable block types, independent of provider replay representations.
@@ -197,6 +201,7 @@ fn decode(
                 ordinal,
                 role: message.role,
                 blocks,
+                discord_notice: hidden.contains(&raw_index),
             }
         })
         .collect();
