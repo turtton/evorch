@@ -474,3 +474,53 @@ async fn a_scheduled_reminder_alone_does_not_retain_the_core() {
     assert!(!host.busy());
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_discord_confirmation_waiting_for_the_owner_does_not_retain_but_other_approvals_still_do()
+{
+    let dir = test_socket_dir::SplitDir::new();
+    let mut host = open(&dir, Arc::new(Model::default())).await;
+    tokio::time::pause();
+    let registry = sandbox::approval::ApprovalRegistry::for_bus(&host.runtime.event_bus());
+    let confirmation = registry
+        .register_discord_reply(
+            sandbox::approval::DiscordReplyConfirmation {
+                run_id: "intake",
+                thread_id: None,
+                call_id: "reply",
+                input: serde_json::json!({"text": "hello"}),
+                summary: "Discord reply".into(),
+            },
+            std::time::Duration::from_secs(600),
+        )
+        .unwrap();
+    assert!(
+        !host.busy(),
+        "a Discord confirmation alone lets the core exit"
+    );
+    // An ordinary approval retains, whether it is registered after the Discord one or
+    // while it is still the first row of the registry.
+    let ordinary = registry
+        .register(
+            sandbox::approval::ApprovalRequest {
+                kind: sandbox::approval::ApprovalWaitKind::Prepared,
+                run_id: "not-loaded",
+                thread_id: None,
+                tool_name: "shell",
+                call_id: "needs-confirmation",
+                input: None,
+            },
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(host.busy(), "an ordinary approval behind it is not hidden");
+    drop(ordinary);
+    assert!(!host.busy());
+    // The effect that follows an approval holds the core until it is recorded.
+    let lease = registry.retain();
+    assert!(host.busy());
+    drop(lease);
+    assert!(!host.busy());
+    drop(confirmation);
+    host.shutdown().await.unwrap();
+}

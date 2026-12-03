@@ -23,8 +23,8 @@ use sandbox::approval::{ApprovalOutcome, ApprovalRegistry, DiscordReplyConfirmat
 use serde_json::json;
 use storage::StorageHandle;
 use storage::discord_reply::{
-    DiscordReplyMode, DiscordReplyPause, DiscordReplyReservation, DiscordReplyReserve,
-    DiscordReplyResult,
+    DiscordReplyAttemptState, DiscordReplyMode, DiscordReplyPause, DiscordReplyReservation,
+    DiscordReplyReserve, DiscordReplyResult,
 };
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -132,13 +132,24 @@ pub struct ApprovedReplyOutcome {
 
 /// One `discord_reply` call, as the tool received it. `run_id`, `thread_id` and `call_id`
 /// are stamped by the runtime, never taken from the agent's arguments.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReplyCall {
     pub run_id: String,
     pub thread_id: Option<String>,
     pub call_id: String,
     pub message_ref: String,
     pub text: String,
+}
+
+impl std::fmt::Debug for ReplyCall {
+    // The reference and the text are left out: neither belongs in a log line.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReplyCall")
+            .field("run_id", &self.run_id)
+            .field("call_id", &self.call_id)
+            .finish_non_exhaustive()
+    }
 }
 
 struct Inner {
@@ -367,6 +378,19 @@ impl Inner {
         reply: ConfirmedReply,
     ) -> ReplyStatus {
         let binding = &current.binding;
+        // A message that already has a reply, under way or of unknown outcome, is not worth the
+        // owner's attention: the ledger would refuse it after the approval anyway.
+        match self
+            .storage
+            .discord_reply_attempts(binding.channel_id.to_string())
+        {
+            Ok(attempts)
+                if attempts.iter().all(|attempt| {
+                    attempt.target_message_id != reply.target().as_str()
+                        || attempt.state == DiscordReplyAttemptState::NotDelivered
+                }) => {}
+            _ => return ReplyStatus::Unavailable,
+        }
         let target = reply.target().clone();
         {
             let mut waiting = self

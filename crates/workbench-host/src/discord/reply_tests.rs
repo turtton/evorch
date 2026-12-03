@@ -49,11 +49,33 @@ struct PostBehaviour {
     /// Asked, while a POST is being served, whether the core is held up.
     retention_probe: Arc<Mutex<Option<Arc<ApprovalRegistry>>>>,
     held_during_post: Arc<AtomicBool>,
+    /// The ledger to look at, and where to copy it, while a POST is being served: the
+    /// image of a core that dies at that moment.
+    snapshot: Arc<Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>,
+    ledger_seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl Respond for PostBehaviour {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let status = self.status.load(Ordering::SeqCst);
+        if let Some((source, image)) = self.snapshot.lock().unwrap().clone() {
+            let ledger = rusqlite::Connection::open_with_flags(
+                source,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let states: Vec<String> = ledger
+                .prepare("SELECT state FROM discord_reply_attempts ORDER BY attempt_id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            *self.ledger_seen.lock().unwrap() = states;
+            ledger
+                .execute_batch(&format!("VACUUM INTO '{}'", image.display()))
+                .unwrap();
+        }
         if let Some(registry) = self.retention_probe.lock().unwrap().as_ref() {
             self.held_during_post
                 .store(registry.has_retaining_pending(), Ordering::SeqCst);
@@ -168,6 +190,8 @@ impl Rig {
             delay: Arc::default(),
             retention_probe: Arc::default(),
             held_during_post: Arc::default(),
+            snapshot: Arc::default(),
+            ledger_seen: Arc::default(),
         };
         Mock::given(method("GET"))
             .and(path_regex(format!("^{API}/channels/200/messages/[0-9]+$")))
@@ -412,12 +436,16 @@ async fn an_allowed_channel_gets_one_masked_fixed_reply_without_asking() {
 
 #[tokio::test]
 async fn a_message_is_answered_once_even_when_the_tool_runs_again() {
-    let rig = Rig::new(true).await;
+    let mut rig = Rig::new(true).await;
     assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
     // An executor retry, a second run, the same call again: nothing more is posted.
     assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
     assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
     assert_eq!(rig.posts().await.len(), 1);
+    // Nor is the owner asked about a message that already has its reply.
+    rig.edit(|b| b.auto_reply = false);
+    assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
+    assert!(rig.pending().is_empty());
 }
 
 #[tokio::test]
@@ -914,10 +942,37 @@ async fn a_post_that_reached_discord_and_was_cut_off_is_never_repeated_even_afte
     assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
     assert_eq!(rig.posts().await.len(), 1);
     assert_eq!(rig.reply(901).await, ReplyStatus::Sent);
-    // Approved replies obey the same ledger: the target of unknown outcome stays closed.
+    // The owner is not asked about the target of unknown outcome, and a reply that was
+    // asked for earlier but whose message got an answer meanwhile is refused by the ledger.
     rig.edit(|b| b.auto_reply = false);
-    assert_eq!(rig.reply(900).await, ReplyStatus::AwaitingConfirmation);
+    assert_eq!(rig.reply(900).await, ReplyStatus::Unavailable);
+    assert!(rig.pending().is_empty());
+    assert_eq!(rig.reply(902).await, ReplyStatus::AwaitingConfirmation);
     let snapshot = rig.pending().pop().unwrap();
+    let current = rig.binding.lock().unwrap().clone().unwrap();
+    let taken = rig
+        .storage
+        .as_ref()
+        .unwrap()
+        .handle()
+        .reserve_discord_reply(
+            storage::discord_reply::DiscordReplyReservation {
+                bot_user_id: "300".into(),
+                channel_id: "200".into(),
+                generation: current.epochs.generation.get(),
+                policy: current.epochs.policy.get(),
+                target_message_id: "902".into(),
+                digest: "elsewhere".into(),
+                mode: DiscordReplyMode::Confirmed,
+                core_epoch: rig.registry.core_epoch().to_string(),
+            },
+            rig.clock.now_ms(),
+        )
+        .unwrap();
+    assert!(matches!(
+        taken,
+        storage::discord_reply::DiscordReplyReserve::Reserved { .. }
+    ));
     assert_eq!(
         rig.approve(&snapshot).await.status,
         ReplyStatus::Unavailable
@@ -1112,4 +1167,56 @@ async fn a_pending_confirmation_does_not_keep_the_core_up_but_a_post_in_progress
         "the POST in progress retained the core"
     );
     assert!(!rig.registry.has_retaining_pending());
+}
+
+#[tokio::test]
+async fn a_core_that_dies_while_the_post_is_in_flight_leaves_the_next_core_stopped() {
+    let rig = Rig::new(true).await;
+    let image = rig.dir.path().join("crash-image.db");
+    *rig.post.snapshot.lock().unwrap() = Some((rig.dir.path().join("replies.db"), image.clone()));
+    assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
+    // When Discord served the POST the attempt was already in the ledger, unsettled.
+    assert_eq!(*rig.post.ledger_seen.lock().unwrap(), ["reserved"]);
+    *rig.post.snapshot.lock().unwrap() = None;
+
+    // The image is what a core that died at that moment leaves behind.
+    let dead = Storage::open(StorageConfig {
+        db_path: image,
+        ..Default::default()
+    })
+    .unwrap();
+    let bus = Arc::new(EventBus::new(16));
+    let registry = ApprovalRegistry::for_bus(&bus);
+    let next = Rig::start_service(
+        &rig.server,
+        rig.timeout,
+        &dead,
+        &registry,
+        &rig.binding,
+        &rig.clock,
+    );
+    let pause = |s: &Storage| {
+        s.handle()
+            .discord_reply_pause("300".into(), "200".into())
+            .unwrap()
+    };
+    assert_eq!(pause(&dead), Some(DiscordReplyPause::OutcomeUnknown));
+    assert_eq!(next.reply(rig.call(901, "next")).await, ReplyStatus::Paused);
+    assert_eq!(
+        next.reply(rig.call(900, "again")).await,
+        ReplyStatus::Paused
+    );
+    assert_eq!(rig.posts().await.len(), 1, "the new core sent nothing");
+    assert!(next.reenable_auto_reply(&owner()).unwrap());
+    assert_eq!(
+        next.reply(rig.call(900, "again")).await,
+        ReplyStatus::Unavailable
+    );
+    assert_eq!(
+        rig.posts().await.len(),
+        1,
+        "the possibly answered message is left alone"
+    );
+    assert_eq!(next.reply(rig.call(901, "next")).await, ReplyStatus::Sent);
+    assert_eq!(rig.posts().await.len(), 2);
 }
