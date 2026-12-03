@@ -2740,31 +2740,7 @@ impl LoopState {
     /// 通常は `Some`)。Text 以外のブロック (ToolUse / Reasoning / ToolResult) は
     /// 対象外とする。
     fn final_assistant_text(&self) -> Option<String> {
-        let message = self
-            .context
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == providers::Role::Assistant)?;
-        let text = message
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                ContentBlock::Compaction { .. } => {
-                    tracing::warn!("この処理では compaction block をスキップします");
-                    None
-                }
-                ContentBlock::Image { .. }
-                | ContentBlock::Reasoning { .. }
-                | ContentBlock::Anthropic { .. }
-                | ContentBlock::ResponsesReasoning { .. }
-                | ContentBlock::ToolUse { .. }
-                | ContentBlock::ToolResult { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (!text.is_empty()).then_some(text)
+        final_assistant_text(&self.context.messages)
     }
 
     pub(crate) fn finish_error(&mut self, reason: String) {
@@ -2807,6 +2783,24 @@ impl LoopState {
     fn finish_cancelled(&mut self) {
         self.finish_error(event_bus::CANCELLED_REASON.to_owned());
     }
+}
+
+/// Keep the original bytes of the last assistant message, not an earlier turn.
+pub(crate) fn final_assistant_text(messages: &[providers::Message]) -> Option<String> {
+    let message = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == providers::Role::Assistant)?;
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]

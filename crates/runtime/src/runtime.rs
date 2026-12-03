@@ -57,10 +57,12 @@ pub use restart_transaction::{
     RestartRecipeDiagnosticMember, RestartRecipeMember, RestartRecipeObservation,
 };
 mod nested_orchestrator;
-mod output;
+pub(crate) mod output;
 pub(crate) use output::{plan_ended, plan_status};
 mod project;
 pub(crate) mod questions;
+pub(crate) mod saved_children;
+use saved_children::RunRegistry;
 mod saved_compaction;
 mod wait_sources;
 pub use project::{ProjectModelResolver, ProjectSlugResolver};
@@ -305,7 +307,7 @@ pub(crate) struct Shared {
     #[cfg(feature = "recovery-test-support")]
     terminal_probe: OnceLock<restart_test_support::TerminalProbe>,
     next_reference_token: AtomicU64,
-    pub(crate) runs: Mutex<HashMap<RunId, RunEntry>>,
+    pub(crate) runs: Mutex<RunRegistry>,
     sent: Mutex<HashMap<String, SentRecord>>,
 }
 
@@ -980,7 +982,7 @@ impl AgentRuntime {
                 #[cfg(feature = "recovery-test-support")]
                 terminal_probe: OnceLock::new(),
                 next_reference_token: AtomicU64::new(1),
-                runs: Mutex::new(HashMap::new()),
+                runs: Mutex::new(RunRegistry::default()),
                 sent: Mutex::new(HashMap::new()),
             }),
         }
@@ -1438,7 +1440,7 @@ impl AgentRuntime {
                 #[cfg(feature = "recovery-test-support")]
                 terminal_probe: OnceLock::new(),
                 next_reference_token: AtomicU64::new(1),
-                runs: Mutex::new(HashMap::new()),
+                runs: Mutex::new(RunRegistry::default()),
                 sent: Mutex::new(HashMap::new()),
             }),
         }
@@ -1676,8 +1678,9 @@ impl AgentRuntime {
         review_seed: Option<ReviewSeed>,
         execution: Arc<ExecutionControl>,
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
+        admissions: &HashMap<RunId, admission::Admission>,
     ) -> RunId {
-        let Some(candidate) = self.build_run_candidate(
+        let Some(mut candidate) = self.build_run_candidate(
             run_id,
             parent,
             role,
@@ -1691,6 +1694,9 @@ impl AgentRuntime {
         ) else {
             return run_id;
         };
+        if let Some(restored) = candidate.task.restored.as_mut() {
+            restored.saved_children.fence(intents, admissions);
+        }
         self.publish_run_candidate(candidate, None)
     }
 
@@ -2375,6 +2381,9 @@ impl AgentRuntime {
         {
             let mut runs = lock_runs(&self.shared.runs);
             runs.insert(run_id, entry);
+            if let Some(restored) = task.restored.as_mut() {
+                runs.publish_saved_children(std::mem::take(&mut restored.saved_children));
+            }
             // The host wake may have been delayed while the question was answered.
             // Recheck receipts at registration, without any storage read or prefix edit.
             let automatic = self
@@ -4738,7 +4747,7 @@ pub(crate) fn configured_executor(
 }
 
 struct RunEntryView<'a> {
-    runs: MutexGuard<'a, HashMap<RunId, RunEntry>>,
+    runs: MutexGuard<'a, RunRegistry>,
     run_id: RunId,
 }
 
@@ -4756,9 +4765,7 @@ fn unknown_run(run_id: RunId) -> RuntimeError {
     }
 }
 
-pub(crate) fn lock_runs(
-    runs: &Mutex<HashMap<RunId, RunEntry>>,
-) -> MutexGuard<'_, HashMap<RunId, RunEntry>> {
+pub(crate) fn lock_runs(runs: &Mutex<RunRegistry>) -> MutexGuard<'_, RunRegistry> {
     runs.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -5764,6 +5771,7 @@ mod review_registration_tests {
                 }),
                 execution,
                 &intents,
+                &admissions,
             );
             drop(admissions);
         }

@@ -6,7 +6,10 @@ mod input_adoption;
 
 use serde::Serialize;
 
-use super::{AgentRunPhase, AgentRuntime, RunId, lock_runs, unknown_run};
+use super::saved_children::SavedChildObservation;
+use super::{
+    AgentRunPhase, AgentRuntime, RunId, RunRegistry, admission::Admission, lock_runs, unknown_run,
+};
 use crate::RuntimeError;
 use crate::output_attachments::{self, OutputKind, Snapshot, Source};
 
@@ -15,7 +18,7 @@ pub(crate) struct RunOutput {
     #[serde(skip)]
     pub(crate) completion_notice: Option<std::sync::Arc<crate::mailbox::CompletionNotice>>,
     run_id: String,
-    phase: AgentRunPhase,
+    phase: Option<AgentRunPhase>,
     status: OutputStatus,
     output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +47,7 @@ enum OutputStatus {
     Cancelled,
     Stopped,
     Failed,
+    SavedNotRestored,
 }
 
 /// A live interactive turn is distinct from a terminal run incarnation.
@@ -185,14 +189,18 @@ impl AgentRuntime {
         caller: RunId,
         target: RunId,
     ) -> Result<RunOutput, RuntimeError> {
-        let admission = self.admission_snapshot(target);
+        let admissions = self
+            .shared
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let runs = lock_runs(&self.shared.runs);
         let caller_entry = runs.get(&caller).ok_or_else(|| unknown_run(caller))?;
         let Some(entry) = runs.get(&target) else {
-            if caller != target
-                && let Some(admission) = admission
-                && admission.parent == Some(caller)
-            {
+            if let Some(admission) = admissions.get(&target).map(Admission::snapshot) {
+                if caller == target || admission.parent != Some(caller) {
+                    return Err(unknown_run(target));
+                }
                 let (phase, status, reason) = match admission.result {
                     None => (AgentRunPhase::Pending, OutputStatus::StillRunning, None),
                     Some(Err(RuntimeError::RunTerminated { .. })) => (
@@ -210,7 +218,7 @@ impl AgentRuntime {
                 return Ok(RunOutput {
                     completion_notice: None,
                     run_id: target.to_string(),
-                    phase,
+                    phase: Some(phase),
                     status,
                     output: None,
                     output_ref: None,
@@ -221,7 +229,61 @@ impl AgentRuntime {
                     continuation_blocked: None,
                 });
             }
-            return Err(unknown_run(target));
+            let saved = runs
+                .saved_child(self, caller, target)
+                .ok_or_else(|| unknown_run(target))?;
+            let phase = saved.phase;
+            let status = saved.status();
+            let output = saved.body.clone();
+            let mut reason = saved.reason.clone();
+            let flagged_refusal = saved
+                .replay_revoked
+                .then(|| storage::resume_intent::REPLAY_SECRET_REASON.to_owned())
+                .or_else(|| {
+                    saved
+                        .cancelled
+                        .then(|| event_bus::CANCELLED_REASON.to_owned())
+                })
+                .or_else(|| {
+                    reason
+                        .as_ref()
+                        .filter(|reason| reason.as_str() == "snapshot_consumed")
+                        .cloned()
+                });
+            drop(runs);
+            drop(admissions);
+            let availability = flagged_refusal.map_or_else(
+                || self.saved_child_continuation_availability(caller, target),
+                Err,
+            );
+            if phase.is_none()
+                && availability.is_ok()
+                && let Some(reason) = reason.as_mut()
+            {
+                reason.push_str("。親の send でこの run を再開できます。");
+            }
+            let metadata = output
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    (
+                        output_attachments::output_ref(target, OutputKind::Completed, text),
+                        text.len(),
+                    )
+                });
+            return Ok(RunOutput {
+                completion_notice: None,
+                run_id: target.to_string(),
+                phase,
+                status,
+                output,
+                reason,
+                output_ref: metadata.as_ref().map(|m| m.0.clone()),
+                output_bytes: metadata.map(|m| m.1),
+                turn_generation: None,
+                continuable: Some(availability.is_ok()),
+                continuation_blocked: availability.err(),
+            });
         };
         if caller == target || (caller_entry.parent != Some(target) && entry.parent != Some(caller))
         {
@@ -260,6 +322,7 @@ impl AgentRuntime {
         };
         // Saved state is read without holding the runs lock.
         drop(runs);
+        drop(admissions);
         let metadata = kind
             .zip(output.as_deref())
             .filter(|(_, output)| !output.trim().is_empty())
@@ -273,7 +336,7 @@ impl AgentRuntime {
         Ok(RunOutput {
             completion_notice,
             run_id: target.to_string(),
-            phase,
+            phase: Some(phase),
             status,
             output,
             output_ref: metadata.as_ref().map(|m| m.0.clone()),
@@ -337,7 +400,7 @@ pub(crate) fn plan_status(
         OutputStatus::StillRunning | OutputStatus::Waiting => PlanTaskStatus::InProgress,
         OutputStatus::TurnCompleted | OutputStatus::Completed => PlanTaskStatus::Completed,
         OutputStatus::Cancelled | OutputStatus::Stopped => PlanTaskStatus::Interrupted,
-        OutputStatus::Failed => PlanTaskStatus::Blocked,
+        OutputStatus::Failed | OutputStatus::SavedNotRestored => PlanTaskStatus::Blocked,
     })
 }
 
@@ -367,17 +430,66 @@ fn attachment_kind(entry: &super::RunEntry, status: OutputStatus) -> Option<Outp
     }
 }
 
-fn direct_output_source(
-    runs: &std::collections::HashMap<RunId, super::RunEntry>,
+enum DirectOutputSource<'a> {
+    Entry(&'a super::RunEntry),
+    PendingAdmission,
+    Saved(&'a SavedChildObservation),
+}
+
+impl SavedChildObservation {
+    fn status(&self) -> OutputStatus {
+        match self.phase {
+            None => OutputStatus::SavedNotRestored,
+            Some(AgentRunPhase::Done) => OutputStatus::Completed,
+            Some(AgentRunPhase::Stopped) => OutputStatus::Stopped,
+            Some(_) if self.cancelled => OutputStatus::Cancelled,
+            Some(_) => OutputStatus::Failed,
+        }
+    }
+}
+
+impl DirectOutputSource<'_> {
+    fn with_attachment<T>(
+        &self,
+        f: impl FnOnce(OutputStatus, Option<OutputKind>, Option<&str>) -> T,
+    ) -> T {
+        match self {
+            Self::Entry(entry) => with_output(entry, |_, status, body| {
+                f(status, attachment_kind(entry, status), body)
+            }),
+            Self::PendingAdmission => f(OutputStatus::StillRunning, None, None),
+            Self::Saved(child) => {
+                let status = child.status();
+                f(
+                    status,
+                    matches!(status, OutputStatus::Completed).then_some(OutputKind::Completed),
+                    child.body.as_deref(),
+                )
+            }
+        }
+    }
+}
+
+fn direct_output_source<'a>(
+    runtime: &AgentRuntime,
+    runs: &'a RunRegistry,
+    admissions: &'a std::collections::HashMap<RunId, Admission>,
     caller: RunId,
     target: RunId,
-    pending: impl FnOnce() -> bool,
-) -> bool {
-    caller != target
-        && runs.contains_key(&caller)
-        && runs
-            .get(&target)
-            .map_or_else(pending, |e| e.parent == Some(caller))
+) -> Option<DirectOutputSource<'a>> {
+    if caller == target || !runs.contains_key(&caller) {
+        return None;
+    }
+    if let Some(entry) = runs.get(&target) {
+        return (entry.parent == Some(caller)).then_some(DirectOutputSource::Entry(entry));
+    }
+    if let Some(admission) = admissions.get(&target) {
+        let current = admission.snapshot();
+        return (current.parent == Some(caller) && current.result.is_none())
+            .then_some(DirectOutputSource::PendingAdmission);
+    }
+    runs.saved_child(runtime, caller, target)
+        .map(DirectOutputSource::Saved)
 }
 
 impl AgentRuntime {
@@ -395,44 +507,52 @@ impl AgentRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let runs = lock_runs(&self.shared.runs);
-            if !direct_output_source(&runs, caller, worker, || {
-                admissions.get(&worker).is_some_and(|pending| {
-                    let a = pending.snapshot();
-                    a.parent == Some(caller) && a.result.is_none()
-                })
-            }) {
-                return Err(
-                    "review_source_denied: review_of requires a registered direct Worker child"
-                        .into(),
-                );
-            }
-            let Some(entry) = runs.get(&worker) else {
-                return Err("review_source_not_ready: Worker admission is pending".into());
+            let source = direct_output_source(self, &runs, &admissions, caller, worker).ok_or(
+                "review_source_denied: review_of requires a registered direct Worker child",
+            )?;
+            let (category, eligible) = match &source {
+                DirectOutputSource::Entry(entry) => (
+                    &entry.config.category,
+                    is_implementation_worker(
+                        entry.role,
+                        entry.config.purpose,
+                        entry.config.conversation,
+                        entry.config.category.as_deref(),
+                    ),
+                ),
+                DirectOutputSource::Saved(child) => (
+                    &child.category,
+                    child.implementation_worker
+                        && is_implementation_worker(
+                            child.role,
+                            crate::RunPurpose::General,
+                            false,
+                            child.category.as_deref(),
+                        ),
+                ),
+                DirectOutputSource::PendingAdmission => {
+                    return Err("review_source_not_ready: Worker admission is pending".into());
+                }
             };
-            let category = entry.config.category.as_deref();
-            if entry.role != agents::Role::Worker
-                || entry.config.purpose != crate::RunPurpose::General
-                || entry.config.conversation
-                || category.is_some_and(|c| !config::agent_categories::is_public_worker_category(c))
-            {
+            if !eligible {
                 return Err(
                     "review_source_not_worker: review_of requires an implementation Worker".into(),
                 );
             }
-            with_output(entry, |_, status, output| {
+            source.with_attachment(|status, kind, output| {
                 if matches!(
                     status,
                     OutputStatus::Stopped | OutputStatus::Cancelled | OutputStatus::Failed
                 ) {
                     return Err("review_source_unsuccessful: Worker did not complete successfully");
                 }
-                if attachment_kind(entry, status).is_none() {
+                if kind.is_none() {
                     return Err("review_source_not_ready: Worker has no current completed turn");
                 }
                 if output.is_none_or(|body| body.trim().is_empty()) {
                     return Err("review_source_output_missing: Worker has no nonblank output");
                 }
-                Ok(entry.config.category.clone())
+                Ok(category.clone())
             })?
         };
         let models = self
@@ -458,31 +578,20 @@ impl AgentRuntime {
         let runs = lock_runs(&self.shared.runs);
         // Check every relation before inspecting phase or content; denied sources
         // (including nonexistent, self, parent and non-live children) look alike.
-        for (index, source) in sources.iter().enumerate() {
-            let direct = direct_output_source(&runs, caller, source.run, || {
-                admissions.get(&source.run).is_some_and(|a| {
-                    let snapshot = a.snapshot();
-                    snapshot.parent == Some(caller) && snapshot.result.is_none()
-                })
-            });
-            if !direct {
-                return Err(output_attachments::source_error(
-                    "attachment_source_denied",
-                    index,
-                ));
-            }
-        }
+        let authorized = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                direct_output_source(self, &runs, &admissions, caller, source.run).ok_or_else(
+                    || output_attachments::source_error("attachment_source_denied", index),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut total = 0;
         let mut kinds = Vec::with_capacity(sources.len());
         // First pass validates all sizes before copying ANY bodies.
-        for (index, source) in sources.iter().enumerate() {
-            let Some(entry) = runs.get(&source.run) else {
-                return Err(output_attachments::source_error(
-                    "attachment_source_not_ready",
-                    index,
-                ));
-            };
-            let (kind, bytes) = with_output(entry, |_, status, output| {
+        for (index, source) in authorized.iter().enumerate() {
+            let (kind, bytes) = source.with_attachment(|status, kind, output| {
                 if matches!(
                     status,
                     OutputStatus::Stopped | OutputStatus::Cancelled | OutputStatus::Failed
@@ -492,7 +601,7 @@ impl AgentRuntime {
                         index,
                     ));
                 }
-                let kind = attachment_kind(entry, status).ok_or_else(|| {
+                let kind = kind.ok_or_else(|| {
                     output_attachments::source_error("attachment_source_not_ready", index)
                 })?;
                 let output = output
@@ -524,9 +633,9 @@ impl AgentRuntime {
         Ok(sources
             .iter()
             .zip(kinds)
-            .map(|(source, kind)| {
-                let entry = &runs[&source.run];
-                with_output(entry, |_, _, output| Snapshot {
+            .zip(authorized)
+            .map(|((source, kind), authorized)| {
+                authorized.with_attachment(|_, _, output| Snapshot {
                     run: source.run,
                     kind,
                     output: output.expect("validated under same lock").into(),
@@ -534,4 +643,17 @@ impl AgentRuntime {
             })
             .collect())
     }
+}
+
+/// Live and saved review sources share the same trusted configuration predicate.
+pub(crate) fn is_implementation_worker(
+    role: agents::Role,
+    purpose: crate::RunPurpose,
+    conversation: bool,
+    category: Option<&str>,
+) -> bool {
+    role == agents::Role::Worker
+        && purpose == crate::RunPurpose::General
+        && !conversation
+        && category.is_none_or(config::agent_categories::is_public_worker_category)
 }

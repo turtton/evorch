@@ -219,6 +219,9 @@ impl AgentRuntime {
                 }
                 Err(error) => return Err(error),
             };
+            if previous.is_none() {
+                restored.saved_children = self.prepare_saved_children(store, recipient)?;
+            }
             self.reserve_restored_shell_handles(recipient, &restored)?;
             descriptor.restorable = false;
             descriptor.non_restorable_reason = Some("snapshot_consumed".into());
@@ -242,8 +245,14 @@ impl AgentRuntime {
                 ..RunConfig::default()
             };
             #[cfg(test)]
-            if let Ok(execution) = self.execution_snapshot(recipient) {
-                self.execution_hook(HookPoint::RestoreMessagePrepared, &execution);
+            {
+                let execution = match self.execution_snapshot(recipient) {
+                    Ok(execution) => Ok(execution),
+                    Err(_) => self.execution_snapshot(sender),
+                };
+                if let Ok(execution) = execution {
+                    self.execution_hook(HookPoint::RestoreMessagePrepared, &execution);
+                }
             }
             let scratch_key = self.restored_scratch_publication_key(recipient, parent);
             let route_model = if config.review_basis.is_some() {
@@ -291,6 +300,7 @@ impl AgentRuntime {
             if let Some(reason) = self.continuation_refusal(recipient, runs.get(&recipient)) {
                 return Err(fail(reason));
             }
+            restored.saved_children.fence(&intents, &admissions);
             route_model.restore_route_pins(&recipient.to_string(), &descriptor.route_pins);
             let execution = Self::prepare_restored_execution(recipient, parent, &intents)?;
             // The writer only upserts the already-read record; no storage read holds runs.

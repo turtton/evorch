@@ -81,20 +81,41 @@ impl AgentRuntime {
         let own = runs
             .get(&caller)
             .ok_or_else(|| super::unknown_run(caller).to_string())?;
+        let mut observed = Vec::new();
         for target in explicit {
-            if *target == caller
-                || !(own.parent == Some(*target)
-                    || runs
-                        .get(target)
-                        .is_some_and(|entry| entry.parent == Some(caller))
-                    || admissions
-                        .get(target)
-                        .is_some_and(|a| a.snapshot().parent == Some(caller)))
-            {
+            let authorized = *target != caller
+                && match runs.get(target) {
+                    Some(entry) => own.parent == Some(*target) || entry.parent == Some(caller),
+                    None => match admissions.get(target) {
+                        Some(admission) => admission.snapshot().parent == Some(caller),
+                        None if own.parent == Some(*target) => true,
+                        None => runs
+                            .saved_child(self, caller, *target)
+                            .is_some_and(|saved| {
+                                observed.push((*target, saved.phase));
+                                true
+                            }),
+                    },
+                };
+            if !authorized {
                 return Err(serde_json::json!({"code":"wait_denied","run_id":target.to_string(),"message":"wait requires distinct directly related parent/child runs"}).to_string());
             }
         }
         let mut result = Vec::new();
+        for (id, phase) in observed {
+            let Some(phase) = phase else {
+                return Err(serde_json::json!({
+                    "code":"wait_saved_not_restored", "run_id":id.to_string(),
+                    "message":"This saved run is not executing. Use run_output to check why and whether send can continue it."
+                }).to_string());
+            };
+            result.push(WaitRun {
+                id,
+                phase,
+                parent: false,
+                notice: None,
+            });
+        }
         for (id, entry) in runs.iter() {
             let parent = own.parent == Some(*id);
             if !parent && entry.parent != Some(caller) {

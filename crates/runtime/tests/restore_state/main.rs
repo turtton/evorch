@@ -11,5 +11,6 @@ mod restore_tool_intent;
 mod route_pin_restore;
 mod run_output;
 mod run_output_authorization;
+mod saved_children;
 mod state_transitions;
 mod stop_semantics;

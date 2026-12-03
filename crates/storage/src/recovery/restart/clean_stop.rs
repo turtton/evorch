@@ -159,11 +159,10 @@ pub(super) fn save_inventory(
     Ok(())
 }
 
-pub(super) fn validate_inventory(
+fn read_verified_inventory(
     conn: &Connection,
-    tx: &RestartTransaction,
-) -> Result<String, StorageError> {
-    let id = &tx.metadata.restart_id;
+    id: &str,
+) -> Result<(Inventory, String), StorageError> {
     let (json, digest): (String, String) = conn.query_row(
         "SELECT inventory_json,inventory_digest FROM restart_transactions WHERE restart_id=?1",
         [id],
@@ -192,6 +191,14 @@ pub(super) fn validate_inventory(
     if inventory.excluded != excluded {
         return Err(invalid("relational exclusions changed"));
     }
+    Ok((inventory, digest))
+}
+
+pub(super) fn validate_inventory(
+    conn: &Connection,
+    tx: &RestartTransaction,
+) -> Result<String, StorageError> {
+    let (inventory, digest) = read_verified_inventory(conn, &tx.metadata.restart_id)?;
     let partition = inventory.partition(&tx.expected)?;
     let mut assigned = BTreeSet::new();
     for component in &tx.components {
@@ -224,6 +231,81 @@ pub(super) fn validate_inventory(
         }
     }
     Ok(digest)
+}
+
+/// The exact excluded child snapshot and intent seen at the current cold cut.
+/// This is diagnostic evidence, never authority to restore or start a run.
+pub struct ColdExcludedChild {
+    pub member: ExcludedMember,
+    pub snapshot: crate::ChildSnapshotIdentity,
+    pub incarnation: String,
+    pub intent_revision: u64,
+}
+
+impl crate::Database {
+    /// Read exclusions before this startup mutates any restart transactions.
+    /// With no selected seal, ambiguous unprocessed cuts supply no evidence.
+    pub fn cold_excluded_children(
+        &self,
+        boot: &ColdBoot,
+        selected: Option<&GenuineSeal>,
+    ) -> Result<Vec<ColdExcludedChild>, StorageError> {
+        use crate::repo::run_messages::{header, header_revision, read_snapshot};
+        let conn = &self.conn;
+        boot.validate_leases(conn)?;
+        read_snapshot(conn, || {
+            let mut query = conn.prepare(
+                "SELECT restart_id FROM restart_transactions
+                 WHERE purpose='clean_stop' AND db_identity=?1 AND config_identity=?2
+                 AND phase IN ('capturing','committed','sealed')
+                 AND (?3 IS NULL OR restart_id=?3) LIMIT 2",
+            )?;
+            let ids: Vec<String> = query
+                .query_map(
+                    params![
+                        boot.identity().db_identity,
+                        boot.identity().config_identity,
+                        selected.map(GenuineSeal::id)
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<Result<_, _>>()?;
+            let [id] = ids.as_slice() else {
+                return Ok(Vec::new());
+            };
+            let (inventory, _) = read_verified_inventory(conn, id)?;
+            let mut children = Vec::new();
+            for member in inventory.excluded {
+                let run = &member.run_id;
+                let Some(snapshot) = header(conn, run)? else {
+                    continue;
+                };
+                let Some(parent) = snapshot.parent_run_id else {
+                    continue;
+                };
+                let Some(header_revision) = header_revision(conn, run)? else {
+                    continue;
+                };
+                let Some(intent) = self.resume_intent(run)? else {
+                    continue;
+                };
+                let Some(intent_revision) = self.resume_intent_revision(run)? else {
+                    continue;
+                };
+                children.push(ColdExcludedChild {
+                    member,
+                    snapshot: crate::ChildSnapshotIdentity {
+                        parent,
+                        header_revision,
+                        snapshot_revision: snapshot.snapshot_revision,
+                    },
+                    incarnation: intent.incarnation,
+                    intent_revision,
+                });
+            }
+            Ok(children)
+        })
+    }
 }
 
 const PENDING: u8 = 0;

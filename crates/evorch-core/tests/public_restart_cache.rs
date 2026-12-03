@@ -26,6 +26,8 @@ mod public_restart_archive;
 mod public_restart_lanes;
 #[path = "../shared-test-support/public_restart_product.rs"]
 mod public_restart_product;
+#[path = "../shared-test-support/public_saved_children.rs"]
+mod public_saved_children;
 #[path = "renderer_support/without_artifact_tool.rs"]
 mod without_artifact_tool;
 
@@ -280,4 +282,14 @@ fn a_dropped_follow_up_is_restorable_on_the_successor_of_a_public_restart() {
     assert_eq!(draft.submission_id, receipt.submission_id);
     assert_eq!(draft.thread, receipt.thread);
     assert_eq!(Some(&draft.run), receipt.run.as_ref());
+}
+
+#[test]
+fn excluded_worker_is_observable_after_full_seal_refusal_and_restarts_only_on_send() {
+    public_saved_children::drive(&ProductArtifact::require(), false);
+}
+
+#[test]
+fn excluded_worker_is_observable_beside_an_adopted_component_and_restarts_only_on_send() {
+    public_saved_children::drive(&ProductArtifact::require(), true);
 }

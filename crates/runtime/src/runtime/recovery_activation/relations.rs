@@ -442,20 +442,7 @@ impl PreparedRelations {
             .map(|record| serde_json::from_str(&record.messages_json).map_err(error))
             .transpose()?
             .unwrap_or_default();
-        let result = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == providers::Role::Assistant)
-            .map(|m| {
-                m.content
-                    .iter()
-                    .filter_map(|b| match b {
-                        providers::ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+        let result = crate::agent_loop::final_assistant_text(&messages);
         let (_, result_rx) = watch::channel(result);
         let mut entry = RunEntry {
             terminal_reason: source

@@ -59,6 +59,17 @@ pub(super) fn classify(
         .runtime
         .inspect_clean_stop_seals(boot.storage_evidence())?;
     let db = storage::Database::open_read_only(&inputs.storage.db_path)?;
+    // Both diagnostic cuts precede adoption/quarantine. Failure to read them
+    // must not affect which seal or components this startup accepts.
+    let exclusions = |selected| {
+        db.cold_excluded_children(boot.storage_evidence(), selected)
+            .unwrap_or_else(|_| {
+                tracing::debug!("cold exclusion diagnostics unavailable");
+                Vec::new()
+            })
+    };
+    let fallback_exclusions = exclusions(None);
+    let mut adopted_exclusions = Vec::new();
     let mut refused = BTreeMap::new();
     let adopted = match seals.len() {
         0 => None,
@@ -108,6 +119,7 @@ pub(super) fn classify(
                         refused.clear();
                         None
                     } else {
+                        adopted_exclusions = exclusions(Some(&seal));
                         adopt(inputs, boot, seal)?
                     }
                 }
@@ -129,6 +141,13 @@ pub(super) fn classify(
             None
         }
     };
+    inputs
+        .runtime
+        .record_cold_excluded_children(if adopted.is_some() {
+            adopted_exclusions
+        } else {
+            fallback_exclusions
+        });
     for (id, revision) in db.cold_restart_candidates()? {
         if adopted.as_deref() != Some(&id) {
             inputs.writer.quarantine_cold_restart(id, revision)?;

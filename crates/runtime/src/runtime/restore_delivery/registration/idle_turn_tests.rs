@@ -61,6 +61,7 @@ impl Fixture {
             .unwrap()
             .map_or(0, |bundle| bundle.snapshot_revision);
         let restored = RestoredState {
+            saved_children: Default::default(),
             model_system: None,
             archive_cache_diagnostic: None,
             input_selection_transition: None,

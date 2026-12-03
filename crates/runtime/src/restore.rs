@@ -33,6 +33,7 @@ pub struct InputSelectionTransition {
 }
 
 pub(crate) struct RestoredState {
+    pub(crate) saved_children: crate::runtime::saved_children::PreparedSavedChildren,
     pub(crate) model_system: Option<crate::FrozenModelSystem>,
     pub(crate) archive_cache_diagnostic: Option<crate::quiesce::ArchiveCacheDiagnostic>,
     pub(crate) input_selection_transition: Option<InputSelectionTransition>,
@@ -141,6 +142,7 @@ impl RestoredState {
                         .any(|block| matches!(block, providers::ContentBlock::ToolUse { .. }))
             });
         Ok(Self {
+            saved_children: Default::default(),
             model_system: descriptor.model_system,
             archive_cache_diagnostic: None,
             input_selection_transition: descriptor.input_selection_transition,
@@ -263,6 +265,9 @@ pub struct RunRestoreDescriptor {
     pub parent_run_id: Option<RunId>,
     pub interactive: bool,
     pub keep_alive: bool,
+    /// Review eligibility evidence only; does not restore execution authority.
+    #[serde(default)]
+    pub implementation_worker: bool,
     pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_basis: Option<crate::ReviewBasis>,
@@ -787,6 +792,12 @@ fn write_snapshot_gated(
         parent_run_id: state.task.parent,
         interactive: config.interactive,
         keep_alive: config.keep_alive,
+        implementation_worker: crate::runtime::output::is_implementation_worker(
+            state.run_role(),
+            config.purpose,
+            config.conversation,
+            config.category.as_deref(),
+        ),
         category: config.category.clone(),
         review_basis: config.review_basis.clone(),
         load_skills: config.load_skills.clone(),

@@ -213,7 +213,7 @@ impl AgentRuntime {
         if Self::answer_is_in_history(&history.messages, question) {
             return Ok(None);
         }
-        let restored = self
+        let mut restored = self
             .renewed_child_state(&bundle, &descriptor)
             .map_err(|error| {
                 format!("answer saved, but child continuation is unavailable: {error}")
@@ -234,6 +234,11 @@ impl AgentRuntime {
         };
         self.validate_history_restore(&record, &descriptor, &config)
             .map_err(|error| error.to_string())?;
+        if terminal.is_none() {
+            restored.saved_children = self
+                .prepare_saved_children(store, child)
+                .map_err(|error| error.to_string())?;
+        }
         self.reserve_restored_shell_handles(child, &restored)
             .map_err(|error| error.to_string())?;
         #[cfg(test)]
@@ -270,6 +275,7 @@ impl AgentRuntime {
                 "answer saved, but the parent or child changed state before continuation".into(),
             );
         }
+        restored.saved_children.fence(&intents, &admissions);
         let execution = Self::prepare_restored_execution(child, Some(caller), &intents)
             .map_err(|e| e.to_string())?;
         descriptor.restorable = false;
