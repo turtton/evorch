@@ -611,14 +611,56 @@ impl ApprovalRegistry {
         id: &ApprovalId,
         expected_revision: u64,
     ) -> Result<Option<Arc<serde_json::Value>>, ApprovalError> {
+        self.full_input_inner(id, expected_revision, false)
+    }
+
+    /// As [`Self::full_input`], for a caller the host has verified as the human owner: the
+    /// only way to read the input of a confirmation that carries outgoing text.
+    pub fn full_input_verified(
+        &self,
+        id: &ApprovalId,
+        expected_revision: u64,
+        provenance: ApprovalProvenance,
+    ) -> Result<Option<Arc<serde_json::Value>>, ApprovalError> {
+        let verified =
+            provenance.actor == ApprovalActor::Human && provenance.surface != ApprovalSurface::None;
+        self.full_input_inner(id, expected_revision, verified)
+    }
+
+    fn full_input_inner(
+        &self,
+        id: &ApprovalId,
+        expected_revision: u64,
+        verified: bool,
+    ) -> Result<Option<Arc<serde_json::Value>>, ApprovalError> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(self
-            .pending_entry(&mut state, id, expected_revision)?
-            .input
-            .clone())
+        let entry = self.pending_entry(&mut state, id, expected_revision)?;
+        if entry.kind.needs_verified_ingress() && !verified {
+            return Err(ApprovalError::VerifiedIngressRequired);
+        }
+        Ok(entry.input.clone())
+    }
+
+    /// Whether `id` was approved and the run that asked is still live and within the
+    /// deadline. A Stop or the deadline after the decision ends it too, so an approved
+    /// effect that has not begun can still be called off.
+    pub fn approval_still_live(&self, id: &ApprovalId) -> bool {
+        if id.core_epoch != self.core_epoch {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.shutdown
+            && state.entries.get(&id.value).is_some_and(|entry| {
+                entry.snapshot.state == ApprovalState::Approved
+                    && !Self::owner_gone(entry)
+                    && Instant::now() < entry.snapshot.deadline
+            })
     }
     fn pending_entry<'s>(
         &self,

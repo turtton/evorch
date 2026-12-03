@@ -20,6 +20,7 @@ mod lease;
 mod management;
 mod monitor;
 mod questions;
+mod reminder_tools;
 mod scratch;
 mod stalled;
 mod stop_before_ack;
@@ -71,6 +72,7 @@ struct Model {
     block_next: AtomicBool,
     blocked: tokio::sync::Notify,
     requests: Mutex<Vec<Vec<Message>>>,
+    tool_names: Mutex<Vec<(String, Vec<String>)>>,
     next_tools: Mutex<HashMap<String, ContentBlock>>,
 }
 #[async_trait::async_trait]
@@ -95,8 +97,12 @@ impl AgentModel for Model {
         invocation: &AgentInvocationContext,
         _: Role,
         messages: &[Message],
-        _: &[ToolSpec],
+        specs: &[ToolSpec],
     ) -> Result<providers::ChatResponse, RuntimeError> {
+        self.tool_names.lock().unwrap().push((
+            invocation.run_id.clone(),
+            specs.iter().map(|spec| spec.name.clone()).collect(),
+        ));
         if self.block_next.swap(false, Ordering::SeqCst) {
             self.blocked.notify_one();
             std::future::pending::<()>().await;

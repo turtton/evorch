@@ -3,13 +3,15 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-/// The model of a core that predates the artifact provider: it forwards every
-/// call of the production model and hides `inspect_artifact` from the tool array,
-/// which is exactly the catalog such a core sent. The switch ends the pretence, as
+/// The model of a core from before some tools existed: it forwards every call of the
+/// production model and hides the named tools (the artifact provider's `inspect_artifact`,
+/// or the three scheduled-reminder tools) from the tool array, which is exactly the
+/// catalog such a core sent. The switch ends the pretence, as
 /// the upgraded core does when it resumes the conversation.
 pub struct WithoutArtifactTool(
     pub Arc<dyn runtime::AgentModel>,
     pub Arc<std::sync::atomic::AtomicBool>,
+    pub &'static [&'static str],
 );
 
 /// Runs that were served the hidden catalog in this process.
@@ -39,7 +41,7 @@ impl WithoutArtifactTool {
         let hidden = self.1.load(std::sync::atomic::Ordering::SeqCst);
         tools
             .iter()
-            .filter(|tool| !(hidden && tool.name.ends_with(runtime::artifacts::INSPECT_ARTIFACT)))
+            .filter(|tool| !(hidden && self.2.iter().any(|name| tool.name.ends_with(name))))
             .cloned()
             .collect()
     }

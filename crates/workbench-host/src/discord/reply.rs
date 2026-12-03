@@ -19,7 +19,7 @@ use config::{
     AuthorKind, ConfirmedReply, DiscordBinding, DiscordEpochs, DiscordId, RefKind, RoleResolution,
     ScopedRef, current_visibility,
 };
-use sandbox::approval::{ApprovalOutcome, ApprovalRegistry, DiscordReplyConfirmation};
+use sandbox::approval::{ApprovalId, ApprovalOutcome, ApprovalRegistry, DiscordReplyConfirmation};
 use serde_json::json;
 use storage::StorageHandle;
 use storage::discord_reply::{
@@ -162,6 +162,8 @@ struct Inner {
     waiting: Mutex<BTreeSet<DiscordId>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     closing: AtomicBool,
+    /// The ledger could not record a result: nothing is sent until the owner re-enables.
+    faulted: AtomicBool,
     stop: watch::Sender<bool>,
     outcomes: broadcast::Sender<ApprovedReplyOutcome>,
 }
@@ -221,6 +223,7 @@ impl ReplyService {
                 waiting: Mutex::default(),
                 tasks: Mutex::default(),
                 closing: AtomicBool::new(false),
+                faulted: AtomicBool::new(false),
                 stop: watch::channel(false).0,
                 outcomes: broadcast::channel(16).0,
             }),
@@ -232,6 +235,9 @@ impl ReplyService {
         let inner = &self.inner;
         if inner.is_closing() {
             return ReplyStatus::Unavailable;
+        }
+        if inner.faulted.load(Ordering::Acquire) {
+            return ReplyStatus::Paused;
         }
         let Some(current) = inner.binding.current() else {
             return ReplyStatus::Unavailable;
@@ -262,7 +268,7 @@ impl ReplyService {
             return ReplyStatus::Unavailable;
         }
         if binding.auto_reply {
-            inner.send(&reply, DiscordReplyMode::Auto).await
+            inner.send(&reply, DiscordReplyMode::Auto, None).await
         } else {
             inner.ask_owner(&call, &current, reply)
         }
@@ -278,10 +284,12 @@ impl ReplyService {
             return Err(ReplyError::NotTheOwner);
         }
         let current = self.inner.binding.current().ok_or(ReplyError::NoBinding)?;
-        Ok(self.inner.storage.reenable_discord_replies(
+        let reenabled = self.inner.storage.reenable_discord_replies(
             current.binding.bot_user_id.to_string(),
             current.binding.channel_id.to_string(),
-        )?)
+        )?;
+        self.inner.faulted.store(false, Ordering::Release);
+        Ok(reenabled)
     }
 
     /// Stop replies because the bot or the destination can no longer be vouched for. The
@@ -433,6 +441,7 @@ impl Inner {
         ) else {
             return ReplyStatus::Unavailable;
         };
+        let approval_id = pending.id().clone();
         let inner = self.clone();
         let mut stop = self.stop.subscribe();
         let handle = tokio::spawn(async move {
@@ -445,7 +454,7 @@ impl Inner {
             if outcome != ApprovalOutcome::Approved || reply.digest_hex() != digest {
                 return;
             }
-            let status = inner.send_approved(&reply).await;
+            let status = inner.send_approved(&reply, &approval_id).await;
             // Nobody listening is fine: the ledger has the record.
             let _ = inner.outcomes.send(ApprovedReplyOutcome {
                 target_message_id: reply.target().clone(),
@@ -464,7 +473,7 @@ impl Inner {
     /// The owner approved: everything the approval rested on is looked at again before the
     /// one POST. A reply decided under another connection or policy, a message that is gone
     /// or no longer visible, or a service that is ending sends nothing.
-    async fn send_approved(&self, reply: &ConfirmedReply) -> ReplyStatus {
+    async fn send_approved(&self, reply: &ConfirmedReply, approval: &ApprovalId) -> ReplyStatus {
         let Some(current) = self.binding.current() else {
             return ReplyStatus::Unavailable;
         };
@@ -473,7 +482,9 @@ impl Inner {
         {
             return ReplyStatus::Unavailable;
         }
-        let status = self.send(reply, DiscordReplyMode::Confirmed).await;
+        let status = self
+            .send(reply, DiscordReplyMode::Confirmed, Some(approval))
+            .await;
         tracing::info!(
             status = status.as_str(),
             "an approved Discord reply was handled"
@@ -484,7 +495,12 @@ impl Inner {
     /// Reserve, POST once, settle. Nothing is posted before the attempt is in the ledger,
     /// and nothing is posted for a reply that is not current, a stopped bot, a spent budget
     /// or a message already answered.
-    async fn send(&self, reply: &ConfirmedReply, mode: DiscordReplyMode) -> ReplyStatus {
+    async fn send(
+        &self,
+        reply: &ConfirmedReply,
+        mode: DiscordReplyMode,
+        approval: Option<&ApprovalId>,
+    ) -> ReplyStatus {
         // The core stays up from here to the recorded result.
         let _lease = self.registry.retain();
         if self.is_closing() {
@@ -493,6 +509,13 @@ impl Inner {
         let Some(current) = self.binding.current() else {
             return ReplyStatus::Unavailable;
         };
+        // The owner may have stopped the run, or the approval may have lapsed, while what it
+        // rested on was looked at again: the last look before the attempt is recorded.
+        if self.faulted.load(Ordering::Acquire)
+            || approval.is_some_and(|id| !self.registry.approval_still_live(id))
+        {
+            return ReplyStatus::Unavailable;
+        }
         let (binding, epochs) = (&current.binding, &current.epochs);
         if !reply.is_current(binding, epochs)
             || (mode == DiscordReplyMode::Auto && !binding.auto_reply)
@@ -556,8 +579,17 @@ impl Inner {
             .settle_discord_reply(attempt_id, result, self.clock.now_ms())
             .is_err()
         {
-            // Left reserved: the next core settles it as unknown, the safe reading.
+            // The attempt stays reserved, which the next core reads as unknown. Until the
+            // owner acts, this core sends nothing either, whether or not the stop below can
+            // be written.
+            self.faulted.store(true, Ordering::Release);
             tracing::error!("a Discord reply attempt could not be settled in the ledger");
+            let _ = self.storage.pause_discord_replies(
+                binding.bot_user_id.to_string(),
+                binding.channel_id.to_string(),
+                DiscordReplyPause::OutcomeUnknown,
+                self.clock.now_ms(),
+            );
         }
         status
     }

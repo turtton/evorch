@@ -87,6 +87,7 @@ mod run_ids;
 pub mod run_store;
 pub mod runtime;
 mod sandbox_settings;
+mod scheduled_reminders;
 pub mod scope;
 pub mod scratch;
 pub mod self_improvement;

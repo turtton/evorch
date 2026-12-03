@@ -268,7 +268,6 @@ pub(crate) async fn compact_candidate(
     events: &mut Vec<Event>,
     operation: &mut progress::Operation,
 ) -> Result<CompactionOutcome, CompactionError> {
-    operation.start(state);
     let settings = state.shared.compaction.clone();
     let visible = context.visible_messages();
     let estimated_before = if selected.is_some() {
@@ -442,6 +441,10 @@ pub(crate) async fn compact_candidate(
     if !idle_compaction {
         state.compaction.compaction_count = state.compaction.compaction_count.saturating_add(1);
     }
+    // The operation becomes observable only here: a guard, threshold or cut
+    // rejection above did no work, so it must not surface as a started (and then
+    // aborted) compaction.
+    operation.start(state);
     state.compaction.in_flight = true;
     state.channels.compaction_busy.store(true, Ordering::SeqCst);
     let model_preference = selected

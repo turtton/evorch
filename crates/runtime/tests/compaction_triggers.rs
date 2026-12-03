@@ -180,16 +180,39 @@ async fn finish_and_collect(
     receiver: &mut event_bus::EventReceiver,
     run_id: RunId,
 ) -> Vec<CompactionEvent> {
+    finish_and_collect_live(runtime, receiver, run_id).await.0
+}
+
+/// What a client of the bus sees of each compaction operation: `start:<id>` when one begins
+/// (the `RunProgress` the live card is made from), and `done:<id>` / `aborted:<id>` when it
+/// ends.
+async fn finish_and_collect_live(
+    runtime: &AgentRuntime,
+    receiver: &mut event_bus::EventReceiver,
+    run_id: RunId,
+) -> (Vec<CompactionEvent>, Vec<String>) {
     assert_eq!(
         timeout(Duration::from_secs(30), runtime.wait(run_id)).await,
         Ok(Ok(AgentRunPhase::Done))
     );
     let mut compacted = Vec::new();
+    let mut live = Vec::new();
     timeout(Duration::from_secs(5), async {
         loop {
             let event = receiver.recv().await.expect("event bus remains open");
             match event.kind {
+                EventKind::Lifecycle(event_bus::LifecycleEvent::RunProgress {
+                    activity: event_bus::RunActivity::Compaction,
+                    compaction_operation_id: Some(operation),
+                    ..
+                }) => live.push(format!("start:{operation}")),
+                EventKind::Compaction(CompactionEvent::Aborted { operation_id, .. }) => {
+                    live.push(format!("aborted:{operation_id}"))
+                }
                 EventKind::Compaction(event @ CompactionEvent::Compacted { .. }) => {
+                    if let CompactionEvent::Compacted { operation_id, .. } = &event {
+                        live.push(format!("done:{operation_id}"));
+                    }
                     compacted.push(event)
                 }
                 EventKind::Lifecycle(event_bus::LifecycleEvent::BackgroundTaskCompleted {
@@ -201,7 +224,29 @@ async fn finish_and_collect(
     })
     .await
     .expect("completion event timeout");
-    compacted
+    (compacted, live)
+}
+
+/// Each started operation ends exactly once, and nothing ends that did not start.
+fn assert_operations_pair_up(live: &[String]) {
+    let starts: Vec<_> = live
+        .iter()
+        .filter_map(|e| e.strip_prefix("start:"))
+        .collect();
+    let ends: Vec<_> = live
+        .iter()
+        .filter_map(|e| {
+            e.strip_prefix("done:")
+                .or_else(|| e.strip_prefix("aborted:"))
+        })
+        .collect();
+    assert_eq!(starts, ends, "{live:?}");
+    let unique: BTreeSet<_> = starts.iter().collect();
+    assert_eq!(
+        unique.len(),
+        starts.len(),
+        "an operation starts once: {live:?}"
+    );
 }
 
 #[tokio::test]
@@ -343,10 +388,14 @@ async fn below_threshold_never_fires() {
     runtime
         .send_message(run_id, resume.to_string())
         .expect("waiting run resumes");
-    let events = finish_and_collect(&runtime, &mut receiver, run_id).await;
+    let (events, live) = finish_and_collect_live(&runtime, &mut receiver, run_id).await;
 
     // Then: no compaction occurs and the provider receives the exact raw history.
     assert!(events.is_empty());
+    assert!(
+        live.is_empty(),
+        "a rejected check shows no operation: {live:?}"
+    );
     let observed = model.observed().await;
     assert_eq!(observed.len(), 2);
     assert_eq!(observed[1], raw_resumed);
@@ -512,10 +561,13 @@ async fn duplicate_manual_requests_within_cooldown_boundary_coalesce() {
     runtime
         .send_message(run_id, "coalesce-resume".to_string())
         .expect("waiting run resumes");
-    let events = finish_and_collect(&runtime, &mut receiver, run_id).await;
+    let (events, live) = finish_and_collect_live(&runtime, &mut receiver, run_id).await;
 
     // Then: the boundary handles the latest generation once as a manual compaction.
     assert_eq!(events.len(), 1);
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert!(live[0].starts_with("start:") && live[1].starts_with("done:"));
+    assert_operations_pair_up(&live);
     assert!(matches!(
         events[0],
         CompactionEvent::Compacted {
@@ -629,10 +681,15 @@ async fn failed_agent_compaction_consumes_attempt_and_boundary() {
     runtime
         .send_message(run_id, "agent-resume".to_string())
         .expect("waiting run resumes");
-    let events = finish_and_collect(&runtime, &mut receiver, run_id).await;
+    let (events, live) = finish_and_collect_live(&runtime, &mut receiver, run_id).await;
 
     // Then: no successful event escapes, and the second call is rejected at the already-attempted boundary.
     assert!(events.is_empty());
+    // The attempt that did work is one started and aborted operation; the guard rejection of
+    // the second call did none, so it shows nothing.
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert!(live[0].starts_with("start:") && live[1].starts_with("aborted:"));
+    assert_operations_pair_up(&live);
     let observed = model.observed().await;
     let final_turn = observed.last().expect("final provider request");
     assert_eq!(
@@ -727,10 +784,14 @@ async fn manual_compact_at_next_boundary_is_rejected_during_cooldown() {
     gate.notify_one();
     wait_for_observed_calls(&model, 3).await;
     gate.notify_one();
-    let events = finish_and_collect(&runtime, &mut receiver, run_id).await;
+    let (events, live) = finish_and_collect_live(&runtime, &mut receiver, run_id).await;
 
     // Then: the generation is consumed without creating a second checkpoint event.
     assert_eq!(events.len(), 1);
+    // The rejected request did no work, so no operation started for it: the one operation
+    // is the first manual compaction, started once and done once.
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_operations_pair_up(&live);
     assert!(matches!(
         events[0],
         CompactionEvent::Compacted {

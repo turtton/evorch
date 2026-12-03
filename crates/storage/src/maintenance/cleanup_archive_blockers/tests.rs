@@ -99,6 +99,16 @@ impl F {
         );
     }
 
+    fn reminder_row(&self, id: &str) -> (String, i64) {
+        self.conn()
+            .query_row(
+                "SELECT state,revision FROM reminders WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
     fn close_lane_row(&self, lane: &str) {
         self.sql(
             "INSERT INTO lane_closes(close_id,lane_id,kind,payload) VALUES('close-'||?1,?1,'human_closed','{}')",
@@ -993,4 +1003,36 @@ fn an_old_plan_never_touches_a_question_or_reopened_lane_that_appeared_later() {
         before,
         "the old plan changed nothing, including the later question and lane"
     );
+}
+
+#[test]
+fn apply_closes_lanes_without_touching_an_agent_reminder_the_preview_never_listed() {
+    let f = F::standard();
+    // An agent reminder on the thread of a lane this plan closes. The preview lists no
+    // reminder, so the approved plan must leave it exactly as it was.
+    f.sql(
+        "INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creator_run_id,creator_role,creation_key,time_spec) \
+         VALUES('rem-1','p','lane-thread',0,1,'note','agent','run-x','Orchestrator','k','{}')",
+        [],
+    );
+    let before = f.reminder_row("rem-1");
+    let plan = f.preview();
+    assert!(
+        plan.manifest
+            .lanes
+            .iter()
+            .any(|lane| lane.lane_id == "lane-open")
+    );
+    let plan_path = f.save(&plan);
+    let backup = f.backup_path();
+
+    let summary = apply_archive_blocker_cleanup(&f.options(&plan_path, &backup)).unwrap();
+
+    assert_eq!(summary.closed_lanes, 2);
+    assert_eq!(
+        f.reminder_row("rem-1"),
+        before,
+        "state and revision unchanged"
+    );
+    assert_eq!(before.0, "scheduled");
 }

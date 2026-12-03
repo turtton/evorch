@@ -53,6 +53,8 @@ struct PostBehaviour {
     /// image of a core that dies at that moment.
     snapshot: Arc<Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>,
     ledger_seen: Arc<Mutex<Vec<String>>>,
+    /// The ledger to make unwritable (settling and stopping both fail) while a POST is served.
+    sabotage: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 impl Respond for PostBehaviour {
@@ -74,6 +76,17 @@ impl Respond for PostBehaviour {
             *self.ledger_seen.lock().unwrap() = states;
             ledger
                 .execute_batch(&format!("VACUUM INTO '{}'", image.display()))
+                .unwrap();
+        }
+        if let Some(source) = self.sabotage.lock().unwrap().clone() {
+            let ledger = rusqlite::Connection::open(source).unwrap();
+            ledger
+                .execute_batch(
+                    "CREATE TRIGGER sabotage_settle BEFORE UPDATE ON discord_reply_attempts \
+                     BEGIN SELECT RAISE(ABORT, 'unwritable'); END;
+                     CREATE TRIGGER sabotage_pause BEFORE INSERT ON discord_reply_pause \
+                     BEGIN SELECT RAISE(ABORT, 'unwritable'); END;",
+                )
                 .unwrap();
         }
         if let Some(registry) = self.retention_probe.lock().unwrap().as_ref() {
@@ -103,6 +116,8 @@ struct World {
     roles: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     member_lookup_fails: Arc<Mutex<bool>>,
     content: Arc<Mutex<Option<String>>>,
+    /// How long the mock takes to answer a message read.
+    read_delay: Arc<Mutex<Option<Duration>>>,
 }
 
 struct Messages(World);
@@ -128,7 +143,11 @@ impl Respond for Messages {
         if let Some(content) = self.0.content.lock().unwrap().clone() {
             body["content"] = json!(content);
         }
-        ResponseTemplate::new(200).set_body_json(body)
+        let mut template = ResponseTemplate::new(200).set_body_json(body);
+        if let Some(delay) = *self.0.read_delay.lock().unwrap() {
+            template = template.set_delay(delay);
+        }
+        template
     }
 }
 
@@ -192,6 +211,7 @@ impl Rig {
             held_during_post: Arc::default(),
             snapshot: Arc::default(),
             ledger_seen: Arc::default(),
+            sabotage: Arc::default(),
         };
         Mock::given(method("GET"))
             .and(path_regex(format!("^{API}/channels/200/messages/[0-9]+$")))
@@ -537,7 +557,11 @@ async fn without_auto_reply_nothing_is_posted_until_the_owner_approves_exactly_w
     // The owner reads the full input: destination, target, the exact text, the digest.
     let full = rig
         .registry
-        .full_input(&pending[0].id, pending[0].revision)
+        .full_input_verified(
+            &pending[0].id,
+            pending[0].revision,
+            ApprovalProvenance::DESKTOP,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(full["guild_id"], "100");
@@ -1218,5 +1242,48 @@ async fn a_core_that_dies_while_the_post_is_in_flight_leaves_the_next_core_stopp
         "the possibly answered message is left alone"
     );
     assert_eq!(next.reply(rig.call(901, "next")).await, ReplyStatus::Sent);
+    assert_eq!(rig.posts().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_stop_after_the_approval_and_before_the_post_calls_the_reply_off() {
+    let rig = Rig::new(false).await;
+    let owner_of_run = Arc::new(ApprovalOwner::default());
+    rig.registry
+        .bind_run("run-1", Some("thread-intake".into()), &owner_of_run);
+    assert_eq!(rig.reply(900).await, ReplyStatus::AwaitingConfirmation);
+    let snapshot = rig.pending().pop().unwrap();
+    // The look at the message again takes a while; the run is stopped meanwhile.
+    *rig.world.read_delay.lock().unwrap() = Some(Duration::from_millis(500));
+    let mut outcomes = rig.service.approved_outcomes();
+    rig.decide(&snapshot, ApprovalDecision::Approve).unwrap();
+    owner_of_run.close();
+    assert_eq!(
+        outcomes.recv().await.unwrap().status,
+        ReplyStatus::Unavailable
+    );
+    rig.service.shutdown().await;
+    assert!(rig.posts().await.is_empty());
+    assert!(rig.attempts().is_empty(), "no attempt was even recorded");
+}
+
+#[tokio::test]
+async fn a_result_the_ledger_cannot_record_stops_this_core_until_the_owner_re_enables() {
+    let rig = Rig::new(true).await;
+    *rig.post.sabotage.lock().unwrap() = Some(rig.dir.path().join("replies.db"));
+    // The POST went out; the ledger refuses both the result and the stop.
+    assert_eq!(rig.reply(900).await, ReplyStatus::Sent);
+    *rig.post.sabotage.lock().unwrap() = None;
+    let ledger = rusqlite::Connection::open(rig.dir.path().join("replies.db")).unwrap();
+    ledger
+        .execute_batch("DROP TRIGGER sabotage_settle; DROP TRIGGER sabotage_pause;")
+        .unwrap();
+    // The ledger works again, and still no other message is answered by this core.
+    assert_eq!(rig.pause(), None);
+    assert_eq!(rig.reply(901).await, ReplyStatus::Paused);
+    assert_eq!(rig.posts().await.len(), 1);
+    // Nothing was recorded as stopped, so there is nothing for the ledger to lift.
+    assert!(!rig.service.reenable_auto_reply(&owner()).unwrap());
+    assert_eq!(rig.reply(901).await, ReplyStatus::Sent);
     assert_eq!(rig.posts().await.len(), 2);
 }

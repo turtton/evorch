@@ -17,9 +17,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod compaction;
 pub mod composing;
 pub mod input_draft;
 pub mod reminders;
+pub use compaction::{CompactionLiveState, CompactionLiveView, CompactionPath};
 pub use composing::{
     ComposingPreview, MAX_ARGUMENTS_TAIL_BYTES, MAX_PREPARING_TOOLS, PreparingTool,
     ReasoningPreview,
@@ -68,6 +70,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "input_receipt_changed",
     "message_committed",
     "composing_changed",
+    "compaction_changed",
     "setup_review_ready",
     "reminder_changed",
 ];
@@ -337,6 +340,9 @@ impl ConversationReply {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+// A committed row is the common event and carries a compaction row's facts inline; boxing it
+// would change every consumer for no wire difference.
+#[allow(clippy::large_enum_variant)]
 pub enum ConversationEvent {
     SetupReviewReady {
         review: SetupReview,
@@ -375,6 +381,15 @@ pub enum ConversationEvent {
         run: RunId,
         preview: Option<ComposingPreview>,
     },
+    /// Where one compaction operation of a run stands. Display-only and in memory: never
+    /// stored. A `Running` preview replaces the previous one as a whole (it is not a delta).
+    /// The row of a successful compaction is a `MessageCommitted` with role `compaction`; it
+    /// is the record of the operation it names and takes the live card over. A card that ended
+    /// without such a row (`DidNotComplete`, or a `Completed` whose row has not come) is not a
+    /// history: a client drops it at the next committed `assistant` row of the same run or at
+    /// the next compaction operation of the run, not at a `user` row, another run's row or a
+    /// row it already held.
+    CompactionChanged(CompactionLiveView),
 }
 
 impl ConversationEvent {
@@ -393,6 +408,7 @@ impl ConversationEvent {
             Self::ComposingChanged { preview, .. } => {
                 preview.as_ref().map_or(Ok(()), ComposingPreview::validate)
             }
+            Self::CompactionChanged(compaction) => compaction.validate(),
         }
     }
 }

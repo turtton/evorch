@@ -2935,6 +2935,7 @@ fn snapshot_query_reads_every_frozen_item_after_connection_closure() {
             }
             SnapshotItem::Run(r) => format!("run:{}", r.id),
             SnapshotItem::ToolActivity(t) => format!("tool:{}:{}", t.run, t.call_id),
+            SnapshotItem::Compaction(c) => format!("compaction:{}:{}", c.run, c.operation),
             SnapshotItem::ShellJob(j) => format!("shell:{}:{}", j.run, j.job_uid),
             SnapshotItem::Question(q) => format!("question:{}", q.id),
             SnapshotItem::Approval(a) => format!("approval:{}", a.id),
@@ -3791,4 +3792,43 @@ fn a_true_removal_still_ends_every_subscription_even_with_a_reroute_in_the_same_
             Some(ResyncReason::EpochChanged)
         );
     }
+}
+
+#[test]
+fn the_full_text_of_a_discord_reply_confirmation_is_read_only_by_a_human_interface() {
+    let f = current_thread_fixture();
+    let registry = ApprovalRegistry::for_bus(&f.runtime.event_bus());
+    let ticket = registry
+        .register_discord_reply(
+            sandbox::approval::DiscordReplyConfirmation {
+                run_id: "run-1",
+                thread_id: Some("thread-1"),
+                call_id: "discord",
+                input: serde_json::json!({"text": "OUTGOING-TEXT"}),
+                summary: "Discord reply".into(),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+    let query = Query::Approvals(ApprovalsQuery::GetApprovalInput(approval_input_request(
+        &ticket,
+    )));
+    let ask = |provenance: &workbench_protocol::envelope::Provenance| {
+        f.host
+            .handle_query(&SessionId::new("session").unwrap(), &query, provenance)
+    };
+    let agent = workbench_protocol::envelope::Provenance::agent(
+        workbench_protocol::ids::RunId::new("run-agent").unwrap(),
+    );
+    assert_eq!(
+        ask(&agent).unwrap_err().code,
+        ErrorCode::PermissionDenied,
+        "an agent never reads the outgoing text"
+    );
+    let QueryReply::Approvals(ApprovalsReply::ApprovalInput(chunk)) =
+        ask(&workbench_host::provenance::local_desktop()).unwrap()
+    else {
+        panic!("a human reads the input");
+    };
+    assert!(chunk.text.contains("OUTGOING-TEXT"));
 }

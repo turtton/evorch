@@ -337,6 +337,7 @@ fn transact(
                 at_ns,
             },
             crate::repo::lane_control::CloseArchive::Maintenance,
+            &mut Vec::new(),
         )?;
         if result.outcome != LaneCloseOutcome::Closed {
             return Err(invalid(format!(

@@ -21,6 +21,7 @@ pub mod conversation;
 pub mod features;
 mod idle_countdown;
 pub mod launch_progress;
+pub mod live_compaction;
 pub mod local;
 #[cfg(target_os = "linux")]
 mod local_preview;

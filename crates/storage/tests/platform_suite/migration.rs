@@ -1389,6 +1389,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
         .execute_batch(concat!(
             concat!(
                 include_str!("../../undo/undo_v103.sql"),
+                include_str!("../../undo/undo_v102.sql"),
                 include_str!("../../undo/undo_v101.sql"),
                 include_str!("../../undo/undo_v100.sql"),
                 include_str!("../../undo/undo_v99.sql"),
@@ -1555,6 +1556,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
         include_str!("../../undo/undo_v103.sql"),
+        include_str!("../../undo/undo_v102.sql"),
         include_str!("../../undo/undo_v101.sql"),
         include_str!("../../undo/undo_v100.sql"),
         include_str!("../../undo/undo_v99.sql"),

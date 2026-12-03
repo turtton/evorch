@@ -395,6 +395,7 @@ async fn open(
         Arc::new(WithoutArtifactTool(
             model,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            &[runtime::artifacts::INSPECT_ARTIFACT],
         ))
     } else {
         model

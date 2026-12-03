@@ -696,7 +696,7 @@ fn the_budget_of_a_presentation_covers_its_largest_view() {
 
 fn compacted(reason: CompactionReason, before: u64, after: u64) -> CompactionEvent {
     CompactionEvent::Compacted {
-        operation_id: "op".into(),
+        operation_id: format!("op-{before}"),
         run_id: "run".into(),
         reason,
         threshold: 0.4,
@@ -707,16 +707,38 @@ fn compacted(reason: CompactionReason, before: u64, after: u64) -> CompactionEve
         compacted_range_start: 1,
         compacted_range_end: 4,
         checkpoint_id: "ckpt".into(),
-        summary: "a summary that never reaches a row".into(),
+        summary: format!("summary {before}"),
     }
+}
+
+fn expected_row(
+    origin: rows::CompactionOrigin,
+    before: u64,
+    after: u64,
+) -> (Role, rows::CompactionRow) {
+    (
+        Role::Compaction,
+        rows::CompactionRow {
+            origin,
+            operation_id: format!("op-{before}"),
+            tokens_before: before,
+            tokens_after: after,
+            context_window_tokens: 200_000,
+            threshold_percent: 40,
+            range_start: 1,
+            range_end: 4,
+            checkpoint_id: "ckpt".into(),
+        },
+    )
 }
 
 // Given: every kind of compaction event, a failed attempt and a progress event
 // When: the committed rows are built, from the event alone and from the stored index
-// Then: only a manual and an idle success are rows, in order, with the delay the idle one fired
-//       with and the sizes, and nothing of the summary; the index agrees with the event
+// Then: every success is one row, in order, with the summary as its text, the reason (the delay
+//       an idle one fired with), the operation and the facts of the replacement; a failed
+//       attempt and a progress event are none; the index agrees with the event
 #[test]
-fn only_a_manual_and_an_idle_success_are_compaction_rows() {
+fn every_compaction_success_is_a_row_with_its_summary() {
     let db = Database::open_in_memory().unwrap();
     scope(&db, &["run"]);
     let events = [
@@ -756,46 +778,101 @@ fn only_a_manual_and_an_idle_success_are_compaction_rows() {
     );
 
     let expected = [
-        (
-            Role::Compaction,
-            rows::CompactionRow {
-                origin: rows::CompactionOrigin::Manual,
-                tokens_before: 182_000,
-                tokens_after: 24_000,
-            },
-        ),
-        (
-            Role::Compaction,
-            rows::CompactionRow {
-                origin: rows::CompactionOrigin::Idle { delay_minutes: 55 },
-                tokens_before: 90_000,
-                tokens_after: 12_000,
-            },
+        expected_row(rows::CompactionOrigin::Automatic, 150_000, 20_000),
+        expected_row(rows::CompactionOrigin::Manual, 182_000, 24_000),
+        expected_row(rows::CompactionOrigin::Agent, 1, 1),
+        expected_row(rows::CompactionOrigin::ModelSwitch, 2, 2),
+        expected_row(
+            rows::CompactionOrigin::Idle { delay_minutes: 55 },
+            90_000,
+            12_000,
         ),
     ];
     let kinds: Vec<EventKind> = events.iter().cloned().map(EventKind::from).collect();
     let from_events: Vec<_> = kinds
         .iter()
         .filter_map(|kind| rows::committed(kind, false, None))
-        .map(|row| (row.role, row.compaction.unwrap()))
+        .map(|row| {
+            let text = row.parts.clone();
+            (row.role, row.compaction.unwrap(), text)
+        })
         .collect();
-    assert_eq!(from_events, expected);
+    let want: Vec<_> = expected
+        .iter()
+        .map(|(role, row)| {
+            (
+                *role,
+                row.clone(),
+                vec![(format!("summary {}", row.tokens_before), false)],
+            )
+        })
+        .collect();
+    assert_eq!(from_events, want);
 
     let indexed: Vec<_> = every_descriptor(&db, 50, Direction::Forward)
         .into_iter()
-        .map(|d| (d.index, d.role, d.parts.len(), d.compaction.unwrap()))
+        .map(|d| (d.index, d.role, d.parts, d.compaction.unwrap()))
         .collect();
-    assert_eq!(
-        indexed,
-        [
-            (0, Role::Compaction, 0, expected[0].1),
-            (1, Role::Compaction, 0, expected[1].1),
-        ]
-    );
+    let want: Vec<_> = expected
+        .iter()
+        .enumerate()
+        .map(|(index, (role, row))| {
+            (
+                index as u64,
+                *role,
+                vec![(format!("summary {}", row.tokens_before), false)],
+                row.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(indexed, want);
     let mut backward: Vec<_> = every_descriptor(&db, 1, Direction::Backward)
         .into_iter()
         .map(|d| d.index)
         .collect();
     backward.sort_unstable();
-    assert_eq!(backward, [0, 1]);
+    assert_eq!(backward, [0, 1, 2, 3, 4]);
+}
+
+// Given: a compaction event whose threshold is outside 0..=1 or not a number
+// When: its row is built
+// Then: the row still exists and the percent is clamped, so one malformed event cannot drop
+//       the rows of a run
+#[test]
+fn a_malformed_threshold_clamps_instead_of_dropping_the_row() {
+    for (threshold, percent) in [(2.5, 100), (-1.0, 0), (f64::NAN, 0), (0.455, 46)] {
+        let CompactionEvent::Compacted {
+            operation_id,
+            run_id,
+            reason,
+            context_window_tokens,
+            window_source,
+            estimated_tokens_before,
+            estimated_tokens_after,
+            compacted_range_start,
+            compacted_range_end,
+            checkpoint_id,
+            summary,
+            ..
+        } = compacted(CompactionReason::Manual, 1, 1)
+        else {
+            unreachable!()
+        };
+        let kind = EventKind::from(CompactionEvent::Compacted {
+            operation_id,
+            run_id,
+            reason,
+            threshold,
+            context_window_tokens,
+            window_source,
+            estimated_tokens_before,
+            estimated_tokens_after,
+            compacted_range_start,
+            compacted_range_end,
+            checkpoint_id,
+            summary,
+        });
+        let row = rows::committed(&kind, false, None).unwrap();
+        assert_eq!(row.compaction.unwrap().threshold_percent, percent);
+    }
 }

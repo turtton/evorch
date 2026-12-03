@@ -27,7 +27,7 @@ fn upgrade_and_undo_watch_the_compaction_event_without_modifying_events() {
     assert_eq!(source(), before, "v93 does not watch compaction events");
 
     apply_up_to(&db, 94).unwrap();
-    assert_eq!(version(), crate::history::index::REDUCER_VERSION);
+    assert_eq!(version(), 7);
     assert_eq!(phase(), 0);
     assert_eq!(
         int("SELECT COUNT(*) FROM events WHERE id=1 AND payload='{}'"),
