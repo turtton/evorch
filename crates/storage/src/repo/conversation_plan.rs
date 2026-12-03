@@ -573,8 +573,7 @@ fn leaf_counts(
     if thread_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let ids = serde_json::to_string(thread_ids)
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    let ids = serde_json::Value::from(thread_ids.to_vec()).to_string();
     let mut query = conn.prepare_cached(
         "SELECT thread_id, progress_json FROM conversation_plans \
          WHERE thread_id IN (SELECT value FROM json_each(?1))",
