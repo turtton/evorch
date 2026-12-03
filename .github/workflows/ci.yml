@@ -288,17 +288,6 @@ jobs:
         run: scripts/wait-product-artifact.sh check-source "$RUNNER_TEMP/product-download"
       - name: Install the sealed product artifact
         run: scripts/product-artifact.sh install "$RUNNER_TEMP/product-download" "$RUNNER_TEMP/evorch-product" >> "$GITHUB_ENV"
-      # The Claude Agent SDK backend tests (ADR 0048) run the pinned bridge bundle, a
-      # Nix output (the bundle is trusted only from the Nix store). They never skip: a
-      # runtime shard without the bundle fails with how to build it.
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
-        if: matrix.group == 'runtime'
-      - name: Build the pinned Claude Agent SDK bridge bundle
-        if: matrix.group == 'runtime'
-        timeout-minutes: 30
-        run: |
-          nix build -L .#claude-agent-sdk-bridge --out-link "$RUNNER_TEMP/claude-agent-sdk-bridge"
-          echo "EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f "$RUNNER_TEMP/claude-agent-sdk-bridge")" >> "$GITHUB_ENV"
       # workbench-authority is excluded: other packages' dev-dependencies enable its
       # `test-support` feature, and the workspace-wide feature union would then compile
       # its compile-fail doctests against the fake verifier. The authority's doctests
@@ -625,6 +614,18 @@ jobs:
         run: scripts/wait-product-artifact.sh check-source "$RUNNER_TEMP/product-download"
       - name: Install the sealed product artifact
         run: scripts/product-artifact.sh install "$RUNNER_TEMP/product-download" "$RUNNER_TEMP/evorch-product" >> "$GITHUB_ENV"
+      # The Claude Agent SDK backend tests (ADR 0048) run the pinned bridge bundle, a
+      # Nix output (the bundle is trusted only from the Nix store). They never skip: a
+      # runtime shard without the bundle fails with how to build it.
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        if: matrix.group == 'runtime'
+      - name: Build the pinned Claude Agent SDK bridge bundle
+        id: sdk-bridge
+        if: matrix.group == 'runtime'
+        timeout-minutes: 30
+        run: |
+          nix build -L .#claude-agent-sdk-bridge --out-link "$RUNNER_TEMP/claude-agent-sdk-bridge"
+          echo "dir=$(readlink -f "$RUNNER_TEMP/claude-agent-sdk-bridge")" >> "$GITHUB_OUTPUT"
       # CI enforces cost-sensitive invariants with this offline gate
       # (scripts/check-cache-contracts.sh, called by run-test-group.sh with the
       # group and shard). The mock computes cache usage from received input;
@@ -632,6 +633,7 @@ jobs:
       - name: Cache preservation contracts (offline)
         env:
           CARGO_TARGET_DIR: target/ci-shared
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.dir }}
         run: scripts/run-test-group.sh run "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" cache "$EVORCH_TEST_INVENTORY_DIR"
       # scripts/check-io-contracts.sh, again through run-test-group.sh.
       - name: Storage I/O contracts (offline)
@@ -654,6 +656,7 @@ jobs:
       - name: Remaining tests
         env:
           CARGO_TARGET_DIR: target/ci-shared
+          EVORCH_CLAUDE_AGENT_SDK_BUNDLE: ${{ steps.sdk-bridge.outputs.dir }}
         run: scripts/run-test-group.sh run "${{ matrix.group }}" "${{ matrix.shard }}/${{ matrix.shards }}" remaining "$EVORCH_TEST_INVENTORY_DIR"
       # The real ten-second planned-shutdown expiry cells (release test binaries,
       # ignored tests) run in the release-expiry job, not in a shard.
