@@ -1175,6 +1175,16 @@ export function threadView(ctx, threadId) {
     }
   }
 
+  function onReminder(thread) {
+    if (thread !== threadId) return;
+    if (building) {
+      // The window being built may have read the page before the card was stored.
+      building.unplaced = true;
+      return;
+    }
+    if (history) requestReread();
+  }
+
   async function loadThread() {
     const issued = ctx.store.mark();
     const result = await ctx.api.query("get_thread", { thread: threadId });
@@ -1216,6 +1226,9 @@ export function threadView(ctx, threadId) {
       switch (change.type) {
         case "message":
           onMessage(change.message);
+          return;
+        case "reminder":
+          onReminder(change.thread);
           return;
         case "snapshot":
           // A snapshot follows a gap in the stream: messages committed in the

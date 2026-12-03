@@ -51,7 +51,8 @@ impl DurableTasksModel {
             | EventKind::Compaction(_)
             | EventKind::Diagnostic(_)
             | EventKind::PullRequest(_)
-            | EventKind::ConversationPlan(_) => {}
+            | EventKind::ConversationPlan(_)
+            | EventKind::ReminderChanged { .. } => {}
         }
     }
 

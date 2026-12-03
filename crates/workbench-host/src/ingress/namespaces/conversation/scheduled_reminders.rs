@@ -1,11 +1,10 @@
-//! Human scheduling operations. No wire or model command exposes them in PR-A1.
+//! Human scheduling operations, distinct from model tools.
 use super::*;
 use runtime::lane_delivery::LaneDeliveryHost;
 use storage::reminders::{NewReminder, Reminder, ReminderCreator, ReminderTime};
 use workbench_protocol::{envelope::Actor, ids::ProjectId};
 
 impl CommandHost {
-    #[allow(dead_code, reason = "Conversation wire connection lands in PR-A2")]
     pub(crate) fn schedule_human_reminder(
         &self,
         provenance: &Provenance,
@@ -69,10 +68,11 @@ impl CommandHost {
             )
             .map_err(storage_error);
         drop(observed.lease);
-        Ok((result?, now))
+        let reminder = result?;
+        self.reminder_changed(&reminder);
+        Ok((reminder, now))
     }
 
-    #[allow(dead_code, reason = "Conversation wire connection lands in PR-A2")]
     pub(crate) fn cancel_human_reminder(
         &self,
         provenance: &Provenance,
@@ -100,11 +100,119 @@ impl CommandHost {
                 "conversation not found in project",
             ));
         }
-        self.service
+        let reminder = self
+            .service
             .reminder_writer()
             .ok_or_else(unavailable)?
             .cancel_reminder(current, thread.to_string(), id, true)
-            .map_err(storage_error)
+            .map_err(storage_error)?;
+        drop(_sidebar);
+        self.reminder_changed(&reminder);
+        Ok(reminder)
+    }
+
+    fn reminder_changed(&self, reminder: &Reminder) {
+        self.service.runtime().event_bus().emit(
+            storage::reminders::ReminderChange {
+                thread_id: reminder.thread_id.clone(),
+                id: reminder.id.clone(),
+                revision: reminder.revision,
+            }
+            .event(),
+        );
+    }
+
+    pub(super) fn list_reminders(
+        &self,
+        query: &workbench_protocol::conversation::ListReminders,
+    ) -> Result<workbench_protocol::conversation::ReminderPage, WorkbenchError> {
+        use crate::queries::reminders as view;
+        use workbench_protocol::{conversation::*, ids::PageCursor, views::Page};
+        self.project_root(&query.project)?;
+        let runtime = self.service.runtime();
+        let sidebar = self.sidebar_archive_reader().ok_or_else(unavailable)?;
+        let thread = query.thread.as_str();
+        let (project, archived) = runtime
+            .with_storage_reader(|db| Ok(sidebar.reminder_thread(db, thread)))
+            .map_err(storage_error)?
+            .flatten()
+            .ok_or_else(|| error(ErrorCode::NotFound, "conversation not found in project"))?;
+        if project != query.project.as_str() {
+            return Err(error(
+                ErrorCode::NotFound,
+                "conversation not found in project",
+            ));
+        }
+        let host = self.service.lane_delivery_host();
+        // This is the read-only binding lookup, not `resolve`/`wake_chat`.
+        let can_schedule = !archived
+            && host.reminder_thread(thread, false).is_ok_and(|observed| {
+                observed.project_id == project
+                    && !observed.archived
+                    && runtime.reminder_general_root(thread, &observed.owner) == Ok(true)
+            });
+        let scope = crate::queries::revision(&(&query.project, &query.thread, query.status));
+        let bad_cursor = || error(ErrorCode::InvalidRequest, "invalid reminder page cursor");
+        let after = query
+            .page
+            .cursor
+            .as_ref()
+            .map(|cursor| {
+                let mut parts = cursor.as_str().splitn(3, ':');
+                let prefix = parts.next().ok_or_else(bad_cursor)?;
+                if prefix.parse::<u64>().ok() != Some(scope.get()) {
+                    return Err(bad_cursor());
+                }
+                let time = parts
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(bad_cursor)?;
+                let id = parts
+                    .next()
+                    .filter(|id| view::id(id).is_ok())
+                    .ok_or_else(bad_cursor)?;
+                Ok((time, id))
+            })
+            .transpose()?;
+        let limit = query.page.limit.clamp(1, 20);
+        let ids = [thread.to_owned()];
+        let (counts, mut rows) = runtime
+            .with_storage_reader(|db| {
+                Ok((
+                    db.reminder_counts(&ids)?.remove(thread).unwrap_or_default(),
+                    db.reminder_page(
+                        &project,
+                        thread,
+                        query.status == ReminderListStatus::Active,
+                        after,
+                        limit + 1,
+                    )?,
+                ))
+            })
+            .map_err(storage_error)?
+            .ok_or_else(unavailable)?;
+        let summary = view::summary(&counts, archived, can_schedule);
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let next_cursor = rows
+            .last()
+            .filter(|_| more)
+            .map(|r| PageCursor::new(format!("{scope}:{}:{}", r.due_at_ns, r.id)))
+            .transpose()
+            .map_err(|_| unavailable())?;
+        let items = rows
+            .iter()
+            .map(|r| view::view(r, summary.held, &project))
+            .collect::<Result<Vec<_>, _>>()?;
+        let snapshot_revision = crate::queries::revision(&(&summary, &items));
+        Ok(ReminderPage {
+            summary,
+            reminders: Page {
+                items,
+                next_cursor,
+                snapshot_revision,
+            },
+        })
     }
 }
 
@@ -306,5 +414,42 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0);
         }
+    }
+
+    #[test]
+    fn scheduled_reminder_project_change_exposes_reason_without_previous_project_text() {
+        use workbench_protocol::conversation as wire;
+        let dir = tempfile::tempdir().unwrap();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("store.db"),
+            ..Default::default()
+        };
+        let db = storage::Database::open(&config).unwrap();
+        let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        for (id, project, thread, state, failure) in [
+            ("moved", "old", "thread", "failed", Some("project_changed")),
+            ("another", "old", "other", "failed", Some("project_changed")),
+            ("cancelled", "old", "thread", "cancelled", None),
+        ] {
+            conn.execute(
+                "INSERT INTO reminders(id, project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creation_key,time_spec,state,failure_code,revision)
+                 VALUES (?1,?2,?3,0,300000000000,'previous project text','human',?1,'{\"absolute\":300000000000}',?4,?5,3)",
+                rusqlite::params![id, project, thread, state, failure],
+            ).unwrap();
+        }
+        assert!(
+            db.reminder_page("current", "thread", true, None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        let history = db
+            .reminder_page("current", "thread", false, None, 10)
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        let view = crate::queries::reminders::view(&history[0], None, "current").unwrap();
+        assert_eq!(view.id.as_str(), "moved");
+        assert_eq!(view.state, wire::ReminderState::Failed);
+        assert_eq!(view.failure, Some(wire::ReminderFailure::ProjectChanged));
+        assert!(!view.body.contains("previous project text"));
     }
 }

@@ -612,6 +612,7 @@ mod tests {
             lane: false,
             lane_delivery_scan_stalled: false,
             plan_progress: None,
+            reminders: None,
             revision: Revision(1),
             updated_at: UnixMillis(updated),
         }

@@ -90,6 +90,17 @@
     },
     "type": "conversation"
   },
+  "conversation/reminder_changed": {
+    "payload": {
+      "payload": {
+        "id": "reminder-1",
+        "revision": "2",
+        "thread": "thr-1"
+      },
+      "type": "reminder_changed"
+    },
+    "type": "conversation"
+  },
   "execution/run_changed": {
     "payload": {
       "payload": {

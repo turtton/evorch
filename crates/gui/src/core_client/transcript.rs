@@ -641,6 +641,7 @@ fn drawn(message: &CommittedMessage) -> bool {
         MessageRole::Artifacts => message.presentation.is_some(),
         MessageRole::TurnBoundary => false,
         MessageRole::Compaction => message.compaction.is_some(),
+        MessageRole::Reminder => message.reminder.is_some(),
         MessageRole::Reasoning | MessageRole::Notice | MessageRole::Error => {
             !matches!(&message.content, MessageContent::Inline { text } if text.is_empty())
         }
@@ -863,6 +864,7 @@ fn message_row(
             // A tool call is always drawn as part of its group.
             MessageRole::Tool | MessageRole::TurnBoundary => {}
             MessageRole::Compaction => compaction::divider(ui, message),
+            MessageRole::Reminder => super::reminders::card(ui, message, effects),
             MessageRole::Artifacts => {
                 let mut env = cards::Env {
                     requested_bodies,

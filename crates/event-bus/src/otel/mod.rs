@@ -371,7 +371,7 @@ pub fn map_event(event: &Event) -> Vec<MetricMeasurement> {
         | EventKind::Orchestrator(_)
         | EventKind::Diagnostic(_)
         | EventKind::PullRequest(_)
-        | EventKind::ConversationPlan(_) => Vec::new(),
+        | EventKind::ConversationPlan(_) | EventKind::ReminderChanged { .. } => Vec::new(),
     }
 }
 

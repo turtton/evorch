@@ -23,7 +23,10 @@ use workbench_protocol::{
     namespaces::{
         ExecutionQuery, ExecutionReply, WorkspaceQuery, WorkspaceReply,
         artifacts::ArtifactsReply,
-        conversation::{ComposingPreview, PreparingTool, ReasoningPreview},
+        conversation::{
+            ComposingPreview, ConversationQuery, ConversationReply, PreparingTool,
+            ReasoningPreview, ReminderPage, ThreadReminderSummary,
+        },
         diagnostics::{
             DiagnosticsQuery, DiagnosticsReply, ProviderQuota, ProviderQuotas, QuotaProvider,
             QuotaState, QuotaWindow,
@@ -68,6 +71,7 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             "Add project",
             "Collapse threads of evorch",
             "Message",
+            "Reminders · 0",
             "ログイン後のリダイレクトを修正",
             "work/gpt-5",
             "Codex · work · 64% 5h · 15% 7d",
@@ -960,6 +964,22 @@ impl Built {
                         items: Vec::new(),
                         next_cursor: None,
                         snapshot_revision: Revision(1),
+                    })),
+                    (
+                        FeatureId::Workspace,
+                        FeatureRequest::Query(Query::Conversation(
+                            ConversationQuery::ListReminders(target),
+                        )),
+                    ) => QueryReply::Conversation(ConversationReply::Reminders(ReminderPage {
+                        summary: ThreadReminderSummary {
+                            can_schedule: target.thread.as_str() == "thr-1",
+                            ..Default::default()
+                        },
+                        reminders: Page {
+                            items: Vec::new(),
+                            next_cursor: None,
+                            snapshot_revision: Revision(1),
+                        },
                     })),
                     // The sidebar looks the lanes of each row up by itself; the fixture has none
                     // and leaves the question open, as the screen's own tests do.

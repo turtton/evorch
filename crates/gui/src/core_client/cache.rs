@@ -583,6 +583,45 @@ impl Cache {
         self.older.insert(thread.into(), page.next_cursor);
     }
 
+    /// The rows of a thread read again from its newest page back to the oldest row it kept,
+    /// with the cursor that the oldest of those pages returned. They replace the kept rows
+    /// and cursor together: a cursor kept from before the read belongs to another snapshot.
+    /// Rows that arrived by event while it was read, after the last one read, stay.
+    pub fn history_replaced(
+        &mut self,
+        thread: &str,
+        rows: Vec<CommittedMessage>,
+        next_cursor: Option<PageCursor>,
+    ) {
+        self.history_asked.insert(thread.into());
+        self.history_loading.remove(thread);
+        self.history_failed.remove(thread);
+        self.older_failed.remove(thread);
+        self.older_for_roots.remove(thread);
+        self.reach.remove(thread);
+        self.live_tools_committed(&rows);
+        let kept = self.history.entry(thread.into()).or_default();
+        *kept = with_newer_rows(rows, kept);
+        self.older.insert(thread.into(), next_cursor);
+    }
+
+    /// [`Self::history_replaced`] for one run's kept history.
+    pub fn run_history_replaced(
+        &mut self,
+        run: &str,
+        rows: Vec<CommittedMessage>,
+        next_cursor: Option<PageCursor>,
+    ) {
+        let Some(kept) = self.run_history.get_mut(run) else {
+            return;
+        };
+        *kept = with_newer_rows(rows.clone(), kept);
+        self.live_tools_committed(&rows);
+        self.run_older.insert(run.into(), next_cursor);
+        self.run_failed.remove(run);
+        self.older_failed.remove(run);
+    }
+
     /// A page of one run's history, dropped once no tab wants that run any more.
     pub fn run_history_page(&mut self, run: &str, page: Page<CommittedMessage>, older: bool) {
         let Some(existing) = self.run_history.get_mut(run) else {
@@ -611,6 +650,27 @@ fn upsert(messages: &mut Vec<CommittedMessage>, message: CommittedMessage) {
     } else {
         messages.push(message);
     }
+}
+
+/// The rows of a read chain, then the kept rows that follow its last row and are not in it:
+/// what arrived by event while the chain was read.
+fn with_newer_rows(
+    mut rows: Vec<CommittedMessage>,
+    kept: &[CommittedMessage],
+) -> Vec<CommittedMessage> {
+    if let Some(last) = rows.last()
+        && let Some(at) = kept
+            .iter()
+            .position(|m| m.run == last.run && m.index == last.index)
+    {
+        let newer: Vec<_> = kept[at + 1..]
+            .iter()
+            .filter(|m| !messages_key_in_page(m, &rows))
+            .cloned()
+            .collect();
+        rows.extend(newer);
+    }
+    rows
 }
 
 /// A newest page replaces what is kept; an older page goes in front of it.
@@ -1033,5 +1093,45 @@ mod tests {
         deliver(&mut cache, 1, started("two"));
         deliver(&mut cache, 2, finished("two"));
         assert!(cache.live_tools.is_empty());
+    }
+
+    // Given: a thread and a run each kept with a newest page and one older page
+    // When: they are read again as a chain that ends in the page holding the oldest kept row,
+    //       while a row arrives by event after the last one read
+    // Then: the chain replaces the rows and the older cursor, and the event's row stays
+    #[test]
+    fn a_reminder_refresh_replaces_the_rows_and_the_cursor_together() {
+        let rows = |range: std::ops::RangeInclusive<u64>| {
+            range.map(|index| message("r", index)).collect::<Vec<_>>()
+        };
+        let mut cache = Cache::default();
+        assert!(cache.want_run("r"));
+        cache.history_page("thr", page(rows(5..=9), Some("older-1")), false);
+        cache.history_page("thr", page(rows(1..=4), Some("old-token")), true);
+        cache.run_history_page("r", page(rows(5..=9), Some("older-1")), false);
+        cache.run_history_page("r", page(rows(1..=4), Some("old-token")), true);
+        cache.history.get_mut("thr").unwrap().push(message("r", 10));
+        cache
+            .run_history
+            .get_mut("r")
+            .unwrap()
+            .push(message("r", 10));
+
+        cache.history_replaced(
+            "thr",
+            rows(0..=9),
+            Some(PageCursor::new("new-token").unwrap()),
+        );
+        cache.run_history_replaced(
+            "r",
+            rows(0..=9),
+            Some(PageCursor::new("new-token").unwrap()),
+        );
+
+        let all = keys(&rows(0..=10));
+        assert_eq!(keys(&cache.history["thr"]), all);
+        assert_eq!(keys(&cache.run_history["r"]), all);
+        assert_eq!(cache.older["thr"].as_ref().unwrap().as_str(), "new-token");
+        assert_eq!(cache.run_older["r"].as_ref().unwrap().as_str(), "new-token");
     }
 }

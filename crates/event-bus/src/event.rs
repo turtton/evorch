@@ -168,6 +168,7 @@ impl EventKind {
             },
             Self::PullRequest(event) => event.subkind_name(),
             Self::ConversationPlan(event) => event.subkind_name(),
+            Self::ReminderChanged { .. } => "ReminderChanged",
             Self::Diagnostic(_) => "",
         }
     }
@@ -254,9 +255,11 @@ impl EventKind {
                 | OrchestratorEvent::TaskCheckpoint { run_id, .. } => Some(run_id),
                 OrchestratorEvent::ThreadGoalUpdated { snapshot } => Some(&snapshot.root_run_id),
             },
-            Self::Usage(_) | Self::Fault(_) | Self::PullRequest(_) | Self::ConversationPlan(_) => {
-                None
-            }
+            Self::Usage(_)
+            | Self::Fault(_)
+            | Self::PullRequest(_)
+            | Self::ConversationPlan(_)
+            | Self::ReminderChanged { .. } => None,
         }
     }
 }
@@ -292,6 +295,12 @@ pub enum EventKind {
     /// A revision of a conversation's plan. Thread-scoped: it has no run. Stored only by the
     /// transaction that changed the plan projection, never by the event recorder.
     ConversationPlan(crate::ConversationPlanEvent),
+    /// Post-commit read invalidation; the reservation itself is the durable record.
+    ReminderChanged {
+        thread_id: String,
+        reminder_id: String,
+        revision: u64,
+    },
 }
 
 /// run 台帳に関するイベント。

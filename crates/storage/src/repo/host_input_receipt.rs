@@ -292,25 +292,44 @@ pub(crate) fn delivered_history(
 ) -> Result<Vec<crate::host_input::DeliveredHostInput>, StorageError> {
     let mut statement = conn.prepare(
         "SELECT prompt_id, run_id, CASE WHEN octet_length(text) <= 16384 THEN text END, octet_length(text), accepted_at_ns,
-         prompt_id = (SELECT prompt_id FROM host_input_receipts WHERE run_id = ?1
-             AND json_extract(provenance_json,'$.kind')='user' ORDER BY acceptance_seq, accepted_at_ns, prompt_id LIMIT 1)
+         coalesce(prompt_id = (SELECT prompt_id FROM host_input_receipts WHERE run_id = ?1
+             AND json_extract(provenance_json,'$.kind')='user' ORDER BY acceptance_seq, accepted_at_ns, prompt_id LIMIT 1), 0),
+         json_extract(provenance_json,'$.kind')='reminder'
          FROM host_input_receipts WHERE run_id = ?1 AND status = 'delivered'
-         AND json_extract(provenance_json,'$.kind')='user'
+         AND json_extract(provenance_json,'$.kind') IN ('user','reminder')
          AND run_id NOT IN (SELECT run_id FROM run_tombstones)
          AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
          ORDER BY accepted_at_ns, prompt_id"
     )?;
     let rows = statement.query_map([run_id], |row| {
-        Ok(crate::host_input::DeliveredHostInput {
-            prompt_id: row.get(0)?,
-            run_id: row.get(1)?,
-            text: row.get(2)?,
-            text_bytes: row.get(3)?,
-            accepted_at_ns: row.get(4)?,
-            first_in_run: row.get(5)?,
-        })
+        Ok((
+            crate::host_input::DeliveredHostInput {
+                prompt_id: row.get(0)?,
+                run_id: row.get(1)?,
+                text: row.get(2)?,
+                text_bytes: row.get(3)?,
+                accepted_at_ns: row.get(4)?,
+                first_in_run: row.get(5)?,
+                reminder: None,
+            },
+            row.get::<_, bool>(6)?,
+        ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut result = Vec::new();
+    for row in rows {
+        let (mut input, is_reminder) = row?;
+        if is_reminder {
+            let Some(reminder) =
+                crate::repo::reminders::for_delivery_receipt(conn, &input.prompt_id)?
+            else {
+                continue;
+            };
+            input.text = None;
+            input.reminder = Some(reminder);
+        }
+        result.push(input);
+    }
+    Ok(result)
 }
 
 /// [`delivered_history`] of every run in one statement, grouped by run, without text.
@@ -320,12 +339,14 @@ pub(crate) fn delivered_headers_all(
     // `first_in_run` ranks every human receipt of the run, whatever its status, before the
     // delivered and tombstone filters, as `delivered_history` does.
     let mut statement = conn.prepare(
-        "SELECT prompt_id, run_id, accepted_at_ns, text_bytes, first_in_run FROM (
+        "SELECT prompt_id, run_id, accepted_at_ns, text_bytes, first_in_run, is_reminder FROM (
              SELECT prompt_id, run_id, root_run_id, status, accepted_at_ns,
                  octet_length(text) AS text_bytes,
-                 ROW_NUMBER() OVER (PARTITION BY run_id
+                 json_extract(provenance_json,'$.kind')='reminder' AS is_reminder,
+                 json_extract(provenance_json,'$.kind')='user' AND
+                 ROW_NUMBER() OVER (PARTITION BY run_id, json_extract(provenance_json,'$.kind')
                      ORDER BY acceptance_seq, accepted_at_ns, prompt_id) = 1 AS first_in_run
-             FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind')='user')
+             FROM host_input_receipts WHERE json_extract(provenance_json,'$.kind') IN ('user','reminder'))
          WHERE status = 'delivered'
          AND run_id NOT IN (SELECT run_id FROM run_tombstones)
          AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
@@ -338,6 +359,7 @@ pub(crate) fn delivered_headers_all(
             accepted_at_ns: row.get(2)?,
             text_bytes: row.get(3)?,
             first_in_run: row.get(4)?,
+            is_reminder: row.get(5)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

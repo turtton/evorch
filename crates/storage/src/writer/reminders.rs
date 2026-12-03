@@ -57,6 +57,14 @@ impl StorageHandle {
         now: i64,
         startup: bool,
     ) -> Result<usize, StorageError> {
+        Ok(self.promote_due_reminders(now, startup)?.len())
+    }
+
+    pub fn promote_due_reminders(
+        &self,
+        now: i64,
+        startup: bool,
+    ) -> Result<Vec<ReminderChange>, StorageError> {
         self.lane_job(true, move |c| repo::promote_due_page(c, now, startup))
     }
 
@@ -76,7 +84,7 @@ impl StorageHandle {
         &self,
         thread: String,
         delay: ReminderDelay,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Vec<ReminderChange>, StorageError> {
         self.lane_job(true, move |c| repo::note_delay(c, &thread, delay))
     }
 

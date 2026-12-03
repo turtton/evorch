@@ -80,6 +80,7 @@ pub(super) fn reconcile(conn: &Connection, events: &[StoredEvent]) -> Result<(),
             | EventKind::Diagnostic(_)
             | EventKind::PullRequest(_)
             | EventKind::ConversationPlan(_)
+            | EventKind::ReminderChanged { .. }
             | EventKind::Ledger(_) => {}
         }
     }

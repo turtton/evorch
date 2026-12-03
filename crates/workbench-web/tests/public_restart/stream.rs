@@ -64,6 +64,7 @@ fn thread_summary() -> ThreadSummary {
         lane: false,
         lane_delivery_scan_stalled: false,
         plan_progress: None,
+        reminders: None,
         revision: 1.into(),
         updated_at: 1.into(),
     }

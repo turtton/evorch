@@ -146,6 +146,7 @@ mod draw_tests {
                 tokens_after: 24_000,
             }),
             presentation: None,
+            reminder: None,
         }
     }
 
@@ -158,6 +159,7 @@ mod draw_tests {
         let idle = row(2, CompactionOrigin::Idle { delay_minutes: 55 });
         let bare = CommittedMessage {
             compaction: None,
+            reminder: None,
             ..row(3, CompactionOrigin::Manual)
         };
         let mut harness = Harness::builder()

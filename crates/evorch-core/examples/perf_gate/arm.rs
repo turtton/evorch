@@ -233,7 +233,8 @@ impl CoreArm {
                         | MessageRole::Error
                         | MessageRole::Artifacts
                         | MessageRole::TurnBoundary
-                        | MessageRole::Compaction => {}
+                        | MessageRole::Compaction
+                        | MessageRole::Reminder => {}
                     }
                     drop(counts);
                     sink.notify.notify_waiters();

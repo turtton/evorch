@@ -138,6 +138,7 @@ mod tests {
             tool: None,
             presentation: None,
             compaction: None,
+            reminder: None,
         }
     }
 

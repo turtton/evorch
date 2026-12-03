@@ -1981,3 +1981,164 @@ fn command_name(command: &Command) -> String {
         .unwrap_or(&debug)
         .to_owned()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_reminder_wire_and_desktop_history_deliver_once_across_reconnect() {
+    use workbench_protocol::{
+        commands::CommandResult, conversation::*, views::MessageRole, wire::UnixMillis,
+    };
+    let w = start().await;
+    let thread = ThreadId::new(LEAD).unwrap();
+    let schedule = |body: &str| {
+        Command::Conversation(ConversationCommand::ScheduleReminder(ScheduleReminder {
+            project: w.project.clone(),
+            thread: thread.clone(),
+            client_operation_id: "test-schedule".into(),
+            // Take the host's clock as the input to a future deadline. Nothing waits for its passage.
+            due_at: UnixMillis(
+                (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64)
+                    + 86_400_000,
+            ),
+            body: body.into(),
+        }))
+    };
+    let secret = format!("key {}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let rejected = w.backend.request(
+        RequestEnvelope {
+            request_id: RequestId::new("reminder-secret").unwrap(),
+            session_id: SessionId::new("session").unwrap(),
+            body: RequestBody::Command(schedule(&secret)),
+        },
+        Provenance::human(Surface::Desktop, ClientId::new("client").unwrap()),
+    );
+    assert!(matches!(rejected.result, ReplyResult::Error(ref error)
+        if error.code == workbench_protocol::errors::ErrorCode::InvalidRequest && !error.message.contains(&secret)));
+    let ReplyPayload::Command(saved) = request(
+        &w.backend,
+        "reminder-schedule",
+        RequestBody::Command(schedule("keep this for later")),
+    ) else {
+        panic!("command reply")
+    };
+    let Some(CommandResult::Conversation(ConversationResult::ReminderScheduled { id, .. })) =
+        saved.result.as_deref()
+    else {
+        panic!("schedule result")
+    };
+    let list = |status| {
+        Query::Conversation(ConversationQuery::ListReminders(ListReminders {
+            project: w.project.clone(),
+            thread: thread.clone(),
+            status,
+            page: Default::default(),
+        }))
+    };
+    let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::Reminders(active))) =
+        request(
+            &w.backend,
+            "reminder-list",
+            RequestBody::Query(list(ReminderListStatus::Active)),
+        )
+    else {
+        panic!("list reply")
+    };
+    assert!(active.summary.can_schedule);
+    assert_eq!(active.reminders.items.len(), 1);
+    assert_eq!(active.reminders.items[0].id, *id);
+    request(
+        &w.backend,
+        "reminder-cancel",
+        RequestBody::Command(Command::Conversation(ConversationCommand::CancelReminder(
+            CancelReminder {
+                project: w.project.clone(),
+                thread: thread.clone(),
+                id: id.clone(),
+            },
+        ))),
+    );
+    let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::Reminders(history))) =
+        request(
+            &w.backend,
+            "reminder-history",
+            RequestBody::Query(list(ReminderListStatus::History)),
+        )
+    else {
+        panic!("history reply")
+    };
+    assert_eq!(history.reminders.items[0].state, ReminderState::Cancelled);
+
+    cached(&w.shared, &[w.lead]).await;
+    w.actions
+        .send(Action::History(thread.clone(), None, false))
+        .await
+        .unwrap();
+    let changed = w.shared.lock().unwrap().changed.clone();
+    loop {
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        if let Some(initial) = &w.shared.lock().unwrap().cache.history.get(LEAD) {
+            assert!(initial.iter().all(|row| row.role != MessageRole::Reminder));
+            break;
+        }
+        notification.await;
+    }
+    let writer = w.boot.storage_writer();
+    let due = storage::reminders::REMINDER_MIN_DELAY_NS;
+    let scheduled = writer
+        .create_reminder(
+            storage::reminders::NewReminder {
+                project_id: w.project.to_string(),
+                thread_id: LEAD.into(),
+                creator: storage::reminders::ReminderCreator::Human,
+                creation_key: "synthetic-clock".into(),
+                time: storage::reminders::ReminderTime::Absolute(due),
+                body: "work from the scheduled input".into(),
+            },
+            0,
+            writer.observe_reminder_archive().unwrap(),
+        )
+        .unwrap();
+    // Simulate an already due reservation without sleeping. Accept and wake use the actual host.
+    writer.promote_due_reminders_page(due, false).unwrap();
+    w.boot.runtime.drive_lane_deliveries(LEAD).await.unwrap();
+    async fn received(
+        shared: &Arc<Mutex<Shared>>,
+        id: &str,
+    ) -> workbench_protocol::views::CommittedMessage {
+        let changed = shared.lock().unwrap().changed.clone();
+        loop {
+            let notification = changed.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            let found = shared
+                .lock()
+                .unwrap()
+                .cache
+                .history
+                .get(LEAD)
+                .cloned()
+                .unwrap_or_default();
+            let mut matching = found
+                .into_iter()
+                .filter(|m| m.reminder.as_ref().is_some_and(|r| r.id.as_str() == id));
+            if let Some(card) = matching.next() {
+                assert!(matching.next().is_none());
+                return card;
+            }
+            notification.await;
+        }
+    }
+    let live = received(&w.shared, &scheduled.id).await;
+    assert_eq!(live.role, MessageRole::Reminder);
+    assert_eq!(live.run.as_str(), w.lead.to_string());
+    let (rejoined, actions) = connect_gui(w.socket.clone(), w._dir.path()).await;
+    actions
+        .send(Action::History(thread, None, false))
+        .await
+        .unwrap();
+    assert_eq!(received(&rejoined, &scheduled.id).await, live);
+}
