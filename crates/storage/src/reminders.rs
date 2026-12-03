@@ -11,7 +11,7 @@ pub const REMINDER_MIN_DELAY_NS: i64 = 5 * MINUTE_NS;
 pub const REMINDER_DAY_NS: i64 = 24 * 60 * MINUTE_NS;
 pub const REMINDER_MAX_DELAY_NS: i64 = 180 * REMINDER_DAY_NS;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum ReminderCreator {
     Human,
     Agent { run_id: String, role: String },
@@ -69,7 +69,7 @@ sql_enum!(ReminderFailure {
     ProjectChanged => "project_changed", IneligibleRootRole => "ineligible_root_role",
 });
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Reminder {
     pub id: String,
     pub project_id: String,
@@ -97,6 +97,31 @@ pub struct ReminderNoticeRef {
 }
 
 pub type ReminderClaim = LaneDeliveryClaim<ReminderNoticeRef>;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReminderCounts {
+    pub active: u32,
+    pub next_ns: Option<i64>,
+    pub failed: u32,
+    pub history: bool,
+    pub stopped: bool,
+}
+
+pub struct ReminderChange {
+    pub thread_id: String,
+    pub id: String,
+    pub revision: u64,
+}
+
+impl ReminderChange {
+    pub fn event(self) -> event_bus::Event {
+        event_bus::Event::new(event_bus::EventKind::ReminderChanged {
+            thread_id: self.thread_id,
+            reminder_id: self.id,
+            revision: self.revision,
+        })
+    }
+}
 
 /// Capture before reading the effective sidebar state. Together with the host's
 /// sidebar lease this fences lane close/membership changes until the writer runs.
@@ -126,5 +151,30 @@ impl ReminderArchiveFence {
 impl crate::Database {
     pub fn has_undelivered_reminder(&self, thread: &str) -> Result<bool, crate::StorageError> {
         crate::repo::reminders::has_undelivered(&self.conn, thread)
+    }
+
+    pub fn reminder_counts(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<std::collections::BTreeMap<String, ReminderCounts>, crate::StorageError> {
+        crate::repo::reminders::counts(&self.conn, thread_ids)
+    }
+
+    pub fn reminder_delivery(
+        &self,
+        prompt_id: &str,
+    ) -> Result<Option<Reminder>, crate::StorageError> {
+        crate::repo::reminders::for_delivery_receipt(&self.conn, prompt_id)
+    }
+
+    pub fn reminder_page(
+        &self,
+        project: &str,
+        thread: &str,
+        active: bool,
+        after: Option<(i64, &str)>,
+        limit: u32,
+    ) -> Result<Vec<Reminder>, crate::StorageError> {
+        crate::repo::reminders::page(&self.conn, project, thread, active, after, limit)
     }
 }

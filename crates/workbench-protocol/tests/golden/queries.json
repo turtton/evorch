@@ -39,6 +39,21 @@
     },
     "type": "conversation"
   },
+  "conversation/list_reminders": {
+    "payload": {
+      "payload": {
+        "page": {
+          "cursor": "cur-1",
+          "limit": 25
+        },
+        "project": "proj-1",
+        "status": "active",
+        "thread": "thr-1"
+      },
+      "type": "list_reminders"
+    },
+    "type": "conversation"
+  },
   "conversation/read_committed_history": {
     "payload": {
       "payload": {

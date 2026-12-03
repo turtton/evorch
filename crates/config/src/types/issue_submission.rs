@@ -62,7 +62,8 @@ impl TryFrom<String> for IssueRepository {
 #[serde(default, deny_unknown_fields)]
 pub struct IssueSubmissionConfig {
     /// `confirm` (default) requires a preview and explicit consent. `auto` sends
-    /// on manual activation without a preview. `disabled` forbids sending.
+    /// a manual self-improvement report without a preview; setup reports always
+    /// require a preview and consent. `disabled` forbids sending.
     pub mode: IssueSubmissionMode,
     /// GitHub.com destination as `owner/repo`. User configuration only.
     pub repository: IssueRepository,

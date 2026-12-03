@@ -2,30 +2,43 @@
 //! separate from generic diagnostic operations and never enter a receipt.
 use std::{
     collections::VecDeque,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-use storage::usage::FailedAttempt;
+use runtime::AgentRuntime;
+use sha2::{Digest, Sha256};
+use storage::{
+    issue_submissions::{ExactFailure, SetupBinding},
+    usage::FailedAttempt,
+};
 use workbench_authority::{IngressContext, VerifiedConnection};
 use workbench_protocol::{
     errors::{ErrorCode, RetryAdvice, WorkbenchError},
-    ids::OperationId,
+    ids::{OperationId, ProjectId},
     namespaces::diagnostics::{
         GetSetupSummary, MAX_SETUP_SUMMARY_BYTES, SetupFailureCandidate, SetupFailureList,
         SetupFailureScope, SetupSummaryView,
     },
 };
+use workspace_state::SidebarStore;
 
 use super::CommandHost;
-use crate::setup_diagnostics::{SelectedFailure, SetupFailureSummary, to_issue_input};
+use crate::{
+    areas::settings::SettingsArea,
+    issue_submission::{SetupGrant, SetupIdentity, SetupSource},
+    setup_diagnostics::{SelectedFailure, SetupFailureSummary, to_issue_input},
+};
 
 const MAX_LISTS: usize = 64;
 const MAX_SUMMARIES: usize = 64;
 
-#[derive(Default)]
+type Summaries = Arc<Mutex<VecDeque<Arc<Summary>>>>;
+
+#[derive(Default, Clone)]
 pub(super) struct SetupDiagnostics {
-    lists: Mutex<VecDeque<CandidateList>>,
-    summaries: Mutex<VecDeque<Arc<Summary>>>,
+    lists: Arc<Mutex<VecDeque<CandidateList>>>,
+    summaries: Summaries,
 }
 
 #[derive(Clone)]
@@ -57,6 +70,24 @@ impl Summary {
             .matches(self.owner.epoch())
             .then_some(())
             .ok_or_else(missing)
+    }
+
+    /// Identifies this summary's settings reading and selected source without
+    /// keeping any of their text.
+    fn fingerprint(&self) -> String {
+        let source = self
+            .source
+            .as_ref()
+            .map(|s| (&s.scope, &s.root, &s.request, &s.evidence));
+        format!(
+            "{:x}",
+            Sha256::digest(format!(
+                "{}\n{:?}\n{:?}",
+                self.id.as_str(),
+                self.evidence.settings(),
+                source
+            ))
+        )
     }
 }
 
@@ -187,7 +218,16 @@ impl CommandHost {
             MAX_SUMMARIES,
             summary,
         );
-        Ok(SetupSummaryView { summary_ref, text })
+        let issue_reporting = self
+            .areas
+            .improvement
+            .issue_submission()
+            .and_then(|service| service.setup_reporting());
+        Ok(SetupSummaryView {
+            summary_ref,
+            text,
+            issue_reporting,
+        })
     }
 
     pub(super) fn authorized_setup_summary(
@@ -229,6 +269,21 @@ impl CommandHost {
         })
     }
 
+    /// What the issue submission service consults to authorize and re-check a
+    /// setup summary. It reads current state when asked, so it is built for
+    /// each ingress call instead of being kept.
+    pub(super) fn setup_handle(&self) -> Arc<dyn SetupSource> {
+        let runtime = self.service.runtime();
+        Arc::new(SetupHandle {
+            diagnostics: self.setup_diagnostics.clone(),
+            settings: self.areas.settings.clone(),
+            runtime: runtime.clone(),
+            sidebar: self.lane_sidebar_path.clone(),
+            entries: self.projects.entries(),
+            setup_workspace: runtime.setup_workspace().map(Path::to_path_buf),
+        })
+    }
+
     fn check_source(&self, source: Option<&Source>) -> Result<(), WorkbenchError> {
         if let Some(source) = source {
             let (root, rows) = self.setup_failure_rows(&source.scope, Some(&source.request))?;
@@ -249,50 +304,212 @@ impl CommandHost {
         exact: Option<&str>,
     ) -> Result<(String, Vec<FailedAttempt>), WorkbenchError> {
         let runtime = self.service.runtime();
-        let entries = self.projects.entries();
-        let root = self.projects.root_of(&scope.project).ok_or_else(missing)?;
-        let canonical = root.canonicalize().map_err(|_| missing())?;
-        if scope.project == crate::setup::project()
-            || runtime.setup_workspace() == Some(canonical.as_path())
-            || !entries
-                .iter()
-                .any(|(id, path)| id == &scope.project && *path == root)
-            || entries.iter().any(|(id, path)| {
-                id != &scope.project
-                    && (path == &canonical || path.canonicalize().is_ok_and(|p| p == canonical))
-            })
-        {
-            return Err(missing());
-        }
         // The command directory remembers roots for existing runs. On a
         // composed core also require the current registration, not a cached
         // entry left over after removal or reassignment of a project.
-        if self.lane_sidebar_path.is_some()
-            && !self
-                .areas
-                .workspace
-                .project_entries()
-                .map_err(|_| missing())?
-                .iter()
-                .any(|(id, path, _)| id == &scope.project && *path == root)
+        let sidebar = if self.lane_sidebar_path.is_some() {
+            Some(
+                self.areas
+                    .workspace
+                    .project_entries()
+                    .map_err(|_| missing())?
+                    .into_iter()
+                    .map(|(id, path, _)| (id, path))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        locate(
+            &Registry {
+                entries: self.projects.entries(),
+                sidebar,
+                setup_workspace: runtime.setup_workspace().map(Path::to_path_buf),
+            },
+            runtime,
+            scope,
+            exact,
+        )
+    }
+}
+
+/// The registrations a failed attempt's project is checked against.
+struct Registry {
+    entries: Vec<(ProjectId, PathBuf)>,
+    /// The shared sidebar's current projects, on a host that has one.
+    sidebar: Option<Vec<(ProjectId, PathBuf)>>,
+    setup_workspace: Option<PathBuf>,
+}
+
+fn locate(
+    registry: &Registry,
+    runtime: &AgentRuntime,
+    scope: &SetupFailureScope,
+    exact: Option<&str>,
+) -> Result<(String, Vec<FailedAttempt>), WorkbenchError> {
+    let entries = &registry.entries;
+    let root = entries
+        .iter()
+        .find(|(id, _)| id == &scope.project)
+        .map(|(_, path)| path.clone())
+        .ok_or_else(missing)?;
+    let canonical = root.canonicalize().map_err(|_| missing())?;
+    if scope.project == crate::setup::project()
+        || registry.setup_workspace.as_deref() == Some(canonical.as_path())
+        || entries.iter().any(|(id, path)| {
+            id != &scope.project
+                && (path == &canonical || path.canonicalize().is_ok_and(|p| p == canonical))
+        })
+    {
+        return Err(missing());
+    }
+    if registry.sidebar.as_ref().is_some_and(|sidebar| {
+        !sidebar
+            .iter()
+            .any(|(id, path)| id == &scope.project && *path == root)
+    }) {
+        return Err(missing());
+    }
+    let root = canonical.to_str().ok_or_else(missing)?;
+    // The SQL checks tombstones and ownership in the same snapshot as evidence.
+    let rows = runtime
+        .with_storage_reader(|db| {
+            db.scoped_failed_attempts(
+                scope.project.as_str(),
+                root,
+                scope.thread.as_str(),
+                scope.run.as_str(),
+                exact,
+            )
+        })
+        .map_err(|_| missing())?
+        .flatten()
+        .ok_or_else(missing)?;
+    Ok((root.to_owned(), rows))
+}
+
+struct SetupHandle {
+    diagnostics: SetupDiagnostics,
+    settings: SettingsArea,
+    runtime: AgentRuntime,
+    sidebar: Option<PathBuf>,
+    entries: Vec<(ProjectId, PathBuf)>,
+    setup_workspace: Option<PathBuf>,
+}
+
+impl SetupHandle {
+    fn summary(&self, id: &str, actor: &VerifiedConnection) -> Option<Arc<Summary>> {
+        self.diagnostics
+            .summaries
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id.as_str() == id && matches(&s.owner, actor))
+            .cloned()
+    }
+
+    fn registry(&self) -> Option<Registry> {
+        let sidebar = match &self.sidebar {
+            Some(path) => Some(
+                SidebarStore::new(path.clone())
+                    .read_unlocked()
+                    .ok()?
+                    .sidebar
+                    .projects
+                    .iter()
+                    .filter_map(|p| {
+                        Some((ProjectId::new(p.id.to_string()).ok()?, p.repo_root.clone()))
+                    })
+                    .collect(),
+            ),
+            None => None,
+        };
+        Some(Registry {
+            entries: self.entries.clone(),
+            sidebar,
+            setup_workspace: self.setup_workspace.clone(),
+        })
+    }
+
+    /// `None` unless the summary's settings reading and its selected failure
+    /// are exactly as they were when the summary was issued.
+    fn assess(&self, actor: &VerifiedConnection, summary: Arc<Summary>) -> Option<SetupGrant> {
+        // The file may have been saved elsewhere since the snapshot was read, so the
+        // bytes on disk now are compared too. This runs outside any ledger transaction.
+        if !matches(&summary.owner, actor)
+            || self.settings.setup_evidence() != *summary.evidence.settings()
+            || self.settings.saved_revision_on_disk().as_deref()
+                != summary.evidence.settings().saved_revision()
         {
-            return Err(missing());
+            return None;
         }
-        let root = canonical.to_str().ok_or_else(missing)?;
-        // The SQL checks tombstones and ownership in the same snapshot as evidence.
-        let rows = runtime
-            .with_storage_reader(|db| {
-                db.scoped_failed_attempts(
-                    scope.project.as_str(),
-                    root,
-                    scope.thread.as_str(),
-                    scope.run.as_str(),
-                    exact,
+        let exact = match &summary.source {
+            Some(source) => {
+                let (root, rows) = locate(
+                    &self.registry()?,
+                    &self.runtime,
+                    &source.scope,
+                    Some(&source.request),
                 )
-            })
-            .map_err(|_| missing())?
-            .flatten()
+                .ok()?;
+                let evidence = source.evidence;
+                if root != source.root
+                    || rows.len() != 1
+                    || SelectedFailure::from_attempt(&rows[0]) != evidence
+                {
+                    return None;
+                }
+                Some(ExactFailure {
+                    project_id: source.scope.project.as_str().to_owned(),
+                    project_root: root,
+                    thread: source.scope.thread.as_str().to_owned(),
+                    run: source.scope.run.as_str().to_owned(),
+                    request_id: source.request.clone(),
+                    matches: Arc::new(move |row| SelectedFailure::from_attempt(row) == evidence),
+                })
+            }
+            None => None,
+        };
+        let input = to_issue_input(&summary.evidence).ok()?;
+        let identity = SetupIdentity {
+            summary_ref: summary.id.as_str().to_owned(),
+            fingerprint: summary.fingerprint(),
+            selected: exact.is_some(),
+        };
+        let (table, settings) = (self.diagnostics.summaries.clone(), self.settings.clone());
+        let live = Arc::new(move || summary_is_live(&table, &settings, &summary));
+        Some(SetupGrant::new(identity, input, live, exact))
+    }
+}
+
+/// Memory-only: it also runs inside the ledger's write transaction.
+fn summary_is_live(table: &Summaries, settings: &SettingsArea, summary: &Arc<Summary>) -> bool {
+    summary.owner.matches(summary.owner.epoch())
+        && table
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|held| Arc::ptr_eq(held, summary))
+        && settings.setup_evidence() == *summary.evidence.settings()
+}
+
+impl SetupSource for SetupHandle {
+    fn grant(
+        &self,
+        actor: &VerifiedConnection,
+        summary_ref: &OperationId,
+    ) -> Result<Option<SetupGrant>, WorkbenchError> {
+        let summary = self
+            .summary(summary_ref.as_str(), actor)
             .ok_or_else(missing)?;
-        Ok((root.to_owned(), rows))
+        Ok(self.assess(actor, summary))
+    }
+
+    fn verify(&self, actor: &VerifiedConnection, binding: &SetupBinding) -> Option<SetupGrant> {
+        let summary = self.summary(&binding.summary_ref, actor)?;
+        let grant = self.assess(actor, summary)?;
+        (grant.identity.fingerprint == binding.fingerprint
+            && grant.identity.selected == binding.selected)
+            .then_some(grant)
     }
 }

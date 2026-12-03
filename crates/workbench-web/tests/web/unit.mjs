@@ -162,11 +162,11 @@ test("a new build, core or epoch counts as a restart", () => {
 });
 
 test("a core on this page's protocol version is not a mismatch", () => {
-  assert(PROTOCOL_VERSION === 17);
-  assert(protocolMismatch({ protocol_version: 17 }) === null);
-  for (const version of [10, 11, 12, 13, 14, 15, 16, 18]) {
+  assert(PROTOCOL_VERSION === 19);
+  assert(protocolMismatch({ protocol_version: 19 }) === null);
+  for (const version of [10, 11, 12, 13, 14, 15, 16, 17, 18, 20]) {
     const message = protocolMismatch({ protocol_version: version });
-    assert(message !== null && message.includes("v17") && message.includes(`v${version}`));
+    assert(message !== null && message.includes("v19") && message.includes(`v${version}`));
   }
 });
 
@@ -259,6 +259,19 @@ test("events apply in stream order whatever their revisions", () => {
   eq(store.state.threads.get("t1").state, "idle", "the later event wins");
   eq(store.applyEvent({ type: "future_event", payload: {} }), null, "unknown events are ignored");
   eq(changes, ["thread", "thread"]);
+});
+
+test("a bodyless reminder change names its thread and stores nothing", () => {
+  const store = createStore();
+  const changes = [];
+  store.subscribe((c) => changes.push(c));
+  const change = store.applyEvent({
+    type: "reminder_changed",
+    payload: { thread: "t1", id: "rem-1", revision: "2" },
+  });
+  eq(change, { type: "reminder", thread: "t1" });
+  eq(changes, [change]);
+  eq(store.state.threads.size, 0);
 });
 
 test("a query answer never overwrites a later event", () => {

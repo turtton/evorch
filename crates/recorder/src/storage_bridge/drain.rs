@@ -86,6 +86,7 @@ fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::Ledger(_) => "Ledger",
         EventKind::PullRequest(_) => "PullRequest",
         EventKind::ConversationPlan(_) => "ConversationPlan",
+        EventKind::ReminderChanged { .. } => "ReminderChanged",
     }
 }
 

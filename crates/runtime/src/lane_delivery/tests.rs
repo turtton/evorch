@@ -21,6 +21,7 @@ mod management;
 mod monitor;
 mod questions;
 mod scratch;
+mod stalled;
 mod stop_before_ack;
 
 #[tokio::test]

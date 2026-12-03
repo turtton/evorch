@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 use storage::{
     Database, StorageHandle,
     improvement::{ImprovementObservation, ImprovementStatus},
-    issue_submissions::{self as ledger, DraftMode, DraftState, Finish, NotSentReason},
+    issue_submissions::{
+        self as ledger, DraftBinding, DraftMode, DraftState, Finish, NotSentReason, SETUP_PRODUCER,
+        SetupBinding, SetupProof,
+    },
 };
 use workbench_authority::{IngressContext, VerifiedConnection};
 use workbench_protocol::{
@@ -22,8 +25,8 @@ use workbench_protocol::{
         ImprovementEvent,
         submission::{
             ConfirmIssueSubmission, GetIssueSubmission, IssuePreview, IssueReporting,
-            ReportImprovement, ReportingMode, ResolutionDecision, ResolutionTarget,
-            ResolveIssueSubmission, SubmissionState, SubmissionView,
+            PrepareSetupIssue, ReportImprovement, ReportingMode, ResolutionDecision,
+            ResolutionTarget, ResolveIssueSubmission, SubmissionState, SubmissionView,
         },
     },
 };
@@ -31,6 +34,7 @@ use workbench_protocol::{
 use super::{
     gh::{self, Runner},
     render,
+    setup::{SetupGrant, SetupSource},
 };
 use crate::{
     areas::{
@@ -81,6 +85,10 @@ pub struct VerifiedLocal(VerifiedConnection);
 impl VerifiedLocal {
     pub(crate) fn is_live(&self) -> bool {
         self.0.matches(self.0.epoch())
+    }
+
+    pub(crate) fn connection(&self) -> &VerifiedConnection {
+        &self.0
     }
 }
 
@@ -141,6 +149,11 @@ impl IssueSubmission {
         self.0.reporting().ok()
     }
 
+    /// The setup reporting settings as they would be applied to a setup report.
+    pub(crate) fn setup_reporting(&self) -> Option<IssueReporting> {
+        self.0.setup_settings().ok()
+    }
+
     pub(crate) fn report(
         &self,
         report: ReportImprovement,
@@ -149,12 +162,13 @@ impl IssueSubmission {
         permit: HostCommandPermit,
     ) -> Result<SubmissionView, WorkbenchError> {
         let actor = require_live(actor)?;
+        refuse_setup_scope(&report.project)?;
         let scope = scope(&actor, &report.project);
         // Re-use the opaque operation ID as the reference. A reconnect can ask
         // for status even if it lost the initial command reply. Quoting this
         // ID never grants authority, and replay never starts another send.
         let draft_ref = report.operation_id.clone();
-        if let Some(view) = self.lookup(&scope, &draft_ref)? {
+        if let Some(view) = self.lookup(&scope, &draft_ref, None)? {
             return Ok(view);
         }
         self.start(
@@ -169,8 +183,49 @@ impl IssueSubmission {
                 .await?;
                 match prepared? {
                     Prepare::Done(state) => Ok(state),
-                    Prepare::Auto(draft) => shared.send(*draft, actor, stop).await,
+                    Prepare::Auto(draft) => shared.send(*draft, actor, stop, None).await,
                 }
+            },
+        )
+    }
+
+    /// Prepare a setup report. It can only save a draft that waits for a human
+    /// confirmation: nothing here reaches `send`, whatever the configured mode.
+    pub(crate) fn prepare_only(
+        &self,
+        prepare: PrepareSetupIssue,
+        actor: Option<VerifiedLocal>,
+        source: Arc<dyn SetupSource>,
+        permit: HostCommandPermit,
+    ) -> Result<SubmissionView, WorkbenchError> {
+        let actor = require_live(actor)?;
+        let scope = scope(&actor, &crate::setup::project());
+        let draft_ref = prepare.operation_id.clone();
+        // Authorize the quoted summary before anything about the ref is shown.
+        let grant = source.grant(actor.connection(), &prepare.summary_ref)?;
+        if let Some(stored) = self.0.load(&scope, &draft_ref)? {
+            let same_request = stored.draft.as_ref().is_none_or(|draft| {
+                matches!(&draft.snapshot.binding, DraftBinding::Setup(binding)
+                    if binding.summary_ref == prepare.summary_ref.as_str()
+                        && binding.settings_digest == prepare.expected_settings)
+            });
+            if !same_request {
+                return Err(error(
+                    ErrorCode::Conflict,
+                    "This operation ID was already used for a different setup report",
+                ));
+            }
+        }
+        if let Some(view) = self.lookup(&scope, &draft_ref, Some((&source, &actor)))? {
+            return Ok(view);
+        }
+        let expected = prepare.expected_settings;
+        self.start(
+            scope.clone(),
+            draft_ref.clone(),
+            permit,
+            move |shared, _stop| async move {
+                blocking(move || shared.prepare_setup(&scope, &draft_ref, &expected, grant)).await?
             },
         )
     }
@@ -179,6 +234,7 @@ impl IssueSubmission {
         &self,
         confirm: ConfirmIssueSubmission,
         actor: Option<VerifiedLocal>,
+        setup: Option<Arc<dyn SetupSource>>,
         permit: HostCommandPermit,
     ) -> Result<SubmissionView, WorkbenchError> {
         let actor = require_live(actor)?;
@@ -188,15 +244,23 @@ impl IssueSubmission {
         let Some(draft) = stored.draft else {
             return self.0.stored_view(draft_ref, *stored);
         };
+        let stale = || SubmissionView {
+            draft_ref: draft_ref.clone(),
+            state: Some(SubmissionState::Stale),
+            resolution: None,
+        };
         if draft.snapshot.mode != DraftMode::Confirm || confirm.expected_digest != draft.digest {
-            return Ok(SubmissionView {
-                draft_ref,
-                state: Some(SubmissionState::Stale),
-                resolution: None,
-            });
+            return Ok(stale());
+        }
+        // A setup draft is shown only while its evidence is current, so it is
+        // also confirmed only then. This precedes any claim or process.
+        if Shared::setup_scoped(&draft)
+            && self.0.revalidate(&draft, &actor, setup.as_ref())?.is_none()
+        {
+            return Ok(stale());
         }
         self.start(scope, draft_ref, permit, move |shared, stop| async move {
-            shared.send(draft, actor, stop).await
+            shared.send(draft, actor, stop, setup).await
         })
     }
 
@@ -207,6 +271,7 @@ impl IssueSubmission {
         permit: HostCommandPermit,
     ) -> Result<SubmissionView, WorkbenchError> {
         let actor = require_live(actor)?;
+        refuse_setup_scope(&resolve.project)?;
         let reference = resolve.draft_ref;
         let scope = scope(&actor, &resolve.project);
         let request = ledger::ResolveRequest {
@@ -230,7 +295,7 @@ impl IssueSubmission {
         {
             ledger::ResolveCheck::Eligible => {}
             ledger::ResolveCheck::Replayed => {
-                return self.lookup(&scope, &reference)?.ok_or_else(not_found);
+                return self.lookup(&scope, &reference, None)?.ok_or_else(not_found);
             }
             ledger::ResolveCheck::Rejected(reason) => return Err(resolve_rejection(reason)),
         }
@@ -265,9 +330,11 @@ impl IssueSubmission {
         &self,
         get: &GetIssueSubmission,
         actor: Option<VerifiedLocal>,
+        setup: Option<Arc<dyn SetupSource>>,
     ) -> Result<SubmissionView, WorkbenchError> {
         let actor = require_live(actor)?;
-        self.lookup(&scope(&actor, &get.project), &get.draft_ref)?
+        let setup = setup.as_ref().map(|source| (source, &actor));
+        self.lookup(&scope(&actor, &get.project), &get.draft_ref, setup)?
             .ok_or_else(not_found)
     }
 
@@ -275,11 +342,32 @@ impl IssueSubmission {
         &self,
         scope: &ledger::IssueScope,
         reference: &OperationId,
+        setup: Option<(&Arc<dyn SetupSource>, &VerifiedLocal)>,
     ) -> Result<Option<SubmissionView>, WorkbenchError> {
-        let stored = self.0.load(scope, reference)?;
-        let ledger_changed = stored
-            .as_ref()
-            .is_some_and(|stored| stored.state != DraftState::Ready);
+        let mut stored = self.0.load(scope, reference)?;
+        // A setup preview is never shown from the ledger alone: its evidence
+        // has to be current now, and a transient answer cannot override that.
+        let mut ledger_changed = false;
+        if let Some(found) = stored.as_mut() {
+            let stale = match (&found.state, &found.draft) {
+                (DraftState::Ready, Some(draft)) if Shared::setup_scoped(draft) => match setup {
+                    Some((source, actor)) => {
+                        self.0.revalidate(draft, actor, Some(source))?.is_none()
+                    }
+                    None => true,
+                },
+                _ => false,
+            };
+            if stale {
+                found.draft = None;
+                found.state = DraftState::Stale;
+                ledger_changed = true;
+            }
+        }
+        let ledger_changed = ledger_changed
+            || stored
+                .as_ref()
+                .is_some_and(|stored| stored.state != DraftState::Ready);
         let stored = stored
             .map(|stored| self.0.stored_view(reference.clone(), *stored))
             .transpose()?;
@@ -293,6 +381,17 @@ impl IssueSubmission {
             }
             return match &view.result {
                 Some(Ok(SubmissionState::Sending)) => Ok(stored),
+                // A setup preview is only what the ledger holds and the check above
+                // just re-established; a transient result is not evidence.
+                Some(Ok(SubmissionState::AwaitingConfirmation { .. }))
+                    if scope.project == crate::setup::PROJECT =>
+                {
+                    Ok(stored.or(Some(SubmissionView {
+                        draft_ref: reference.clone(),
+                        state: None,
+                        resolution: None,
+                    })))
+                }
                 result => Ok(Some(SubmissionView {
                     draft_ref: reference.clone(),
                     state: result.clone().transpose()?,
@@ -379,6 +478,18 @@ fn not_found() -> WorkbenchError {
         "Issue submission or candidate not found",
     )
 }
+
+/// The reserved setup scope only holds confirmation-only setup drafts. Candidate
+/// reports and resolutions have no place there.
+fn refuse_setup_scope(project: &ProjectId) -> Result<(), WorkbenchError> {
+    if project.as_str() == crate::setup::PROJECT {
+        return Err(error(
+            ErrorCode::PermissionDenied,
+            "This operation is not available for the setup assistant",
+        ));
+    }
+    Ok(())
+}
 fn resolve_rejection(reason: ledger::ResolveRejection) -> WorkbenchError {
     match reason {
         ledger::ResolveRejection::NotFound => not_found(),
@@ -428,6 +539,18 @@ enum Prepare {
     Auto(Box<ledger::DraftRecord>),
 }
 
+/// A saved draft, or why none was.
+enum Saved {
+    Done(SubmissionState),
+    Draft(Box<ledger::DraftRecord>, DraftState),
+}
+
+/// What a re-check established. A setup draft carries the ledger proof to
+/// present when it claims.
+struct Fresh {
+    setup: Option<SetupProof>,
+}
+
 impl Shared {
     fn announce(&self, draft_ref: OperationId) {
         let _ = self.projection.publish(UiEvent::Improvement(
@@ -437,6 +560,37 @@ impl Shared {
 
     fn db(&self) -> Result<Database, WorkbenchError> {
         Database::open_read_only(&self.database).map_err(|_| unavailable())
+    }
+
+    /// Setup reports follow the trusted user settings alone. A collector that
+    /// is off, or was off at startup, does not matter: these are explicit
+    /// reports of setup problems, and `Auto` never skips the confirmation. The
+    /// digest covers the configured mode, so changing it invalidates a draft.
+    fn setup_settings(&self) -> Result<IssueReporting, WorkbenchError> {
+        let user =
+            config::Config::load_issue_submission_settings(&self.config_dir).map_err(|_| {
+                error(
+                    ErrorCode::InvalidRequest,
+                    "Read the issue submission settings in Config file before reporting",
+                )
+            })?;
+        let mode = match user.issue_submission.mode {
+            IssueSubmissionMode::Confirm => ReportingMode::Confirm,
+            IssueSubmissionMode::Auto => ReportingMode::Auto,
+            IssueSubmissionMode::Disabled => ReportingMode::Disabled,
+        };
+        let repository = format!("github.com/{}", user.issue_submission.repository.as_str());
+        let settings_digest = digest(&("setup", mode, &repository));
+        Ok(IssueReporting {
+            mode,
+            repository,
+            settings_digest,
+        })
+    }
+
+    fn setup_scoped(draft: &ledger::DraftRecord) -> bool {
+        matches!(draft.snapshot.binding, DraftBinding::Setup(_))
+            || draft.scope.project == crate::setup::PROJECT
     }
 
     fn reporting(&self) -> Result<IssueReporting, WorkbenchError> {
@@ -516,21 +670,98 @@ impl Shared {
             .repository
             .strip_prefix("github.com/")
             .expect("renderer uses explicit hostname");
-        self.propose(scope, draft_ref, binding, mode, repository, input)
+        self.propose(
+            scope,
+            draft_ref,
+            DraftBinding::Candidate(binding),
+            mode,
+            repository,
+            input,
+        )
+    }
+
+    /// Save a setup draft. It is always a confirmation draft and its result is
+    /// only ever a state to show: there is no value here that could be sent.
+    fn prepare_setup(
+        &self,
+        scope: &ledger::IssueScope,
+        draft_ref: &OperationId,
+        expected_settings: &str,
+        grant: Option<SetupGrant>,
+    ) -> Result<SubmissionState, WorkbenchError> {
+        let Some(mut grant) = grant else {
+            return Ok(SubmissionState::Stale);
+        };
+        let Ok(settings) = self.setup_settings() else {
+            return Ok(SubmissionState::Stale);
+        };
+        if settings.mode == ReportingMode::Disabled {
+            return Ok(SubmissionState::Disabled);
+        }
+        if expected_settings != settings.settings_digest {
+            return Ok(SubmissionState::Stale);
+        }
+        let Some(input) = grant.input.take() else {
+            return Ok(SubmissionState::Unsupported);
+        };
+        let binding = SetupBinding {
+            epoch: self.epoch.clone(),
+            summary_ref: grant.identity.summary_ref.clone(),
+            fingerprint: grant.identity.fingerprint.clone(),
+            settings_digest: settings.settings_digest.clone(),
+            selected: grant.identity.selected,
+        };
+        let proof = grant.proof(&binding);
+        let repository = settings
+            .repository
+            .strip_prefix("github.com/")
+            .expect("settings use an explicit hostname");
+        match self.save(
+            scope,
+            draft_ref,
+            DraftBinding::Setup(binding),
+            Some(proof),
+            DraftMode::Confirm,
+            repository,
+            input,
+        )? {
+            Saved::Done(state) => Ok(state),
+            Saved::Draft(draft, state) => Ok(self.wire_state(Some(&draft), state)),
+        }
     }
 
     fn propose(
         &self,
         scope: &ledger::IssueScope,
         draft_ref: &OperationId,
-        binding: ledger::CandidateBinding,
+        binding: DraftBinding,
         mode: DraftMode,
         repo: &str,
         input: IssueDraftInput,
     ) -> Result<Prepare, WorkbenchError> {
+        match self.save(scope, draft_ref, binding, None, mode, repo, input)? {
+            Saved::Done(state) => Ok(Prepare::Done(state)),
+            Saved::Draft(draft, DraftState::Ready) if mode == DraftMode::Auto => {
+                Ok(Prepare::Auto(draft))
+            }
+            Saved::Draft(draft, state) => Ok(Prepare::Done(self.wire_state(Some(&draft), state))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save(
+        &self,
+        scope: &ledger::IssueScope,
+        draft_ref: &OperationId,
+        binding: DraftBinding,
+        setup: Option<SetupProof>,
+        mode: DraftMode,
+        repo: &str,
+        input: IssueDraftInput,
+    ) -> Result<Saved, WorkbenchError> {
         let Some((title, body)) = render::render(&input, mode, &self.version, &self.redactor)
         else {
-            return Ok(Prepare::Done(attention(
+            return Ok(Saved::Done(attention(
                 "The public report could not be safely rendered.",
             )));
         };
@@ -549,25 +780,28 @@ impl Shared {
             digest: digest(&snapshot),
             snapshot,
         };
-        let state = match self
-            .storage
-            .save_issue_draft(draft.clone(), self.epoch.clone())
-            .map_err(|_| unavailable())?
-        {
+        let saved = match setup {
+            Some(proof) => {
+                self.storage
+                    .save_setup_issue_draft(draft.clone(), self.epoch.clone(), proof)
+            }
+            None => self
+                .storage
+                .save_issue_draft(draft.clone(), self.epoch.clone()),
+        }
+        .map_err(|_| unavailable())?;
+        let state = match saved {
             ledger::SaveDraft::Saved(state) => state,
             ledger::SaveDraft::Replay => {
                 let stored = self.load(scope, draft_ref)?.ok_or_else(not_found)?;
-                return Ok(Prepare::Done(
+                return Ok(Saved::Done(
                     self.wire_state(stored.draft.as_ref(), stored.state),
                 ));
             }
             ledger::SaveDraft::NotFound => return Err(not_found()),
-            ledger::SaveDraft::Stale => return Ok(Prepare::Done(SubmissionState::Stale)),
+            ledger::SaveDraft::Stale => return Ok(Saved::Done(SubmissionState::Stale)),
         };
-        if state == DraftState::Ready && mode == DraftMode::Auto {
-            return Ok(Prepare::Auto(Box::new(draft)));
-        }
-        Ok(Prepare::Done(self.wire_state(Some(&draft), state)))
+        Ok(Saved::Draft(Box::new(draft), state))
     }
 
     fn stored_view(
@@ -635,7 +869,66 @@ impl Shared {
         }
     }
 
-    fn revalidate(&self, draft: &ledger::DraftRecord) -> Result<bool, WorkbenchError> {
+    /// Whether `draft` may still be shown or sent, and the proof a setup draft
+    /// needs to claim. Each binding is re-established from its own evidence.
+    fn revalidate(
+        &self,
+        draft: &ledger::DraftRecord,
+        actor: &VerifiedLocal,
+        setup: Option<&Arc<dyn SetupSource>>,
+    ) -> Result<Option<Fresh>, WorkbenchError> {
+        match &draft.snapshot.binding {
+            DraftBinding::Candidate(binding) => Ok((draft.scope.project != crate::setup::PROJECT
+                && self.revalidate_candidate(draft, binding)?)
+            .then_some(Fresh { setup: None })),
+            DraftBinding::Setup(binding) => Ok(setup
+                .and_then(|source| self.current_setup(draft, binding, source, actor))
+                .map(|grant| Fresh {
+                    setup: Some(grant.proof(binding)),
+                })),
+        }
+    }
+
+    /// The setup draft's settings, evidence and public bytes are as they were
+    /// when the user was shown it.
+    fn current_setup(
+        &self,
+        draft: &ledger::DraftRecord,
+        binding: &SetupBinding,
+        source: &Arc<dyn SetupSource>,
+        actor: &VerifiedLocal,
+    ) -> Option<SetupGrant> {
+        if draft.snapshot.mode != DraftMode::Confirm
+            || draft.producer != SETUP_PRODUCER
+            || draft.scope.project != crate::setup::PROJECT
+            || binding.epoch != self.epoch
+        {
+            return None;
+        }
+        let settings = self.setup_settings().ok()?;
+        if settings.mode == ReportingMode::Disabled
+            || settings.settings_digest != binding.settings_digest
+            || settings.repository.strip_prefix("github.com/") != Some(&draft.snapshot.repository)
+        {
+            return None;
+        }
+        let mut grant = source.verify(actor.connection(), binding)?;
+        let input = grant.input.take()?;
+        let (title, body) =
+            render::render(&input, DraftMode::Confirm, &self.version, &self.redactor)?;
+        (input.topic().registration().producer.as_str() == draft.producer
+            && input.problem_key() == draft.problem_key
+            && title == draft.snapshot.title
+            && body == draft.snapshot.body
+            && digest(&draft.snapshot) == draft.digest)
+            .then_some(grant)
+    }
+
+    fn revalidate_candidate(
+        &self,
+        draft: &ledger::DraftRecord,
+        binding: &ledger::CandidateBinding,
+    ) -> Result<bool, WorkbenchError> {
         let Ok(settings) = self.reporting() else {
             return Ok(false);
         };
@@ -649,7 +942,6 @@ impl Shared {
         {
             return Ok(false);
         }
-        let binding = &draft.snapshot.binding;
         let Some(observed) = self
             .db()?
             .improvement_observation(&binding.storage_project, &binding.candidate)
@@ -682,8 +974,12 @@ impl Shared {
         draft: ledger::DraftRecord,
         actor: VerifiedLocal,
         stop: StopSignal,
+        setup: Option<Arc<dyn SetupSource>>,
     ) -> Result<SubmissionState, WorkbenchError> {
-        if !self.check(&draft).await? || !live(&actor) || stop.is_stopped() {
+        let Some(fresh) = self.check(&draft, &actor, &setup).await? else {
+            return Ok(SubmissionState::Stale);
+        };
+        if !live(&actor) || stop.is_stopped() {
             return Ok(SubmissionState::Stale);
         }
         let attempt = ledger::Attempt {
@@ -696,6 +992,7 @@ impl Shared {
             draft_ref: draft.draft_ref.clone(),
             digest: draft.digest.clone(),
             attempt: attempt.clone(),
+            setup: fresh.setup,
         };
         let storage = self.storage.clone();
         match blocking(move || storage.claim_issue(claim))
@@ -709,11 +1006,19 @@ impl Shared {
         let deadline = tokio::time::Instant::now() + gh::SEND_SAFETY_LIMIT;
         let reference = OperationId::new(draft.draft_ref.clone()).map_err(|_| unavailable())?;
         self.announce(reference.clone());
-        let result = if !live(&actor) || stop.is_stopped() {
+        let setup_stale = if setup.is_some() {
+            !matches!(self.check(&draft, &actor, &setup).await, Ok(Some(_)))
+        } else {
+            false
+        };
+        let result = if !live(&actor) || stop.is_stopped() || setup_stale {
             Finish::NotSent(NotSentReason::Stale)
         } else if let Err(reason) = gh::auth(&*self.runner, deadline, stop.watch()).await {
             Finish::NotSent(reason)
-        } else if !self.check(&draft).await.unwrap_or(false) || !live(&actor) || stop.is_stopped() {
+        } else if !matches!(self.check(&draft, &actor, &setup).await, Ok(Some(_)))
+            || !live(&actor)
+            || stop.is_stopped()
+        {
             Finish::NotSent(NotSentReason::Stale)
         } else {
             gh::create(
@@ -753,9 +1058,15 @@ impl Shared {
             }))
     }
 
-    async fn check(self: &Arc<Self>, draft: &ledger::DraftRecord) -> Result<bool, WorkbenchError> {
+    async fn check(
+        self: &Arc<Self>,
+        draft: &ledger::DraftRecord,
+        actor: &VerifiedLocal,
+        setup: &Option<Arc<dyn SetupSource>>,
+    ) -> Result<Option<Fresh>, WorkbenchError> {
         let (shared, draft) = (self.clone(), draft.clone());
-        blocking(move || shared.revalidate(&draft)).await?
+        let (actor, setup) = (actor.clone(), setup.clone());
+        blocking(move || shared.revalidate(&draft, &actor, setup.as_ref())).await?
     }
 }
 

@@ -655,7 +655,8 @@ impl Database {
                 | EventKind::Orchestrator(_)
                 | EventKind::Diagnostic(_)
                 | EventKind::PullRequest(_)
-                | EventKind::ConversationPlan(_) => {
+                | EventKind::ConversationPlan(_)
+                | EventKind::ReminderChanged { .. } => {
                     return Err(StorageError::Serialization(format!(
                         "event id {id} kind {kind}: payload event kind does not match kind column"
                     )));

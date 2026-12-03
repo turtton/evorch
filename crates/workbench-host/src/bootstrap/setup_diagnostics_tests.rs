@@ -68,13 +68,17 @@ repository = "fixture/never-send"
     // the fixture configuration without ever applying or probing the provider.
     let (_, options) = config.split_once("[metrics]").unwrap();
     std::fs::write(&config_path, format!("version = 3\n[metrics]{options}")).unwrap();
-    let mut core = BootstrappedHost::open_with_test_sandbox(
-        BootstrapOptions {
-            project_root: project_path.clone(),
-            config_dir: config_dir.clone(),
-            ownership_root: dir.sockets().into(),
-        },
-        Arc::new(sandbox::DirectSandbox::new_unchecked()),
+    let guide = Arc::new(setup_guide_seam::CountingGuide::default());
+    let mut core = setup_guide_seam::scope(
+        guide.clone(),
+        BootstrappedHost::open_with_test_sandbox(
+            BootstrapOptions {
+                project_root: project_path.clone(),
+                config_dir: config_dir.clone(),
+                ownership_root: dir.sockets().into(),
+            },
+            Arc::new(sandbox::DirectSandbox::new_unchecked()),
+        ),
     )
     .await
     .unwrap();
@@ -338,6 +342,7 @@ repository = "fixture/never-send"
     );
     assert!(!workspace.try_exists().unwrap());
     assert!(mock.recorded_requests().is_empty());
+    assert_eq!(guide.calls(), 0, "a rejected start never fetches the guide");
     assert_eq!(
         std::fs::read(config_dir.join("sidebar.json")).unwrap(),
         sidebar_before

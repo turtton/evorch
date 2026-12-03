@@ -35,6 +35,17 @@
     },
     "type": "improvement"
   },
+  "command/improvement/prepare_setup_issue": {
+    "payload": {
+      "payload": {
+        "expected_settings": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "operation_id": "prepare-1",
+        "summary_ref": "summary-1"
+      },
+      "type": "prepare_setup_issue"
+    },
+    "type": "improvement"
+  },
   "command/improvement/report_improvement": {
     "payload": {
       "payload": {

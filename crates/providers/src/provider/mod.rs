@@ -14,3 +14,7 @@ pub use api_key_quota::ApiKeyQuotaWindow;
 
 pub mod claude;
 pub mod cursor;
+
+// ADR 0048: resident Claude Agent SDK bridge. Not connected to routing yet.
+#[cfg(target_os = "linux")]
+pub mod claude_agent_sdk;

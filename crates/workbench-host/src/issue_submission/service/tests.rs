@@ -40,6 +40,7 @@ struct Fake {
     seen: Mutex<Vec<Spec>>,
     results: Mutex<VecDeque<ProcessResult>>,
     create_gate: Mutex<Option<CreateGate>>,
+    auth_gate: Mutex<Option<CreateGate>>,
 }
 
 struct CreateGate {
@@ -55,9 +56,11 @@ impl Runner for Fake {
         _: tokio::time::Instant,
         _: tokio::sync::watch::Receiver<bool>,
     ) -> ProcessResult {
-        let gate = (spec.args[0] == "issue")
-            .then(|| self.create_gate.lock().unwrap().take())
-            .flatten();
+        let gate = match spec.args[0].as_str() {
+            "issue" => self.create_gate.lock().unwrap().take(),
+            "auth" => self.auth_gate.lock().unwrap().take(),
+            _ => None,
+        };
         self.seen.lock().unwrap().push(spec);
         if let Some(gate) = gate {
             gate.entered.send(()).unwrap();
@@ -108,6 +111,10 @@ impl World {
     }
 
     fn open(dir: tempfile::TempDir, epoch: &str) -> Self {
+        Self::open_with(dir, epoch, true)
+    }
+
+    fn open_with(dir: tempfile::TempDir, epoch: &str, collector_enabled: bool) -> Self {
         let cfg = storage::StorageConfig {
             db_path: dir.path().join("test.sqlite"),
             ..Default::default()
@@ -131,7 +138,7 @@ impl World {
         Self {
             service: IssueSubmission(Arc::new(Shared {
                 config_dir: dir.path().into(),
-                collector_enabled: true,
+                collector_enabled,
                 database: cfg.db_path,
                 storage: storage.handle(),
                 slug: Arc::new(|path| path.file_name().unwrap().to_string_lossy().into_owned()),
@@ -240,6 +247,7 @@ impl World {
                 expected_digest: digest.into(),
             },
             actor,
+            None,
             self.permit(),
         )
     }
@@ -272,6 +280,7 @@ impl World {
                 draft_ref: id(reference),
             },
             actor,
+            None,
         )
     }
 
@@ -328,6 +337,7 @@ impl World {
                     draft_ref: id(reference),
                 },
                 actor,
+                None,
             )?
             .state
             .expect("settled"))
@@ -1027,7 +1037,8 @@ async fn issue_submission_resolves_either_old_epoch_outcome_without_claim_or_run
                     attempt: ledger::Attempt {
                         id: "old-attempt".into(),
                         epoch: w.service.0.epoch.clone()
-                    }
+                    },
+                    setup: None,
                 })
                 .unwrap(),
             ledger::Claim::Acquired
@@ -1280,3 +1291,5 @@ async fn issue_submission_failed_finish_and_fallback_keep_current_epoch_fence() 
     assert_eq!(audit_count(&conn), 0);
     assert_eq!(w.fake.seen.lock().unwrap().len(), 2);
 }
+
+mod setup;

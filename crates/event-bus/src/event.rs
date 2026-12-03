@@ -168,6 +168,7 @@ impl EventKind {
             },
             Self::PullRequest(event) => event.subkind_name(),
             Self::ConversationPlan(event) => event.subkind_name(),
+            Self::ReminderChanged { .. } => "ReminderChanged",
             Self::Diagnostic(_) => "",
         }
     }
@@ -254,9 +255,11 @@ impl EventKind {
                 | OrchestratorEvent::TaskCheckpoint { run_id, .. } => Some(run_id),
                 OrchestratorEvent::ThreadGoalUpdated { snapshot } => Some(&snapshot.root_run_id),
             },
-            Self::Usage(_) | Self::Fault(_) | Self::PullRequest(_) | Self::ConversationPlan(_) => {
-                None
-            }
+            Self::Usage(_)
+            | Self::Fault(_)
+            | Self::PullRequest(_)
+            | Self::ConversationPlan(_)
+            | Self::ReminderChanged { .. } => None,
         }
     }
 }
@@ -292,6 +295,12 @@ pub enum EventKind {
     /// A revision of a conversation's plan. Thread-scoped: it has no run. Stored only by the
     /// transaction that changed the plan projection, never by the event recorder.
     ConversationPlan(crate::ConversationPlanEvent),
+    /// Post-commit read invalidation; the reservation itself is the durable record.
+    ReminderChanged {
+        thread_id: String,
+        reminder_id: String,
+        revision: u64,
+    },
 }
 
 /// run 台帳に関するイベント。
@@ -541,6 +550,15 @@ pub mod diagnostic_codes {
     /// Emitted once when the episode becomes suppressed; an explicit resume or a
     /// repaired target starts a new evaluation.
     pub const LANE_RESTORE_RETRY_SUPPRESSED: &str = "LaneRestoreRetrySuppressed";
+    /// A delivery attempt to one destination thread ended in a NACK that comes from a
+    /// storage or descriptor-decode failure. The detail names the destination and a fixed
+    /// cause (`storage_failed` or `descriptor_decode`); nothing else.
+    pub const LANE_DELIVERY_ATTEMPT_FAILED: &str = "LaneDeliveryAttemptFailed";
+    /// The destination thread's delivery attempts failed three times in a row, so the
+    /// thread is now reported as stalled. Emitted once per stall, when the count is reached.
+    pub const LANE_DELIVERY_STALLED: &str = "LaneDeliveryStalled";
+    /// A stalled destination recovered or has nothing left to deliver; the stall report ends.
+    pub const LANE_DELIVERY_STALL_CLEARED: &str = "LaneDeliveryStallCleared";
 
     /// A final Reviewer was resolved from `review_models` whose route is also in the
     /// delegated Worker's effective chain. The configuration is used as written; this is
@@ -556,6 +574,9 @@ pub mod diagnostic_codes {
         LANE_CLOSED,
         LANE_UNCOLLECTED_CREATION_SUPPRESSED,
         LANE_RESTORE_RETRY_SUPPRESSED,
+        LANE_DELIVERY_ATTEMPT_FAILED,
+        LANE_DELIVERY_STALLED,
+        LANE_DELIVERY_STALL_CLEARED,
         BUDGET_WARNING,
         BUDGET_EXHAUSTED,
         NO_PROGRESS,

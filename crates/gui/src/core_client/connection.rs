@@ -714,6 +714,10 @@ pub async fn serve(
                             .event
                             .ends_subscription()
                             .then(|| (format!("{:?}", event.event), event.cursor.core_epoch.get()));
+                        let reminder_thread = match &event.event {
+                            UiEvent::Conversation(workbench_protocol::conversation::ConversationEvent::ReminderChanged { thread, .. }) => Some(thread.clone()),
+                            _ => None,
+                        };
                         let mut valid = false;
                         update(&shared, &ctx, |s| valid = s.deliver_event(event));
                         if !valid {
@@ -726,6 +730,9 @@ pub async fn serve(
                             // is not read again here: the loss below tells which it was.
                             resync = !orderly && stands(&client, &shared);
                             break;
+                        }
+                        if let Some(thread) = reminder_thread {
+                            history::refresh_for_reminder(&client, &shared, &ctx, thread).await;
                         }
                     }
                     action = actions.recv() => {

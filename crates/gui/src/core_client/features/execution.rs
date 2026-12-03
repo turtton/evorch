@@ -32,7 +32,7 @@ mod side_commands;
 pub use side_commands::{BtwCardView, CardState};
 
 use super::diagnostics::DiagnosticsFeature;
-use super::layout::{end_of_list, main_list};
+use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
 use super::{
     Availability, Feature, FeatureAction, FeatureContext, FeatureError, FeatureId, FeatureReply,
     FeatureRequest, Visibility,
@@ -161,6 +161,7 @@ pub struct ExecutionFeature {
     runs_stale: bool,
     execution_stale: bool,
     more_requested: bool,
+    window: ListWindow,
     plan: PlanState,
     btw: side_commands::SideQuestions,
     queued: queued_input::QueuedInputs,
@@ -569,6 +570,7 @@ impl ExecutionFeature {
 
     fn clear_runs(&mut self) {
         self.runs.clear();
+        self.window.reset();
         self.next_cursor = None;
         self.loaded_pages = 0;
         self.runs_read = None;
@@ -686,67 +688,90 @@ impl ExecutionFeature {
         let mut stop = None;
         let mut open = None;
         let mut retry = false;
-        let mut end_in_view = false;
-        let runs = &self.runs;
         let now = diagnostics.map_or_else(std::time::Instant::now, DiagnosticsFeature::now);
-        let more_to_read = self.next_cursor.is_some();
+        let pitch = row_pitch(ui, 3);
+        let shown = self.window.visible(self.runs.len(), pitch);
         let failure = self.runs_failure;
-        main_list(ui, "execution-runs", |ui| {
-            for run in runs {
-                let id = &run.summary.id;
-                let context = ctx
-                    .cache()
-                    .runs
-                    .get(id.as_str())
-                    .and_then(|run| run.context);
-                let usage = diagnostics.and_then(|diagnostics| diagnostics.run_usage(thread, id));
-                let wall = diagnostics.and_then(|diagnostics| diagnostics.run_wall(thread, id));
-                let (action, in_view) = card::run_card(
-                    ui,
-                    run,
-                    card::shown(run, ctx.cache()),
-                    card::CardMetrics {
-                        usage,
-                        wall,
-                        now,
-                        context,
-                        notice: ctx.cache().cache_notices.get(id.as_str()),
-                        idle_compact_due_at: ctx
-                            .cache()
-                            .runs
-                            .get(id.as_str())
-                            .and_then(|run| run.idle_compact_due_at),
-                    },
-                );
-                if in_view {
-                    visible.insert(id.clone());
-                }
-                match action {
-                    Some(card::CardAction::Drill) => drill = Some(run.summary.id.clone()),
-                    Some(card::CardAction::Stop) => stop = Some(run.summary.id.clone()),
-                    Some(card::CardAction::Open) => {
-                        open = Some(RunPane {
-                            thread: thread.clone(),
-                            run: run.summary.id.clone(),
-                            name: run.name.clone(),
-                            child: run.summary.parent_run.is_some(),
-                        });
+        let tail = Tail {
+            unshown: shown < self.runs.len(),
+            more: self.next_cursor.is_some() && failure.is_none(),
+            reading: self.runs_read.is_some() || self.runs_stale || self.more_requested,
+            failure: failure.map(|_| "Could not load runs."),
+            finished: !self.runs.is_empty(),
+            end_note: None,
+            retry: "Retry loading runs",
+        };
+        let earlier = if self.path.is_empty() {
+            self.earlier_roots(ctx.cache(), thread)
+        } else {
+            Vec::new()
+        };
+        let follows: &[&str] = if earlier.is_empty() {
+            &[]
+        } else {
+            &["execution-earlier"]
+        };
+        let runs = &self.runs[..shown];
+        let mut tail_action = TailAction::None;
+        list_area(
+            ui,
+            "execution-runs",
+            follows,
+            Some(&mut self.window),
+            |ui| {
+                for run in runs {
+                    let id = &run.summary.id;
+                    let context = ctx
+                        .cache()
+                        .runs
+                        .get(id.as_str())
+                        .and_then(|run| run.context);
+                    let usage =
+                        diagnostics.and_then(|diagnostics| diagnostics.run_usage(thread, id));
+                    let wall = diagnostics.and_then(|diagnostics| diagnostics.run_wall(thread, id));
+                    let (action, in_view) = card::run_card(
+                        ui,
+                        run,
+                        card::shown(run, ctx.cache()),
+                        card::CardMetrics {
+                            usage,
+                            wall,
+                            now,
+                            context,
+                            notice: ctx.cache().cache_notices.get(id.as_str()),
+                            idle_compact_due_at: ctx
+                                .cache()
+                                .runs
+                                .get(id.as_str())
+                                .and_then(|run| run.idle_compact_due_at),
+                        },
+                    );
+                    if in_view {
+                        visible.insert(id.clone());
                     }
-                    None => {}
-                }
-            }
-            if more_to_read || failure.is_some() {
-                end_in_view = end_of_list(ui, |ui| {
-                    if failure.is_some() {
-                        retry = ui.button("Retry loading runs").clicked();
-                    } else {
-                        ui.label(muted("Loading more runs…"));
+                    match action {
+                        Some(card::CardAction::Drill) => drill = Some(run.summary.id.clone()),
+                        Some(card::CardAction::Stop) => stop = Some(run.summary.id.clone()),
+                        Some(card::CardAction::Open) => {
+                            open = Some(RunPane {
+                                thread: thread.clone(),
+                                run: run.summary.id.clone(),
+                                name: run.name.clone(),
+                                child: run.summary.parent_run.is_some(),
+                            });
+                        }
+                        None => {}
                     }
-                });
-            }
-        });
-        if self.path.is_empty() {
-            drill = drill.or_else(|| self.draw_earlier_roots(ui, ctx.cache(), thread));
+                }
+                tail_action = list_tail(ui, &tail);
+            },
+        );
+        if !earlier.is_empty() {
+            drill = drill.or_else(|| {
+                following(ui, "execution-earlier", |ui| {
+                    Self::draw_earlier_roots(ui, &earlier)
+                })
+            });
         }
         if let Some(run) = drill {
             visible.clear();
@@ -758,6 +783,12 @@ impl ExecutionFeature {
         if let Some(run) = stop {
             self.command(ctx, "Stop run", stop_run(thread, run));
         }
+        match tail_action {
+            TailAction::Reveal => self.window.reveal(pitch),
+            TailAction::Next => self.more_requested = true,
+            TailAction::Retry => retry = true,
+            TailAction::None => {}
+        }
         if retry {
             match self.runs_failure.take() {
                 Some(RunsFailure::Page) => self.more_requested = true,
@@ -765,34 +796,24 @@ impl ExecutionFeature {
                 None => {}
             }
             ui.ctx().request_repaint();
-        } else if end_in_view
-            && self.runs_failure.is_none()
-            && self.runs_read.is_none()
-            && !self.runs_stale
-        {
-            // Only an end seen with no read under way or due asks for a page: an end
-            // reached during a refresh is looked at again once the refresh is done.
-            self.more_requested = true;
-            ui.ctx().request_repaint();
         }
     }
 
     /// The thread's other roots that have subagents, as a root stopped before the
     /// person wrote again leaves them, whose subagents may still run: each drills into
     /// its subagents, so every subagent the tab's title counts can be reached.
-    fn draw_earlier_roots(
+    fn earlier_roots(
         &self,
-        ui: &mut egui::Ui,
         cache: &crate::core_client::cache::Cache,
         thread: &ThreadId,
-    ) -> Option<RunId> {
+    ) -> Vec<(RunId, usize)> {
         let mut children = BTreeMap::<&RunId, usize>::new();
         for run in cache.runs.values().filter(|run| &run.thread == thread) {
             if let Some(parent) = &run.parent_run {
                 *children.entry(parent).or_default() += 1;
             }
         }
-        let earlier: Vec<_> = cache
+        cache
             .runs
             .values()
             .filter(|run| {
@@ -800,11 +821,11 @@ impl ExecutionFeature {
                     && run.parent_run.is_none()
                     && Some(&run.id) != self.root.as_ref()
             })
-            .filter_map(|root| Some((&root.id, *children.get(&root.id)?)))
-            .collect();
-        if earlier.is_empty() {
-            return None;
-        }
+            .filter_map(|root| Some((root.id.clone(), *children.get(&root.id)?)))
+            .collect()
+    }
+
+    fn draw_earlier_roots(ui: &mut egui::Ui, earlier: &[(RunId, usize)]) -> Option<RunId> {
         ui.label(muted("Earlier roots"));
         let mut drill = None;
         for (root, count) in earlier {

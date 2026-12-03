@@ -42,6 +42,7 @@ struct Scope<'a> {
     project: &'a ProjectId,
     lanes: Option<&'a LaneMenu>,
     pull_requests: Option<&'a PullRequestMenu>,
+    reminders: &'a crate::core_client::reminders::Model,
 }
 
 struct Rename<'a> {
@@ -68,6 +69,7 @@ impl WorkspaceFeature {
             confirmation,
             lane_menu,
             pull_request_menu,
+            reminders,
             ..
         } = self;
         let cache = ctx.cache();
@@ -189,6 +191,7 @@ impl WorkspaceFeature {
                             project: &project.id,
                             lanes: lane_menu.as_ref(),
                             pull_requests: pull_request_menu.as_ref(),
+                            reminders,
                         };
                         let mut rename = Rename {
                             editing: renaming,
@@ -451,6 +454,9 @@ fn draw_tree(
                     plan_bar::paint(ui, progress);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if row.summary.lane_delivery_scan_stalled {
+                        crate::panes::lane_widgets::delivery_stalled_icon(ui);
+                    }
                     let note = if archived {
                         ui.spacing_mut().item_spacing.x = SP_1;
                         if row.display_root && restore_button(ui).clicked() {
@@ -489,6 +495,16 @@ fn draw_tree(
                         }
                         attention_note(row.own, hidden.attention)
                     };
+                    if let Some(summary) = row.summary.reminders.as_deref()
+                        && crate::core_client::reminders::badges(
+                            ui,
+                            *summary,
+                            scope.reminders.preview(scope.project, &row.summary.id),
+                        )
+                    {
+                        requests.reminder_hover =
+                            Some((scope.project.clone(), row.summary.id.clone()));
+                    }
                     if let Some(menu) = scope.lanes {
                         lane_close_row(ui, menu, &row, requests);
                     }

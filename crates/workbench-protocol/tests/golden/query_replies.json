@@ -117,6 +117,26 @@
     },
     "type": "conversation"
   },
+  "conversation/reminders": {
+    "payload": {
+      "payload": {
+        "reminders": {
+          "items": [],
+          "next_cursor": "cur-2",
+          "snapshot_revision": "100"
+        },
+        "summary": {
+          "active_count": 0,
+          "can_schedule": false,
+          "failed_count": 0,
+          "has_history": false,
+          "held_count": 0
+        }
+      },
+      "type": "reminders"
+    },
+    "type": "conversation"
+  },
   "execution/runs": {
     "payload": {
       "payload": {

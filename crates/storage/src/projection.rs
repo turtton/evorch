@@ -205,7 +205,8 @@ pub(crate) fn apply_event(state: &mut ProjectionState, stored: &StoredEvent) {
         | EventKind::Ledger(_)
         | EventKind::Diagnostic(_)
         | EventKind::PullRequest(_)
-        | EventKind::ConversationPlan(_) => {}
+        | EventKind::ConversationPlan(_)
+        | EventKind::ReminderChanged { .. } => {}
     }
 }
 

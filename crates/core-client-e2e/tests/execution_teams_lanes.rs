@@ -76,9 +76,9 @@ impl runtime::SandboxFactory for Unisolated {
 }
 
 const LEAD: &str = "lead";
-/// The height at which the lanes screen's lists scroll (its own bound, to see the list from
-/// outside).
-const LIST_HEIGHT: f32 = 240.0;
+/// What a list of a tab leaves of the window below it: the list fills its tab down to here at
+/// least, so a row inside the rectangle taken to that point is inside the list.
+const BELOW_LIST: f32 = 80.0;
 /// The vertical inner margin of a Subagents run card (`SP_2`).
 const CARD_PADDING: f32 = 8.0;
 const OBJECTIVE: &str = "e2e objective";
@@ -797,7 +797,7 @@ impl Desktop {
     }
 
     /// The rectangle of the bounded list whose first row is `first_row`: where it starts, and
-    /// the height at which it scrolls.
+    /// how far down the tab it reaches.
     fn list_of(&self, first_row: &str) -> egui::Rect {
         let top_left = self
             .harness
@@ -806,7 +806,10 @@ impl Desktop {
             .expect("the list's first row")
             .rect()
             .min;
-        egui::Rect::from_min_size(top_left, egui::vec2(1024.0, LIST_HEIGHT))
+        egui::Rect::from_min_max(
+            top_left,
+            egui::pos2(top_left.x + 1024.0, Self::window().max.y - BELOW_LIST),
+        )
     }
 
     /// Whether the first label named `label` lies inside `region` and the window.
@@ -834,6 +837,17 @@ impl Desktop {
         hover: impl Fn(&Desktop) -> egui::Pos2,
         done: impl Fn(&Desktop) -> bool,
     ) {
+        self.wheel_by_until(-120.0, control, hover, done).await;
+    }
+
+    /// [`Self::wheel_until`] with each move of the gesture `dy` points (negative scrolls down).
+    async fn wheel_by_until(
+        &mut self,
+        dy: f32,
+        control: &str,
+        hover: impl Fn(&Desktop) -> egui::Pos2,
+        done: impl Fn(&Desktop) -> bool,
+    ) {
         let mut touching = false;
         for _ in 0..400 {
             if done(self) {
@@ -850,7 +864,7 @@ impl Desktop {
                 self.scroll_event(egui::TouchPhase::Start, 0.0);
                 touching = true;
             }
-            self.scroll_event(egui::TouchPhase::Move, -120.0);
+            self.scroll_event(egui::TouchPhase::Move, dy);
             self.flush().await;
         }
         let at = self
@@ -871,6 +885,17 @@ impl Desktop {
             phase,
             modifiers: egui::Modifiers::NONE,
         });
+    }
+
+    /// Scrolls the window (not a list) back up until the first label named `label` is in view.
+    async fn scroll_window_up_to(&mut self, label: &str, anchors: &[&str]) {
+        self.wheel_by_until(
+            120.0,
+            label,
+            |d| d.anchor(anchors).unwrap_or(Self::window().center()),
+            |d| d.within(label, Self::window()),
+        )
+        .await;
     }
 
     /// Scrolls the window (not a list) until the first label named `label` is in view.
@@ -1677,23 +1702,41 @@ async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_sc
     assert_eq!(second.items.len(), 1);
     let far = second.items[0].clone();
 
-    // The screen shows the first page only; the load button brings the far lane, and its own
-    // reattach button attaches exactly that lane to the lead again.
+    // The screen shows the first page only; scrolling its list to the end brings the far lane
+    // by itself, and the lane's own reattach button attaches exactly that lane to the lead
+    // again.
     let mut desktop = world.desktop();
     desktop.select(LEAD);
     let far_label = format!("Detached: {}", far.objective_preview);
-    desktop
-        .until(|d| d.shows_part("Load more detached lanes"))
-        .await;
+    let first_row = format!("Detached: {}", first.items[0].objective_preview);
+    desktop.until(|d| d.shows(&first_row)).await;
     assert!(
         !desktop.shows(&far_label),
         "the far lane is behind the cursor"
     );
-    // The window is 1024x768, the screen lists 50 rows and its buttons are used as a person
-    // does: the load button below the list is clicked with the pointer, the far lane's row is
-    // scrolled into view and its reattach button is clicked likewise.
-    desktop.click("Load more detached lanes").await;
-    desktop.until(|d| d.shows(&far_label)).await;
+    // The window is 1024x768 and the screen is used as a person does: the window is scrolled
+    // to the list, then the list to the end: the rows it holds are shown, then the far lane is
+    // read and drawn last, and its reattach button is clicked likewise.
+    desktop.scroll_window_to(&first_row, &["lane"]).await;
+    let list = desktop.list_of(&first_row);
+    desktop
+        .wheel_until(
+            "Reattach",
+            |_| list.min + egui::vec2(10.0, 10.0),
+            |d| {
+                d.shows(&far_label) && {
+                    let button = d
+                        .harness
+                        .get_all_by_label("Reattach")
+                        .last()
+                        .expect("a reattach button")
+                        .rect()
+                        .center();
+                    list.contains(button) && Desktop::window().contains(button)
+                }
+            },
+        )
+        .await;
     assert_eq!(
         desktop
             .harness
@@ -1701,29 +1744,6 @@ async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_sc
             .count(),
         count
     );
-    // The far lane is drawn last, so its reattach button is the last one. The screen is
-    // scrolled the way a person does: the window to the list, then the list to the row.
-    let first_row = format!("Detached: {}", first.items[0].objective_preview);
-    desktop
-        .scroll_window_to(&first_row, &["Load more detached lanes", "lane"])
-        .await;
-    let list = desktop.list_of(&first_row);
-    desktop
-        .wheel_until(
-            "Reattach",
-            |_| list.min + egui::vec2(10.0, 10.0),
-            |d| {
-                let button = d
-                    .harness
-                    .get_all_by_label("Reattach")
-                    .last()
-                    .expect("a reattach button")
-                    .rect()
-                    .center();
-                list.contains(button) && Desktop::window().contains(button)
-            },
-        )
-        .await;
     desktop
         .harness
         .get_all_by_label("Reattach")
@@ -1837,13 +1857,11 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     // The lead's subagents are the tab's first level.
     let mut desktop = world.desktop();
     desktop.select(LEAD);
-    desktop.until(|d| d.shows("Loading more runs…")).await;
+    let first_row = first.items[0].name.clone();
+    desktop.until(|d| d.shows(&first_row)).await;
     // One Open pane per card, drawn for the rows scrolled out of the list too.
     let rows = |d: &Desktop| d.harness.query_all_by_label("Open pane").count();
     let before = rows(&desktop);
-    // The list holds a full page, so its end is out of view until a person scrolls the list
-    // to it: that, not a button, asks for the next page.
-    let first_row = first.items[0].name.clone();
     desktop.scroll_window_to(&first_row, &["Subagents"]).await;
     let list = desktop.list_of(&first_row);
     assert_eq!(
@@ -1851,19 +1869,12 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
         before,
         "nothing is read before the end is reached"
     );
-    // Scrolling stops when the end is in view: the page arrives on its own, and a scroll
-    // that went on until then would pass the list's end on to the window.
-    desktop
-        .wheel_until(
-            "Loading more runs…",
-            |_| list.min + egui::vec2(10.0, 10.0),
-            |d| rows(d) > before || d.within("Loading more runs…", list),
-        )
-        .await;
-    desktop.until(|d| rows(d) > before).await;
 
-    // The far run's own drill-down button is the only one: bring it into the list's view.
+    // The far run's own drill-down button is the only one, and the run is behind the cursor:
+    // scrolling the list to it shows the rows the list holds, and once it ends, the next page
+    // arrives by itself, with no button for it.
     desktop.scroll_cards_in(list, "Subagents (1)").await;
+    assert!(rows(&desktop) > before);
     desktop.click("Subagents (1)").await;
     // The grandchild's name is a role label also drawn on the cards before the drill: the
     // drilled level is told by its path and by holding that one card.
@@ -1876,9 +1887,11 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
         "the path shows the run that was entered"
     );
     // The path leads back to the lead's subagents.
+    desktop.scroll_window_up_to("Root", &["Subagents"]).await;
     desktop.click("Root").await;
-    desktop.until(|d| d.shows(&first_row)).await;
-    assert!(!desktop.shows(far.summary.id.as_str()));
+    desktop
+        .until(|d| d.shows(&first_row) && !d.shows(far.summary.id.as_str()))
+        .await;
 
     for run in kids.values().copied().chain([grandchild, world.lead]) {
         let _ = world.boot.runtime.cancel(run);
@@ -2073,4 +2086,165 @@ async fn a_boundary_learning_stage_shows_on_its_own_threads_screen_across_a_reco
         world.boot.runtime.cancel(run).unwrap();
         let _ = world.boot.runtime.wait(run).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_reminder_wire_and_desktop_history_deliver_once_across_reconnect() {
+    use workbench_protocol::{
+        commands::CommandResult, conversation::*, views::MessageRole, wire::UnixMillis,
+    };
+    let w = start().await;
+    let thread = ThreadId::new(LEAD).unwrap();
+    let schedule = |body: &str| {
+        Command::Conversation(ConversationCommand::ScheduleReminder(ScheduleReminder {
+            project: w.project.clone(),
+            thread: thread.clone(),
+            client_operation_id: "test-schedule".into(),
+            // Take the host's clock as the input to a future deadline. Nothing waits for its passage.
+            due_at: UnixMillis(
+                (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64)
+                    + 86_400_000,
+            ),
+            body: body.into(),
+        }))
+    };
+    let secret = format!("key {}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let rejected = w.backend.request(
+        RequestEnvelope {
+            request_id: RequestId::new("reminder-secret").unwrap(),
+            session_id: SessionId::new("session").unwrap(),
+            body: RequestBody::Command(schedule(&secret)),
+        },
+        Provenance::human(Surface::Desktop, ClientId::new("client").unwrap()),
+    );
+    assert!(matches!(rejected.result, ReplyResult::Error(ref error)
+        if error.code == workbench_protocol::errors::ErrorCode::InvalidRequest && !error.message.contains(&secret)));
+    let ReplyPayload::Command(saved) = request(
+        &w.backend,
+        "reminder-schedule",
+        RequestBody::Command(schedule("keep this for later")),
+    ) else {
+        panic!("command reply")
+    };
+    let Some(CommandResult::Conversation(ConversationResult::ReminderScheduled { id, .. })) =
+        saved.result.as_deref()
+    else {
+        panic!("schedule result")
+    };
+    let list = |status| {
+        Query::Conversation(ConversationQuery::ListReminders(ListReminders {
+            project: w.project.clone(),
+            thread: thread.clone(),
+            status,
+            page: Default::default(),
+        }))
+    };
+    let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::Reminders(active))) =
+        request(
+            &w.backend,
+            "reminder-list",
+            RequestBody::Query(list(ReminderListStatus::Active)),
+        )
+    else {
+        panic!("list reply")
+    };
+    assert!(active.summary.can_schedule);
+    assert_eq!(active.reminders.items.len(), 1);
+    assert_eq!(active.reminders.items[0].id, *id);
+    request(
+        &w.backend,
+        "reminder-cancel",
+        RequestBody::Command(Command::Conversation(ConversationCommand::CancelReminder(
+            CancelReminder {
+                project: w.project.clone(),
+                thread: thread.clone(),
+                id: id.clone(),
+            },
+        ))),
+    );
+    let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::Reminders(history))) =
+        request(
+            &w.backend,
+            "reminder-history",
+            RequestBody::Query(list(ReminderListStatus::History)),
+        )
+    else {
+        panic!("history reply")
+    };
+    assert_eq!(history.reminders.items[0].state, ReminderState::Cancelled);
+
+    cached(&w.shared, &[w.lead]).await;
+    w.actions
+        .send(Action::History(thread.clone(), None, false))
+        .await
+        .unwrap();
+    let changed = w.shared.lock().unwrap().changed.clone();
+    loop {
+        let notification = changed.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        if let Some(initial) = &w.shared.lock().unwrap().cache.history.get(LEAD) {
+            assert!(initial.iter().all(|row| row.role != MessageRole::Reminder));
+            break;
+        }
+        notification.await;
+    }
+    let writer = w.boot.storage_writer();
+    let due = storage::reminders::REMINDER_MIN_DELAY_NS;
+    let scheduled = writer
+        .create_reminder(
+            storage::reminders::NewReminder {
+                project_id: w.project.to_string(),
+                thread_id: LEAD.into(),
+                creator: storage::reminders::ReminderCreator::Human,
+                creation_key: "synthetic-clock".into(),
+                time: storage::reminders::ReminderTime::Absolute(due),
+                body: "work from the scheduled input".into(),
+            },
+            0,
+            writer.observe_reminder_archive().unwrap(),
+        )
+        .unwrap();
+    // Simulate an already due reservation without sleeping. Accept and wake use the actual host.
+    writer.promote_due_reminders_page(due, false).unwrap();
+    w.boot.runtime.drive_lane_deliveries(LEAD).await.unwrap();
+    async fn received(
+        shared: &Arc<Mutex<Shared>>,
+        id: &str,
+    ) -> workbench_protocol::views::CommittedMessage {
+        let changed = shared.lock().unwrap().changed.clone();
+        loop {
+            let notification = changed.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            let found = shared
+                .lock()
+                .unwrap()
+                .cache
+                .history
+                .get(LEAD)
+                .cloned()
+                .unwrap_or_default();
+            let mut matching = found
+                .into_iter()
+                .filter(|m| m.reminder.as_ref().is_some_and(|r| r.id.as_str() == id));
+            if let Some(card) = matching.next() {
+                assert!(matching.next().is_none());
+                return card;
+            }
+            notification.await;
+        }
+    }
+    let live = received(&w.shared, &scheduled.id).await;
+    assert_eq!(live.role, MessageRole::Reminder);
+    assert_eq!(live.run.as_str(), w.lead.to_string());
+    let (rejoined, actions) = connect_gui(w.socket.clone(), w._dir.path()).await;
+    actions
+        .send(Action::History(thread, None, false))
+        .await
+        .unwrap();
+    assert_eq!(received(&rejoined, &scheduled.id).await, live);
 }

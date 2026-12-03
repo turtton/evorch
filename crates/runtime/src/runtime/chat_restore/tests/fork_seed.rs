@@ -360,3 +360,59 @@ async fn fork_seed_restates_the_current_allowed_directories() {
         assert!(updates[0].contains(&format!("* {} (read-write)", dir.display())));
     }
 }
+
+#[tokio::test]
+async fn fork_seed_refuses_a_discord_intake_source() {
+    // Given: a saved conversation that carries the intake marker.
+    let fixture = Fixture::with_model(Arc::new(EchoModel::default()));
+    let (source, first, _) = two_turns(&fixture).await;
+    let connection = rusqlite::Connection::open(fixture._dir.path().join("goal.sqlite3")).unwrap();
+    let json: String = connection
+        .query_row(
+            "SELECT config_json FROM run_contexts WHERE run_id = ?1",
+            [source.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut descriptor: serde_json::Value = serde_json::from_str(&json).unwrap();
+    descriptor["discord_intake"] = serde_json::json!(1);
+    let marked = descriptor.to_string();
+    connection
+        .execute(
+            "UPDATE run_contexts SET config_json = ?1, config_len = ?2 WHERE run_id = ?3",
+            rusqlite::params![marked, marked.len() as i64, source.to_string()],
+        )
+        .unwrap();
+    // When: it is used as a fork or rewind seed.
+    let result = fixture.runtime.delegate_chat_seeded(
+        "fork",
+        Role::Worker,
+        "branch".into(),
+        chat_config(),
+        Some(ChatForkSeed {
+            source_run_id: source.to_string(),
+            context_len: first,
+        }),
+    );
+    // Then: no derived conversation starts from it, and the pre-check agrees.
+    let Err(RuntimeError::RunRestoreFailed {
+        reason: RunRestoreFailure::UnsupportedConfig(reason),
+        ..
+    }) = result
+    else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    assert_eq!(reason, crate::discord_intake::REFUSED);
+    assert!(
+        fixture
+            .runtime
+            .validate_chat_fork_seed(
+                &ChatForkSeed {
+                    source_run_id: source.to_string(),
+                    context_len: first,
+                },
+                Role::Worker,
+            )
+            .is_err()
+    );
+}

@@ -2,13 +2,22 @@
 //! execute inside these transactions. Storage callers supply preprocessed text
 //! and never pass the raw observation payload to this ledger.
 
+use std::sync::Arc;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Database, StorageError,
     improvement::{ImprovementObservation, ImprovementStatus, improvement_observation_in},
+    usage::FailedAttempt,
 };
+
+/// Producer identifier of setup reports (`issue_report::Producer::SetupSupport`;
+/// the host asserts that they agree). A setup draft is bound by a
+/// [`SetupBinding`] and a candidate draft by a [`CandidateBinding`], never the
+/// other way round.
+pub const SETUP_PRODUCER: &str = "setup_support";
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct IssueScope {
@@ -52,9 +61,103 @@ impl CandidateBinding {
     }
 }
 
+/// What a setup draft was prepared from. It names the evidence by opaque
+/// references and hashes only: no summary text, path or request text is kept.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupBinding {
+    /// The core epoch that issued the summary; a restart invalidates it.
+    pub epoch: String,
+    pub summary_ref: String,
+    /// Identifies the summary version and its selected failure's source.
+    pub fingerprint: String,
+    /// Settings mode and destination the user confirmed against.
+    pub settings_digest: String,
+    /// Whether a recorded failure was selected; if so the proof names its row.
+    pub selected: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftBinding {
+    Candidate(CandidateBinding),
+    Setup(SetupBinding),
+}
+
+/// The exact usage-ledger row a selected setup failure came from.
+#[derive(Clone)]
+pub struct ExactFailure {
+    pub project_id: String,
+    pub project_root: String,
+    pub thread: String,
+    pub run: String,
+    pub request_id: String,
+    pub matches: Arc<dyn Fn(&FailedAttempt) -> bool + Send + Sync>,
+}
+
+/// Evidence the host produces immediately before a setup draft is saved or
+/// claimed. It is never stored. `live` must be a short in-memory check (no
+/// locks held across I/O, no file or process access): it runs inside the
+/// writer's transaction.
+#[derive(Clone)]
+pub struct SetupProof {
+    pub binding: SetupBinding,
+    pub live: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub exact: Option<ExactFailure>,
+}
+
+impl SetupBinding {
+    fn current(
+        &self,
+        conn: &Connection,
+        epoch: &str,
+        proof: Option<&SetupProof>,
+    ) -> Result<bool, StorageError> {
+        let Some(proof) = proof else {
+            return Ok(false);
+        };
+        if self.epoch != epoch
+            || proof.binding != *self
+            || self.selected != proof.exact.is_some()
+            || !(proof.live)()
+        {
+            return Ok(false);
+        }
+        let Some(exact) = &proof.exact else {
+            return Ok(true);
+        };
+        let rows = crate::repo::usage::scoped_failed_attempts(
+            conn,
+            &exact.project_id,
+            &exact.project_root,
+            &exact.thread,
+            &exact.run,
+            Some(&exact.request_id),
+        )?;
+        Ok(rows.is_some_and(|rows| rows.len() == 1 && (exact.matches)(&rows[0])))
+    }
+}
+
+impl DraftBinding {
+    fn current(
+        &self,
+        conn: &Connection,
+        producer: &str,
+        epoch: &str,
+        proof: Option<&SetupProof>,
+    ) -> Result<bool, StorageError> {
+        match self {
+            Self::Candidate(binding) => {
+                Ok(producer != SETUP_PRODUCER && proof.is_none() && binding.current(conn)?)
+            }
+            Self::Setup(binding) => {
+                Ok(producer == SETUP_PRODUCER && binding.current(conn, epoch, proof)?)
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftSnapshot {
-    pub binding: CandidateBinding,
+    pub binding: DraftBinding,
     pub mode: DraftMode,
     pub repository: String,
     pub title: String,
@@ -151,6 +254,8 @@ pub struct ClaimRequest {
     pub draft_ref: String,
     pub digest: String,
     pub attempt: Attempt,
+    /// Required for a setup draft, absent for a candidate draft.
+    pub setup: Option<SetupProof>,
 }
 
 pub struct FinishRequest {
@@ -223,7 +328,13 @@ impl Database {
             return Ok(Lookup::NotFound);
         }
         let fence = load_fence(&tx, &reference)?;
-        let draft = load_preview(&tx, &reference, draft_ref, now)?;
+        // A snapshot this build cannot read (an older layout or an unknown
+        // binding kind) leaves only its own ref without a preview: it reads as
+        // stale, and no other ref or the send fence is affected.
+        let draft = match load_preview(&tx, &reference, draft_ref, now) {
+            Err(StorageError::Serialization(_)) => None,
+            other => other?,
+        };
         let state = state(
             fence.as_ref(),
             draft_ref,
@@ -381,14 +492,16 @@ pub(crate) fn save_draft(
     conn: &Connection,
     draft: &DraftRecord,
     epoch: &str,
+    proof: Option<&SetupProof>,
 ) -> Result<SaveDraft, StorageError> {
-    save_draft_with_clock(conn, draft, epoch, now_ns)
+    save_draft_with_clock(conn, draft, epoch, proof, now_ns)
 }
 
 fn save_draft_with_clock(
     conn: &Connection,
     draft: &DraftRecord,
     epoch: &str,
+    proof: Option<&SetupProof>,
     clock: impl FnOnce() -> Result<i64, StorageError>,
 ) -> Result<SaveDraft, StorageError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -399,7 +512,11 @@ fn save_draft_with_clock(
             SaveDraft::NotFound
         });
     }
-    if !draft.snapshot.binding.current(&tx)? {
+    if !draft
+        .snapshot
+        .binding
+        .current(&tx, &draft.producer, epoch, proof)?
+    {
         return Ok(SaveDraft::Stale);
     }
     let reference = DraftRef {
@@ -476,7 +593,14 @@ fn claim_with_clock(
     let Some(draft) = load_preview(&tx, &reference, &request.draft_ref, clock()?)? else {
         return Ok(Claim::Refused(DraftState::Stale));
     };
-    if request.digest != draft.digest || !draft.snapshot.binding.current(&tx)? {
+    if request.digest != draft.digest
+        || !draft.snapshot.binding.current(
+            &tx,
+            &draft.producer,
+            &request.attempt.epoch,
+            request.setup.as_ref(),
+        )?
+    {
         return Ok(Claim::Refused(DraftState::Stale));
     }
     // Preserve the existing old-epoch send fence. A claimant cannot acquire it.
@@ -542,5 +666,8 @@ pub(crate) fn finish(conn: &Connection, request: &FinishRequest) -> Result<bool,
     )? == 1)
 }
 
+#[cfg(test)]
+#[path = "issue_submissions/setup_tests.rs"]
+mod setup_tests;
 #[cfg(test)]
 mod tests;

@@ -235,6 +235,9 @@ pub struct RunRestoreDescriptor {
     /// Comparison material only; a snapshot never grants Setup authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_binding: Option<uuid::Uuid>,
+    /// Comparison material only; a snapshot never grants Discord intake authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_intake: Option<config::ConnectionGeneration>,
     #[serde(default)]
     pub lane_scope: Option<event_bus::LaneScope>,
     #[serde(default)]
@@ -725,6 +728,8 @@ fn write_snapshot_gated(
     // Preserve the independent authority-renewal reason even for interrupted runs.
     let non_restorable_reason = if config.purpose.setup_binding().is_some() {
         Some(crate::setup::RENEWAL_REQUIRED.into())
+    } else if config.purpose.discord_intake().is_some() {
+        Some(crate::discord_intake::RENEWAL_REQUIRED.into())
     } else if state.task.parent.is_none() && unsupported.as_slice() == ["memory"] {
         Some(ROOT_CONTEXT_RENEWAL_REQUIRED_REASON.into())
     } else {
@@ -755,6 +760,7 @@ fn write_snapshot_gated(
         admission_reservation_id: None,
         thread_id: state.thread_id.clone(),
         setup_binding: config.purpose.setup_binding(),
+        discord_intake: config.purpose.discord_intake(),
         lane_scope: config.lane_scope,
         spawn_credits: state.budget.spawn_credits.clone(),
         harness_notice_pending: context.harness_notice_pending,

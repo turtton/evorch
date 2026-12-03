@@ -440,3 +440,54 @@ async fn scheduled_reminder_does_not_bypass_busy_or_stopped_pr_delivery() {
     assert_eq!(read(&host, &r).state, ReminderState::Pending);
     assert_eq!(requests(&f), before);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_reminder_whose_root_descriptor_cannot_be_decoded_counts_after_its_claim() {
+    let mut f = Fixture::new();
+    let (run, host) = f.lead().await;
+    let (_host, r) = due(&f, host.target.clone(), "project", "undecodable-root");
+    let body = r#"{"unexpected":true}"#;
+    f.sql(&format!(
+        "UPDATE run_contexts SET config_json = '{body}', config_len = {} WHERE run_id = '{run}'",
+        body.len()
+    ));
+    let store = f.runtime.shared.run_store.get().unwrap();
+    let record = store.restore_record(run).unwrap().unwrap();
+    assert!(
+        serde_json::from_str::<crate::restore::RunRestoreDescriptor>(&record.config_json).is_err()
+    );
+    // Only the reminder is pending here, so no earlier target check could stand in for the
+    // descriptor read that follows its claim.
+    for _ in 0..3 {
+        assert_eq!(
+            f.runtime.drive_lane_deliveries(THREAD).await.unwrap(),
+            LaneDeliveryOutcome::Nacked(LaneDeliveryNack::UnknownThread)
+        );
+    }
+    assert!(f.runtime.lane_delivery_scan_stalled(THREAD));
+    let seen = super::super::stalled::reported(&mut f, THREAD).await;
+    let codes: Vec<_> = seen.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(
+        codes,
+        [
+            "LaneDeliveryAttemptFailed",
+            "LaneDeliveryAttemptFailed",
+            "LaneDeliveryAttemptFailed",
+            "LaneDeliveryStalled"
+        ]
+    );
+    assert!(
+        seen[..3]
+            .iter()
+            .all(|(_, detail)| detail.contains("cause=descriptor_decode"))
+    );
+    assert_eq!(
+        f.storage
+            .handle()
+            .reminder(THREAD.into(), r.id.clone())
+            .unwrap()
+            .unwrap()
+            .state,
+        ReminderState::Pending
+    );
+}

@@ -222,6 +222,7 @@ fn query_replies_golden() {
 
 #[test]
 fn request_envelopes_golden() {
+    use workbench_protocol::{namespaces::ProjectionQuery, queries::Query};
     check(
         "request_envelopes",
         vec![
@@ -231,7 +232,15 @@ fn request_envelopes_golden() {
             ),
             (
                 "query".into(),
-                envelope(2, RequestBody::Query(queries().remove(10))),
+                envelope(
+                    2,
+                    RequestBody::Query(
+                        queries()
+                            .into_iter()
+                            .find(|q| matches!(q, Query::Projection(ProjectionQuery::ReadBody(_))))
+                            .expect("ReadBody example"),
+                    ),
+                ),
             ),
             (
                 "control".into(),
@@ -395,7 +404,50 @@ fn views_golden() {
             ("branched_thread".into(), branched_thread()),
             ("lane_thread".into(), lane_thread()),
             ("planned_thread".into(), planned_thread()),
+            ("thread_reminders".into(), {
+                use workbench_protocol::conversation::*;
+                let mut view = thread_summary();
+                view.reminders = Some(Box::new(ThreadReminderSummary {
+                    active_count: 2,
+                    next_due_at: Some(UnixMillis(1_793_799_134_000)),
+                    held_count: 2,
+                    held: Some(ReminderHold::Archived),
+                    failed_count: 1,
+                    has_history: true,
+                    can_schedule: false,
+                }));
+                view
+            }),
+            ("stalled_thread".into(), stalled_thread()),
         ],
+    );
+    check(
+        "reminder_history",
+        vec![("delivery".into(), {
+            use workbench_protocol::conversation::*;
+            let mut row = message(MessageContent::Inline {
+                text: "Review the results".into(),
+            });
+            row.role = MessageRole::Reminder;
+            row.reminder = Some(Box::new(ReminderDeliveryView {
+                id: workbench_protocol::ids::ReminderId::new("reminder-1").unwrap(),
+                creator: ReminderCreator::Human,
+                due_at: UnixMillis(1_793_799_134_000),
+                delivered_at: UnixMillis(1_793_799_135_200),
+                late_ms: 1_200,
+                delay_reason: Some(ReminderDelayReason::TurnBoundary),
+                receiver_run: row.run.clone(),
+                wake: ReminderWake::Running,
+            }));
+            row.validate().unwrap();
+            workbench_protocol::queries::QueryReply::Conversation(
+                ConversationReply::CommittedHistory(Page {
+                    items: vec![row],
+                    next_cursor: None,
+                    snapshot_revision: Revision(1),
+                }),
+            )
+        })],
     );
     check(
         "branch_events",

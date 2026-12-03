@@ -13,6 +13,9 @@ impl AgentRuntime {
         continuity: crate::continuity::Continuity,
         publication: &crate::runtime::PublicationToken,
     ) -> Result<RunId, String> {
+        if source_config.purpose.discord_intake().is_some() {
+            return Err(crate::discord_intake::REFUSED.into());
+        }
         let store = self
             .shared
             .run_store

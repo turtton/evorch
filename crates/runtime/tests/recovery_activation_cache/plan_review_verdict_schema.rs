@@ -8,6 +8,9 @@ use providers::ToolSpec;
 
 const OLD_ORCHESTRATOR_TEXT: &str = "再審査は改訂版を添付した新しい Reviewer への delegate で行い";
 const NEW_ORCHESTRATOR_TEXT: &str = "承認・条件付き承認・差し戻しの三値";
+/// The GUI's conversation link scheme the presets of this build tell agents to write. The
+/// predecessor fixture is not updated: it is the build that had no such sentence.
+const LINK_SCHEME: &str = "evorch://";
 
 pub(super) fn old_tools(current: &[ToolSpec]) -> Vec<ToolSpec> {
     let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
@@ -185,6 +188,14 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
     assert!(!sample(&old_prompts).contains(NEW_ORCHESTRATOR_TEXT));
     assert!(sample(&new_prompts).contains(NEW_ORCHESTRATOR_TEXT));
     assert!(!sample(&new_prompts).contains(OLD_ORCHESTRATOR_TEXT));
+    // The link guidance is in the system text of a run this build starts (once per preset),
+    // and not in what the predecessor sent.
+    assert!(!sample(&old_prompts).contains(LINK_SCHEME));
+    assert_eq!(sample(&new_prompts).matches(LINK_SCHEME).count(), 1);
+    let worker = new_prompts
+        .system_prompt_for(Role::Worker, None, MODEL)
+        .unwrap();
+    assert_eq!(worker.matches(LINK_SCHEME).count(), 1);
 
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         let mut h = harness_with_wire(
@@ -196,6 +207,7 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
                 read_response(2),
                 text_response("resumed"),
                 text_response("control"),
+                text_response("control follow-up"),
             ],
             1_000_000,
             Arc::new(BulkRead),
@@ -279,6 +291,10 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
                 !sent.contains(NEW_ORCHESTRATOR_TEXT),
                 "the current build's presets must not reach a restored run"
             );
+            assert!(
+                !sent.contains(LINK_SCHEME),
+                "the link guidance must not reach a restored run"
+            );
         }
         // No boundary at all: same tools, append-only history, the prefix is reused.
         for pair in requests.windows(2) {
@@ -304,7 +320,8 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
                 },
             )
             .unwrap();
-        through_phase(&mut receiver, control, AgentRunPhase::Waiting).await;
+        let mut control_events =
+            through_phase(&mut receiver, control, AgentRunPhase::Waiting).await;
         let sent = h
             .mock
             .recorded_requests()
@@ -315,6 +332,33 @@ async fn restored_run_keeps_its_presets_and_only_a_new_run_gets_the_new_ones() {
         let control_request = sent.last().unwrap();
         assert!(control_request.contains(NEW_ORCHESTRATOR_TEXT));
         assert!(!control_request.contains(OLD_ORCHESTRATOR_TEXT));
+        assert!(control_request.contains(LINK_SCHEME));
+        // The new run's next turn keeps the prefix it started with: append-only history, the
+        // same tools and affinity key, and the provider reports the earlier input as cached.
+        new.send_message(control, "Control follow-up".into())
+            .unwrap();
+        control_events.extend(through_phase(&mut receiver, control, AgentRunPhase::Waiting).await);
+        let control_requests = h
+            .mock
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.path == wire.path())
+            .map(|r| r.body)
+            .collect::<Vec<_>>();
+        let [.., first, second] = &control_requests[..] else {
+            panic!("the control run sent two requests");
+        };
+        assert!(first.to_string().contains(LINK_SCHEME));
+        assert!(second.to_string().contains(LINK_SCHEME));
+        assert_append_only(wire.protocol(), first, second).unwrap();
+        assert_eq!(first["tools"], second["tools"]);
+        assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
+        let control_usage = completed_requests(&control_events, control);
+        assert_eq!(control_usage.len(), 2);
+        assert!(
+            control_usage[1].1 >= control_usage[0].0,
+            "the follow-up reuses the new run's prefix"
+        );
         new.cancel(control).unwrap();
         new.wait(control).await.unwrap();
         assert_eq!(h.mock.remaining_scripts(), 0);

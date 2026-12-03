@@ -41,12 +41,39 @@ pub trait SetupProposalSink: Send + Sync {
     ) -> Result<(), SetupProposalRejected>;
 }
 
+/// Where a new setup conversation gets its model-routing reference. It takes no
+/// input and has no authority; it is separate from [`SetupProposalSink`].
+#[async_trait::async_trait]
+pub trait SetupGuideSource: Send + Sync {
+    /// The reference block put ahead of the first user message of a new setup
+    /// conversation, or an empty string for none. It must always finish; the
+    /// runtime calls it at most once per new conversation and never when a run
+    /// is restored, resumed or handed off.
+    async fn initial_reference(&self) -> String;
+}
+
 impl AgentRuntime {
     /// Declared by host composition before any root registrations or recovery.
     /// The host must validate the private workspace when issuing authority.
-    pub fn declare_setup(&self, root: std::path::PathBuf, proposals: Arc<dyn SetupProposalSink>) {
+    pub fn declare_setup(
+        &self,
+        root: std::path::PathBuf,
+        proposals: Arc<dyn SetupProposalSink>,
+        guide: Arc<dyn SetupGuideSource>,
+    ) {
         self.set_project_trust(root.clone(), crate::rules::ProjectTrust::Unapproved);
         let _ = self.shared.setup.set((root, proposals));
+        let _ = self.shared.setup_guide.set(guide);
+    }
+}
+
+/// The first user message of a new setup conversation: the host's reference
+/// block, a blank line, then the request exactly as it was accepted.
+pub(crate) fn with_reference(reference: &str, prompt: &str) -> String {
+    if reference.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!("{reference}\n\n{prompt}")
     }
 }
 
@@ -279,6 +306,20 @@ mod tests {
         }
     }
 
+    struct NoGuide;
+    #[async_trait::async_trait]
+    impl SetupGuideSource for NoGuide {
+        async fn initial_reference(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn reference_goes_ahead_of_the_accepted_request_unchanged() {
+        assert_eq!(with_reference("", "request"), "request");
+        assert_eq!(with_reference("ref", "request\n"), "ref\n\nrequest\n");
+    }
+
     fn runtime_setup() -> (tempfile::TempDir, AgentRuntime, RunConfig) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -286,7 +327,7 @@ mod tests {
         let model = Arc::new(crate::compose::UnconfiguredModel);
         let runtime =
             AgentRuntime::new(bus.clone(), Arc::new(tools::ToolExecutor::new(bus)), model);
-        runtime.declare_setup(root.clone(), Arc::new(NeverPrepare));
+        runtime.declare_setup(root.clone(), Arc::new(NeverPrepare), Arc::new(NoGuide));
         let config = RunConfig {
             project_root: Some(root),
             purpose: RunPurpose::Setup {

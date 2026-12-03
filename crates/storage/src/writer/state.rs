@@ -685,6 +685,7 @@ pub(super) fn run_writer_with_index(
                     &state.conn,
                     &draft.0,
                     &draft.1,
+                    draft.2.as_ref(),
                 ));
             }
             Ok(Command::ClaimIssue(request, reply)) => {

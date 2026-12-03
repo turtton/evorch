@@ -69,6 +69,17 @@ impl ExecutionPolicy {
                 self.escalate_to_user_on_deny = false;
                 &[crate::setup::PROPOSE]
             }
+            RunPurpose::DiscordIntake { .. }
+                if is_root
+                    && self.role_name == Role::Orchestrator.name()
+                    && crate::discord_intake::valid_config(config, Role::Orchestrator, None) =>
+            {
+                self.escalate_to_user_on_deny = false;
+                &[
+                    crate::discord_intake::DISCORD_READ,
+                    crate::discord_intake::DISCORD_REPLY,
+                ]
+            }
             RunPurpose::General => {
                 if is_root
                     && config.lane_scope.is_none()

@@ -389,11 +389,18 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
     }
     screen.harness.get_by_label("33.3 tok/s (avg 50.0 tok/s)");
     screen.harness.get_by_label("TTFT 840ms (avg 1.2s)");
-    screen
-        .harness
-        .get_by_label("Loading more runs…")
-        .scroll_to_me();
-    for _ in 0..4 {
+    // The runs list is scrolled with the wheel until its tail comes into view and asks for the
+    // next page.
+    for _ in 0..40 {
+        let tab = screen.rect("Subagents tab content");
+        let card = egui::pos2(tab.center().x, tab.top() + 40.0);
+        screen.harness.hover_at(card);
+        screen.harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
         let (_, queries) = screen.flush_recording(ROWS);
         inspect(&screen, queries);
     }

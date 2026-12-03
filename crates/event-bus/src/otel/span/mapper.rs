@@ -19,7 +19,8 @@ impl SpanMapper {
             | EventKind::Compaction(_)
             | EventKind::Orchestrator(_)
             | EventKind::PullRequest(_)
-            | EventKind::ConversationPlan(_) => Vec::new(),
+            | EventKind::ConversationPlan(_)
+            | EventKind::ReminderChanged { .. } => Vec::new(),
         }
     }
 

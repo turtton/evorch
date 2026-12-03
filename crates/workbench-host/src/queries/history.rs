@@ -204,7 +204,20 @@ impl Bodies {
             }
             _ => None,
         };
-        let content = if let Some(input) = raw.input {
+        let reminder = raw
+            .reminder
+            .as_ref()
+            .map(super::reminders::delivery)
+            .transpose()?
+            .map(Box::new);
+        let content = if let Some(received) = raw.reminder {
+            if received.thread_id != thread.as_str() {
+                return Ok(None);
+            }
+            MessageContent::Inline {
+                text: super::reminders::body(&received.body),
+            }
+        } else if let Some(input) = raw.input {
             self.register(
                 thread,
                 &run,
@@ -230,6 +243,7 @@ impl Bodies {
             content,
             context_len: raw.context_len.map(MessageCount),
             compaction: raw.compaction.map(compaction_view),
+            reminder,
             tool,
             presentation,
         }))
@@ -513,6 +527,7 @@ fn message_role(role: storage::history::Role) -> MessageRole {
         Role::Artifacts => MessageRole::Artifacts,
         Role::TurnBoundary => MessageRole::TurnBoundary,
         Role::Compaction => MessageRole::Compaction,
+        Role::Reminder => MessageRole::Reminder,
     }
 }
 
@@ -528,6 +543,7 @@ fn storage_role(role: MessageRole) -> storage::history::Role {
         MessageRole::Artifacts => Role::Artifacts,
         MessageRole::TurnBoundary => Role::TurnBoundary,
         MessageRole::Compaction => Role::Compaction,
+        MessageRole::Reminder => Role::Reminder,
     }
 }
 
@@ -588,6 +604,8 @@ struct RawMessage {
     context_len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compaction: Option<storage::history::CompactionRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reminder: Option<storage::reminders::Reminder>,
 }
 impl RawMessage {
     /// What the row may weigh once it is a view: a presentation expands past the tokens it
@@ -623,6 +641,7 @@ impl From<storage::history::read::Descriptor> for RawMessage {
             presentation: value.presentation,
             context_len: value.context_len,
             compaction: value.compaction,
+            reminder: value.reminder,
         }
     }
 }
@@ -750,6 +769,7 @@ impl RunFold {
             presentation: message.presentation,
             context_len: message.context_len,
             compaction: message.compaction,
+            reminder: None,
         }
     }
     fn observe(
@@ -793,6 +813,22 @@ impl RunFold {
         message.map(|message| self.raw(message))
     }
     fn input(&mut self, input: storage::host_input::DeliveredHostInput) -> Option<RawMessage> {
+        if let Some(reminder) = input.reminder {
+            let index = self.reducer.next;
+            self.reducer.next += 1;
+            return Some(RawMessage {
+                run: self.run.clone(),
+                index,
+                role: MessageRole::Reminder,
+                parts: vec![],
+                input: None,
+                tool: None,
+                presentation: None,
+                context_len: None,
+                compaction: None,
+                reminder: Some(reminder),
+            });
+        }
         if input.first_in_run {
             self.reducer.initial_receipt = true;
         }
@@ -812,6 +848,7 @@ impl RunFold {
             presentation: None,
             context_len: None,
             compaction: None,
+            reminder: None,
         };
         self.reducer.next += 1;
         Some(raw)
@@ -930,7 +967,7 @@ fn with_texts<'a>(
     let wanted: Vec<String> = headers
         .values()
         .flatten()
-        .filter(|h| h.text_bytes <= INLINE_INPUT_BYTES)
+        .filter(|h| !h.is_reminder && h.text_bytes <= INLINE_INPUT_BYTES)
         .map(|h| h.prompt_id.clone())
         .collect();
     let mut texts: std::collections::HashMap<_, _> = if wanted.is_empty() {
@@ -940,24 +977,36 @@ fn with_texts<'a>(
             .into_iter()
             .collect()
     };
-    Ok(headers
+    headers
         .into_iter()
         .map(|(run, inputs)| {
-            let inputs = inputs.into_iter().map(|h| Input {
-                text: if h.text_bytes <= INLINE_INPUT_BYTES {
-                    texts.remove(&h.prompt_id).flatten()
+            let mut page = VecDeque::new();
+            for h in inputs {
+                let reminder = if h.is_reminder {
+                    let Some(row) = db.reminder_delivery(&h.prompt_id)? else {
+                        continue;
+                    };
+                    Some(row)
                 } else {
                     None
-                },
-                prompt_id: h.prompt_id,
-                run_id: h.run_id,
-                text_bytes: h.text_bytes,
-                accepted_at_ns: h.accepted_at_ns,
-                first_in_run: h.first_in_run,
-            });
-            (run, inputs.collect())
+                };
+                page.push_back(Input {
+                    text: if !h.is_reminder && h.text_bytes <= INLINE_INPUT_BYTES {
+                        texts.remove(&h.prompt_id).flatten()
+                    } else {
+                        None
+                    },
+                    prompt_id: h.prompt_id,
+                    run_id: h.run_id,
+                    text_bytes: h.text_bytes,
+                    accepted_at_ns: h.accepted_at_ns,
+                    first_in_run: h.first_in_run,
+                    reminder,
+                });
+            }
+            Ok((run, page))
         })
-        .collect())
+        .collect()
 }
 
 fn tentative(

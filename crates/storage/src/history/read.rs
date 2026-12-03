@@ -66,6 +66,8 @@ pub struct Descriptor {
     pub context_len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<super::CompactionRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<crate::reminders::Reminder>,
 }
 
 #[derive(Debug)]
@@ -93,6 +95,7 @@ struct Input {
     index: u64,
     bytes: u64,
     encoded_len: usize,
+    reminder: bool,
 }
 impl Input {
     fn order(&self) -> Order {
@@ -294,11 +297,12 @@ impl<'a> HistorySnapshot<'a> {
 
 const INPUTS: &str = "SELECT prompt_id,CASE WHEN octet_length(text)<=16384 THEN text END,
     octet_length(text),accepted_at_ns,
-    prompt_id=(SELECT prompt_id FROM host_input_receipts WHERE run_id=?1
+    coalesce(prompt_id=(SELECT prompt_id FROM host_input_receipts WHERE run_id=?1
         AND json_extract(provenance_json,'$.kind')='user'
-        ORDER BY acceptance_seq,accepted_at_ns,prompt_id LIMIT 1)
+        ORDER BY acceptance_seq,accepted_at_ns,prompt_id LIMIT 1),0),
+    json_extract(provenance_json,'$.kind')='reminder'
     FROM host_input_receipts WHERE run_id=?1 AND status='delivered'
-    AND json_extract(provenance_json,'$.kind')='user'
+    AND json_extract(provenance_json,'$.kind') IN ('user','reminder')
     AND run_id NOT IN (SELECT run_id FROM run_tombstones)
     AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)
     ORDER BY accepted_at_ns,prompt_id";
@@ -323,6 +327,16 @@ fn inputs(
             let bytes: u64 = row.get(2)?;
             let at: i64 = row.get(3)?;
             let first: bool = row.get(4)?;
+            let reminder = if row.get::<_, bool>(5)? {
+                let Some(reminder) = crate::repo::reminders::for_delivery_receipt(conn, &id)?
+                else {
+                    continue;
+                };
+                hash(digest, &reminder)?;
+                Some(reminder)
+            } else {
+                None
+            };
             meter::record(conn, |c| {
                 c.receipt_headers += 1;
                 c.fingerprint_bytes += text.as_ref().map_or(0, |s| s.len() as u64);
@@ -353,11 +367,18 @@ fn inputs(
             let descriptor = Descriptor {
                 run: run.into(),
                 index,
-                role: Role::User,
-                parts: text
-                    .as_ref()
-                    .map_or_else(Vec::new, |s| vec![(s.clone(), false)]),
-                input: text.is_none().then(|| InputBody {
+                role: if reminder.is_some() {
+                    Role::Reminder
+                } else {
+                    Role::User
+                },
+                parts: if reminder.is_some() {
+                    vec![]
+                } else {
+                    text.as_ref()
+                        .map_or_else(Vec::new, |s| vec![(s.clone(), false)])
+                },
+                input: (reminder.is_none() && text.is_none()).then(|| InputBody {
                     id: id.clone(),
                     bytes,
                 }),
@@ -365,6 +386,7 @@ fn inputs(
                 presentation: None,
                 context_len: None,
                 compaction: None,
+                reminder,
             };
             result.push(Input {
                 id,
@@ -373,6 +395,7 @@ fn inputs(
                 index,
                 bytes,
                 encoded_len: encoded_size(&descriptor)?,
+                reminder: descriptor.reminder.is_some(),
             });
         }
     }
@@ -580,6 +603,23 @@ impl PreparedHistory<'_> {
         match candidate.choice {
             Choice::Input(i) => {
                 let input = &run.inputs[i];
+                if input.reminder {
+                    let reminder =
+                        crate::repo::reminders::for_delivery_receipt(self.conn, &input.id)?
+                            .ok_or_else(invalid)?;
+                    return Ok(Descriptor {
+                        run: run.id.clone(),
+                        index: input.index,
+                        role: Role::Reminder,
+                        parts: vec![],
+                        input: None,
+                        tool: None,
+                        presentation: None,
+                        context_len: None,
+                        compaction: None,
+                        reminder: Some(reminder),
+                    });
+                }
                 let text: Option<String> = self.conn.query_row(
                     "SELECT CASE WHEN octet_length(text)<=16384 THEN text END FROM host_input_receipts WHERE prompt_id=?1",
                     [&input.id], |r| r.get(0))?;
@@ -598,6 +638,7 @@ impl PreparedHistory<'_> {
                     presentation: None,
                     context_len: None,
                     compaction: None,
+                    reminder: None,
                 })
             }
             Choice::Event(header) => {
@@ -671,6 +712,7 @@ impl PreparedHistory<'_> {
                     presentation: message.presentation,
                     context_len: message.context_len,
                     compaction: message.compaction,
+                    reminder: None,
                 })
             }
         }

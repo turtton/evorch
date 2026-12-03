@@ -9,20 +9,23 @@ use crate::{
         AttachmentRef, ContinueChat, ForkSeed, SendChat, SubmitGoal, ThreadTarget, WithdrawFollowUp,
     },
     handshake::{Capability, WireLimits},
-    ids::{AttachmentId, OperationId, ProjectId, RunId, SubmissionId, ThreadId},
+    ids::{AttachmentId, OperationId, ProjectId, ReminderId, RunId, SubmissionId, ThreadId},
     queries::{ReadCommittedHistory, ThreadQuery},
     validation::{ValidationError, check_line, check_text},
-    views::{CommittedMessage, InputReceipt, Page},
+    views::{CommittedMessage, InputReceipt, MessageRole, Page},
+    wire::{Revision, UnixMillis},
 };
 use serde::{Deserialize, Serialize};
 
 pub mod composing;
 pub mod input_draft;
+pub mod reminders;
 pub use composing::{
     ComposingPreview, MAX_ARGUMENTS_TAIL_BYTES, MAX_PREPARING_TOOLS, PreparingTool,
     ReasoningPreview,
 };
 pub use input_draft::{GetInputDraft, InputDraft, MAX_INPUT_DRAFT_BYTES};
+pub use reminders::*;
 
 /// Base64 bound keeps a complete upload below the default 1 MiB frame.
 pub const ATTACHMENT_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -48,6 +51,8 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "compact_chat",
     "deliver_follow_ups_next_turn",
     "withdraw_follow_up",
+    "schedule_reminder",
+    "cancel_reminder",
 ];
 /// Wire names of the namespace's queries.
 pub const QUERY_OPERATIONS: &[&str] = &[
@@ -56,6 +61,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_setup_availability",
     "get_input_draft",
     "read_committed_history",
+    "list_reminders",
 ];
 /// Wire names of the namespace's events.
 pub const EVENT_TYPES: &[&str] = &[
@@ -63,6 +69,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "message_committed",
     "composing_changed",
     "setup_review_ready",
+    "reminder_changed",
 ];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -117,6 +124,8 @@ pub enum ConversationCommand {
     DeliverFollowUpsNextTurn(ThreadTarget),
     /// Take back a queued follow-up that the agent has not adopted yet.
     WithdrawFollowUp(WithdrawFollowUp),
+    ScheduleReminder(ScheduleReminder),
+    CancelReminder(CancelReminder),
 }
 
 impl ConversationCommand {
@@ -133,9 +142,11 @@ impl ConversationCommand {
             | Self::FinishAttachment { .. }
             | Self::DiscardAttachment { .. } => Capability::Conversation,
             Self::SendChat(_) | Self::WithdrawFollowUp(_) => Capability::InputReceipts,
-            Self::ContinueChat(_) | Self::CompactChat(_) | Self::DeliverFollowUpsNextTurn(_) => {
-                Capability::Commands
-            }
+            Self::ContinueChat(_)
+            | Self::CompactChat(_)
+            | Self::DeliverFollowUpsNextTurn(_)
+            | Self::ScheduleReminder(_)
+            | Self::CancelReminder(_) => Capability::Commands,
         }
     }
 
@@ -191,10 +202,12 @@ impl ConversationCommand {
                 true,
             ),
             Self::FinishAttachment { .. } => Ok(()),
+            Self::ScheduleReminder(reminder) => reminder.validate(),
             Self::DiscardAttachment { .. }
             | Self::CompactChat(_)
             | Self::DeliverFollowUpsNextTurn(_)
-            | Self::WithdrawFollowUp(_) => Ok(()),
+            | Self::WithdrawFollowUp(_)
+            | Self::CancelReminder(_) => Ok(()),
         }
     }
 }
@@ -236,6 +249,18 @@ pub enum ConversationResult {
     },
     AttachmentFinished(AttachmentRef),
     AttachmentDiscarded,
+    ReminderScheduled {
+        id: ReminderId,
+        state: ReminderState,
+        revision: Revision,
+        now: UnixMillis,
+        due_at: UnixMillis,
+    },
+    ReminderCancelled {
+        id: ReminderId,
+        state: ReminderState,
+        revision: Revision,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +277,7 @@ pub enum ConversationQuery {
     /// The words of one input a person can edit or restore, read on demand.
     GetInputDraft(GetInputDraft),
     ReadCommittedHistory(ReadCommittedHistory),
+    ListReminders(ListReminders),
 }
 
 impl ConversationQuery {
@@ -260,6 +286,7 @@ impl ConversationQuery {
             Self::GetSetupReview(_) | Self::GetSetupAvailability {} => Capability::SetupAssistant,
             Self::GetInputReceipts(_) | Self::GetInputDraft(_) => Capability::InputReceipts,
             Self::ReadCommittedHistory(_) => Capability::CommittedBodies,
+            Self::ListReminders(_) => Capability::Queries,
         }
     }
 
@@ -269,6 +296,7 @@ impl ConversationQuery {
             Self::GetInputReceipts(q) => q.page.validate(),
             Self::GetInputDraft(_) => Ok(()),
             Self::ReadCommittedHistory(q) => q.page.validate(),
+            Self::ListReminders(q) => q.page.validate(),
         }
     }
 }
@@ -286,6 +314,7 @@ pub enum ConversationReply {
     InputReceipts(Page<InputReceipt>),
     InputDraft(InputDraft),
     CommittedHistory(Page<CommittedMessage>),
+    Reminders(ReminderPage),
 }
 
 impl ConversationReply {
@@ -296,6 +325,7 @@ impl ConversationReply {
             Self::InputReceipts(page) => page.validate_with(InputReceipt::validate),
             Self::InputDraft(draft) => draft.validate(),
             Self::CommittedHistory(page) => page.validate_with(CommittedMessage::validate),
+            Self::Reminders(page) => page.reminders.validate_with(ReminderView::validate),
         }
     }
 }
@@ -316,6 +346,11 @@ pub enum ConversationEvent {
     },
     MessageCommitted {
         message: CommittedMessage,
+    },
+    ReminderChanged {
+        thread: ThreadId,
+        id: ReminderId,
+        revision: Revision,
     },
     /// Replace everything the run shows while its model call is generated: the
     /// reply's text, its reasoning and the tool calls being prepared. It is a
@@ -347,7 +382,14 @@ impl ConversationEvent {
         match self {
             Self::SetupReviewReady { review } => review.validate(),
             Self::InputReceiptChanged { receipt } => receipt.validate(),
+            Self::MessageCommitted { message } if message.role == MessageRole::Reminder => {
+                Err(ValidationError::Inconsistent {
+                    field: "message",
+                    reason: "scheduled reminder rows are read from history",
+                })
+            }
             Self::MessageCommitted { message } => message.validate(),
+            Self::ReminderChanged { .. } => Ok(()),
             Self::ComposingChanged { preview, .. } => {
                 preview.as_ref().map_or(Ok(()), ComposingPreview::validate)
             }

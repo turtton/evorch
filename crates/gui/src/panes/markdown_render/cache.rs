@@ -19,6 +19,8 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 struct Entry {
     hash: u64,
     base: Option<PathBuf>,
+    /// Prepared for an assistant message, whose ids are linked.
+    links: bool,
     source: Box<str>,
     prepared: Arc<Prepared>,
     bytes: usize,
@@ -50,18 +52,22 @@ impl PreparedCache {
         }
     }
 
-    /// The entry for `(source, base)`, running `prepare` only on a miss.
+    /// The entry for `(source, base, links)`, running `prepare` only on a miss.
     pub(super) fn get_or_prepare(
         &mut self,
         source: &str,
         base: Option<&Path>,
+        links: bool,
         prepare: impl FnOnce() -> Prepared,
     ) -> Arc<Prepared> {
-        let hash = key_hash(source, base);
+        let hash = key_hash(source, base, links);
         self.clock += 1;
         let clock = self.clock;
         if let Some(index) = self.entries.iter().position(|entry| {
-            entry.hash == hash && *entry.source == *source && entry.base.as_deref() == base
+            entry.hash == hash
+                && *entry.source == *source
+                && entry.base.as_deref() == base
+                && entry.links == links
         }) {
             let entry = &mut self.entries[index];
             if entry.prepared.is_current(base) {
@@ -81,6 +87,7 @@ impl PreparedCache {
             self.entries.push(Entry {
                 hash,
                 base: base.map(Path::to_path_buf),
+                links,
                 source: source.into(),
                 prepared: Arc::clone(&prepared),
                 bytes,
@@ -118,8 +125,9 @@ impl PreparedCache {
     }
 }
 
-fn key_hash(source: &str, base: Option<&Path>) -> u64 {
+fn key_hash(source: &str, base: Option<&Path>, links: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
+    links.hash(&mut hasher);
     base.hash(&mut hasher);
     source.hash(&mut hasher);
     hasher.finish()

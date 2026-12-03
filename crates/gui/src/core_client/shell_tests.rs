@@ -3680,6 +3680,8 @@ mod band_eval;
 mod band_modes;
 mod branching;
 mod composer;
+mod conversation_links;
+mod delivery_stalled;
 mod english_panes;
 mod eval_approvals;
 mod execution_tabs;
