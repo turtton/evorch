@@ -99,6 +99,20 @@ async fn grep_sorts_paths_without_reordering_line_numbers() {
     assert_eq!(content(&root, "hit", &root).await, expected.join("\n"));
 }
 
+#[tokio::test]
+async fn grep_escapes_newlines_in_file_names() {
+    let (_dir, root) = tempdir();
+    write(&root, "line\nbreak\rname", "needle\n");
+
+    let output = content(&root, "needle", &root).await;
+
+    assert_eq!(
+        output,
+        format!("{}/line\\nbreak\\rname:1:needle", root.display())
+    );
+    assert_eq!(output.lines().count(), 1);
+}
+
 // Given: an ignored decoy directory / When: searching / Then: only visible hits remain.
 #[tokio::test]
 async fn grep_respects_gitignore() {
