@@ -212,7 +212,6 @@ async fn an_excluded_active_shell_child_restarts_only_after_parent_send() {
                 settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                 policy: runtime::quiesce::ResumePolicy::CoreOwned,
                 goal_id: None,
-                team: None,
                 lane: None,
                 descriptor: None,
             },
