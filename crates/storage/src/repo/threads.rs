@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::lenient::{Lenient, Skipped};
 use crate::threads::{
     MAX_RUN_LINKS, MAX_THREAD_PAGE, RunTerminalSummary, ThreadCursor, ThreadLineageKind,
     ThreadPage, ThreadRow, ThreadRunRow, ThreadSource, ThreadUpsert, ThreadWriter,
@@ -361,6 +362,62 @@ pub(crate) fn in_project(
     })
 }
 
+/// [`in_project`] over every thread, archived included, that leaves out the rows that do not
+/// decode. The statement has no `LIMIT`: rows are read in order and the read stops after
+/// `limit` that decoded, so a run of damaged rows never shortens a page. Stepping stops at
+/// the first row beyond the page without decoding it, so a row is counted by the page that
+/// would have listed it and never twice. The next page starts after the last thread that
+/// decoded, a value read from a healthy row.
+pub(crate) fn in_project_lenient(
+    conn: &Connection,
+    project_root: &str,
+    cursor: Option<&ThreadCursor>,
+    limit: usize,
+) -> Result<Lenient<ThreadPage>, StorageError> {
+    let limit = limit.clamp(1, MAX_THREAD_PAGE);
+    let mut skipped = Skipped::default();
+    let mut threads = Vec::new();
+    let mut next_cursor = None;
+    let mut statement;
+    let mut rows = match cursor {
+        None => {
+            statement = conn.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM threads WHERE project_root = ?1 AND {THREAD_LIVE} \
+                 ORDER BY updated_at_ns DESC, thread_id DESC"
+            ))?;
+            statement.query(params![project_root])?
+        }
+        Some(cursor) => {
+            statement = conn.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM threads WHERE project_root = ?1 AND {THREAD_LIVE} \
+                 AND (updated_at_ns < ?2 OR (updated_at_ns = ?2 AND thread_id < ?3)) \
+                 ORDER BY updated_at_ns DESC, thread_id DESC"
+            ))?;
+            statement.query(params![
+                project_root,
+                cursor.updated_at_ns,
+                cursor.thread_id
+            ])?
+        }
+    };
+    while let Some(row) = rows.next()? {
+        if threads.len() == limit {
+            next_cursor = threads.last().map(|last: &ThreadRow| ThreadCursor {
+                updated_at_ns: last.updated_at_ns,
+                thread_id: last.thread_id.clone(),
+            });
+            break;
+        }
+        if let Some(thread) = skipped.row(thread_from_row(row).map_err(StorageError::from))? {
+            threads.push(thread);
+        }
+    }
+    Ok(skipped.finish(ThreadPage {
+        threads,
+        next_cursor,
+    }))
+}
+
 pub(crate) fn children(conn: &Connection, thread_id: &str) -> Result<Vec<ThreadRow>, StorageError> {
     let mut statement = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM threads WHERE thread_id <> ?1 AND {THREAD_LIVE} \
@@ -431,19 +488,58 @@ pub(crate) fn runs_of_thread(
     if thread_tombstoned(conn, thread_id)? {
         return Ok(Vec::new());
     }
-    // Seeds mirror `walk`: bindings, parentless runs named for the thread and
-    // the recorded root. Descendants follow both kinds of parent link.
-    //
-    // A saved context links to its children through `run_contexts`. An unsaved run is
-    // known only from the usage ledger, which holds one row per request, so a delegated
-    // run appears many times. The ledger is therefore not joined row by row: the distinct
-    // children of a run are listed by seeking the next larger `run_id` under its
-    // `parent_run_id` in `idx_usage_requests_parent_run`, so the work follows the number
-    // of runs, not of requests. The children of a run are queued together, in the place
-    // the row join queued them, so a run reached at the same depth from different roots
-    // keeps the root it always had.
-    let mut statement = conn.prepare_cached(
-        "WITH RECURSIVE seed(run_id, root_run_id, depth) AS (\
+    let mut statement = conn.prepare_cached(RUNS_OF_THREAD_SQL)?;
+    let rows = statement.query_map(params![thread_id, MAX_RUN_LINKS], |row| {
+        run_row(row, thread_id)
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// [`runs_of_thread`] that leaves out, and counts, a run whose row does not decode.
+pub(crate) fn runs_of_thread_lenient(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Lenient<Vec<ThreadRunRow>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut runs = Vec::new();
+    if thread_tombstoned(conn, thread_id)? {
+        return Ok(skipped.finish(runs));
+    }
+    let mut statement = conn.prepare_cached(RUNS_OF_THREAD_SQL)?;
+    let mut rows = statement.query(params![thread_id, MAX_RUN_LINKS])?;
+    while let Some(row) = rows.next()? {
+        if let Some(run) = skipped.row(run_row(row, thread_id).map_err(StorageError::from))? {
+            runs.push(run);
+        }
+    }
+    Ok(skipped.finish(runs))
+}
+
+fn run_row(row: &Row<'_>, thread_id: &str) -> rusqlite::Result<ThreadRunRow> {
+    Ok(ThreadRunRow {
+        run_id: row.get(0)?,
+        thread_id: thread_id.to_owned(),
+        root_run_id: row.get(1)?,
+        depth: depth_from(row, 2)?,
+    })
+}
+
+// Seeds mirror `walk`: bindings, parentless runs named for the thread and
+// the recorded root. Descendants follow both kinds of parent link.
+//
+// A saved context links to its children through `run_contexts`. An unsaved run is
+// known only from the usage ledger, which holds one row per request, so a delegated
+// run appears many times. The ledger is therefore not joined row by row: the distinct
+// children of a run are listed by seeking the next larger `run_id` under its
+// `parent_run_id` in `idx_usage_requests_parent_run`, so the work follows the number
+// of runs, not of requests. The children of a run are queued together, in the place
+// the row join queued them, so a run reached at the same depth from different roots
+// keeps the root it always had.
+//
+// The children are handed to `json_each` as the row ids of one request of each, not as
+// their ids: `json_group_array` fails the whole statement on a `run_id` stored as a BLOB,
+// and the id is read back from the row, so a damaged id fails only its own row's decoding.
+const RUNS_OF_THREAD_SQL: &str = "WITH RECURSIVE seed(run_id, root_run_id, depth) AS (\
              SELECT run_id, root_run_id, depth FROM thread_runs WHERE thread_id = ?1 \
              UNION SELECT run_id, run_id, 0 FROM run_contexts \
              WHERE parent_run_id IS NULL AND substr(name, 1, 5) = 'chat:' \
@@ -456,7 +552,8 @@ pub(crate) fn runs_of_thread(
              UNION SELECT c.run_id, tree.root_run_id, tree.depth + 1 \
              FROM run_contexts c JOIN tree ON c.parent_run_id = tree.run_id \
              WHERE tree.depth < ?2 \
-             UNION SELECT child.value, tree.root_run_id, tree.depth + 1 \
+             UNION SELECT (SELECT u.run_id FROM usage_requests u WHERE u.rowid = child.value), \
+                 tree.root_run_id, tree.depth + 1 \
              FROM tree, json_each((\
                  WITH RECURSIVE ledger_children(run_id) AS (\
                      SELECT MIN(u.run_id) FROM usage_requests u \
@@ -465,24 +562,16 @@ pub(crate) fn runs_of_thread(
                          WHERE u.parent_run_id = tree.run_id AND u.run_id > ledger_children.run_id) \
                      FROM ledger_children WHERE ledger_children.run_id IS NOT NULL\
                  ) \
-                 SELECT json_group_array(run_id) FROM ledger_children WHERE run_id IS NOT NULL\
+                 SELECT json_group_array((SELECT u.rowid FROM usage_requests u \
+                     WHERE u.parent_run_id = tree.run_id AND u.run_id = ledger_children.run_id \
+                     LIMIT 1)) \
+                 FROM ledger_children WHERE run_id IS NOT NULL\
              )) child \
              WHERE tree.depth < ?2\
          ) \
          SELECT run_id, root_run_id, MIN(depth) AS depth FROM tree \
          WHERE run_id NOT IN (SELECT run_id FROM run_tombstones) \
-         GROUP BY run_id ORDER BY depth, run_id",
-    )?;
-    let rows = statement.query_map(params![thread_id, MAX_RUN_LINKS], |row| {
-        Ok(ThreadRunRow {
-            run_id: row.get(0)?,
-            thread_id: thread_id.to_owned(),
-            root_run_id: row.get(1)?,
-            depth: depth_from(row, 2)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
+         GROUP BY run_id ORDER BY depth, run_id";
 
 pub(crate) fn run_contexts_for(
     conn: &Connection,

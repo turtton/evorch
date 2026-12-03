@@ -917,7 +917,7 @@ fn measure_collect_synthetic() {
     let reader = runtime.open_storage_reader().unwrap().unwrap();
     for sample in 0..6 {
         let start = std::time::Instant::now();
-        let models = queries::collect(
+        let (models, _skips) = queries::collect(
             &runtime,
             Some(&reader),
             &projects,
@@ -3930,3 +3930,6 @@ mod cache_notice {
         assert!(drain(&mut other).is_empty(), "another thread sees nothing");
     }
 }
+
+#[path = "projection/corrupt_rows_tests.rs"]
+mod corrupt_rows;
