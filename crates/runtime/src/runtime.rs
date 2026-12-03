@@ -1787,13 +1787,15 @@ impl AgentRuntime {
             self.fail_admission(run_id, parent, &config, error.clone());
             return Err(error);
         }
-        let intake_thread = config
-            .purpose
-            .discord_intake()
-            .and_then(|_| match &continuation {
+        // No closure here: the dylint baseline keys sites in this function by closure number.
+        let intake_thread = if config.purpose.discord_intake().is_some() {
+            match &continuation {
                 RunContinuation::FreshThread(thread) => Some(thread.clone()),
                 _ => self.goal_thread(run_id),
-            });
+            }
+        } else {
+            None
+        };
         if let Err(error) =
             self.validate_discord_intake(parent, role, &config, intake_thread.as_deref())
         {
@@ -2115,10 +2117,14 @@ impl AgentRuntime {
         {
             return None;
         }
-        let intake_thread = config
-            .purpose
-            .discord_intake()
-            .and_then(|_| start_thread.clone().or_else(|| self.goal_thread(run_id)));
+        let intake_thread = if config.purpose.discord_intake().is_some() {
+            match &start_thread {
+                Some(thread) => Some(thread.clone()),
+                None => self.goal_thread(run_id),
+            }
+        } else {
+            None
+        };
         if self
             .validate_discord_intake(parent, role, &config, intake_thread.as_deref())
             .is_err()
