@@ -118,6 +118,61 @@ async fn clean_stop_retires_parked_chat_without_terminal_intent() {
 }
 
 #[tokio::test]
+async fn clean_stop_does_not_seal_when_non_audit_oversize_precedes_audit_oversize() {
+    use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, event::diagnostic_codes};
+    use storage::recovery::restart::RestartPhase;
+
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    let meta = metadata(&host);
+    let bus = host.runtime.event_bus();
+    let diagnostic = |source: &str, code: &str, size| {
+        Event::new(DiagnosticEvent {
+            source: source.into(),
+            severity: DiagnosticSeverity::Warning,
+            code: code.into(),
+            detail: "x".repeat(size),
+            run_id: None,
+            thread_id: None,
+            call_id: None,
+        })
+    };
+    bus.emit(diagnostic("test", "oversize-observation", 300 * 1024));
+    let audit = diagnostic(
+        "sandbox",
+        diagnostic_codes::ESCALATION_REVIEW_MANIFEST,
+        320 * 1024,
+    );
+    let expected = storage::StorageError::LimitExceeded {
+        limit: storage::LimitKind::EventSize,
+        actual: serde_json::to_vec(&audit.kind).unwrap().len() as u64,
+        max: host.storage_config().hard_limits.max_event_bytes,
+    };
+    bus.emit(audit);
+
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta.clone())
+        .unwrap();
+    let result = operation.finished().await;
+    let CleanStopProgress::Unsealed { id, reason } = result else {
+        panic!("expected unsealed clean stop: {result:?}");
+    };
+    assert_eq!(id.as_deref(), Some(meta.restart_id.as_str()));
+    assert_eq!(reason, expected.to_string());
+    let db = storage::Database::open_read_only(&host.storage_config().db_path).unwrap();
+    let row = db
+        .restart_headers()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.restart_id == meta.restart_id)
+        .unwrap();
+    assert_ne!(row.phase, RestartPhase::Sealed);
+    let authority = row.authority.unwrap();
+    assert_eq!(authority.seal_revision, None);
+    assert_eq!(authority.seal_digest, None);
+}
+
+#[tokio::test]
 async fn clean_stop_fences_the_deferred_retention_gate_before_capture() {
     let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
     let core = RestartCoordinator::new(&host);

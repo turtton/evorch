@@ -6,15 +6,17 @@ use event_bus::{
     DiagnosticSeverity, Event, EventBus, EventKind, FaultEvent, LifecycleEvent, MessageEvent,
     RecvError, ToolEvent, UsageAggregator,
 };
-use storage::{StorageError, StorageHandle};
+use storage::{LimitKind, StorageError, StorageHandle};
 
 mod coalescing;
+mod drain;
 mod halt;
 mod lifecycle;
 mod monitor;
 mod run_order;
 mod usage_ledger;
 use coalescing::{COALESCE_INTERVAL, EventQueue, QueuedEvent, WRITE_QUEUE_CAPACITY};
+pub use drain::{DrainReport, OversizeSample};
 pub use lifecycle::OwnedStorageBridge;
 pub use monitor::{StorageBridgeMonitor, StorageBridgeSnapshot};
 
@@ -118,6 +120,11 @@ pub struct StorageBridge {
     automatic_flush_enabled: bool,
 }
 
+enum AppendFailure {
+    NonAuditOversize(OversizeSample),
+    Fatal(StorageError),
+}
+
 impl StorageBridge {
     /// `session_id` is the stream the events are persisted under. GUI processes
     /// sharing one database use a distinct id each so a follower can recognise
@@ -176,6 +183,14 @@ impl StorageBridge {
     }
 
     pub fn handle_event(&mut self, event: &Event) -> Result<(), StorageError> {
+        self.handle_event_checked(event)
+            .map_err(|failure| match failure {
+                AppendFailure::NonAuditOversize(sample) => sample.storage_error(),
+                AppendFailure::Fatal(error) => error,
+            })
+    }
+
+    fn handle_event_checked(&mut self, event: &Event) -> Result<(), AppendFailure> {
         if self.policy.skip(event, &self.monitor) {
             return Ok(());
         }
@@ -189,7 +204,7 @@ impl StorageBridge {
         self.persist_event(event)
     }
 
-    fn persist_event(&mut self, event: &Event) -> Result<(), StorageError> {
+    fn persist_event(&mut self, event: &Event) -> Result<(), AppendFailure> {
         if let EventKind::Usage(usage) = &event.kind {
             self.usage.record(usage, &event.meta);
             self.usage_dirty = true;
@@ -221,7 +236,28 @@ impl StorageBridge {
                 self.halt.failed(error);
             }
         }
-        result
+        result.map_err(|error| match error {
+            StorageError::LimitExceeded {
+                limit: LimitKind::EventSize,
+                actual,
+                max,
+            } => {
+                let sample = OversizeSample::new(event, actual, max);
+                self.monitor.warn(&format!(
+                    "stream event rejected by EventSize: kind={} subkind={} run_id={:?} actual={} max={}",
+                    sample.kind, sample.subkind, sample.run_id, sample.actual, sample.max
+                ));
+                if matches!(&event.kind, EventKind::Diagnostic(d) if d.is_escalation_audit()) {
+                    AppendFailure::Fatal(error)
+                } else {
+                    AppendFailure::NonAuditOversize(sample)
+                }
+            }
+            _ => {
+                self.monitor.warn(&format!("failed to persist event: {error}"));
+                AppendFailure::Fatal(error)
+            }
+        })
     }
 
     pub fn flush_usage(&mut self) {
@@ -241,7 +277,7 @@ impl StorageBridge {
     }
 }
 
-type FlushReply = std::sync::mpsc::Sender<Result<(), String>>;
+type FlushReply = std::sync::mpsc::Sender<DrainReport>;
 
 enum WriteRequest {
     Event(QueuedEvent),
@@ -309,7 +345,7 @@ async fn run_subscribed(
     flush_every: Duration,
     shutdown: impl Future<Output = ()>,
     mut flush_requests: tokio::sync::mpsc::UnboundedReceiver<FlushReply>,
-) -> Result<(), String> {
+) -> DrainReport {
     #[cfg(test)]
     let automatic_flush_enabled = bridge.automatic_flush_enabled;
     #[cfg(not(test))]
@@ -331,13 +367,13 @@ async fn run_subscribed(
     // remain held until persistence completes, including during cancellation.
     let writer = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            let mut failure = None;
+            let mut report = DrainReport::default();
             while let Some(request) = pending.blocking_recv() {
-                let result = match request {
+                match request {
                     WriteRequest::Event(queued) => {
                         tracing::trace!(target: "restart_drain", phase = "persist_begin", monotonic_ns = queued.event.meta.monotonic.as_nanos() as u64);
                         let monotonic_ns = queued.event.meta.monotonic.as_nanos() as u64;
-                        let result = bridge.handle_event(&queued.event);
+                        let result = bridge.handle_event_checked(&queued.event);
                         if let Some(observer) = &persistence {
                             observer.notify(
                                 &queued.event,
@@ -350,25 +386,33 @@ async fn run_subscribed(
                         }
                         drop(queued);
                         tracing::trace!(target: "restart_drain", phase = "persist_end", monotonic_ns, pending = bridge.monitor.snapshot().pending_events);
-                        result
+                        match result {
+                            Ok(()) => {}
+                            Err(AppendFailure::NonAuditOversize(sample)) => {
+                                report.record_oversize(sample);
+                            }
+                            Err(AppendFailure::Fatal(error)) => {
+                                report.record_fatal(error.to_string());
+                            }
+                        }
                     }
-                    WriteRequest::FlushUsage => bridge.flush_usage_checked(),
+                    WriteRequest::FlushUsage => {
+                        if let Err(error) = bridge.flush_usage_checked() {
+                            report.record_fatal(error.to_string());
+                            bridge
+                                .monitor
+                                .warn(&format!("failed to flush usage metrics: {error}"));
+                        }
+                    }
                     WriteRequest::Barrier(reply) => {
                         if let Err(error) = bridge.flush_usage_checked() {
-                            failure.get_or_insert_with(|| error.to_string());
+                            report.record_fatal(error.to_string());
                         }
                         // This FIFO barrier runs only after preceding appends
                         // return from SQLite.
-                        tracing::debug!(target: "restart_drain", phase = "flush_reply", ok = failure.is_none());
-                        let _ = reply.send(failure.take().map_or(Ok(()), Err));
-                        continue;
+                        tracing::debug!(target: "restart_drain", phase = "flush_reply", ok = report.is_clean());
+                        let _ = reply.send(std::mem::take(&mut report));
                     }
-                };
-                if let Err(error) = result {
-                    failure.get_or_insert_with(|| error.to_string());
-                    bridge
-                        .monitor
-                        .warn(&format!("failed to persist event or usage: {error}"));
                 }
             }
             // What failed after the last barrier (a barrier reports and clears
@@ -378,10 +422,10 @@ async fn run_subscribed(
                 bridge
                     .monitor
                     .warn(&format!("failed to flush usage metrics: {error}"));
-                failure.get_or_insert_with(|| error.to_string());
+                report.record_fatal(error.to_string());
             }
-            tracing::debug!(target: "restart_drain", phase = "final_flush_end", ok = failure.is_none());
-            failure
+            tracing::debug!(target: "restart_drain", phase = "final_flush_end", ok = report.is_clean());
+            report
         })
     });
     let mut ticker =
@@ -467,19 +511,20 @@ async fn run_subscribed(
     }
     tracing::debug!(target: "restart_drain", phase = "queue_drain_end");
     drop(queue);
-    let written = match writer.await {
-        Ok(failure) => failure,
+    let mut report = match writer.await {
+        Ok(report) => report,
         Err(error) => {
             monitor.warn(&format!("storage bridge worker failed: {error}"));
-            Some(format!("the storage bridge writer failed to join: {error}"))
+            let mut report = DrainReport::default();
+            report.record_fatal(format!("the storage bridge writer failed to join: {error}"));
+            report
         }
     };
-    tracing::debug!(target: "restart_drain", phase = "bridge_worker_joined", ok = written.is_none() && stop_failure.is_none());
-    match (written, stop_failure) {
-        (Some(failure), _) => Err(failure),
-        (None, Some(failure)) => Err(failure.to_owned()),
-        (None, None) => Ok(()),
+    if let Some(failure) = stop_failure {
+        report.record_fatal(failure.to_owned());
     }
+    tracing::debug!(target: "restart_drain", phase = "bridge_worker_joined", ok = report.is_clean());
+    report
 }
 
 /// Subscribe synchronously so events emitted immediately after starting a test

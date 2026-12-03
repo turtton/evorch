@@ -217,16 +217,42 @@ impl CleanStopExit {
             .and_then(|r| r.map_err(|e| e.to_string()));
         let mut bridge = self.0.bridge.take().ok_or("clean storage bridge missing")?;
         let subscriber = tokio::task::spawn_blocking(move || {
-            let flushed = bridge.flush().map_err(|e| e.to_string());
-            let joined = bridge.try_shutdown().map_err(|e| e.to_string());
+            let eligible = |report: std::io::Result<recorder::storage_bridge::DrainReport>| {
+                let report = report.map_err(|e| e.to_string())?;
+                match report.fatal_error() {
+                    Some(error) => Err(error.to_owned()),
+                    None => Ok(report),
+                }
+            };
+            let flushed = eligible(bridge.flush_report());
+            let joined = eligible(bridge.shutdown_report());
             // Keep the owning writer alive until the commit/abandon decision.
-            (bridge, flushed.and(joined))
+            (
+                bridge,
+                flushed.and_then(|flushed| joined.map(|tail| (flushed, tail))),
+            )
         })
         .await
         .map_err(|e| e.to_string())?;
         let (bridge, result) = subscriber;
         self.0.bridge = Some(bridge);
-        workers.and(history).and(cleanup).and(result)
+        let (flushed, tail) = workers.and(history).and(cleanup).and(result)?;
+        if let Some(sample) = flushed.first_oversize().or_else(|| tail.first_oversize()) {
+            let rejected = flushed
+                .rejected_oversize()
+                .saturating_add(tail.rejected_oversize());
+            tracing::warn!(
+                target: "clean_stop",
+                rejected,
+                kind = sample.kind,
+                subkind = sample.subkind,
+                run_id = sample.run_id.as_deref(),
+                actual = sample.actual,
+                max = sample.max,
+                "clean stop proceeding after oversized stream events were rejected"
+            );
+        }
+        Ok(())
     }
 }
 impl PlannedExit {
