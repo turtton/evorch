@@ -786,28 +786,34 @@ fn header(
             let (total_text, total_hint) = total_cost(usage);
             let cost = muted(format!("Total cost {total_text}"));
             if let Some(model) = io.root_model {
-                ui.horizontal(|ui| {
-                    let cost = egui::WidgetText::from(cost).into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::TextStyle::Body,
-                    );
-                    let model_width =
-                        ui.available_width() - cost.size().x - ui.spacing().item_spacing.x;
-                    if model_width > 0.0 {
-                        ui.scope(|ui| {
-                            ui.set_max_width(model_width);
-                            ui.add(
-                                egui::Label::new(muted(model))
-                                    .truncate()
-                                    .show_tooltip_when_elided(false),
-                            )
-                            .on_hover_text(model);
-                        });
-                    }
-                    ui.label(cost).on_hover_text(total_hint);
-                });
+                let cost = egui::WidgetText::from(cost).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                );
+                // Keep the cost label's row height when the read arrives so the transcript
+                // doesn't move. A default horizontal row reserves button height instead.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), cost.size().y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let model_width =
+                            ui.available_width() - cost.size().x - ui.spacing().item_spacing.x;
+                        if model_width > 0.0 {
+                            ui.scope(|ui| {
+                                ui.set_max_width(model_width);
+                                ui.add(
+                                    egui::Label::new(muted(model))
+                                        .truncate()
+                                        .show_tooltip_when_elided(false),
+                                )
+                                .on_hover_text(model);
+                            });
+                        }
+                        ui.label(cost).on_hover_text(total_hint);
+                    },
+                );
             } else {
                 ui.label(cost).on_hover_text(total_hint);
             }

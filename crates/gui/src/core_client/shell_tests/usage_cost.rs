@@ -341,8 +341,21 @@ fn a_long_root_model_leaves_room_for_cost_and_can_be_read_on_hover() {
         panic!("expected one root read");
     };
     let long = format!("work/{}", "wide-model-name-".repeat(12));
+    let cost_y = screen
+        .harness
+        .get_by_label("Total cost $—")
+        .rect()
+        .y_range();
     model_reply(&mut screen, *tag, target, Some(&long));
     let rect = assert_model_left_of_cost(&screen, &long, "Total cost $—");
+    assert_eq!(
+        screen
+            .harness
+            .get_by_label("Total cost $—")
+            .rect()
+            .y_range(),
+        cost_y
+    );
     screen.capture("long-model");
     screen.harness.hover_at(rect.center());
     screen.harness.run_steps(4);
