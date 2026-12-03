@@ -10,6 +10,7 @@ mod page;
 mod proxy;
 mod snapshot;
 mod tabs;
+mod upload;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ pub use page::{
     WaitLimits, WaitOutcome, Waited,
 };
 pub use snapshot::{MAX_SNAPSHOT_LINES, Redaction, Snapshot, render};
+pub use upload::UploadOwner;
 
 /// How long one CDP command may take before the agent browser treats it as
 /// stuck. A wait on a silent page gives up after the same time.

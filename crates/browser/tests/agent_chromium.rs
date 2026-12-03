@@ -544,20 +544,23 @@ async fn uploaded_files_reach_the_page_through_its_file_input() {
 const input = document.querySelector("input");
 // Page-owned properties must not supply destination metadata to the reviewer.
 Object.defineProperty(input, "ownerDocument", { value: { location: { href: "https://impostor.test/" } } });
-window.received = new Promise(resolve => input.addEventListener("change", async () => {
-  resolve(await Promise.all([...input.files].map(async file => file.name + "=" + await file.text())));
+window.selected = new Promise(resolve => input.addEventListener("change", () => {
+  resolve([...input.files]);
 }));
+window.readSelected = async () =>
+  Promise.all((await window.selected).map(async file => file.name + "=" + await file.text()));
 </script>
 </body></html>"#
             .to_owned(),
     )
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let files = ["a.txt", "b.txt"].map(|name| {
-        let path = dir.path().join(name);
-        std::fs::write(&path, format!("contents of {name}")).unwrap();
-        path.to_string_lossy().into_owned()
-    });
+    let mut batch = sandbox::upload::UploadBatch::new_in(dir.path(), &[]).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        batch
+            .write(name.as_ref(), format!("contents of {name}").as_bytes())
+            .unwrap();
+    }
     let browser = controls_browser();
     let page = browser.page("run-1").await.expect("launch Chromium");
     page.navigate(&url).await.unwrap();
@@ -569,14 +572,18 @@ window.received = new Promise(resolve => input.addEventListener("change", async 
     let not_an_input = page
         .upload_target(&reference(&outline, "- button \"Other\""))
         .await;
-    page.upload_files_to(&input, &files, Some(&target))
-        .await
-        .unwrap();
+    page.upload_staged_files_to(&input, batch, Some(&target), |batch| {
+        batch
+            .check_regions(&[])
+            .map_err(|error| AgentError::Refused(error.to_string()))
+    })
+    .await
+    .unwrap();
     let received = page
         .target()
         .call(
             "Runtime.evaluate",
-            json!({"expression": "window.received", "awaitPromise": true, "returnByValue": true}),
+            json!({"expression": "window.readSelected()", "awaitPromise": true, "returnByValue": true}),
         )
         .await
         .unwrap();

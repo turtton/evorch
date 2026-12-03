@@ -231,11 +231,15 @@ impl AgentBrowser {
             while events.next().await.is_some() {}
         }));
         let shared = Arc::clone(&self.shared);
-        let (connection, gate) =
-            Connection::open(browser.websocket_address(), move |connection, event| {
+        let uploads = child.upload_inbox();
+        let (connection, gate) = Connection::open(
+            browser.websocket_address(),
+            Some(uploads),
+            move |connection, event| {
                 shared.on_browser_event(connection, event);
-            })
-            .await?;
+            },
+        )
+        .await?;
         *lock(&self.shared.connection) = Some(Arc::clone(&connection));
         let running = Running {
             _browser: browser,
@@ -394,7 +398,10 @@ impl Shared {
         let page = Arc::new(TabPage {
             target: target.to_owned(),
             session: session.to_owned(),
-            agent: Arc::new(PageAgent::new(cdp)),
+            agent: Arc::new(PageAgent::with_upload_inbox(
+                cdp,
+                connection.uploads.clone(),
+            )),
             connection: Arc::clone(connection),
             ready,
             creation,

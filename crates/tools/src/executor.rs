@@ -129,12 +129,7 @@ pub struct ToolExecutionContext {
     pub file_scope: crate::file_scope::FileScope,
 }
 
-/// Binds a reviewed upload to one open browser page and one document and file input.
-#[derive(Debug, Clone)]
-pub struct BrowserUploadApproval {
-    pub(crate) page: std::sync::Weak<browser::agent::PageAgent>,
-    pub(crate) target: browser::agent::UploadTarget,
-}
+pub use crate::tools::browser::BrowserUploadApproval;
 
 impl PartialEq for ToolExecutionContext {
     fn eq(&self, other: &Self) -> bool {
@@ -184,7 +179,9 @@ pub struct ToolExecutor {
     spawn_ledger: Option<sandbox::SpawnLedger>,
     shell_cpu: Option<sandbox::ShellCpuPlacement>,
     workspace_boundary: RwLock<Option<std::path::PathBuf>>,
-    file_boundary: RwLock<Option<sandbox::SandboxBoundary>>,
+    file_boundary: crate::file_scope::LiveFileBoundary,
+    #[cfg(test)]
+    pub(crate) upload_base: Option<std::path::PathBuf>,
     file_escalation: RwLock<Option<Arc<dyn crate::tools::shell_escalation::ShellEscalationGate>>>,
     agent_browser: Option<(
         Arc<browser::agent::AgentBrowser>,
@@ -230,7 +227,9 @@ impl ToolExecutor {
             spawn_ledger: None,
             shell_cpu: None,
             workspace_boundary: RwLock::new(None),
-            file_boundary: RwLock::new(None),
+            file_boundary: Default::default(),
+            #[cfg(test)]
+            upload_base: None,
             file_escalation: RwLock::new(None),
             agent_browser: None,
             browser_execution: None,
@@ -333,12 +332,14 @@ impl ToolExecutor {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
             ),
-            file_boundary: RwLock::new(
+            file_boundary: Arc::new(RwLock::new(
                 self.file_boundary
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
-            ),
+            )),
+            #[cfg(test)]
+            upload_base: self.upload_base.clone(),
             file_escalation: RwLock::new(
                 self.file_escalation
                     .read()
@@ -916,9 +917,11 @@ impl ToolExecutor {
     pub async fn browser_upload_review(
         &self,
         run_id: &str,
+        call_id: &str,
         args: &serde_json::Value,
     ) -> Result<(serde_json::Value, BrowserUploadApproval), String> {
-        self.enforce_upload_boundary(args)?;
+        let request = crate::tools::browser::UploadRequest::parse(args)?;
+        let scope = self.enforce_upload_boundary(&request, None)?;
         let provider = self
             .browser_provider
             .clone()
@@ -929,7 +932,15 @@ impl ToolExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|boundary| boundary.workspace_root().canonicalize().ok());
-        crate::tools::browser::upload_review(provider.as_ref(), run_id, args, root.as_deref()).await
+        crate::tools::browser::upload_review(
+            provider.as_ref(),
+            run_id,
+            call_id,
+            request,
+            root.as_deref(),
+            &scope,
+        )
+        .await
     }
 
     /// 実行判定に使う承認方針を設定する。

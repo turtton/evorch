@@ -50,6 +50,7 @@ impl SessionMessage {
 /// before anyone could enable Fetch on it; this connection auto-attaches
 /// targets paused and resumes them itself.
 pub(super) struct Connection {
+    pub(super) uploads: Option<super::upload::UploadInbox>,
     outgoing: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Pending>>,
@@ -79,6 +80,7 @@ impl Connection {
         let (outgoing, commands) = mpsc::unbounded_channel();
         (
             Arc::new(Self {
+                uploads: None,
                 outgoing,
                 next_id: AtomicU64::new(1),
                 pending: Mutex::default(),
@@ -98,6 +100,7 @@ impl Connection {
     /// session before that session's first event; `None` follows the last.
     pub async fn open(
         url: &str,
+        uploads: Option<super::upload::UploadInbox>,
         on_event: impl FnMut(&Arc<Self>, Option<Event>) + Send + 'static,
     ) -> Result<(Arc<Self>, tokio::task::JoinHandle<()>), AgentError> {
         let config = WebSocketConfig::default()
@@ -109,6 +112,7 @@ impl Connection {
                 .map_err(|error| AgentError::Launch(format!("CDP connection: {error}")))?;
         let (outgoing, mut queued) = mpsc::unbounded_channel();
         let connection = Arc::new(Self {
+            uploads,
             outgoing,
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
@@ -288,6 +292,7 @@ mod tests {
     fn connection() -> (Arc<Connection>, mpsc::UnboundedReceiver<String>) {
         let (outgoing, commands) = mpsc::unbounded_channel();
         let connection = Arc::new(Connection {
+            uploads: None,
             outgoing,
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
@@ -410,13 +415,14 @@ mod tests {
         });
         let (closed, mut closure) = oneshot::channel();
         let mut closed = Some(closed);
-        let (connection, task) = Connection::open(&format!("ws://{address}"), move |_, event| {
-            if event.is_none() {
-                let _ = closed.take().unwrap().send(());
-            }
-        })
-        .await
-        .unwrap();
+        let (connection, task) =
+            Connection::open(&format!("ws://{address}"), None, move |_, event| {
+                if event.is_none() {
+                    let _ = closed.take().unwrap().send(());
+                }
+            })
+            .await
+            .unwrap();
         let pending = connection.call(None, "Test.pending", json!({}));
         tokio::pin!(pending);
         let mut session = connection.subscribe("test");

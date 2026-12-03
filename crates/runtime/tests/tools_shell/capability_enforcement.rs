@@ -661,7 +661,11 @@ async fn browser_upload_runs_only_after_its_review_approves() {
         std::fs::create_dir(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/report.txt"), "quarterly numbers").unwrap();
         let page = Arc::new(UploadPage::default());
-        let agent = Arc::new(browser::agent::PageAgent::new(page.clone()));
+        let owner = browser::agent::UploadOwner::default();
+        let agent = Arc::new(browser::agent::PageAgent::with_upload_owner(
+            page.clone(),
+            &owner,
+        ));
         agent.snapshot().await.unwrap();
         let bus = Arc::new(EventBus::new(128));
         let executor = ToolExecutor::with_standard_tools_in(
@@ -728,5 +732,6 @@ async fn browser_upload_runs_only_after_its_review_approves() {
             payload["upload"]["files"],
             json!([{"path": "docs/report.txt", "bytes": 17}])
         );
+        owner.confirmed_reap();
     }
 }

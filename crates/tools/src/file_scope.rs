@@ -9,14 +9,17 @@
 //! the model sees are unchanged.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use sandbox::pinned::{OpenedTarget, ResolvedRegions, TargetEntry, TargetSelection};
+use sandbox::upload::UploadBatch;
+use sandbox::{BoundaryRegion, SandboxBoundary};
 
 use crate::ToolError;
 
 /// A path of a patch, whether the selection is of its entry, and the selection.
 pub(crate) type PatchSelection = (PathBuf, bool, TargetSelection);
+pub(crate) type LiveFileBoundary = Arc<RwLock<Option<SandboxBoundary>>>;
 
 #[derive(Debug)]
 struct Authorized {
@@ -35,6 +38,9 @@ struct Authorized {
 pub struct AuthorizedFileTargets {
     targets: Arc<[Authorized]>,
     regions: ResolvedRegions,
+    upload_boundary: Option<LiveFileBoundary>,
+    #[cfg(test)]
+    upload_base: Option<PathBuf>,
 }
 
 impl AuthorizedFileTargets {
@@ -52,7 +58,15 @@ impl AuthorizedFileTargets {
                 })
                 .collect(),
             regions,
+            upload_boundary: None,
+            #[cfg(test)]
+            upload_base: None,
         }
+    }
+
+    pub(crate) fn for_upload(mut self, boundary: LiveFileBoundary) -> Self {
+        self.upload_boundary = Some(boundary);
+        self
     }
 }
 
@@ -67,6 +81,40 @@ pub enum FileScope {
 }
 
 impl FileScope {
+    pub(crate) fn new_upload_batch(
+        &self,
+        regions: &[BoundaryRegion],
+    ) -> std::io::Result<UploadBatch> {
+        #[cfg(test)]
+        if let Self::Bounded(targets) = self
+            && let Some(base) = targets.upload_base.as_ref()
+        {
+            return UploadBatch::new_in(base, regions);
+        }
+        UploadBatch::new(regions)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_upload_base(mut self, base: PathBuf) -> Self {
+        if let Self::Bounded(targets) = &mut self {
+            targets.upload_base = Some(base);
+        }
+        self
+    }
+
+    pub(crate) fn upload_regions(&self) -> Option<Vec<BoundaryRegion>> {
+        let Self::Bounded(targets) = self else {
+            return None;
+        };
+        targets
+            .upload_boundary
+            .as_ref()?
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(SandboxBoundary::regions)
+    }
+
     /// The approved referent of `path`: `Ok(None)` without a boundary.
     ///
     /// # Errors

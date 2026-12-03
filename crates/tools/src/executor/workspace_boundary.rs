@@ -2,12 +2,13 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use sandbox::pinned::{ResolvedRegions, TargetSelection};
-use sandbox::{BoundaryRegion, PathAccess, SandboxBoundary};
+use sandbox::{PathAccess, SandboxBoundary};
 
 use super::ToolExecutor;
 use crate::file_scope::{
     AuthorizedFileTargets, FileScope, open_pass_through_selected, open_selected,
 };
+use crate::tools::browser::{UploadRequest, upload_boundary_denial};
 use crate::tools::file_access::{JUSTIFICATION, SANDBOX_ACCESS};
 use crate::tools::shell_escalation::FileAccessRequest;
 use crate::{Permissions, ToolError, ToolExecutionContext, ToolResult};
@@ -166,9 +167,15 @@ impl ToolExecutor {
             guidance: None,
         };
         if name == "browser_upload_file" {
+            let request = UploadRequest::parse(args).map_err(deny)?;
+            let reviewed = ctx
+                .browser_upload_approval
+                .as_ref()
+                .map(|approval| approval.locations(&ctx.run_id, ctx.call_id.as_deref(), &request))
+                .transpose()
+                .map_err(deny)?;
             return self
-                .enforce_upload_boundary(args)
-                .map(|()| FileScope::Unrestricted)
+                .enforce_upload_boundary(&request, reviewed)
                 .map_err(deny);
         }
         if name == crate::lsp::NAME {
@@ -374,7 +381,11 @@ impl ToolExecutor {
     /// Uploads hand host files to Chromium, which sends them where the page
     /// asks. They are limited to what the run's sandbox may read, with no
     /// reviewed escape and no upload at all from an executor without a boundary.
-    pub(super) fn enforce_upload_boundary(&self, args: &serde_json::Value) -> Result<(), String> {
+    pub(super) fn enforce_upload_boundary(
+        &self,
+        request: &UploadRequest,
+        reviewed: Option<&[PathBuf]>,
+    ) -> Result<FileScope, String> {
         let Some(regions) = self
             .file_boundary
             .read()
@@ -387,22 +398,40 @@ impl ToolExecutor {
                     .into(),
             );
         };
-        let paths = args
-            .get("paths")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str);
-        for path in paths {
-            let location = canonical_location(Path::new(path));
-            if place(&regions, location.as_deref()).is_none() {
-                return Err(format!(
-                    "{} is outside what this run's sandbox may read (the project root and this thread's $TMPDIR, plus read-only system, tool output and Cargo/rustup cache paths), so it cannot be uploaded",
-                    location.as_deref().unwrap_or(Path::new(path)).display()
-                ));
-            }
+        let regions = ResolvedRegions::resolve(&regions);
+        let mut targets = Vec::with_capacity(request.paths.len());
+        for (index, path) in request.paths.iter().map(Path::new).enumerate() {
+            let location = if let Some(reviewed) = reviewed {
+                reviewed.get(index).cloned()
+            } else if path.is_absolute()
+                && !path.components().any(|part| part == Component::ParentDir)
+            {
+                path.canonicalize().ok()
+            } else {
+                None
+            };
+            let selected = location
+                .as_deref()
+                .and_then(|location| regions.select(location))
+                .filter(|selection| {
+                    matches!(
+                        selection.access(),
+                        Some(PathAccess::ReadOnly | PathAccess::ReadWrite)
+                    )
+                })
+                .ok_or_else(|| upload_boundary_denial(location.as_deref().unwrap_or(path)))?;
+            targets.push((path.to_owned(), false, selected));
         }
-        Ok(())
+        let scope = FileScope::Bounded(
+            AuthorizedFileTargets::new(targets, regions).for_upload(self.file_boundary.clone()),
+        );
+        #[cfg(test)]
+        let scope = if let Some(base) = &self.upload_base {
+            scope.with_upload_base(base.clone())
+        } else {
+            scope
+        };
+        Ok(scope)
     }
 }
 
@@ -630,11 +659,6 @@ fn unresolvable_denial(path: &Path) -> String {
     )
 }
 
-/// Like bwrap, the last mounted region covering a path decides its access.
-fn place(regions: &[BoundaryRegion], location: Option<&Path>) -> Option<PathAccess> {
-    sandbox::region_access(regions, location?)
-}
-
 /// Why a direct file tool may not touch `path`, and what to do about it.
 /// `escalation` names the reviewed `sandbox_access` retry only for tools that
 /// accept it; apply_patch does not, so its denial never suggests one.
@@ -833,10 +857,12 @@ mod apply_patch_tests {
 
 #[cfg(all(test, unix))]
 mod allowed_identity_compatibility_tests {
+    use sandbox::{BoundaryRegion, region_access};
+
     use super::*;
 
     // Existing allowed directories remain live path grants in this PR. Unlike
-    // thread RO roots, place() follows a replaced allowed root on every use.
+    // thread RO roots, region_access follows a replaced allowed root on every use.
     #[test]
     fn project_allowed_root_still_follows_a_replacement_symlink() {
         let temp = tempfile::tempdir().unwrap();
@@ -850,9 +876,9 @@ mod allowed_identity_compatibility_tests {
             access: PathAccess::ReadWrite,
         }];
         let file = other.canonicalize().unwrap().join("secret");
-        assert_eq!(place(&regions, Some(&file)), None);
+        assert_eq!(region_access(&regions, &file), None);
         std::fs::rename(&allowed, temp.path().join("old")).unwrap();
         std::os::unix::fs::symlink(&other, &allowed).unwrap();
-        assert_eq!(place(&regions, Some(&file)), Some(PathAccess::ReadWrite));
+        assert_eq!(region_access(&regions, &file), Some(PathAccess::ReadWrite));
     }
 }

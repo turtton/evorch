@@ -15,6 +15,10 @@ use crate::executor::ToolExecutionContext;
 use crate::network_guard::NetworkGuard;
 use crate::result::ToolResult;
 use crate::tool::{Permissions, Tool};
+mod upload;
+
+pub use upload::BrowserUploadApproval;
+pub(crate) use upload::{UploadRequest, upload_boundary_denial, upload_review};
 
 /// Every browser tool name, including opt-in ones that are registered only
 /// when configured.
@@ -281,14 +285,7 @@ impl BrowserTool {
                     .paths
                     .filter(|paths| !paths.is_empty())
                     .ok_or_else(|| AgentError::Refused("missing paths".into()))?;
-                let files = tokio::task::spawn_blocking(move || uploadable(paths))
-                    .await
-                    .map_err(|error| {
-                        AgentError::Refused(format!("upload check failed: {error}"))
-                    })??;
-                let approval = ctx.browser_upload_approval.as_ref();
-                page.upload_files_to(&reference, &files, approval.map(|a| &a.target))
-                    .await?;
+                upload::send(&page, ctx, UploadRequest { reference, paths }).await?;
             }
             Kind::PressKey => page.press(&required(args.key, "key")?).await?,
             Kind::Scroll => {
@@ -471,104 +468,6 @@ fn required(value: Option<String>, name: &str) -> Result<String, AgentError> {
     value
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AgentError::Navigation(format!("missing {name}")))
-}
-
-/// Files larger than this are refused, which bounds the credential scan.
-const MAX_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
-
-/// Resolves upload paths for Chromium. The executor has already placed each
-/// resolved path inside the run's sandbox boundary; Chromium gets the resolved
-/// path rather than following links itself. Files the secret guard, which
-/// redacts tool output, would flag as credentials are refused.
-fn uploadable(paths: Vec<String>) -> Result<Vec<String>, AgentError> {
-    let redactor = secret_guard::SecretRedactor::from_env();
-    paths
-        .into_iter()
-        .map(|path| {
-            let refuse = |reason: String| AgentError::Refused(format!("{path}: {reason}"));
-            let resolved =
-                std::fs::canonicalize(&path).map_err(|error| refuse(error.to_string()))?;
-            let metadata =
-                std::fs::metadata(&resolved).map_err(|error| refuse(error.to_string()))?;
-            if !metadata.is_file() {
-                return Err(refuse("not a regular file".into()));
-            }
-            if metadata.len() > MAX_UPLOAD_BYTES {
-                return Err(refuse(format!(
-                    "{} bytes is over the {MAX_UPLOAD_BYTES}-byte upload limit",
-                    metadata.len()
-                )));
-            }
-            let content = std::fs::read(&resolved).map_err(|error| refuse(error.to_string()))?;
-            if let Some(rule) = redactor.detect(&String::from_utf8_lossy(&content)) {
-                return Err(refuse(format!(
-                    "looks like it contains a credential ({rule}), so it is not uploaded"
-                )));
-            }
-            resolved
-                .into_os_string()
-                .into_string()
-                .map_err(|_| refuse("the path is not UTF-8".into()))
-        })
-        .collect()
-}
-
-pub(crate) async fn upload_review(
-    provider: &dyn PageProvider,
-    run_id: &str,
-    args: &serde_json::Value,
-    root: Option<&std::path::Path>,
-) -> Result<(serde_json::Value, crate::executor::BrowserUploadApproval), String> {
-    let reference = args
-        .get("ref")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("missing ref")?;
-    let page = provider
-        .open_page(run_id)
-        .await
-        .ok_or("no browser page is open for this run; take a browser_snapshot first")?;
-    let target = page
-        .upload_target(reference)
-        .await
-        .map_err(|error| error.to_string())?;
-    let origin = url::Url::parse(&target.frame_origin)
-        .map_err(|_| "could not identify the upload input's security origin")?
-        .origin();
-    if !matches!(origin, url::Origin::Tuple(..)) {
-        return Err("could not identify the upload input's security origin".into());
-    }
-    let mut files = Vec::new();
-    for path in args
-        .get("paths")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-    {
-        let resolved = tokio::fs::canonicalize(path)
-            .await
-            .map_err(|error| format!("{path}: {error}"))?;
-        let bytes = tokio::fs::metadata(&resolved)
-            .await
-            .map_err(|error| format!("{path}: {error}"))?
-            .len();
-        let shown = root
-            .and_then(|root| resolved.strip_prefix(root).ok())
-            .unwrap_or(&resolved);
-        files.push(json!({"path": shown, "bytes": bytes}));
-    }
-    Ok((
-        json!({
-            "form_origin": origin.ascii_serialization(),
-            "form_url": target.frame_url,
-            "page_url": target.page_url,
-            "files": files,
-        }),
-        crate::executor::BrowserUploadApproval {
-            page: Arc::downgrade(&page),
-            target,
-        },
-    ))
 }
 
 fn upgrade(url: &str) -> Result<url::Url, AgentError> {

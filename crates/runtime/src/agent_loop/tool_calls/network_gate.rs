@@ -283,7 +283,7 @@ impl LoopState {
         tokio::select! {
             biased;
             changed = self.channels.cancel_rx.changed() => Err(self.interrupt_network_wait(call, "upload_validation", changed.is_ok())),
-            upload = executor.browser_upload_review(&run, call.input) => {
+            upload = executor.browser_upload_review(&run, call.id, call.input) => {
                 upload.map_err(|reason| self.reject_call(call, "upload_validation", &reason))
             }
         }

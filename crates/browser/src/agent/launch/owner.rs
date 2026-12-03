@@ -1,3 +1,4 @@
+use super::super::super::{UploadOwner, upload::UploadInbox};
 use super::super::{AgentError, Proxy};
 use super::{args, endpoint};
 use sandbox::{
@@ -13,6 +14,7 @@ pub(in super::super) struct Chromium {
 }
 struct Resources {
     profile: Option<tempfile::TempDir>,
+    uploads: UploadOwner,
     _proxy: Proxy,
 }
 impl Resources {
@@ -55,6 +57,7 @@ impl Chromium {
         tokio::task::spawn_blocking(move || {
             let mut resources = Resources {
                 profile: Some(profile),
+                uploads: UploadOwner::default(),
                 _proxy: proxy,
             };
             let path = executable_path(executable)?;
@@ -92,11 +95,20 @@ impl Chromium {
         .map_err(launch_error)
     }
 
+    pub(in super::super) fn upload_inbox(&self) -> UploadInbox {
+        self.resources
+            .as_ref()
+            .expect("active browser")
+            .uploads
+            .inbox()
+    }
+
     /// Drop initiates cleanup; its confirmation can also be awaited by tests.
     /// Never block an async worker on the synchronous guard decoder/reaper.
     pub(super) fn retire(&mut self) -> Option<oneshot::Receiver<io::Result<()>>> {
         let child = self.child.take()?;
         let resources = self.resources.take().expect("child owns resources");
+        resources.uploads.retire();
         let (reply, receive) = oneshot::channel();
         let job = ReapJob {
             child,
@@ -112,7 +124,7 @@ impl Chromium {
                 let mut job = job;
                 let result = job.child.kill_and_reap_blocking();
                 job.confirmed = result.is_ok();
-                drop(job); // profile/proxy only AFTER confirmation (or retention)
+                drop(job); // resources only AFTER confirmation (or retention)
                 let _ = reply.send(result);
             })
         {
@@ -128,7 +140,9 @@ struct ReapJob {
 }
 impl Drop for ReapJob {
     fn drop(&mut self) {
-        if !self.confirmed {
+        if self.confirmed {
+            self.resources.uploads.confirmed_reap();
+        } else {
             self.resources.unconfirmed();
         }
     }
