@@ -162,9 +162,12 @@ fn inside_address(source: &str, start: usize, end: usize) -> bool {
     if matches!(before, Some(b'.' | b'@')) {
         return true;
     }
+    // The delimiter may be a multi-byte space (U+3000, NBSP): step over its whole length.
     let word_start = source[..start]
-        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '<' | '"' | '\'' | '`'))
-        .map_or(0, |at| at + 1);
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace() || matches!(c, '(' | '[' | '<' | '"' | '\'' | '`'))
+        .map_or(0, |(at, c)| at + c.len_utf8());
     if source[word_start..start].contains(['/', '\\']) {
         return true;
     }

@@ -36,7 +36,7 @@ fn thread(id: &str) -> String {
 
 #[test]
 fn ids_are_found_as_whole_tokens() {
-    let cases: [(String, Vec<String>); 16] = [
+    let cases: [(String, Vec<String>); 19] = [
         (format!("open {LANE_THREAD}"), vec![thread(LANE_THREAD)]),
         (format!("open {ESCALATION}"), vec![thread(ESCALATION)]),
         (
@@ -53,6 +53,13 @@ fn ids_are_found_as_whole_tokens() {
             vec![thread(LANE_THREAD), format!("evorch://run/{RUN}")],
         ),
         (format!("**{LANE_THREAD}**"), vec![thread(LANE_THREAD)]),
+        // A multi-byte space before an id is a delimiter, not a boundary inside a character.
+        (
+            format!("対象：\u{3000}{LANE_THREAD}"),
+            vec![thread(LANE_THREAD)],
+        ),
+        (format!("id\u{a0}{LANE_THREAD}"), vec![thread(LANE_THREAD)]),
+        (format!("\u{3000}{UUID}\u{3000}"), vec![thread(UUID)]),
         // The underscores of emphasis are not part of the id.
         (format!("_{LANE_THREAD}_"), vec![thread(LANE_THREAD)]),
         (format!("__{LANE_THREAD}__"), vec![thread(LANE_THREAD)]),
