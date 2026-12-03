@@ -29,6 +29,25 @@ fn upload(core: &Core, thread: &str, id: &str) -> workbench_protocol::commands::
         .unwrap()
 }
 
+const MAX_RETENTION_PROGRESS_TICKS: usize = 64;
+
+fn tick_until_report(
+    core: &Core,
+    now_ns: i64,
+    reports: &mut Vec<workbench_host::thread_retention::RetentionReport>,
+    mut reached: impl FnMut(&workbench_host::thread_retention::RetentionReport) -> bool,
+) -> bool {
+    for _ in 0..MAX_RETENTION_PROGRESS_TICKS {
+        let report = core.boot.tick_retention_for_test(now_ns).unwrap();
+        let reached = reached(&report);
+        reports.push(report);
+        if reached {
+            return true;
+        }
+    }
+    false
+}
+
 fn archive(
     core: &Core,
     thread: &str,
@@ -599,6 +618,7 @@ async fn close_leaves_files_in_use_and_due_lane_cannot_delete_its_active_lead() 
     rt.send_message(lane.root_run_id, "hold this turn".into())
         .unwrap();
     wait_entered.await.unwrap();
+    core.boot.flush_retention_events_for_test().unwrap();
     let context = core
         .boot
         .storage_writer()
@@ -625,17 +645,49 @@ async fn close_leaves_files_in_use_and_due_lane_cannot_delete_its_active_lead() 
         .unwrap();
     core.boot.enable_retention_producers_for_test().unwrap();
     let now = closed.at_ns + 2 * NANOS_PER_DAY;
-    let first = core.boot.tick_retention_for_test(now).unwrap();
-    assert!(first.failures.is_empty(), "{first:?}");
-    let blocked = core.boot.tick_retention_for_test(now).unwrap();
+    let db = storage::Database::open(core.boot.storage_config()).unwrap();
+    let mut reports = Vec::new();
+    let projected = tick_until_report(&core, now, &mut reports, |report| report.scratch_hints > 0);
+    assert!(projected, "close projection did not advance: {reports:#?}");
+    assert!(
+        reports.iter().all(|report| report.failures.is_empty()),
+        "retention tick failed: {reports:#?}"
+    );
+    let projection = reports.last().expect("projection tick was recorded");
+    assert!(
+        projection.scratch_hints > 0,
+        "the first logical progress step must project the close: {reports:#?}"
+    );
+    assert!(
+        db.thread(&lane.thread_id).unwrap().unwrap().archived,
+        "the close projection must archive the lane: {reports:#?}"
+    );
+    assert_eq!(
+        db.pending_close_projection_after(None).unwrap(),
+        None,
+        "the close projection must be consumed: {reports:#?}"
+    );
+
+    let cleanup_pending = tick_until_report(&core, now, &mut reports, |report| {
+        report.holds.contains_key("AttachmentCleanupPending")
+    });
+    assert!(
+        cleanup_pending,
+        "cleanup did not reach the in-use attachment: {reports:#?}"
+    );
+    assert!(
+        reports.iter().all(|report| report.failures.is_empty()),
+        "retention tick failed: {reports:#?}"
+    );
     core.boot.scratch_archive.barrier().recv().unwrap();
     assert!(
-        blocked.holds.contains_key("AttachmentCleanupPending"),
-        "{blocked:?}"
+        reports
+            .last()
+            .is_some_and(|report| report.holds.contains_key("AttachmentCleanupPending")),
+        "the final reported progress step must be held by the active attachment: {reports:#?}"
     );
     assert!(path.is_dir() && scratch.is_dir());
 
-    let db = storage::Database::open(core.boot.storage_config()).unwrap();
     let OnlineOutcome::Ready(expected) = db
         .retention_online_closure(&lane.thread_id, OnlineBudget::default())
         .unwrap()
@@ -675,12 +727,25 @@ async fn close_leaves_files_in_use_and_due_lane_cannot_delete_its_active_lead() 
     release.send(()).unwrap();
     core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
         .await;
-    // Scan and cleanup each run on alternate ticks, with one cursor wrap.
-    for _ in 0..4 {
-        core.boot.tick_retention_for_test(now).unwrap();
+    core.boot.flush_retention_events_for_test().unwrap();
+    let mut cleanup_reports = Vec::new();
+    for _ in 0..MAX_RETENTION_PROGRESS_TICKS {
+        if !path.exists() && !scratch.exists() {
+            break;
+        }
+        cleanup_reports.push(core.boot.tick_retention_for_test(now).unwrap());
+        core.boot.scratch_archive.barrier().recv().unwrap();
     }
-    core.boot.scratch_archive.barrier().recv().unwrap();
-    assert!(!path.exists() && !scratch.exists());
+    assert!(
+        cleanup_reports
+            .iter()
+            .all(|report| report.failures.is_empty()),
+        "retention cleanup tick failed: {cleanup_reports:#?}"
+    );
+    assert!(
+        !path.exists() && !scratch.exists(),
+        "bounded retention ticks did not remove lane files: {cleanup_reports:#?}"
+    );
     assert!(db.thread(LEAD).unwrap().is_some());
     core.boot.shutdown().await.unwrap();
 }
