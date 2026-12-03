@@ -234,24 +234,15 @@ impl RunStore {
         Ok(result)
     }
 
-    pub(crate) fn learning_source_contexts(
+    pub(crate) fn learning_window(
         &self,
-        root: RunId,
-    ) -> Result<Vec<RunContextRecord>, StorageError> {
+        primary: &str,
+        related: &[String],
+    ) -> Result<storage::LearningWindow, StorageError> {
         self.database
             .lock()
             .map_err(|error| StorageError::Io(error.to_string()))?
-            .learning_source_contexts(&root.to_string())
-    }
-
-    pub(crate) fn learning_lineage_contexts(
-        &self,
-        roots: &[String],
-    ) -> Result<Vec<RunContextRecord>, StorageError> {
-        self.database
-            .lock()
-            .map_err(|error| StorageError::Io(error.to_string()))?
-            .learning_lineage_contexts(roots)
+            .learning_window(primary, related)
     }
 
     pub(crate) fn user_question(

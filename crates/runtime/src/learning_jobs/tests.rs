@@ -2,8 +2,8 @@ use super::*;
 use crate::memory_queue::LearningSettings;
 use crate::producer::ProducerGate;
 use crate::{
-    AgentInvocationContext, AgentModel, AgentRunPhase, ModelPreference, Role, RunConfig, RunStore,
-    RuntimeError,
+    AgentInvocationContext, AgentModel, AgentRunPhase, ModelPreference, Role, RunConfig, RunId,
+    RunStore, RuntimeError,
 };
 use providers::{ChatResponse, ContentBlock, FinishReason, Message, ToolSpec, Usage};
 use std::collections::HashMap;
@@ -140,12 +140,20 @@ impl Fixture {
     }
 
     fn runtime(&self, origin: LearningOrigin) -> AgentRuntime {
+        self.runtime_with_model(origin, Arc::new(StopModel))
+    }
+
+    fn runtime_with_model(
+        &self,
+        origin: LearningOrigin,
+        model: Arc<dyn AgentModel>,
+    ) -> AgentRuntime {
         let bus = Arc::new(event_bus::EventBus::new(128));
         let executor = Arc::new(tools::ToolExecutor::with_standard_tools(
             Arc::clone(&bus),
             Arc::new(sandbox::DirectSandbox::new_unchecked()),
         ));
-        AgentRuntime::new(bus, executor, Arc::new(StopModel))
+        AgentRuntime::new(bus, executor, model)
             .with_sequential_run_ids()
             .with_run_store(RunStore::open(&self.config, self.storage.handle()).unwrap())
             .with_learning(LearningSettings {
@@ -448,10 +456,104 @@ fn a_proc_probe_judges_liveness_from_start_ticks_and_never_guesses() {
 
 #[tokio::test]
 async fn a_core_runs_a_dead_cores_pending_job_from_its_stored_evidence() {
+    use serde_json::{Value, json};
+
+    struct InspectModel {
+        source: RunId,
+        page: std::sync::Mutex<Option<Value>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentModel for InspectModel {
+        async fn complete(
+            &self,
+            invocation: &AgentInvocationContext,
+            role: Role,
+            messages: &[Message],
+            tools: &[ToolSpec],
+        ) -> Result<ChatResponse, RuntimeError> {
+            let result = messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| {
+                    if let ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        is_error: false,
+                    } = block
+                        && tool_call_id == "saved-evidence"
+                    {
+                        return serde_json::from_str(&content.first()?.text_or_image_note()).ok();
+                    }
+                    None
+                });
+            if let Some(result) = result {
+                *self.page.lock().unwrap() = Some(result);
+                return StopModel.complete(invocation, role, messages, tools).await;
+            }
+            // A failed tool result must not turn into a retry loop in the test.
+            if messages.iter().any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            }) {
+                return StopModel.complete(invocation, role, messages, tools).await;
+            }
+            let mut response = StopModel
+                .complete(invocation, role, messages, tools)
+                .await?;
+            response.message.content = vec![ContentBlock::ToolUse {
+                id: "saved-evidence".into(),
+                name: "inspect_learning_source".into(),
+                input: json!({"run_id":self.source.to_string()}),
+            }];
+            response.finish_reason = FinishReason::ToolUse;
+            Ok(response)
+        }
+
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "fixture".into()
+        }
+    }
+
     let fixture = Fixture::new();
     let worker = fixture.bare_runtime();
     let source = worker.delegate_background(Role::Worker, "work".into(), RunConfig::default());
     assert_eq!(worker.wait(source).await.unwrap(), AgentRunPhase::Done);
+    let mut context = Database::open(&fixture.config)
+        .unwrap()
+        .run_context(&source.to_string())
+        .unwrap()
+        .unwrap();
+    let messages = |content: &str| {
+        json!([
+            {"role":"user","content":[{"type":"text","text":"oversized"}]},
+            {"role":"assistant","content":[{"type":"text","text":content}]},
+        ])
+        .to_string()
+    };
+    context.messages_json = messages("before restart");
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&context)
+        .unwrap();
+    let sql = rusqlite::Connection::open(&fixture.config.db_path).unwrap();
+    sql.execute(
+        "UPDATE run_contexts SET messages_len = messages_len + 16777216 WHERE run_id = ?1",
+        [source.to_string()],
+    )
+    .unwrap();
+    sql.execute("UPDATE run_messages SET plain_len = plain_len + 16777216 WHERE run_id = ?1 AND ordinal = 0",
+        [source.to_string()]).unwrap();
+    let revision: u64 = sql
+        .query_row(
+            "SELECT snapshot_revision FROM run_contexts WHERE run_id = ?1",
+            [source.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(sql);
     let mut request = admit_request("handover", &source.to_string());
     request.evidence_json = worker
         .freeze_run_learning(source)
@@ -462,8 +564,25 @@ async fn a_core_runs_a_dead_cores_pending_job_from_its_stored_evidence() {
         .queue(origin(LearningOriginKind::Core, "old", Some("cfg")))
         .admit(request)
         .unwrap();
+    context.checkpoints_json = json!([{"summary":"compaction after admission"}]).to_string();
+    // Simulate a different saved context as well as a new checkpoint.
+    context.messages_json =
+        json!([{"role":"user","content":[{"type":"text","text":"after restart"}]}]).to_string();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&context)
+        .unwrap();
+    drop(worker);
 
-    let successor = fixture.runtime(origin(LearningOriginKind::Core, "new", Some("cfg")));
+    let model = Arc::new(InspectModel {
+        source,
+        page: Default::default(),
+    });
+    let successor = fixture.runtime_with_model(
+        origin(LearningOriginKind::Core, "new", Some("cfg")),
+        model.clone(),
+    );
     let probe = FakeProbe::new(&[("old", OriginLiveness::Dead)]);
     let mut resumed = successor.rescan_pending_learning(&probe).unwrap();
 
@@ -475,14 +594,15 @@ async fn a_core_runs_a_dead_cores_pending_job_from_its_stored_evidence() {
         .unwrap()
         .clone()
         .unwrap();
-    // The extractor of this fixture submits nothing, so the pipeline may not finish
-    // cleanly; the job must still end, once, and drop its evidence.
-    let expected = if result.is_ok() {
-        LearningJobState::Finished
-    } else {
-        LearningJobState::Failed
-    };
-    assert_eq!(fixture.state("handover"), expected);
+    assert_eq!(result, Ok(()));
+    let page = model.page.lock().unwrap().take().unwrap();
+    assert_eq!(page["message_window"]["omitted_messages"], 1);
+    assert_eq!(
+        page["records"][0]["reference"],
+        format!("{source}@{revision}:m1:b0")
+    );
+    assert_eq!(page["records"][0]["content"], "before restart");
+    assert_eq!(fixture.state("handover"), LearningJobState::Finished);
     assert!(!fixture.has_evidence("handover"));
 }
 

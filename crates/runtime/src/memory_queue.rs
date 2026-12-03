@@ -111,6 +111,9 @@ impl LearningQueue {
             .runtime
             .freeze_run_learning(source_run_id)
             .map_err(LearningError::Stage)?;
+        if !snapshot.has_evidence() {
+            return Ok(Vec::new());
+        }
         let jobs = crate::learning_jobs::LearningJobQueue::new(
             self.writer.clone(),
             self.config.clone(),
@@ -146,7 +149,7 @@ impl LearningQueue {
                     .map_err(LearningError::Stage)?
                 {
                     let result = self
-                        .complete_source(task, source_run_id, Some(snapshot), &entry, &jobs)
+                        .complete_source(task, source_run_id, snapshot, &entry, &jobs)
                         .await;
                     if result.is_err() && !entry.interrupted() {
                         entry
@@ -171,7 +174,7 @@ impl LearningQueue {
         &self,
         task: &QueuedTask<'_>,
         source_run_id: RunId,
-        snapshot: Option<std::sync::Arc<crate::learning::SourceSnapshot>>,
+        snapshot: std::sync::Arc<crate::learning::SourceSnapshot>,
         entry: &std::sync::Arc<crate::learning_suspend::LearningExecution>,
         jobs: &crate::learning_jobs::LearningJobQueue,
     ) -> Result<Vec<Lesson>, LearningError> {
@@ -179,16 +182,14 @@ impl LearningQueue {
             return Err(LearningError::ProducerClosed);
         };
         let extractor = self.runtime.reserve_run_id();
-        if let Some(snapshot) = snapshot {
-            self.runtime
-                .seed_learning_snapshot(extractor, source_run_id, snapshot);
-        }
+        self.runtime
+            .seed_learning_snapshot(extractor, source_run_id, snapshot);
         let runtime = self.runtime.clone();
         let prompt = task.prompt.to_owned();
         let quick = self.quick.clone();
         if !entry.spawn_async(jobs, extractor, false, move || {
             runtime.spawn_reserved(extractor, None, Role::Worker, format!(
-                "Extract reusable lessons for future tasks from source run {source_run_id} and its completed goal lineage (if supplied). Read all roots and relevant descendants in the fixed evidence snapshot with inspect_learning_source. For each specific, actionable lesson with concrete source evidence, call stack_lesson_candidate with its scope: project for knowledge about this project, user for the user's cross-project preferences, harness for shortcomings of evorch's own tools, prompts or runtime. Do not modify the completed task or use the final message as a submission. Original task: {}",
+                "Extract reusable lessons for future tasks from source run {source_run_id} and its completed goal lineage (if supplied). Use inspect_learning_source to read the fixed evidence snapshot. It may omit runs or whole messages; draw conclusions only from records present. For each specific, actionable lesson with concrete source evidence, call stack_lesson_candidate with its scope: project for knowledge about this project, user for the user's cross-project preferences, harness for shortcomings of evorch's own tools, prompts or runtime. Do not modify the completed task or use the final message as a submission. Original task: {}",
                 prompt
             ), RunConfig {
                 name: Some("lesson".into()), category: Some(CategoryId::Lesson.to_string()),

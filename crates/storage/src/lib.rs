@@ -133,7 +133,9 @@ pub use migrations::backfill::{
     BackfillProgress, DEFAULT_BACKFILL_BATCH_ROWS, EventBackfillOptions, EventBackfillSummary,
 };
 pub use projection::{ReconcileSummary, SessionSnapshot};
-pub use read::{RunContextHeader, RunContextMeta, StoredAgentMessage};
+pub use read::{
+    LearningWindow, LearningWindowRun, RunContextHeader, RunContextMeta, StoredAgentMessage,
+};
 pub use repo::event::committed::{
     COMMITTED_SUBKINDS, EventStamp, event_stamps, for_each_committed_event_after,
     for_each_committed_event_of_run, max_committed_id,

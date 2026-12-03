@@ -124,13 +124,29 @@ async fn goal_lineage_snapshot_is_frozen_before_first_inspection() {
     goal.related_root_run_ids = vec!["run-1".into()];
     goal.phase = event_bus::ThreadGoalPhase::Complete;
     let mut active = record("run-4", None, "completion-time evidence");
+    let mut messages: Vec<Value> = serde_json::from_str(&active.messages_json).unwrap();
+    messages.insert(
+        1,
+        json!({"role":"user","content":[{"type":"text","text":"omitted body"}]}),
+    );
+    active.messages_json = json!(messages).to_string();
     active.terminal_phase = "Checkpoint".into();
     fixture
         .storage
         .handle()
         .upsert_run_context(&active)
         .unwrap();
+    // A placeholder with over-budget length metadata must never resolve.
+    rusqlite::Connection::open(fixture._dir.path().join("learning.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE run_contexts SET messages_len = messages_len + 16777216 WHERE run_id = 'run-4';
+         UPDATE run_messages SET plain_len = plain_len + 16777216, skeleton = x'00'
+             WHERE run_id = 'run-4' AND ordinal = 1;",
+        )
+        .unwrap();
     let snapshot = fixture.runtime.freeze_goal_learning(&goal).unwrap();
+    let frozen = snapshot.to_json().unwrap();
     // Later context replacement must not shift either contents or evidence refs,
     // even when no extraction tool has been called yet.
     active.messages_json = record("run-4", None, "later unrelated turn").messages_json;
@@ -148,9 +164,11 @@ async fn goal_lineage_snapshot_is_frozen_before_first_inspection() {
         ..Default::default()
     };
     let extraction = fixture.runtime.reserve_run_id();
-    fixture
-        .runtime
-        .seed_learning_snapshot(extraction, root, snapshot);
+    fixture.runtime.seed_learning_snapshot(
+        extraction,
+        root,
+        Arc::new(SourceSnapshot::from_json(&frozen).unwrap()),
+    );
     fixture
         .runtime
         .spawn_reserved(extraction, None, Role::Worker, "extract", config.clone())
@@ -187,8 +205,27 @@ async fn goal_lineage_snapshot_is_frozen_before_first_inspection() {
         .runtime
         .inspect_learning_source(extraction, &config, inspect(Some("run-4")))
         .unwrap();
-    assert!(original.to_string().contains("completion-time evidence"));
-    assert!(!original.to_string().contains("later unrelated turn"));
+    assert_eq!(original["message_window"]["omitted_messages"], 1);
+    assert_eq!(original["message_window"]["range_count"], 2);
+    assert_eq!(
+        original["records"][0]["content"],
+        "completion-time evidence"
+    );
+    assert_eq!(original["records"][0]["reference"], "run-4@2:m2:b0");
+    assert!(
+        fixture
+            .runtime
+            .stack_lesson_candidate(
+                extraction,
+                &config,
+                StackCandidateArgs {
+                    content: "Based on a message outside the window".into(),
+                    evidence_refs: vec!["run-4@2:m1:b0".into()],
+                    scope: LessonScope::Project,
+                }
+            )
+            .is_err()
+    );
     let review_config = RunConfig {
         learning_internal: true,
         purpose: RunPurpose::LessonReview {
@@ -304,7 +341,7 @@ async fn scoped_snapshot_is_redacted_immutable_and_excludes_private_blocks() {
         assert!(!text.contains(secret));
     }
     assert_eq!(page["total"], 1);
-    assert_eq!(page["records"][0]["reference"], "run-1@42:m1:b0");
+    assert_eq!(page["records"][0]["reference"], "run-1@1:m1:b0");
     fixture
         .storage
         .handle()
@@ -325,11 +362,16 @@ async fn scoped_snapshot_is_redacted_immutable_and_excludes_private_blocks() {
     );
 }
 
-#[test]
-fn source_pages_bound_unicode_and_escape_heavy_results() {
+#[tokio::test]
+async fn source_pages_bound_unicode_and_escape_heavy_results() {
     let text = format!("{}{}", "検証".repeat(900), "\u{0001}".repeat(5000));
-    let snapshot =
-        SourceSnapshot::from_records(RunId::new(1), vec![record("run-1", None, &text)]).unwrap();
+    let fixture = Fixture::new();
+    fixture
+        .storage
+        .handle()
+        .upsert_run_context(&record("run-1", None, &text))
+        .unwrap();
+    let snapshot = fixture.runtime.freeze_run_learning(RunId::new(1)).unwrap();
     let mut args = inspect(Some("run-1"));
     let mut reconstructed = String::new();
     loop {
@@ -385,7 +427,7 @@ async fn typed_review_requires_independent_evidence_and_is_idempotent() {
     );
     let args = || StackCandidateArgs {
         content: "Always verify child tool outcomes".into(),
-        evidence_refs: vec!["run-2@42:m1:b0".into()],
+        evidence_refs: vec!["run-2@1:m1:b0".into()],
         scope: LessonScope::Project,
     };
     assert!(
@@ -419,7 +461,7 @@ async fn typed_review_requires_independent_evidence_and_is_idempotent() {
                 &config,
                 StackCandidateArgs {
                     content: "fabricated".into(),
-                    evidence_refs: vec!["run-4@42:m1:b0".into()],
+                    evidence_refs: vec!["run-4@1:m1:b0".into()],
                     scope: LessonScope::Project,
                 }
             )
@@ -550,7 +592,7 @@ async fn absent_or_incomplete_source_fails_closed() {
 }
 
 #[tokio::test]
-async fn oversized_descendant_tree_fails_instead_of_silently_truncating() {
+async fn oversized_descendant_tree_reports_omissions_and_cannot_read_omitted_runs() {
     let fixture = Fixture::new();
     for id in 10..138 {
         fixture
@@ -559,9 +601,17 @@ async fn oversized_descendant_tree_fails_instead_of_silently_truncating() {
             .upsert_run_context(&record(&format!("run-{id}"), Some("run-1"), "evidence"))
             .unwrap();
     }
-    let error = fixture
+    let extraction = RunId::new(500);
+    let listing = fixture
         .runtime
-        .inspect_learning_source(RunId::new(500), &extract_config(), inspect(None))
-        .unwrap_err();
-    assert!(error.contains("snapshot limit"));
+        .inspect_learning_source(extraction, &extract_config(), inspect(None))
+        .unwrap();
+    assert_eq!(listing["total"], 128);
+    assert_eq!(listing["omitted_runs"], 3);
+    assert!(
+        fixture
+            .runtime
+            .inspect_learning_source(extraction, &extract_config(), inspect(Some("run-99")),)
+            .is_err()
+    );
 }

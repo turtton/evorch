@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 enum ReviewMode {
     Approve,
     Reject,
+    RequestUpdate,
+    EmptyExtraction,
     FinalTextOnly,
     PartialReview,
     WaitForCancel,
@@ -169,6 +171,9 @@ impl AgentModel for Model {
                         json!({"run_id":source_run(messages)}),
                     ));
                 }
+                if matches!(self.mode, ReviewMode::EmptyExtraction) {
+                    return Ok(text_response("No reusable lesson"));
+                }
                 if tool_result(messages, "stack-lesson").is_none() {
                     let source = tool_result(messages, "extract-source").unwrap();
                     let reference = source["records"]
@@ -280,16 +285,13 @@ impl AgentModel for Model {
                 } else if tool_result(messages, "review-submit").is_none() {
                     let listed = tool_result(messages, "review-list").unwrap();
                     let candidate = &listed["candidates"][0];
-                    let verdict = if matches!(
-                        self.mode,
+                    let verdict = match self.mode {
                         ReviewMode::Approve
-                            | ReviewMode::PartialReview
-                            | ReviewMode::WaitForExtraction
-                            | ReviewMode::SecretRationale
-                    ) {
-                        "approve"
-                    } else {
-                        "reject"
+                        | ReviewMode::PartialReview
+                        | ReviewMode::WaitForExtraction
+                        | ReviewMode::SecretRationale => "approve",
+                        ReviewMode::RequestUpdate => "request_update",
+                        _ => "reject",
                     };
                     let rationale = if matches!(self.mode, ReviewMode::SecretRationale) {
                         format!("sk-{}", "a".repeat(32))
@@ -481,6 +483,91 @@ async fn typed_rejection_marks_lesson_rejected() {
 }
 
 #[tokio::test]
+async fn request_update_finishes_without_promoting_the_lesson() {
+    let fixture = Fixture::new(ReviewMode::RequestUpdate);
+    let source = fixture.start().await;
+    assert_eq!(fixture.learning(source).await, Ok(()));
+    let entries = fixture.entries();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        fixture
+            .config_database()
+            .memory_history(&entries[0].lesson.id)
+            .unwrap()
+            .iter()
+            .all(|entry| entry.status != MemoryStatus::Promoted)
+    );
+}
+
+#[tokio::test]
+async fn empty_extraction_finishes_without_creating_candidates_or_starting_review() {
+    let fixture = Fixture::new(ReviewMode::EmptyExtraction);
+    let source = fixture.start().await;
+    assert_eq!(fixture.learning(source).await, Ok(()));
+    assert!(fixture.entries().is_empty());
+    assert_eq!(fixture.model.reviewer_calls.load(Ordering::SeqCst), 0);
+    let jobs = fixture
+        .config_database()
+        .learning_jobs(&[storage::learning_jobs::LearningJobState::Finished])
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].source_run_id, source.to_string());
+}
+
+#[tokio::test]
+async fn no_visible_learning_evidence_skips_before_admission() {
+    use runtime::memory_queue::{LearningQueue, QueuedTask};
+    let fixture = Fixture::new(ReviewMode::Approve);
+    let source = fixture.runtime.reserve_run_id();
+    let run_id = source.to_string();
+    fixture
+        ._store
+        .handle()
+        .upsert_run_context(&storage::RunContextRecord {
+            name: run_id.clone(),
+            run_id,
+            role: "worker".into(),
+            parent_run_id: None,
+            config_json: "{}".into(),
+            checkpoints_json: "[]".into(),
+            messages_json:
+                json!([{"role":"system","content":[{"type":"text","text":"not evidence"}]}])
+                    .to_string(),
+            host_inputs_json: "[]".into(),
+            terminal_phase: "Done".into(),
+            restorable: false,
+            updated_at_ns: 10,
+        })
+        .unwrap();
+    let queue = LearningQueue::new(
+        fixture.runtime.clone(),
+        (fixture._store.handle(), fixture.config.clone()),
+        ModelPreference {
+            profile: "quick".into(),
+            model: None,
+            reasoning_effort: None,
+            daybreak: Default::default(),
+            speed: Default::default(),
+        },
+    );
+    let task = QueuedTask {
+        id: "no-evidence",
+        project: "p",
+        prompt: "task",
+        config: RunConfig::default(),
+    };
+    assert!(queue.complete_task(&task, source).await.unwrap().is_empty());
+    assert!(
+        fixture
+            .config_database()
+            .learning_job(task.id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(fixture.runtime.list_agents().is_empty());
+}
+
+#[tokio::test]
 async fn review_keeps_the_batch_private_until_atomic_publication() {
     let fixture = Fixture::new(ReviewMode::MixedReviewBatch);
     let source = fixture.start().await;
@@ -576,8 +663,14 @@ async fn learning_failure_diagnostic_carries_its_cause() {
 #[tokio::test]
 async fn self_improvement_observes_only_promoted_lessons_after_completion() {
     use runtime::self_improvement::{ImprovementPolicy, ImprovementSettings};
-    for mode in [ReviewMode::Approve, ReviewMode::Reject] {
-        let mut fixture = Fixture::new(mode);
+    for mode in [
+        ReviewMode::Approve,
+        ReviewMode::Reject,
+        ReviewMode::MixedReviewBatch,
+    ] {
+        let mut fixture = Fixture::with_runtime(mode, |runtime| {
+            runtime.with_project_slugs(Arc::new(|_| "source-project".into()))
+        });
         let drafts = fixture._dir.path().join("drafts");
         fixture.runtime = fixture.runtime.with_self_improvement(ImprovementSettings {
             writer: fixture._store.handle(),
@@ -587,19 +680,33 @@ async fn self_improvement_observes_only_promoted_lessons_after_completion() {
                 ..Default::default()
             },
         });
-        let source = fixture.start().await;
+        let source = fixture
+            .start_with(RunConfig {
+                project_root: Some(fixture._dir.path().to_path_buf()),
+                ..RunConfig::default()
+            })
+            .await;
         assert_eq!(fixture.learning(source).await, Ok(()));
-        let candidates = Database::open(&fixture.config)
-            .unwrap()
-            .improvement_candidates("p", None, 10)
+        let db = fixture.config_database();
+        assert!(
+            db.improvement_candidates("p", None, 10).unwrap().is_empty(),
+            "the bootstrap project must not receive the source's candidates"
+        );
+        let candidates = db
+            .improvement_candidates("source-project", None, 10)
             .unwrap();
-        let promoted = fixture
-            .entries()
+        let promoted_harness = fixture
+            .entries_in("source-project")
             .into_iter()
-            .filter(|entry| entry.status == MemoryStatus::Promoted)
-            .inspect(|entry| assert_eq!(entry.lesson.scope, LessonScope::Harness))
+            .filter(|entry| {
+                entry.status == MemoryStatus::Promoted && entry.lesson.scope == LessonScope::Harness
+            })
             .count();
-        assert_eq!(candidates.len(), promoted);
+        assert_eq!(
+            promoted_harness,
+            usize::from(matches!(mode, ReviewMode::Approve))
+        );
+        assert_eq!(candidates.len(), promoted_harness);
         for candidate in candidates {
             assert_eq!(candidate.code, "LessonPromoted");
             assert_eq!(candidate.run_id, Some(source.to_string()));
@@ -610,6 +717,15 @@ async fn self_improvement_observes_only_promoted_lessons_after_completion() {
             3,
             "intake must not run another model"
         );
+        let sql = rusqlite::Connection::open(&fixture.config.db_path).unwrap();
+        for table in ["issue_submission_drafts", "issue_submissions"] {
+            let rows: usize = sql
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, 0, "passive local drafts must not enter {table}");
+        }
     }
 }
 

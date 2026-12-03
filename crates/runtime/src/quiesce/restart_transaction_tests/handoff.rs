@@ -207,6 +207,25 @@ async fn planned_learning_dispatch_opens_only_after_ready_and_starts_a_fresh_att
     f.runtime = learning(f.runtime.clone(), &f, "predecessor");
     let queue = f.runtime.learning_job_queue().unwrap();
     let source = RunId::new(998);
+    f._storage
+        .handle()
+        .upsert_run_context(&storage::RunContextRecord {
+            run_id: source.to_string(),
+            role: "worker".into(),
+            name: "completed source".into(),
+            parent_run_id: None,
+            config_json: "{}".into(),
+            messages_json: serde_json::json!([{
+                "role":"assistant","content":[{"type":"text","text":"completed source evidence"}]
+            }])
+            .to_string(),
+            checkpoints_json: "[]".into(),
+            terminal_phase: "Done".into(),
+            restorable: false,
+            updated_at_ns: 1,
+            host_inputs_json: "[]".into(),
+        })
+        .unwrap();
     queue
         .admit(AdmitRequest {
             task_id: "fresh".into(),
@@ -216,7 +235,12 @@ async fn planned_learning_dispatch_opens_only_after_ready_and_starts_a_fresh_att
             project: "p".into(),
             source_run_id: source.to_string(),
             prompt: "fixed".into(),
-            evidence_json: r#"{"runs":{}}"#.into(),
+            evidence_json: f
+                .runtime
+                .freeze_run_learning(source)
+                .unwrap()
+                .to_json()
+                .unwrap(),
         })
         .unwrap();
     let started = queue
