@@ -382,6 +382,17 @@ impl Config {
         for error in problems {
             tracing::warn!(%error, "role chain is misconfigured; it fails when used");
         }
+        // A review route shared with the Worker chain is allowed: the chain is used as
+        // written, it just may not give an independent review.
+        for (prefix, overlap) in config.review_route_overlap_warnings() {
+            tracing::warn!(
+                path = %overlap.path(&prefix),
+                category = overlap.category.as_deref().unwrap_or("base"),
+                route = %overlap.route,
+                "final-review route is also in the effective Worker chain; \
+                 this configuration is accepted but the review may not be independent"
+            );
+        }
         Ok(config)
     }
 }

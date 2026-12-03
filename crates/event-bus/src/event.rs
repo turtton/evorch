@@ -542,8 +542,14 @@ pub mod diagnostic_codes {
     /// repaired target starts a new evaluation.
     pub const LANE_RESTORE_RETRY_SUPPRESSED: &str = "LaneRestoreRetrySuppressed";
 
+    /// A final Reviewer was resolved from `review_models` whose route is also in the
+    /// delegated Worker's effective chain. The configuration is used as written; this is
+    /// only a record that the review may not be independent.
+    pub const REVIEW_ROUTE_OVERLAP: &str = "ReviewRouteOverlap";
+
     /// Every code above.
     pub const ALL: &[&str] = &[
+        REVIEW_ROUTE_OVERLAP,
         LANE_STALL_CHANGED,
         LANE_NUDGE_ACCEPTED,
         LANE_INPUT_ACCEPTED,

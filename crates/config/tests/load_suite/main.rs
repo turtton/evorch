@@ -14,6 +14,7 @@ mod migration_marker_visibility;
 mod model_presets;
 mod preset_resolver;
 mod project_layout;
+mod review_route_overlap;
 mod schema_artifact;
 mod storage_thread_index;
 mod strict_rejection;

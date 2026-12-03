@@ -152,6 +152,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // restore: a legacy child Orchestrator was refused (ADR 0044); a one-time
         // migration notice, not a harness fault.
         NESTED_ORCHESTRATOR_REJECTED => Ignored,
+        // run output: the user accepted a review route shared with the Worker chain;
+        // a configuration choice, not a harness fault.
+        REVIEW_ROUTE_OVERLAP => Ignored,
         // A removed build-owned description target is expected catalog-change telemetry,
         // not evidence of a model or harness failure.
         SAVED_TOOL_DESCRIPTION_TARGET_REMOVED => Ignored,

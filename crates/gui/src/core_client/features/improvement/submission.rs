@@ -8,7 +8,8 @@ use workbench_protocol::{
         ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
         submission::{
             ConfirmIssueSubmission, GetIssueSubmission, IssuePreview, ReportImprovement,
-            ReportingMode, SubmissionState, SubmissionView,
+            ReportingMode, ResolutionDecision, ResolutionTarget, ResolveIssueSubmission,
+            SubmissionState, SubmissionView,
         },
     },
     queries::{Query, QueryReply},
@@ -33,6 +34,8 @@ pub(super) struct Tracked {
     error: Option<String>,
     check: bool,
     show_preview: bool,
+    resolution: Option<ResolutionTarget>,
+    resolution_url: Option<String>,
 }
 
 impl Tracked {
@@ -41,12 +44,14 @@ impl Tracked {
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.show_preview = false;
+        self.close();
+        self.resolution = None;
         self.check = true;
     }
 
     pub(super) fn close(&mut self) {
         self.show_preview = false;
+        self.resolution_url = None;
     }
 }
 
@@ -96,12 +101,20 @@ impl ImprovementFeature {
             },
         };
         match result {
-            Ok(SubmissionView { draft_ref, state }) if draft_ref == report.reference => {
+            Ok(SubmissionView {
+                draft_ref,
+                state,
+                resolution,
+            }) if draft_ref == report.reference => {
                 report.error = None;
                 if let Some(state) = state {
                     if !matches!(state, SubmissionState::AwaitingConfirmation { .. }) {
-                        report.close();
+                        report.show_preview = false;
                     }
+                    if report.resolution != resolution || !selected {
+                        report.resolution_url = None;
+                    }
+                    report.resolution = resolution;
                     if state == SubmissionState::Stale && selected {
                         self.detail_due = true;
                     }
@@ -168,6 +181,8 @@ impl ImprovementFeature {
                     error: None,
                     check: false,
                     show_preview: settings.mode == ReportingMode::Confirm,
+                    resolution: None,
+                    resolution_url: None,
                 },
             );
             let tag = self.tag(Pending::Submission(Request {
@@ -183,6 +198,7 @@ impl ImprovementFeature {
             return;
         };
         let mut confirm = None;
+        let mut resolve = None;
         if let Some(error) = &report.error {
             ui.label(error);
         } else {
@@ -222,14 +238,48 @@ impl ImprovementFeature {
                 }
                 Some(SubmissionState::NeedsAttention { message }) => {
                     ui.label(message);
+                    if let Some(target) = &report.resolution {
+                        if ui.button("Resolve GitHub submission…").clicked() {
+                            report.resolution_url = Some(String::new());
+                        }
+                        if let Some(url) = &mut report.resolution_url {
+                            match resolution_dialog(ui.ctx(), target, url) {
+                                ResolutionDialog::Apply(decision) => {
+                                    resolve = Some((target.attempt_id.clone(), decision))
+                                }
+                                ResolutionDialog::Close => report.resolution_url = None,
+                                ResolutionDialog::Wait => {}
+                            }
+                        }
+                    }
                 }
                 Some(SubmissionState::Stale) => {
-                    ui.label("The candidate, settings, or draft changed. Review the candidate and report again.");
+                    ui.label("This report preview has expired or changed. Review the candidate and create a new preview.");
                 }
             }
         }
         let reference = report.reference.clone();
-        if let Some(expected_digest) = confirm {
+        if let Some((expected_attempt_id, decision)) = resolve {
+            report.close();
+            report.state = None;
+            report.resolution = None;
+            let tag = self.tag(Pending::Submission(Request {
+                candidate,
+                reference: reference.clone(),
+            }));
+            ctx.command(
+                tag,
+                Command::Improvement(ImprovementCommand::ResolveIssueSubmission(
+                    ResolveIssueSubmission {
+                        operation_id: new_operation(),
+                        project: project.clone(),
+                        draft_ref: reference,
+                        expected_attempt_id,
+                        decision,
+                    },
+                )),
+            );
+        } else if let Some(expected_digest) = confirm {
             report.close();
             report.state = None;
             let tag = self.tag(Pending::Submission(Request {
@@ -311,6 +361,51 @@ fn confirmation(ctx: &egui::Context, preview: &IssuePreview) -> Decision {
         });
     if modal.should_close() {
         Decision::Close
+    } else {
+        modal.inner
+    }
+}
+
+enum ResolutionDialog {
+    Apply(ResolutionDecision),
+    Close,
+    Wait,
+}
+
+fn resolution_dialog(
+    ctx: &egui::Context,
+    target: &ResolutionTarget,
+    url: &mut String,
+) -> ResolutionDialog {
+    let modal =
+        egui::Modal::new(egui::Id::new("core-issue-submission-resolution")).show(ctx, |ui| {
+            ui.heading("Resolve GitHub submission");
+            ui.label(format!("Original destination: {}", target.repository));
+            ui.label(
+                "Check the original repository before choosing. Neither choice sends a report.",
+            );
+            ui.label("GitHub issue URL (if created)");
+            ui.add(egui::TextEdit::singleline(url).char_limit(200));
+            if ui
+                .add_enabled(
+                    !url.is_empty() && url.len() <= 200,
+                    egui::Button::new("Confirmed created — record URL"),
+                )
+                .clicked()
+            {
+                ResolutionDialog::Apply(ResolutionDecision::Created {
+                    issue_url: url.clone(),
+                })
+            } else if ui.button("Confirmed not created").clicked() {
+                ResolutionDialog::Apply(ResolutionDecision::NotCreated)
+            } else if ui.button("Cancel").clicked() {
+                ResolutionDialog::Close
+            } else {
+                ResolutionDialog::Wait
+            }
+        });
+    if modal.should_close() {
+        ResolutionDialog::Close
     } else {
         modal.inner
     }

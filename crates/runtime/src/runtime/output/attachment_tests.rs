@@ -18,10 +18,10 @@ impl AgentModel for Pending {
     fn review_models(
         &self,
         category: Option<&str>,
-    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
-        Ok(vec![config::ChainEntryConfig::route(
-            category.unwrap_or("no-category"),
-        )])
+    ) -> Result<crate::ReviewCandidates, RuntimeError> {
+        Ok(crate::ReviewCandidates::new(vec![
+            config::ChainEntryConfig::route(category.unwrap_or("no-category")),
+        ]))
     }
     fn selected_model(&self, _: Role, _: Option<&str>) -> String {
         "pending".into()

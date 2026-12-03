@@ -76,12 +76,13 @@ Point `--user-config` at a directory (for example, under `$TMPDIR`) containing a
 existing keyring entry as `credential = { type = "keyring", service = "evorch",
 account = "<existing account>" }`; do not copy credentials, and run outside the
 sandbox so Secret Service is reachable. A fixture `.agents/evorch/` is a later
-project layer and overrides user config. Keep Worker `review_models` routes out
-of the base chain or Reviewer delegation fails. Include `Cargo.lock` in Rust
-fixtures; otherwise Worker `cargo test` may change files and the trusted verifier
-rejects the trial. First use a low-budget, one-trial run to check authentication
-and recording, then start the main trial. Always use a new output directory;
-existing output directories cannot be reused.
+project layer and overrides user config. For an independent comparison, prefer
+Worker `review_models` routes that differ from the base chain; sharing a route
+is allowed but emits a warning. Include `Cargo.lock` in Rust fixtures; otherwise
+Worker `cargo test` may change files and the trusted verifier rejects the trial.
+First use a low-budget, one-trial run to check authentication and recording, then
+start the main trial. Always use a new output directory; existing output
+directories cannot be reused.
 
 ## What the comparison measures
 

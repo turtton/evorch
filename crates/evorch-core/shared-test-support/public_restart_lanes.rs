@@ -28,6 +28,7 @@ use workbench_client::{
 use workbench_protocol::{
     events::*,
     handshake::LocalSurface,
+    ids::RunId,
     namespaces::{
         ExecutionEvent,
         lanes::{LaneReportStatus, LanesEvent, LanesQuery, LanesReply, ListLanes},
@@ -217,9 +218,9 @@ pub(super) fn drive_cold(artifact: &ProductArtifact, exit: Exit) {
     drive_exit(artifact, exit != Exit::ColdOversize, exit, None);
 }
 
-fn run_parents(
-    events: &common::Subscription,
-) -> BTreeMap<workbench_protocol::ids::RunId, Option<workbench_protocol::ids::RunId>> {
+type RunParents = BTreeMap<RunId, Option<RunId>>;
+
+fn run_parents(events: &common::Subscription) -> RunParents {
     events
         .started()
         .initial_page
@@ -232,6 +233,39 @@ fn run_parents(
             _ => None,
         })
         .collect()
+}
+
+async fn wait_for_lane_graph(
+    client: &WorkbenchClient,
+    events: &mut common::Subscription,
+    root: &RunId,
+    lane: &RunId,
+) -> (RunId, RunParents) {
+    // A snapshot can use the last completed projection while a refresh is in
+    // flight. Provider arrivals fence the turns, not publication of RunChanged.
+    let mut graph = run_parents(events);
+    loop {
+        if graph.contains_key(root)
+            && graph.contains_key(lane)
+            && let Some((child, _)) = graph
+                .iter()
+                .find(|(_, parent)| parent.as_ref() == Some(lane))
+        {
+            return (child.clone(), graph);
+        }
+        match events.next().await.expect("core event stream").event {
+            UiEvent::Execution(ExecutionEvent::RunChanged { run }) => {
+                graph.insert(run.id, run.parent_run);
+            }
+            UiEvent::Projection(
+                workbench_protocol::namespaces::ProjectionEvent::ResyncRequired { .. },
+            ) => {
+                *events = subscribe(client).await;
+                graph = run_parents(events);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn check_oversize_diagnostic(log: &str, cold_child: Option<&workbench_protocol::ids::RunId>) {
@@ -413,6 +447,9 @@ fn drive_exit(
     let pid = product.pid();
     let (root, lane_record, child, old_epoch, stop_sent, connections) = rt.block_on(async {
         let desktop = connect(&ready.socket, "lane-desktop", LocalSurface::Desktop).await;
+        // Subscribe before starting the runs so this also exercises the live
+        // event path when the initial snapshot does not contain the graph.
+        let mut events = subscribe(&desktop).await;
         let root = desktop
             .command(chat("open-lane", "start the lane"))
             .await
@@ -441,35 +478,18 @@ fn drive_exit(
         };
         assert_eq!(list.items.len(), 1);
         let lane = list.items.into_iter().next().unwrap();
-        let events = subscribe(&desktop).await;
-        let child = events
-            .started()
-            .initial_page
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .find_map(|item| match item {
-                SnapshotItem::Run(run) if run.parent_run.as_ref() == lane.root_run.as_ref() => {
-                    Some(run.id.clone())
-                }
-                _ => None,
-            })
-            .expect("the live lane child is visible");
+        let lane_run = lane.root_run.as_ref().expect("lane root run");
+        let (child, graph) = wait_for_lane_graph(&desktop, &mut events, &root, lane_run).await;
         let cli = connect(&ready.socket, "lane-cli", LocalSurface::Cli).await;
         let admin = RestartAdmin::new(&cli);
         let old_epoch = cli.server_hello().instance_epoch;
         let stop_sent = Instant::now();
-        if oversize {
-            let graph = run_parents(&events);
+        let before = oversize.then(|| {
             assert_eq!(graph.len(), 3, "{graph:?}");
             assert_eq!(graph.get(&root), Some(&None));
             assert_eq!(graph.get(&child), Some(&lane.root_run));
-            assert!(
-                graph.contains_key(lane.root_run.as_ref().unwrap()),
-                "{graph:?}"
-            );
-        }
+            graph
+        });
         if exit == Exit::ColdOversize {
             // Wait for admission before releasing the streams. The child's
             // read runs once and its ToolsApplied safe point precedes the
@@ -486,7 +506,7 @@ fn drive_exit(
                 child,
                 old_epoch,
                 stop_sent,
-                ((desktop, cli, events), Some(seal)),
+                ((desktop, cli, events), Some(seal), before),
             );
         }
         if exit == Exit::PublicInterrupt {
@@ -499,7 +519,7 @@ fn drive_exit(
                 child,
                 old_epoch,
                 stop_sent,
-                ((desktop, cli, events), Some(Ok(seal))),
+                ((desktop, cli, events), Some(Ok(seal)), before),
             );
         }
         if cold {
@@ -574,11 +594,10 @@ fn drive_exit(
             child,
             old_epoch,
             stop_sent,
-            ((desktop, cli, events), None),
+            ((desktop, cli, events), None, before),
         )
     });
-    let (connections, public_seal) = connections;
-    let before = oversize.then(|| run_parents(&connections.2));
+    let (connections, public_seal, before) = connections;
     let (product, successor) = if cold {
         let exited = super::public_clean_stop::observe_exit(product);
         drop(connections);
@@ -726,8 +745,9 @@ fn drive_exit(
         }
         let lane_run = lane_record.root_run.as_ref().unwrap();
         let mut reports = if let Some(before) = before {
-            let events = subscribe(&desktop).await;
-            assert_eq!(run_parents(&events), before);
+            let mut events = subscribe(&desktop).await;
+            let (_, graph) = wait_for_lane_graph(&desktop, &mut events, &root, lane_run).await;
+            assert_eq!(graph, before);
             Some(events)
         } else {
             None

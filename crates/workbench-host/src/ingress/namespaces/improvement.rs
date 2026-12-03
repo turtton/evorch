@@ -39,6 +39,11 @@ impl CommandHost {
                 self.issue_submission()?
                     .confirm(confirm, verified, restart)?
             }
+            ImprovementCommand::ResolveIssueSubmission(resolve) => {
+                self.project_root(&resolve.project)?;
+                self.issue_submission()?
+                    .resolve(resolve, verified, restart)?
+            }
             command => {
                 let update = command.candidate_update().expect("candidate update");
                 let root = self.project_root(update.project)?;

@@ -10,6 +10,7 @@ use super::rows::{
 use crate::model::role_settings::{
     Binding as CategoryBindingConfig, Binding as RoleBindingConfig, ChainEntry as ChainEntryConfig,
     ChainPurpose, ChainRoutes, ROLES, RoleGroup, RoleInfo, RoleSettingsModel, parts, parts_mut,
+    review_route_overlap,
 };
 use crate::panes::role_settings::{
     CHAT_ROUTES, IMAGE_GENERATION_DISABLED, IMAGE_ROUTES, effort_picker, generation, optional_text,
@@ -341,6 +342,7 @@ fn detail(
         if role.key == "worker" {
             block_title(ui, "Final-review model chain");
             review_chain_editor(ui, &mut binding.review_models, false, context);
+            overlap_notice(ui, review_route_overlap(binding, None));
         }
         if let Some(categories) = categories {
             category_overrides(ui, role, binding, categories, state, context, &mut action);
@@ -635,7 +637,10 @@ fn category_overrides(
             |ui| {
                 role_column(ui, ROW_DENSE, medium(id).color(palette().TEXT));
                 if overridden {
-                    override_summary(ui, &binding, context);
+                    let overlap = (role.key == "worker")
+                        .then(|| review_route_overlap(base, Some(&binding)))
+                        .flatten();
+                    override_summary(ui, &binding, overlap.is_some(), context);
                 } else {
                     ui.label(muted(format!("Inherits {}", role.label)));
                 }
@@ -666,7 +671,12 @@ fn category_overrides(
     }
 }
 
-fn override_summary(ui: &mut egui::Ui, binding: &CategoryBindingConfig, context: &Context) {
+fn override_summary(
+    ui: &mut egui::Ui,
+    binding: &CategoryBindingConfig,
+    shared_review_route: bool,
+    context: &Context,
+) {
     if let Some(entry) = binding.models.first() {
         route_chip(ui, &entry.route);
         let missing = !context.route_names.contains(&entry.route);
@@ -678,6 +688,9 @@ fn override_summary(ui: &mut egui::Ui, binding: &CategoryBindingConfig, context:
     }
     if let Some(entry) = binding.review_models.first() {
         ui.label(muted(format!("final review: {}", entry.route)));
+    }
+    if shared_review_route {
+        warning_chip(ui, format!("{} Review route shared", icons::WARNING));
     }
     if let Some(preset) = &binding.preset {
         ui.label(muted(format!("preset {preset}")));
@@ -716,6 +729,21 @@ fn review_chain_editor(
         },
         context,
     );
+}
+
+/// Says, without blocking anything, that a final-review route is also in the Worker's
+/// model chain: the pair is saved and used as written, the review just may not be independent.
+fn overlap_notice(ui: &mut egui::Ui, route: Option<String>) {
+    let Some(route) = route else {
+        return;
+    };
+    ui.horizontal_wrapped(|ui| {
+        warning_chip(ui, format!("{} Review route shared", icons::WARNING));
+        ui.label(muted(format!(
+            "Route \u{201c}{route}\u{201d} is also in this Worker's model chain, so the review \
+             may not be independent. You can still save and use this configuration."
+        )));
+    });
 }
 
 /// Edits one category override in place, under its row, where it stays beside the role it
@@ -766,6 +794,7 @@ fn category_editor(
                 if role.key == "worker" {
                     ui.label(medium("Final-review model chain"));
                     review_chain_editor(ui, &mut draft.review_models, true, context);
+                    overlap_notice(ui, review_route_overlap(base, Some(&draft)));
                 }
                 optional_text(ui, "Category preset reference", &mut draft.preset);
                 generation(ui, &mut draft.generation);

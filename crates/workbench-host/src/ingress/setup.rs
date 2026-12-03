@@ -27,7 +27,7 @@ impl CommandHost {
             .service
             .runtime()
             .setup_workspace()
-            .ok_or_else(setup::unavailable)?
+            .ok_or_else(setup::workspace_path_unavailable)?
             .to_path_buf();
         setup::check_project(sidebar, &root)?;
         let project = setup::project();
@@ -137,7 +137,6 @@ impl CommandHost {
             expected_revision: cmd.expected_revision.as_str().into(),
             summary_fingerprint,
         });
-        setup::run_config(self.service.runtime(), sidebar, &config, &bound)?;
         if self.projects.entries().into_iter().any(|(id, path)| {
             if id == project {
                 path != root
@@ -147,6 +146,12 @@ impl CommandHost {
         }) {
             return Err(setup::denied());
         }
+        // run_config can create the workspace leaf. Check liveness both
+        // before preparing it and before committing the thread registration.
+        if let Some(summary) = &summary {
+            summary.require_live()?;
+        }
+        setup::run_config(self.service.runtime(), sidebar, &config, &bound)?;
         if let Some(summary) = &summary {
             summary.require_live()?;
         }
@@ -385,7 +390,8 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "dismiss_improvement"
             | "triage_improvement"
             | "report_improvement"
-            | "confirm_issue_submission",
+            | "confirm_issue_submission"
+            | "resolve_issue_submission",
         ) => Some(false),
         ("lanes", "manage_lane" | "close_lane" | "resume_lane_deliveries") => Some(false),
         ("lifecycle", "restart" | "quarantine" | "owned_graphs") => Some(false),
