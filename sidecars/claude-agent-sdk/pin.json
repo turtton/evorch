@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "sdk": {
+    "package": "@anthropic-ai/claude-agent-sdk",
+    "version": "0.3.329",
+    "claudeCodeVersion": "2.1.329",
+    "sdkMjsSha256": "faae08e9641391470f66a4ffe2f9e3a9a1516e30d96ecd2c7365f33ecade9933"
+  },
+  "node": { "nixpkgsAttr": "nodejs-slim_24", "series": "24" },
+  "platforms": {
+    "x86_64-linux": {
+      "package": "@anthropic-ai/claude-agent-sdk-linux-x64",
+      "loader": "ld-linux-x86-64.so.2",
+      "cliSha256": "30e2724e2aecb1bf5dc9f3130901afb71c5fa229051c190a6d7ad9aff6378d6d"
+    }
+  }
+}

@@ -284,6 +284,7 @@ pub(crate) struct Shared {
     /// Trust the host declared per canonical project root; undeclared roots keep the shared rules' trust.
     pub(crate) setup: OnceLock<(PathBuf, Arc<dyn crate::setup::SetupProposalSink>)>,
     pub(crate) discord_intake: OnceLock<Arc<dyn crate::discord_intake::DiscordIntakeAuthority>>,
+    pub(crate) setup_guide: OnceLock<Arc<dyn crate::setup::SetupGuideSource>>,
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
     pub(crate) allowed_directories: Mutex<HashMap<PathBuf, sandbox::LivePaths>>,
@@ -951,6 +952,7 @@ impl AgentRuntime {
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
                 discord_intake: OnceLock::new(),
+                setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
@@ -1406,6 +1408,7 @@ impl AgentRuntime {
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
                 discord_intake: OnceLock::new(),
+                setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),

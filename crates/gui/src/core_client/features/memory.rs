@@ -15,7 +15,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::diagnostics::read::{Phase, Read, cut_note, phase_label_retry};
-use super::layout::paged_list;
+use super::layout::{
+    ListWindow, Tail, TailAction, following, list_area, list_tail, reveal_once, row_pitch,
+};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::panes::memory_widgets::{
     ALL_STATUSES, APPROVAL_FILTERS, EMPTY, EVIDENCE, NO_PROJECT, approval_action, approval_badge,
@@ -84,6 +86,9 @@ pub struct MemoryFeature {
     /// Whether the last pass drew the lessons: showing them again reads them again.
     shown: bool,
     more_requested: bool,
+    window: ListWindow,
+    /// Counts the selections, so that each one scrolls its detail into view once.
+    reveal_serial: u64,
     selected: Option<MemoryId>,
     detail_read: Read,
     detail_request: Option<GetMemory>,
@@ -293,6 +298,7 @@ impl MemoryFeature {
         self.list_request = None;
         self.detail_request = None;
         self.items.clear();
+        self.window.reset();
         self.next_cursor = None;
         self.selected = None;
         self.detail = None;
@@ -303,6 +309,7 @@ impl MemoryFeature {
 
     fn begin_list(&mut self, ctx: &mut FeatureContext<'_>, project: ProjectId) {
         self.items.clear();
+        self.window.reset();
         self.next_cursor = None;
         let request = ListMemory {
             operation_id: self.list_read.begin("memory-list"),
@@ -386,6 +393,7 @@ impl Feature for MemoryFeature {
         self.list_read.forget();
         self.detail_read.forget();
         self.items.clear();
+        self.window.reset();
         self.next_cursor = None;
         self.detail = None;
         self.list_due = self.project.is_some();
@@ -550,18 +558,24 @@ impl Feature for MemoryFeature {
 
         self.toolbar(ui);
 
+        let mut first_page = false;
         if std::mem::take(&mut self.list_due) {
+            first_page = true;
             self.begin_list(ctx, project.clone());
         } else if self.list_read.take_ask_again()
             && let Some(request) = self.list_request.clone()
         {
+            first_page = true;
             self.ask_list(ctx, request, None);
         }
+        // A page past the ones read is asked for with the cursor that is current, and not in
+        // the frame that reads the list again from its first page.
         if std::mem::take(&mut self.more_requested)
+            && !first_page
             && let Some(request) = self.list_request.clone()
+            && let Some(cursor) = self.next_cursor.clone()
         {
-            let cursor = self.next_cursor.clone();
-            self.ask_list(ctx, request, cursor);
+            self.ask_list(ctx, request, Some(cursor));
         }
         if std::mem::take(&mut self.detail_due)
             && let Some(id) = self.selected.clone()
@@ -590,23 +604,38 @@ impl Feature for MemoryFeature {
                 ui.label(muted(format!("{} lessons{more}", self.items.len())));
             }
         }
-        if let Some(id) = self.lesson_list(ui) {
+        let followed = self.selected.is_some() || !self.update_line.is_empty();
+        if let Some(id) = self.lesson_list(ui, followed) {
             self.selected = Some(id);
+            self.reveal_serial += 1;
             self.confirm_reject = None;
             self.detail_due = true;
         }
 
-        if self.selected.is_some() {
-            ui.separator();
-            if phase_label_retry(ui, self.detail_read.phase(), "Retry detail") {
-                self.detail_due = true;
-            }
-            if let Some((state, action)) = self.lesson_detail(ui) {
-                self.confirm_reject = None;
-                self.send(ctx, project.clone(), &state, action);
-            }
+        if followed {
+            following(ui, "memory-follow", |ui| {
+                if self.selected.is_some() {
+                    ui.separator();
+                    let top = ui.cursor().min;
+                    let token = self.reveal_serial;
+                    let height = ui.spacing().interact_size.y;
+                    reveal_once(
+                        ui,
+                        "memory-follow",
+                        token,
+                        egui::Rect::from_min_size(top, egui::vec2(1.0, height)),
+                    );
+                    if phase_label_retry(ui, self.detail_read.phase(), "Retry detail") {
+                        self.detail_due = true;
+                    }
+                    if let Some((state, action)) = self.lesson_detail(ui) {
+                        self.confirm_reject = None;
+                        self.send(ctx, project.clone(), &state, action);
+                    }
+                }
+                draw_update_line(ui, &self.update_line, self.update_failed);
+            });
         }
-        draw_update_line(ui, &self.update_line, self.update_failed);
     }
 }
 
@@ -657,33 +686,49 @@ impl MemoryFeature {
     }
 
     /// The lessons, one row each; returns the lesson whose id was clicked.
-    fn lesson_list(&mut self, ui: &mut egui::Ui) -> Option<MemoryId> {
+    fn lesson_list(&mut self, ui: &mut egui::Ui, followed: bool) -> Option<MemoryId> {
         let mut open = None;
-        let items = &self.items;
+        let pitch = row_pitch(ui, 1);
+        let shown = self.window.visible(self.items.len(), pitch);
+        let ready = self.list_read.phase() == &Phase::Ready;
+        let reading = self.list_read.phase() == &Phase::Waiting
+            || self.more_requested
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::List { .. }));
+        let tail = Tail {
+            unshown: shown < self.items.len(),
+            more: self.next_cursor.is_some() && ready,
+            reading: reading && !self.items.is_empty(),
+            finished: ready && !self.items.is_empty(),
+            ..Tail::default()
+        };
+        let follows: &[&str] = if followed { &["memory-follow"] } else { &[] };
+        let items = &self.items[..shown];
         let selected = self.selected.as_ref();
-        let more = paged_list(
-            ui,
-            "memory-list",
-            self.next_cursor.is_some().then_some("Load more lessons"),
-            |ui| {
-                for item in items {
-                    ui.push_id(item.state.id.as_str(), |ui| {
-                        compact_row(ui, selected == Some(&item.state.id), |ui| {
-                            let id = egui::RichText::new(item.state.id.as_str()).monospace();
-                            if ui.add(egui::Button::new(id).frame(false)).clicked() {
-                                open = Some(item.state.id.clone());
-                            }
-                            ui.label(status_word(item.state.status));
-                            ui.label(scope_word(item.scope));
-                            approval_badge(ui, item.state.favorite);
-                            ui.add(egui::Label::new(muted(&item.preview)).truncate());
-                        });
+        let mut action = TailAction::None;
+        list_area(ui, "memory-list", follows, Some(&mut self.window), |ui| {
+            for item in items {
+                ui.push_id(item.state.id.as_str(), |ui| {
+                    compact_row(ui, selected == Some(&item.state.id), |ui| {
+                        let id = egui::RichText::new(item.state.id.as_str()).monospace();
+                        if ui.add(egui::Button::new(id).frame(false)).clicked() {
+                            open = Some(item.state.id.clone());
+                        }
+                        ui.label(status_word(item.state.status));
+                        ui.label(scope_word(item.scope));
+                        approval_badge(ui, item.state.favorite);
+                        ui.add(egui::Label::new(muted(&item.preview)).truncate());
                     });
-                }
-            },
-        );
-        if more {
-            self.more_requested = true;
+                });
+            }
+            action = list_tail(ui, &tail);
+        });
+        match action {
+            TailAction::Reveal => self.window.reveal(pitch),
+            TailAction::Next => self.more_requested = true,
+            TailAction::Retry | TailAction::None => {}
         }
         open
     }

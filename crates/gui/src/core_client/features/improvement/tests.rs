@@ -187,6 +187,9 @@ fn screen_with_reporting(issue_reporting: Option<IssueReporting>) -> TestScreen 
 }
 
 fn open_candidate(screen: &mut TestScreen, id: &str, issue_reporting: Option<IssueReporting>) {
+    // With another candidate open the list is short: the row is scrolled into it first.
+    screen.get_by_label(id).scroll_to_me();
+    screen.run();
     screen.get_by_label(id).click();
     let detail = asked(screen);
     assert_eq!(detail.len(), 1);
@@ -420,7 +423,6 @@ fn a_failed_further_page_is_retried_from_the_first_page_and_the_detail_retry_rec
             }),
         )))),
     );
-    screen.get_by_label("Load more candidates").click();
     let more = asked(&mut screen);
     assert!(matches!(
         query_of(&more[0]),
@@ -801,5 +803,119 @@ fn issue_submission_resolution_requires_a_fresh_explicit_choice_and_reconnect_on
     screen.get_by_label("This report preview has expired or changed. Review the candidate and create a new preview.");
     for req in asked(&mut screen) {
         assert!(matches!(req.request, FeatureRequest::Query(_)));
+    }
+}
+
+// Given: a long list of candidates in a pane that fills its tab, none opened
+// When: one is clicked and its detail arrives
+// Then: the detail starts inside the pane at once, with no scrolling, and the list gave up
+//       only the height the detail takes
+#[test]
+fn an_opened_candidate_is_in_view_in_a_pane_without_scrolling() {
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    screen.state_mut().in_pane = true;
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_reply(
+            &list.operation_id,
+            true,
+            (0..30)
+                .map(|n| summary(&format!("cand-{n:02}"), ImprovementStatus::New))
+                .collect(),
+        ),
+    );
+    screen.run();
+    crate::core_client::features::execution::tests::capture(&mut screen, "improvement-list");
+    open_candidate(&mut screen, "cand-00", None);
+    screen.run();
+    crate::core_client::features::execution::tests::capture(&mut screen, "improvement-detail");
+    let action = screen.get_by_label("Create draft").rect();
+    assert!(
+        action.top() >= 0.0 && action.bottom() <= 600.0,
+        "the detail is in the pane: {action:?}"
+    );
+}
+
+// Given: a pane too short to show a candidate's detail beside the list, the detail opened
+// When: the window is scrolled back up and the same candidate is selected again
+// Then: its detail is scrolled into view again, by that selection and not by the candidate's id
+#[test]
+fn selecting_the_same_candidate_again_scrolls_to_its_detail() {
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    screen.state_mut().in_pane = true;
+    screen.set_size(egui::vec2(800.0, 120.0));
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_reply(
+            &list.operation_id,
+            true,
+            (0..30)
+                .map(|n| summary(&format!("cand-{n:02}"), ImprovementStatus::New))
+                .collect(),
+        ),
+    );
+    screen.run();
+    for _ in 0..2 {
+        let unscrolled = screen
+            .get_all_by_label("cand-00")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        screen.get_all_by_label("cand-00").next().unwrap().click();
+        let detail = asked(&mut screen);
+        let Query::Improvement(ImprovementQuery::GetImprovement(get)) = query_of(&detail[0]) else {
+            panic!("a detail was expected");
+        };
+        let mut item = summary("cand-00", ImprovementStatus::New);
+        item.state.revision = Revision(5);
+        answer(
+            &mut screen,
+            detail[0].tag,
+            FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::Detail(
+                Box::new(ReadOutcome {
+                    operation: view(&get.operation_id, OperationState::Ready),
+                    data: Some(ImprovementDetail {
+                        issue_reporting: None,
+                        summary: item,
+                        evidence: BoundedText {
+                            text: "evidence".into(),
+                            total_bytes: 8,
+                            truncated: false,
+                        },
+                        draft_file: None,
+                        run: None,
+                        recent_runs: vec![],
+                        created_ms: 1,
+                        reopened_count: 0,
+                    }),
+                }),
+            )))),
+        );
+        screen.run_steps(4);
+        let scrolled = screen
+            .get_all_by_label("cand-00")
+            .next()
+            .unwrap()
+            .rect()
+            .top();
+        assert!(
+            scrolled < unscrolled - 1.0,
+            "the selection scrolled the detail into view: {unscrolled} -> {scrolled}"
+        );
+        screen.hover_at(egui::pos2(100.0, 60.0));
+        screen.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.run_steps(4);
     }
 }

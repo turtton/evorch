@@ -16,6 +16,7 @@ workbench-authority = { path = "../workbench-authority" }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
 base64 = { workspace = true }
+reqwest = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 image = { workspace = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 workbench-protocol = { path = "../workbench-protocol" }
@@ -38,8 +39,6 @@ catalog = { path = "../catalog" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
-# The Discord adapter's HTTP client (already a workspace dependency of providers).
-reqwest = { workspace = true }
 secret-guard = { path = "../secret-guard" }
 issue-report = { path = "../issue-report" }
 sha2 = { workspace = true }

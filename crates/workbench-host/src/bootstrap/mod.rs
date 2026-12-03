@@ -39,6 +39,8 @@ mod scratch_archive_tests;
 pub mod services;
 #[cfg(test)]
 mod setup_diagnostics_tests;
+#[cfg(any(test, feature = "test-support"))]
+mod setup_guide_seam;
 #[cfg(test)]
 mod setup_issue_tests;
 #[cfg(test)]
@@ -148,6 +150,16 @@ pub struct TestSeams {
 }
 
 type RuntimeObserver = Box<dyn FnOnce(&AgentRuntime) + Send>;
+
+/// Where a new setup conversation gets its model-routing reference: the fetch
+/// in production, the bundled guide (or a test's own source) in test builds.
+fn setup_guide() -> Arc<dyn runtime::setup::SetupGuideSource> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(source) = setup_guide_seam::injected() {
+        return source;
+    }
+    crate::setup::guide::default_source()
+}
 
 /// The temporary file grace configured for this core start. Every archive
 /// cleanup path of the start gets this grace, so they all read one clock.
@@ -919,6 +931,7 @@ impl BootstrappedHost {
             &options.config_dir,
             areas.settings.clone(),
             command_host.projection(),
+            setup_guide(),
         );
         // Before any run is restored: a restored run builds its first tool
         // catalog from the runtime as it is now. `None` offers nothing.
