@@ -5169,14 +5169,30 @@ async fn idle_boundary_learning_is_isolated_from_the_conversation_wire_prefix() 
 // Then: the source conversation's next request is its last request plus the new input (the
 //       sent ToolResult, system, tools, settings and cache key unchanged), the promoted
 //       project lesson enters only the new task, and the harness lesson enters nothing
+//       The input-derived mock cache must also serve the next turn from the whole input of the
+//       last request before the pass, and the run-derived affinity key (where the wire has
+//       one) must be present and unchanged.
 #[tokio::test]
 async fn a_promoted_boundary_lesson_reaches_only_new_tasks_and_leaves_the_source_prefix_alone() {
+    promoted_boundary_scenario(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn a_promoted_boundary_lesson_keeps_the_responses_prefix_and_affinity_key() {
+    promoted_boundary_scenario(Wire::Responses).await;
+}
+
+async fn promoted_boundary_scenario(wire: Wire) {
     use runtime::idle_compaction::ManualIdleClock;
     use runtime::learning_boundary::{BoundaryOutcome, IDLE_DEBOUNCE};
     const PROJECT_LESSON: &str = "Keep one small reviewed step per commit";
     const HARNESS_LESSON: &str = "The read tool needs an explicit index";
-    // The last message of the source (the assistant's answer), as the pass cites it.
-    const REFERENCE: &str = "run-1@6:m4:b0";
+    // The last message of the source (the assistant's answer), as the pass cites it. The
+    // revision part counts the saves of the run, which the Responses wire makes once more.
+    let reference = match wire {
+        Wire::ChatCompletions => "run-1@6:m4:b0",
+        Wire::Responses | Wire::Codex => "run-1@7:m4:b0",
+    };
     let call = |id: &str, name: &str, input: Value| {
         ScriptedResponse::tool_call(id, MODEL, 0, id, name, [input.to_string()])
     };
@@ -5186,10 +5202,11 @@ async fn a_promoted_boundary_lesson_reaches_only_new_tasks_and_leaves_the_source
             "submit_lesson_review",
             json!({"candidate_id":candidate,"verdict":"approve",
                    "rationale":"Checked the cited message",
-                   "evidence_refs":[REFERENCE]}),
+                   "evidence_refs":[reference]}),
         )
     };
-    let mut harness = harness(
+    let mut harness = harness_with_wire(
+        wire,
         vec![
             // The conversation: a tool round, then its answer.
             read_response(0),
@@ -5203,12 +5220,12 @@ async fn a_promoted_boundary_lesson_reaches_only_new_tasks_and_leaves_the_source
             call(
                 "stack-project",
                 "stack_lesson_candidate",
-                json!({"content":PROJECT_LESSON,"evidence_refs":[REFERENCE],"scope":"project"}),
+                json!({"content":PROJECT_LESSON,"evidence_refs":[reference],"scope":"project"}),
             ),
             call(
                 "stack-harness",
                 "stack_lesson_candidate",
-                json!({"content":HARNESS_LESSON,"evidence_refs":[REFERENCE],"scope":"harness"}),
+                json!({"content":HARNESS_LESSON,"evidence_refs":[reference],"scope":"harness"}),
             ),
             text_response("Two candidates"),
             // The independent review approves both.
@@ -5226,6 +5243,11 @@ async fn a_promoted_boundary_lesson_reaches_only_new_tasks_and_leaves_the_source
             text_response("New task answer"),
         ],
         1_000_000,
+        Arc::new(BulkRead),
+        Vec::new(),
+        None,
+        0.5,
+        |_| {},
     );
     let config = storage::StorageConfig {
         db_path: harness._directory.path().join("boundary-promote.db"),
@@ -5324,37 +5346,90 @@ async fn a_promoted_boundary_lesson_reaches_only_new_tasks_and_leaves_the_source
         .unwrap();
     harness.runtime.wait(new_task).await.unwrap();
 
-    let requests = chat_requests(&harness);
+    let requests: Vec<Value> = harness
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.path == wire.path())
+        .map(|request| request.body)
+        .collect();
     assert_eq!(requests.len(), 13);
     assert_eq!(harness.mock.remaining_scripts(), 0);
     // The conversation's request before the pass (its answer) and its next one.
-    assert_append_only(CacheProtocol::OpenAi, &requests[1], &requests[11]).unwrap();
-    assert_append_only(CacheProtocol::OpenAi, &requests[0], &requests[11]).unwrap();
-    for field in [
-        "model",
-        "tools",
-        "temperature",
-        "reasoning_effort",
-        "prompt_cache_key",
-    ] {
+    assert_append_only(wire.protocol(), &requests[1], &requests[11]).unwrap();
+    assert_append_only(wire.protocol(), &requests[0], &requests[11]).unwrap();
+    for field in ["model", "tools"] {
         assert_eq!(
             requests[0][field], requests[11][field],
             "{field} of the conversation is unchanged by the pass and its promotion"
         );
     }
-    assert_eq!(requests[0]["messages"][0], requests[11]["messages"][0]);
-    let sent_tool_result = |request: &Value| {
-        request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|message| message["role"] == "tool")
-            .cloned()
-            .collect::<Vec<_>>()
+    if matches!(wire, Wire::ChatCompletions) {
+        for field in ["temperature", "reasoning_effort"] {
+            assert_eq!(requests[0][field], requests[11][field], "{field}");
+        }
+    }
+    // The input-derived mock cache serves the next turn from the whole input of the last
+    // request that preceded the pass.
+    let usage = completed_requests(&events, root);
+    assert_eq!(usage.len(), 3, "{usage:?}");
+    assert!(
+        usage[2].1 >= usage[1].0,
+        "the conversation's whole previous input stays cached across the pass and its promotion: {usage:?}"
+    );
+    if matches!(wire, Wire::Responses) {
+        // The affinity key is the source run's, present before and after the promotion; the
+        // background pass runs under its own keys and the new task under its own.
+        for index in [0, 1, 11] {
+            assert_eq!(
+                requests[index]["prompt_cache_key"],
+                root.to_string(),
+                "request {index}"
+            );
+        }
+        assert_eq!(requests[12]["prompt_cache_key"], new_task.to_string());
+        for (index, request) in requests.iter().enumerate().take(11).skip(2) {
+            assert_ne!(
+                request["prompt_cache_key"],
+                root.to_string(),
+                "the pass is not the conversation: request {index}"
+            );
+        }
+        let developer = |request: &Value| {
+            request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["role"] == "developer")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(developer(&requests[0]), developer(&requests[11]));
+    } else {
+        assert_eq!(requests[0]["messages"][0], requests[11]["messages"][0]);
+    }
+    let sent_tool_results = |request: &Value| -> Vec<Value> {
+        match wire {
+            Wire::ChatCompletions => request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .cloned()
+                .collect(),
+            Wire::Responses | Wire::Codex => request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .cloned()
+                .collect(),
+        }
     };
+    assert!(!sent_tool_results(&requests[1]).is_empty());
     assert_eq!(
-        sent_tool_result(&requests[1]),
-        sent_tool_result(&requests[11])
+        sent_tool_results(&requests[1]),
+        sent_tool_results(&requests[11])
     );
     assert!(
         !requests[11].to_string().contains(PROJECT_LESSON),
