@@ -43,6 +43,30 @@ fn runtime_error_displays_read_in_english() {
     );
 }
 
+#[test]
+fn descriptor_format_mismatch_reads_in_english_with_serde_detail() {
+    use runtime::{RunRestoreFailure, RuntimeError};
+
+    let source = serde_json::from_str::<runtime::restore::RunRestoreDescriptor>("{}").unwrap_err();
+    let detail = source.to_string();
+    let failure = RuntimeError::RunRestoreFailed {
+        run_id: "run-7".into(),
+        reason: RunRestoreFailure::from_descriptor_decode(source),
+    };
+    let translated = english(&failure.to_string());
+    assert!(
+        translated.starts_with("Could not restore run run-7: "),
+        "{translated}"
+    );
+    assert!(translated.contains("saved format mismatch"), "{translated}");
+    assert!(translated.ends_with(&detail), "{translated}");
+    assert!(!contains_japanese(&translated), "{translated}");
+    assert!(
+        !translated.contains("(message not available in English)"),
+        "{translated}"
+    );
+}
+
 // Given: the profile validation failures routing really produces when settings are saved
 // and the models are rebuilt (RoutingError wraps the Japanese reason in English)
 // When: translated / Then: English, with the protocol names and the actual value kept

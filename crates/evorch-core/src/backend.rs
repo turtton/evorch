@@ -293,6 +293,7 @@ impl HostBackend {
                     "management facade not registered",
                 ));
             }
+            let verified = workbench_host::issue_submission::verified_local(&context);
             let provenance = context.provenance().clone();
             if self.closing.load(Ordering::SeqCst) {
                 return Err(error(ErrorCode::Busy, "core is draining"));
@@ -306,11 +307,12 @@ impl HostBackend {
                 RequestBody::Command(command) => {
                     // Reserving a NEW thread is not a claim. Existing owner rows,
                     // including released rows, remain fenced; no automatic takeover.
-                    let (reply, archive_waiting) = host.handle_request_preparing_archive(
+                    let (reply, archive_waiting) = host.handle_verified_request_preparing_archive(
                         &request.session_id,
                         &id,
                         command,
                         provenance,
+                        verified,
                     );
                     drop(host);
                     deferred = archive_waiting;
@@ -332,7 +334,7 @@ impl HostBackend {
                     }
                     // The transport's provenance, as for commands: never a surface
                     // or owner the request body names.
-                    host.handle_query(&request.session_id, &query, &provenance)
+                    host.handle_verified_query(&request.session_id, &query, &provenance, verified)
                         .map(|reply| {
                             ReplyPayload::Query(match reply {
                                 workbench_protocol::queries::QueryReply::Lifecycle(

@@ -46,6 +46,8 @@ use workbench_protocol::{
     queries::{PageRequest, Query, QueryReply},
 };
 
+mod submission;
+
 const STATUSES: [ImprovementStatus; 3] = [
     ImprovementStatus::New,
     ImprovementStatus::Reviewed,
@@ -65,6 +67,7 @@ enum Pending {
     Command(OperationId),
     /// An update asked for by its operation id.
     Update(OperationId),
+    Submission(submission::Request),
 }
 
 #[derive(Default)]
@@ -93,6 +96,7 @@ pub struct ImprovementFeature {
     to_check: BTreeSet<OperationId>,
     update_line: String,
     update_failed: bool,
+    reports: BTreeMap<ProjectId, submission::Tracked>,
 }
 
 fn new_operation() -> OperationId {
@@ -215,6 +219,11 @@ impl ImprovementFeature {
     }
 
     fn switch_project(&mut self, project: Option<ProjectId>) {
+        if let Some(old) = &self.project
+            && let Some(report) = self.reports.get_mut(old)
+        {
+            report.invalidate();
+        }
         self.project = project;
         self.list_read.forget();
         self.detail_read.forget();
@@ -307,10 +316,13 @@ impl Feature for ImprovementFeature {
     }
 
     fn reset(&mut self) {
+        self.reports
+            .values_mut()
+            .for_each(submission::Tracked::invalidate);
         // A command in flight keeps its tag: its reply, or the loss of it, says
         // what became of the update. The others are asked for by operation id.
         self.pending
-            .retain(|_, pending| matches!(pending, Pending::Command(_)));
+            .retain(|_, pending| matches!(pending, Pending::Command(_) | Pending::Submission(_)));
         for id in &self.in_flight {
             let sent = self
                 .pending
@@ -330,8 +342,19 @@ impl Feature for ImprovementFeature {
         self.detail_due = self.selected.is_some();
     }
 
+    fn disconnected(&mut self) {
+        self.reports
+            .values_mut()
+            .for_each(submission::Tracked::invalidate);
+    }
+
     fn maintain(&mut self, _ctx: &mut FeatureContext<'_>, visibility: Visibility) {
         let shown = visibility.is_visible();
+        if !shown {
+            self.reports
+                .values_mut()
+                .for_each(submission::Tracked::close);
+        }
         if shown && !self.shown {
             // What changed while the candidates were out of sight is read once they are
             // back. A read still out is answered (and asked again) by its own events.
@@ -354,6 +377,9 @@ impl Feature for ImprovementFeature {
             UiEvent::Improvement(ImprovementEvent::ImprovementUpdateCompleted { update }) => {
                 self.update_arrived(update);
             }
+            UiEvent::Improvement(ImprovementEvent::IssueSubmissionChanged { draft_ref }) => {
+                self.submission_changed(draft_ref)
+            }
             _ => {}
         }
     }
@@ -362,6 +388,10 @@ impl Feature for ImprovementFeature {
         let Some(pending) = self.pending.remove(&tag) else {
             return;
         };
+        if let Pending::Submission(request) = pending {
+            self.submission_reply(request, reply);
+            return;
+        }
         let result = match reply {
             FeatureReply::Command(result) => {
                 let Pending::Command(id) = pending else {
@@ -431,7 +461,7 @@ impl Feature for ImprovementFeature {
                     Pending::Detail { generation } => {
                         self.detail_read.fail(generation, error.message);
                     }
-                    Pending::Command(_) | Pending::Update(_) => {}
+                    Pending::Command(_) | Pending::Update(_) | Pending::Submission(_) => {}
                 }
                 return;
             }
@@ -570,6 +600,7 @@ impl Feature for ImprovementFeature {
                 self.send(ctx, project.clone(), &state, action);
             }
         }
+        self.draw_reporting(ui, ctx, &project);
         draw_update_line(ui, &self.update_line, self.update_failed);
     }
 }

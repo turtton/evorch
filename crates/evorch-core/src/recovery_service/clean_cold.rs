@@ -1,5 +1,6 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use storage::recovery::restart::clean_stop::ColdSealRejection;
 use storage::recovery::restart::{RestartDisposition, RestartMutation};
 use workbench_host::bootstrap::BootstrapError;
 
@@ -58,6 +59,11 @@ pub(super) fn classify(
     let mut seals = inputs
         .runtime
         .inspect_clean_stop_seals(boot.storage_evidence())?;
+    let verified = seals
+        .iter()
+        .map(|seal| seal.id().to_owned())
+        .collect::<BTreeSet<_>>();
+    let boot_identity = boot.storage_evidence().identity().clone();
     let db = storage::Database::open_read_only(&inputs.storage.db_path)?;
     // Both diagnostic cuts precede adoption/quarantine. Failure to read them
     // must not affect which seal or components this startup accepts.
@@ -148,9 +154,22 @@ pub(super) fn classify(
         } else {
             fallback_exclusions
         });
+    if verified.len() > 1 {
+        log_seal_rejection(ColdSealRejection::Ambiguous);
+    }
     for (id, revision) in db.cold_restart_candidates()? {
         if adopted.as_deref() != Some(&id) {
-            inputs.writer.quarantine_cold_restart(id, revision)?;
+            let rejection = if verified.contains(&id) {
+                None
+            } else {
+                db.cold_seal_rejection(&id, revision, &boot_identity)?
+            };
+            inputs
+                .writer
+                .quarantine_cold_restart(id, revision, rejection)?;
+            if let Some(reason) = rejection {
+                log_seal_rejection(reason);
+            }
         }
     }
     if let Some(id) = adopted {
@@ -180,6 +199,18 @@ pub(super) fn classify(
         refused.clear();
     }
     Ok(refused)
+}
+
+fn log_seal_rejection(reason: ColdSealRejection) {
+    let reason_kind = reason.kind();
+    if let ColdSealRejection::VersionMismatch {
+        sealed, current, ..
+    } = reason
+    {
+        tracing::warn!(target: crate::logging::RESTART_DIAGNOSTIC_TARGET, reason_kind, sealed, current, "cold startup did not adopt clean stop seal");
+    } else {
+        tracing::warn!(target: crate::logging::RESTART_DIAGNOSTIC_TARGET, reason_kind, "cold startup did not adopt clean stop seal");
+    }
 }
 
 pub(super) fn announce_needs_attention(
@@ -258,6 +289,199 @@ mod tests {
     use super::*;
     use crate::lifecycle::shutdown_watchdog::test_clock::{self, TestClock};
     use workbench_host::bootstrap::{BootstrapOptions, BootstrappedHost};
+
+    #[tokio::test]
+    async fn product_cold_start_records_an_old_seals_storage_version_mismatch() {
+        use storage::recovery::quarantine::QuarantineReason;
+        use storage::recovery::restart::RestartPhase;
+        use storage::recovery::restart::clean_stop::{ColdBoot, ColdBootIdentity};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let dir = test_socket_dir::SplitDir::new();
+        let config = core_instance::ConfigIdentity::new(dir.path()).unwrap();
+        let storage = storage::StorageConfig {
+            db_path: dir.path().join("evorch-events.db"),
+            ..Default::default()
+        };
+        let current = *storage::supported_schema_versions().unwrap().end();
+        let old = current - 2;
+        let previous = storage::Storage::open(storage.clone()).unwrap();
+        let sealed = seal_fixture(&previous.handle(), config.identity(), current);
+        // A successful seal is the previous writer's last transaction.
+        previous.close();
+
+        let id = &sealed.metadata.restart_id;
+        let db = storage::Database::open(&storage).unwrap();
+        let boot = ColdBoot::fixture(ColdBootIdentity {
+            db_identity: db.retention_identity().unwrap(),
+            config_identity: config.identity().into(),
+            epoch: 2,
+            build: "current-build".into(),
+            handoff_version: sealed.metadata.handoff_version,
+            snapshot_version: sealed.metadata.snapshot_version,
+            storage_version: current,
+        });
+        let control = db.clean_stop_seals(&boot).unwrap();
+        assert_eq!(control.len(), 1);
+        assert_eq!(control[0].id(), id);
+        db.rewrite_clean_seal_storage_version_for_test(id, old)
+            .unwrap();
+        assert!(db.clean_stop_seals(&boot).unwrap().is_empty());
+        drop(db);
+
+        let launch = core_instance::LaunchGuard::acquire(&config).unwrap();
+        let instance = Arc::new(core_instance::Instance::acquire(&launch, dir.sockets()).unwrap());
+        drop(launch);
+        let mut host = BootstrappedHost::open_cold_product(
+            BootstrapOptions {
+                config_dir: dir.path().into(),
+                project_root: dir.path().into(),
+                ownership_root: dir.sockets().join("owners"),
+            },
+            &instance.identity,
+        )
+        .await
+        .unwrap();
+        // Use the production target filter, with a synchronous writer on this current-thread runtime.
+        let log_path = dir.path().join("restart-test.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::registry().with(crate::logging::file_layer(log));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let hook = CoreGraphRecovery::for_cold_product(instance, TestClock::default().observer());
+        host.activate_cold_product(&hook).await.unwrap();
+
+        let db = storage::Database::open_read_only(&storage.db_path).unwrap();
+        let tx = db.restart_transaction(id).unwrap().unwrap();
+        assert_eq!(tx.phase, RestartPhase::Invalidated);
+        assert_eq!(tx.revision, sealed.revision + 1);
+        assert!(tx.adopted_epoch.is_none());
+        assert_eq!(
+            tx.failure_reason.unwrap(),
+            format!("clean stop seal storage_version mismatch: sealed={old}, current={current}"),
+        );
+        let graphs = db.quarantine_snapshot(10).unwrap().graphs;
+        assert_eq!(graphs.len(), 1);
+        assert_eq!(&graphs[0].restart_id, id);
+        assert_eq!(graphs[0].reason, QuarantineReason::ColdBoot);
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("storage_version mismatch"))
+            .unwrap_or_else(|| panic!("missing saved restart diagnostic: {log}"));
+        assert!(
+            line.contains(crate::logging::RESTART_DIAGNOSTIC_TARGET),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("sealed={old} current={current}")),
+            "{line}"
+        );
+        assert!(
+            !line.contains(id) && !line.contains(&sealed.metadata.config_identity),
+            "{line}"
+        );
+        host.shutdown().await.unwrap();
+    }
+
+    fn seal_fixture(
+        writer: &storage::StorageHandle,
+        config_identity: &str,
+        storage_version: u32,
+    ) -> storage::recovery::restart::RestartTransaction {
+        use storage::recovery::{
+            RECOVERY_SCHEMA_VERSION, RecoveryManifestRecord, RecoveryMemberRecord,
+            restart::{
+                RestartExpectedMember, RestartMetadata, RestartPurpose,
+                clean_stop::{Inventory, SealCommit},
+            },
+        };
+        use storage::resume_intent::ResumeIntentRecord;
+
+        let run = runtime::RunId::new(77).to_string();
+        let incarnation = "old-incarnation";
+        let intent = ResumeIntentRecord {
+            run_id: run.clone(),
+            incarnation: incarnation.into(),
+            payload: serde_json::json!({
+                "run_id": run, "incarnation": incarnation, "active": true,
+                "stop_reason": null, "tool_intent": [], "initial_input": {"id": "initial"},
+                "wait": {"kind": "admission_queued"}
+            })
+            .to_string(),
+        };
+        writer.save_resume_intent(intent, None).unwrap();
+        let id = "old-seal-fixture";
+        let metadata = RestartMetadata {
+            restart_id: id.into(),
+            capture_id: "old-capture".into(),
+            config_identity: config_identity.into(),
+            old_epoch: 1,
+            old_build: "old-build".into(),
+            purpose: RestartPurpose::CleanStop,
+            handoff_version: core_instance::handoff::HANDOFF_FORMAT_VERSION,
+            snapshot_version: crate::restart::SNAPSHOT_FORMAT_VERSION,
+            storage_version,
+            old_builtin_tool_names: BTreeSet::new(),
+            old_compiled_catalog_fingerprint: None,
+            new_compiled_catalog_fingerprint: None,
+            old_effective_tools_fingerprint: None,
+            new_effective_tools_fingerprint: None,
+        };
+        let step = |rev, mutation| writer.mutate_restart(id.into(), rev, mutation).unwrap();
+        let tx = step(None, RestartMutation::Create(Box::new(metadata)));
+        let tx = step(
+            Some(tx.revision),
+            RestartMutation::BeginCleanCapture {
+                expected: vec![RestartExpectedMember {
+                    run_id: run.clone(),
+                    incarnation: incarnation.into(),
+                    root_run_id: run.clone(),
+                    thread_id: None,
+                    intent_revision: 0,
+                    snapshot: None,
+                    clean_snapshot_header_revision: None,
+                    pending_follow_up_ids: Vec::new(),
+                    lane_id: None,
+                }],
+                inventory: Inventory {
+                    members: vec![run.clone()],
+                    edges: vec![],
+                    excluded: vec![],
+                },
+            },
+        );
+        let tx = step(
+            Some(tx.revision),
+            RestartMutation::SaveComponent(RecoveryManifestRecord {
+                manifest_id: "old-component".into(),
+                schema_version: RECOVERY_SCHEMA_VERSION,
+                committed: false,
+                superseded: false,
+                edges: vec![],
+                members: vec![RecoveryMemberRecord {
+                    run_id: run,
+                    incarnation: incarnation.into(),
+                    intent_revision: 0,
+                    snapshot: None,
+                    resume: true,
+                    record_json: "{}".into(),
+                }],
+            }),
+        );
+        let tx = step(Some(tx.revision), RestartMutation::Commit);
+        // The seal API requires a deadline; the barrier ACK is the completion signal.
+        let commit =
+            SealCommit::new(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        writer.barrier_for_clean_stop(&commit).unwrap();
+        step(
+            Some(tx.revision),
+            RestartMutation::SealCleanStop {
+                capture_digest: tx.manifest_digest.unwrap(),
+                commit,
+            },
+        )
+    }
 
     /// The production cold hook announces the teardown to its watchdog before
     /// the failed activation's cleanup is awaited. A service that stops only

@@ -197,11 +197,7 @@ impl AgentRuntime {
                 .ok_or_else(|| fail(RunRestoreFailure::MissingContext))?;
             let mut record = bundle.record.clone();
             let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-                .map_err(|error| {
-                    fail(RunRestoreFailure::CorruptContext(
-                        CorruptContextError::descriptor_json(error),
-                    ))
-                })?;
+                .map_err(|error| fail(RunRestoreFailure::from_descriptor_decode(error)))?;
             if descriptor.parent_run_id != parent || descriptor.role != record.role {
                 return Err(fail(RunRestoreFailure::CorruptContext(
                     CorruptContextError::descriptor_identity(),

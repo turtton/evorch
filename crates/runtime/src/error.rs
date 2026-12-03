@@ -5,6 +5,7 @@ use event_bus::AgentRunPhase;
 use crate::RunId;
 
 mod corrupt_context;
+use corrupt_context::same_json_failure;
 pub use corrupt_context::{CorruptContextError, CorruptContextKind};
 
 /// エージェント実行ランタイムのエラー。
@@ -204,6 +205,28 @@ pub enum RuntimeError {
     SavedCompactionFailed { run_id: String, reason: String },
 }
 
+/// The original serde failure for a descriptor rejected by the current type.
+#[derive(Debug, Clone)]
+pub struct DescriptorFormatMismatch(std::sync::Arc<serde_json::Error>);
+
+impl std::fmt::Display for DescriptorFormatMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.0.as_ref(), f)
+    }
+}
+
+impl std::error::Error for DescriptorFormatMismatch {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl PartialEq for DescriptorFormatMismatch {
+    fn eq(&self, other: &Self) -> bool {
+        same_json_failure(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RunRestoreFailure {
     #[error("{}", storage::resume_intent::REPLAY_SECRET_REASON)]
@@ -225,6 +248,10 @@ pub enum RunRestoreFailure {
     MissingContext,
     #[error("復元用コンテキストが破損しています: {0}")]
     CorruptContext(#[source] CorruptContextError),
+    #[error(
+        "保存形式の不一致のため復元できません（ビルド更新などで保存形式が変わった可能性があります）: {0}"
+    )]
+    DescriptorFormatMismatch(#[source] DescriptorFormatMismatch),
     #[error("復元できない実行設定です: {0}")]
     UnsupportedConfig(String),
     /// A saved Orchestrator with a parent predates ADR 0044 §2 and is never revived.
@@ -247,6 +274,19 @@ pub enum RunRestoreFailure {
 }
 
 impl RunRestoreFailure {
+    /// Classify a persisted descriptor decode error without retrying with an older type.
+    pub fn from_descriptor_decode(source: serde_json::Error) -> Self {
+        use serde_json::error::Category;
+        match source.classify() {
+            Category::Data => {
+                Self::DescriptorFormatMismatch(DescriptorFormatMismatch(source.into()))
+            }
+            Category::Syntax | Category::Eof | Category::Io => {
+                Self::CorruptContext(CorruptContextError::descriptor_json(source))
+            }
+        }
+    }
+
     /// The fixed, content-free class of the failure for structured logs.
     #[must_use]
     pub fn kind(&self) -> RunRestoreFailureKind {
@@ -258,6 +298,7 @@ impl RunRestoreFailure {
             Self::SnapshotConsumeFailed(_) => RunRestoreFailureKind::SnapshotConsumeFailed,
             Self::MissingContext => RunRestoreFailureKind::MissingContext,
             Self::CorruptContext(cause) => RunRestoreFailureKind::CorruptContext(cause.kind()),
+            Self::DescriptorFormatMismatch(_) => RunRestoreFailureKind::DescriptorFormatMismatch,
             Self::UnsupportedConfig(_) => RunRestoreFailureKind::UnsupportedConfig,
             Self::NestedOrchestrator { .. } => RunRestoreFailureKind::NestedOrchestrator,
             Self::StoppedByOperator => RunRestoreFailureKind::StoppedByOperator,
@@ -277,6 +318,7 @@ pub enum RunRestoreFailureKind {
     SnapshotConsumeFailed,
     MissingContext,
     CorruptContext(CorruptContextKind),
+    DescriptorFormatMismatch,
     UnsupportedConfig,
     NestedOrchestrator,
     StoppedByOperator,
@@ -296,6 +338,7 @@ impl RunRestoreFailureKind {
             Self::SnapshotConsumeFailed => "snapshot_consume_failed",
             Self::MissingContext => "missing_context",
             Self::CorruptContext(kind) => kind.as_str(),
+            Self::DescriptorFormatMismatch => "descriptor_format_mismatch",
             Self::UnsupportedConfig => "unsupported_config",
             Self::NestedOrchestrator => "nested_orchestrator",
             Self::StoppedByOperator => "stopped_by_operator",

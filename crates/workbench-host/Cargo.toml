@@ -38,9 +38,10 @@ catalog = { path = "../catalog" }
 serde_json = { workspace = true }
 serde = { workspace = true }
 secret-guard = { path = "../secret-guard" }
+issue-report = { path = "../issue-report" }
 sha2 = { workspace = true }
 storage = { path = "../storage" }
-tokio = { workspace = true, features = ["sync", "rt"] }
+tokio = { workspace = true, features = ["sync", "rt", "time", "io-util"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 

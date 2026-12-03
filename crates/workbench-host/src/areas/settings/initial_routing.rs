@@ -358,6 +358,7 @@ impl SettingsArea {
                 },
             ),
             None,
+            None,
             Some(SetupProposal {
                 source,
                 review: workbench_protocol::conversation::SetupReview {

@@ -178,6 +178,10 @@ impl From<SaveError> for Failure {
                 code: ErrorCode::PermissionDenied,
                 message: "restart targets may only be changed in local config files".into(),
             },
+            SaveError::IssueSubmission => Self {
+                code: ErrorCode::PermissionDenied,
+                message: "issue submission settings require a verified local human".into(),
+            },
             SaveError::Io(message) => Self {
                 code: ErrorCode::StorageUnavailable,
                 message,
@@ -271,14 +275,16 @@ impl SettingsArea {
         &self,
         command: SettingsCommand,
         accepted: Option<HostCommandPermit>,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
     ) -> Result<Submitted, WorkbenchError> {
-        self.submit_inner(command, accepted, None)
+        self.submit_inner(command, accepted, verified, None)
     }
 
     fn submit_inner(
         &self,
         command: SettingsCommand,
         accepted: Option<HostCommandPermit>,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
         proposal: Option<initial_routing::SetupProposal>,
     ) -> Result<Submitted, WorkbenchError> {
         let inner = self.inner()?;
@@ -330,7 +336,7 @@ impl SettingsArea {
             inner
                 .tasks
                 .spawn_counted_tracked("settings-operation", accepted, move |_stop| {
-                    task.run(task_id, command, proposal)
+                    task.run(task_id, command, verified, proposal)
                 });
         if let Err(refused) = spawned {
             lock(&inner.state).operations.forget(&id);
@@ -451,6 +457,7 @@ impl Inner {
         self: Arc<Self>,
         id: OperationId,
         command: SettingsCommand,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
         proposal: Option<initial_routing::SetupProposal>,
     ) -> Result<(), BootstrapError> {
         let review = proposal
@@ -466,7 +473,7 @@ impl Inner {
                     Err((failure, written)) => (Err(failure), written),
                 }
             }
-            command => (self.execute(command).await, None),
+            command => (self.execute(command, verified).await, None),
         };
         let ready = outcome.is_ok();
         self.finish(&id, outcome, written);
@@ -478,7 +485,11 @@ impl Inner {
         Ok(())
     }
 
-    async fn execute(&self, command: SettingsCommand) -> Result<Done, Failure> {
+    async fn execute(
+        &self,
+        command: SettingsCommand,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
+    ) -> Result<Done, Failure> {
         match command {
             SettingsCommand::RefreshSettings(_) => {
                 self.reread().await?;
@@ -492,7 +503,7 @@ impl Inner {
                 let guard = self.writer.clone().lock_owned().await;
                 let revision = Self::blocking(move || {
                     let _writer = guard;
-                    store.save_document(&save.expected_revision, &save.text)
+                    store.save_document(&save.expected_revision, &save.text, verified.as_ref())
                 })
                 .await?
                 .map_err(Failure::from)?;
@@ -549,36 +560,40 @@ impl Inner {
                 })
             }
             SettingsCommand::ReloadModels(_) => self.reload_models().await,
-            SettingsCommand::SaveFeatureSettings(save) => self.save_feature_settings(save).await,
+            SettingsCommand::SaveFeatureSettings(save) => {
+                self.save_feature_settings(save, verified).await
+            }
             SettingsCommand::SaveRoute(save) => {
                 let expected = save.expected_revision.clone();
-                self.save_binding_edit(&expected, move |text| {
+                self.save_binding_edit(&expected, verified, move |text| {
                     bindings::save_route_text(text, &save)
                 })
                 .await
             }
             SettingsCommand::DeleteRoute(delete) => {
                 let expected = delete.expected_revision.clone();
-                self.save_binding_edit(&expected, move |text| {
+                self.save_binding_edit(&expected, verified, move |text| {
                     bindings::delete_route_text(text, &delete)
                 })
                 .await
             }
             SettingsCommand::SaveRoleBinding(save) => {
                 let expected = save.expected_revision.clone();
-                self.save_binding_edit(&expected, move |text| bindings::save_role_text(text, &save))
-                    .await
+                self.save_binding_edit(&expected, verified, move |text| {
+                    bindings::save_role_text(text, &save)
+                })
+                .await
             }
             SettingsCommand::CreateRoleProfile(create) => {
                 let expected = create.expected_revision.clone();
-                self.save_binding_edit(&expected, move |text| {
+                self.save_binding_edit(&expected, verified, move |text| {
                     bindings::create_profile_text(text, &create)
                 })
                 .await
             }
             SettingsCommand::DeleteRoleProfile(delete) => {
                 let expected = delete.expected_revision.clone();
-                self.save_binding_edit(&expected, move |text| {
+                self.save_binding_edit(&expected, verified, move |text| {
                     bindings::delete_profile_text(text, &delete)
                 })
                 .await
@@ -593,6 +608,7 @@ impl Inner {
     async fn save_binding_edit(
         &self,
         expected: &SettingsRevision,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
         edit: impl FnOnce(&str) -> Result<String, SaveError> + Send + 'static,
     ) -> Result<Done, Failure> {
         let store = self.store.clone();
@@ -600,7 +616,7 @@ impl Inner {
         let quoted = expected.clone();
         let revision = Self::blocking(move || {
             let _writer = guard;
-            store.save_edited(&quoted, |text, _| edit(text), |_| Ok(()))
+            store.save_edited(&quoted, verified.as_ref(), |text, _| edit(text), |_| Ok(()))
         })
         .await?
         .map_err(Failure::from)?;

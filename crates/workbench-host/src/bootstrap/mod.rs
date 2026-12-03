@@ -92,13 +92,25 @@ fn known_projects(options: &BootstrapOptions) -> Result<KnownProjects, Bootstrap
     let mut projects = StaticProjects::default();
     let mut access = Vec::new();
     let path = options.config_dir.join("sidebar.json");
-    match std::fs::read(path) {
+    match std::fs::read(&path) {
         Ok(bytes) => {
             // Read only project declarations, not GUI drafts/family state. Never write
             // sidebar.json or infer permission to claim a thread from its presence.
             for project in serde_json::from_slice::<Sidebar>(&bytes)?.projects {
                 if project.repo_root.is_absolute() {
                     if project.id.as_str() == crate::setup::PROJECT {
+                        // Recovery needs the directory entry, but a saved project
+                        // cannot grant ordinary workspace access to this root.
+                        let verified = core_instance::ConfigIdentity::new(&options.config_dir)
+                            .and_then(|identity| identity.support_workspace_path())
+                            .is_ok_and(|root| {
+                                root == project.repo_root
+                                    && crate::setup::check_project(&path, &root).is_ok()
+                                    && core_instance::prepare_support_workspace(&root).is_ok()
+                            });
+                        if verified {
+                            projects.insert(&project.id, project.repo_root);
+                        }
                         continue;
                     }
                     access.push((project.repo_root.clone(), project.access));

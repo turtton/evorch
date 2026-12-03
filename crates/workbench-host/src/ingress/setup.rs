@@ -325,7 +325,11 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
         ) => Some(false),
         (
             "improvement",
-            "mark_improvement_reviewed" | "dismiss_improvement" | "triage_improvement",
+            "mark_improvement_reviewed"
+            | "dismiss_improvement"
+            | "triage_improvement"
+            | "report_improvement"
+            | "confirm_issue_submission",
         ) => Some(false),
         ("lanes", "manage_lane" | "close_lane" | "resume_lane_deliveries") => Some(false),
         ("lifecycle", "restart" | "quarantine" | "owned_graphs") => Some(false),
@@ -403,9 +407,10 @@ impl<'a> Targets<'a> {
                 for (key, val) in fields {
                     let dest = match key.as_str() {
                         "project" | "project_id" => Some(&mut self.projects),
-                        "thread" | "thread_id" | "source_thread" | "destination_thread"
-                        | "target_thread" | "lead_thread" | "lead_thread_id" | "family" | "key"
-                        | "parent_thread" | "also_for" | "destination" => Some(&mut self.threads),
+                        "thread" | "thread_id" | "thread_ids" | "threads" | "source_thread"
+                        | "destination_thread" | "target_thread" | "lead_thread"
+                        | "lead_thread_id" | "family" | "key" | "parent_thread" | "also_for"
+                        | "destination" => Some(&mut self.threads),
                         "run"
                         | "run_id"
                         | "run_ids"

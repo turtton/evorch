@@ -105,6 +105,7 @@ pub(super) enum SaveError {
     Invalid(String),
     /// The restart targets would change.
     RestartTargets,
+    IssueSubmission,
     /// The file could not be read or written.
     Io(String),
     /// The file has no such provider.
@@ -277,6 +278,7 @@ impl ConfigStore {
         &self,
         expected: &SettingsRevision,
         text: &str,
+        verified: Option<&crate::issue_submission::VerifiedLocal>,
     ) -> Result<SettingsRevision, SaveError> {
         let current = self.read()?;
         if &revision_of(&current) != expected {
@@ -290,6 +292,7 @@ impl ConfigStore {
         // only drops (an unknown field): a file that passed only the lenient
         // one would be saved and then not start.
         self.strict_check(text)?;
+        self.guard_issue_submission(&current_text, text, &effective, verified)?;
         self.write(text, expected)?;
         Ok(revision_of(text.as_bytes()))
     }
@@ -470,6 +473,7 @@ impl ConfigStore {
     pub(super) fn save_edited(
         &self,
         expected: &SettingsRevision,
+        verified: Option<&crate::issue_submission::VerifiedLocal>,
         edit: impl FnOnce(&str, &Config) -> Result<String, SaveError>,
         verify: impl FnOnce(&Config) -> Result<(), SaveError>,
     ) -> Result<SettingsRevision, SaveError> {
@@ -486,6 +490,7 @@ impl ConfigStore {
         self.guard_restart_targets(&current_text, &text, &effective)?;
         self.strict_check(&text)?;
         if text != current_text {
+            self.guard_issue_submission(&current_text, &text, &effective, verified)?;
             self.write(&text, expected)?;
         }
         Ok(revision_of(text.as_bytes()))
@@ -797,6 +802,34 @@ impl ConfigStore {
     /// file's own text and the effective configuration, so neither a key moved
     /// between layers nor a spelling the parser reads differently gets through.
     /// An omission counts as a removal.
+    fn guard_issue_submission(
+        &self,
+        current_text: &str,
+        candidate_text: &str,
+        effective: &Config,
+        verified: Option<&crate::issue_submission::VerifiedLocal>,
+    ) -> Result<(), SaveError> {
+        if verified.is_some_and(crate::issue_submission::VerifiedLocal::is_live)
+            || current_text == candidate_text
+        {
+            return Ok(());
+        }
+        let section = |text: &str| {
+            let mut parsed: toml::Table =
+                toml::from_str(text).map_err(|_| SaveError::IssueSubmission)?;
+            Ok::<_, SaveError>(parsed.remove("issue_submission"))
+        };
+        if section(current_text)? != section(candidate_text)? {
+            return Err(SaveError::IssueSubmission);
+        }
+        let baseline =
+            Config::load_unresolved(&self.options()).unwrap_or_else(|_| (*self.startup).clone());
+        if baseline.issue_submission != effective.issue_submission {
+            return Err(SaveError::IssueSubmission);
+        }
+        Ok(())
+    }
+
     fn guard_restart_targets(
         &self,
         current_text: &str,
@@ -1189,16 +1222,81 @@ mod tests {
     }
 
     #[test]
+    fn issue_submission_raw_and_typed_saves_require_live_local_authority() {
+        use workbench_authority::{IngressContext, test_support};
+        use workbench_protocol::{
+            envelope::{Provenance, Surface},
+            ids::{ClientId, RunId},
+        };
+
+        const BEFORE: &str = "version = 3\n[issue_submission]\nmode = 'confirm'\n";
+        const AFTER: &str = "version = 3\n[issue_submission]\nmode = 'auto'\n";
+        const REMOVED: &str = "version = 3\n";
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            std::fs::write(store.path(), BEFORE).unwrap();
+            let dropins = dir.path().join("config.d");
+            std::fs::create_dir(&dropins).unwrap();
+            // The raw section may not be changed or deleted even when a
+            // later user layer hides the change in the effective settings.
+            std::fs::write(dropins.join("after.toml"), BEFORE).unwrap();
+
+            let person = || Provenance::human(Surface::Desktop, ClientId::new("operator").unwrap());
+            let (authority, lease) = test_support::local();
+            let save = |next: &str, proof: Option<&crate::issue_submission::VerifiedLocal>| {
+                let revision = store.revision().unwrap();
+                if typed {
+                    store.save_edited(&revision, proof, |_, _| Ok(next.to_owned()), |_| Ok(()))
+                } else {
+                    store.save_document(&revision, next, proof)
+                }
+            };
+            for forged in [
+                IngressContext::unverified(person()),
+                IngressContext::system(person()),
+                IngressContext::new(
+                    Provenance::agent(RunId::new("agent").unwrap()),
+                    authority.clone(),
+                ),
+            ] {
+                let proof = crate::issue_submission::verified_local(&forged);
+                assert!(matches!(
+                    save(AFTER, proof.as_ref()),
+                    Err(SaveError::IssueSubmission)
+                ));
+                assert!(matches!(
+                    save(REMOVED, proof.as_ref()),
+                    Err(SaveError::IssueSubmission)
+                ));
+                assert_eq!(store.read().unwrap(), BEFORE.as_bytes());
+            }
+            let unrelated = format!("{BEFORE}\n[core]\nidle_grace_secs = 5\n");
+            assert!(save(&unrelated, None).is_ok());
+            let proof =
+                crate::issue_submission::verified_local(&IngressContext::new(person(), authority))
+                    .unwrap();
+            assert!(save(AFTER, Some(&proof)).is_ok());
+            lease.revoke();
+            assert!(matches!(
+                save(REMOVED, Some(&proof)),
+                Err(SaveError::IssueSubmission)
+            ));
+            assert_eq!(store.read().unwrap(), AFTER.as_bytes());
+        }
+    }
+
+    #[test]
     fn a_save_changes_the_revision_and_a_stale_one_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let empty = store.revision().unwrap();
         let first = store
-            .save_document(&empty, "version = 2\n[core]\nidle_grace_secs = 5\n")
+            .save_document(&empty, "version = 2\n[core]\nidle_grace_secs = 5\n", None)
             .unwrap();
         assert_ne!(first, empty);
         assert!(matches!(
-            store.save_document(&empty, "version = 2\n"),
+            store.save_document(&empty, "version = 2\n", None),
             Err(SaveError::Stale)
         ));
         assert_eq!(store.revision().unwrap(), first);
@@ -1219,7 +1317,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    store.save_document(&revision, text),
+                    store.save_document(&revision, text, None),
                     Err(SaveError::RestartTargets)
                 ),
                 "{text}"
@@ -1231,7 +1329,7 @@ mod tests {
         }
         // Keeping them as they are, in another spelling, is allowed.
         let kept = "version = 2\n[core]\nidle_grace_secs = 9\n[core.restart.targets.web]\npath = \"/usr/bin/true\"\n";
-        assert!(store.save_document(&revision, kept).is_ok());
+        assert!(store.save_document(&revision, kept, None).is_ok());
     }
 
     #[test]
@@ -1249,13 +1347,13 @@ mod tests {
             ("300", "301"),
         ] {
             assert!(matches!(
-                store.save_document(&revision, &original.replace(old, new)),
+                store.save_document(&revision, &original.replace(old, new), None),
                 Err(SaveError::RestartTargets)
             ));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         }
         let kept = format!("{original}\n[core]\nidle_grace_secs = 9\n");
-        assert!(store.save_document(&revision, &kept).is_ok());
+        assert!(store.save_document(&revision, &kept, None).is_ok());
     }
 
     #[test]
@@ -1264,7 +1362,7 @@ mod tests {
         let store = store(dir.path());
         let revision = store.revision().unwrap();
         assert!(matches!(
-            store.save_document(&revision, "version = 2\n[core\n"),
+            store.save_document(&revision, "version = 2\n[core\n", None),
             Err(SaveError::Invalid(_))
         ));
         assert!(!dir.path().join(CONFIG_FILE).exists());
@@ -1337,7 +1435,7 @@ mod tests {
         let empty = store.revision().unwrap();
         external_edit_before_replace(&store, dir.path(), EXTERNAL);
         assert!(matches!(
-            store.save_document(&empty, "version = 2\n[core]\nidle_grace_secs = 5\n"),
+            store.save_document(&empty, "version = 2\n[core]\nidle_grace_secs = 5\n", None),
             Err(SaveError::Stale)
         ));
         assert_eq!(
@@ -1359,6 +1457,7 @@ mod tests {
         external_edit_before_replace(&store, dir.path(), EXTERNAL);
         let saved = store.save_edited(
             &revision,
+            None,
             |_, _| Ok("version = 2\n[core]\nidle_grace_secs = 5\n".into()),
             |_| Ok(()),
         );
@@ -1503,7 +1602,7 @@ mod tests {
         std::fs::write(dir.path().join(&temporary), "left").unwrap();
         let store = store(dir.path());
         let empty = store.revision().unwrap();
-        store.save_document(&empty, "version = 2\n").unwrap();
+        store.save_document(&empty, "version = 2\n", None).unwrap();
         store
             .save_provider(&store.revision().unwrap(), None, &provider_input("local"))
             .unwrap();

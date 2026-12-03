@@ -93,6 +93,15 @@ enum Command {
         Option<String>,
         ReplyTx<crate::improvement::ImprovementRecordOutcome>,
     ),
+    SaveIssueDraft(
+        Box<(crate::issue_submissions::DraftRecord, String)>,
+        ReplyTx<crate::issue_submissions::DraftState>,
+    ),
+    ClaimIssue(
+        crate::issue_submissions::ClaimRequest,
+        ReplyTx<crate::issue_submissions::Claim>,
+    ),
+    FinishIssue(crate::issue_submissions::FinishRequest, ReplyTx<bool>),
     SetImprovementStatus(String, crate::improvement::ImprovementStatus, ReplyTx<bool>),
     AttachImprovementDraft(String, String, ReplyTx<bool>),
     UpdateMemory(
@@ -1397,6 +1406,28 @@ impl StorageHandle {
         self.request(|reply| {
             Command::RecordImprovementCandidate(project.into(), candidate, policy, None, reply)
         })
+    }
+
+    pub fn save_issue_draft(
+        &self,
+        draft: crate::issue_submissions::DraftRecord,
+        epoch: String,
+    ) -> Result<crate::issue_submissions::DraftState, StorageError> {
+        self.request(|reply| Command::SaveIssueDraft(Box::new((draft, epoch)), reply))
+    }
+
+    pub fn claim_issue(
+        &self,
+        request: crate::issue_submissions::ClaimRequest,
+    ) -> Result<crate::issue_submissions::Claim, StorageError> {
+        self.request(|reply| Command::ClaimIssue(request, reply))
+    }
+
+    pub fn finish_issue(
+        &self,
+        request: crate::issue_submissions::FinishRequest,
+    ) -> Result<bool, StorageError> {
+        self.request(|reply| Command::FinishIssue(request, reply))
     }
 
     /// Set the review state, returning false when the candidate does not exist.

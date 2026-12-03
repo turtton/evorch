@@ -42,7 +42,10 @@ impl AgentRuntime {
             return Ok(None);
         };
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-            .map_err(|error| fail(CorruptContextError::descriptor_json(error)))?;
+            .map_err(|error| RuntimeError::RunRestoreFailed {
+                run_id: run_id.to_string(),
+                reason: RunRestoreFailure::from_descriptor_decode(error),
+            })?;
         let view_descriptor = RunRestoreDescriptor {
             interrupted_tool_calls: Vec::new(),
             ..descriptor.clone()

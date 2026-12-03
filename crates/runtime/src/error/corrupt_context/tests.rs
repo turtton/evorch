@@ -22,6 +22,55 @@ fn chain<'a>(error: &'a (dyn Error + 'static)) -> Vec<&'a (dyn Error + 'static)>
 }
 
 #[test]
+fn descriptor_decode_distinguishes_data_errors_and_preserves_the_serde_cause() {
+    use serde_json::error::Category;
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DescriptorField {
+        #[serde(rename = "scope")]
+        _scope: String,
+    }
+
+    let decode = |json| serde_json::from_str::<DescriptorField>(json).unwrap_err();
+    for (json, category) in [
+        ("{}", Category::Data),
+        (r#"{"scope":"project","extra":true}"#, Category::Data),
+        (r#"{"scope":17}"#, Category::Data),
+        (r#"{"scope":?}"#, Category::Syntax),
+        (r#"{"scope":"#, Category::Eof),
+    ] {
+        let serde_error = decode(json);
+        let detail = serde_error.to_string();
+        assert_eq!(serde_error.classify(), category);
+        let reason = RunRestoreFailure::from_descriptor_decode(serde_error);
+        let cloned = reason.clone();
+        assert_eq!(
+            cloned,
+            RunRestoreFailure::from_descriptor_decode(decode(json))
+        );
+        let source = chain(&cloned)
+            .into_iter()
+            .find_map(|cause| cause.downcast_ref::<serde_json::Error>())
+            .unwrap();
+        assert_eq!(source.classify(), category);
+        let display = cloned.to_string();
+        assert!(display.ends_with(&detail));
+        if category == Category::Data {
+            assert_eq!(cloned.kind().as_str(), "descriptor_format_mismatch");
+            assert!(display.contains("保存形式の不一致"));
+            assert!(!display.contains("破損"));
+        } else {
+            assert_eq!(cloned.kind().as_str(), "corrupt_descriptor_json");
+            assert!(display.contains("破損"));
+        }
+    }
+    assert_ne!(
+        RunRestoreFailure::from_descriptor_decode(decode("{}")),
+        RunRestoreFailure::from_descriptor_decode(decode("\n{}"))
+    );
+}
+
+#[test]
 fn display_is_the_detail_the_failure_has_always_shown() {
     let storage = StorageError::Io("disk gone".into());
     let tool = ToolError::Io {
