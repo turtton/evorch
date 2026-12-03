@@ -5,8 +5,10 @@ use http::{Request, Response, StatusCode};
 use std::{
     future::poll_fn,
     sync::atomic::{AtomicUsize, Ordering},
+    task::Poll,
 };
 use tokio::{
+    io::{self, AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
@@ -38,6 +40,32 @@ impl LoopbackTls {
     pub(super) async fn start<H1, F1, H2, F2>(
         h1_only: bool,
         cut_first_h2_hello: bool,
+        h1: H1,
+        h2: H2,
+    ) -> Self
+    where
+        H1: Fn(Socket) -> F1 + Send + Sync + 'static,
+        F1: Future<Output = ()> + Send + 'static,
+        H2: Fn(Incoming) -> F2 + Send + Sync + 'static,
+        F2: Future<Output = Close> + Send + 'static,
+    {
+        Self::start_inner(h1_only, cut_first_h2_hello, false, h1, h2).await
+    }
+
+    pub(super) async fn buffered_h2<H1, F1, H2, F2>(h1: H1, h2: H2) -> Self
+    where
+        H1: Fn(Socket) -> F1 + Send + Sync + 'static,
+        F1: Future<Output = ()> + Send + 'static,
+        H2: Fn(Incoming) -> F2 + Send + Sync + 'static,
+        F2: Future<Output = Close> + Send + 'static,
+    {
+        Self::start_inner(false, false, true, h1, h2).await
+    }
+
+    async fn start_inner<H1, F1, H2, F2>(
+        h1_only: bool,
+        cut_first_h2_hello: bool,
+        buffered_h2: bool,
         h1: H1,
         h2: H2,
     ) -> Self
@@ -88,9 +116,17 @@ impl LoopbackTls {
                                     return;
                                 }
                             }
-                            let Ok(socket) = start.into_stream(config).await else { return };
+                            let Ok(mut socket) = start.into_stream(config).await else { return };
                             if socket.get_ref().1.alpn_protocol() == Some(b"h2") {
-                                serve_h2(socket, &stats, &*h2).await;
+                                if buffered_h2 {
+                                    let (server, mut relay) = io::duplex(64 * 1024);
+                                    let _ = tokio::join!(
+                                        serve_h2(server, &stats, &*h2, true),
+                                        io::copy_bidirectional(&mut relay, &mut socket),
+                                    );
+                                } else {
+                                    serve_h2(socket, &stats, &*h2, false).await;
+                                }
                             } else {
                                 h1(socket).await;
                             }
@@ -146,9 +182,10 @@ impl LoopbackTls {
 }
 
 async fn serve_h2<F: Future<Output = Close> + Send>(
-    socket: Socket,
+    socket: impl AsyncRead + AsyncWrite + Unpin,
     stats: &Stats,
     handler: &impl Fn(Incoming) -> F,
+    buffered: bool,
 ) {
     let Ok(mut conn) = h2::server::Builder::new()
         .initial_window_size(1024)
@@ -182,8 +219,19 @@ async fn serve_h2<F: Future<Output = Close> + Send>(
     tokio::pin!(run);
     tokio::select! {
         biased;
-        result = &mut run => {
-            if let Close::Flush = result {
+        result = &mut run => match result {
+            Close::Cut => {},
+            Close::Flush => { let _ = poll_fn(|cx| conn.poll_closed(cx)).await; }
+            Close::FlushThenReset(mut send) => {
+                assert!(buffered);
+                // send_reset drops unsent frames in h2. Flush the small fixture
+                // response into the in-memory socket, then queue the reset
+                // before yielding to the TLS relay in this task.
+                poll_fn(|cx| {
+                    assert!(conn.poll_closed(cx).is_pending());
+                    Poll::Ready(())
+                }).await;
+                send.send_reset(h2::Reason::NO_ERROR);
                 let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
             }
         },
@@ -197,6 +245,7 @@ async fn serve_h2<F: Future<Output = Close> + Send>(
 pub(super) enum Close {
     Flush,
     Cut,
+    FlushThenReset(h2::SendStream<Bytes>),
 }
 
 pub(super) struct Incoming {

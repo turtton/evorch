@@ -50,7 +50,7 @@ impl Inbound {
         }
     }
 
-    async fn finish(self, outbound: &mut Outbound) -> Result<(), ProviderError> {
+    async fn finish(self, outbound: &mut Outbound, end: ResponseEnd) -> Result<(), ProviderError> {
         match self {
             Self::H1(body) => {
                 drop(body);
@@ -59,11 +59,17 @@ impl Inbound {
             Self::H2 { body, _lease } => {
                 let start = tokio::time::Instant::now();
                 outbound.finish().await?;
-                body.finish(outbound::DRAIN_TIMEOUT.saturating_sub(start.elapsed()))
+                body.finish(end, outbound::DRAIN_TIMEOUT.saturating_sub(start.elapsed()))
                     .await
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseEnd {
+    Connect,
+    Eof,
 }
 
 fn run_rpc(
@@ -149,7 +155,7 @@ struct Run {
     content: Vec<ContentBlock>,
     usage: Usage,
     turn_ended: bool,
-    ended: bool,
+    ended: Option<ResponseEnd>,
     completed: bool,
     arguments_finalized: bool,
     seen_execs: HashSet<u64>,
@@ -208,7 +214,7 @@ pub(super) async fn start(
         content: Vec::new(),
         usage: Usage::default(),
         turn_ended: false,
-        ended: false,
+        ended: None,
         completed: false,
         arguments_finalized: false,
         seen_execs: HashSet::new(),
@@ -244,7 +250,7 @@ impl Run {
             if self.completed {
                 return Ok(None);
             }
-            if self.ended {
+            if let Some(end) = self.ended {
                 if !self.turn_ended {
                     return Err(protocol_error("Cursor stream ended before turnEnded"));
                 }
@@ -268,7 +274,7 @@ impl Run {
                     self.inbound
                         .take()
                         .expect("finish once")
-                        .finish(&mut self.outbound)
+                        .finish(&mut self.outbound, end)
                         .await?;
                     self.arguments_finalized = true;
                     if !self.events.is_empty() {
@@ -315,7 +321,7 @@ impl Run {
                         if !self.buffer.is_empty() {
                             return Err(protocol_error("Cursor data after Connect end frame"));
                         }
-                        self.ended = true;
+                        self.ended = Some(ResponseEnd::Connect);
                     } else if flags == 0 {
                         self.message(&payload).await?;
                     } else {
@@ -333,7 +339,7 @@ impl Run {
                         if self.buffer.len().saturating_add(bytes.len()) > wire::MAX_FRAME * 2 { return Err(protocol_error("Cursor stream buffer exceeds size limit")); }
                         self.buffer.extend_from_slice(&bytes);
                     }
-                    None => { if !self.buffer.is_empty() { return Err(protocol_error("Truncated Cursor Connect frame")); } self.ended = true; }
+                    None => { if !self.buffer.is_empty() { return Err(protocol_error("Truncated Cursor Connect frame")); } self.ended = Some(ResponseEnd::Eof); }
                 },
                 _ = self.heartbeat.tick() => self.outbound.heartbeat(),
             }

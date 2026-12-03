@@ -349,6 +349,85 @@ async fn h2_disconnect_after_post_and_reset_after_delta_only_affect_next_run() {
 }
 
 #[tokio::test]
+async fn h2_no_error_reset_after_successful_trailers_keeps_h2_available() {
+    let calls = Arc::new(H1Calls::default());
+    let server = LoopbackTls::buffered_h2(
+        {
+            let calls = calls.clone();
+            move |socket| h1(socket, calls.clone(), 200)
+        },
+        |incoming| async move {
+            let (mut send, frames) = open_headers(incoming).await;
+            let mut ending = wire::frame(&end().0);
+            ending.extend_from_slice(CONNECT_END);
+            send_data(&mut send, &ending).await;
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", "0".parse().unwrap());
+            send.send_trailers(trailers).unwrap();
+            assert!(!frames.recv.is_end_stream(), "request is still open");
+            Close::FlushThenReset(send)
+        },
+    )
+    .await;
+    let bus = Arc::new(EventBus::new(32));
+    let mut events = bus.subscribe();
+    let client = server.client(Some(bus), None);
+    for _ in 0..2 {
+        client
+            .send(&ProviderAuth::new(""), &request())
+            .await
+            .unwrap();
+        assert_eq!(
+            assert_attempt(&mut events, true).transport_path,
+            CursorTransportPath::H2Run
+        );
+    }
+    assert_eq!(server.counts(), (2, 2));
+    assert_eq!(calls.runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn h2_no_error_reset_without_http_end_stream_still_fails() {
+    let calls = Arc::new(H1Calls::default());
+    let server = LoopbackTls::buffered_h2(
+        {
+            let calls = calls.clone();
+            move |socket| h1(socket, calls.clone(), 200)
+        },
+        |incoming| async move {
+            let (mut send, _frames) = open_headers(incoming).await;
+            let mut ending = wire::frame(&end().0);
+            ending.extend_from_slice(CONNECT_END);
+            send_data(&mut send, &ending).await;
+            // A Connect end alone is not a completed HTTP response.
+            Close::FlushThenReset(send)
+        },
+    )
+    .await;
+    let bus = Arc::new(EventBus::new(32));
+    let mut events = bus.subscribe();
+    let client = server.client(Some(bus), None);
+    let auth = ProviderAuth::new("");
+    let request = request();
+    assert!(matches!(
+        client.send(&auth, &request).await,
+        Err(ProviderError::Transport { .. })
+    ));
+    assert_eq!(
+        assert_attempt(&mut events, false).transport_path,
+        CursorTransportPath::H2Run
+    );
+    assert_eq!(calls.runs.load(Ordering::SeqCst), 0, "no same-Run resend");
+    client.send(&auth, &request).await.unwrap();
+    assert_eq!(
+        assert_attempt(&mut events, true).run_sse_reason,
+        Some(CursorRunSseReason::Cooldown)
+    );
+    assert_eq!(server.counts(), (1, 1));
+    assert_eq!(calls.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn dropping_h2_start_or_stream_closes_peer_without_latching_or_locking_the_conversation() {
     for after_headers in [false, true] {
         let calls = Arc::new(H1Calls::default());

@@ -1,6 +1,6 @@
 //! An HTTP/2 Run owns one TLS connection and one duplex stream.
 use super::{
-    Proto,
+    Proto, ResponseEnd,
     outbound::{Outbound, Pending},
     protocol_error, run_rpc,
     selection::{H2Failure, H2Target, Lease},
@@ -230,7 +230,6 @@ impl SendHalf {
                 }
             }
         }
-        self.with_stream(|stream| stream.send_data(Bytes::new(), true))?;
         Ok(())
     }
 
@@ -302,16 +301,33 @@ impl Body {
         }
     }
 
-    pub(super) async fn finish(mut self, drain_remaining: Duration) -> Result<(), ProviderError> {
+    pub(super) async fn finish(
+        mut self,
+        end: ResponseEnd,
+        drain_remaining: Duration,
+    ) -> Result<(), ProviderError> {
+        // The writer has drained every queued reply. Keep the outcome of just
+        // the empty END_STREAM separate: an RFC 9113 §8.1 reset can close the
+        // send half before this write, without invalidating the response.
+        let close_request = self
+            .reset
+            .0
+            .as_ref()
+            .expect("send half lives through drain")
+            .with_stream(|stream| stream.send_data(Bytes::new(), true));
         if self.next().await?.is_some() {
             return Err(protocol_error("Cursor data after Connect end frame"));
         }
-        let trailers = tokio::time::timeout(READ_TIMEOUT, self.recv.trailers())
+        let peer_reset = tokio::time::timeout(READ_TIMEOUT, self.check_response_end(end))
             .await
-            .map_err(|_| self.target.fail(H2Failure::ReadTimeout))?
-            .map_err(|error| self.target.fail(error.into()))?;
-        if let Some(trailers) = trailers {
-            check_status(&trailers).map_err(|error| self.target.fail(error))?;
+            .map_err(|_| self.target.fail(H2Failure::ReadTimeout))??;
+        // h2 does not expose InactiveStreamId. The empty write (with no prior
+        // local END_STREAM) can only ignore its user error if the receiver
+        // independently confirmed the remote reset after a complete response.
+        if let Err(error) = close_request
+            && (!peer_reset || error.is_io() || error.reason().is_some())
+        {
+            return Err(self.target.fail(error.into()));
         }
         // Release the last stream reference before waiting for the driver to
         // flush local END_STREAM and close this Run's connection.
@@ -324,6 +340,34 @@ impl Body {
             Err(_) => Err(self.target.fail(H2Failure::DrainTimeout)),
         }
     }
+
+    async fn check_response_end(&mut self, end: ResponseEnd) -> Result<bool, ProviderError> {
+        match self.recv.trailers().await {
+            Ok(Some(trailers)) => {
+                check_status(&trailers).map_err(|error| self.target.fail(error))?
+            }
+            Ok(None) => {}
+            // data() already returned EOF. Queued trailers would have been
+            // returned ahead of a reset, so this is a trailers-free response
+            // whose END_STREAM was observed just before the reset.
+            Err(error) if end == ResponseEnd::Connect && remote_no_error(&error) => {
+                return Ok(true);
+            }
+            Err(error) => return Err(self.target.fail(error.into())),
+        }
+        // h2 returns queued trailers before reporting a reset. Now that the
+        // response is validated, distinguish that reset from a lost response.
+        match self.recv.data().await {
+            None => Ok(false),
+            Some(Err(error)) if end == ResponseEnd::Connect && remote_no_error(&error) => Ok(true),
+            Some(Err(error)) => Err(self.target.fail(error.into())),
+            Some(Ok(_)) => Err(protocol_error("Cursor data after Connect end frame")),
+        }
+    }
+}
+
+fn remote_no_error(error: &h2::Error) -> bool {
+    error.is_reset() && error.is_remote() && error.reason() == Some(h2::Reason::NO_ERROR)
 }
 
 fn check_status(headers: &http::HeaderMap) -> Result<(), H2Failure> {
