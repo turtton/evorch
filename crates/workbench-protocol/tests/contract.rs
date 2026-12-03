@@ -589,15 +589,30 @@ fn plan_progress_must_have_a_total_and_not_exceed_it() {
 fn requests_name_the_capability_they_need() {
     let capability = |body: RequestBody| body.required_capability();
     assert_eq!(
-        capability(RequestBody::Command(commands().remove(10))),
+        capability(RequestBody::Command(
+            commands()
+                .into_iter()
+                .find(|command| matches!(command, Command::Questions(_)))
+                .unwrap(),
+        )),
         Some(Capability::Questions)
     );
     assert_eq!(
-        capability(RequestBody::Command(commands().remove(11))),
+        capability(RequestBody::Command(
+            commands()
+                .into_iter()
+                .find(|command| matches!(command, Command::Approvals(_)))
+                .unwrap(),
+        )),
         Some(Capability::Approvals)
     );
     assert_eq!(
-        capability(RequestBody::Query(queries().remove(10))),
+        capability(RequestBody::Query(
+            queries()
+                .into_iter()
+                .find(|query| matches!(query, Query::Projection(ProjectionQuery::ReadBody(_))))
+                .unwrap(),
+        )),
         Some(Capability::CommittedBodies)
     );
     assert_eq!(
