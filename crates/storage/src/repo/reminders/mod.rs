@@ -19,7 +19,8 @@ fn immediate(conn: &Connection) -> Result<Transaction<'_>, StorageError> {
 }
 
 fn json(value: &impl serde::Serialize) -> Result<String, StorageError> {
-    serde_json::to_string(value).map_err(|err| StorageError::Serialization(err.to_string()))
+    Ok(serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?)
 }
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Reminder> {
