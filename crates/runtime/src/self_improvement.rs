@@ -159,6 +159,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // run output: the user accepted a review route shared with the Worker chain;
         // a configuration choice, not a harness fault.
         REVIEW_ROUTE_OVERLAP => Ignored,
+        // workbench projection: stored rows that did not decode were left out of the GUI
+        // models; a record of data damage for the user, not an input about the model.
+        WORKBENCH_MODEL_ROW_SKIPPED => Ignored,
         // A removed build-owned description target is expected catalog-change telemetry,
         // not evidence of a model or harness failure.
         SAVED_TOOL_DESCRIPTION_TARGET_REMOVED => Ignored,

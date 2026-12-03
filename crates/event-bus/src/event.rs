@@ -565,8 +565,16 @@ pub mod diagnostic_codes {
     /// only a record that the review may not be independent.
     pub const REVIEW_ROUTE_OVERLAP: &str = "ReviewRouteOverlap";
 
+    /// The workbench projection left stored rows out of the GUI models because their values
+    /// did not decode; everything it could read is shown. The detail names only the kind of
+    /// row and how many (`kind=<kind> count=<n>`): never a value, an identifier or an error.
+    /// Emitted when a kind first appears, grows or moves to another thread, not on every
+    /// refresh that meets the same rows again.
+    pub const WORKBENCH_MODEL_ROW_SKIPPED: &str = "WorkbenchModelRowSkipped";
+
     /// Every code above.
     pub const ALL: &[&str] = &[
+        WORKBENCH_MODEL_ROW_SKIPPED,
         REVIEW_ROUTE_OVERLAP,
         LANE_STALL_CHANGED,
         LANE_NUDGE_ACCEPTED,

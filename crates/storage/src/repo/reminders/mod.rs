@@ -1,3 +1,4 @@
+use crate::lenient::{Lenient, Skipped};
 use crate::{StorageError, reminders::*};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -72,8 +73,30 @@ pub(crate) fn counts(
     conn: &Connection,
     thread_ids: &[String],
 ) -> Result<std::collections::BTreeMap<String, ReminderCounts>, StorageError> {
-    let mut statement = conn.prepare_cached(
-        "SELECT t.value,
+    let mut statement = conn.prepare_cached(COUNTS_SQL)?;
+    Ok(statement
+        .query_map([json(&thread_ids)?], counts_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// [`counts`] that leaves out, and counts, a thread whose reminder aggregate does not decode.
+pub(crate) fn counts_lenient(
+    conn: &Connection,
+    thread_ids: &[String],
+) -> Result<Lenient<std::collections::BTreeMap<String, ReminderCounts>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut found = std::collections::BTreeMap::new();
+    let mut statement = conn.prepare_cached(COUNTS_SQL)?;
+    let mut rows = statement.query([json(&thread_ids)?])?;
+    while let Some(row) = rows.next()? {
+        if let Some((thread, counts)) = skipped.row(counts_row(row).map_err(StorageError::from))? {
+            found.insert(thread, counts);
+        }
+    }
+    Ok(skipped.finish(found))
+}
+
+const COUNTS_SQL: &str = "SELECT t.value,
                 count(*) FILTER(WHERE r.state IN ('scheduled','pending')),
                 min(r.due_at_ns) FILTER(WHERE r.state IN ('scheduled','pending')),
                 count(*) FILTER(WHERE r.state='failed'),
@@ -82,22 +105,19 @@ pub(crate) fn counts(
          FROM json_each(?1) t LEFT JOIN reminders r ON r.thread_id=t.value
          LEFT JOIN lane_delivery_destinations d ON d.thread_id=t.value
          WHERE t.value NOT IN (SELECT thread_id FROM thread_tombstones)
-         GROUP BY t.value",
-    )?;
-    Ok(statement
-        .query_map([json(&thread_ids)?], |r| {
-            Ok((
-                r.get(0)?,
-                ReminderCounts {
-                    active: r.get(1)?,
-                    next_ns: r.get(2)?,
-                    failed: r.get(3)?,
-                    history: r.get(4)?,
-                    stopped: r.get(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<_, _>>()?)
+         GROUP BY t.value";
+
+fn counts_row(r: &Row<'_>) -> rusqlite::Result<(String, ReminderCounts)> {
+    Ok((
+        r.get(0)?,
+        ReminderCounts {
+            active: r.get(1)?,
+            next_ns: r.get(2)?,
+            failed: r.get(3)?,
+            history: r.get(4)?,
+            stopped: r.get(5)?,
+        },
+    ))
 }
 
 pub(crate) fn page(

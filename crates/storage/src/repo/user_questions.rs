@@ -1,3 +1,4 @@
+use crate::lenient::{Lenient, Skipped};
 use crate::{StorageError, entity::SecretGuard};
 use event_bus::{AnswerOrigin, UserQuestion};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -288,6 +289,31 @@ pub fn for_run_ordered(
         Ok((order, hydrate(conn, &payload)?))
     })
     .collect()
+}
+
+/// [`for_run_ordered`] that leaves out, and counts, a question that does not decode: its
+/// row, its payload, its stored route or its recipient links. A failure of the statements
+/// that read the route and links that is not a decode failure still fails the read.
+pub(crate) fn for_run_ordered_lenient(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Lenient<Vec<(u64, UserQuestion)>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut questions = Vec::new();
+    let mut statement = conn.prepare_cached(FOR_RUN_SQL)?;
+    let mut rows = statement.query([run_id])?;
+    while let Some(row) = rows.next()? {
+        let columns: rusqlite::Result<(u64, String)> = row
+            .get(0)
+            .and_then(|order| row.get(1).map(|payload| (order, payload)));
+        let Some((order, payload)) = skipped.row(columns.map_err(StorageError::from))? else {
+            continue;
+        };
+        if let Some(question) = skipped.row(hydrate(conn, &payload))? {
+            questions.push((order, question));
+        }
+    }
+    Ok(skipped.finish(questions))
 }
 
 // One OR EXISTS filter can use neither run index and scans every question. The

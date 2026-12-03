@@ -5,6 +5,7 @@ use crate::host_input::{
     HOST_INPUT_EDIT_TEXT_BYTES, HostChatSubmission, HostChatSubmissionEdit,
     HostChatSubmissionState, HostInputDraft, HostInputPreview, HostInputStatus,
 };
+use crate::lenient::{Lenient, Skipped};
 
 /// Record a submission unless its id already has a row: the first record stays.
 /// Returns whether this call stored it.
@@ -42,33 +43,54 @@ pub(crate) fn insert(
     Ok(changed == 1)
 }
 
+/// [`for_ids`] that leaves out, and counts, a submission whose columns do not decode.
+pub(crate) fn for_ids_lenient(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<Lenient<Vec<HostChatSubmissionState>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut found = Vec::new();
+    let mut statement = conn.prepare_cached(SUBMISSION_BY_ID_SQL)?;
+    for id in ids {
+        let mut rows = statement.query(params![id])?;
+        if let Some(row) = rows.next()?
+            && let Some(state) = skipped.row(submission_state(row).map_err(StorageError::from))?
+        {
+            found.push(state);
+        }
+    }
+    Ok(skipped.finish(found))
+}
+
+const SUBMISSION_BY_ID_SQL: &str = "SELECT submission_id, fingerprint, run_id, provenance_json, accepted_at_ns, \
+                run_id IN (SELECT run_id FROM run_tombstones) \
+         FROM host_chat_submissions WHERE submission_id = ?1";
+
+fn submission_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostChatSubmissionState> {
+    let deleted: bool = row.get(5)?;
+    Ok(if deleted {
+        HostChatSubmissionState::Deleted(row.get(0)?)
+    } else {
+        HostChatSubmissionState::Live(HostChatSubmission {
+            submission_id: row.get(0)?,
+            fingerprint: row.get(1)?,
+            run_id: row.get(2)?,
+            provenance_json: row.get(3)?,
+            accepted_at_ns: row.get(4)?,
+        })
+    })
+}
+
 /// The submissions among `ids`, in the order asked. One whose run is tombstoned is
 /// reported as deleted, without its content.
 pub(crate) fn for_ids(
     conn: &Connection,
     ids: &[String],
 ) -> Result<Vec<HostChatSubmissionState>, StorageError> {
-    let mut statement = conn.prepare_cached(
-        "SELECT submission_id, fingerprint, run_id, provenance_json, accepted_at_ns, \
-                run_id IN (SELECT run_id FROM run_tombstones) \
-         FROM host_chat_submissions WHERE submission_id = ?1",
-    )?;
+    let mut statement = conn.prepare_cached(SUBMISSION_BY_ID_SQL)?;
     let mut found = Vec::new();
     for id in ids {
-        let mut rows = statement.query_map(params![id], |row| {
-            let deleted: bool = row.get(5)?;
-            Ok(if deleted {
-                HostChatSubmissionState::Deleted(row.get(0)?)
-            } else {
-                HostChatSubmissionState::Live(HostChatSubmission {
-                    submission_id: row.get(0)?,
-                    fingerprint: row.get(1)?,
-                    run_id: row.get(2)?,
-                    provenance_json: row.get(3)?,
-                    accepted_at_ns: row.get(4)?,
-                })
-            })
-        })?;
+        let mut rows = statement.query_map(params![id], submission_state)?;
         if let Some(row) = rows.next() {
             found.push(row?);
         }
@@ -93,29 +115,50 @@ pub(crate) fn tombstoned_runs(
     Ok(deleted)
 }
 
+/// [`previews`] that leaves out, and counts, a preview whose columns do not decode.
+pub(crate) fn previews_lenient(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<Lenient<Vec<HostInputPreview>>, StorageError> {
+    let mut skipped = Skipped::default();
+    let mut found = Vec::new();
+    let mut statement = conn.prepare_cached(PREVIEW_BY_ID_SQL)?;
+    for id in ids {
+        let mut rows = statement.query(params![id])?;
+        if let Some(row) = rows.next()?
+            && let Some(preview) = skipped.row(preview_row(row, id).map_err(StorageError::from))?
+        {
+            found.push(preview);
+        }
+    }
+    Ok(skipped.finish(found))
+}
+
+const PREVIEW_BY_ID_SQL: &str = "SELECT edit_preview, edit_preview_truncated, edit_image_count, edit_attachment_count \
+         FROM host_chat_submissions \
+         WHERE submission_id = ?1 AND edit_preview IS NOT NULL \
+           AND run_id NOT IN (SELECT run_id FROM run_tombstones)";
+
+fn preview_row(row: &rusqlite::Row<'_>, id: &str) -> rusqlite::Result<HostInputPreview> {
+    Ok(HostInputPreview {
+        submission_id: id.to_owned(),
+        preview: row.get(0)?,
+        preview_truncated: row.get(1)?,
+        image_count: row.get(2)?,
+        attachment_count: row.get(3)?,
+    })
+}
+
 /// Previews of the submissions among `ids` that have edit data and whose run is not
 /// deleted. Selects the preview columns only: never the words, the receipt or provenance.
 pub(crate) fn previews(
     conn: &Connection,
     ids: &[String],
 ) -> Result<Vec<HostInputPreview>, StorageError> {
-    let mut statement = conn.prepare_cached(
-        "SELECT edit_preview, edit_preview_truncated, edit_image_count, edit_attachment_count \
-         FROM host_chat_submissions \
-         WHERE submission_id = ?1 AND edit_preview IS NOT NULL \
-           AND run_id NOT IN (SELECT run_id FROM run_tombstones)",
-    )?;
+    let mut statement = conn.prepare_cached(PREVIEW_BY_ID_SQL)?;
     let mut found = Vec::new();
     for id in ids {
-        let mut rows = statement.query_map(params![id], |row| {
-            Ok(HostInputPreview {
-                submission_id: id.clone(),
-                preview: row.get(0)?,
-                preview_truncated: row.get(1)?,
-                image_count: row.get(2)?,
-                attachment_count: row.get(3)?,
-            })
-        })?;
+        let mut rows = statement.query_map(params![id], |row| preview_row(row, id))?;
         if let Some(row) = rows.next() {
             found.push(row?);
         }
