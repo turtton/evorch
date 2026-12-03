@@ -756,11 +756,12 @@ mod agent_sdk_profiles {
         assert!(!config.providers["work"].show_quota_enabled());
         let running = start(config);
         running.service.get();
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // No profile is eligible for a fetch (asserted on the source list above), so the
+        // service has nothing to send; joining its tasks lets any pending work end first.
+        running.tasks.shutdown().await.unwrap();
         assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(requests(&server).await, 0);
         assert!(running.service.snapshot().profiles.is_empty());
-        running.tasks.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -784,10 +785,10 @@ mod agent_sdk_profiles {
         while !running.service.snapshot().profiles.is_empty() {
             running.events.recv().await.unwrap();
         }
+        assert!(profiles(&running.config.lock().unwrap()).is_empty());
         let seen = requests(&server).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        running.tasks.shutdown().await.unwrap();
         assert_eq!(requests(&server).await, seen, "no request after the switch");
         assert_eq!(running.built.load(std::sync::atomic::Ordering::SeqCst), 1);
-        running.tasks.shutdown().await.unwrap();
     }
 }
