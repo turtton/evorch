@@ -371,9 +371,7 @@ fn card_usage_follows_two_pages_of_the_dock_without_starving_thread_usage() {
         let (_, queries) = screen.flush_recording(ROWS);
         inspect(&screen, queries);
     }
-    screen
-        .harness
-        .get_by_label("gen 33.3 tok/s (avg 50.0 tok/s)");
+    screen.harness.get_by_label("33.3 tok/s (avg 50.0 tok/s)");
     screen.harness.get_by_label("TTFT 840ms (avg 1.2s)");
     screen
         .harness
@@ -481,7 +479,7 @@ fn a_context_only_event_repaints_both_surfaces_without_sending_structural_reads(
     // The list card and the stacked pane both carry the name.
     assert!(screen.harness.get_all_by_label("kid 0").count() >= 1);
     screen.harness.get_by_label("TTFT 1.2s");
-    screen.harness.get_by_label("gen 50.0 tok/s").hover();
+    screen.harness.get_by_label("50.0 tok/s").hover();
     let (_, after_hover) = screen.flush_recording(1);
     assert!(
         !after_hover.iter().any(|(_, query)| matches!(

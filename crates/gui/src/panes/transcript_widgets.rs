@@ -139,7 +139,7 @@ pub fn request_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(palette().SURFACE)
         .stroke(egui::Stroke::new(STATUS_STROKE, attention_color()))
-        .corner_radius(R_SM)
+        .corner_radius(R_LG)
         .inner_margin(SP_2)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

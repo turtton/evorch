@@ -223,7 +223,7 @@ fn models_step(
         ui.label(muted("No matching models"));
     }
     egui::ScrollArea::vertical()
-        .max_height(PICKER_LIST_HEIGHT)
+        .max_height(picker_list_height(ui.ctx().viewport_rect().height()))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             for (index, row) in rows.iter().enumerate() {
@@ -634,8 +634,16 @@ const OPTION_LABEL_WIDTH: f32 = 120.0;
 const SLIDER_WIDTH: f32 = 160.0;
 /// Modal content width limit; the modal is narrower on small windows.
 const PICKER_MAX_WIDTH: f32 = 560.0;
-/// Visible height of the model list before it scrolls.
-const PICKER_LIST_HEIGHT: f32 = 360.0;
+/// The model list's visible height before it scrolls grows with the window, between these.
+const PICKER_LIST_MIN_HEIGHT: f32 = 360.0;
+const PICKER_LIST_MAX_HEIGHT: f32 = 720.0;
+/// Share of the window's height the list may take; the title, the search box and the
+/// modal's padding use the rest.
+const PICKER_LIST_WINDOW_SHARE: f32 = 0.6;
+
+fn picker_list_height(window_height: f32) -> f32 {
+    (window_height * PICKER_LIST_WINDOW_SHARE).clamp(PICKER_LIST_MIN_HEIGHT, PICKER_LIST_MAX_HEIGHT)
+}
 /// Largest share of a row's width the detail may take before it is cut short.
 const ROW_DETAIL_MAX_SHARE: f32 = 0.4;
 
@@ -655,6 +663,16 @@ mod tests {
         harness.run();
         drop(harness);
         laid_out.expect("the UI ran once")
+    }
+
+    // The list is as tall as the window allows between its bounds: no shorter than before on
+    // the smallest window, taller on larger ones, and capped on very tall ones.
+    #[test]
+    fn the_model_list_grows_with_the_window_between_its_bounds() {
+        assert_eq!(picker_list_height(600.0), PICKER_LIST_MIN_HEIGHT);
+        assert_eq!(picker_list_height(900.0), 540.0);
+        assert!(picker_list_height(900.0) > picker_list_height(700.0));
+        assert_eq!(picker_list_height(3000.0), PICKER_LIST_MAX_HEIGHT);
     }
 
     #[test]
