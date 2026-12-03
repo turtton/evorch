@@ -26,6 +26,21 @@ fn counts(screen: &Screen) -> (usize, usize) {
     )
 }
 
+/// How many stalled icons sit on the line of the sidebar row titled `title`, right of its start.
+fn icons_on_row_of(screen: &Screen, title: &str) -> usize {
+    let row = screen.harness.get_by_label(title).rect();
+    screen
+        .harness
+        .query_all_by_label(DELIVERY_STALLED_ICON_LABEL)
+        .filter(|icon| {
+            let rect = icon.rect();
+            rect.center().y >= row.top()
+                && rect.center().y <= row.bottom()
+                && rect.left() >= row.left()
+        })
+        .count()
+}
+
 /// The window the way a client that connects after the failure starts: its snapshot already
 /// has the stalled thread's summary with the flag set.
 fn stalled_screen() -> Screen {
@@ -53,6 +68,8 @@ fn the_banner_is_on_the_stalled_thread_and_the_icon_on_its_row_whatever_is_selec
         (1, 1),
         "banner on it, icon on its row only"
     );
+    assert_eq!(icons_on_row_of(&screen, STALLED), 1);
+    assert_eq!(icons_on_row_of(&screen, OTHER), 0);
 
     choose(&mut screen, OTHER);
     screen.harness.get_by_label(&format!("Thread: {OTHER}"));
@@ -61,6 +78,8 @@ fn the_banner_is_on_the_stalled_thread_and_the_icon_on_its_row_whatever_is_selec
         (0, 1),
         "no banner elsewhere, the row keeps its icon"
     );
+    assert_eq!(icons_on_row_of(&screen, STALLED), 1);
+    assert_eq!(icons_on_row_of(&screen, OTHER), 0);
 }
 
 #[test]
