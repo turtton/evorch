@@ -891,3 +891,168 @@ async fn a_done_that_finds_nothing_unseen_after_a_boundary_is_skipped_without_a_
         taken
     );
 }
+
+/// The progress revisions stored for `root`: one row once a pass took something, and it
+/// moves only with an admission.
+fn progress_revisions(model: &Model, root: RunId) -> Vec<i64> {
+    let db = rusqlite::Connection::open(model._dir.path().join("review.db")).unwrap();
+    let mut statement = db
+        .prepare("SELECT revision FROM learning_progress WHERE source_root = ?1")
+        .unwrap();
+    statement
+        .query_map([root.to_string()], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_idle_held_before_storage_is_superseded_by_a_close_and_only_the_close_is_admitted() {
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *runtime.shared.boundary.hold.lock().unwrap() = Some((arrived.clone(), release.clone()));
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    arrived.notified().await;
+
+    // The idle request is held before it touched storage. A close takes its place.
+    let close = runtime
+        .request_boundary_learning(close_request(root, "close-over-idle"))
+        .unwrap();
+    let BoundaryOutcome::Admitted { task_id } = settled(close).await else {
+        panic!("the close must be admitted");
+    };
+    release.notify_one();
+
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let result = results.recv().await.unwrap();
+        assert_eq!(result.root, root);
+        seen.push((result.trigger, result.outcome));
+    }
+    seen.sort_by_key(|(trigger, _)| matches!(trigger, BoundaryTrigger::Idle));
+    assert!(matches!(
+        &seen[0],
+        (BoundaryTrigger::Close { .. }, BoundaryOutcome::Admitted { task_id: admitted })
+            if *admitted == task_id
+    ));
+    assert!(matches!(
+        &seen[1],
+        (BoundaryTrigger::Idle, BoundaryOutcome::Cancelled(_))
+    ));
+    job_ended(&runtime, &task_id).await;
+    assert_eq!(
+        runtime.boundary_plans_for_test(),
+        1,
+        "the idle never planned"
+    );
+    assert_eq!(table_count(&model, "learning_jobs"), 1);
+    assert_eq!(table_count(&model, "learning_claims"), 1);
+    assert_eq!(progress_revisions(&model, root), [1]);
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_close_held_before_storage_takes_the_idle_deadline_and_only_the_close_is_admitted() {
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *runtime.shared.boundary.hold.lock().unwrap() = Some((arrived.clone(), release.clone()));
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    let close = runtime
+        .request_boundary_learning(close_request(root, "close-before-idle"))
+        .unwrap();
+    arrived.notified().await;
+
+    // The real idle deadline passes while the close is held: the wait loop takes it in
+    // (its timer is spent) and starts nothing beside the close.
+    clock.advance(IDLE_DEBOUNCE);
+    sleepers_settle(&clock, 0).await;
+    release.notify_one();
+    let BoundaryOutcome::Admitted { task_id } = settled(close).await else {
+        panic!("the close must be admitted");
+    };
+    job_ended(&runtime, &task_id).await;
+
+    let result = results.recv().await.unwrap();
+    assert_eq!(result.root, root);
+    assert!(matches!(result.trigger, BoundaryTrigger::Close { .. }));
+    assert!(matches!(results.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(runtime.boundary_plans_for_test(), 1);
+    assert_eq!(table_count(&model, "learning_jobs"), 1);
+    assert_eq!(table_count(&model, "learning_claims"), 1);
+    assert_eq!(progress_revisions(&model, root), [1]);
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_close_during_a_learning_pause_is_admitted_once_and_a_second_pass_waits_then_finds_nothing()
+ {
+    use storage::learning_jobs::LearningJobState;
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+
+    // Paused: the close is admitted, but the job cannot start.
+    let pause = runtime.pause_learning();
+    let close = runtime
+        .request_boundary_learning(close_request(root, "close-while-paused"))
+        .unwrap();
+    let BoundaryOutcome::Admitted { task_id } = settled(close).await else {
+        panic!("the close must be admitted");
+    };
+    assert_eq!(
+        runtime
+            .learning_job_status(&task_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        LearningJobState::Pending
+    );
+
+    // The idle period ends while that job is open: the pass waits for it and reads nothing.
+    clock.advance(IDLE_DEBOUNCE);
+    runtime.shared.boundary.busy.notified().await;
+    assert_eq!(runtime.boundary_plans_for_test(), 1);
+    assert_eq!(table_count(&model, "learning_claims"), 1);
+    assert_eq!(progress_revisions(&model, root), [1]);
+
+    // Resumed: the same job runs to its end, and the waiting pass then finds nothing new.
+    assert!(runtime.resume_learning(pause));
+    job_ended(&runtime, &task_id).await;
+    assert_eq!(
+        runtime
+            .learning_job_status(&task_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        LearningJobState::Finished
+    );
+    let first = results.recv().await.unwrap();
+    assert!(matches!(first.trigger, BoundaryTrigger::Close { .. }));
+    let second = results.recv().await.unwrap();
+    assert_eq!(second.root, root);
+    assert_eq!(second.trigger, BoundaryTrigger::Idle);
+    assert_eq!(
+        second.outcome,
+        BoundaryOutcome::Skipped(BoundarySkip::NoChange)
+    );
+    assert_eq!(table_count(&model, "learning_jobs"), 1);
+    assert_eq!(table_count(&model, "learning_claims"), 1);
+    assert_eq!(windows_listed(&runtime, &model).len(), 1);
+    assert_eq!(progress_revisions(&model, root), [1]);
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}
