@@ -41,6 +41,14 @@ Serve が表示する実際のホスト名（scheme・port なし）を `allowed
 Tailscale の認証・ACL を信頼境界とし、公開リバースプロキシで露出しない。
 この PR の UI は既存 adapter の assets を使う。スマホ UI の P6 は別 PR。
 
+`core.restart.targets`（planned restart が起動してよい実行ファイル）は、Web からの設定保存では
+変更できない。loopback や Tailscale Serve 経由は同じマシン上のブラウザーでも不可で、
+Host・Origin・セッションは判定に使わない。変更できるのは、core が Unix socket の接続元ユーザーを
+core と同じ OS ユーザーと検証したローカルの GUI の設定ファイル全文の保存だけで、
+設定ファイルを直接編集してもよい。ファイルを現在の設定として読めないときも、
+同じ検証済みローカル接続でだけ保存できる。保存しても再起動は実行・承認されず、
+target 一覧は再起動の準備時に再取得される。
+
 ## メモリ（glibc arena 上限）
 
 Linux/glibc の `evorch-core` は起動直後（`at_entry()` の直後。planned 再起動の exec 後も同じ入口）に

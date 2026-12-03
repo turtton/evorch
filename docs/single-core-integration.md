@@ -44,7 +44,7 @@ accepted at once and settle through `settings_operation_completed` /
 | Cursor signs in with a dashboard API key through the provider's own exchange; the typed key is kept inside the stored login bundle (the provider re-exchanges it to renew the short-lived access token), in the safe credential store under the profile's account, and no query, event or operation result ever returns it | `areas/auth.rs` (`LoginStarter::exchange_api_key`) | `auth_login.rs` (`a_cursor_api_key_is_exchanged_and_stored_as_a_login`) |
 | `applied_revision` is exactly the file the reload hook composed from: a reload and the saves are serialized by one lock from the read of the revision to the end of the hook, so the hook runs once per reload and a save accepted meanwhile waits (its operation stays pending; queries and other areas go on). A revision is a content hash, so only this serialization (not a compare after the hook) tells A, B, A apart. If the hook fails it may already have replaced some of the models (the startup one, then a project that did not load), so no file is known to be what the runs use: `applied_revision` becomes `None` with the failure in `apply_failure`, and stays so, whatever is saved next (a file put back has the hash that was applied before, and is not shown as applied), until a reload succeeds; the GUI says the state is unknown and why. A slow re-read never replaces a newer snapshot; every change is announced | `areas/settings.rs` | `settings_save.rs` (a save accepted during a held reload waits and the hook composed what was marked applied; a failed reload leaves the applied state unknown until one succeeds; a stalled reload; overlapping saves and reloads), `gui/.../settings/tests.rs` (an unknown state is shown with its reason, not as applied), `evorch-core/tests/core_settings_cache.rs` (the replaced model is observed at a second endpoint and the next request still extends the sent prefix) |
 | An operation the restarted core does not know is *unknown*, not running (a login still being prepared has no session yet: `not_found` for the session is answered by asking for the operation, and only an operation the core does not know either is lost): the screen is not busy for ever and the draft is kept; text typed while a save runs is not discarded when it ends | `gui/src/core_client/features/{settings,auth}.rs` | the feature tests of both |
-| `core.restart.targets` cannot be added, removed, repointed or omitted by a settings save, whole or partial, judged inside the revision lock | `areas/settings/store.rs` on `config::reject_restart_target_changes` | `workbench-host/tests/settings_save.rs`; through the real desktop screen and the real Web HTTP API in `core-client-e2e/tests/settings_restart_targets.rs` |
+| `core.restart.targets` is changed by a whole-document settings save only over a verified local connection (the Unix socket peer is the core's own OS user); it cannot be added, removed, repointed or omitted by a Web or unverified client, nor by a partial save, judged inside the revision lock and again just before the file is replaced | `areas/settings/store.rs` on `config::reject_restart_target_changes` | `workbench-host/tests/settings_save.rs`; through the real desktop screen and the real Web HTTP API in `core-client-e2e/tests/settings_restart_targets.rs` |
 | A save never rewrites a sent provider prefix; a reload replaces the model of the projects and the next request still extends what was sent | `bootstrap` reload hook (`SwitchableModel::replace`) | `evorch-core/tests/core_settings_cache.rs` (the replacement is observed at a second endpoint) |
 
 ### Threat model: remote control
@@ -54,17 +54,30 @@ passes Tailscale's authentication and ACL can issue every command of the
 protocol, with the provenance of a human on the Web surface. Settings and auth
 are the commands where that matters most, so:
 
-- **Restart targets are not a setting a client can change.** A restart target is
-  an executable the core starts on a planned restart. If a Web client could
-  rewrite it, one settings save would be the start of an arbitrary program, so
-  the core refuses every save that changes `core.restart.targets` (permission
-  denied; the file is untouched), from the desktop and from the Web alike. The
-  targets are changed only by editing the config file on the machine that runs
-  the core. The check compares the targets of the file as it is (the whole text
-  of a document save, the file after a partial save) and of the effective
-  configuration (all layers), so a key moved to another layer or spelled in a
-  form the parser reads differently does not pass; an omission counts as a
-  removal. It runs under the same lock as the revision comparison and the write.
+- **Restart targets are changed only over a verified local connection.** A
+  restart target is an executable the core starts on a planned restart. If a Web
+  client could rewrite it, one settings save would be the start of an arbitrary
+  program, so a save that changes `core.restart.targets` (adds, removes,
+  repoints or omits a target) is accepted only when the core itself verified the
+  connection: the Unix socket peer is the same OS user as the core (the proof
+  `VerifiedLocal`, issued from `verify_unix_peer` and not claimable by a
+  client). Every other save that would change them is refused (permission
+  denied, with a reason the screen shows; the file is untouched): a Web client
+  (loopback and Tailscale Serve included, whatever its Host, Origin or session),
+  an unverified connection, and a client that only says it is the desktop. A
+  save that keeps them as they are needs no proof, and partial saves (provider,
+  route, role, feature) never change them. The check compares the targets of the
+  file as it is (the whole text of a document save, the file after a partial
+  save) and of the effective configuration (all layers), so a key moved to
+  another layer or spelled in a form the parser reads differently does not pass;
+  an omission counts as a removal. When the file as it is now cannot be loaded
+  or compared, the targets the core started with are not taken for the file's:
+  only a verified local connection may save unless the file's own raw
+  `core.restart.targets` and the candidate's are the same. The proof is checked
+  under the same lock as the revision comparison and again just before the file
+  is replaced, so a connection that ended meanwhile writes nothing. A saved
+  change does not run or approve a restart; the target list is read again when
+  one is prepared.
 - **A save is checked as the core would load it.** `save_document` accepts only
   text the core's own strict loader (`Config::load_strict`, the load the core
   starts with: an unknown field or a wrong type is refused, not dropped) accepts.
@@ -777,7 +790,7 @@ implementation:
     resolve_timeout_secs = 300
     ```
     NixOS 以外では `argv[0]` を Nix の実在する絶対パスに、`path:` を信頼できる flake のソースパスに置き換える。`path:` のソース木に credentials や未追跡の私有ファイルを含めない。target 定義はユーザー層に置く（プロジェクト設定からは設定できない）。
-  - `[core.restart]` に `timeout_secs`（`1..=3600`、既定 `300`）を置き、`[core.restart.targets.<id>]`（最大 32 件、`[A-Za-z0-9_-]{1,64}`）に target を定義する。`current` は起動時の実行 ELF を指す予約 ID で、未指定時は `current` が選ばれる。Desktop / Web の設定保存では `core.restart.targets` を変更できない（コア稼働環境の設定ファイルを直接編集する）。
+  - `[core.restart]` に `timeout_secs`（`1..=3600`、既定 `300`）を置き、`[core.restart.targets.<id>]`（最大 32 件、`[A-Za-z0-9_-]{1,64}`）に target を定義する。`current` は起動時の実行 ELF を指す予約 ID で、未指定時は `current` が選ばれる。`core.restart.targets` は、同じ OS ユーザーであることを core が検証したローカル接続（Unix socket）の Desktop 設定画面の設定ファイル全文の保存、またはコア稼働環境の設定ファイルの直接編集で変更できる。Web（loopback・Tailscale Serve を含む）と未検証の接続からの設定保存では変更できない（権限エラー）。保存しても再起動は実行・承認されず、target 一覧は準備時に再取得される。
   - 再起動 target の一覧取得・準備時にこの設定を読み直すため、編集後に core 自体を再起動する必要はない。変更後は target 一覧を再取得する。取得済み一覧の後で設定が変わった要求は拒否されるので、新しい一覧から選び直す。
   - 各 target は **固定 `path`** または **コマンド解決（`argv`・`result_suffix`・`resolve_timeout_secs`）** のどちらか一方のみを指定する（排他）。
     - 固定 `path`: UTF-8 絶対パス（4096 B 以内）。

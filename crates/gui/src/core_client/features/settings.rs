@@ -286,9 +286,7 @@ fn failure_label(code: ErrorCode) -> &'static str {
         ErrorCode::StaleRevision => {
             "The settings were changed elsewhere. Re-read them before saving."
         }
-        ErrorCode::PermissionDenied => {
-            "Restart targets (core.restart.targets) cannot be changed from this screen. Change them in the settings file on the machine that runs the core."
-        }
+        ErrorCode::PermissionDenied => "The settings were not saved: this change is not permitted.",
         ErrorCode::InvalidRequest => "The settings could not be saved (they are not valid).",
         ErrorCode::StorageUnavailable => "The settings file cannot be written.",
         _ => "The operation failed.",
