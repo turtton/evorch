@@ -32,7 +32,9 @@ mod problem;
 mod text;
 
 use super::data::{DataNotice, DataPayload, DataSource};
-use super::layout::paged_list;
+use super::layout::{
+    ListWindow, Tail, TailAction, following, list_area, list_tail, reveal_once, row_pitch,
+};
 use super::{
     Availability, Feature, FeatureContext, FeatureError, FeatureId, FeatureReply, Visibility,
 };
@@ -118,6 +120,7 @@ pub struct ArtifactsFeature {
     list: Option<ListState>,
     list_tag: Option<u64>,
     list_after: Option<String>,
+    window: ListWindow,
     /// Whether the last pass drew the list: drawing it again reads it again.
     shown: bool,
     items: Vec<ArtifactMetadata>,
@@ -159,6 +162,7 @@ impl ArtifactsFeature {
         self.list_after = None;
         self.items.clear();
         self.next = None;
+        self.window.reset();
     }
 
     fn close_open(&mut self) {
@@ -185,6 +189,7 @@ impl ArtifactsFeature {
         if !append {
             self.items.clear();
             self.next = None;
+            self.window.reset();
         }
         self.list_after = after.clone();
         let tag = self.query(
@@ -490,8 +495,8 @@ impl ArtifactsFeature {
             reload = icon_button(ui, icons::ARROW_CLOCKWISE, "Reload artifacts").clicked();
         });
         match &self.list {
-            Some(ListState::Loading) => loading(ui, "Loading…"),
-            Some(ListState::Failed(problem)) => {
+            Some(ListState::Loading) if self.items.is_empty() => loading(ui, "Loading…"),
+            Some(ListState::Failed(problem)) if self.items.is_empty() && self.next.is_none() => {
                 reason_label(ui, palette().ERROR_FG, problem.line());
             }
             Some(ListState::Ready) if self.items.is_empty() => {
@@ -499,18 +504,34 @@ impl ArtifactsFeature {
             }
             _ => {}
         }
+        if self.open.is_none() {
+            ui.label(muted("Select an artifact to show its content."));
+        }
         let open_id = self.open.as_ref().map(|o| o.reference.artifact_id.clone());
-        let can_page = matches!(self.list, Some(ListState::Ready));
+        let ready = matches!(self.list, Some(ListState::Ready));
+        let failure = match &self.list {
+            Some(ListState::Failed(problem)) if !self.items.is_empty() || self.next.is_some() => {
+                Some(problem.line())
+            }
+            _ => None,
+        };
+        let capped = self.items.len() >= MAX_LISTED && self.next.is_none();
+        let pitch = row_pitch(ui, 1);
+        let shown = self.window.visible(self.items.len(), pitch);
         let mut chosen = None;
-        let more = paged_list(
+        let mut action = TailAction::None;
+        let follows: &[&str] = if self.open.is_some() {
+            &["artifacts-detail"]
+        } else {
+            &[]
+        };
+        list_area(
             ui,
             "artifacts-list",
-            self.next
-                .as_deref()
-                .filter(|_| can_page)
-                .map(|_| "Load more artifacts"),
+            follows,
+            Some(&mut self.window),
             |ui| {
-                for item in &self.items {
+                for item in &self.items[..shown] {
                     let selected = open_id.as_deref() == Some(item.reference.artifact_id.as_str());
                     ui.push_id(item.reference.artifact_id.as_str(), |ui| {
                         compact_row(ui, selected, |ui| {
@@ -535,15 +556,31 @@ impl ArtifactsFeature {
                         });
                     });
                 }
+                let max_listed = format!("Showing the first {MAX_LISTED} artifacts.");
+                action = list_tail(
+                    ui,
+                    &Tail {
+                        unshown: shown < self.items.len(),
+                        more: self.next.is_some() && ready,
+                        reading: matches!(self.list, Some(ListState::Loading))
+                            && !self.items.is_empty(),
+                        failure: failure.as_deref(),
+                        finished: ready && !self.items.is_empty(),
+                        end_note: capped.then_some(max_listed.as_str()),
+                        retry: "Retry loading artifacts",
+                    },
+                );
             },
         );
-        if self.items.len() >= MAX_LISTED && self.next.is_none() && can_page {
-            ui.label(muted(format!("Showing the first {MAX_LISTED} artifacts.")));
-        }
         if reload {
             self.request_list(ctx, false);
-        } else if more {
-            self.request_list(ctx, true);
+        } else {
+            match action {
+                TailAction::Reveal => self.window.reveal(pitch),
+                TailAction::Next => self.request_list(ctx, true),
+                TailAction::Retry => self.request_list(ctx, self.next.is_some()),
+                TailAction::None => {}
+            }
         }
         if let Some(item) = chosen {
             self.open_artifact(ctx, item.reference, item.title);
@@ -551,10 +588,15 @@ impl ArtifactsFeature {
     }
 
     fn draw_open(&mut self, ui: &mut egui::Ui) -> Option<Click> {
-        let Some(open) = self.open.as_mut() else {
-            ui.label(muted("Select an artifact to show its content."));
-            return None;
-        };
+        let serial = self.serial;
+        let open = self.open.as_mut()?;
+        let top = ui.cursor().min;
+        reveal_once(
+            ui,
+            "artifacts-detail",
+            serial,
+            egui::Rect::from_min_size(top, egui::vec2(1.0, ui.spacing().interact_size.y)),
+        );
         soft_frame(palette().SURFACE)
             .show(ui, |ui| draw_body(ui, open))
             .inner
@@ -855,9 +897,14 @@ impl Feature for ArtifactsFeature {
         }
         self.pump(&ui.ctx().clone(), ctx);
         self.draw_list(ui, ctx);
-        ui.separator();
-        if let Some(click) = self.draw_open(ui) {
-            self.apply(ctx, click);
+        if self.open.is_some() {
+            let click = following(ui, "artifacts-detail", |ui| {
+                ui.separator();
+                self.draw_open(ui)
+            });
+            if let Some(click) = click {
+                self.apply(ctx, click);
+            }
         }
         self.flush(ctx);
     }

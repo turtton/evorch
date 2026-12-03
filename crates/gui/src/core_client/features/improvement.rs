@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use super::diagnostics::read::{Phase, Read, cut_note, phase_label_retry};
-use super::layout::paged_list;
+use super::layout::{
+    ListWindow, Tail, TailAction, following, list_area, list_tail, reveal_once, row_pitch,
+};
 use super::memory::{
     CHECKING, UNKNOWN_LINE, UPDATING, denial_label, draw_update_line, update_failed, update_line,
 };
@@ -87,6 +89,7 @@ pub struct ImprovementFeature {
     /// Whether the last pass drew the candidates: showing them again reads them again.
     shown: bool,
     more_requested: bool,
+    window: ListWindow,
     selected: Option<ImprovementCandidateId>,
     detail_read: Read,
     detail_request: Option<GetImprovement>,
@@ -236,6 +239,7 @@ impl ImprovementFeature {
         self.detail_request = None;
         self.enabled = None;
         self.items.clear();
+        self.window.reset();
         self.next_cursor = None;
         self.selected = None;
         self.detail = None;
@@ -245,6 +249,7 @@ impl ImprovementFeature {
 
     fn begin_list(&mut self, ctx: &mut FeatureContext<'_>, project: ProjectId) {
         self.items.clear();
+        self.window.reset();
         self.next_cursor = None;
         let request = ListImprovement {
             operation_id: self.list_read.begin("improvement-list"),
@@ -344,6 +349,7 @@ impl Feature for ImprovementFeature {
         self.detail_read.forget();
         self.enabled = None;
         self.items.clear();
+        self.window.reset();
         self.next_cursor = None;
         self.detail = None;
         self.list_due = self.project.is_some();
@@ -610,7 +616,8 @@ impl Feature for ImprovementFeature {
             }
         }
         let now = SystemTime::now();
-        if let Some(id) = self.candidate_list(ui, now) {
+        let followed = self.selected.is_some() || !self.update_line.is_empty();
+        if let Some(id) = self.candidate_list(ui, now, followed) {
             if self.selected.as_ref() != Some(&id)
                 && let Some(key) = self.reporting_selection()
                 && let Some(report) = self.reports.get_mut(&key)
@@ -621,17 +628,30 @@ impl Feature for ImprovementFeature {
             self.detail_due = true;
         }
 
-        if self.selected.is_some() {
-            ui.separator();
-            if phase_label_retry(ui, self.detail_read.phase(), "Retry detail") {
-                self.detail_due = true;
-            }
-            if let Some((state, action)) = self.candidate_detail(ui, now) {
-                self.send(ctx, project.clone(), &state, action);
-            }
+        if followed {
+            following(ui, "improvement-follow", |ui| {
+                if let Some(selected) = self.selected.clone() {
+                    ui.separator();
+                    let top = ui.cursor().min;
+                    let token = egui::Id::new(selected.as_str()).value();
+                    let height = ui.spacing().interact_size.y;
+                    reveal_once(
+                        ui,
+                        "improvement-follow",
+                        token,
+                        egui::Rect::from_min_size(top, egui::vec2(1.0, height)),
+                    );
+                    if phase_label_retry(ui, self.detail_read.phase(), "Retry detail") {
+                        self.detail_due = true;
+                    }
+                    if let Some((state, action)) = self.candidate_detail(ui, now) {
+                        self.send(ctx, project.clone(), &state, action);
+                    }
+                }
+                self.draw_reporting(ui, ctx, &project);
+                draw_update_line(ui, &self.update_line, self.update_failed);
+            });
         }
-        self.draw_reporting(ui, ctx, &project);
-        draw_update_line(ui, &self.update_line, self.update_failed);
     }
 }
 
@@ -641,13 +661,37 @@ impl ImprovementFeature {
         &mut self,
         ui: &mut egui::Ui,
         now: SystemTime,
+        followed: bool,
     ) -> Option<ImprovementCandidateId> {
         let mut open = None;
-        let items = &self.items;
-        let more = paged_list(
+        let pitch = row_pitch(ui, 2);
+        let shown = self.window.visible(self.items.len(), pitch);
+        let ready = self.list_read.phase() == &Phase::Ready;
+        let reading = self.list_read.phase() == &Phase::Waiting
+            || self.more_requested
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::List { .. }));
+        let tail = Tail {
+            unshown: shown < self.items.len(),
+            more: self.next_cursor.is_some() && ready,
+            reading: reading && !self.items.is_empty(),
+            finished: ready && !self.items.is_empty(),
+            ..Tail::default()
+        };
+        let follows: &[&str] = if followed {
+            &["improvement-follow"]
+        } else {
+            &[]
+        };
+        let items = &self.items[..shown];
+        let mut action = TailAction::None;
+        list_area(
             ui,
             "improvement-list",
-            self.next_cursor.is_some().then_some("Load more candidates"),
+            follows,
+            Some(&mut self.window),
             |ui| {
                 for item in items {
                     ui.push_id(item.state.id.as_str(), |ui| {
@@ -669,10 +713,13 @@ impl ImprovementFeature {
                         ui.separator();
                     });
                 }
+                action = list_tail(ui, &tail);
             },
         );
-        if more {
-            self.more_requested = true;
+        match action {
+            TailAction::Reveal => self.window.reveal(pitch),
+            TailAction::Next => self.more_requested = true,
+            TailAction::Retry | TailAction::None => {}
         }
         open
     }

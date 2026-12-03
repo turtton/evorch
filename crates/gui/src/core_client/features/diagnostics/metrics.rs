@@ -44,7 +44,7 @@ pub(crate) fn cache_notice(notice: &CacheMissNoticeView) -> (String, String) {
 
 pub(crate) const CACHE_HINT: &str =
     "Cache hit rate of the latest request: its cached input tokens / all its input tokens.";
-pub(crate) const RATE_HINT: &str = "Generation speed: reported output tokens / request time after the first output (text or tool call). Output tokens may include reasoning produced before that first output. TTFT is shown separately.";
+pub(crate) const RATE_HINT: &str = "Effective request throughput: reported output tokens / total request time, including the time to first output. Output tokens may include reasoning produced before that first output. The average is weighted by request duration. TTFT is shown separately.";
 pub(crate) const TTFT_HINT: &str = "Time to first token, when observed on a completed response.";
 
 /// The cache hit rate of the latest request, `cache 80.0%`: `cache —` when no request

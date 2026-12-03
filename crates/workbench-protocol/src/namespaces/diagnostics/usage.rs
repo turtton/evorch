@@ -85,11 +85,13 @@ pub struct RootTiming {
 
 /// Missing observations are not zero. Rates are rounded to the nearest tenth of a token/s.
 ///
-/// `tokens_per_second_x10` is the generation speed: reported output tokens / (request duration
-/// − `ttft_ms`), that is, over the time after the first output (text or tool call). The output
-/// tokens may include reasoning produced before that first output. It is absent when the
-/// provider reported no usage, no first output was observed (`ttft_ms` is absent), or the
-/// request ended no later than it. An average sums over the requests that have a value only.
+/// `tokens_per_second_x10` is the effective throughput of the completed request: reported output
+/// tokens / the whole request duration (`duration_ms`, which includes the time to the first
+/// output). The output tokens may include reasoning produced before the first output, so that
+/// time is part of the divisor. It is absent when the provider reported no usage or the request
+/// has no duration; whether a first output was observed (`ttft_ms`) does not matter. An average
+/// is the sum of the output tokens over the sum of the durations of the requests that have a
+/// value, so it is weighted by duration.
 ///
 /// The token counts are of the latest successful response request alone, for the cache hit
 /// rate of that request (`cache_read_tokens / input_tokens`, the input being the normalised

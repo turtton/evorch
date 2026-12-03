@@ -448,6 +448,12 @@ fn the_lanes_tab_lists_a_leads_lanes_in_english_and_opens_one() {
     assert!(screen.harness.query_by_label("Continue lead").is_none());
     screen.capture("tab");
 
+    // The detail takes the height; the list above it is short, and the button is scrolled to.
+    screen
+        .harness
+        .get_by_label("Report completion only (summary)")
+        .scroll_to_me();
+    screen.harness.run_steps(6);
     screen
         .harness
         .get_by_label("Report completion only (summary)")

@@ -18,6 +18,8 @@ pub(crate) struct Screen {
     pub frame: FeatureFrame,
     /// False draws nothing and maintains the feature as a collapsed one.
     pub visible: bool,
+    /// Draws the feature as the dock does, in a pane that fills its tab.
+    pub in_pane: bool,
 }
 
 pub(crate) fn screen(feature: Box<dyn Feature>, thread: Option<&str>) -> Harness<'static, Screen> {
@@ -42,6 +44,7 @@ pub(crate) fn screen_with_capabilities(
         cache: Cache::default(),
         frame: FeatureFrame::default(),
         visible: true,
+        in_pane: false,
     };
     Harness::new_ui_state(
         move |ui, screen: &mut Screen| {
@@ -65,7 +68,13 @@ pub(crate) fn screen_with_capabilities(
             };
             screen.feature.maintain(&mut ctx, visibility);
             if screen.visible {
-                screen.feature.render(ui, &mut ctx);
+                if screen.in_pane {
+                    super::super::layout::in_pane(ui, None, |ui| {
+                        screen.feature.render(ui, &mut ctx)
+                    });
+                } else {
+                    screen.feature.render(ui, &mut ctx);
+                }
                 screen.feature.render_overlay(&ui.ctx().clone(), &mut ctx);
             }
         },
@@ -145,7 +154,7 @@ fn runs_reply(items: Vec<Value>, more: bool) -> FeatureReply {
     query_reply(json!({"type": "execution", "payload": {"type": "run_details", "payload": page}}))
 }
 
-const LOADING: &str = "Loading more runs…";
+const LOADING: &str = "Loading…";
 
 /// A page of runs tall enough that the end of the list is out of view until it is scrolled to.
 fn tall_page(page: u32) -> Vec<Value> {
@@ -154,10 +163,24 @@ fn tall_page(page: u32) -> Vec<Value> {
         .collect()
 }
 
-/// Scrolls the runs list to its end, as a person does.
+/// Scrolls the runs list to its end, as a person does: with the wheel, as often as it takes to
+/// show the rows the list holds and bring its tail into view, where the list asks for its next
+/// page once nothing is being read. Stops once a page was asked for or the rows stopped growing.
 fn scroll_to_end(screen: &mut Harness<'_, Screen>) {
-    screen.get_by_label(LOADING).scroll_to_me();
-    screen.run_steps(3);
+    let (mut rows, mut still) = (usize::MAX, 0);
+    while still < 3 && screen.state().frame.actions.is_empty() {
+        screen.event(egui::Event::PointerMoved(egui::pos2(400.0, 120.0)));
+        screen.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        screen.run_steps(4);
+        let now = screen.query_all_by_label("Open pane").count();
+        still = if now == rows { still + 1 } else { 0 };
+        rows = now;
+    }
 }
 
 fn execution_reply(goal: bool) -> FeatureReply {
@@ -689,7 +712,6 @@ fn the_next_page_is_read_once_per_arrival_at_the_end_of_the_list() {
         runs_tag(&first),
         runs_reply(tall_page(0), true),
     );
-    screen.get_by_label(LOADING);
     assert!(
         asked(&mut screen).is_empty(),
         "nothing is read while the end is out of view"
@@ -724,6 +746,7 @@ fn the_next_page_is_read_once_per_arrival_at_the_end_of_the_list() {
     assert!(screen.query_by_label(LOADING).is_none());
     screen.run_steps(10);
     assert!(asked(&mut screen).is_empty(), "the last page stops it");
+    scroll_to_end(&mut screen);
     assert_eq!(screen.query_all_by_label("Open pane").count(), 24);
 }
 
@@ -758,7 +781,6 @@ fn short_pages_are_read_until_they_fill_the_list_or_run_out() {
     }
     assert!(pages > 1, "one short page does not fill the list");
     assert_eq!(screen.query_all_by_label("Open pane").count(), pages);
-    screen.get_by_label(LOADING);
 }
 
 #[test]
@@ -888,9 +910,7 @@ fn a_refresh_follows_cursors_for_a_prefix_larger_than_the_maximum_page_size() {
             runs_tag(&actions),
             runs_reply(items(page), page + 1 < pages),
         );
-        if page + 1 < pages {
-            scroll_to_end(&mut screen);
-        }
+        scroll_to_end(&mut screen);
     }
     let count = (pages * DEFAULT_PAGE_SIZE) as usize;
     assert_eq!(screen.query_all_by_label("Open pane").count(), count);
@@ -1091,6 +1111,7 @@ fn run_cards_tell_idle_from_needs_you() {
     let question = question_of("q", "run-b", json!({"type": "user"}), None);
     cache.questions.insert("q".into(), question);
     screen.run_steps(2);
+    scroll_to_end(&mut screen);
     screen.get_by_label("worker · Idle");
     screen.get_by_label("worker · Needs you · 1 question");
     screen.get_by_label("worker · Needs you");
@@ -2558,4 +2579,16 @@ fn a_root_that_resumes_waits_for_its_outstanding_model_read() {
     let reads = run_reads(&hidden.maintain());
     assert_eq!(reads.len(), 1);
     assert_eq!(reads[0].1, "root");
+}
+
+/// Saves the frame to `EVORCH_CORE_CLIENT_CAPTURE` with `-{name}` on the stem, when it is set
+/// (for a person to look at the layout).
+pub(crate) fn capture(screen: &mut Harness<'_, Screen>, name: &str) {
+    let Ok(path) = std::env::var("EVORCH_CORE_CLIENT_CAPTURE") else {
+        return;
+    };
+    let mut path = std::path::PathBuf::from(path);
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    path.set_file_name(format!("{stem}-{name}.png"));
+    screen.render().unwrap().save(path).unwrap();
 }

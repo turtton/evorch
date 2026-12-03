@@ -756,6 +756,7 @@ fn maintained_only(thread: &str) -> Harness<'static, Screen> {
         cache: crate::core_client::cache::Cache::default(),
         frame: FeatureFrame::default(),
         visible: false,
+        in_pane: false,
     };
     Harness::new_ui_state(
         |_ui, screen: &mut Screen| {
@@ -1328,7 +1329,7 @@ fn tabbed_bar(
             )
             .expect("a linked thread has a bar");
             let asked = if inline {
-                widgets::bar_inline(ui, &bar, HEIGHT * 0.6)
+                widgets::bar_inline(ui, &bar, &|_| 0.0)
             } else {
                 widgets::bar(ui, &bar, HEIGHT)
             };
@@ -1500,7 +1501,8 @@ fn the_card_holds_at_narrow_widths_in_both_places() {
                     "the viewport leaves the card: {viewport:?}, {place}"
                 );
                 assert!(
-                    viewport.height() > 40.0 && viewport.height() <= 400.0,
+                    viewport.height() > 40.0
+                        && viewport.height() <= if inline { 800.0 } else { 400.0 },
                     "the viewport is not a bounded area: {viewport:?}, {place}"
                 );
                 let refresh = bar.get_by_label("Refresh").rect();
@@ -1531,7 +1533,7 @@ fn the_card_holds_at_narrow_widths_in_both_places() {
             assert!(
                 viewport_heights
                     .windows(2)
-                    .all(|pair| (pair[0] - pair[1]).abs() < 1.0),
+                    .all(|pair| (pair[0] - pair[1]).abs() < 2.0),
                 "the viewport changes height with the tab: {viewport_heights:?}"
             );
             assert!(
@@ -1994,4 +1996,93 @@ fn card_capture_at_narrow_widths() {
             }
         }
     }
+}
+
+/// The pull request tab of a linked thread with a long description and `suggestions`
+/// suggestions, drawn in a pane that fills its tab.
+fn pane_with(suggestions: u64) -> Harness<'static, Screen> {
+    let mut shown = failing(view(true));
+    let snapshot = shown.snapshot.as_mut().unwrap();
+    snapshot.body = Some(
+        (0..60)
+            .map(|line| format!("paragraph {line} with words that wrap around"))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    );
+    shown.candidates = (1..=suggestions)
+        .map(|id| {
+            candidate(
+                id,
+                CandidateState::Presented,
+                "run-1",
+                &format!("call-{id}"),
+            )
+        })
+        .collect();
+    let mut screen = loaded(shown);
+    screen.state_mut().in_pane = true;
+    screen.run_steps(6);
+    screen
+}
+
+fn tab_viewport(screen: &Harness<'static, Screen>) -> egui::Rect {
+    let (viewport, _content): (egui::Rect, egui::Vec2) = screen
+        .ctx
+        .data(|data| data.get_temp(egui::Id::new(VIEWPORT_PROBE)))
+        .expect("the tab content reports its viewport");
+    viewport
+}
+
+// Given: a long pull request description and no suggestions, in a tall tab
+// When: it is drawn
+// Then: the content is not held at 120 points: it runs down to the bottom of the tab
+#[test]
+fn the_pull_request_tab_content_fills_the_tab_without_suggestions() {
+    let screen = pane_with(0);
+    let viewport = tab_viewport(&screen);
+    assert!(
+        viewport.height() > widgets::TAB_VIEWPORT_HEIGHT * 2.0,
+        "the content is {viewport:?}"
+    );
+    assert!(
+        viewport.bottom() > 600.0 - 40.0 && viewport.bottom() <= 600.0,
+        "the content ends at {} of a 600 tall tab",
+        viewport.bottom()
+    );
+}
+
+// Given: a long description and two short suggestions / When: it is drawn
+// Then: the suggestions keep the height they take and the last one ends at the tab's bottom
+#[test]
+fn short_suggestions_keep_their_height_under_the_pull_request_tab_content() {
+    let screen = pane_with(2);
+    let viewport = tab_viewport(&screen);
+    let heading = screen.get_by_label("Suggested pull requests").rect();
+    let last = screen
+        .get_all_by_label_contains("Link PR")
+        .map(|node| node.rect().bottom())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        viewport.bottom() <= heading.top(),
+        "{viewport:?} {heading:?}"
+    );
+    assert!(
+        last <= 600.0 && last > 600.0 - 60.0,
+        "the last suggestion ends at {last} of a 600 tall tab"
+    );
+    assert!(viewport.height() > widgets::TAB_VIEWPORT_HEIGHT * 2.0);
+}
+
+// Given: a long description and many suggestions / When: it is drawn
+// Then: both keep room: the content and the suggestions list are each at least their least
+#[test]
+fn a_long_description_and_many_suggestions_share_the_tab() {
+    let screen = pane_with(40);
+    let viewport = tab_viewport(&screen);
+    let heading = screen.get_by_label("Suggested pull requests").rect();
+    assert!(viewport.height() >= 100.0, "{viewport:?}");
+    assert!(
+        heading.bottom() + 64.0 <= 600.0 + 1.0,
+        "the suggestions have room under {heading:?}"
+    );
 }

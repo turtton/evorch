@@ -14,7 +14,6 @@ use crate::theme::text::{h3, muted, section};
 pub(super) const NO_THREAD: &str = "Select a thread to inspect its runs.";
 pub(super) const NO_RUNS: &str = "No runs in this thread yet.";
 pub(super) const NO_CHECKPOINT: &str = "No saved checkpoint for this run yet.";
-pub(super) const SHOW_MORE: &str = "Show more";
 
 const SEGMENT_ORDER: [&str; 4] = ["system", "user", "assistant", "tool result"];
 

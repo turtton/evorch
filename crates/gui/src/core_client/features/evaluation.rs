@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use super::diagnostics::read::{Phase, Read, phase_label};
-use super::layout::{bounded_list, paged_list};
+use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::panes::evaluation_widgets::{
     UNVERIFIED_HINT, crumb, group_badge, member_badge, member_is_active, problem_line, problem_word,
@@ -65,6 +65,7 @@ pub struct EvaluationFeature {
     next_cursor: Option<PageCursor>,
     list_due: bool,
     more_requested: bool,
+    window: ListWindow,
     selected: Option<EvaluationGroupId>,
     group_read: Read,
     group_request: Option<GetEvaluation>,
@@ -92,6 +93,7 @@ impl Default for EvaluationFeature {
             next_cursor: None,
             list_due: true,
             more_requested: false,
+            window: ListWindow::default(),
             selected: None,
             group_read: Read::default(),
             group_request: None,
@@ -153,6 +155,7 @@ impl EvaluationFeature {
 
     fn begin_list(&mut self, ctx: &mut FeatureContext<'_>) {
         self.groups.clear();
+        self.window.reset();
         self.next_cursor = None;
         let request = ListEvaluations {
             operation_id: self.list_read.begin("evaluation-list"),
@@ -262,6 +265,7 @@ impl Feature for EvaluationFeature {
         self.group_read.forget();
         self.report_read.forget();
         self.groups.clear();
+        self.window.reset();
         self.next_cursor = None;
         self.group = None;
         self.report = None;
@@ -502,11 +506,35 @@ impl EvaluationFeature {
             return None;
         }
         let mut open = None;
-        let groups = &self.groups;
-        let more = paged_list(
+        let pitch = row_pitch(ui, 1);
+        let shown = self.window.visible(self.groups.len(), pitch);
+        let ready = self.list_read.phase() == &Phase::Ready;
+        let reading = self.list_read.phase() == &Phase::Waiting
+            || self.more_requested
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::List { .. }));
+        let tail = Tail {
+            unshown: shown < self.groups.len(),
+            more: self.next_cursor.is_some() && ready,
+            reading: reading && !self.groups.is_empty(),
+            finished: ready && !self.groups.is_empty(),
+            ..Tail::default()
+        };
+        let followed = self.omitted > 0 || self.scan_truncated;
+        let follows: &[&str] = if followed {
+            &["evaluation-groups"]
+        } else {
+            &[]
+        };
+        let groups = &self.groups[..shown];
+        let mut action = TailAction::None;
+        list_area(
             ui,
             "evaluation-groups",
-            self.next_cursor.is_some().then_some("Load more groups"),
+            follows,
+            Some(&mut self.window),
             |ui| {
                 for group in groups {
                     ui.push_id(group.group.as_str(), |ui| {
@@ -539,18 +567,25 @@ impl EvaluationFeature {
                         });
                     });
                 }
+                action = list_tail(ui, &tail);
             },
         );
-        if more {
-            self.more_requested = true;
+        match action {
+            TailAction::Reveal => self.window.reveal(pitch),
+            TailAction::Next => self.more_requested = true,
+            TailAction::Retry | TailAction::None => {}
         }
-        if self.omitted > 0 {
-            ui.label(muted(format!("{} older groups not listed", self.omitted)));
-        }
-        if self.scan_truncated {
-            ui.label(muted(
-                "The groups directory is larger than what was scanned.",
-            ));
+        if followed {
+            following(ui, "evaluation-groups", |ui| {
+                if self.omitted > 0 {
+                    ui.label(muted(format!("{} older groups not listed", self.omitted)));
+                }
+                if self.scan_truncated {
+                    ui.label(muted(
+                        "The groups directory is larger than what was scanned.",
+                    ));
+                }
+            });
         }
         open.map(Go::Group)
     }
@@ -589,7 +624,13 @@ impl EvaluationFeature {
         ui.add_space(SP_2);
         ui.label(h4("Threads"));
         let mut open = None;
-        bounded_list(ui, "evaluation-members", |ui| {
+        let omitted = group.members_omitted > 0;
+        let follows: &[&str] = if omitted {
+            &["evaluation-members"]
+        } else {
+            &[]
+        };
+        list_area(ui, "evaluation-members", follows, None, |ui| {
             for member in &group.members {
                 ui.push_id(member.member.as_str(), |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -622,11 +663,13 @@ impl EvaluationFeature {
                 });
             }
         });
-        if group.members_omitted > 0 {
-            ui.label(muted(format!(
-                "{} more threads not shown",
-                group.members_omitted
-            )));
+        if omitted {
+            following(ui, "evaluation-members", |ui| {
+                ui.label(muted(format!(
+                    "{} more threads not shown",
+                    group.members_omitted
+                )));
+            });
         }
         open.map(Go::Member)
     }

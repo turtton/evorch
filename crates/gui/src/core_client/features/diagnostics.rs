@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use super::layout::paged_list;
+use super::layout::{ListWindow, Tail, TailAction, following, list_area, list_tail, row_pitch};
 use super::{Availability, Feature, FeatureContext, FeatureId, FeatureReply, Visibility};
 use crate::core_client::tool_activity::Clock;
 use crate::panes::usage_widgets::{SortColumn, segment};
@@ -135,6 +135,7 @@ pub struct DiagnosticsFeature {
     live_asked: Option<Instant>,
     live_next: Option<Instant>,
     live_window: usize,
+    messages_window: ListWindow,
     /// The time a wall time is advanced by; a test moves it by hand.
     clock: Clock,
 }
@@ -178,6 +179,7 @@ impl Default for DiagnosticsFeature {
             live_asked: None,
             live_next: None,
             live_window: live::DEFAULT_WINDOW,
+            messages_window: ListWindow::default(),
             clock: Clock::default(),
         }
     }
@@ -443,6 +445,7 @@ impl DiagnosticsFeature {
         self.context_missing = false;
         self.overview = None;
         self.messages.clear();
+        self.messages_window.reset();
         self.next_cursor = None;
     }
 
@@ -652,22 +655,44 @@ impl DiagnosticsFeature {
             return;
         };
         context::overview_body(ui, overview, &self.messages);
+        let pitch = row_pitch(ui, 1);
+        let listed = self
+            .messages
+            .iter()
+            .filter(|message| message.listed)
+            .count();
+        let shown = self.messages_window.visible(listed, pitch);
+        let ready = self.context_read.phase() == &Phase::Ready;
+        let tail = Tail {
+            unshown: shown < listed,
+            more: self.next_cursor.is_some() && ready,
+            reading: self.paging() || self.more_requested,
+            finished: ready && listed > 0,
+            ..Tail::default()
+        };
         let messages = &self.messages;
-        let more = paged_list(
+        let mut action = TailAction::None;
+        list_area(
             ui,
             "diagnostics-messages",
-            (self.next_cursor.is_some() && !self.paging()).then_some(context::SHOW_MORE),
+            &["diagnostics-tools"],
+            Some(&mut self.messages_window),
             |ui| {
-                for message in messages.iter().filter(|message| message.listed) {
+                for message in messages.iter().filter(|message| message.listed).take(shown) {
                     context::message_row(ui, message);
                 }
+                action = list_tail(ui, &tail);
             },
         );
-        if more {
-            self.more_requested = true;
+        match action {
+            TailAction::Reveal => self.messages_window.reveal(pitch),
+            TailAction::Next => self.more_requested = true,
+            TailAction::Retry | TailAction::None => {}
         }
-        ui.add_space(6.0);
-        context::tools(ui, overview);
+        following(ui, "diagnostics-tools", |ui| {
+            ui.add_space(6.0);
+            context::tools(ui, overview);
+        });
     }
 }
 

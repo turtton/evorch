@@ -187,6 +187,9 @@ fn screen_with_reporting(issue_reporting: Option<IssueReporting>) -> TestScreen 
 }
 
 fn open_candidate(screen: &mut TestScreen, id: &str, issue_reporting: Option<IssueReporting>) {
+    // With another candidate open the list is short: the row is scrolled into it first.
+    screen.get_by_label(id).scroll_to_me();
+    screen.run();
     screen.get_by_label(id).click();
     let detail = asked(screen);
     assert_eq!(detail.len(), 1);
@@ -420,7 +423,6 @@ fn a_failed_further_page_is_retried_from_the_first_page_and_the_detail_retry_rec
             }),
         )))),
     );
-    screen.get_by_label("Load more candidates").click();
     let more = asked(&mut screen);
     assert!(matches!(
         query_of(&more[0]),
@@ -802,4 +804,37 @@ fn issue_submission_resolution_requires_a_fresh_explicit_choice_and_reconnect_on
     for req in asked(&mut screen) {
         assert!(matches!(req.request, FeatureRequest::Query(_)));
     }
+}
+
+// Given: a long list of candidates in a pane that fills its tab, none opened
+// When: one is clicked and its detail arrives
+// Then: the detail starts inside the pane at once, with no scrolling, and the list gave up
+//       only the height the detail takes
+#[test]
+fn an_opened_candidate_is_in_view_in_a_pane_without_scrolling() {
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    screen.state_mut().in_pane = true;
+    let first = asked(&mut screen);
+    let list = list_of(&first[0]);
+    answer(
+        &mut screen,
+        first[0].tag,
+        list_reply(
+            &list.operation_id,
+            true,
+            (0..30)
+                .map(|n| summary(&format!("cand-{n:02}"), ImprovementStatus::New))
+                .collect(),
+        ),
+    );
+    screen.run();
+    crate::core_client::features::execution::tests::capture(&mut screen, "improvement-list");
+    open_candidate(&mut screen, "cand-00", None);
+    screen.run();
+    crate::core_client::features::execution::tests::capture(&mut screen, "improvement-detail");
+    let action = screen.get_by_label("Create draft").rect();
+    assert!(
+        action.top() >= 0.0 && action.bottom() <= 600.0,
+        "the detail is in the pane: {action:?}"
+    );
 }
