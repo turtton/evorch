@@ -109,7 +109,7 @@ pub struct BoundaryResult {
 /// Cancels a request that has not been admitted yet.
 #[derive(Default)]
 pub struct BoundaryCancelToken {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     notify: Notify,
 }
 
@@ -121,6 +121,12 @@ impl BoundaryCancelToken {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// The flag the storage writer reads inside an admission transaction, so a cancel and
+    /// the commit are ordered by the writer rather than by this thread's earlier check.
+    pub(crate) fn fence(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 }
 
@@ -149,6 +155,10 @@ pub(crate) struct BoundaryState {
     /// Holds the next Done pass just before it freezes its evidence: (arrived, release).
     #[cfg(test)]
     pub(crate) done_hold: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Holds the next pass between its last cancel check and its admission: both sides wait
+    /// twice, once to meet and once to part.
+    #[cfg(test)]
+    pub(crate) admit_hold: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl Default for BoundaryState {
@@ -163,6 +173,8 @@ impl Default for BoundaryState {
             busy: Notify::new(),
             #[cfg(test)]
             done_hold: Mutex::default(),
+            #[cfg(test)]
+            admit_hold: Mutex::default(),
         }
     }
 }
@@ -581,19 +593,28 @@ fn boundary_step(
         )));
     }
     let task_id = format!("boundary-learning:{source}:{digest}");
+    #[cfg(test)]
+    if let Some(barrier) = runtime.shared.boundary.admit_hold.lock().unwrap().take() {
+        // Arrive, then wait for the test to cancel: the cancel lands after the check above.
+        barrier.wait();
+        barrier.wait();
+    }
     let admission = queue
-        .admit(AdmitRequest {
-            task_id: task_id.clone(),
-            roots: vec![source.clone()],
-            goal: false,
-            boundary: true,
-            daily_limit,
-            project: project.clone(),
-            source_run_id: source,
-            prompt: BOUNDARY_PROMPT.to_owned(),
-            evidence_json: snapshot.to_json()?,
-            progress: vec![diff.progress],
-        })
+        .admit_fenced(
+            AdmitRequest {
+                task_id: task_id.clone(),
+                roots: vec![source.clone()],
+                goal: false,
+                boundary: true,
+                daily_limit,
+                project: project.clone(),
+                source_run_id: source,
+                prompt: BOUNDARY_PROMPT.to_owned(),
+                evidence_json: snapshot.to_json()?,
+                progress: vec![diff.progress],
+            },
+            Some(cancel.fence()),
+        )
         .map_err(|error| error.to_string())?;
     Ok(match admission {
         LearningAdmission::Admitted => Step::Admitted(Box::new(Admitted {
@@ -608,6 +629,10 @@ fn boundary_step(
             Step::Done(BoundaryOutcome::Skipped(BoundarySkip::Quota))
         }
         LearningAdmission::ProgressConflict => Step::Retry,
+        // Cancelled inside the writer's transaction: nothing was stored or spent.
+        LearningAdmission::Cancelled => {
+            Step::Done(BoundaryOutcome::Cancelled(BoundaryCancel::NewInput))
+        }
     })
 }
 

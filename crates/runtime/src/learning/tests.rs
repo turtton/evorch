@@ -42,13 +42,13 @@ fn record(id: &str, parent: Option<&str>, text: &str) -> storage::RunContextReco
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _dir: tempfile::TempDir,
-    storage: Storage,
-    runtime: AgentRuntime,
+    pub(super) storage: Storage,
+    pub(super) runtime: AgentRuntime,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = StorageConfig {
             db_path: dir.path().join("learning.db"),
@@ -89,7 +89,7 @@ impl Fixture {
         }
     }
 }
-fn extract_config() -> RunConfig {
+pub(super) fn extract_config() -> RunConfig {
     RunConfig {
         learning_internal: true,
         purpose: RunPurpose::LessonExtract {
@@ -98,7 +98,7 @@ fn extract_config() -> RunConfig {
         ..Default::default()
     }
 }
-fn inspect(run: Option<&str>) -> InspectSourceArgs {
+pub(super) fn inspect(run: Option<&str>) -> InspectSourceArgs {
     InspectSourceArgs {
         run_id: run.map(str::to_string),
         offset: 0,
@@ -290,7 +290,11 @@ fn learning_tools_require_internal_purpose_and_correct_role() {
             .iter()
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>(),
-        ["inspect_learning_source", "stack_lesson_candidate"]
+        [
+            "inspect_learning_source",
+            "inspect_lesson_snapshot",
+            "stack_lesson_candidate"
+        ]
     );
     for forbidden in ["write", "shell", "delegate", "read", "submit_lesson_review"] {
         assert!(policy.authorize(forbidden).is_err());

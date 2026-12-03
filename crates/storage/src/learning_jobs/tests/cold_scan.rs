@@ -16,7 +16,7 @@ fn cold_scan_filters_states_before_decoding_and_isolates_each_bad_row() {
         for (at, id) in [(0, "z-good"), (1, "bad"), (2, "a-good"), (3, "outside")] {
             write(
                 &db.conn,
-                Write::Admit(Box::new(job(id, id, false, &owner)), at),
+                Write::Admit(Box::new(job(id, id, false, &owner)), at, None),
             )
             .unwrap();
         }

@@ -114,6 +114,9 @@ pub enum LearningAdmission {
     /// The task or one of its roots was already admitted.
     Duplicate,
     QuotaExhausted,
+    /// The caller's fence was already set when the writer took its turn, so nothing was
+    /// stored and no quota was spent.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,7 +150,13 @@ pub struct LearningJobEvidence {
 
 #[derive(Debug)]
 pub(crate) enum Write {
-    Admit(Box<NewLearningJob>, i64),
+    /// The optional fence is read by the writer inside the admission transaction, so a
+    /// caller's cancel and the commit are ordered by the one writer.
+    Admit(
+        Box<NewLearningJob>,
+        i64,
+        Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ),
     Attempt(Box<LearningAttemptWrite>, i64),
     /// Records the listed roots as seen without a job, a claim or quota.
     Baseline(Vec<crate::learning_progress::ProgressWrite>),
@@ -175,7 +184,9 @@ pub(crate) fn write(conn: &Connection, write: Write) -> Result<Written, StorageE
 
 fn write_full(conn: &Connection, write: Write) -> Result<Written, StorageError> {
     match write {
-        Write::Admit(job, at_ns) => admit(conn, &job, at_ns).map(Written::Admission),
+        Write::Admit(job, at_ns, fence) => {
+            admit(conn, &job, at_ns, fence.as_deref()).map(Written::Admission)
+        }
         Write::Baseline(writes) => in_transaction(conn, |tx| {
             if !crate::learning_progress::matches_stored(tx, &writes)? {
                 return Ok(false);
@@ -237,10 +248,16 @@ fn admit(
     conn: &Connection,
     job: &NewLearningJob,
     at_ns: i64,
+    fence: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<LearningAdmission, StorageError> {
     // UTC days, shared across reopen and concurrent runtime instances.
     let day = at_ns.div_euclid(86_400_000_000_000);
     in_transaction(conn, |tx| {
+        // The writer holds the database now: a cancel that landed before this point wins and
+        // nothing below is written; one that lands later arrives after the admission.
+        if fence.is_some_and(|fence| fence.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Ok(LearningAdmission::Cancelled);
+        }
         if !crate::learning_progress::matches_stored(tx, &job.progress)? {
             return Ok(LearningAdmission::ProgressConflict);
         }

@@ -819,4 +819,6 @@ fn bound_output(value: &Value) -> Result<(), String> {
 mod operations;
 pub(crate) use operations::{extractor_instructions, operation, ordered, reviewer_instructions};
 #[cfg(test)]
+mod subtraction_tests;
+#[cfg(test)]
 mod tests;

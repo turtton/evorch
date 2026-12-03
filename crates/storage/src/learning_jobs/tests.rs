@@ -130,7 +130,7 @@ fn a_failure_while_storing_the_job_leaves_no_claim_behind() {
     let owner = origin(LearningOriginKind::Gui, "g");
     let result = write(
         &db.conn,
-        Write::Admit(Box::new(job("t1", "run-1", false, &owner)), 5),
+        Write::Admit(Box::new(job("t1", "run-1", false, &owner)), 5, None),
     );
     assert!(result.is_err());
     for table in ["learning_claims", "learning_claim_roots", "learning_jobs"] {
@@ -186,7 +186,7 @@ fn evidence_cannot_change_or_disappear_while_its_job_is_live() {
     let owner = origin(LearningOriginKind::Core, "a");
     write(
         &db.conn,
-        Write::Admit(Box::new(job("t1", "run-1", false, &owner)), 5),
+        Write::Admit(Box::new(job("t1", "run-1", false, &owner)), 5, None),
     )
     .unwrap();
     assert!(
@@ -233,7 +233,7 @@ fn tampered_evidence_is_reported_instead_of_being_replayed() {
     let owner = origin(LearningOriginKind::Core, "a");
     write(
         &db.conn,
-        Write::Admit(Box::new(job("t1", "run-1", false, &owner)), 5),
+        Write::Admit(Box::new(job("t1", "run-1", false, &owner)), 5, None),
     )
     .unwrap();
     db.conn
@@ -789,4 +789,35 @@ fn progress_is_neither_early_nor_rolled_back_across_a_failed_job_and_a_restart()
         LearningAdmission::Admitted
     );
     assert!(stored_revision(&config, "run-1").unwrap() > revision);
+}
+
+#[test]
+fn a_cancelled_fence_stops_an_admission_before_it_stores_or_spends_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, config) = open(&dir, "fence.db");
+    let writer = storage.handle();
+    let owner = origin(LearningOriginKind::Core, "a");
+    let fence = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    assert_eq!(
+        writer
+            .admit_learning_job_fenced(
+                job("t1", "run-1", false, &owner),
+                day(5),
+                Some(fence.clone())
+            )
+            .unwrap(),
+        LearningAdmission::Cancelled
+    );
+    let db = Database::open(&config).unwrap();
+    assert!(db.learning_job("t1").unwrap().is_none());
+    assert_eq!(db.learning_claims_on_day(5).unwrap(), 0);
+    // The same request is admitted once the fence is clear: the cancel left no trace.
+    fence.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        writer
+            .admit_learning_job_fenced(job("t1", "run-1", false, &owner), day(5), Some(fence))
+            .unwrap(),
+        LearningAdmission::Admitted
+    );
+    assert_eq!(db.learning_claims_on_day(5).unwrap(), 1);
 }

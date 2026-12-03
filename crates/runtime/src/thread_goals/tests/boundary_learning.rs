@@ -1056,3 +1056,45 @@ async fn a_close_during_a_learning_pause_is_admitted_once_and_a_second_pass_wait
     runtime.stop(root, StopScope::SelfOnly).unwrap();
     runtime.wait(root).await.unwrap();
 }
+
+// Given: an idle pass that has passed its last cancel check and waits just before the writer
+// When: new input withdraws it, and only then does the writer take its turn
+// Then: nothing is admitted, no claim or quota is spent and no progress is recorded
+#[tokio::test]
+async fn a_cancel_that_lands_before_the_writer_commits_admits_nothing_and_spends_no_quota() {
+    let (runtime, model, mut events) = harness(vec![Step::Stop, Step::Stop], vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    *runtime.shared.boundary.admit_hold.lock().unwrap() = Some(barrier.clone());
+    let root = start(&runtime, Role::Worker, true);
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    clock.wait_for_sleepers(1).await;
+    clock.advance(IDLE_DEBOUNCE);
+    let meet = barrier.clone();
+    tokio::task::spawn_blocking(move || {
+        meet.wait();
+    })
+    .await
+    .unwrap();
+
+    runtime.send_message(root, "One more thing".into()).unwrap();
+    phase(&mut events, root, AgentRunPhase::Running).await;
+    let part = barrier.clone();
+    tokio::task::spawn_blocking(move || {
+        part.wait();
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        result(&mut results).await,
+        BoundaryOutcome::Cancelled(BoundaryCancel::NewInput)
+    );
+    assert_eq!(table_count(&model, "learning_jobs"), 0);
+    assert_eq!(table_count(&model, "learning_claims"), 0);
+    assert_eq!(progress_revisions(&model, root), Vec::<i64>::new());
+    phase(&mut events, root, AgentRunPhase::Waiting).await;
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}

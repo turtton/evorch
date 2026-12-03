@@ -92,6 +92,7 @@ impl AgentRuntime {
                 return Skipped(ManualSkip::Duplicate);
             }
             Ok(LearningAdmission::QuotaExhausted) => return Skipped(ManualSkip::Quota),
+            Ok(LearningAdmission::Cancelled) => return Skipped(ManualSkip::Failed("cancelled")),
             Err(_) => return Skipped(ManualSkip::Failed("storage")),
         }
         self.shared
