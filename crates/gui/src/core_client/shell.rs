@@ -99,7 +99,7 @@ pub enum Effect {
     /// Edit or Restore pressed on a queued follow-up, or the failure of one dismissed, for the
     /// execution feature.
     Queue(super::features::execution::queued_input::Intent),
-    /// "ここから分岐" pressed under a completed turn: reserve a branch of it.
+    /// "Branch from here" pressed under a completed turn: reserve a branch of it.
     Branch(super::branches::BranchRequest),
     /// A selection made inside the conversation (a version of a turn chosen): applied as a
     /// click on the selector is.

@@ -17,6 +17,10 @@ const RULES: &[(&str, &str)] = &[
         "実行 {} の復元に失敗しました: {}",
         "Could not restore run {0}: {1}",
     ),
+    (
+        "run {} は保持期間を過ぎて削除されたスレッドに属します",
+        "Run {0} belongs to a thread deleted after its retention period expired.",
+    ),
     ("未知の AgentRun が指定されました: {}", "Unknown run: {0}"),
     (
         "ロール '{}' のツール '{}' が拒否されました: {}",

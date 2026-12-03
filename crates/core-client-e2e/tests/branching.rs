@@ -22,7 +22,7 @@ use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::namespaces::{ConversationCommand, QuestionsCommand};
 use workbench_protocol::views::MessageRole;
 
-const BRANCH: &str = "ここから分岐";
+const BRANCH: &str = "Branch from here";
 
 /// Hands every request to the test, then answers at once.
 struct Recorder(tokio::sync::mpsc::UnboundedSender<Vec<providers::Message>>);
@@ -344,7 +344,7 @@ impl Desktop {
             .collect()
     }
 
-    /// The version control's position, `版 k/n`, once the screen has what it inherits: the
+    /// The version control's position, `Version k/n`, once the screen has what it inherits: the
     /// control sits on the inherited footer, so it appears when that is read.
     fn position(&self) -> Option<String> {
         let found = std::cell::RefCell::new(None);
@@ -352,7 +352,7 @@ impl Desktop {
             .harness
             .query_all_by(|node| {
                 if let Some(label) = node.label()
-                    && label.starts_with("版 ")
+                    && label.starts_with("Version ")
                     && label.contains('/')
                     && !label.contains(':')
                 {
@@ -390,7 +390,7 @@ impl Desktop {
     }
 
     fn is_branch(&self) -> bool {
-        self.shows_part("分岐位置") && self.shows_part("first message")
+        self.shows_part("Branch point") && self.shows_part("first message")
     }
 }
 
@@ -440,7 +440,7 @@ async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions
     desktop.until(|d| d.shows_part(BRANCH)).await;
     desktop.press(BRANCH).await;
     // The parent's own footer shows the new version before the screen moves to it.
-    desktop.until(|d| d.shows_part("分岐位置")).await;
+    desktop.until(|d| d.shows_part("Branch point")).await;
     let (first_branch, point) = desktop.branches().remove(0);
     assert_eq!(
         point, first_turn,
@@ -450,7 +450,7 @@ async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions
         !desktop.shows_part("second message") && !desktop.shows_part("third message"),
         "the unsent branch shows a later turn of its parent"
     );
-    desktop.until(|d| d.shows_part("版 2/2")).await;
+    desktop.until(|d| d.shows_part("Version 2/2")).await;
     assert!(model.try_recv().is_err(), "branching reached the model");
     assert_eq!(desktop.sends(), sends, "branching sent a message");
 
@@ -472,25 +472,25 @@ async fn a_branch_from_an_old_turn_inherits_that_turn_only_and_choosing_versions
 
     // The sibling: back on the parent, the same footer branches again.
     while !desktop.is_parent() {
-        desktop.press("前の版").await;
+        desktop.press("Previous version").await;
     }
     let before = desktop.sends();
     desktop.until(|d| d.shows_part(BRANCH)).await;
     desktop.press(BRANCH).await;
     // The parent's own footer shows the new version before the screen moves to it.
-    desktop.until(|d| d.shows_part("分岐位置")).await;
+    desktop.until(|d| d.shows_part("Branch point")).await;
     let sibling = desktop.branches().remove(1).0;
     assert_ne!(sibling, first_branch);
-    desktop.until(|d| d.shows_part("版 ")).await;
+    desktop.until(|d| d.position().is_some()).await;
 
     // Choosing the parent, the branch and the sibling is selection only.
     while !desktop.is_parent() {
-        desktop.press("前の版").await;
+        desktop.press("Previous version").await;
     }
-    assert!(desktop.shows_part("版 1/3"));
+    assert!(desktop.shows_part("Version 1/3"));
     let mut seen_branch = false;
-    while !desktop.shows_part("版 3/3") {
-        desktop.press("次の版").await;
+    while !desktop.shows_part("Version 3/3") {
+        desktop.press("Next version").await;
         seen_branch |= desktop.shows_part("child message");
         assert!(
             !desktop.shows_part("second message"),

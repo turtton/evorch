@@ -121,6 +121,14 @@ enum Pending {
 }
 
 impl Pending {
+    fn rejection_status(&self, reason: &str) -> String {
+        if matches!(self, Self::Branch { .. }) {
+            crate::model::failure_text::english(reason)
+        } else {
+            reason.to_owned()
+        }
+    }
+
     fn rejected(&self, state: &mut Shared, error: &str) {
         self.rejected_with(state, FeatureError::new(error));
     }
@@ -1311,17 +1319,16 @@ async fn reconcile_uncertain(
                     }
                     CommandReceiptState::Rejected { error } => update(shared, ctx, |s| {
                         s.outcome_unknown.remove(request.as_str());
+                        let reason = error.to_string();
                         match &pending {
                             Pending::Feature { feature, tag } => held.push(HeldReply {
                                 feature: *feature,
                                 tag: *tag,
-                                reply: FeatureReply::Command(Err(FeatureError::new(
-                                    error.to_string(),
-                                ))),
+                                reply: FeatureReply::Command(Err(FeatureError::new(&reason))),
                             }),
-                            pending => pending.rejected(s, &error.to_string()),
+                            pending => pending.rejected(s, &reason),
                         }
-                        s.status = error.to_string();
+                        s.status = pending.rejection_status(&reason);
                     }),
                     CommandReceiptState::Unknown => {
                         if let Pending::Branch { thread } = &pending {
@@ -1333,7 +1340,7 @@ async fn reconcile_uncertain(
                                 s.branching.unsettled(
                                     thread,
                                     format!(
-                                        "コアが分岐の作成を確認できませんでした（{request}）。再送はしていません。もう一度押すと同じ分岐を再試行します"
+                                        "The core could not confirm whether request {request} created the branch. Nothing was resent. Select “Branch from here” again to retry the same branch."
                                     ),
                                 );
                                 s.status = format!("Outcome unknown: {request}. Not resent.");
@@ -1504,7 +1511,7 @@ async fn send_command(
         }
         Err(e) => update(shared, ctx, |s| {
             let failure = feature_error(&e);
-            s.status = failure.message.clone();
+            s.status = pending.rejection_status(&failure.message);
             pending.rejected_with(s, failure);
         }),
     }
@@ -2007,6 +2014,56 @@ async fn body(client: &WorkbenchClient, id: BodyId) -> Result<String, String> {
 pub(super) mod tests {
     use super::*;
 
+    /// Drive the same command/receipt paths that deliver refusals to the live UI.
+    pub(in crate::core_client) async fn reject_command(
+        shared: &Arc<Mutex<Shared>>,
+        ctx: &egui::Context,
+        command: Command,
+        error: workbench_protocol::errors::WorkbenchError,
+        via_receipt: bool,
+    ) {
+        use workbench_protocol::{
+            envelope::{ReplyPayload, ReplyResult},
+            queries::CommandReceipt,
+        };
+
+        let (client, mut core) = connect().await;
+        let pending = Pending::command(&command, None);
+        let mut uncertain = Vec::new();
+        let (_, request_id) = tokio::join!(
+            send_command(&client, shared, ctx, &mut uncertain, command, pending),
+            async {
+                let request_id = core.recv_request().await.unwrap().request_id;
+                if via_receipt {
+                    core.close();
+                } else {
+                    core.reply(&request_id, ReplyResult::Error(error.clone()));
+                }
+                request_id
+            },
+        );
+        if via_receipt {
+            let (client, mut core) = connect().await;
+            let mut held = Vec::new();
+            tokio::join!(
+                reconcile_uncertain(&client, shared, ctx, &mut uncertain, &mut held),
+                async {
+                    let query = core.recv_request().await.unwrap();
+                    core.reply(
+                        &query.request_id,
+                        ReplyResult::Success(ReplyPayload::Query(QueryReply::Projection(
+                            ProjectionReply::CommandReceipt(CommandReceipt {
+                                request_id,
+                                state: CommandReceiptState::Rejected { error },
+                            }),
+                        ))),
+                    );
+                },
+            );
+        }
+        assert!(uncertain.is_empty());
+    }
+
     #[test]
     fn only_the_protocol_mismatch_refusal_is_shown_without_the_clients_framing() {
         use workbench_protocol::errors::{ErrorCode, RetryAdvice, WorkbenchError};
@@ -2344,7 +2401,9 @@ pub(super) mod tests {
             let mut state = shared.lock().unwrap();
             assert!(state.outcome_unknown.is_empty());
             assert!(!state.branching.creating(&parent, &point));
-            assert!(state.branching.refusal(&parent, &point).is_some());
+            let notice = state.branching.refusal(&parent, &point).unwrap();
+            assert!(notice.contains(request_id.as_str()));
+            assert!(notice.contains("Nothing was resent."));
             let retry = state.branching.begin(request.clone()).unwrap();
             assert_eq!(target_of_command(&retry), Some(&target));
         }
