@@ -16,6 +16,10 @@ struct Model {
     /// Holds the first review request until `review_released`.
     gate_review: std::sync::atomic::AtomicBool,
     review_released: tokio::sync::Notify,
+    /// Holds the first extraction until `extract_released`, once it has told `extracting`.
+    gate_extract: std::sync::atomic::AtomicBool,
+    extracting: tokio::sync::Notify,
+    extract_released: tokio::sync::Notify,
     /// An extraction that never looks at its source, so its job fails.
     skip_source: std::sync::atomic::AtomicBool,
 }
@@ -95,6 +99,10 @@ impl AgentModel for Model {
                         },
                         FinishReason::Stop,
                     ));
+                }
+                if self.gate_extract.swap(false, Ordering::SeqCst) {
+                    self.extracting.notify_one();
+                    self.extract_released.notified().await;
                 }
                 if result(messages, "source").is_none() {
                     self.extracts.fetch_add(1, Ordering::SeqCst);
@@ -892,6 +900,7 @@ async fn a_boundary_pass_reports_its_stages_through_the_cores_events_and_never_r
         write_boundary_config(root, mode);
         let model = Arc::new(Model::default());
         model.gate_review.store(true, Ordering::SeqCst);
+        model.gate_extract.store(true, Ordering::SeqCst);
         // The host's `gh` runner is the recording one: nothing of the issue path may even
         // be attempted, and the recorder is known to be the one the service holds.
         let runner = Arc::new(crate::issue_submission::runner_seam::RecordingRunner::default());
@@ -916,6 +925,18 @@ async fn a_boundary_pass_reports_its_stages_through_the_cores_events_and_never_r
             runtime::learning_boundary::BoundaryOutcome::Admitted { task_id } => task_id,
             other => panic!("the close must be admitted, got {other:?}"),
         };
+        // The extractor is held: the thread shows it extracting and nothing further.
+        model.extracting.notified().await;
+        until_stage(
+            &boot,
+            &mut subscription,
+            "core-thread",
+            LearningStage::Extracting,
+        )
+        .await;
+        assert!(!thread_stages(&boot, "core-thread").contains(&LearningStage::Reviewing));
+        // Released, the announced change leads on to the review, which is held in turn.
+        model.extract_released.notify_one();
         until_stage(
             &boot,
             &mut subscription,
