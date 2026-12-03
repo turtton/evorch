@@ -113,7 +113,7 @@ impl CoreModelPicker {
             parts.join(" · ")
         });
         // The note that used to be a line under the button is its hover text, so the
-        // picker takes no row of its own beside the role and team buttons.
+        // picker takes no row of its own beside the role button.
         let hover_note = if matches!(selected, ModelChoice::RoleDefault) {
             "Role default · Applies to next message"
         } else {

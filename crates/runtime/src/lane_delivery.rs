@@ -472,9 +472,7 @@ impl AgentRuntime {
         if inactive
             && !descriptor.renewable_ownership_only()
             && (descriptor.has_uncertain_effects()
-                || (!descriptor.restorable
-                    && !descriptor.renewable_root_context()
-                    && !descriptor.renewable_team_root()))
+                || (!descriptor.restorable && !descriptor.renewable_root_context()))
         {
             return Err(LaneDeliveryNack::RestoreFailed);
         }

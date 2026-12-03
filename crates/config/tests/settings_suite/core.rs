@@ -249,3 +249,26 @@ fn restart_resolver_config_checks_exact_argument_suffix_and_budget_bounds() {
     max[1].push('x');
     assert!(validate(max, suffix, 1).is_err());
 }
+
+#[test]
+fn retired_team_section_is_an_unknown_root_key() {
+    let doc = "[team]\nenabled = true\nmax_workers = 3\n";
+    assert!(toml::from_str::<config::Config>(doc).is_err());
+    let root = tempfile::tempdir().unwrap();
+    let user_dir = root.path().join("user");
+    std::fs::create_dir(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"), doc).unwrap();
+    let options = config::LoadOptions {
+        user_config_dir: Some(user_dir),
+        project_dir: Some(root.path().into()),
+        read_env: false,
+        ..Default::default()
+    };
+    assert!(config::Config::load(&options).is_ok());
+    assert!(
+        config::Config::load_strict(&options)
+            .unwrap_err()
+            .to_string()
+            .contains("team")
+    );
+}

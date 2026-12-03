@@ -64,8 +64,6 @@ pub struct PacketReference {
 pub struct GoalInput {
     /// Root of the project the thread belongs to; its runs work there.
     pub project_root: Option<PathBuf>,
-    /// Team mode delegation value, when the goal is handed to a dynamic team.
-    pub delegation_value: Option<String>,
     pub project_id: String,
     pub thread_id: String,
     pub goal: String,

@@ -9,8 +9,6 @@ use crate::{AgentRuntime, InterruptKind, RunConfig};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DelegateArgs {
-    #[serde(default)]
-    task: Option<crate::team::TaskSpec>,
     target: DelegateTarget,
     prompt: String,
     #[serde(default)]
@@ -312,7 +310,6 @@ pub(crate) fn spawn_delegate(
         crate::output_attachments::expand(runtime, state.caller_run_id(), args.prompt, &sources)
             .map_err(error)?;
     let mut config = RunConfig {
-        team_task: args.task,
         interactive: args.interactive,
         name: args.name.clone(),
         category,
@@ -322,8 +319,7 @@ pub(crate) fn spawn_delegate(
         ..RunConfig::default()
     };
     if !sources.is_empty() {
-        let final_prompt =
-            runtime.prepare_child_initial_prompt(state.caller_run_id(), prompt.clone(), &config);
+        let final_prompt = AgentRuntime::prepare_child_initial_prompt(prompt.clone(), &config);
         crate::output_attachments::validate_final_prompt(
             state.caller_run_id(),
             role,

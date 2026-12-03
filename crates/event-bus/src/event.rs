@@ -2961,7 +2961,7 @@ mod tests {
     #[test]
     fn task_prompt_published_round_trips_with_and_without_parent() {
         for parent_run_id in [None, Some("run-parent".to_string())] {
-            let prompt = "指示全文\nPrior validated lessons: \"verified\"\nTeam task id: task-1";
+            let prompt = "指示全文\nPrior validated lessons: \"verified\"";
             let event = Event::new(LifecycleEvent::TaskPromptPublished {
                 run_id: "run-7".into(),
                 parent_run_id: parent_run_id.clone(),

@@ -5,7 +5,7 @@
 //! runs them through the shared machinery in `ingress` (ownership check,
 //! submission ledger, [`crate::commands::CommandService`]). A later PR that adds
 //! operations to a namespace edits that namespace's protocol module, its
-//! adapter here and (for the `workspace`, `mcp`, `execution`, `teams` and `lanes`
+//! adapter here and (for the `workspace`, `mcp`, `execution` and `lanes`
 //! areas) its service in `crate::areas`, which the adapter reaches as
 //! `self.areas.<area>`; this dispatch stays as it is. The reserved namespaces
 //! have an adapter file each too, with no operations: their types are empty, so
@@ -37,7 +37,6 @@ mod projection;
 mod pull_requests;
 mod questions;
 mod settings;
-mod teams;
 pub(crate) mod workspace;
 
 use workbench_protocol::commands::{Command, CommandReply};
@@ -70,7 +69,6 @@ impl CommandHost {
             Command::Settings(c) => self.settings_command(c, provenance, verified, restart),
             Command::Auth(c) => self.auth_command(c, provenance, restart),
             Command::Mcp(c) => self.mcp_command(c, provenance, restart),
-            Command::Teams(c) => self.teams_command(c, provenance, restart),
             Command::Diagnostics(c) => self.diagnostics_command(c, provenance, restart),
             Command::Memory(c) => self.memory_command(c, provenance, restart),
             Command::Evaluation(c) => self.evaluation_command(c, provenance, restart),
@@ -105,7 +103,6 @@ impl CommandHost {
             Query::Settings(q) => self.settings_query(query, q),
             Query::Auth(q) => self.auth_query(query, q),
             Query::Mcp(q) => self.mcp_query(query, q),
-            Query::Teams(q) => self.teams_query(query, q),
             Query::Diagnostics(q) => self.diagnostics_query(query, q),
             Query::Memory(q) => self.memory_query(query, q),
             Query::Evaluation(q) => self.evaluation_query(query, q),

@@ -298,7 +298,6 @@ async fn adopted_selection_restores_before_and_after_switch_preparation() {
                         policy: crate::quiesce::ResumePolicy::CoreOwned,
                         descriptor: None,
                         goal_id: None,
-                        team: None,
                         lane: None,
                     },
                 )]),

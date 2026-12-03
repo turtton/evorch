@@ -324,7 +324,7 @@ mod tests {
         ]);
         let mut dock = DockState::new(vec![
             CoreTab::Feature(FeatureId::Execution),
-            CoreTab::Feature(FeatureId::Teams),
+            CoreTab::ShellJobs,
         ]);
         assert!(tabs.sweep(&mut dock, None).is_empty());
         assert_eq!(tabs.shown().count(), 0);
@@ -339,10 +339,7 @@ mod tests {
         assert!(matches!(restored, CoreTab::Run(_)));
         assert_eq!(
             [leaf[0], leaf[2]],
-            [
-                CoreTab::Feature(FeatureId::Execution),
-                CoreTab::Feature(FeatureId::Teams)
-            ]
+            [CoreTab::Feature(FeatureId::Execution), CoreTab::ShellJobs]
         );
         let mut panes = tabs.panes();
         panes.sort_by(|a, b| a.run.cmp(&b.run));

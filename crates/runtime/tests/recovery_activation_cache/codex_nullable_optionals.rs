@@ -123,13 +123,18 @@ pub(super) fn assert_transition(
     );
     let names = |tools: &[ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(old), names(new), "tool names and their order");
-    // Nothing but the mark and the schema of the marked tools is different: the successor's
-    // catalog is the predecessor's with the expectation's marks.
-    let expected_new = super::nullable_oracle::expected_all(old);
-    for (want, got) in expected_new.iter().zip(new) {
-        assert_eq!(want, got, "{}: only the Codex mark may differ", want.name);
-    }
-    assert_eq!(expected_new, new, "only the Codex mark differs");
+    // From this older build both changes apply: nullable projection and removal of
+    // delegate.task. Keep the recorded predecessor intact; edit only the expected successor.
+    let mut expected_new = super::nullable_oracle::expected_all(old);
+    let delegate = expected_new
+        .iter_mut()
+        .find(|tool| tool.name == "delegate")
+        .unwrap();
+    delegate.input_schema = team_removal::without_retired_task(&delegate.input_schema);
+    assert_eq!(
+        expected_new, new,
+        "only the Codex mark and retired property differ"
+    );
     let marked: Vec<&str> = expected_new
         .iter()
         .filter(|tool| tool.codex_nullable_closed_v1)

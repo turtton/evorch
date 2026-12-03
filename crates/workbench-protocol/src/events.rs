@@ -17,7 +17,7 @@ use crate::namespaces::{
     execution::ExecutionEvent, improvement::ImprovementEvent, lanes::LanesEvent,
     lifecycle::LifecycleEvent, maintenance::MaintenanceEvent, mcp::McpEvent, memory::MemoryEvent,
     projection::ProjectionEvent, pull_requests::PullRequestsEvent, questions::QuestionsEvent,
-    settings::SettingsEvent, teams::TeamsEvent, workspace::WorkspaceEvent,
+    settings::SettingsEvent, workspace::WorkspaceEvent,
 };
 use crate::validation::ValidationError;
 use crate::views::{ApprovalView, Page, ProjectSummary, QuestionView, RunSummary, ThreadSummary};
@@ -145,7 +145,6 @@ pub enum UiEvent {
     Settings(SettingsEvent),
     Auth(AuthEvent),
     Mcp(McpEvent),
-    Teams(TeamsEvent),
     Diagnostics(DiagnosticsEvent),
     Memory(MemoryEvent),
     Evaluation(EvaluationEvent),
@@ -158,7 +157,7 @@ pub enum UiEvent {
 
 impl UiEvent {
     /// Wire names of every namespace.
-    pub const TYPES: [&'static str; 20] = crate::namespaces::NAMESPACE_NAMES;
+    pub const TYPES: [&'static str; 19] = crate::namespaces::NAMESPACE_NAMES;
 
     /// Whether the subscription is over after this event. Only the projection
     /// namespace's control notices end one; no other namespace may, so a
@@ -188,15 +187,14 @@ impl UiEvent {
             Self::Settings(_) => 8,
             Self::Auth(_) => 9,
             Self::Mcp(_) => 10,
-            Self::Teams(_) => 11,
-            Self::Diagnostics(_) => 12,
-            Self::Memory(_) => 13,
-            Self::Evaluation(_) => 14,
-            Self::Improvement(_) => 15,
-            Self::PullRequests(_) => 16,
-            Self::Browser(_) => 17,
-            Self::Artifacts(_) => 18,
-            Self::Maintenance(_) => 19,
+            Self::Diagnostics(_) => 11,
+            Self::Memory(_) => 12,
+            Self::Evaluation(_) => 13,
+            Self::Improvement(_) => 14,
+            Self::PullRequests(_) => 15,
+            Self::Browser(_) => 16,
+            Self::Artifacts(_) => 17,
+            Self::Maintenance(_) => 18,
         }
     }
 }
@@ -294,7 +292,6 @@ impl UiEvent {
             Self::Settings(e) => e.validate(),
             Self::Auth(e) => e.validate(),
             Self::Mcp(e) => e.validate(),
-            Self::Teams(e) => e.validate(),
             Self::Diagnostics(e) => e.validate(),
             Self::Memory(e) => e.validate(),
             Self::Evaluation(e) => e.validate(),

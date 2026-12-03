@@ -124,8 +124,7 @@ fn a_hidden_conversation_tab_stays_flagged_until_shown() {
 
 // Given: every root run of the fixture failed and the Plan tab open
 // When: the window is drawn unfocused, then with focus
-// Then: only the Conversation and Notifications tabs carry the dot (the Execution and
-//       Teams areas, the Plan and the local panes never do), and both are read with focus
+// Then: only the Conversation and Notifications tabs carry the dot (the Execution area, the Plan and the local panes never do), and both are read with focus
 #[test]
 fn only_the_conversation_run_and_notification_tabs_ask_for_attention() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
@@ -152,7 +151,6 @@ fn only_the_conversation_run_and_notification_tabs_ask_for_attention() {
         CoreTab::Diff,
         CoreTab::Terminal,
         CoreTab::Feature(FeatureId::Execution),
-        CoreTab::Feature(FeatureId::Teams),
         CoreTab::Feature(FeatureId::Lanes),
     ] {
         assert_eq!(screen.attention(tab), PaneAttention::None, "{tab:?}");

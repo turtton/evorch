@@ -361,7 +361,6 @@ async fn archived_waiting_seals_with_completed_child_as_nonexecuting_member() {
             settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: ResumePolicy::CoreOwnedArchivedWaiting { thread },
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: None,
         },

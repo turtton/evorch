@@ -43,10 +43,7 @@ impl CommandService {
                     "Could not request context compaction: no saved conversation context".into(),
                 );
             }
-            let mut authority = RunConfig {
-                ..Default::default()
-            };
-            self.renew_team_authority(&thread_id, run, None, &mut authority)?;
+            let authority = RunConfig::default();
             let runtime = self.runtime.clone();
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let thread = thread_id.clone();

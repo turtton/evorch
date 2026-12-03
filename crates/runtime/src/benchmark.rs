@@ -124,15 +124,13 @@ pub(crate) fn validate_config(config: &crate::RunConfig, role: Role) -> Result<(
         == agents::CapabilityDecision::Allowed
         || config.interactive
         || config.keep_alive
-        || config.team.is_some()
-        || config.topology != crate::CoordinationTopology::Single
         || config.learning_internal
         || config.initial_thread_goal.is_some()
         || config.conversation
         || config.purpose != crate::run::RunPurpose::General
     {
         return Err(unsupported(
-            "requires a noninteractive shared-workspace leaf without team or durable ownership",
+            "requires a noninteractive shared-workspace leaf without durable ownership",
         ));
     }
     Ok(())

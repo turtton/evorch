@@ -1,8 +1,8 @@
 use crate::support;
 
-use event_bus::{AgentMessageKind, AgentRunPhase, EventBus};
+use event_bus::{AgentRunPhase, EventBus};
 use providers::FinishReason;
-use runtime::{AgentRuntime, CoordinationTopology, Role, RunConfig, RunId, RunStore};
+use runtime::{AgentRuntime, Role, RunConfig, RunId, RunStore};
 use std::sync::Arc;
 use storage::{Storage, StorageConfig};
 use support::{ScriptedModel, text_response};
@@ -46,14 +46,6 @@ impl Fixture {
     }
     fn authority(&self) -> RunConfig {
         RunConfig {
-            topology: CoordinationTopology::DynamicTeam { max_workers: 2 },
-            team_store: Some(runtime::team_context::TeamStore {
-                config: self.config.clone(),
-                writer: self.storage.handle(),
-                id: "project:thread".into(),
-            }),
-            delegation_value: Some("independent review".into()),
-            finding_store: Some(self.config.db_path.clone()),
             memory: Some(runtime::memory::MemoryBoundary::default()),
             ..Default::default()
         }
@@ -61,166 +53,15 @@ impl Fixture {
     async fn root(&self, runtime: &AgentRuntime) -> RunId {
         let root = runtime.delegate_background(
             Role::Orchestrator,
-            "original team task".into(),
+            "original task".into(),
             RunConfig {
-                name: Some("chat:Orchestrator:team".into()),
+                name: Some("chat:Orchestrator:ordinary".into()),
                 ..self.authority()
             },
         );
         assert_eq!(runtime.wait(root).await.unwrap(), AgentRunPhase::Done);
         root
     }
-}
-
-#[tokio::test]
-async fn restarted_team_root_reuses_history_and_completed_board_only_with_current_authority() {
-    let fixture = Fixture::new();
-    let board =
-        runtime::team::TeamBoard::durable(fixture.storage.handle(), "project:thread".into());
-    board
-        .enqueue(runtime::team::TaskSpec {
-            id: "verified".into(),
-            paths: vec!["src".into()],
-        })
-        .unwrap();
-    let lease = board.claim("verified", "previous-worker", 0).unwrap();
-    board.complete("verified", &lease, 0).unwrap();
-    let before = board.snapshot().unwrap();
-    let first = fixture.runtime();
-    let old = fixture.root(&first).await;
-    let diagnostics = first.restore_diagnostics(old).unwrap().unwrap();
-    assert!(!diagnostics.disk_restorable);
-    assert!(diagnostics.history_available_with_current_authority);
-    assert_eq!(
-        diagnostics.renewable_team.unwrap().team_id,
-        "project:thread"
-    );
-    drop(first);
-    let restarted = fixture.runtime();
-    let new = restarted
-        .delegate_chat(
-            "team",
-            Role::Orchestrator,
-            "continue with current grants".into(),
-            fixture.authority(),
-        )
-        .unwrap();
-    assert!(new > old);
-    assert_eq!(restarted.wait(new).await.unwrap(), AgentRunPhase::Done);
-    let messages = serde_json::to_string(&fixture.model.observed().await[1]).unwrap();
-    assert!(messages.contains("original team task"));
-    assert!(messages.contains("continue with current grants"));
-    let current = runtime::team_context::TeamContext::persistent(
-        new,
-        fixture.authority().team_store.as_ref().unwrap(),
-        2,
-    )
-    .unwrap();
-    assert_eq!(current.board.snapshot().unwrap(), before);
-}
-
-#[tokio::test]
-async fn team_history_rejects_missing_or_mismatched_current_store() {
-    let fixture = Fixture::new();
-    let runtime = fixture.runtime();
-    fixture.root(&runtime).await;
-    let mut wrong = fixture.authority();
-    wrong.team_store.as_mut().unwrap().id = "another-team".into();
-    for authority in [RunConfig::default(), wrong] {
-        let error = runtime
-            .delegate_chat("team", Role::Orchestrator, "continue".into(), authority)
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("current_team_authority_required")
-        );
-    }
-    assert_eq!(fixture.model.observed().await.len(), 1);
-}
-
-#[tokio::test]
-async fn team_history_keeps_claim_gate_but_allows_live_unclaimed_descendants() {
-    let fixture = Fixture::new();
-    let runtime = fixture.runtime();
-    let root = fixture.root(&runtime).await;
-    let gate = Arc::new(tokio::sync::Notify::new());
-    fixture.model.gate_key("still running", gate).await;
-    let child = runtime
-        .delegate_background_as_child(root, Role::Explorer, "still running", RunConfig::default())
-        .unwrap();
-    let board =
-        runtime::team::TeamBoard::durable(fixture.storage.handle(), "project:thread".into());
-    board
-        .enqueue(runtime::team::TaskSpec {
-            id: "uncertain".into(),
-            paths: vec!["src".into()],
-        })
-        .unwrap();
-    let lease = board.claim("uncertain", "interrupted-worker", 0).unwrap();
-    let error = runtime
-        .continue_goal(root, "continue".into(), fixture.authority())
-        .unwrap_err();
-    assert!(error.to_string().contains("persisted task claims"));
-    // A refused restore never consumes the valid history checkpoint.
-    assert!(
-        runtime
-            .restore_diagnostics(root)
-            .unwrap()
-            .unwrap()
-            .history_available_with_current_authority
-    );
-    board.complete("uncertain", &lease, 0).unwrap();
-    assert_eq!(
-        runtime
-            .continue_goal(
-                root,
-                "continue with reconciled claims".into(),
-                fixture.authority()
-            )
-            .unwrap(),
-        root
-    );
-    assert_eq!(
-        runtime
-            .list_agents()
-            .iter()
-            .find(|agent| agent.run_id == child)
-            .unwrap()
-            .parent_run_id,
-        Some(root)
-    );
-    runtime.cancel(child).unwrap();
-    runtime.cancel(root).unwrap();
-    runtime.wait(child).await.unwrap();
-    runtime.wait(root).await.unwrap();
-}
-
-#[tokio::test]
-async fn subagent_message_holds_instead_of_restoring_a_renewable_team_root_from_disk() {
-    let fixture = Fixture::new();
-    let runtime = fixture.runtime();
-    let root = fixture.root(&runtime).await;
-    let child = runtime
-        .delegate_background_as_child(root, Role::Explorer, "child", RunConfig::default())
-        .unwrap();
-    runtime.wait(child).await.unwrap();
-    // The team's authority cannot come from disk: the message waits for the
-    // host to resume the root under current authority.
-    runtime
-        .send_agent_message(child, root, AgentMessageKind::Send, "resume", None)
-        .unwrap();
-    assert_eq!(
-        runtime.inspect_agent(root).unwrap().phase,
-        event_bus::AgentRunPhase::Done
-    );
-    assert!(
-        runtime
-            .restore_diagnostics(root)
-            .unwrap()
-            .unwrap()
-            .history_available_with_current_authority
-    );
 }
 
 #[tokio::test]
@@ -297,14 +138,14 @@ async fn continue_root_after_restart_renews_authority_and_keeps_root_identity() 
         Role::Orchestrator.name()
     );
     let messages = serde_json::to_string(&fixture.model.observed().await[1]).unwrap();
-    assert!(messages.contains("original team task"));
+    assert!(messages.contains("original task"));
     assert!(messages.contains("followup after restart"));
     restarted.cancel(root).unwrap();
     restarted.wait(root).await.unwrap();
 }
 
 #[tokio::test]
-async fn root_reference_memory_and_finding_path_are_renewed_not_restored() {
+async fn root_reference_memory_is_renewed_not_restored() {
     let fixture = Fixture::new();
     let first = fixture.runtime();
     let root = first.delegate_background(
@@ -312,7 +153,6 @@ async fn root_reference_memory_and_finding_path_are_renewed_not_restored() {
         "root with reference memory".into(),
         RunConfig {
             memory: Some(runtime::memory::MemoryBoundary::default()),
-            finding_store: Some(fixture.config.db_path.clone()),
             ..Default::default()
         },
     );
@@ -347,7 +187,7 @@ async fn root_reference_memory_and_finding_path_are_renewed_not_restored() {
     .unwrap();
     restarted.cancel(root).unwrap();
     restarted.wait(root).await.unwrap();
-    // With no current memory/path grants, the next checkpoint has no renewal requirement.
+    // With no current memory grant, the next checkpoint has no renewal requirement.
     assert!(
         restarted
             .restore_diagnostics(root)
@@ -358,34 +198,27 @@ async fn root_reference_memory_and_finding_path_are_renewed_not_restored() {
 }
 
 #[tokio::test]
-async fn team_workers_and_learning_state_are_not_blanket_renewed() {
-    for blocker in ["team_task", "learning_internal"] {
-        let fixture = Fixture::new();
-        let runtime = fixture.runtime();
-        let mut config = fixture.authority();
-        match blocker {
-            "team_task" => {
-                config.team_task = Some(runtime::team::TaskSpec {
-                    id: "worker-task".into(),
-                    paths: vec!["src".into()],
-                })
-            }
-            "learning_internal" => config.learning_internal = true,
-            _ => unreachable!(),
-        }
-        let root =
-            runtime.delegate_background(Role::Orchestrator, "unsafe root state".into(), config);
-        runtime.wait(root).await.unwrap();
-        let diagnostics = runtime.restore_diagnostics(root).unwrap().unwrap();
-        assert!(!diagnostics.disk_restorable);
-        assert!(!diagnostics.history_available_with_current_authority);
-        assert!(diagnostics.refusal_reason.unwrap().contains(blocker));
-        assert!(
-            runtime
-                .continue_goal(root, "continue".into(), fixture.authority())
-                .is_err()
-        );
-    }
+async fn learning_state_is_not_renewed() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let mut config = fixture.authority();
+    config.learning_internal = true;
+    let root = runtime.delegate_background(Role::Orchestrator, "unsafe root state".into(), config);
+    runtime.wait(root).await.unwrap();
+    let diagnostics = runtime.restore_diagnostics(root).unwrap().unwrap();
+    assert!(!diagnostics.disk_restorable);
+    assert!(!diagnostics.history_available_with_current_authority);
+    assert!(
+        diagnostics
+            .refusal_reason
+            .unwrap()
+            .contains("learning_internal")
+    );
+    assert!(
+        runtime
+            .continue_goal(root, "continue".into(), fixture.authority())
+            .is_err()
+    );
 }
 
 struct PendingChildAdmission {
@@ -425,61 +258,6 @@ impl runtime::AgentModel for PendingChildAdmission {
     fn selected_model(&self, role: Role, category: Option<&str>) -> String {
         self.inner.selected_model(role, category)
     }
-}
-
-#[tokio::test]
-async fn team_history_allows_unclaimed_child_before_and_after_admission_registration() {
-    let fixture = Fixture::new();
-    let bus = Arc::new(EventBus::new(128));
-    let model = Arc::new(PendingChildAdmission {
-        inner: fixture.model.clone(),
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-    });
-    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
-        .with_run_store(RunStore::open(&fixture.config, fixture.storage.handle()).unwrap());
-    let root = fixture.root(&runtime).await;
-    fixture
-        .model
-        .gate_key("pending-child", Arc::new(tokio::sync::Notify::new()))
-        .await;
-    let child = runtime
-        .delegate_background_as_child(root, Role::Explorer, "pending-child", RunConfig::default())
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), model.entered.notified())
-        .await
-        .unwrap();
-    assert!(
-        runtime.inspect_agent(child).is_err(),
-        "admission has not registered the child"
-    );
-    let other = runtime
-        .delegate_chat(
-            "team",
-            Role::Orchestrator,
-            "continue".into(),
-            fixture.authority(),
-        )
-        .unwrap();
-    assert_eq!(runtime.wait(other).await.unwrap(), AgentRunPhase::Done);
-    assert_eq!(
-        runtime
-            .continue_goal(root, "continue".into(), fixture.authority())
-            .unwrap(),
-        root
-    );
-    model.release.notify_one();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while runtime.inspect_agent(child).is_err() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    runtime.cancel(child).unwrap();
-    assert_eq!(runtime.wait(child).await.unwrap(), AgentRunPhase::Error);
-    runtime.cancel(root).unwrap();
-    runtime.wait(root).await.unwrap();
 }
 
 #[tokio::test]

@@ -427,12 +427,6 @@ fn exclusions(inputs: &ExclusionInputs<'_>) -> Vec<ContextExclusion> {
             "Compaction guidance is not configured on this runtime.".into(),
         );
     }
-    if matches!(inputs.request.role, Role::Orchestrator | Role::Worker) {
-        push(
-            "Team tools",
-            "Team runs add task_claim, task_complete and finding_append.".into(),
-        );
-    }
     push(
         "Mid-run messages",
         "Path-scoped rules, agent messages, answers and runtime notices arrive later as user messages.".into(),

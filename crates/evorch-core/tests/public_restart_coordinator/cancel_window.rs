@@ -213,7 +213,6 @@ async fn public_cancel_waits_for_the_ack_without_holding_the_public_guard() {
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: runtime::quiesce::ResumePolicy::CoreOwned,
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: None,
         },

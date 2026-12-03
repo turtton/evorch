@@ -567,8 +567,7 @@ impl AgentRuntime {
                 child: parent.is_some(),
                 web: self.web_tools_enabled(),
                 artifacts: self.artifact_pages().is_some(),
-                run_js: config.team.is_none()
-                    && self.run_js_offered_to(role, config.category.as_deref()),
+                run_js: self.run_js_offered_to(role, config.category.as_deref()),
                 run_js_settings: &settings,
                 family,
             },

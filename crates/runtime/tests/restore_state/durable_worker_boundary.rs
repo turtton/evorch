@@ -148,7 +148,7 @@ async fn real_worker_failure_survives_sqlite_with_saved_work() {
 #[tokio::test]
 async fn boundary_events_are_not_published_for_runs_without_durable_task_identity() {
     // Given: an identity-less worker run, like the chat completion path — no
-    // task_id / team_task.
+    // task_id.
     let bus = Arc::new(EventBus::new(512));
     let mut events = bus.subscribe();
     let model = Arc::new(ScriptedModel::new([Ok(text_response(

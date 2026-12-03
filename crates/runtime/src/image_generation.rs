@@ -101,40 +101,6 @@ fn allowed(state: &LoopState) -> bool {
     ) && state.image_model.image_generation_enabled()
 }
 
-pub(crate) fn guard_team_claims(state: &LoopState, input: &Value) -> Result<(), String> {
-    let args: Args = crate::meta::parse(input.clone())?;
-    args.validate()?;
-    let workspace = state
-        .shared
-        .executor
-        .default_cwd()
-        .ok_or("this run has no workspace")?;
-    let roots = crate::artifacts::SourceRoots::new(&workspace, state.scratch_dir())?;
-    let (path, _) = roots.destination(&args.output_path)?;
-    check_team_paths(
-        state,
-        &workspace,
-        &path,
-        args.variant_path(&path).as_deref(),
-    )
-}
-
-fn check_team_paths(
-    state: &LoopState,
-    workspace: &Path,
-    path: &Path,
-    variant: Option<&Path>,
-) -> Result<(), String> {
-    let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
-    for path in std::iter::once(path).chain(variant) {
-        // Claims are workspace-relative, just like write/edit. Absolute output
-        // paths cannot bypass the board and scratch has no claimable namespace.
-        let relative = path.strip_prefix(&workspace).unwrap_or(path);
-        state.guard_team_artifact("write", &json!({"path": relative}))?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn dispatch(
     state: &mut LoopState,
     runtime: &AgentRuntime,
@@ -171,7 +137,6 @@ async fn execute(
     );
     let (path, directory) = roots.destination(&args.output_path)?;
     let variant_path = args.variant_path(&path);
-    check_team_paths(state, &workspace, &path, variant_path.as_deref())?;
     if let Some(path) = &variant_path {
         crate::artifacts::source_io::validate_image_destination(&directory, filename(path)?)?;
     }
@@ -204,7 +169,6 @@ async fn execute(
         quality: args.quality.clone(),
         ..Default::default()
     };
-    check_team_paths(state, &workspace, &path, variant_path.as_deref())?;
     let generated = tokio::select! {
         biased;
         _ = state.channels.cancel_rx.changed() => return Err("image generation interrupted; no files saved".into()),
@@ -235,7 +199,6 @@ async fn execute(
             if state.interrupted().is_some() {
                 return Err("image generation interrupted; no files saved".into());
             }
-            check_team_paths(state, &workspace, &path, variant_path.as_deref())?;
             Ok(())
         },
     )?;

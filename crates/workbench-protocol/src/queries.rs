@@ -27,7 +27,6 @@ use crate::namespaces::{
     pull_requests::{PullRequestsQuery, PullRequestsReply},
     questions::{QuestionsQuery, QuestionsReply},
     settings::{SettingsQuery, SettingsReply},
-    teams::{TeamsQuery, TeamsReply},
     workspace::{WorkspaceQuery, WorkspaceReply},
 };
 use crate::validation::ValidationError;
@@ -236,7 +235,6 @@ pub enum Query {
     Settings(SettingsQuery),
     Auth(AuthQuery),
     Mcp(McpQuery),
-    Teams(TeamsQuery),
     Diagnostics(DiagnosticsQuery),
     Memory(MemoryQuery),
     Evaluation(EvaluationQuery),
@@ -249,7 +247,7 @@ pub enum Query {
 
 impl Query {
     /// Wire names of every namespace, for rejecting unknown ones precisely.
-    pub const TYPES: [&'static str; 20] = crate::namespaces::NAMESPACE_NAMES;
+    pub const TYPES: [&'static str; 19] = crate::namespaces::NAMESPACE_NAMES;
 
     pub fn required_capability(&self) -> Capability {
         match self {
@@ -264,7 +262,6 @@ impl Query {
             Self::Settings(q) => q.required_capability(),
             Self::Auth(q) => q.required_capability(),
             Self::Mcp(q) => q.required_capability(),
-            Self::Teams(q) => q.required_capability(),
             Self::Diagnostics(q) => q.required_capability(),
             Self::Memory(q) => q.required_capability(),
             Self::Evaluation(q) => q.required_capability(),
@@ -289,7 +286,6 @@ impl Query {
             Self::Settings(q) => q.validate(limits),
             Self::Auth(q) => q.validate(limits),
             Self::Mcp(q) => q.validate(limits),
-            Self::Teams(q) => q.validate(limits),
             Self::Diagnostics(q) => q.validate(limits),
             Self::Memory(q) => q.validate(limits),
             Self::Evaluation(q) => q.validate(limits),
@@ -344,7 +340,6 @@ pub enum QueryReply {
     Settings(SettingsReply),
     Auth(AuthReply),
     Mcp(McpReply),
-    Teams(TeamsReply),
     Diagnostics(DiagnosticsReply),
     Memory(MemoryReply),
     Evaluation(EvaluationReply),
@@ -381,7 +376,6 @@ impl QueryReply {
             Self::Settings(r) => r.validate(limits),
             Self::Auth(r) => r.validate(limits),
             Self::Mcp(r) => r.validate(limits),
-            Self::Teams(r) => r.validate(limits),
             Self::Diagnostics(r) => r.validate(limits),
             Self::Memory(r) => r.validate(limits),
             Self::Evaluation(r) => r.validate(limits),

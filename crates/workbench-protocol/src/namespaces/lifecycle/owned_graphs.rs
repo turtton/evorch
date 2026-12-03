@@ -209,7 +209,6 @@ pub enum GraphAuthorityProblem {
     CurrentBindingRequired,
     CurrentSettingsRequired,
     CliContinuityRequired,
-    TeamReconciliationRequired,
     StorageUnavailable,
 }
 
@@ -234,7 +233,6 @@ pub enum GraphProblemDetail {
     CurrentBindingRequired,
     CurrentSettingsRequired,
     CliContinuityRequired,
-    TeamReconciliationRequired,
     StorageUnavailable,
 }
 

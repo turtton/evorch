@@ -103,10 +103,7 @@
       "payload": {
         "constraints": [],
         "delegation": {
-          "payload": {
-            "value": "review"
-          },
-          "type": "team"
+          "type": "direct"
         },
         "objective": "ship it",
         "project": "proj-1",

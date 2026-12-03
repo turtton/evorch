@@ -420,7 +420,7 @@ fn only_placeholders_that_say_so_are_listed_as_unsupported() {
         Recorder::new(FeatureId::Mcp, Availability::Placeholder, &log).with_note("not yet"),
     );
     features.install(
-        Recorder::new(FeatureId::Teams, NEEDS_QUERIES, &log).with_note("implemented: not listed"),
+        Recorder::new(FeatureId::Lanes, NEEDS_QUERIES, &log).with_note("implemented: not listed"),
     );
     assert_eq!(features.unsupported_notes(), [("recorder", "not yet")]);
 }

@@ -109,7 +109,7 @@ async fn delegate_routes_public_targets_in_awaited_and_background_modes() {
         // What Codex answers when it has no category or review target: every optional
         // property present as null, which reads as the base Worker.
         delegate_case(
-            json!({"target":{"role":"worker","category":null},"background":background,"prompt":"CHILD","review_of":null,"output_attachments":null,"interactive":null,"name":null,"plan_task_id":null,"load_skills":null,"task":null}),
+            json!({"target":{"role":"worker","category":null},"background":background,"prompt":"CHILD","review_of":null,"output_attachments":null,"interactive":null,"name":null,"plan_task_id":null,"load_skills":null}),
             true,
         )
         .await;
@@ -287,5 +287,15 @@ fn reviewer_categories_keep_standard_reviewer_capabilities() {
             policy.authorize("shell").is_ok(),
             "{category} keeps the standard Reviewer shell"
         );
+    }
+}
+
+#[tokio::test]
+async fn retired_task_argument_is_unknown_in_both_delegate_modes() {
+    for background in [false, true] {
+        for task in [Value::Null, json!({"id": "retired", "paths": []})] {
+            let result = delegate_case(json!({"target":{"role":"worker"}, "background":background,"prompt":"CHILD","task":task}), false).await;
+            assert!(result.contains("unknown field `task`"), "{result}");
+        }
     }
 }

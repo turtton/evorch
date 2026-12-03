@@ -30,6 +30,7 @@ mod plan_schema;
 mod question_listing_schema;
 mod review_of_schema;
 mod shell_poll_schema;
+mod team_removal;
 mod wait_liveness;
 mod wait_schema;
 mod wait_union;
@@ -635,7 +636,6 @@ async fn recover_case(
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: ResumePolicy::CoreOwned,
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: None,
         },

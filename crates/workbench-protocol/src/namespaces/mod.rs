@@ -20,7 +20,7 @@
 //!
 //! ## Reserved namespaces
 //!
-//! `settings`, `auth`, `mcp`, `teams`, `diagnostics`, `memory`, `evaluation`,
+//! `settings`, `auth`, `mcp`, `diagnostics`, `memory`, `evaluation`,
 //! `improvement`, `pull_requests`, `browser`, `artifacts` and `maintenance` are
 //! reserved for later PRs. Every type in them is an empty (uninhabited) enum,
 //! so no value of them exists: they cannot be constructed, answered or
@@ -97,7 +97,6 @@ pub mod projection;
 pub mod pull_requests;
 pub mod questions;
 pub mod settings;
-pub mod teams;
 pub mod workspace;
 
 /// How far a namespace is implemented.
@@ -169,7 +168,7 @@ macro_rules! info {
 /// Every namespace, in the order `Command`, `Query` and `UiEvent` list them.
 /// The status of each follows from its module (see [`status_of`]); this table
 /// only lists the namespaces.
-pub const NAMESPACES: [NamespaceInfo; 20] = [
+pub const NAMESPACES: [NamespaceInfo; 19] = [
     info!("conversation", conversation),
     info!("workspace", workspace),
     info!("execution", execution),
@@ -181,7 +180,6 @@ pub const NAMESPACES: [NamespaceInfo; 20] = [
     info!("settings", settings),
     info!("auth", auth),
     info!("mcp", mcp),
-    info!("teams", teams),
     info!("diagnostics", diagnostics),
     info!("memory", memory),
     info!("evaluation", evaluation),
@@ -193,8 +191,8 @@ pub const NAMESPACES: [NamespaceInfo; 20] = [
 ];
 
 /// Wire names of every namespace, taken from [`NAMESPACES`].
-pub const NAMESPACE_NAMES: [&str; 20] = {
-    let mut names = [""; 20];
+pub const NAMESPACE_NAMES: [&str; 19] = {
+    let mut names = [""; NAMESPACES.len()];
     let mut i = 0;
     while i < names.len() {
         names[i] = NAMESPACES[i].name;

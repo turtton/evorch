@@ -287,9 +287,6 @@ pub fn map_startup_blocked(reason: StartupBlocked) -> RecoveryAdminError {
         StartupBlocked::CliContinuityRequired => {
             (P::CliContinuityRequired, D::CliContinuityRequired)
         }
-        StartupBlocked::TeamReconciliationRequired => {
-            (P::TeamReconciliationRequired, D::TeamReconciliationRequired)
-        }
         StartupBlocked::StorageUnavailable => (P::StorageUnavailable, D::StorageUnavailable),
         StartupBlocked::CatalogUnavailable => (P::CurrentSettingsRequired, D::CatalogUnavailable),
         StartupBlocked::AlreadyActivated => (P::CurrentBindingRequired, D::AlreadyActivated),

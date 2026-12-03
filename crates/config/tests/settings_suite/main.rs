@@ -27,5 +27,4 @@ mod run_js_tools;
 mod sandbox_settings;
 mod self_improvement;
 mod subscription_providers;
-mod team;
 mod web_researcher_binding;

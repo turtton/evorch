@@ -110,41 +110,7 @@ pub struct FavoriteChange {
     pub status: MemoryStatus,
 }
 
-pub(crate) fn append_finding(
-    conn: &rusqlite::Connection,
-    finding: &Lesson,
-) -> Result<(), StorageError> {
-    let guard = crate::entity::SecretGuard::from_env();
-    for text in [
-        &finding.id,
-        &finding.project,
-        &finding.task_id,
-        &finding.content,
-        &finding.evidence,
-    ] {
-        guard.check_text("memory", "finding", text)?;
-        if text.trim().is_empty() {
-            return Err(StorageError::Serialization(
-                "finding fields must be non-empty".into(),
-            ));
-        }
-    }
-    conn.execute(
-            "INSERT INTO memory_ledger(entry_id,project,task_id,content,evidence,status,kind,scope) VALUES(?1,?2,?3,?4,?5,'candidate','finding',?6)",
-            params![finding.id, finding.project, finding.task_id, finding.content, finding.evidence, finding.scope.as_str()],
-        )?;
-    Ok(())
-}
-
 impl Database {
-    pub fn findings(&self, project: &str) -> Result<Vec<Lesson>, StorageError> {
-        let mut statement = self.conn.prepare("SELECT entry_id,project,task_id,content,evidence,status,scope,0 FROM memory_ledger WHERE project=?1 AND kind='finding' ORDER BY seq")?;
-        statement
-            .query_map([project], entry_row)?
-            .map(|row| decode(row?).map(|entry| entry.lesson))
-            .collect()
-    }
-
     pub fn search_memory(
         &self,
         project: &str,

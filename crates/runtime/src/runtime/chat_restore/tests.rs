@@ -117,9 +117,6 @@ async fn current_authority_replaces_old_authority_when_goal_restored() {
         let mut runs = lock_runs(&runtime.shared.runs);
         let config = &mut runs.get_mut(&run).unwrap().config;
         config.load_skills = vec!["old-skill".into()];
-        config.finding_store = Some(fixture._dir.path().into());
-        config.delegation_value = Some("old delegation".into());
-        config.topology = crate::CoordinationTopology::DynamicTeam { max_workers: 3 };
     }
     // When: the current sender grants only default authority.
     runtime
@@ -128,9 +125,6 @@ async fn current_authority_replaces_old_authority_when_goal_restored() {
     // Then: no old capability is granted to the new execution.
     let entry = runtime.entry(run).unwrap();
     assert!(entry.config.load_skills.is_empty());
-    assert!(entry.config.finding_store.is_none());
-    assert!(entry.config.delegation_value.is_none());
-    assert_eq!(entry.config.topology, crate::CoordinationTopology::Single);
     assert_eq!(entry.config.name.as_deref(), Some("goal-1"));
 }
 
@@ -307,31 +301,6 @@ async fn goal_restore_emits_restored_event_before_execution() {
 }
 
 #[tokio::test]
-async fn explicit_current_authority_is_preserved_when_goal_restored() {
-    // Given: a terminal goal with default in-memory permissions.
-    let fixture = Fixture::new();
-    let run = fixture.terminal().await;
-    // When: the current sender explicitly grants a finding store.
-    fixture
-        .runtime
-        .continue_goal(
-            run,
-            "continue".into(),
-            RunConfig {
-                finding_store: Some(fixture._dir.path().into()),
-                ..RunConfig::default()
-            },
-        )
-        .unwrap();
-    // Then: current grants are retained, rather than replaced with old authority.
-    let entry = fixture.runtime.entry(run).unwrap();
-    assert_eq!(
-        entry.config.finding_store.as_deref(),
-        Some(fixture._dir.path())
-    );
-}
-
-#[tokio::test]
 async fn goal_restore_fails_closed_when_consumed_marker_cannot_be_persisted() {
     // Given: a clean snapshot whose writer has been shut down.
     let fixture = Fixture::new();
@@ -376,7 +345,7 @@ async fn saved_root_history_cannot_be_reused_while_its_incarnation_is_live() {
             .send_replace(phase);
         let error = fixture
             .runtime
-            .validate_history_restore(&record, &descriptor, &RunConfig::default())
+            .validate_history_restore(&record, &descriptor)
             .unwrap_err();
         assert!(error.to_string().contains("root_reconciliation_required"));
     }
@@ -388,7 +357,7 @@ async fn saved_root_history_cannot_be_reused_while_its_incarnation_is_live() {
         .send_replace(AgentRunPhase::Done);
     fixture
         .runtime
-        .validate_history_restore(&record, &descriptor, &RunConfig::default())
+        .validate_history_restore(&record, &descriptor)
         .unwrap();
 }
 

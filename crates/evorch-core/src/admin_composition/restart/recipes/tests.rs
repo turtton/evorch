@@ -573,7 +573,7 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
     let root_metadata = inventory.iter().find(|m| m.run == root).unwrap();
     assert!(root_metadata.conversation);
     assert_eq!(root_metadata.lane, is_lane);
-    assert!(!root_metadata.team && !root_metadata.goal);
+    assert!(!root_metadata.goal);
     let calls = f.calls();
     let db = storage::Database::open(f.boot.storage_config()).unwrap();
     let before: BTreeMap<_, _> = inventory
@@ -615,7 +615,6 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         let original: RunRestoreDescriptor = serde_json::from_str(&record.config_json).unwrap();
         assert_eq!(recipe.descriptor.as_ref(), Some(&original));
         assert_eq!(recipe.lane, scope);
-        assert_eq!(recipe.team, None);
         assert_eq!(recipe.goal_id, None);
     }
     assert_eq!(f.calls(), calls, "recipe evidence must not activate runs");
@@ -704,7 +703,6 @@ async fn ordinary_or_lane_graph(is_lane: bool, switch_choice: bool) {
         runtime: &restarted,
         bindings: &bindings,
         storage: &recovery_config,
-        writer: &recovered_storage.handle(),
         config_dir: f._dir.path(),
     }
     .resolve_current(&records, &std::collections::BTreeSet::from([root, child]))
@@ -917,7 +915,7 @@ async fn corrupt_or_missing_descriptor_does_not_disappear_from_the_map() {
 }
 
 #[tokio::test]
-async fn saved_lane_team_and_changed_snapshot_reject_even_when_live_metadata_is_plain() {
+async fn saved_lane_and_changed_snapshot_reject_even_when_live_metadata_is_plain() {
     let mut f = Fixture::new().await;
     let run = f.chat().await;
     let record = storage::Database::open(f.boot.storage_config())
@@ -928,7 +926,6 @@ async fn saved_lane_team_and_changed_snapshot_reject_even_when_live_metadata_is_
     let original: RunRestoreDescriptor = serde_json::from_str(&record.config_json).unwrap();
     for kind in [
         "lane",
-        "team",
         "descriptor mismatch",
         "project mismatch",
         "model mismatch",
@@ -937,12 +934,6 @@ async fn saved_lane_team_and_changed_snapshot_reject_even_when_live_metadata_is_
         let mut descriptor = original.clone();
         match kind {
             "lane" => descriptor.lane_scope = Some(event_bus::LaneScope::Lane),
-            "team" => {
-                descriptor.renewable_team = Some(runtime::restore::TeamRestoreIdentity {
-                    team_id: "unreconciled".into(),
-                    coordinator_run_id: run,
-                })
-            }
             "descriptor mismatch" => descriptor.thread_id = Some("different".into()),
             "project mismatch" => descriptor.project_root = Some("/different-project".into()),
             "model mismatch" => {
@@ -966,7 +957,7 @@ async fn saved_lane_team_and_changed_snapshot_reject_even_when_live_metadata_is_
             .upsert_run_context_receipt(&changed)
             .unwrap();
         let live = &f.inventory()[0];
-        assert!(!live.lane && !live.team && !live.goal);
+        assert!(!live.lane && !live.goal);
         f.rejected(if kind == "project mismatch" || kind == "model mismatch" {
             "descriptor mismatch"
         } else {
@@ -1076,22 +1067,13 @@ async fn collected_binding_observation_expires_even_when_the_binding_returns_to_
 }
 
 #[tokio::test]
-async fn live_lane_team_and_internal_classifications_are_copied_and_rejected() {
+async fn live_lane_and_internal_classifications_are_copied_and_rejected() {
     for (kind, config) in [
         (
             "lane",
             RunConfig {
                 conversation: true,
                 lane_scope: Some(event_bus::LaneScope::Lane),
-                ..Default::default()
-            },
-        ),
-        (
-            "team",
-            RunConfig {
-                conversation: true,
-                topology: runtime::CoordinationTopology::DynamicTeam { max_workers: 2 },
-                delegation_value: Some("coordinate".into()),
                 ..Default::default()
             },
         ),
@@ -1110,7 +1092,6 @@ async fn live_lane_team_and_internal_classifications_are_copied_and_rejected() {
         assert!(member.parent.is_none() && member.conversation);
         assert_eq!(member.thread.as_deref(), Some("plain"));
         assert_eq!(member.lane, kind == "lane");
-        assert_eq!(member.team, kind == "team");
         assert_eq!(member.internal, kind == "internal run");
         f.rejected(kind).await;
         f.shutdown().await;

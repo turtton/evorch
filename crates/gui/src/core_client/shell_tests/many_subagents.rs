@@ -13,7 +13,6 @@ use workbench_protocol::{
             RootTiming, RunUsage, ThreadUsage,
         },
         execution::RunScope,
-        teams::TeamsQuery,
     },
     operation::{OperationState, OperationView},
     views::RunContextUsage,
@@ -45,10 +44,9 @@ fn listed(index: usize) -> serde_json::Value {
 }
 
 /// What the core answers: a page of run-1's subagents (unnamed), each one by itself, the goal with
-/// eight criteria, and a team board with a page of tasks.
+/// eight criteria.
 fn answer_query(query: &Query, rows: usize) -> Option<QueryReply> {
     let execution = |payload| view(json!({"type": "execution", "payload": payload}));
-    let teams = |payload| view(json!({"type": "teams", "payload": payload}));
     Some(match query {
         Query::Workspace(query) => QueryReply::Workspace(answer(query)),
         Query::Execution(ExecutionQuery::ListRunDetails(list)) => {
@@ -96,19 +94,6 @@ fn answer_query(query: &Query, rows: usize) -> Option<QueryReply> {
                 "checks": [], "phase": "working", "review_enabled": false,
                 "checks_paused": false, "work_stopped": false, "review_round": 1,
                 "max_review_rounds": 3, "findings": [], "epoch": "1"}}}))
-        }
-        Query::Teams(TeamsQuery::GetTeam(_)) => teams(json!({"type": "team", "payload": {
-            "thread": "thr-1", "source": "persisted", "ready": COUNT, "claimed": 0,
-            "complete": 0, "members": [], "revision": "1"}})),
-        Query::Teams(TeamsQuery::ListTeamTasks(_)) => {
-            let items: Vec<_> = (0..COUNT - 1)
-                .map(|n| {
-                    json!({"task_id": format!("task-{n:03}"), "state": "ready",
-                    "paths": [format!("src/file-{n}.rs")], "claim_generation": "0",
-                    "revision": "1"})
-                })
-                .collect();
-            teams(json!({"type": "tasks", "payload": {"items": items, "snapshot_revision": "1"}}))
         }
         _ => return None,
     })
@@ -208,13 +193,13 @@ impl Screen {
 }
 
 // Given: thr-1's root run-1 has a page and one more of subagents running when the window
-//        opens on it, a goal with eight criteria and a team board with a page of tasks
+//        opens on it, a goal with eight criteria
 // When: the window is drawn and answered frame by frame, the goal's details are opened
-//       and folded, and the Teams tab is pressed near its start
+//       and folded, and the Working note tab is pressed near its start
 // Then: no subagent opens a dock tab, every one is stacked in the Subagents tab and its
 //       history is kept, its title counts them and every one comes to be named, the
 //       client's queue never fills nor refuses a request, the goal's criteria show,
-//       Teams comes forward from the clipped tab and lists its tasks, and the
+//       Working note comes forward from the clipped tab, and the
 //       conversation's Stop, Message and Queue stay in the window
 #[test]
 fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas_usable() {
@@ -275,16 +260,16 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
     });
     screen.harness.get_by_label("Hide goal details").click();
 
-    let teams = CoreTab::Feature(FeatureId::Teams);
+    let note = CoreTab::WorkingNote;
     // Move the splitter so only the first third of the tab is visible, regardless of
     // the width of its current title.
-    let rect = screen.harness.get_by_label("Teams tab").rect();
+    let rect = screen.harness.get_by_label("Working note tab").rect();
     let ctx = &screen.harness.ctx;
     let margin = crate::theme::dock::dock_style(&ctx.style_of(ctx.theme()))
         .tab_bar
         .inner_margin;
     let dock = &mut screen.harness.state_mut().dock;
-    let path = dock.find_tab(&teams).unwrap().node_path();
+    let path = dock.find_tab(&note).unwrap().node_path();
     let clip = dock.leaf(path).unwrap().rect - margin;
     let split = std::iter::successors(path.node.parent(), |node| node.parent())
         .map(|node| egui_dock::NodePath::new(path.surface, node))
@@ -295,12 +280,12 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
     };
     split.fraction += (clip.right() - (rect.left() + rect.width() / 3.0)) / split.rect.width();
     screen.harness.run_steps(2);
-    let rect = screen.harness.get_by_label("Teams tab").rect();
+    let rect = screen.harness.get_by_label("Working note tab").rect();
     let clip = screen.harness.state().dock.leaf(path).unwrap().rect - margin;
     let shown = rect.intersect(clip);
     assert!(
         shown.is_positive() && !clip.contains(rect.center()),
-        "only the start of Teams should show: {rect:?} clipped to {clip:?}"
+        "only the start of Working note should show: {rect:?} clipped to {clip:?}"
     );
     let pos = shown.center();
     screen.harness.hover_at(pos);
@@ -312,10 +297,9 @@ fn a_window_opened_on_many_running_subagents_stacks_them_all_and_keeps_its_areas
             modifiers: egui::Modifiers::NONE,
         });
     }
-    screen.flush_until("the first task", |s| {
-        s.harness.query_by_label("task-000").is_some()
+    screen.flush_until("Working note is in front", |s| {
+        s.front_of_leaf(note) == note
     });
-    assert_eq!(screen.front_of_leaf(teams), teams);
     for control in ["Stop", "Message", "Queue"] {
         assert!(screen.in_window(control), "{control} is out of the window");
     }
