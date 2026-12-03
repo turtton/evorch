@@ -95,14 +95,17 @@ impl StorageHandle {
     }
 
     /// Quarantine unreadable restart evidence without decoding a partial graph.
+    /// Any diagnostic is written only at the expected revision.
     pub fn quarantine_cold_restart(
         &self,
         id: String,
         expected_revision: u64,
+        rejection: Option<restart::clean_stop::ColdSealRejection>,
     ) -> Result<(), StorageError> {
         self.recovery_write(Write::RestartColdQuarantine {
             id,
             expected_revision,
+            rejection,
         })
         .map(|_| ())
     }

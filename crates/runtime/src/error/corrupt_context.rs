@@ -336,6 +336,11 @@ impl Cause {
     }
 }
 
+// `serde_json::Error` has no equality: its class and position are its structure.
+pub(super) fn same_json_failure(a: &serde_json::Error, b: &serde_json::Error) -> bool {
+    (a.classify(), a.line(), a.column()) == (b.classify(), b.line(), b.column())
+}
+
 impl PartialEq for Cause {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -346,19 +351,13 @@ impl PartialEq for Cause {
                     source: other_source,
                 },
             ) => op == other_op && source == other_source,
-            // `serde_json::Error` has no equality: its class and position are its structure.
             (
                 Self::Json { target, source },
                 Self::Json {
                     target: other_target,
                     source: other_source,
                 },
-            ) => {
-                target == other_target
-                    && source.classify() == other_source.classify()
-                    && source.line() == other_source.line()
-                    && source.column() == other_source.column()
-            }
+            ) => target == other_target && same_json_failure(source, other_source),
             (
                 Self::RunId { site, source },
                 Self::RunId {
@@ -468,7 +467,7 @@ impl CorruptContextError {
         Self::storage(StorageOp::LedgerRead, source)
     }
 
-    pub(crate) fn descriptor_json(source: serde_json::Error) -> Self {
+    pub(super) fn descriptor_json(source: serde_json::Error) -> Self {
         Self::json(JsonTarget::DescriptorDecode, source)
     }
 

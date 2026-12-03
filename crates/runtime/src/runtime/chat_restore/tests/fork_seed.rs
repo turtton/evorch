@@ -221,13 +221,16 @@ async fn fork_seed_of_an_unreadable_descriptor_keeps_the_json_error_as_its_cause
     let error = result.unwrap_err();
     for error in [error.clone(), error] {
         let RuntimeError::RunRestoreFailed {
-            reason: RunRestoreFailure::CorruptContext(cause),
+            reason: reason @ RunRestoreFailure::DescriptorFormatMismatch(_),
             ..
         } = &error
         else {
-            panic!("expected a corrupt context, got {error:?}");
+            panic!("expected a descriptor format mismatch, got {error:?}");
         };
-        assert_eq!(cause.kind(), crate::CorruptContextKind::DescriptorJson);
+        assert_eq!(
+            reason.kind(),
+            crate::RunRestoreFailureKind::DescriptorFormatMismatch
+        );
         let mut chain = Vec::new();
         let mut next = std::error::Error::source(&error);
         while let Some(link) = next {
@@ -237,7 +240,7 @@ async fn fork_seed_of_an_unreadable_descriptor_keeps_the_json_error_as_its_cause
         assert!(chain[0].downcast_ref::<RunRestoreFailure>().is_some());
         assert!(
             chain[1]
-                .downcast_ref::<crate::CorruptContextError>()
+                .downcast_ref::<crate::error::DescriptorFormatMismatch>()
                 .is_some()
         );
         let json = chain[2].downcast_ref::<serde_json::Error>().unwrap();

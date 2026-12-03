@@ -1107,7 +1107,7 @@ impl AgentRuntime {
         {
             store
                 .handle
-                .quarantine_cold_restart(id, revision)
+                .quarantine_cold_restart(id, revision, None)
                 .map_err(error)?;
         }
         Ok(())

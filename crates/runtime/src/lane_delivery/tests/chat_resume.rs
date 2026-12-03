@@ -559,7 +559,7 @@ async fn a_quarantined_cold_restart_member_still_gets_the_chat_resume_guidance()
             );
             s.f.storage
                 .handle()
-                .quarantine_cold_restart("cold".into(), tx.revision)
+                .quarantine_cold_restart("cold".into(), tx.revision, None)
                 .unwrap();
             assert!(!db.recovery_graph_owns_run(&run).unwrap());
             assert_eq!(
@@ -1008,21 +1008,24 @@ fn causes_with_one_nack_have_distinct_kinds_and_the_log_carries_no_detail() {
         reason,
     };
     let causes = [
-        (Cause::descriptor_json(json), "corrupt_descriptor_json"),
         (
-            Cause::snapshot_bundle_read(storage),
+            Failure::from_descriptor_decode(json),
+            "descriptor_format_mismatch",
+        ),
+        (
+            Failure::CorruptContext(Cause::snapshot_bundle_read(storage)),
             "corrupt_snapshot_bundle_read",
         ),
     ];
     let mut expected = Vec::new();
     for (cause, kind) in causes {
-        let plain = fail(Failure::CorruptContext(cause.clone()));
+        let plain = fail(cause.clone());
         assert_eq!(
             super::super::wake_failure_nack(&plain),
             LaneDeliveryNack::RestoreFailed
         );
         let resume = fail(Failure::ChatResumeRequired {
-            cause: Box::new(Failure::CorruptContext(cause)),
+            cause: Box::new(cause),
         });
         assert_eq!(
             super::super::wake_failure_nack(&resume),

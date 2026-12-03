@@ -687,6 +687,29 @@ impl crate::Database {
         Ok(seals)
     }
 
+    /// Simulate a seal issued at an older schema version without downgrading the database.
+    #[cfg(any(test, feature = "recovery-test-support"))]
+    pub fn rewrite_clean_seal_storage_version_for_test(
+        &self,
+        id: &str,
+        storage_version: u32,
+    ) -> Result<(), StorageError> {
+        let write = self.conn.unchecked_transaction()?;
+        let db_identity = self.retention_identity()?;
+        let seal = verify_seal(&write, id, &db_identity)?;
+        let mut tx = load(&write, id)?.ok_or_else(|| invalid("clean stop fixture missing"))?;
+        let inventory = validate_inventory(&write, &tx)?;
+        tx.metadata.storage_version = storage_version;
+        let digest = seal_digest(&tx, &db_identity, &inventory, seal.revision)?;
+        write.execute(
+            "UPDATE restart_transactions SET metadata_json=?2,storage_version=?3,seal_digest=?4 WHERE restart_id=?1",
+            params![id, encode(&tx.metadata)?, storage_version, digest],
+        )?;
+        verify_seal(&write, id, &db_identity)?;
+        write.commit()?;
+        Ok(())
+    }
+
     /// Snapshot and intent evidence are mutable after the seal. Neither this
     /// check nor GenuineSeal grants permission to activate any member.
     pub fn validate_clean_stop_current(
@@ -801,6 +824,149 @@ pub(super) fn validate_adopted(
 enum Examined {
     Genuine(GenuineSeal),
     Damaged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealVersionField {
+    Format,
+    Handoff,
+    Snapshot,
+    Storage,
+}
+
+/// Diagnostic evidence only; never used to authorize a seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdSealRejection {
+    Preparing,
+    Capturing,
+    Committed,
+    VersionMismatch {
+        field: SealVersionField,
+        sealed: u32,
+        current: u32,
+    },
+    DatabaseIdentityMismatch,
+    ConfigIdentityMismatch,
+    SealRevisionMismatch,
+    MissingSealDigest,
+    Consumed,
+    Unverified,
+    Ambiguous,
+}
+
+impl ColdSealRejection {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Preparing | Self::Capturing | Self::Committed => "not established",
+            Self::VersionMismatch { field, .. } => match field {
+                SealVersionField::Format => "format_version mismatch",
+                SealVersionField::Handoff => "handoff_version mismatch",
+                SealVersionField::Snapshot => "snapshot_version mismatch",
+                SealVersionField::Storage => "storage_version mismatch",
+            },
+            Self::DatabaseIdentityMismatch => "db_identity mismatch",
+            Self::ConfigIdentityMismatch => "config_identity mismatch",
+            Self::SealRevisionMismatch => "seal_revision mismatch",
+            Self::MissingSealDigest => "seal_digest missing",
+            Self::Consumed => "already consumed",
+            Self::Unverified => "could not be verified",
+            Self::Ambiguous => "multiple eligible seals",
+        }
+    }
+}
+
+impl std::fmt::Display for ColdSealRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "clean stop seal {}", self.kind())?;
+        match self {
+            Self::Preparing => f.write_str(" (phase=preparing)"),
+            Self::Capturing => f.write_str(" (phase=capturing)"),
+            Self::Committed => f.write_str(" (phase=committed)"),
+            Self::VersionMismatch {
+                sealed, current, ..
+            } => {
+                write!(f, ": sealed={sealed}, current={current}")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Database {
+    /// Explain an unverified row at the observed revision without decoding its payload.
+    pub fn cold_seal_rejection(
+        &self,
+        id: &str,
+        revision: u64,
+        boot: &ColdBootIdentity,
+    ) -> Result<Option<ColdSealRejection>, StorageError> {
+        let mut query = self.conn.prepare(
+            "SELECT phase,format_version,db_identity,config_identity,handoff_version,
+                    snapshot_version,storage_version,seal_revision,seal_digest,
+                    adopted_epoch,adopted_build,ticket_nonce_hash
+             FROM restart_transactions
+             WHERE restart_id=?1 AND revision=?2 AND purpose='clean_stop'",
+        )?;
+        let mut rows = query.query(params![id, revision])?;
+        // A missing or unreadable value doesn't prevent payload-independent quarantine.
+        Ok(rows
+            .next()?
+            .and_then(|row| classify_rejected_header(row, revision, boot).ok().flatten()))
+    }
+}
+
+fn classify_rejected_header(
+    row: &rusqlite::Row<'_>,
+    revision: u64,
+    boot: &ColdBootIdentity,
+) -> rusqlite::Result<Option<ColdSealRejection>> {
+    use ColdSealRejection as Reason;
+    match row.get::<_, String>(0)?.as_str() {
+        "preparing" => return Ok(Some(Reason::Preparing)),
+        "capturing" => return Ok(Some(Reason::Capturing)),
+        "committed" => return Ok(Some(Reason::Committed)),
+        "sealed" => (),
+        _ => return Ok(None),
+    }
+    let format: u32 = row.get(1)?;
+    let db: String = row.get(2)?;
+    let config: String = row.get(3)?;
+    let handoff: u32 = row.get(4)?;
+    let snapshot: u32 = row.get(5)?;
+    let storage: u32 = row.get(6)?;
+    let seal_revision: Option<u64> = row.get(7)?;
+    let seal_digest: Option<String> = row.get(8)?;
+    let adopted_epoch: Option<u64> = row.get(9)?;
+    let adopted_build: Option<String> = row.get(10)?;
+    let nonce: Option<String> = row.get(11)?;
+    let version = |field, sealed, current| Reason::VersionMismatch {
+        field,
+        sealed,
+        current,
+    };
+    // Prefer the first observable mismatch in this order. Matching headers alone
+    // cannot tell us what failed verification.
+    Ok(Some(if format != RESTART_FORMAT_VERSION {
+        version(SealVersionField::Format, format, RESTART_FORMAT_VERSION)
+    } else if db != boot.db_identity {
+        Reason::DatabaseIdentityMismatch
+    } else if config != boot.config_identity {
+        Reason::ConfigIdentityMismatch
+    } else if handoff != boot.handoff_version {
+        version(SealVersionField::Handoff, handoff, boot.handoff_version)
+    } else if snapshot != boot.snapshot_version {
+        version(SealVersionField::Snapshot, snapshot, boot.snapshot_version)
+    } else if storage != boot.storage_version {
+        version(SealVersionField::Storage, storage, boot.storage_version)
+    } else if seal_revision != Some(revision) {
+        Reason::SealRevisionMismatch
+    } else if seal_digest.is_none() {
+        Reason::MissingSealDigest
+    } else if adopted_epoch.is_some() || adopted_build.is_some() || nonce.is_some() {
+        Reason::Consumed
+    } else {
+        Reason::Unverified
+    }))
 }
 
 /// Classify errors from reading and verifying one identified candidate. An
@@ -952,7 +1118,7 @@ pub(crate) fn quarantine_ambiguous(
     // A separate transaction per seal could leave one falsely unique seal if
     // the process crashed after quarantining only part of the set.
     for (id, revision) in expected {
-        quarantine_cold(conn, id, *revision)?;
+        quarantine_cold(conn, id, *revision, Some(ColdSealRejection::Ambiguous))?;
     }
     Ok(())
 }

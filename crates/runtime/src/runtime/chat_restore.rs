@@ -495,11 +495,7 @@ impl AgentRuntime {
             return Err(fail(RunRestoreFailure::StoppedByOperator));
         }
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-            .map_err(|error| {
-                fail(RunRestoreFailure::CorruptContext(
-                    CorruptContextError::descriptor_json(error),
-                ))
-            })?;
+            .map_err(|error| fail(RunRestoreFailure::from_descriptor_decode(error)))?;
         if retained.is_some() {
             self.validate_retained_history_restore(&record, &descriptor, &authority)?;
         } else {
@@ -1304,7 +1300,7 @@ impl AgentRuntime {
                             {
                                 let descriptor: RunRestoreDescriptor =
                                     serde_json::from_str(&source.config_json).map_err(|e| {
-                                        corrupt(CorruptContextError::descriptor_json(e))
+                                        fail(RunRestoreFailure::from_descriptor_decode(e))
                                     })?;
                                 config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                                 config.spawn_credits = descriptor.spawn_credits.clone();
@@ -1321,7 +1317,7 @@ impl AgentRuntime {
                         self.ensure_no_saved_compaction(source)?;
                         let descriptor: RunRestoreDescriptor =
                             serde_json::from_str(&record.config_json).map_err(|error| {
-                                corrupt(CorruptContextError::descriptor_json(error))
+                                fail(RunRestoreFailure::from_descriptor_decode(error))
                             })?;
                         self.validate_history_restore(&record, &descriptor, &config)?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);

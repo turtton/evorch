@@ -500,6 +500,222 @@ fn ambiguous_clean_seals_are_quarantined_together() {
 }
 
 #[test]
+fn cold_seal_rejection_matches_candidate_exclusion_and_is_persisted() {
+    let general = "cold boot has no inherited proof";
+    let cases = [
+        (
+            "phase='preparing'",
+            "clean stop seal not established (phase=preparing)",
+        ),
+        (
+            "phase='capturing'",
+            "clean stop seal not established (phase=capturing)",
+        ),
+        (
+            "phase='committed'",
+            "clean stop seal not established (phase=committed)",
+        ),
+        (
+            "format_version=format_version-1",
+            "clean stop seal format_version mismatch",
+        ),
+        (
+            "db_identity='other-db'",
+            "clean stop seal db_identity mismatch",
+        ),
+        (
+            "config_identity='other-config'",
+            "clean stop seal config_identity mismatch",
+        ),
+        (
+            "handoff_version=handoff_version-1",
+            "clean stop seal handoff_version mismatch",
+        ),
+        (
+            "snapshot_version=snapshot_version-1",
+            "clean stop seal snapshot_version mismatch",
+        ),
+        (
+            "storage_version=storage_version-1",
+            "clean stop seal storage_version mismatch",
+        ),
+        (
+            "seal_revision=revision-1",
+            "clean stop seal seal_revision mismatch",
+        ),
+        ("seal_digest=NULL", "clean stop seal seal_digest missing"),
+        ("adopted_epoch=17", "clean stop seal already consumed"),
+        (
+            "adopted_build='other-build'",
+            "clean stop seal already consumed",
+        ),
+        (
+            "ticket_nonce_hash='other-nonce'",
+            "clean stop seal already consumed",
+        ),
+        (
+            "metadata_json='not JSON'",
+            "clean stop seal could not be verified",
+        ),
+        ("storage_version=NULL", general),
+        ("db_identity=x'FF'", general),
+        ("phase='adopted'", general),
+        ("phase='invalidated'", general),
+        ("purpose='planned_exec'", general),
+    ];
+    for (change, expected) in cases {
+        let db = Database::open_in_memory().unwrap();
+        let (good, bad) = two_clean_seals(&db);
+        db.conn
+            .execute(
+                &format!("UPDATE restart_transactions SET {change} WHERE restart_id='bad'"),
+                [],
+            )
+            .unwrap();
+        let boot = boot(&db, "config", 2);
+        let candidates = db.clean_stop_seals(&boot).unwrap();
+        assert_eq!(
+            candidates.iter().map(|seal| seal.id()).collect::<Vec<_>>(),
+            ["good"],
+            "{change}"
+        );
+        let (id, revision) = db
+            .cold_restart_candidates()
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| id == "bad")
+            .unwrap();
+        assert_eq!(revision, bad.revision);
+        let rejection = db
+            .cold_seal_rejection(&id, revision, boot.identity())
+            .unwrap();
+        if change == "metadata_json='not JSON'" {
+            // A payload the diagnostic cannot read does not block another seal's adoption.
+            assert_eq!(
+                adopt_good_seal(&db, &good).unwrap().phase,
+                RestartPhase::Adopted
+            );
+        }
+        crate::recovery::write(
+            &db.conn,
+            Write::RestartColdQuarantine {
+                id,
+                expected_revision: revision,
+                rejection,
+            },
+        )
+        .unwrap();
+        let (phase, reason): (String, String) = db
+            .conn
+            .query_row(
+                "SELECT phase,failure_reason FROM restart_transactions WHERE restart_id='bad'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            reason.split(": sealed=").next().unwrap(),
+            expected,
+            "{change}"
+        );
+        assert_eq!(
+            phase,
+            if change == "phase='preparing'" {
+                "aborted"
+            } else {
+                "invalidated"
+            }
+        );
+        assert!(
+            db.restart_transaction("good")
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .is_none(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_cold_seal_set_records_reason_for_each_genuine_seal() {
+    let db = Database::open_in_memory().unwrap();
+    two_clean_seals(&db);
+    let boot = boot(&db, "config", 2);
+    let candidates: Vec<_> = db
+        .clean_stop_seals(&boot)
+        .unwrap()
+        .into_iter()
+        .map(|seal| (seal.id().to_owned(), seal.revision()))
+        .collect();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["bad", "good"]
+    );
+    for (id, _) in &candidates {
+        assert!(
+            db.restart_transaction(id)
+                .unwrap()
+                .unwrap()
+                .failure_reason
+                .is_none()
+        );
+    }
+    crate::recovery::write(
+        &db.conn,
+        Write::AmbiguousCleanStopQuarantine {
+            boot,
+            candidates: candidates.clone(),
+        },
+    )
+    .unwrap();
+    for (id, revision) in candidates {
+        let tx = db.restart_transaction(&id).unwrap().unwrap();
+        assert_eq!(
+            (tx.phase, tx.revision),
+            (RestartPhase::Invalidated, revision + 1)
+        );
+        assert_eq!(
+            tx.failure_reason.as_deref(),
+            Some("clean stop seal multiple eligible seals")
+        );
+    }
+}
+
+#[test]
+fn stale_cold_seal_rejection_cannot_modify_the_new_revision() {
+    let db = Database::open_in_memory().unwrap();
+    let tx = seal_with(&db, &committed(&db, "seal", 1), authority(), true).unwrap();
+    let boot = boot(&db, "other-config", 2);
+    let rejection = db
+        .cold_seal_rejection("seal", tx.revision, boot.identity())
+        .unwrap();
+    assert!(rejection.is_some());
+    db.conn
+        .execute(
+            "UPDATE restart_transactions SET revision=revision+1 WHERE restart_id='seal'",
+            [],
+        )
+        .unwrap();
+    let before = db.restart_transaction("seal").unwrap().unwrap();
+    assert!(
+        crate::recovery::write(
+            &db.conn,
+            Write::RestartColdQuarantine {
+                id: "seal".into(),
+                expected_revision: tx.revision,
+                rejection,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(db.restart_transaction("seal").unwrap().unwrap(), before);
+}
+
+#[test]
 fn corrupted_seal_does_not_count_as_an_ambiguous_candidate() {
     for (case, sql) in [
         (

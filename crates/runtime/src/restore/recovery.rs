@@ -95,9 +95,7 @@ impl RestoredState {
             serde_json::from_str(&record.config_json).map_err(|error| {
                 crate::RuntimeError::RunRestoreFailed {
                     run_id: record.run_id.clone(),
-                    reason: crate::RunRestoreFailure::CorruptContext(
-                        crate::CorruptContextError::descriptor_json(error),
-                    ),
+                    reason: crate::RunRestoreFailure::from_descriptor_decode(error),
                 }
             })?;
         let mut history_record = record.clone();

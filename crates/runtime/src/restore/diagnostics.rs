@@ -43,8 +43,13 @@ impl AgentRuntime {
         else {
             return Ok(None);
         };
-        let descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-            .map_err(|error| fail(CorruptContextError::descriptor_json(error)))?;
+        let descriptor: RunRestoreDescriptor =
+            serde_json::from_str(&record.config_json).map_err(|error| {
+                RuntimeError::RunRestoreFailed {
+                    run_id: run_id.to_string(),
+                    reason: RunRestoreFailure::from_descriptor_decode(error),
+                }
+            })?;
         // Validate complete history even when incomplete tool effects block executing it.
         let mut history_record = record.clone();
         let mut history_descriptor = descriptor.clone();
