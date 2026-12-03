@@ -38,6 +38,7 @@ agents = { path = "../agents" }
 apply-patch = { path = "../apply-patch" }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 browser = { path = "../browser" }
 catalog = { path = "../catalog" }
 config = { path = "../config" }

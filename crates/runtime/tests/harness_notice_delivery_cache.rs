@@ -502,7 +502,7 @@ enum ReminderRoute {
 }
 
 impl World {
-    fn arm_reminder(&self) -> storage::reminders::Reminder {
+    fn arm_reminder(&self, agent: bool) -> storage::reminders::Reminder {
         use storage::reminders::*;
         let writer = self.store.handle();
         writer
@@ -516,8 +516,15 @@ impl World {
                 NewReminder {
                     project_id: "project".into(),
                     thread_id: THREAD.into(),
-                    creator: ReminderCreator::Human,
-                    creation_key: "human-operation".into(),
+                    creator: if agent {
+                        ReminderCreator::Agent {
+                            run_id: "run-registering-root".into(),
+                            role: "Orchestrator".into(),
+                        }
+                    } else {
+                        ReminderCreator::Human
+                    },
+                    creation_key: "registration-operation".into(),
                     time: ReminderTime::Absolute(100 + REMINDER_MIN_DELAY_NS),
                     body: "Run the scheduled read-only inspection".into(),
                 },
@@ -575,14 +582,14 @@ impl World {
     }
 }
 
-async fn exercise_scheduled_reminder_cache(route: ReminderRoute) {
+async fn exercise_scheduled_reminder_cache(route: ReminderRoute, agent: bool) {
     use storage::reminders::*;
     let done = route == ReminderRoute::Restart;
     let mut w = World::with_seed_tool(done, true).await;
     if done {
         w.runtime.wait(w.run).await.unwrap();
     }
-    let notice = w.arm_reminder();
+    let notice = w.arm_reminder(agent);
     let before = w.requests();
     let saved = storage::Database::open(&w.config)
         .unwrap()
@@ -653,10 +660,22 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute) {
     assert_eq!(during.len(), first + 1);
     let messages = during[first]["messages"].as_array().unwrap();
     let text = messages.last().unwrap()["content"].as_str().unwrap();
-    assert!(text.starts_with("[Scheduled reminder:"));
+    // The two registrants have different fixed headers; neither is a human input.
+    assert!(text.starts_with(if agent {
+        "[Scheduled agent reminder:"
+    } else {
+        "[Scheduled reminder:"
+    }));
     let data: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
     assert_eq!(data["body"], notice.body);
-    assert_eq!(data["creator"]["kind"], "human");
+    if agent {
+        assert_eq!(
+            data["creator"],
+            serde_json::json!({"kind":"agent","run_id":"run-registering-root","role":"Orchestrator"})
+        );
+    } else {
+        assert_eq!(data["creator"]["kind"], "human");
+    }
     assert_eq!(data["due_at_ns"], notice.due_at_ns);
     assert_eq!(data["late_ns"], 42);
     if done {
@@ -747,14 +766,28 @@ async fn exercise_scheduled_reminder_cache(route: ReminderRoute) {
 
 #[tokio::test]
 async fn scheduled_reminder_at_running_tool_boundary_preserves_cache() {
-    exercise_scheduled_reminder_cache(ReminderRoute::Running).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Running, false).await;
 }
 #[tokio::test]
 async fn scheduled_reminder_to_waiting_root_preserves_cache() {
-    exercise_scheduled_reminder_cache(ReminderRoute::Waiting).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, false).await;
 }
 #[tokio::test]
 async fn overdue_scheduled_reminder_is_first_request_after_same_build_restart_and_preserves_cache()
 {
-    exercise_scheduled_reminder_cache(ReminderRoute::Restart).await;
+    exercise_scheduled_reminder_cache(ReminderRoute::Restart, false).await;
+}
+
+#[tokio::test]
+async fn scheduled_agent_reminder_at_running_tool_boundary_preserves_cache() {
+    exercise_scheduled_reminder_cache(ReminderRoute::Running, true).await;
+}
+#[tokio::test]
+async fn scheduled_agent_reminder_to_waiting_root_preserves_cache() {
+    exercise_scheduled_reminder_cache(ReminderRoute::Waiting, true).await;
+}
+#[tokio::test]
+async fn overdue_scheduled_agent_reminder_is_first_request_after_same_build_restart_and_preserves_cache()
+ {
+    exercise_scheduled_reminder_cache(ReminderRoute::Restart, true).await;
 }

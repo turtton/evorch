@@ -170,6 +170,11 @@ fn assert_wire(h: &Harness, mode: &str, all_events: &[Event], run: RunId) {
         old_count - required.len(),
         usize::from(matches!(h.wire, Wire::Codex))
     );
+    super::reminder_tools_schema::add_to_recorded(
+        h.wire,
+        &mut expected_prefix["tools"],
+        &boundary["tools"],
+    );
     assert_eq!(expected_prefix["tools"], boundary["tools"]);
     assert_eq!(boundary["tools"], next["tools"]);
     let history = if matches!(h.wire, Wire::ChatCompletions) {

@@ -28,6 +28,10 @@ async fn raw_exec_different_build_changed_catalog_has_one_tools_only_boundary() 
     check(Scenario::ChangedCatalog).await;
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn raw_exec_adding_the_reminder_tools_has_one_tools_only_boundary() {
+    check(Scenario::ReminderToolsCatalog).await;
+}
+#[tokio::test(flavor = "multi_thread")]
 async fn raw_exec_changed_builtin_catalog_preserves_disconnected_mcp_prefix() {
     check(Scenario::DisconnectedMcp).await;
 }

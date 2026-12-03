@@ -1390,3 +1390,174 @@ fn a_new_report_after_a_close_lists_the_lane_again_and_keeps_the_close_history()
     assert_eq!((latest.status, latest.report_seq), (LaneStatus::Working, 2));
     assert_eq!(list_lane_1(&f, true).len(), 1);
 }
+
+mod reminders {
+    use super::*;
+    use storage::reminders::*;
+
+    fn agent(run: &str) -> ReminderCreator {
+        ReminderCreator::Agent {
+            run_id: run.into(),
+            role: "Orchestrator".into(),
+        }
+    }
+    fn add(f: &Fixture, thread: &str, key: &str, creator: ReminderCreator) -> Reminder {
+        add_due(f, thread, key, creator, REMINDER_MIN_DELAY_NS + 1)
+    }
+    fn add_due(
+        f: &Fixture,
+        thread: &str,
+        key: &str,
+        creator: ReminderCreator,
+        due: i64,
+    ) -> Reminder {
+        let h = f.h();
+        h.create_reminder(
+            NewReminder {
+                project_id: "project".into(),
+                thread_id: thread.into(),
+                creator,
+                creation_key: key.into(),
+                time: ReminderTime::Absolute(due),
+                body: format!("note {key}"),
+            },
+            0,
+            h.observe_reminder_archive().unwrap(),
+        )
+        .unwrap()
+    }
+    fn read(f: &Fixture, thread: &str, id: &str) -> Reminder {
+        f.h().reminder(thread.into(), id.into()).unwrap().unwrap()
+    }
+    fn outbox(f: &Fixture, id: &str) -> Option<String> {
+        f.sql()
+            .query_row(
+                "SELECT state FROM lane_notifications WHERE reminder_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    #[test]
+    fn closing_a_lane_cancels_only_its_threads_undelivered_agent_reminders_atomically() {
+        let f = Fixture::new();
+        started(&f);
+        ready_without_artifact(&f);
+        f.lane(2, LanePolicy::Attached);
+        let scheduled = add_due(
+            &f,
+            "thread-1",
+            "scheduled",
+            agent("run-1"),
+            2 * REMINDER_MIN_DELAY_NS,
+        );
+        let waiting = add(&f, "thread-1", "waiting", agent("run-1"));
+        let received = add(&f, "thread-1", "received", agent("run-1"));
+        let human = add(&f, "thread-1", "human", ReminderCreator::Human);
+        let elsewhere = add(&f, "thread-2", "elsewhere", agent("run-2"));
+        // Everything due by `promoted` is waiting to be delivered, with an outbox row.
+        let promoted = REMINDER_MIN_DELAY_NS + 1;
+        assert_eq!(
+            f.h().promote_due_reminders_page(promoted, false).unwrap(),
+            4
+        );
+        let waiting = read(&f, "thread-1", &waiting.id);
+        assert_eq!(waiting.state, ReminderState::Pending);
+        f.sql()
+            .execute(
+                "UPDATE reminders SET state='delivered',delivered_at_ns=?2,receiver_run_id='run-1',wake_kind='running' WHERE id=?1",
+                rusqlite::params![&received.id, promoted],
+            )
+            .unwrap();
+
+        let (closed, cancelled) = f.h().close_lane_with_reminders(close_now(&f)).unwrap();
+        assert_eq!(closed.outcome, LaneCloseOutcome::Closed);
+
+        let mut announced: Vec<_> = cancelled
+            .iter()
+            .map(|c| (c.thread_id.as_str(), c.id.as_str(), c.revision))
+            .collect();
+        announced.sort();
+        let mut expected = vec![
+            ("thread-1", scheduled.id.as_str(), scheduled.revision + 1),
+            ("thread-1", waiting.id.as_str(), waiting.revision + 1),
+        ];
+        expected.sort();
+        assert_eq!(announced, expected);
+        // The record stays, as Cancelled, and an unread outbox row is obsolete with it.
+        for id in [&scheduled.id, &waiting.id] {
+            assert_eq!(read(&f, "thread-1", id).state, ReminderState::Cancelled);
+        }
+        assert_eq!(outbox(&f, &waiting.id).as_deref(), Some("obsolete"));
+        // A receipt that committed first stands; a user's reminder and other threads stay.
+        assert_eq!(
+            read(&f, "thread-1", &received.id).state,
+            ReminderState::Delivered
+        );
+        assert_eq!(
+            read(&f, "thread-1", &human.id).state,
+            ReminderState::Pending
+        );
+        assert_eq!(outbox(&f, &human.id).as_deref(), Some("pending"));
+        assert_eq!(
+            read(&f, "thread-2", &elsewhere.id).state,
+            ReminderState::Pending
+        );
+        // Cancelling it again is the existing idempotent answer, not a second change.
+        let again = f
+            .h()
+            .cancel_reminder(
+                "project".into(),
+                "thread-1".into(),
+                waiting.id.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(again.revision, waiting.revision + 1);
+        // A retried close that already stands announces nothing.
+        let (retried, none) = f
+            .h()
+            .close_lane_with_reminders(close_now(&f))
+            .unwrap_or_else(|_| panic!("a retry of the standing close is answered, not refused"));
+        assert_eq!(retried.outcome, LaneCloseOutcome::AlreadyClosed);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_close_that_commits_first_refuses_a_claimed_agent_reminder() {
+        let f = Fixture::new();
+        let owner = started(&f);
+        ready_without_artifact(&f);
+        let r = add(&f, "thread-1", "claimed", agent("run-1"));
+        let now = REMINDER_MIN_DELAY_NS + 1;
+        assert_eq!(f.h().promote_due_reminders_page(now, false).unwrap(), 1);
+        let storage::lane_delivery::LaneClaimResult::Claimed(claim) = f
+            .h()
+            .claim_reminder(storage::lane_delivery::LaneClaimRequest {
+                destination_thread_id: "thread-1".into(),
+                owner,
+                expected_destination_epoch: f
+                    .h()
+                    .lane_delivery_destination("thread-1".into())
+                    .unwrap()
+                    .unwrap()
+                    .epoch,
+                token: "claim".into(),
+                now_ns: now,
+                lease_until_ns: now + 1_000,
+                allow_non_waking: false,
+            })
+            .unwrap()
+        else {
+            panic!("the pending reminder is claimable before the close")
+        };
+        f.h().validate_reminder_claim(claim.clone(), now).unwrap();
+
+        let (_, cancelled) = f.h().close_lane_with_reminders(close_now(&f)).unwrap();
+
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(read(&f, "thread-1", &r.id).state, ReminderState::Cancelled);
+        assert!(f.h().validate_reminder_claim(claim, now).is_err());
+    }
+}

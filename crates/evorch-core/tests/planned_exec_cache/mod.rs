@@ -333,6 +333,8 @@ pub(super) enum Scenario {
     SameCatalog,
     BeforeSetupCatalog,
     ChangedCatalog,
+    /// The previous build had none of the three scheduled-reminder tools.
+    ReminderToolsCatalog,
     DisconnectedMcp,
     ArchivedCatalog,
     RetiredIdleCatalog,
@@ -356,6 +358,7 @@ pub(super) async fn check(scenario: Scenario) {
     let changed_catalog = matches!(
         scenario,
         Scenario::ChangedCatalog
+            | Scenario::ReminderToolsCatalog
             | Scenario::DisconnectedMcp
             | Scenario::ArchivedCatalog
             | Scenario::RetiredIdleCatalog
@@ -463,7 +466,9 @@ pub(super) async fn check(scenario: Scenario) {
             .env("EVORCH_EXEC_CACHE_PRODUCT", &product)
             .env(
                 "EVORCH_EXEC_CACHE_OLD_CATALOG",
-                if changed_catalog {
+                if matches!(scenario, Scenario::ReminderToolsCatalog) {
+                    "reminder-tools"
+                } else if changed_catalog {
                     "1"
                 } else if before_setup_catalog {
                     "before-setup"
@@ -1071,18 +1076,19 @@ pub(super) async fn check(scenario: Scenario) {
         };
         let old_names = names(original);
         let new_names = names(first);
-        assert!(!old_names.iter().any(|n| n == "inspect_artifact"));
-        assert_eq!(
-            new_names
-                .iter()
-                .filter(|n| *n == "inspect_artifact")
-                .count(),
-            1
-        );
+        let added: &[&str] = if matches!(scenario, Scenario::ReminderToolsCatalog) {
+            &["schedule_reminder", "list_reminders", "cancel_reminder"]
+        } else {
+            &["inspect_artifact"]
+        };
+        for name in added {
+            assert!(!old_names.iter().any(|n| n == name));
+            assert_eq!(new_names.iter().filter(|n| *n == name).count(), 1);
+        }
         assert_eq!(
             new_names
                 .into_iter()
-                .filter(|n| n != "inspect_artifact")
+                .filter(|n| !added.contains(&n.as_str()))
                 .collect::<Vec<_>>(),
             old_names
         );
@@ -1091,7 +1097,7 @@ pub(super) async fn check(scenario: Scenario) {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|tool| tool["function"]["name"] != "inspect_artifact")
+                .filter(|tool| !added.contains(&tool["function"]["name"].as_str().unwrap()))
                 .cloned()
                 .collect::<Vec<_>>(),
             *original["tools"].as_array().unwrap(),

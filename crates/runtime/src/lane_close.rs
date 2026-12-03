@@ -98,9 +98,9 @@ impl AgentRuntime {
             hook();
         }
         let _manual = self.lane_close_restart_gate()?;
-        let result = store
+        let (result, cancelled) = store
             .handle
-            .close_lane(CloseLane {
+            .close_lane_with_reminders(CloseLane {
                 closer: LaneCloser::Lead {
                     thread_id: lead.clone(),
                     root_run_id: caller.to_string(),
@@ -119,6 +119,7 @@ impl AgentRuntime {
                 with_current_revisions(store, &lane_id, error)
             })?;
         self.announce_lane_closed(store, &result);
+        self.announce_cancelled_reminders(cancelled);
         self.sync_lane_plan(&result.lane_id);
         LaneQuestionBindingSource::schedule_lane_question_delivery(self, &lead);
         Ok(result)
@@ -139,9 +140,9 @@ impl AgentRuntime {
     ) -> Result<LaneCloseResult, LaneError> {
         let _manual = self.lane_close_restart_gate()?;
         let store = self.verification_store()?;
-        let result = store
+        let (result, cancelled) = store
             .handle
-            .close_lane(CloseLane {
+            .close_lane_with_reminders(CloseLane {
                 closer: LaneCloser::Human {
                     surface: request.surface,
                     client_id: request.client_id,
@@ -161,6 +162,7 @@ impl AgentRuntime {
             })
             .map_err(storage_error)?;
         self.announce_lane_closed(store, &result);
+        self.announce_cancelled_reminders(cancelled);
         self.sync_lane_plan(&result.lane_id);
         if let Ok(Some(lane)) = store.handle.lane(&request.lane_id)
             && let Some(lead) = lane.lead_thread_id
@@ -184,6 +186,11 @@ impl AgentRuntime {
         Ok(guard)
     }
 
+    fn announce_cancelled_reminders(&self, cancelled: Vec<storage::reminders::ReminderChange>) {
+        for change in cancelled {
+            self.shared.bus.emit(change.event());
+        }
+    }
     /// A close that was just recorded changes what a lane view shows, and it appends no ledger
     /// event: tell the hosts to read the lane again, whoever closed it. A close that already
     /// stood is not news.

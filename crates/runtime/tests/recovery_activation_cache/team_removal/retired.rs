@@ -75,6 +75,11 @@ async fn previous_team_runs_are_refused_and_old_tools_are_not_offered_or_executa
         "new delegate calls with task must not spawn"
     );
     let new = bodies(&h);
+    super::reminder_tools_schema::add_to_recorded(
+        wire,
+        &mut coordinator["tools"],
+        &new[0]["tools"],
+    );
     assert_eq!(coordinator["tools"], new[0]["tools"]);
     assert_eq!(new[3]["tools"], Value::Array(expected_worker));
     let tool_result = |body: &Value, id: &str| {

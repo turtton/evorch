@@ -402,11 +402,15 @@ fn review_snapshot(
         artifact_rechecked_at_close: false,
     })
 }
-pub(crate) fn close_lane(conn: &Connection, r: CloseLane) -> Result<LaneCloseResult, StorageError> {
+pub(crate) fn close_lane(
+    conn: &Connection,
+    r: CloseLane,
+) -> Result<(LaneCloseResult, Vec<crate::reminders::ReminderChange>), StorageError> {
     let tx = tx(conn)?;
-    let result = close_lane_in(&tx, r, CloseArchive::Explicit)?;
+    let mut cancelled = Vec::new();
+    let result = close_lane_in(&tx, r, CloseArchive::Explicit, &mut cancelled)?;
     tx.commit()?;
-    Ok(result)
+    Ok((result, cancelled))
 }
 pub(crate) enum CloseArchive {
     Explicit,
@@ -416,11 +420,14 @@ pub(crate) enum CloseArchive {
 /// The close itself, inside a transaction the caller owns and commits. Everything a
 /// close records (the close row, `current_close_id`, the Closed notification) is
 /// written here, so a caller that batches several closes keeps them atomic without a
-/// second copy of the transition.
+/// second copy of the transition. The undelivered reminders an agent registered on the
+/// lane's thread are cancelled with it (`cancelled` lists them); a user's stay, held by
+/// the closed lane's archive.
 pub(crate) fn close_lane_in(
     tx: &Connection,
     r: CloseLane,
     archive: CloseArchive,
+    cancelled: &mut Vec<crate::reminders::ReminderChange>,
 ) -> Result<LaneCloseResult, StorageError> {
     let note = r.note.trim();
     if note.is_empty() || note.len() > LANE_CLOSE_NOTE_MAX_BYTES {
@@ -563,6 +570,10 @@ pub(crate) fn close_lane_in(
         "UPDATE lanes SET current_close_id=?2 WHERE lane_id=?1",
         params![l.lane_id, result.close_id],
     )?;
+    cancelled.extend(crate::repo::reminders::cancel_agent_for_thread(
+        tx,
+        &l.thread_id,
+    )?);
     // The lead is told whoever closed. The close wakes nothing else and stops nothing.
     let destination = l
         .lead_thread_id
