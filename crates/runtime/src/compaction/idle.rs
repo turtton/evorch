@@ -8,7 +8,7 @@
 use event_bus::CompactionMode;
 use providers::{ContentBlock, FinishReason, Message, Role, Usage};
 
-use super::cut::select_cut;
+use super::cut::{BoundaryMode, select_cut};
 use super::estimator::{estimate_tokens, estimated_usage};
 use super::progress::Operation;
 use super::summary::{SummarizeError, drive_summary_stream, summary_text};
@@ -43,7 +43,14 @@ pub(crate) fn has_safe_cut(context: &AgentContext, keep_recent_tokens: u64) -> b
             .first()
             .is_some_and(|message| message.role == Role::System),
     );
-    select_cut(&visible, keep_recent_tokens, protected_prefix).is_some()
+    select_cut(
+        &visible,
+        keep_recent_tokens,
+        protected_prefix,
+        BoundaryMode::UserOnly,
+        0,
+    )
+    .is_some()
 }
 
 fn first_text(message: &Message) -> &str {

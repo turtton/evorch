@@ -1,17 +1,34 @@
+use std::collections::{HashMap, HashSet};
+
 use providers::{ContentBlock, Message, Role};
 
 use super::estimator::estimate_tokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundaryMode {
+    UserOnly,
+    AllowToolRounds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CutBoundary {
+    User,
+    ToolRound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CutPlan {
     pub start: usize,
     pub end: usize,
+    pub boundary: CutBoundary,
 }
 
 pub(crate) fn select_cut(
     messages: &[Message],
     keep_recent_tokens: u64,
     protected_prefix: usize,
+    mode: BoundaryMode,
+    min_end: usize,
 ) -> Option<CutPlan> {
     let prefix = protected_floor(messages, protected_prefix);
     let mut cut = messages.len();
@@ -27,52 +44,127 @@ pub(crate) fn select_cut(
         return None;
     }
 
-    let end = if provisional > prefix {
-        settle_cut(messages, provisional, prefix)
+    let active_start = if mode == BoundaryMode::AllowToolRounds {
+        messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant && !is_tool_round(message))
+            .map_or(0, |closed| closed + 1)
     } else {
-        None
-    }
-    .filter(|settled| *settled > prefix)
-    .or_else(|| fallback_cut(messages, provisional, prefix))?;
-    Some(CutPlan { start: prefix, end })
+        messages.len()
+    };
+    let first = min_end.max(prefix.saturating_add(1));
+    let after_provisional = provisional.saturating_add(1);
+    // The retention target is a goal, not a promise. If no candidate at or
+    // before it is safe, use the first safe later boundary. Only validate one
+    // candidate at a time: the tool-group guards scan the history.
+    (first..after_provisional.min(messages.len()))
+        .rev()
+        .chain(first.max(after_provisional)..messages.len())
+        .find_map(|end| {
+            let boundary = if is_kept_boundary(&messages[end]) {
+                CutBoundary::User
+            } else if end > active_start
+                && is_tool_round(&messages[end])
+                && is_result_only(&messages[end - 1])
+            {
+                if !completed_left_round(messages, end, active_start)
+                    || !tool_round_partitions_are_whole(messages, prefix, end)
+                {
+                    return None;
+                }
+                CutBoundary::ToolRound
+            } else {
+                return None;
+            };
+            (preserve_tool_groups(messages, end, prefix) == end
+                && preserve_open_tail(messages, end, prefix) == end)
+                .then_some(CutPlan {
+                    start: prefix,
+                    end,
+                    boundary,
+                })
+        })
 }
 
-/// Move the provisional cut back to the nearest safe boundary at or before it,
-/// so that at least the retention target stays outside the compacted range.
-fn settle_cut(messages: &[Message], provisional: usize, prefix: usize) -> Option<usize> {
-    let mut cut = provisional;
-    loop {
-        let previous = cut;
-        cut = preserve_tool_groups(messages, cut, prefix);
-        cut = preserve_open_tail(messages, cut, prefix);
-        if cut == messages.len() || !is_kept_boundary(&messages[cut]) {
-            cut = (prefix..cut)
-                .rev()
-                .find(|index| is_kept_boundary(&messages[*index]))?;
-        }
-        if cut == previous {
-            return Some(cut);
-        }
-    }
+fn is_tool_round(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
 }
 
-/// The retention target is a goal, not a promise: when no safe boundary lies at
-/// or before the provisional cut but the unprotected history exceeds it, keep
-/// less than the target instead of giving up. The earliest safe user-text
-/// boundary after the provisional cut is used so that everything following it
-/// (a follow-up instruction and any notices appended after it) is retained.
-/// A candidate that the tool-group or open-tail protection would move is not safe.
-fn fallback_cut(messages: &[Message], provisional: usize, prefix: usize) -> Option<usize> {
-    (provisional.max(prefix.saturating_add(1))..messages.len()).find(|&index| {
-        is_kept_boundary(&messages[index])
-            && preserve_tool_groups(messages, index, prefix) == index
-            && preserve_open_tail(messages, index, prefix) == index
-    })
+fn is_result_only(message: &Message) -> bool {
+    message.role == Role::User
+        && !message.content.is_empty()
+        && message
+            .content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
+fn completed_left_round(messages: &[Message], end: usize, active_start: usize) -> bool {
+    let active = &messages[active_start..end];
+    let Some(left) = active.iter().rposition(|message| !is_result_only(message)) else {
+        return false;
+    };
+    if !is_tool_round(&active[left]) {
+        return false;
+    }
+    let calls: HashSet<_> = active[left]
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let results: HashSet<_> = active[left + 1..]
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id),
+            _ => None,
+        })
+        .collect();
+    calls == results
+}
+
+/// For a tool-round boundary, prove each result in the slice and tail belongs
+/// to one earlier call in its own partition. An ID may have multiple results
+/// but may not name multiple calls, including in the protected prefix.
+fn tool_round_partitions_are_whole(messages: &[Message], prefix: usize, end: usize) -> bool {
+    let mut calls = HashMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        let partition = if index < prefix {
+            0
+        } else if index < end {
+            1
+        } else {
+            2
+        };
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => {
+                    if calls.insert(id, partition).is_some() {
+                        return false;
+                    }
+                }
+                ContentBlock::ToolResult { tool_call_id, .. }
+                    if partition != 0 && calls.get(tool_call_id) != Some(&partition) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 fn protected_floor(messages: &[Message], protected_prefix: usize) -> usize {
     let configured = protected_prefix.min(messages.len());
-    // AC1 の完全ターン境界と監査可能なゴールを両立するため、最初の User は切らない。
+    // 最初の User は監査可能なゴールとして残す。
     let goal_floor = messages
         .iter()
         .position(is_kept_boundary)
@@ -142,7 +234,7 @@ fn is_kept_boundary(message: &Message) -> bool {
 mod tests {
     use providers::{ContentBlock, Message, Role, ToolResultContent};
 
-    use super::select_cut;
+    use super::{BoundaryMode, CutBoundary, CutPlan};
     use crate::compaction::estimator::estimate_tokens;
 
     fn text(role: Role, value: &str) -> Message {
@@ -183,6 +275,10 @@ mod tests {
 
     fn message_tokens(message: &Message) -> u64 {
         estimate_tokens(std::slice::from_ref(message))
+    }
+
+    fn select_cut(messages: &[Message], keep: u64, prefix: usize) -> Option<CutPlan> {
+        super::select_cut(messages, keep, prefix, BoundaryMode::UserOnly, 0)
     }
 
     // Given: 保護 prefix と古い会話と直近会話 / When: tail から直近予算を確保 / Then: prefix 後から直近会話前までを切る
@@ -495,5 +591,209 @@ mod tests {
         let plan = select_cut(&messages, keep, 1).expect("old turn is compactable");
 
         assert_eq!((plan.start, plan.end), (2, 5));
+    }
+
+    fn in_progress_loop(pairs: usize) -> Vec<Message> {
+        let mut messages = single_goal_turn_with_tool_loop(pairs);
+        messages.pop();
+        messages
+    }
+
+    fn keep_from(messages: &[Message], position: usize) -> u64 {
+        messages[position..].iter().map(message_tokens).sum()
+    }
+
+    fn tool_cut(start: usize, end: usize) -> Option<CutPlan> {
+        Some(CutPlan {
+            start,
+            end,
+            boundary: CutBoundary::ToolRound,
+        })
+    }
+
+    #[test]
+    fn tool_round_boundaries_do_not_cross_interruptions_or_outlive_a_final_answer() {
+        for (role, expected_before_interruption) in [
+            (
+                Role::User,
+                Some(CutPlan {
+                    start: 2,
+                    end: 6,
+                    boundary: CutBoundary::User,
+                }),
+            ),
+            (Role::System, tool_cut(2, 4)),
+        ] {
+            let mut messages = in_progress_loop(4);
+            messages.insert(6, text(role, "interruption"));
+            let cut_from = |messages: &[Message], position| {
+                super::select_cut(
+                    messages,
+                    keep_from(messages, position),
+                    1,
+                    BoundaryMode::AllowToolRounds,
+                    0,
+                )
+            };
+
+            assert_eq!(cut_from(&messages, 7), expected_before_interruption);
+            assert_eq!(cut_from(&messages, 9), tool_cut(2, 9));
+            messages.push(text(Role::Assistant, "completed"));
+            assert_eq!(
+                cut_from(&messages, 9),
+                expected_before_interruption.filter(|plan| plan.boundary == CutBoundary::User)
+            );
+        }
+    }
+
+    #[test]
+    fn retention_targets_never_cut_the_latest_round_or_split_parallel_results() {
+        let mut messages = in_progress_loop(3);
+        // A second call in the middle round, with results spanning messages.
+        messages[4].content.insert(
+            0,
+            ContentBlock::Text {
+                text: "working".into(),
+            },
+        );
+        messages[4].content.extend(tool_use("parallel").content);
+        messages.insert(6, tool_results(&["parallel", "call-1"]));
+        assert_eq!(
+            super::select_cut(
+                &messages,
+                keep_from(&messages, 6),
+                1,
+                BoundaryMode::AllowToolRounds,
+                0,
+            ),
+            tool_cut(2, 4)
+        );
+        assert_eq!(
+            super::select_cut(&messages, 0, 1, BoundaryMode::AllowToolRounds, 0),
+            tool_cut(2, 7)
+        );
+        assert_eq!(
+            super::select_cut(
+                &messages,
+                keep_from(&messages, 2),
+                1,
+                BoundaryMode::AllowToolRounds,
+                0,
+            ),
+            None
+        );
+        // Provisional p=2: the first safe boundary is ahead of it.
+        assert_eq!(
+            super::select_cut(
+                &messages,
+                keep_from(&messages, 2) - 1,
+                1,
+                BoundaryMode::AllowToolRounds,
+                0,
+            ),
+            tool_cut(2, 4)
+        );
+        assert_eq!(
+            super::select_cut(&messages[..4], 0, 1, BoundaryMode::AllowToolRounds, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unanswered_or_partially_answered_right_round_stays_intact() {
+        let mut messages = in_progress_loop(2);
+        messages[4].content.extend(tool_use("unanswered").content);
+        for len in [5, 6] {
+            assert_eq!(
+                super::select_cut(&messages[..len], 0, 1, BoundaryMode::AllowToolRounds, 0),
+                tool_cut(2, 4)
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_cut_requires_whole_unambiguous_pairs_on_both_sides() {
+        let complete = in_progress_loop(2);
+        let cut = |messages: &[Message], floor| {
+            super::select_cut(messages, 0, floor, BoundaryMode::AllowToolRounds, 0)
+        };
+        assert_eq!(cut(&complete, 1), tool_cut(2, 4));
+        assert_eq!(cut(&complete, 3), None, "floor splits the first pair");
+
+        let mut partial = complete.clone();
+        partial[2].content.extend(tool_use("unanswered").content);
+        assert_eq!(cut(&partial, 1), None, "left round is incomplete");
+
+        let mut crossed = complete.clone();
+        crossed[5].content.extend(tool_results(&["call-0"]).content);
+        assert_eq!(cut(&crossed, 1), None, "result crosses boundary");
+
+        let mut orphan = complete.clone();
+        orphan[5].content.extend(tool_results(&["orphan"]).content);
+        assert_eq!(cut(&orphan, 1), None, "result has no call");
+
+        let mut collision = complete;
+        collision[4] = tool_use("call-0");
+        collision[5] = tool_results(&["call-0"]);
+        assert_eq!(cut(&collision, 1), None, "call ID is reused");
+    }
+
+    #[test]
+    fn long_in_progress_loop_prefers_nearest_safe_round() {
+        let messages = in_progress_loop(1000);
+        assert_eq!(messages.len(), 2002);
+        let keep = keep_from(&messages, 1001);
+        assert_eq!(
+            super::select_cut(&messages, keep, 1, BoundaryMode::AllowToolRounds, 0),
+            tool_cut(2, 1000)
+        );
+    }
+
+    #[test]
+    fn a_second_cut_advances_or_leaves_the_first_checkpoint_alone() {
+        let mut messages = in_progress_loop(3);
+        messages.splice(
+            2..2,
+            [
+                text(Role::Assistant, "ack"),
+                text(Role::User, "instruction 2"),
+            ],
+        );
+        let first = super::select_cut(
+            &messages,
+            keep_from(&messages, 6),
+            1,
+            BoundaryMode::AllowToolRounds,
+            0,
+        )
+        .unwrap();
+        assert_eq!(Some(first), tool_cut(2, 6));
+        let keep = keep_from(&messages, 6);
+        messages.push(tool_use("call-3"));
+        messages.push(tool_results(&["call-3"]));
+        let select_again = |messages: &[Message], keep| {
+            super::select_cut(
+                messages,
+                keep,
+                1,
+                BoundaryMode::AllowToolRounds,
+                first.end + 1,
+            )
+        };
+        assert_eq!(select_again(&messages, keep), tool_cut(2, 8));
+
+        messages.push(text(Role::Assistant, &"final answer ".repeat(400)));
+        let keep = keep_from(&messages, 6);
+        assert_eq!(select_again(&messages, keep), None);
+        let next_instruction = messages.len();
+        messages.push(text(Role::User, "instruction 3"));
+        assert_eq!(
+            select_again(&messages, keep),
+            Some(CutPlan {
+                start: first.start,
+                end: next_instruction,
+                boundary: CutBoundary::User,
+            })
+        );
     }
 }

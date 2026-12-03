@@ -13,13 +13,17 @@ use serde_json::Value;
 use crate::error::RuntimeError;
 use crate::model::{AgentInvocationContext, AgentModel, ModelPreference};
 
+use super::cut::CutBoundary;
+
 const AGENT_MESSAGE_PREFIX: &str = "agent-message";
 const SUMMARY_SYSTEM_PROMPT: &str = "Summarize the compacted conversation for continuation. Preserve the goal and contract, unfinished tasks, key decisions, changed files, verification results, unresolved items, recent context, and every agent message. Use terse markdown bullets and do not invoke tools.";
 const SUMMARY_USER_PROMPT: &str = "Produce the continuation summary now. Preserve exact file paths, test result lines, unresolved markers, and agent-message identifiers.";
+const IN_PROGRESS_PROMPT: &str = "This turn is still in progress: distinguish the current request and constraints, completed work and its results, and unresolved items; do not infer the results of later tool rounds or a final answer.";
 
 pub(crate) struct SummaryInput<'a> {
     pub goal: Option<&'a str>,
     pub compacted: &'a [Message],
+    pub boundary: CutBoundary,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +94,15 @@ impl Summarizer for StructuralSummarizer {
             ("Agent Messages", agent_messages),
         ];
         let mut summary = String::new();
+        if input.boundary == CutBoundary::ToolRound {
+            summary.push_str("The turn is still in progress; the latest tool round remains in the following history.\n");
+            let evidence = latest_completed_calls(input.compacted);
+            section(
+                &mut summary,
+                "Completed Tool Calls",
+                evidence.iter().map(String::as_str),
+            );
+        }
         for (header, items) in sections {
             section(&mut summary, header, items.into_iter());
         }
@@ -184,12 +197,15 @@ impl ModelSummarizer {
         }));
         // cut の protected floor が先頭 User を compacted slice から外すため、
         // goal は最終 User プロンプトへ明示同梱しないと summary モデルに届かない。
-        let user_prompt = match input.goal {
-            Some(goal) => format!(
-                "{SUMMARY_USER_PROMPT}\n\nOriginal session goal (preserve verbatim in the summary):\n{goal}"
-            ),
-            None => SUMMARY_USER_PROMPT.to_string(),
-        };
+        let mut user_prompt = SUMMARY_USER_PROMPT.to_owned();
+        if input.boundary == CutBoundary::ToolRound {
+            user_prompt.push('\n');
+            user_prompt.push_str(IN_PROGRESS_PROMPT);
+        }
+        if let Some(goal) = input.goal {
+            user_prompt.push_str("\n\nOriginal session goal (preserve verbatim in the summary):\n");
+            user_prompt.push_str(goal);
+        }
         messages.push(Message {
             role: MessageRole::User,
             content: vec![ContentBlock::Text { text: user_prompt }],
@@ -501,6 +517,75 @@ fn verification_lines(messages: &[Message]) -> Vec<&str> {
         .collect()
 }
 
+fn latest_completed_calls(messages: &[Message]) -> Vec<String> {
+    const MAX_LINE_BYTES: usize = 200;
+    messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, message)| message.role == MessageRole::Assistant)
+        .flat_map(|(index, message)| {
+            message
+                .content
+                .iter()
+                .rev()
+                .map(move |block| (index, block))
+        })
+        .filter_map(|(index, block)| {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                return None;
+            };
+            let mut found = false;
+            let mut failed = false;
+            let mut excerpt = None;
+            for block in messages[index + 1..]
+                .iter()
+                .flat_map(|message| &message.content)
+            {
+                if let ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } = block
+                    && tool_call_id == id
+                {
+                    found = true;
+                    failed |= is_error;
+                    excerpt = excerpt.or_else(|| {
+                        content.iter().find_map(|part| match part {
+                            ToolResultContent::Text { text } => {
+                                text.lines().map(str::trim).find(|line| !line.is_empty())
+                            }
+                            ToolResultContent::Image { .. } => None,
+                        })
+                    });
+                }
+            }
+            if !found {
+                return None;
+            }
+            let status = if failed { "error" } else { "completed" };
+            let mut line = format!("{status}: {name}");
+            if let Some(path) = ["path", "filepath", "file"]
+                .iter()
+                .find_map(|key| input.get(key).and_then(Value::as_str))
+            {
+                line.push(' ');
+                line.push_str(path);
+            }
+            if let Some(excerpt) = excerpt {
+                line.push_str(" — ");
+                line.push_str(excerpt);
+            }
+            let mut line = line.replace(['\r', '\n'], " ");
+            // The markdown list marker also counts toward the line limit.
+            line.truncate(line.floor_char_boundary(MAX_LINE_BYTES - 2));
+            Some(line)
+        })
+        .take(2)
+        .collect()
+}
+
 fn recent_context(messages: &[Message]) -> Vec<String> {
     let snippets: Vec<&str> = messages
         .iter()
@@ -651,16 +736,23 @@ mod tests {
         }
     }
 
-    fn fixture() -> Vec<Message> {
+    pub(super) fn fixture() -> Vec<Message> {
         serde_json::from_str(include_str!(
             "../../shared-test-support/compaction_long_session.json"
         ))
         .expect("long-session fixture must parse")
     }
 
-    fn fixture_cut(messages: &[Message]) -> crate::compaction::cut::CutPlan {
+    pub(super) fn fixture_cut(messages: &[Message]) -> crate::compaction::cut::CutPlan {
         let keep_recent_tokens = estimate_tokens(&messages[22..]);
-        select_cut(messages, keep_recent_tokens, 1).expect("fixture has a compactable prefix")
+        select_cut(
+            messages,
+            keep_recent_tokens,
+            1,
+            crate::compaction::cut::BoundaryMode::UserOnly,
+            0,
+        )
+        .expect("fixture has a compactable prefix")
     }
 
     fn initial_goal(messages: &[Message]) -> &str {
@@ -694,6 +786,7 @@ mod tests {
 
         let summary = StructuralSummarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: Some(initial_goal(&messages)),
                 compacted,
             })
@@ -783,6 +876,7 @@ mod tests {
         let messages = fixture();
         let plan = fixture_cut(&messages);
         let input = SummaryInput {
+            boundary: crate::compaction::cut::CutBoundary::User,
             goal: Some(initial_goal(&messages)),
             compacted: &messages[plan.start..plan.end],
         };
@@ -809,6 +903,7 @@ mod tests {
 
         let summary = StructuralSummarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: None,
                 compacted: &messages,
             })
@@ -901,6 +996,7 @@ mod tests {
         };
         summarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: None,
                 compacted: &messages,
             })
@@ -961,6 +1057,7 @@ mod tests {
 
         let summary = summarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: None,
                 compacted: &messages[1..3],
             })
@@ -1021,6 +1118,7 @@ mod tests {
 
         summarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: Some("Fix the flaky compaction retry"),
                 compacted: &messages[2..4],
             })
@@ -1068,6 +1166,7 @@ mod tests {
 
         let error = summarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: None,
                 compacted: &[],
             })
@@ -1110,6 +1209,7 @@ mod tests {
 
         let error = summarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: None,
                 compacted: &[],
             })
@@ -1155,6 +1255,7 @@ mod tests {
 
         let error = summarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: None,
                 compacted: &[],
             })
@@ -1210,6 +1311,7 @@ mod tests {
 
         let error = summarizer
             .summarize(&SummaryInput {
+                boundary: crate::compaction::cut::CutBoundary::User,
                 goal: None,
                 compacted: &[],
             })
@@ -1258,6 +1360,7 @@ mod tests {
 
             let error = summarizer
                 .summarize(&SummaryInput {
+                    boundary: crate::compaction::cut::CutBoundary::User,
                     goal: None,
                     compacted: &[],
                 })
@@ -1358,6 +1461,7 @@ mod timing_tests;
 
 #[cfg(test)]
 mod responses_tests {
+    use super::tests::{fixture, fixture_cut};
     use super::*;
     use crate::context::responses_replay_tests::{opaque, scope};
     use std::sync::Mutex;
@@ -1390,6 +1494,112 @@ mod responses_tests {
             })
         }
     }
+
+    #[tokio::test]
+    async fn in_progress_model_summary_only_inserts_a_sentence_before_the_goal() {
+        let capture = Arc::new(Capture::default());
+        let summarizer = ModelSummarizer {
+            turn: None,
+            model: capture.clone(),
+            role: Role::Worker,
+            run_id: "tool-round-summary".into(),
+            category: None,
+            review_basis: None,
+            model_preference: None,
+            idle_timeout: Duration::from_secs(90),
+            timeout: Duration::from_secs(300),
+        };
+        let messages = fixture();
+        let plan = fixture_cut(&messages);
+        let compacted = &messages[plan.start..plan.end];
+        for goal in [Some("Original goal 証拠\nwith more details"), None] {
+            for boundary in [super::CutBoundary::User, super::CutBoundary::ToolRound] {
+                summarizer
+                    .summarize(&SummaryInput {
+                        goal,
+                        compacted,
+                        boundary,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        let requests = capture.0.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for [ordinary, in_progress] in requests.as_chunks::<2>().0 {
+            let mut expected = ordinary.clone();
+            let ContentBlock::Text { text } = &mut expected.last_mut().unwrap().content[0] else {
+                panic!("expected final User text");
+            };
+            assert!(text.starts_with(super::SUMMARY_USER_PROMPT));
+            text.insert_str(
+                super::SUMMARY_USER_PROMPT.len(),
+                "\nThis turn is still in progress: distinguish the current request and constraints, completed work and its results, and unresolved items; do not infer the results of later tool rounds or a final answer.",
+            );
+            assert_eq!(
+                serde_json::to_vec(in_progress).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn structural_tool_round_summary_has_bounded_evidence_and_keeps_ordinary_sections() {
+        let mut messages = Vec::new();
+        for (path, excerpt, is_error) in [
+            ("old.rs", "old unneeded output".to_owned(), false),
+            ("config.rs", "enabled = true".to_owned(), false),
+            (
+                "missing.rs",
+                format!("not found: {}\nsecond line", "証".repeat(130)),
+                true,
+            ),
+        ] {
+            messages.push(Message {
+                role: MessageRole::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: path.into(),
+                    name: "read".into(),
+                    input: serde_json::json!({"path":path}),
+                }],
+            });
+            messages.push(Message {
+                role: MessageRole::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_call_id: path.into(),
+                    content: vec![providers::ToolResultContent::Text { text: excerpt }],
+                    is_error,
+                }],
+            });
+        }
+        let input = SummaryInput {
+            goal: Some("Determine which config is active"),
+            compacted: &messages,
+            boundary: super::CutBoundary::User,
+        };
+        let ordinary = StructuralSummarizer.summarize(&input).await.unwrap();
+        let current = StructuralSummarizer
+            .summarize(&SummaryInput {
+                boundary: super::CutBoundary::ToolRound,
+                ..input
+            })
+            .await
+            .unwrap();
+        let (evidence, preserved) = current.split_once("## Goal / Contract\n").unwrap();
+        assert!(!ordinary.contains("## Completed Tool Calls"));
+        assert_eq!(ordinary, format!("## Goal / Contract\n{preserved}"));
+        assert!(preserved.contains("Determine which config is active"));
+        assert!(evidence.contains("still in progress"));
+        let lines: Vec<_> = evidence
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("- error: read missing.rs — not found: 証"));
+        assert_eq!(lines[1], "- completed: read config.rs — enabled = true");
+        assert!((197..=200).contains(&lines[0].len()), "{lines:?}");
+    }
+
     #[tokio::test]
     async fn b3_both_text_summary_paths_exclude_opaque_and_empty_messages() {
         let capture = Arc::new(Capture::default());
@@ -1413,6 +1623,7 @@ mod responses_tests {
             summarizer
                 .summarize_with_usage_for_switch(
                     &SummaryInput {
+                        boundary: crate::compaction::cut::CutBoundary::User,
                         goal: Some("task"),
                         compacted: &messages,
                     },

@@ -166,6 +166,7 @@ async fn observing_progress_does_not_change_summary_requests_or_results() {
         timeout: std::time::Duration::from_secs(600),
     };
     let input = super::super::summary::SummaryInput {
+        boundary: crate::compaction::cut::CutBoundary::User,
         goal: Some("goal"),
         compacted: &[],
     };
