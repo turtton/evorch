@@ -1,6 +1,10 @@
 //! Owned execution observations. Timer progress is deliberately not the durable
 //! episode anchor: working prose, retries and wake generations cannot buy nudges.
-use crate::{AgentRuntime, RunId, lane_delivery::LaneDeliveryTarget, lanes::LaneError};
+use crate::{
+    AgentRuntime, RunId,
+    lane_delivery::{LaneDeliveryTarget, Refusal},
+    lanes::LaneError,
+};
 use event_bus::lane::{LaneNotificationKind, LaneNudgeState, LaneStallClassification as Class};
 use event_bus::{AgentRunPhase, EventKind, LanePolicy, LaneStatus, ProviderEvent, ToolEvent};
 use std::collections::{HashMap, HashSet};
@@ -566,6 +570,15 @@ impl AgentRuntime {
         claim: &LaneDeliveryClaim,
         at_input_boundary: bool,
     ) -> Result<(), LaneDeliveryNack> {
+        self.check_nudge_target_classified(target, claim, at_input_boundary)
+            .map_err(Refusal::nack)
+    }
+    pub(crate) fn check_nudge_target_classified(
+        &self,
+        target: &LaneDeliveryTarget,
+        claim: &LaneDeliveryClaim,
+        at_input_boundary: bool,
+    ) -> Result<(), Refusal> {
         if !claim
             .notifications
             .iter()
@@ -573,7 +586,15 @@ impl AgentRuntime {
         {
             return Ok(());
         }
-        self.check_delivery_target(&claim.destination_thread_id, target)?;
+        self.check_delivery_target_classified(&claim.destination_thread_id, target)?;
+        Ok(self.check_nudge_episodes(target, claim, at_input_boundary)?)
+    }
+    fn check_nudge_episodes(
+        &self,
+        target: &LaneDeliveryTarget,
+        claim: &LaneDeliveryClaim,
+        at_input_boundary: bool,
+    ) -> Result<(), LaneDeliveryNack> {
         let store = self
             .delivery_store()
             .map_err(|_| LaneDeliveryNack::StorageFailed)?;

@@ -95,6 +95,11 @@ pub struct ThreadSummary {
     /// (no branching from it) read this, never an id or a lead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lane: bool,
+    /// True while this thread, as a delivery destination, has failed several delivery
+    /// attempts in a row and none has succeeded since. Not persisted: the core's current
+    /// state, read when the summary is built; absent (false) otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lane_delivery_scan_stalled: bool,
     /// How many of the thread's plan tasks without subtasks are completed. Absent when the
     /// thread has no plan or its plan has no tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -78,6 +78,7 @@ pub fn snapshot_thread(
         lead_thread: None,
         branch_origin: None,
         lane: false,
+        lane_delivery_scan_stalled: false,
         plan_progress: None,
         revision: Revision(1),
         updated_at: UnixMillis(0),

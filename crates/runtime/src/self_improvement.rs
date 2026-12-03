@@ -208,6 +208,11 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // alone do not show a harness defect (snapshot, disk and provider causes
         // look the same), so it is evidence, not a candidate.
         LANE_RESTORE_RETRY_SUPPRESSED => TransientOrExternal,
+        // lane_delivery: storage or descriptor-decode failures of one destination's delivery
+        // attempts. Storage and snapshot causes look the same as external faults, so they are
+        // evidence only; the end of a stall report is routine.
+        LANE_DELIVERY_ATTEMPT_FAILED | LANE_DELIVERY_STALLED => TransientOrExternal,
+        LANE_DELIVERY_STALL_CLEARED => Ignored,
         // Includes tool-result codes (unknown_run/run_output_denied), not bus diagnostics.
         _ => return None,
     })

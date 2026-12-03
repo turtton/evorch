@@ -1174,3 +1174,146 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
     );
     core.boot.shutdown().await.unwrap();
 }
+
+impl Core {
+    /// Waits until no delivery attempt is in flight. A pause refuses every new one (it answers
+    /// `Busy` before taking a destination flight, so it is no attempt), and `drained` returns
+    /// once the permits of the attempts already running are released.
+    async fn quiesce_deliveries(&self) {
+        let gate = self.boot.runtime.producer_gate();
+        let pause = gate.pause();
+        gate.drained().await;
+        assert!(gate.resume(pause));
+    }
+
+    /// One attempt of the destination, driven by the test after `quiesce_deliveries`, that is
+    /// expected to fail. Nothing else can hold the flight then, so `Busy` is a failure of the
+    /// test and is never retried.
+    async fn drive_failing(&self, thread: &str) {
+        match self.boot.runtime.drive_lane_deliveries(thread).await {
+            Err(_) => {}
+            Ok(outcome) => panic!("the attempt was expected to fail, not end in {outcome:?}"),
+        }
+    }
+
+    fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(&self.boot.composition.storage.db_path)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    /// The thread summaries of a client that subscribes now, from the snapshot it starts with.
+    fn thread_summaries(&self) -> Vec<workbench_protocol::views::ThreadSummary> {
+        let started = self.client().subscription.started.clone();
+        self.read_subscription_cut(&started)
+            .into_iter()
+            .filter_map(|item| match item {
+                workbench_protocol::events::SnapshotItem::Thread(summary) => Some(summary),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Client {
+    async fn thread_stalled(&mut self, thread: &str, stalled: bool) {
+        let waiting_for = format!("thread {thread:?} to be stalled={stalled}");
+        self.until(&waiting_for, |event| match event {
+            workbench_protocol::events::UiEvent::Workspace(
+                workbench_protocol::namespaces::workspace::WorkspaceEvent::ThreadChanged {
+                    thread: changed,
+                },
+            ) if changed.id.as_str() == thread && changed.lane_delivery_scan_stalled == stalled => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_whose_claims_keep_failing_is_stalled_for_every_client_until_it_recovers() {
+    let mut core = Core::open().await;
+    let lead = core.start_lead();
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    let lane = core
+        .boot
+        .runtime
+        .open_lane(lead, "stalled-lane", brief())
+        .unwrap();
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    core.finish(lead).await;
+    let mut watcher = core.client();
+
+    // Only the lead's claim fails; the lane thread's own destination is untouched.
+    core.sql(
+        "CREATE TRIGGER fail_lead_claim BEFORE INSERT ON lane_delivery_destinations \
+         WHEN NEW.thread_id = 'lead' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+    core.script(
+        lane.root_run_id,
+        tool(
+            "report",
+            "lane_report",
+            serde_json::json!({"status":"ready","summary":REPORT,"artifact_refs":["artifact:one"]}),
+        ),
+        "report the milestone",
+    );
+    core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
+        .await;
+    // The runtime's own triggers (the report's commit) may have tried and failed already; the
+    // three attempts below are the test's own, with none of them in flight.
+    core.quiesce_deliveries().await;
+    for _ in 0..3 {
+        core.drive_failing(LEAD).await;
+    }
+    watcher.thread_stalled(LEAD, true).await;
+    assert!(core.boot.runtime.lane_delivery_scan_stalled(LEAD));
+
+    // A client that connects only now still sees it, on the lead and on no other thread.
+    let summaries = core.thread_summaries();
+    let stalled: Vec<_> = summaries
+        .iter()
+        .filter(|summary| summary.lane_delivery_scan_stalled)
+        .map(|summary| summary.id.as_str())
+        .collect();
+    assert_eq!(stalled, [LEAD]);
+    assert!(
+        summaries
+            .iter()
+            .any(|summary| summary.id.as_str() == lane.thread_id)
+    );
+    // A client of the lead's thread alone starts with the flag in its own snapshot too.
+    let started = core.client_of(LEAD).subscription.started.clone();
+    assert!(
+        core.read_subscription_cut(&started)
+            .iter()
+            .any(|item| matches!(
+                item,
+                workbench_protocol::events::SnapshotItem::Thread(summary)
+                    if summary.id.as_str() == LEAD && summary.lane_delivery_scan_stalled
+            ))
+    );
+    assert!(!core.saw(lead, REPORT), "nothing reached the lead's model");
+
+    // The claim works again: the report is delivered and the stall ends everywhere.
+    core.sql("DROP TRIGGER fail_lead_claim");
+    core.quiesce_deliveries().await;
+    assert!(matches!(
+        core.boot.runtime.drive_lane_deliveries(LEAD).await.unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications } if notifications >= 1
+    ));
+    watcher.thread_stalled(LEAD, false).await;
+    assert!(!core.boot.runtime.lane_delivery_scan_stalled(LEAD));
+    assert!(
+        core.thread_summaries()
+            .iter()
+            .all(|summary| !summary.lane_delivery_scan_stalled)
+    );
+    core.phase(&[lead], AgentRunPhase::Waiting).await;
+    assert!(core.saw(lead, REPORT), "the stalled report was delivered");
+    core.boot.shutdown().await.unwrap();
+}
