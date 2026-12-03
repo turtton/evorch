@@ -34,6 +34,7 @@ mod responses_replay;
 mod speed;
 mod structured;
 mod switch;
+mod tool_input_secret;
 
 #[derive(Clone)]
 struct StubClient {

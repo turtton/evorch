@@ -23,6 +23,26 @@ pub(crate) fn opaque_fields(kind: &str, payload: &Value) -> Vec<&'static str> {
         .collect()
 }
 
+/// Find credentials in a tool input, including object keys and non-object roots.
+/// Unlike replay validation, no paths inside an input are opaque.
+#[must_use]
+pub fn scan_tool_input(value: &Value, redactor: &SecretRedactor) -> Vec<ReplaySecretFinding> {
+    let mut findings = Vec::new();
+    scan(
+        value,
+        "",
+        "input",
+        &BTreeSet::new(),
+        redactor,
+        &mut findings,
+    );
+    for finding in &mut findings {
+        // Joining an escaped key to its parent path can itself form a match.
+        finding.path = secret_guard::redact_text_to_fixed_point(redactor, &finding.path).text;
+    }
+    findings
+}
+
 pub(crate) fn validate_intent(
     value: &Value,
     redactor: &SecretRedactor,

@@ -398,3 +398,72 @@ async fn openai_responses_patch_after_compaction_reuses_the_new_prefix() {
 async fn chat_patch_after_compaction_reuses_the_new_prefix() {
     patch_after_compaction_reuses_the_new_prefix(Wire::ChatCompletions).await;
 }
+
+async fn tool_input_secret_patch_rejection_keeps_prior_cache(wire: Wire) {
+    let (_workspace, root) = workspace();
+    let model = served_model(wire);
+    let pem = super::tool_input_secret::pem_shape();
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: rejected.txt\n{}\n*** End Patch",
+        pem.lines()
+            .map(|line| format!("+{line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let mut harness = patch_harness(
+        wire,
+        vec![
+            patch_call(wire, "safe-patch", &PATCH),
+            read_call(model, 0),
+            patch_call(wire, "rejected-patch", &[&patch]),
+        ],
+        &root,
+    );
+    let run = harness.runtime.delegate_background(
+        Role::Worker,
+        "Patch the notes twice.".into(),
+        RunConfig::default(),
+    );
+    let events = through_phase(&mut harness.receiver, run, AgentRunPhase::Error).await;
+    assert_eq!(
+        harness.runtime.wait(run).await.unwrap(),
+        AgentRunPhase::Error
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "alpha\ngamma\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("added.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(!root.join("rejected.txt").exists());
+    let requests = wire_requests(&harness);
+    assert_eq!(
+        requests.len(),
+        3,
+        "two safe rounds then refusal, with no next request"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains("dummy-test-body"))
+    );
+    assert_replayed_call(wire, &requests[2], "safe-patch", &PATCH.concat(), PATCHED);
+    verify_trace(&harness, run, &events, 0);
+}
+
+#[tokio::test]
+async fn tool_input_secret_chat_patch_rejection_keeps_prior_cache() {
+    tool_input_secret_patch_rejection_keeps_prior_cache(Wire::ChatCompletions).await;
+}
+
+#[tokio::test]
+async fn tool_input_secret_responses_patch_rejection_keeps_prior_cache() {
+    tool_input_secret_patch_rejection_keeps_prior_cache(Wire::Responses).await;
+}
+
+#[tokio::test]
+async fn tool_input_secret_codex_patch_rejection_keeps_prior_cache() {
+    tool_input_secret_patch_rejection_keeps_prior_cache(Wire::Codex).await;
+}

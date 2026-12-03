@@ -22,6 +22,7 @@ pub(super) async fn compact(state: &mut LoopState, input: serde_json::Value) -> 
             })
             .to_string(),
         ),
+        Err(error) if error.is_tool_input_secret() => super::exit_run_loop(),
         Err(compaction_error) => error(compaction_error.to_string()),
     }
 }

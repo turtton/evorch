@@ -46,6 +46,8 @@ mod routing_health_cache;
 #[path = "run_js_cache/mod.rs"]
 mod run_js_cache;
 mod support;
+#[path = "cache_preservation_e2e/tool_input_secret.rs"]
+mod tool_input_secret;
 #[path = "cache_preservation_e2e/tool_result_redaction.rs"]
 mod tool_result_redaction;
 mod unauthorized_recovery_cache;
