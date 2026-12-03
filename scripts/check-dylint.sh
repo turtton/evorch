@@ -7,7 +7,8 @@
 #                      cargo-dylint, clone rust-clippy for the driver, build the
 #                      driver; record and verify every identity
 #   ui [--bless]       the UI tests of lints/ (the lints' own detection power;
-#                      no baseline); --bless rewrites lints/ui/*.stderr
+#                      no baseline), plus the real-Tokio UI and baseline
+#                      regression test; --bless rewrites the UI snapshots
 #   baseline-test      the tests of the baseline gate (scripts/dylint-baseline.sh)
 #   site-keys          the real lints on a small package in five variants, compared by the
 #                      baseline gate (scripts/tests/test_dylint_site_keys.sh)
@@ -206,7 +207,10 @@ cmd_ui() {
       echo "blessed lints/ui/${rel%.stage-id.stderr}.stderr"
     done < <(find "$tmp" -name '*.stage-id.stderr' | sort)
     status=0
-    echo "re-run 'scripts/check-dylint.sh ui' and review 'git diff lints/ui'"
+    stage tokio-test-policy scripts/tests/test_tokio_test_policy.sh --bless || status=$?
+    echo "re-run 'scripts/check-dylint.sh ui' and review the changes to *.stderr"
+  elif [[ "$status" == 0 ]]; then
+    stage tokio-test-policy scripts/tests/test_tokio_test_policy.sh || status=$?
   fi
   return "$status"
 }

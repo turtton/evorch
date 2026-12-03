@@ -19,7 +19,7 @@ runs take seconds.
 | command | does |
 |---|---|
 | `bootstrap` | links the pinned nightly into a private rustup, installs `cargo-dylint` and `dylint-link` 6.4.0, clones rust-clippy, builds the lint library and the driver, and verifies every identity |
-| `ui [--bless]` | the UI tests of `lints/ui/`: each fixture is compiled with the library loaded and its diagnostics must equal its `.stderr`. `--bless` rewrites the `.stderr` files after a deliberate change; review `git diff lints/ui` |
+| `ui [--bless]` | the UI snapshots in `lints/ui/` and the real-Tokio fixture in `lints/fixtures/tokio-test-policy/`. The latter also sends its Cargo JSON through the baseline gate. `--bless` rewrites the `.stderr` files after a deliberate change; review the snapshot diffs |
 | `baseline-test` | the tests of the baseline gate and of the sharing between runs (`scripts/tests/test_dylint_baseline.sh`, `test_check_dylint_runs.sh`; no compiler) |
 | `check [-p PKG]...` | the lints over the product workspace, then the baseline gate. With `-p` only new sites are checked (no coverage check, no list of gone entries) |
 | `shrink-baseline` | a full check, then deletes the baseline entries whose sites are gone |
@@ -59,12 +59,69 @@ runs take seconds.
 | lint | level | what |
 |---|---|---|
 | `evorch_std_thread_sleep` | warn | `std::thread::sleep` in test code. The path is resolved to the standard library's function, so `use std::thread::sleep as nap`, `thread::sleep` and `.for_each(std::thread::sleep)` are found, and a function named `sleep` of your own is not. A paused Tokio clock is **no** exception: the call blocks the OS thread in real time either way. |
+| `evorch_tokio_real_time_sleep` | warn | A directly awaited `tokio::time::sleep` in the body of a Tokio test with a wall clock. |
+| `evorch_tokio_fixed_completion_timeout` | warn | An immediately awaited `tokio::time::timeout` with a positive fixed duration around `AgentRuntime::wait(...)` or a Tokio `JoinHandle` passed by value, where `.expect(...)` or `.unwrap()` on the outer result fails the wall-clock test when the deadline expires. |
 | `evorch_unjustified_suppression` | forbid | an exception to an evorch lint without a reason, with a blank reason, or on a whole module or crate (see [Exceptions](#exceptions)). Forbid, so `allow(evorch_unjustified_suppression)` is a compile error. |
 | `evorch_driver_probe` | allow | not a rule: it finds `std::time::Duration` through `clippy_utils::sym::Duration`. Only its UI test turns it on. A driver that lacks the extra symbols of its rust-clippy revision (below) still loads and still finds everything that needs no such symbol, so this probe is what fails when the driver is wrong. |
 
 Why a lint: the test policy (`.agents/skills/test-policy`) forbids waiting for a
 fixed time in a test. A grep cannot tell a test from product code, an alias from
 the real function, or a paused clock from a real one.
+
+### Which Tokio waits are gated?
+
+The lints resolve definitions, including aliased imports. They identify the
+Tokio test's generated runtime builder and inspect its typed `start_paused`
+argument, rather than searching the source for the attribute's spelling. A
+resolved `tokio::time::pause()` in an unconditional top-level statement also
+establishes virtual time for later statements. Sites before that pause, or in
+tests with conditional clock changes, `resume()`, or another runtime, are
+not gated. A direct local helper that visibly controls the clock (e.g.
+`ManualClock::pause()`) also makes the clock uncertain. Waits inside helper
+functions, nested futures, or spawned tasks are not attributed to a caller's
+clock. The lints do not trace calls past one local function or infer the
+effects of opaque calls. Generated wait expressions and futures that are
+not immediately awaited are outside the gate.
+
+The timeout lint recognises positive integer literals passed to
+`Duration::from_secs`, `from_millis`, `from_micros` or `from_nanos`, including
+a local constant with that initializer. It does not flag zero-duration probes,
+timeouts whose result is only observed, expiry tests (`unwrap_err` or
+`#[should_panic]`), or arbitrary futures and duration expressions. The broad
+timeout rule was not adopted: e.g. the fake pull-request source uses a timeout
+to model expiry and the provider image-limit test uses both clocks. The
+limited rule catches real completion waits in the CLI, recorder and runtime
+tests without treating those counterexamples as violations.
+
+The introduction census used the four Linux CI passes at `044cf59f`. Typed
+calls were deduplicated by source path and span; a grep of lines matching
+`\bsleep\s*\(` or `\btimeout\s*\(` in `crates/**/*.rs` is shown for comparison
+(it includes other APIs and text but misses renamed imports). These are
+**candidates, not violation counts**:
+
+| API | grep lines | typed calls (all) | direct virtual | direct wall clock | mixed | helper / unknown | outside test corpus |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Tokio sleep | 95 | 65 | 1 | 4 | 0 | 28 | 32 |
+| Tokio timeout | 329 | 282 | 3 | 124 | 4 | 81 | 70 |
+
+The helper/unknown column includes deliberately unreported cases. The
+`SlowStream` trait method and renderer's spawned reader are two more
+known-virtual sleeps. The fake pull-request source's scripted hang is a
+known-virtual timeout via a helper. The three user-question timeouts and one
+provider image-limit timeout use a mixed clock (before `pause()` or after
+`resume()`). For sites with no visible virtual-time setup, see the sleeps in
+`host_input_tests` and `git_diff_tool`, and the timeouts in `compaction_budget`
+and the multi-thread CLI tests. A helper can contain a legitimate measurement
+or an external wait; neither the API nor a missing pause tells why it waits.
+
+Product-code time budgets stay a review concern. A fixed retry interval and
+attempt cap in `evorch-core/src/restart/preparing.rs` can decide whether
+observation succeeds; `BootWatchdog` (`core-instance/src/handoff_boot.rs`)
+uses Ready to tell when boot succeeds and bounds only the failure path.
+The timer and its consumer can be resolved statically, but not in general
+whether the time is part of correctness, whether it is a sufficient last-resort
+bound, or whether a completion event could replace it. This PR applies
+neither Tokio lint to product code and adds no `Instant` rule.
 
 ## Baseline
 
@@ -76,6 +133,13 @@ has a baseline, `lints/baselines/<lint>.tsv`, that freezes the existing sites:
 ```
 <lint> TAB <repo-relative path> TAB <owning item> TAB <site> TAB <count>
 ```
+
+The Tokio ledgers are `evorch_tokio_real_time_sleep.tsv` (4 sites: evaluation,
+recorder, and two external-process/OS polling cases) and
+`evorch_tokio_fixed_completion_timeout.tsv` (20 sites: 12 lifecycle waits and
+8 task joins). All are direct wall-clock sites; no virtual, mixed, or
+unknown-clock site is frozen. Existing tests are unchanged. New exceptions
+use the existing reasoned `allow` spelling with the appropriate lint name.
 
 The key is what the lint itself reports as two notes of the diagnostic
 (`evorch-item:` the definition path of the owning item, `evorch-site:` the

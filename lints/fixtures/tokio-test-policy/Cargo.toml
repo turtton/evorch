@@ -1,0 +1,19 @@
+[package]
+name = "evorch_tokio_test_policy_fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+# Use the same Tokio release as the product: the harness seeds Cargo.lock
+# from the root, so the actual test proc macro and timer APIs are exercised.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("evorch_lints"))'] }
+
+[[test]]
+name = "waits"
+path = "waits.rs"
+
+[workspace]
