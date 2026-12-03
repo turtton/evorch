@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use egui::{Key, Modifiers};
-use workbench_protocol::namespaces::ExecutionQuery;
+use workbench_protocol::{commands::Command, namespaces::ExecutionQuery};
 
 use super::*;
 use crate::core_client::persistence::{ClientStateStore, SavedSelection, SavedState};
@@ -434,6 +434,210 @@ fn folding_and_unfolding_a_thread_is_kept_across_windows() {
     second.settle();
     second.harness.state().save_state();
     assert!(store.load().unwrap().folded_threads.is_empty());
+}
+
+#[test]
+fn folding_and_unfolding_a_project_is_kept_across_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    let mut first = restored(store.clone(), true);
+    first.settle();
+    first.harness.get_by_label("Refactor storage writer");
+    first
+        .harness
+        .get_by_label("Collapse threads of evorch")
+        .click();
+    first.settle();
+    first.harness.state().save_state();
+    let folded = [ProjectId::new("proj-1").unwrap()].into();
+    assert_eq!(store.load().unwrap().collapsed_projects, folded);
+
+    let snapshot = std::mem::take(&mut first.shared.lock().unwrap().cache);
+    let mut second = restored_from(
+        store.clone(),
+        false,
+        Shared {
+            cache: Default::default(),
+            ..populated()
+        },
+    );
+    second.harness.run_steps(2);
+    second.harness.state().save_state();
+    assert_eq!(store.load().unwrap().collapsed_projects, folded);
+
+    second.shared.lock().unwrap().cache = snapshot;
+    connect(&mut second);
+    second.harness.get_by_label("Expand threads of evorch");
+    second.harness.get_by_label("Collapse threads of website");
+    second.harness.get_by_label("Landing page copy");
+    assert!(
+        second
+            .harness
+            .query_by_label("Refactor storage writer")
+            .is_none()
+    );
+    second.capture("restored-fold");
+
+    second
+        .harness
+        .get_by_label("Expand threads of evorch")
+        .click();
+    second.settle();
+    second.harness.run_steps(1);
+    second.harness.get_by_label("Refactor storage writer");
+    second.harness.state().save_state();
+    assert!(store.load().unwrap().collapsed_projects.is_empty());
+}
+
+fn no_workspace_command(actions: Vec<Action>) {
+    assert!(
+        actions.iter().all(|action| !matches!(
+            action,
+            Action::Feature(FeatureAction {
+                request: FeatureRequest::Command(Command::Workspace(_)),
+                ..
+            })
+        )),
+        "local sidebar actions must not send workspace commands"
+    );
+}
+
+#[test]
+fn hidden_projects_can_be_restored_by_id_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = save_selection(dir.path(), selection("proj-1", Some("thr-1")));
+    let mut first = restored(store.clone(), true);
+    first
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .begin_session(&[], vec![]);
+    // Leave the access queries unanswered: hiding does not require a core reply.
+    first.harness.run_steps(2);
+    first
+        .harness
+        .get_by_label("Collapse threads of evorch")
+        .click();
+    first.harness.run_steps(2);
+    first
+        .harness
+        .get_all_by_label("Project settings")
+        .next()
+        .unwrap()
+        .click();
+    first.harness.run_steps(2);
+    first.harness.get_by_label("Trust: …");
+    first.harness.get_by_label("Hide from project list").click();
+    let untrusted = |_: &WorkspaceQuery, reply: &mut WorkspaceReply| {
+        if let WorkspaceReply::ProjectAccess(access) = reply {
+            access.trust = TrustLevel::Unapproved;
+        }
+    };
+    no_workspace_command(first.settle_with(&untrusted));
+    first.harness.get_by_label("Hidden projects (1)");
+    assert!(first.harness.query_by_label("evorch").is_none());
+    assert_eq!(
+        first.harness.state().selected,
+        Some(ThreadId::new("thr-1").unwrap())
+    );
+    {
+        let shared = first.shared.lock().unwrap();
+        let model = shared.features.workspace().unwrap().model();
+        assert_eq!(
+            model
+                .project_list(&shared.cache)
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["proj-1", "proj-2"]
+        );
+    }
+    for label in ["Collapse all projects", "Expand all projects"] {
+        first.harness.get_by_label(label).click();
+        no_workspace_command(first.settle_with(&untrusted));
+        first.harness.run_steps(1);
+    }
+    first.harness.get_by_label("Project settings").click();
+    no_workspace_command(first.settle_with(&untrusted));
+    first.harness.run_steps(2);
+    first.harness.get_by_label("Approve project");
+    first.harness.get_by_label("Hide from project list").click();
+    no_workspace_command(first.settle_with(&untrusted));
+    first.harness.run_steps(2);
+    first.harness.get_by_label("All projects are hidden");
+    assert!(first.harness.query_by_label("No projects yet").is_none());
+    first.harness.state().save_state();
+    let saved = store.load().unwrap();
+    let proj_1 = ProjectId::new("proj-1").unwrap();
+    let proj_2 = ProjectId::new("proj-2").unwrap();
+    assert_eq!(saved.collapsed_projects, [proj_1.clone()].into());
+    assert_eq!(
+        saved.hidden_projects,
+        [proj_1.clone(), proj_2.clone()].into()
+    );
+    assert_eq!(saved.selection, Some(selection("proj-1", Some("thr-1"))));
+
+    let mut second = restored(store.clone(), true);
+    second
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .begin_session(&[], vec![]);
+    let renamed = |_: &WorkspaceQuery, reply: &mut WorkspaceReply| {
+        if let WorkspaceReply::Projects(page) = reply {
+            page.items[0].display_name = "website".into();
+        }
+    };
+    second.settle_with(&renamed);
+    second.harness.get_by_label("All projects are hidden");
+    second.harness.get_by_label("Hidden projects (2)").click();
+    second.settle_with(&renamed);
+    second.harness.run_steps(2);
+    second.harness.get_by_label("website (proj-2)");
+    second.capture("all-hidden");
+    second.harness.get_by_label("website (proj-1)").click();
+    no_workspace_command(second.settle_with(&renamed));
+    second.harness.run_steps(1);
+    second.harness.get_by_label("Hidden projects (1)");
+    second.harness.get_by_label("Expand threads of website");
+    assert!(second.harness.query_by_label("Landing page copy").is_none());
+    assert_eq!(
+        second.harness.state().selected,
+        Some(ThreadId::new("thr-1").unwrap())
+    );
+    assert_eq!(second.harness.state().project, Some(proj_1));
+    second.capture("one-restored");
+    second.harness.state().save_state();
+    assert_eq!(store.load().unwrap().hidden_projects, [proj_2].into());
+}
+
+#[test]
+fn fallback_projects_omit_saved_hidden_rows_without_a_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ClientStateStore::in_config_dir(dir.path());
+    store
+        .save(&SavedState {
+            hidden_projects: [ProjectId::new("proj-1").unwrap()].into(),
+            ..SavedState::default()
+        })
+        .unwrap();
+    let mut screen = restored(store, false);
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Collapse threads of website");
+    assert!(
+        screen
+            .harness
+            .query_by_label("Collapse threads of evorch")
+            .is_none()
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label("Refactor storage writer")
+            .is_none()
+    );
 }
 
 // Given: a window restored from a file that hid no lane list

@@ -4,7 +4,7 @@
 use crate::panes::sidebar_widgets::ProjectSort;
 use egui::collapsing_header::CollapsingState;
 use egui::{Align, Layout, Ui};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 
 use super::plan_bar;
@@ -73,12 +73,15 @@ impl WorkspaceFeature {
         let cache = ctx.cache();
         let selection = ctx.selection();
         let listed = model.project_list(cache);
-        let order = tree::ordered_projects(&listed, cache, model, view.sort);
+        let (hidden, order): (Vec<_>, Vec<_>) =
+            tree::ordered_projects(&listed, cache, model, view.sort)
+                .into_iter()
+                .partition(|project| view.hidden_projects.contains(&project.id));
         let toolbar = ToolbarView {
             has_projects: !order.is_empty(),
             any_open: order
                 .iter()
-                .any(|project| !view.collapsed.contains(project.id.as_str())),
+                .any(|project| !view.collapsed_projects.contains(&project.id)),
             sort: view.sort,
             choices: sort_choices(),
         };
@@ -86,29 +89,60 @@ impl WorkspaceFeature {
             Some(ToolbarAction::AddProject) => *dialog = Some(Dialog::AddProject),
             Some(ToolbarAction::Sort(sort)) => view.sort = sort,
             Some(ToolbarAction::SetAllCollapsed(true)) => {
-                view.collapsed = order
-                    .iter()
-                    .map(|project| project.id.as_str().to_owned())
-                    .collect();
+                view.collapsed_projects
+                    .extend(order.iter().map(|project| project.id.clone()));
             }
-            Some(ToolbarAction::SetAllCollapsed(false)) => view.collapsed.clear(),
+            Some(ToolbarAction::SetAllCollapsed(false)) => {
+                for project in &order {
+                    view.collapsed_projects.remove(&project.id);
+                }
+            }
             None => {}
+        }
+        if !hidden.is_empty() {
+            ui.menu_button(format!("Hidden projects ({})", hidden.len()), |ui| {
+                let mut names = BTreeMap::new();
+                for project in &hidden {
+                    *names.entry(&project.display_name).or_insert(0) += 1;
+                }
+                for project in &hidden {
+                    let name = &project.display_name;
+                    let label = if names[name] > 1 {
+                        format!("{name} ({})", project.id)
+                    } else {
+                        name.clone()
+                    };
+                    ui.push_id(project.id.as_str(), |ui| {
+                        if ui.button(label).clicked() {
+                            view.hidden_projects.remove(&project.id);
+                            ui.close();
+                        }
+                    });
+                }
+            });
         }
         egui::ScrollArea::vertical()
             .id_salt("sidebar-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if order.is_empty() {
+                if listed.is_empty() {
                     empty_state(
                         ui,
                         "No projects yet",
                         "Add a repository root to start orchestrating.",
                         None,
                     );
+                } else if order.is_empty() {
+                    empty_state(
+                        ui,
+                        "All projects are hidden",
+                        "Use Hidden projects to show a project again.",
+                        None,
+                    );
                 }
                 for project in &order {
                     let id = project.id.as_str();
-                    let open = !view.collapsed.contains(id);
+                    let open = !view.collapsed_projects.contains(&project.id);
                     let clicks = ui
                         .push_id(id, |ui| {
                             project_row(
@@ -127,9 +161,9 @@ impl WorkspaceFeature {
                         .inner;
                     if clicks.toggle {
                         if open {
-                            view.collapsed.insert(id.to_owned());
+                            view.collapsed_projects.insert(project.id.clone());
                         } else {
-                            view.collapsed.remove(id);
+                            view.collapsed_projects.remove(&project.id);
                         }
                     }
                     if clicks.select {
@@ -145,7 +179,7 @@ impl WorkspaceFeature {
                     if clicks.settings {
                         // Opening the settings is the person asking for the access again.
                         absent_access.remove(id);
-                        *dialog = Some(Dialog::Settings(id.to_owned()));
+                        *dialog = Some(Dialog::Settings(project.id.clone()));
                     }
                     if open {
                         let scope = Scope {

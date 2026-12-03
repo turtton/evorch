@@ -1,5 +1,5 @@
 //! The modals the Projects tab opens: registering a project and a project's settings.
-//! What they change is sent as the feature's typed intents; nothing is applied here.
+//! Changes to the core are sent as typed intents. Hiding a project only changes this window.
 use egui::Ui;
 use workbench_protocol::namespaces::workspace::{ProjectAccessView, TrustLevel};
 
@@ -32,8 +32,12 @@ impl WorkspaceFeature {
                         add_project(ui, &mut self.forms, requests, &mut close);
                     }
                     Dialog::Settings(project) => {
-                        let access = self.model.access.get(project);
-                        settings(ui, project, access, &mut self.forms, requests, &mut close);
+                        let id = project.as_str();
+                        let access = self.model.access.get(id);
+                        if settings(ui, id, access, &mut self.forms, requests, &mut close) {
+                            self.view.hidden_projects.insert(project.clone());
+                            close = true;
+                        }
                     }
                 }
                 if let Some(notice) = &self.notice {
@@ -78,6 +82,7 @@ fn add_project(ui: &mut Ui, forms: &mut ProjectForms, requests: &mut Requests, c
     });
 }
 
+/// Returns whether to hide the project from this window's list.
 fn settings(
     ui: &mut Ui,
     project: &str,
@@ -85,7 +90,7 @@ fn settings(
     forms: &mut ProjectForms,
     requests: &mut Requests,
     close: &mut bool,
-) {
+) -> bool {
     let approved = access.is_some_and(|access| access.trust == TrustLevel::Approved);
     ui.horizontal(|ui| {
         ui.label(h3("Project settings"));
@@ -116,8 +121,11 @@ fn settings(
             chip(ui, &icons::with_icon(icon, text), color);
         });
     });
+    if ui.button("Hide from project list").clicked() {
+        return true;
+    }
     let Some(access) = access else {
-        return;
+        return false;
     };
     ui.label(muted("Name"));
     ui.horizontal(|ui| {
@@ -193,6 +201,7 @@ fn settings(
             forms.directory.clear();
         }
     });
+    false
 }
 
 /// A small status pill: `text` in `color` on the raised surface.

@@ -548,6 +548,12 @@ impl CoreClientScreen {
         let Some(store) = self.store.as_ref().filter(|_| self.restore.is_none()) else {
             return;
         };
+        let (collapsed_projects, hidden_projects) = shared
+            .features
+            .workspace()
+            .map(|workspace| workspace.project_visibility())
+            .map(|(collapsed, hidden)| (collapsed.clone(), hidden.clone()))
+            .unwrap_or_default();
         let state = persistence::SavedState {
             layout: persistence::extract(&self.dock, &self.local.files, &self.window_rects),
             run_tabs: self.run_tabs.panes(),
@@ -568,6 +574,8 @@ impl CoreClientScreen {
                 .into_iter()
                 .filter_map(|thread| workbench_protocol::ids::ThreadId::new(thread).ok())
                 .collect(),
+            collapsed_projects,
+            hidden_projects,
         };
         let saved = if explicit {
             store.save(&state).map(|()| true)
@@ -691,6 +699,7 @@ impl CoreClientScreen {
                     .iter()
                     .map(|thread| thread.as_str().to_owned()),
             );
+            workspace.restore_project_visibility(state.collapsed_projects, state.hidden_projects);
         }
         self.dock = persistence::restore_dock(state.layout.as_ref(), &mut self.local.files);
         self.window_rects = persistence::WindowRects::default();
