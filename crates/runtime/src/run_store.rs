@@ -256,6 +256,47 @@ impl RunStore {
         Ok(db.learning_window(primary, related)?)
     }
 
+    fn learning_database(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, storage::Database>, LearningWindowError> {
+        self.database.lock().map_err(|poisoned| {
+            drop(poisoned.into_inner());
+            LearningWindowError::Lock(PoisonError::new(()))
+        })
+    }
+
+    /// The window of the listed roots with what admitting it records as seen.
+    pub(crate) fn learning_window_with_progress(
+        &self,
+        primary: &str,
+        related: &[String],
+    ) -> Result<
+        (
+            storage::LearningWindow,
+            Vec<storage::learning_progress::ProgressWrite>,
+        ),
+        LearningWindowError,
+    > {
+        Ok(self
+            .learning_database()?
+            .learning_window_with_progress(primary, related)?)
+    }
+
+    /// What was added to `root` since learning last took from it.
+    pub(crate) fn boundary_plan(
+        &self,
+        root: &str,
+        inherit: bool,
+    ) -> Result<storage::learning_progress::BoundaryPlan, LearningWindowError> {
+        Ok(self
+            .learning_database()?
+            .learning_boundary_plan(root, inherit)?)
+    }
+
+    pub(crate) fn has_learning_progress(&self, root: &str) -> Result<bool, LearningWindowError> {
+        Ok(self.learning_database()?.learning_progress_exists(root)?)
+    }
+
     pub(crate) fn user_question(
         &self,
         id: &str,

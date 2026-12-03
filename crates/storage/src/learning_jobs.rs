@@ -93,17 +93,24 @@ pub struct NewLearningJob {
     pub task_id: String,
     pub roots: Vec<String>,
     pub goal: bool,
+    /// A close or idle pass: it spends the daily quota but claims no root, so it never
+    /// blocks a Goal or a Done. Progress keeps it from repeating itself.
+    pub boundary: bool,
     pub daily_limit: u32,
     pub origin: LearningOrigin,
     pub project: String,
     pub source_run_id: String,
     pub prompt: String,
     pub evidence_json: String,
+    /// What this admission records as seen, stored in the same transaction.
+    pub progress: Vec<crate::learning_progress::ProgressWrite>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LearningAdmission {
     Admitted,
+    /// A compare-and-swap progress write found newer progress; nothing was stored.
+    ProgressConflict,
     /// The task or one of its roots was already admitted.
     Duplicate,
     QuotaExhausted,
@@ -142,6 +149,8 @@ pub struct LearningJobEvidence {
 pub(crate) enum Write {
     Admit(Box<NewLearningJob>, i64),
     Attempt(Box<LearningAttemptWrite>, i64),
+    /// Records the listed roots as seen without a job, a claim or quota.
+    Baseline(Vec<crate::learning_progress::ProgressWrite>),
     Adopt {
         task_id: String,
         from_instance: String,
@@ -167,6 +176,14 @@ pub(crate) fn write(conn: &Connection, write: Write) -> Result<Written, StorageE
 fn write_full(conn: &Connection, write: Write) -> Result<Written, StorageError> {
     match write {
         Write::Admit(job, at_ns) => admit(conn, &job, at_ns).map(Written::Admission),
+        Write::Baseline(writes) => in_transaction(conn, |tx| {
+            if !crate::learning_progress::matches_stored(tx, &writes)? {
+                return Ok(false);
+            }
+            crate::learning_progress::apply(tx, &writes)?;
+            Ok(true)
+        })
+        .map(Written::Applied),
         Write::Attempt(command, at_ns) => {
             attempts::write(conn, *command, at_ns).map(Written::Applied)
         }
@@ -224,8 +241,11 @@ fn admit(
     // UTC days, shared across reopen and concurrent runtime instances.
     let day = at_ns.div_euclid(86_400_000_000_000);
     in_transaction(conn, |tx| {
-        if !crate::learning::claim_in(tx, &job.task_id, &job.roots, job.goal, job.daily_limit, day)?
-        {
+        if !crate::learning_progress::matches_stored(tx, &job.progress)? {
+            return Ok(LearningAdmission::ProgressConflict);
+        }
+        let kind = crate::learning::ClaimKind::of(job.goal, job.boundary);
+        if !crate::learning::claim_in(tx, &job.task_id, &job.roots, kind, job.daily_limit, day)? {
             return refusal(tx, job, day);
         }
         let origin = &job.origin;
@@ -264,6 +284,7 @@ fn admit(
                 digest(&job.prompt, &job.evidence_json)
             ],
         )?;
+        crate::learning_progress::apply(tx, &job.progress)?;
         Ok(LearningAdmission::Admitted)
     })
 }
@@ -288,7 +309,7 @@ fn refusal(
         tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM learning_claim_roots r JOIN learning_claims c USING(task_id)
              WHERE r.run_id=?1 AND (?2=0 OR c.is_goal=0))",
-            params![root, job.goal],
+            params![root, job.goal || job.boundary],
             |row| row.get::<_, bool>(0),
         )
         .unwrap_or(true)
@@ -382,6 +403,73 @@ impl Database {
         states: &[LearningJobState],
     ) -> Result<Vec<LearningJob>, StorageError> {
         self.read_learning_jobs(states, false)
+    }
+
+    /// Jobs in any of `states`, oldest admission first, for a listing: a row that cannot be
+    /// decoded is left out and reported, so one bad record never hides the others.
+    pub fn learning_jobs_listed(
+        &self,
+        states: &[LearningJobState],
+    ) -> Result<Vec<LearningJob>, StorageError> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; states.len()].join(",");
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM learning_jobs WHERE state IN ({placeholders})
+             ORDER BY admitted_at_ns, task_id"
+        ))?;
+        let mut rows = statement.query(rusqlite::params_from_iter(
+            states.iter().map(|s| s.as_str()),
+        ))?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            match job_row(row).map_err(StorageError::from).and_then(|job| job) {
+                Ok(job) => jobs.push(job),
+                Err(e) if e.is_data_decode_error() => {
+                    tracing::warn!(
+                        task_id = ?row.get::<_, String>(0).ok(),
+                        "corrupt learning job left out of a listing"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// The `limit` newest jobs whose source is one of `sources`, newest first. A row that
+    /// cannot be decoded is left out and reported through the diagnostic log, so one bad
+    /// record never hides the others.
+    pub fn learning_jobs_of_sources(
+        &self,
+        sources: &[String],
+        limit: usize,
+    ) -> Result<Vec<LearningJob>, StorageError> {
+        if sources.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; sources.len()].join(",");
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM learning_jobs WHERE source_run_id IN ({placeholders})
+             ORDER BY admitted_at_ns DESC, task_id DESC"
+        ))?;
+        let mut rows = statement.query(rusqlite::params_from_iter(sources.iter()))?;
+        let mut jobs = Vec::new();
+        while jobs.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            match job_row(row).map_err(StorageError::from).and_then(|job| job) {
+                Ok(job) => jobs.push(job),
+                Err(e) if e.is_data_decode_error() => {
+                    tracing::warn!(
+                        task_id = ?row.get::<_, String>(0).ok(),
+                        "corrupt learning job left out of a listing"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(jobs)
     }
 
     /// Component-isolated scan for cold cleanup. Bad rows retain their original

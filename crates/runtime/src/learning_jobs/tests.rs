@@ -75,11 +75,13 @@ fn admit_request(task: &str, root: &str) -> AdmitRequest {
         task_id: task.into(),
         roots: vec![root.into()],
         goal: false,
+        boundary: false,
         daily_limit: 20,
         project: "p".into(),
         source_run_id: root.into(),
         prompt: "prompt".into(),
         evidence_json: "{\"records\":[]}".into(),
+        progress: Vec::new(),
     }
 }
 

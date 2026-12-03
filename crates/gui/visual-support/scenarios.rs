@@ -920,6 +920,7 @@ impl Built {
                             root_run: Some(RunId::new("run-1").expect("a fixture id")),
                             goal: None,
                             ledger: None,
+                            learning: Vec::new(),
                         },
                     ))),
                     (

@@ -66,6 +66,12 @@ struct ReviewStaging {
     submissions: BTreeMap<String, LessonReview>,
 }
 
+/// Evidence frozen for an admission and the progress that admission records.
+pub(crate) struct FrozenLearning {
+    pub(crate) snapshot: Arc<SourceSnapshot>,
+    pub(crate) progress: Vec<storage::learning_progress::ProgressWrite>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SourceSnapshot {
     runs: BTreeMap<String, SourceRun>,
@@ -188,20 +194,66 @@ impl AgentRuntime {
         Ok(Arc::new(SourceSnapshot::from_window(window)?))
     }
 
-    /// Capture evidence before the completed conversation can accept another turn.
-    pub(crate) fn freeze_goal_learning(
+    /// The evidence of a completed root for a Done admission, with what it records as seen.
+    /// A root that learning already took from at a boundary offers only what was added since.
+    pub(crate) fn freeze_done_learning(
         &self,
-        goal: &event_bus::ThreadGoalSnapshot,
-    ) -> Result<Arc<SourceSnapshot>, String> {
+        source: RunId,
+    ) -> Result<Option<FrozenLearning>, String> {
         let store = self
             .shared
             .run_store
             .get()
             .ok_or("persisted run context is required for learning")?;
-        let window = store
-            .learning_window(&goal.root_run_id, &goal.related_root_run_ids)
+        let root = source.to_string();
+        let (window, progress) = if store
+            .has_learning_progress(&root)
+            .map_err(|error| error.to_string())?
+        {
+            match store
+                .boundary_plan(&root, false)
+                .map_err(|error| error.to_string())?
+            {
+                storage::learning_progress::BoundaryPlan::Diff(diff) => {
+                    let mut progress = diff.progress;
+                    // A Done admission merges: it never lowers what another pass recorded.
+                    progress.expected_revision = None;
+                    (diff.window, vec![progress])
+                }
+                _ => return Ok(None),
+            }
+        } else {
+            store
+                .learning_window_with_progress(&root, &[])
+                .map_err(|error| error.to_string())?
+        };
+        if window.primary_phase != "Done" {
+            return Err("learning source must be a successfully completed root run".into());
+        }
+        Ok(Some(FrozenLearning {
+            snapshot: Arc::new(SourceSnapshot::from_window(window)?),
+            progress,
+        }))
+    }
+
+    /// Captured before the completed conversation can accept another turn: the goal's
+    /// evidence with what admitting it records as seen.
+    pub(crate) fn freeze_goal_learning_with_progress(
+        &self,
+        goal: &event_bus::ThreadGoalSnapshot,
+    ) -> Result<FrozenLearning, String> {
+        let store = self
+            .shared
+            .run_store
+            .get()
+            .ok_or("persisted run context is required for learning")?;
+        let (window, progress) = store
+            .learning_window_with_progress(&goal.root_run_id, &goal.related_root_run_ids)
             .map_err(|error| error.to_string())?;
-        Ok(Arc::new(SourceSnapshot::from_window(window)?))
+        Ok(FrozenLearning {
+            snapshot: Arc::new(SourceSnapshot::from_window(window)?),
+            progress,
+        })
     }
 
     pub(crate) fn seed_learning_snapshot(
@@ -506,7 +558,7 @@ impl SourceSnapshot {
         self.runs.values().any(|run| !run.records.is_empty())
     }
 
-    fn from_window(window: storage::LearningWindow) -> Result<Self, String> {
+    pub(crate) fn from_window(window: storage::LearningWindow) -> Result<Self, String> {
         let mut runs = BTreeMap::new();
         for run in window.runs {
             let selected_count = run.messages.len();

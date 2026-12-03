@@ -2,6 +2,30 @@
 use crate::StorageError;
 use rusqlite::{Connection, params};
 
+/// How an admission treats the roots it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimKind {
+    /// Once per root; blocks every later claim of it.
+    Done,
+    /// Once per task; blocked only by a Done claim of the root.
+    Goal,
+    /// Claims no root: the task name and the daily quota, and refused for a root a Done
+    /// claim took.
+    Boundary,
+}
+
+impl ClaimKind {
+    pub(crate) fn of(goal: bool, boundary: bool) -> Self {
+        if boundary {
+            Self::Boundary
+        } else if goal {
+            Self::Goal
+        } else {
+            Self::Done
+        }
+    }
+}
+
 pub(crate) fn claim(
     conn: &Connection,
     task: &str,
@@ -24,7 +48,14 @@ fn claim_on_day(
     day: i64,
 ) -> Result<bool, StorageError> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let admitted = claim_in(&tx, task, roots, goal, daily_limit, day)?;
+    let admitted = claim_in(
+        &tx,
+        task,
+        roots,
+        ClaimKind::of(goal, false),
+        daily_limit,
+        day,
+    )?;
     tx.commit()?;
     Ok(admitted)
 }
@@ -35,7 +66,7 @@ pub(crate) fn claim_in(
     tx: &rusqlite::Transaction<'_>,
     task: &str,
     roots: &[String],
-    goal: bool,
+    kind: ClaimKind,
     daily_limit: u32,
     day: i64,
 ) -> Result<bool, StorageError> {
@@ -47,10 +78,12 @@ pub(crate) fn claim_in(
     if exists {
         return Ok(false);
     }
+    // A boundary claim names no root of its own, but a root that a Done claim took is
+    // finished: it is not offered again.
     for root in roots {
         let duplicate: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM learning_claim_roots r JOIN learning_claims c USING(task_id) WHERE r.run_id=?1 AND (?2=0 OR c.is_goal=0))",
-            params![root, goal], |row| row.get(0))?;
+            params![root, kind != ClaimKind::Done], |row| row.get(0))?;
         if duplicate {
             return Ok(false);
         }
@@ -64,10 +97,15 @@ pub(crate) fn claim_in(
         return Ok(false);
     }
     tx.execute(
-        "INSERT INTO learning_claims(task_id,is_goal,utc_day) VALUES(?1,?2,?3)",
-        params![task, goal, day],
+        "INSERT INTO learning_claims(task_id,is_goal,utc_day,is_boundary) VALUES(?1,?2,?3,?4)",
+        params![
+            task,
+            kind == ClaimKind::Goal,
+            day,
+            kind == ClaimKind::Boundary
+        ],
     )?;
-    for root in roots {
+    for root in roots.iter().filter(|_| kind != ClaimKind::Boundary) {
         tx.execute(
             "INSERT OR IGNORE INTO learning_claim_roots(task_id,run_id) VALUES(?1,?2)",
             params![task, root],

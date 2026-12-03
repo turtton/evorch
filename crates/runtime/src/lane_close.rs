@@ -198,6 +198,21 @@ impl AgentRuntime {
                 event_bus::event::diagnostic_codes::LANE_CLOSED,
                 &result.close_id,
             );
+            // The lane's own conversation is learned from, not the closing lead's. The
+            // request runs on its own task: no lock is held across a read or a provider.
+            if let Some(root) = lane
+                .root_run_id
+                .as_deref()
+                .and_then(|root| root.parse::<RunId>().ok())
+            {
+                let _ = self.request_boundary_learning(crate::learning_boundary::BoundaryRequest {
+                    root,
+                    thread_id: lane.thread_id.clone(),
+                    trigger: crate::learning_boundary::BoundaryTrigger::Close {
+                        close_id: result.close_id.clone(),
+                    },
+                });
+            }
         }
     }
 }

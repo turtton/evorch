@@ -20,6 +20,8 @@ enum Step {
     Check(bool),
     Review(bool),
     Hold(Arc<Notify>, Arc<Notify>),
+    /// Asks the user a blocking question.
+    Ask,
 }
 type ObservedRequest = (String, Vec<Message>, Vec<ToolSpec>);
 struct Model {
@@ -31,6 +33,8 @@ struct Model {
     runtime: OnceLock<Weak<crate::runtime::Shared>>,
     requests: Mutex<Vec<ObservedRequest>>,
     inspect_lessons: std::sync::atomic::AtomicBool,
+    /// Holds the next learning extraction: (started, release).
+    lesson_hold: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 #[async_trait::async_trait]
 impl AgentModel for Model {
@@ -49,6 +53,11 @@ impl AgentModel for Model {
             .unwrap()
             .push((ctx.run_id.clone(), messages.to_vec(), specs.to_vec()));
         if ctx.category.as_deref() == Some("lesson") {
+            let hold = self.lesson_hold.lock().unwrap().take();
+            if let Some((started, release)) = hold {
+                started.notify_one();
+                release.notified().await;
+            }
             let content = if !self
                 .inspect_lessons
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -143,6 +152,10 @@ impl AgentModel for Model {
                 release.notified().await;
                 None
             }
+            Step::Ask => Some((
+                "ask_user",
+                json!({"questions":[{"title":"Which option?","blocking":true}]}),
+            )),
             Step::Stop => None,
         };
         let (content, finish_reason) = match tool {
@@ -204,6 +217,7 @@ fn harness_with_store(
         runtime: OnceLock::new(),
         requests: Mutex::new(vec![]),
         inspect_lessons: std::sync::atomic::AtomicBool::new(true),
+        lesson_hold: Mutex::new(None),
     });
     let bus = Arc::new(event_bus::EventBus::new(4096));
     let events = bus.subscribe();
@@ -1387,4 +1401,5 @@ async fn completing_a_procedure_does_not_complete_a_goal_with_paused_checks() {
     assert_eq!(runtime.wait(root).await.unwrap(), AgentRunPhase::Stopped);
 }
 
+mod boundary_learning;
 mod learning;

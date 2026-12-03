@@ -53,6 +53,23 @@ fn cold_scan_filters_states_before_decoding_and_isolates_each_bad_row() {
             ["z-good", "a-good"],
             "{corruption}"
         );
+        // A listing leaves the bad row out and still returns every other job.
+        assert_eq!(
+            db.learning_jobs_listed(&[LearningJobState::Pending])
+                .unwrap(),
+            jobs,
+            "{corruption}"
+        );
+        let sources: Vec<String> = ["z-good", "bad", "a-good"].map(String::from).into();
+        assert_eq!(
+            db.learning_jobs_of_sources(&sources, 8)
+                .unwrap()
+                .iter()
+                .map(|j| j.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a-good", "z-good"],
+            "{corruption}"
+        );
         assert_eq!(jobs[0].origin.pid, u32::MAX);
         assert_eq!(jobs[0].origin.start_ticks, Some(i64::MAX as u64));
         assert!(db.learning_jobs(&[]).unwrap().is_empty());

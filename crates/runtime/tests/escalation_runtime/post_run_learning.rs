@@ -28,6 +28,8 @@ enum ReviewMode {
     MixedReviewBatch,
     /// An approving review whose rationale the SecretGuard refuses at publication.
     SecretRationale,
+    /// Approves the first extraction, whose reference a later extraction then reuses.
+    StaleReference,
 }
 
 const FAVORITE_PREFIX: &str = "Keep the bounded completion check";
@@ -44,6 +46,10 @@ struct Model {
     first_extractions: Mutex<Vec<ExtractionRequest>>,
     reviewer_started: Notify,
     reviewer_calls: AtomicUsize,
+    /// The extraction that first stacked a candidate and the reference it cited.
+    first_reference: Mutex<Option<(RunId, String)>>,
+    /// Whether each stack request of a later extraction was refused.
+    stale_refusals: Mutex<Vec<bool>>,
 }
 
 fn text_response(text: &str) -> ChatResponse {
@@ -90,6 +96,21 @@ fn tool_result(messages: &[Message], id: &str) -> Option<Value> {
                 };
                 Some(serde_json::from_str(text).expect("learning tool JSON"))
             }
+            _ => None,
+        })
+}
+
+/// Whether the tool call `id` came back, and if so whether it was refused.
+fn tool_error(messages: &[Message], id: &str) -> Option<bool> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error,
+                ..
+            } if tool_call_id == id => Some(*is_error),
             _ => None,
         })
 }
@@ -174,6 +195,22 @@ impl AgentModel for Model {
                 if matches!(self.mode, ReviewMode::EmptyExtraction) {
                     return Ok(text_response("No reusable lesson"));
                 }
+                if matches!(self.mode, ReviewMode::StaleReference) {
+                    let first = self.first_reference.lock().unwrap().clone();
+                    if let Some((_, reference)) =
+                        first.filter(|(run, _)| *run != invocation.run_id.parse().unwrap())
+                    {
+                        if let Some(refused) = tool_error(messages, "stack-stale") {
+                            self.stale_refusals.lock().unwrap().push(refused);
+                            return Ok(text_response("Extraction complete."));
+                        }
+                        return Ok(tool_response(
+                            "stack-stale",
+                            "stack_lesson_candidate",
+                            json!({"content":"Reuse the earlier evidence for a new claim","evidence_refs":[reference],"scope":"project"}),
+                        ));
+                    }
+                }
                 if tool_result(messages, "stack-lesson").is_none() {
                     let source = tool_result(messages, "extract-source").unwrap();
                     let reference = source["records"]
@@ -181,6 +218,10 @@ impl AgentModel for Model {
                         .and_then(|records| records.last())
                         .and_then(|record| record["reference"].as_str())
                         .expect("source evidence reference");
+                    if matches!(self.mode, ReviewMode::StaleReference) {
+                        *self.first_reference.lock().unwrap() =
+                            Some((invocation.run_id.parse().unwrap(), reference.to_owned()));
+                    }
                     return Ok(tool_response(
                         "stack-lesson",
                         "stack_lesson_candidate",
@@ -289,6 +330,7 @@ impl AgentModel for Model {
                         ReviewMode::Approve
                         | ReviewMode::PartialReview
                         | ReviewMode::WaitForExtraction
+                        | ReviewMode::StaleReference
                         | ReviewMode::SecretRationale => "approve",
                         ReviewMode::RequestUpdate => "request_update",
                         _ => "reject",
@@ -365,6 +407,8 @@ impl Fixture {
             first_extractions: Mutex::default(),
             reviewer_started: Notify::new(),
             reviewer_calls: AtomicUsize::new(0),
+            first_reference: Mutex::default(),
+            stale_refusals: Mutex::default(),
         });
         let bus = Arc::new(event_bus::EventBus::new(512));
         let executor = Arc::new(tools::ToolExecutor::with_standard_tools(
@@ -1069,4 +1113,164 @@ async fn secret_guard_rejected_publication_ends_failed_and_releases_cleanup() {
     let pause = fixture.runtime.pause_learning();
     let suspension = fixture.runtime.suspend_learning(&pause).unwrap();
     suspension.wait().await.unwrap();
+}
+
+/// A pass at a conversation boundary reuses the learning pipeline: the review that approves
+/// a lesson promotes it, a harness lesson becomes a candidate of the conversation's own
+/// project, and a later pass holds only what is new, so evidence cited from the earlier
+/// pass is refused and nothing of it is promoted again. No issue is prepared on the way.
+#[tokio::test]
+async fn boundary_passes_promote_on_approval_and_cannot_cite_an_earlier_passs_evidence() {
+    use runtime::learning_boundary::{BoundaryOutcome, BoundaryRequest, BoundaryTrigger};
+    use runtime::self_improvement::{ImprovementPolicy, ImprovementSettings};
+    let mut fixture = Fixture::with_runtime(ReviewMode::StaleReference, |runtime| {
+        runtime.with_project_slugs(Arc::new(|_| "conversation-project".into()))
+    });
+    let drafts = fixture._dir.path().join("drafts");
+    fixture.runtime = fixture.runtime.with_self_improvement(ImprovementSettings {
+        writer: fixture._store.handle(),
+        project: "p".into(),
+        policy: ImprovementPolicy {
+            draft_dir: Some(drafts.clone()),
+            auto_on_boundaries: true,
+            ..Default::default()
+        },
+    });
+    let mut events = fixture.bus.subscribe();
+    let root = fixture.runtime.reserve_run_id();
+    fixture
+        .runtime
+        .bind_thread_root("boundary-thread", root)
+        .unwrap();
+    fixture
+        .runtime
+        .spawn_reserved(
+            root,
+            None,
+            Role::Worker,
+            "Complete bounded work",
+            RunConfig {
+                conversation: true,
+                interactive: true,
+                keep_alive: true,
+                project_root: Some(fixture._dir.path().to_path_buf()),
+                ..RunConfig::default()
+            },
+        )
+        .unwrap();
+    async fn waiting(events: &mut event_bus::EventReceiver, root: RunId) {
+        let root = root.to_string();
+        loop {
+            if let event_bus::EventKind::Lifecycle(
+                event_bus::LifecycleEvent::AgentRunStateChanged { run_id, to, .. },
+            ) = events.recv().await.unwrap().kind
+                && run_id == root
+                && to == AgentRunPhase::Waiting
+            {
+                return;
+            }
+        }
+    }
+    waiting(&mut events, root).await;
+
+    let pass = |id: &'static str| {
+        let handle = fixture
+            .runtime
+            .request_boundary_learning(BoundaryRequest {
+                root,
+                thread_id: "boundary-thread".into(),
+                trigger: BoundaryTrigger::Close {
+                    close_id: id.into(),
+                },
+            })
+            .unwrap();
+        async move {
+            let mut outcome = handle.outcome;
+            let outcome = outcome
+                .wait_for(|outcome| !matches!(outcome, BoundaryOutcome::Pending))
+                .await
+                .unwrap()
+                .clone();
+            let BoundaryOutcome::Admitted { task_id } = outcome else {
+                panic!("the pass must be admitted, got {outcome:?}");
+            };
+            task_id
+        }
+    };
+    // The pass and the intake of what it promoted are over when its tasks have joined.
+    let ended = |_task: String| {
+        let runtime = fixture.runtime.clone();
+        async move { runtime.join_learning_tasks().await.unwrap() }
+    };
+
+    ended(pass("first").await).await;
+    let promoted: Vec<_> = fixture
+        .entries_in("conversation-project")
+        .into_iter()
+        .filter(|entry| entry.status == MemoryStatus::Promoted)
+        .collect();
+    assert_eq!(promoted.len(), 1, "the approved lesson is promoted");
+    assert!(
+        fixture.entries().is_empty(),
+        "nothing under the startup project"
+    );
+    let db = fixture.config_database();
+    let candidates = db
+        .improvement_candidates("conversation-project", None, 10)
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].code, "LessonPromoted");
+    assert!(
+        drafts
+            .join(candidates[0].draft_path.as_ref().unwrap())
+            .exists()
+    );
+    assert!(db.improvement_candidates("p", None, 10).unwrap().is_empty());
+
+    // New input, a second pass: the model cites the first pass's reference, which is not
+    // in this pass's window.
+    fixture
+        .runtime
+        .send_message(root, "One more thing".into())
+        .unwrap();
+    waiting(&mut events, root).await;
+    ended(pass("second").await).await;
+    assert_eq!(
+        *fixture.model.stale_refusals.lock().unwrap(),
+        [true],
+        "the earlier evidence is refused"
+    );
+    assert!(fixture.model.reviewer_calls.load(Ordering::SeqCst) > 0);
+    let after: Vec<_> = fixture
+        .entries_in("conversation-project")
+        .into_iter()
+        .filter(|entry| entry.status == MemoryStatus::Promoted)
+        .collect();
+    assert_eq!(
+        after.len(),
+        1,
+        "nothing was promoted from the earlier evidence"
+    );
+    assert_eq!(
+        fixture
+            .config_database()
+            .improvement_candidates("conversation-project", None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let sql = rusqlite::Connection::open(&fixture.config.db_path).unwrap();
+    for table in ["issue_submission_drafts", "issue_submissions"] {
+        let rows: usize = sql
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+    fixture
+        .runtime
+        .stop(root, runtime::StopScope::SelfOnly)
+        .unwrap();
+    fixture.runtime.wait(root).await.unwrap();
 }

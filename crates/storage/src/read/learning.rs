@@ -3,9 +3,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::repo::run_messages::{self, corrupt};
 use crate::{Database, StorageError};
 
-const MAX_RUNS: usize = 128;
-const MAX_BYTES: i64 = 16 * 1024 * 1024;
-const INITIAL_MESSAGES_PER_RUN: usize = 64;
+pub(crate) const MAX_RUNS: usize = 128;
+pub(crate) const MAX_BYTES: i64 = 16 * 1024 * 1024;
+pub(crate) const INITIAL_MESSAGES_PER_RUN: usize = 64;
 
 /// A learning-specific read; unlike `learning_lineage_contexts`, this can omit
 /// whole messages and runs. It does not include restored configuration or checkpoints.
@@ -25,17 +25,20 @@ pub struct LearningWindowRun {
     pub messages: Vec<(usize, serde_json::Value)>,
 }
 
-struct RunMeta {
-    id: String,
-    parent: Option<String>,
-    phase: String,
-    revision: u64,
-    count: usize,
-    excluded: bool,
+pub(crate) struct RunMeta {
+    pub(crate) id: String,
+    pub(crate) parent: Option<String>,
+    pub(crate) phase: String,
+    pub(crate) revision: u64,
+    pub(crate) count: usize,
+    pub(crate) excluded: bool,
 }
 
 impl RunMeta {
-    fn with_messages(self, messages: Vec<(usize, serde_json::Value)>) -> LearningWindowRun {
+    pub(crate) fn with_messages(
+        self,
+        messages: Vec<(usize, serde_json::Value)>,
+    ) -> LearningWindowRun {
         LearningWindowRun {
             run_id: self.id,
             parent_run_id: self.parent,
@@ -59,7 +62,7 @@ impl Database {
     }
 }
 
-fn read_window(
+pub(crate) fn read_window(
     conn: &Connection,
     primary: &str,
     related: &[String],
@@ -197,7 +200,7 @@ fn read_window(
     })
 }
 
-fn internal(reason: Option<&str>) -> bool {
+pub(crate) fn internal(reason: Option<&str>) -> bool {
     reason.is_some_and(|reason| reason.contains("learning_purpose"))
 }
 

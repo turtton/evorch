@@ -23,6 +23,7 @@ fn defaults_are_disabled_with_documented_limits_and_collectors() {
         duplicate_cooldown_secs: 86_400,
         collect_diagnostics: true,
         collect_lessons: true,
+        auto_on_boundaries: false,
     };
     assert_eq!(Config::default().self_improvement, expected);
     expected.validate().expect("valid defaults");
@@ -56,6 +57,7 @@ daily_limit = 30
 duplicate_cooldown_secs = 172800
 collect_diagnostics = false
 collect_lessons = false
+auto_on_boundaries = true
 "#;
     let expected = SelfImprovementConfig {
         enabled: true,
@@ -66,6 +68,7 @@ collect_lessons = false
         duplicate_cooldown_secs: 172_800,
         collect_diagnostics: false,
         collect_lessons: false,
+        auto_on_boundaries: true,
     };
 
     // When: parsing directly, serializing and loading via either public load API.

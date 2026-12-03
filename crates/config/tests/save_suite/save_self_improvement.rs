@@ -38,6 +38,7 @@ fn save_replaces_only_self_improvement_and_preserves_unrelated_bytes() {
         duplicate_cooldown_secs: 172_800,
         collect_diagnostics: false,
         collect_lessons: false,
+        auto_on_boundaries: true,
     };
 
     save_self_improvement(&path, &expected.self_improvement).expect("save");
