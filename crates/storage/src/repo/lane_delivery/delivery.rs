@@ -181,10 +181,12 @@ pub(crate) fn claim<N: OutboxNotice>(
            AND json_extract(r.provenance_json,'$.destination_thread_id')=n.destination_thread_id
            AND r.run_id NOT IN (SELECT run_id FROM run_tombstones)
            AND r.root_run_id NOT IN (SELECT run_id FROM run_tombstones)
+           AND {repair_receipt_fence}
          ORDER BY n.notification_id LIMIT 20)",
             live_notice = N::LIVE_NOTICE,
             receipt_prefix = N::RECEIPT_PREFIX,
-            provenance_kind = N::PROVENANCE_KIND
+            provenance_kind = N::PROVENANCE_KIND,
+            repair_receipt_fence = N::REPAIR_RECEIPT_FENCE,
         ),
         [&request.destination_thread_id],
     )?;
@@ -282,9 +284,9 @@ pub(crate) fn claim<N: OutboxNotice>(
 }
 /// Read one consistent snapshot; unlike accept/ACK, this creates no receipt or
 /// delivery progress. The runtime holds its restore gate across wake admission.
-pub(crate) fn validate_claim(
+pub(crate) fn validate_claim<N: OutboxNotice>(
     conn: &Connection,
-    claim: &LaneDeliveryClaim,
+    claim: &LaneDeliveryClaim<N>,
     now_ns: i64,
 ) -> Result<(), StorageError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
@@ -292,7 +294,7 @@ pub(crate) fn validate_claim(
     tx.commit()?;
     Ok(())
 }
-pub(super) fn check_claim<N: OutboxNotice>(
+pub(crate) fn check_claim<N: OutboxNotice>(
     conn: &Connection,
     claim: &LaneDeliveryClaim<N>,
     now_ns: i64,
@@ -302,7 +304,7 @@ pub(super) fn check_claim<N: OutboxNotice>(
     if !valid {
         return Err(conflict("stale_claim"));
     }
-    if claim.notifications.is_empty() || claim.notifications.len() > LANE_DELIVERY_PAGE_MAX {
+    if claim.notifications.is_empty() || claim.notifications.len() > N::CLAIM_MAX {
         return Err(conflict("invalid_claim_members"));
     }
     for notice in &claim.notifications {
@@ -424,7 +426,8 @@ pub(crate) fn pending_destinations(
     let mut statement = conn.prepare(&format!(
         "SELECT thread_id FROM (
            SELECT n.destination_thread_id AS thread_id FROM lane_notifications n
-           WHERE n.state='pending' AND {LIVE_NOTICE}
+           WHERE n.state='pending' AND ({LIVE_NOTICE} OR (n.source_kind='reminder'
+             AND n.destination_thread_id NOT IN (SELECT thread_id FROM thread_tombstones)))
            UNION
            SELECT d.thread_id FROM lane_delivery_destinations d
            JOIN run_contexts c ON c.run_id=json_extract(d.owner_json,'$.root_run_id')
@@ -457,6 +460,8 @@ pub(crate) fn receipt_ids<N: OutboxNotice>(
 /// receipt identity. Destination lease, fencing, snapshot adoption and ACK are shared.
 pub(crate) trait OutboxNotice: Serialize + DeserializeOwned + Sized {
     const QUARANTINE_UNDECODABLE: bool = false;
+    const CLAIM_MAX: usize = LANE_DELIVERY_PAGE_MAX;
+    const REPAIR_RECEIPT_FENCE: &'static str = "1";
     const LIVE_NOTICE: &'static str;
     const ELIGIBLE_QUERY: &'static str;
     const RECEIPT_PREFIX: &'static str;

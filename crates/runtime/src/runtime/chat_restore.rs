@@ -392,10 +392,12 @@ impl AgentRuntime {
         // Ordinary automatic wakes share restore_gate with lane management so
         // detach cannot commit between checking a claim and scheduling its root.
         // Retained wakes neither accept nor act on a lane claim.
-        if !operator_resume && !archive_wake {
+        let _reminder_archive = if !operator_resume && !archive_wake {
             self.validate_pending_lane_wake(run_id)
-                .map_err(|reason| fail(RunRestoreFailure::LaneDeliveryFenced(reason)))?;
-        }
+                .map_err(|reason| fail(RunRestoreFailure::LaneDeliveryFenced(reason)))?
+        } else {
+            None
+        };
         if prompt.is_none()
             && let Some(store) = store
             && let Some(receipt) = store
@@ -1015,11 +1017,16 @@ impl AgentRuntime {
             provenance: HostProvenance::PersistedHostSubmission { run_id },
             context: review,
         });
-        // A continued conversation stays in the project it was started in.
-        let project_root = descriptor
-            .project_root
-            .take()
-            .or_else(|| authority.project_root.clone());
+        // A reminder wake is authorized by the current host project, not the
+        // execution recipe previously saved by this run.
+        let project_root = if _reminder_archive.is_some() {
+            authority.project_root.clone()
+        } else {
+            descriptor
+                .project_root
+                .take()
+                .or_else(|| authority.project_root.clone())
+        };
         let mut config = RunConfig {
             // Keep role and chat identity canonical together, including mixed
             // snapshots written by versions that only renamed the role.
@@ -1075,7 +1082,9 @@ impl AgentRuntime {
         } else {
             RunContinuation::Restored(restored)
         };
-        if let Some(thread) = &thread {
+        if let Some(thread) = &thread
+            && (_reminder_archive.is_none() || self.goal_thread(run_id).as_ref() != Some(thread))
+        {
             self.bind_thread_root(thread, run_id).map_err(|reason| {
                 fail(RunRestoreFailure::CorruptContext(
                     CorruptContextError::thread_binding(reason),

@@ -26,6 +26,26 @@ impl Fixture {
         f.link("lead");
         f
     }
+    fn migrate_previous_outbox(self) -> Self {
+        let Self {
+            _dir,
+            config,
+            storage,
+        } = self;
+        storage.close();
+        let conn = Connection::open(&config.db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch(include_str!("../undo/undo_v98.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 97).unwrap();
+        drop(conn);
+        let storage = Storage::open(config.clone()).unwrap();
+        Self {
+            _dir,
+            config,
+            storage,
+        }
+    }
     fn h(&self) -> StorageHandle {
         self.storage.handle()
     }
@@ -427,9 +447,10 @@ fn ready_and_snapshot_failures_roll_back_with_stable_id() {
 }
 #[test]
 fn lease_generation_stop_and_ack_recovery_are_shared() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.ready(1, PrNoticeMode::Manual, 1);
     let c = f.claim(10);
+    f = f.migrate_previous_outbox();
     let mut forged = c.clone();
     forged.owner.generation += 1;
     assert!(
@@ -444,6 +465,7 @@ fn lease_generation_stop_and_ack_recovery_are_shared() {
     assert!(f.h().accept_pr_delivery(c, snapshot(), 12, true).is_err());
     let c = f.claim(12);
     f.accept(&c, 13);
+    f = f.migrate_previous_outbox();
     // Expired lease is not usable, but the next claim repairs ACK from its receipt.
     assert!(f.h().ack_pr_delivery(c.clone(), 112).is_err());
     assert_eq!(
@@ -867,7 +889,8 @@ fn v50_outbox_upgrade_preserves_lane_wire_ids_and_title() {
     let undo = std::fs::read_to_string(root.join("undo/undo_v51.sql")).unwrap();
     let conn = Connection::open(&config.db_path).unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
-    let management_undo = std::fs::read_to_string(root.join("src/migrations/v5.sql")).unwrap()
+    let management_undo = std::fs::read_to_string(root.join("undo/undo_v98.sql")).unwrap()
+        + &std::fs::read_to_string(root.join("src/migrations/v5.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v96.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v95.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v94.sql")).unwrap()
@@ -1181,6 +1204,7 @@ fn v51_upgrade_preserves_a_ready_notice_and_its_outbox_with_an_initial_generatio
         .unwrap();
     f.sql()
         .execute_batch(concat!(
+            include_str!("../undo/undo_v98.sql"),
             include_str!("../src/migrations/v5.sql"),
             include_str!("../undo/undo_v96.sql"),
             include_str!("../undo/undo_v95.sql"),

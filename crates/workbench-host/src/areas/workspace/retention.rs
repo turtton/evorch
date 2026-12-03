@@ -137,6 +137,15 @@ impl Service {
             }
         };
         report.inspected_runs = runs.len();
+        for member in &family {
+            if db
+                .has_undelivered_reminder(&member.thread_id)
+                .map_err(|_| "reminder read failed")?
+            {
+                report.hold("UndeliveredReminder");
+                return Ok(());
+            }
+        }
         let before = stamps(runtime, &family, &runs);
         if before.iter().any(|(_, s)| s.failed != 0) {
             report.hold("EventPersistenceFailed");

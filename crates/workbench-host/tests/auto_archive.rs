@@ -965,3 +965,44 @@ fn retention_deleted_scratch_hint_is_not_sent_when_binding_mismatches() {
     assert_eq!((report.scratch_hints, report.attachment_calls), (0, 0));
     assert!(w.scratch_hints.lock().unwrap().is_empty());
 }
+
+#[test]
+fn scheduled_reminder_in_family_holds_archive_until_last_cancellation() {
+    use storage::reminders::*;
+    let w = World::new(1);
+    let lock = w.store.lock().unwrap();
+    let mut doc = w.store.read(&lock).unwrap();
+    let mut child = ThreadRecord::new(ThreadId::new("child"), ProjectId::new("project"), "child");
+    child.parent_thread_id = Some(ThreadId::new("thread"));
+    child.created_at = 0;
+    child.updated_at = 0;
+    doc.sidebar.threads.push(child);
+    w.store.write(&lock, &doc).unwrap();
+    drop(lock);
+    live!(w, leases, storage, host, a, c);
+    let h = storage.handle();
+    let r = h
+        .create_reminder(
+            NewReminder {
+                project_id: "project".into(),
+                thread_id: "child".into(),
+                creator: ReminderCreator::Human,
+                creation_key: "operation".into(),
+                time: ReminderTime::Absolute(REMINDER_MAX_DELAY_NS),
+                body: "later".into(),
+            },
+            0,
+            h.observe_reminder_archive().unwrap(),
+        )
+        .unwrap();
+    let result = w.drive(&mut c, &host, &a, 15 * DAY);
+    assert_eq!(
+        result.holds.get("UndeliveredReminder"),
+        Some(&1),
+        "{result:?}"
+    );
+    assert!(!w.archived());
+    h.cancel_reminder("project".into(), "child".into(), r.id, true)
+        .unwrap();
+    assert_eq!(w.drive(&mut c, &host, &a, 15 * DAY).published, 1);
+}

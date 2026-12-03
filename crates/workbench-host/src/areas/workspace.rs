@@ -1855,6 +1855,9 @@ fn retention_block(block: BlockReason) -> RetentionBlock {
     match block {
         BlockReason::Pinned => RetentionBlock::Pinned,
         BlockReason::EvalSample => RetentionBlock::EvalSample,
+        BlockReason::UndeliveredReminder => RetentionBlock::SafetyHold {
+            reason: "UndeliveredReminder".into(),
+        },
         BlockReason::FamilyMemberNotDue(thread) => RetentionBlock::FamilyMemberNotDue { thread },
         BlockReason::FamilyMemberBlocked(thread) => RetentionBlock::FamilyMemberBlocked { thread },
         BlockReason::FamilyUnresolved(thread) => RetentionBlock::FamilyUnresolved { thread },

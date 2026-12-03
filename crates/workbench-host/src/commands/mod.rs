@@ -94,6 +94,7 @@ pub struct CommandService {
     invocations: Arc<crate::invocations::InvocationRegistry>,
     event_bus: Option<Arc<EventBus>>,
     memory_config: Option<storage::StorageConfig>,
+    reminder_writer: Option<storage::StorageHandle>,
     sidebar_path: Option<PathBuf>,
     recovering_roots: recovery::PendingRoots,
     runtime: AgentRuntime,
@@ -128,6 +129,7 @@ impl CommandService {
             invocations,
             event_bus: None,
             memory_config: None,
+            reminder_writer: None,
             sidebar_path: None,
             runtime,
             recovering_roots: Default::default(),
@@ -146,14 +148,30 @@ impl CommandService {
     /// Bind delivery to this exact runtime and its authoritative host bindings.
     pub fn bind_lane_delivery(&self) {
         self.publish_lane_bindings();
-        let host = Arc::new(crate::lane_delivery::HostLaneDeliveryHost::new(
+        let host = Arc::new(self.lane_delivery_host());
+        let _guard = self.handle.enter();
+        drop(self.runtime.bind_lane_delivery_host(host));
+    }
+
+    pub(crate) fn lane_delivery_host(&self) -> crate::lane_delivery::HostLaneDeliveryHost {
+        crate::lane_delivery::HostLaneDeliveryHost::new(
             self.runtime.downgrade(),
             self.lane_bindings(),
             self.memory_config.clone(),
+            self.reminder_writer.clone(),
             self.sidebar_path.clone(),
-        ));
-        let _guard = self.handle.enter();
-        drop(self.runtime.bind_lane_delivery_host(host));
+        )
+    }
+
+    // Share the single storage writer; reminder registration and archive fences
+    // must use the same writer as runtime delivery.
+    pub(crate) fn with_reminder_writer(mut self, writer: storage::StorageHandle) -> Self {
+        self.reminder_writer = Some(writer);
+        self
+    }
+
+    pub(crate) fn reminder_writer(&self) -> Option<&storage::StorageHandle> {
+        self.reminder_writer.as_ref()
     }
 
     pub fn with_web_tools_enabled(mut self, enabled: bool) -> Self {

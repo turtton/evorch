@@ -14,7 +14,7 @@ use runtime::{
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicI64, AtomicUsize, Ordering},
 };
 use storage::{lane_delivery::LaneDeliveryNack, pull_request_auto_fix::*, pull_requests::*};
 use tokio::sync::{Notify, watch};
@@ -44,6 +44,8 @@ impl Tool for Gate {
     }
 }
 struct Host {
+    now: AtomicI64,
+    writer: storage::StorageHandle,
     target: LaneDeliveryTarget,
     resolves: watch::Sender<usize>,
     restores: AtomicUsize,
@@ -68,7 +70,26 @@ impl LaneDeliveryHost for Host {
             .map_err(|_| LaneDeliveryNack::RestoreFailed)
     }
     fn now_ns(&self) -> i64 {
-        100
+        self.now.load(Ordering::SeqCst)
+    }
+    fn reminder_thread(
+        &self,
+        thread: &str,
+        _: bool,
+    ) -> Result<runtime::lane_delivery::ReminderThread, LaneDeliveryNack> {
+        if thread != THREAD {
+            return Err(LaneDeliveryNack::UnknownThread);
+        }
+        Ok(runtime::lane_delivery::ReminderThread {
+            project_id: "project".into(),
+            archived: false,
+            owner: storage::lane_delivery::LaneDeliveryOwner {
+                root_run_id: self.target.root_run_id.to_string(),
+                generation: self.target.generation,
+            },
+            fence: self.writer.observe_reminder_archive().unwrap(),
+            lease: None,
+        })
     }
 }
 struct World {
@@ -79,6 +100,7 @@ struct World {
     store: storage::Storage,
     config: storage::StorageConfig,
     cached: Vec<u64>,
+    diagnoses: Vec<Option<event_bus::CacheInputDiagnosis>>,
     gate: Arc<Gate>,
     run: RunId,
     host: Arc<Host>,
@@ -88,12 +110,59 @@ fn text(s: &str) -> ScriptedResponse {
     ScriptedResponse::text_stream("response", MODEL, [s])
 }
 impl World {
+    fn compose(dir: &std::path::Path) -> (AgentRuntime, EventReceiver, Arc<Gate>) {
+        let config = config::Config::load(&config::LoadOptions {
+            project_dir: Some(dir.into()),
+            user_config_dir: Some(dir.join(config::PROJECT_CONFIG_DIR)),
+            read_env: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let bus = Arc::new(EventBus::new(4096));
+        let receiver = bus.subscribe();
+        let gate = Arc::new(Gate::default());
+        let mut executor = ToolExecutor::new(bus.clone());
+        executor.register(gate.clone()).unwrap();
+        let runtime = compose_runtime(RuntimeComposition {
+            config: &config,
+            bus,
+            executor: Arc::new(executor),
+            workspace: None,
+            credential_store: Arc::new(
+                sandbox::credential::FileCredentialStore::open(dir.join("credentials")).unwrap(),
+            ),
+            env: Arc::new(routing::MapEnv::from_iter([(
+                "PR_CACHE_TEST_KEY",
+                "offline-test",
+            )])),
+            model_source: ModelSource::Configured,
+            model_catalog_dir: Some(test_support::model_catalog_dir()),
+            user_config_dir: Some(dir.join("empty-user")),
+        })
+        .unwrap()
+        .runtime;
+        (runtime, receiver, gate)
+    }
     async fn new(done: bool) -> Self {
+        Self::with_seed_tool(done, false).await
+    }
+
+    async fn with_seed_tool(done: bool, seed_tool: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mock = StreamingMockOpenAi::spawn_with_prompt_cache_models(
-            vec![text("initial answer")],
-            vec![MODEL.into()],
-        );
+        let mut responses = Vec::new();
+        if seed_tool {
+            responses.push(ScriptedResponse::tool_call(
+                "seed-work",
+                MODEL,
+                0,
+                "before-reminder-registration",
+                "read",
+                ["{}"],
+            ));
+        }
+        responses.push(text("initial answer"));
+        let mock =
+            StreamingMockOpenAi::spawn_with_prompt_cache_models(responses, vec![MODEL.into()]);
         std::fs::create_dir_all(dir.path().join(config::PROJECT_CONFIG_DIR)).unwrap();
         std::fs::write(
             config::project_main_config_path(dir.path()),
@@ -115,37 +184,7 @@ threshold=0.95
             ),
         )
         .unwrap();
-        let config = config::Config::load(&config::LoadOptions {
-            project_dir: Some(dir.path().into()),
-            user_config_dir: Some(dir.path().join(config::PROJECT_CONFIG_DIR)),
-            read_env: false,
-            ..Default::default()
-        })
-        .unwrap();
-        let bus = Arc::new(EventBus::new(4096));
-        let receiver = bus.subscribe();
-        let gate = Arc::new(Gate::default());
-        let mut executor = ToolExecutor::new(bus.clone());
-        executor.register(gate.clone()).unwrap();
-        let runtime = compose_runtime(RuntimeComposition {
-            config: &config,
-            bus,
-            executor: Arc::new(executor),
-            workspace: None,
-            credential_store: Arc::new(
-                sandbox::credential::FileCredentialStore::open(dir.path().join("credentials"))
-                    .unwrap(),
-            ),
-            env: Arc::new(routing::MapEnv::from_iter([(
-                "PR_CACHE_TEST_KEY",
-                "offline-test",
-            )])),
-            model_source: ModelSource::Configured,
-            model_catalog_dir: Some(test_support::model_catalog_dir()),
-            user_config_dir: Some(dir.path().join("empty-user")),
-        })
-        .unwrap()
-        .runtime;
+        let (runtime, receiver, gate) = Self::compose(dir.path());
         let storage_config = storage::StorageConfig {
             db_path: dir.path().join("cache.db"),
             ..Default::default()
@@ -168,6 +207,8 @@ threshold=0.95
             )
             .unwrap();
         let host = Arc::new(Host {
+            now: AtomicI64::new(100),
+            writer: store.handle(),
             target: LaneDeliveryTarget {
                 root_run_id: run,
                 generation: 1,
@@ -184,11 +225,16 @@ threshold=0.95
             store,
             config: storage_config,
             cached: Vec::new(),
+            diagnoses: Vec::new(),
             gate,
             run,
             host,
             authority,
         };
+        if seed_tool {
+            w.gate.started.notified().await;
+            w.gate.release.notify_one();
+        }
         w.phase(if done {
             AgentRunPhase::Done
         } else {
@@ -202,6 +248,11 @@ threshold=0.95
         loop {
             let e = self.receiver.recv().await.unwrap();
             match e.kind {
+                EventKind::Provider(ProviderEvent::RequestStarted {
+                    run_id: Some(id),
+                    cache_input,
+                    ..
+                }) if id == self.run.to_string() => self.diagnoses.push(cache_input),
                 EventKind::Provider(ProviderEvent::RequestCompleted {
                     run_id: Some(id),
                     cache_read_tokens,
@@ -441,4 +492,269 @@ async fn live_waiting_done_and_ack_repair_append_once_and_reuse_the_next_prefix(
         w.runtime.wait(w.run).await.unwrap();
         assert!(w.dir.path().is_dir());
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReminderRoute {
+    Running,
+    Waiting,
+    Restart,
+}
+
+impl World {
+    fn arm_reminder(&self) -> storage::reminders::Reminder {
+        use storage::reminders::*;
+        let writer = self.store.handle();
+        writer
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: THREAD.into(),
+                ..Default::default()
+            }])
+            .unwrap();
+        writer
+            .create_reminder(
+                NewReminder {
+                    project_id: "project".into(),
+                    thread_id: THREAD.into(),
+                    creator: ReminderCreator::Human,
+                    creation_key: "human-operation".into(),
+                    time: ReminderTime::Absolute(100 + REMINDER_MIN_DELAY_NS),
+                    body: "Run the scheduled read-only inspection".into(),
+                },
+                100,
+                writer.observe_reminder_archive().unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn restart_for_reminder(self) -> Self {
+        let Self {
+            dir,
+            runtime,
+            mock,
+            store,
+            config,
+            cached,
+            diagnoses,
+            run,
+            host: _,
+            authority,
+            ..
+        } = self;
+        drop(runtime);
+        store.close();
+        let store = storage::Storage::open(config.clone()).unwrap();
+        let (runtime, receiver, gate) = Self::compose(dir.path());
+        let runtime =
+            runtime.with_run_store(runtime::RunStore::open(&config, store.handle()).unwrap());
+        let host = Arc::new(Host {
+            now: AtomicI64::new(100),
+            writer: store.handle(),
+            target: LaneDeliveryTarget {
+                root_run_id: run,
+                generation: 1,
+                authority: authority.clone(),
+            },
+            resolves: watch::channel(0).0,
+            restores: AtomicUsize::new(0),
+        });
+        Self {
+            dir,
+            runtime,
+            mock,
+            receiver,
+            store,
+            config,
+            cached,
+            diagnoses,
+            gate,
+            run,
+            host,
+            authority,
+        }
+    }
+}
+
+async fn exercise_scheduled_reminder_cache(route: ReminderRoute) {
+    use storage::reminders::*;
+    let done = route == ReminderRoute::Restart;
+    let mut w = World::with_seed_tool(done, true).await;
+    if done {
+        w.runtime.wait(w.run).await.unwrap();
+    }
+    let notice = w.arm_reminder();
+    let before = w.requests();
+    let saved = storage::Database::open(&w.config)
+        .unwrap()
+        .run_context(&w.run.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.len(), 2);
+    let sent_result = before[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(sent_result["role"], "tool");
+    assert_eq!(sent_result["tool_call_id"], "before-reminder-registration");
+    if done {
+        w = w.restart_for_reminder();
+    }
+    let work =
+        ScriptedResponse::tool_call("scheduled-work", MODEL, 0, "scheduled-read", "read", ["{}"]);
+    let after_work = text("scheduled work complete");
+    if route == ReminderRoute::Running {
+        w.mock.enqueue(vec![
+            ScriptedResponse::tool_call(
+                "blocked",
+                MODEL,
+                0,
+                "block-before-reminder",
+                "read",
+                ["{}"],
+            ),
+            work,
+            after_work,
+        ]);
+        w.runtime
+            .send_message(w.run, "finish the current inspection first".into())
+            .unwrap();
+        w.gate.started.notified().await;
+    } else {
+        w.mock.enqueue(vec![work, after_work]);
+    }
+    let now = notice.due_at_ns + 42;
+    w.host.now.store(now, Ordering::SeqCst);
+    let mut queued = w.host.resolves.subscribe();
+    let worker = w.runtime.bind_lane_delivery_host(w.host.clone()).unwrap();
+    let delivery = if done {
+        // The existing worker's first (immediate) startup tick promotes the
+        // overdue saved row. No synthetic human wake or provider warm-up.
+        None
+    } else {
+        worker.abort();
+        assert_eq!(
+            w.store
+                .handle()
+                .promote_due_reminders_page(now, false)
+                .unwrap(),
+            1
+        );
+        let runtime = w.runtime.clone();
+        Some(tokio::spawn(async move {
+            runtime.drive_lane_deliveries(THREAD).await.unwrap()
+        }))
+    };
+    if route == ReminderRoute::Running {
+        queued.wait_for(|n| *n >= 1).await.unwrap();
+        w.gate.release.notify_one();
+    }
+    // This signal is from actual tool execution, not merely from the delivery
+    // worker committing a receipt or publishing a notification.
+    w.gate.started.notified().await;
+    let during = w.requests();
+    let first = before.len() + usize::from(route == ReminderRoute::Running);
+    assert_eq!(during.len(), first + 1);
+    let messages = during[first]["messages"].as_array().unwrap();
+    let text = messages.last().unwrap()["content"].as_str().unwrap();
+    assert!(text.starts_with("[Scheduled reminder:"));
+    let data: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(data["body"], notice.body);
+    assert_eq!(data["creator"]["kind"], "human");
+    assert_eq!(data["due_at_ns"], notice.due_at_ns);
+    assert_eq!(data["late_ns"], 42);
+    if done {
+        assert_eq!(messages[messages.len() - 2]["content"], "initial answer");
+        assert_eq!(data["delay_reason"], "startup_overdue");
+        let old: Vec<Value> = serde_json::from_str(&saved.messages_json).unwrap();
+        let current = storage::Database::open(&w.config)
+            .unwrap()
+            .run_context(&w.run.to_string())
+            .unwrap()
+            .unwrap();
+        let new: Vec<Value> = serde_json::from_str(&current.messages_json).unwrap();
+        assert!(new.starts_with(&old));
+    }
+    if route == ReminderRoute::Running {
+        assert_eq!(messages[messages.len() - 2]["role"], "tool");
+        assert_eq!(
+            messages[messages.len() - 2]["tool_call_id"],
+            "block-before-reminder"
+        );
+        assert!(
+            messages[messages.len() - 2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("unchanged tool result")
+        );
+    }
+    w.gate.release.notify_one();
+    if let Some(delivery) = delivery {
+        assert_eq!(
+            delivery.await.unwrap(),
+            LaneDeliveryOutcome::Delivered { notifications: 1 }
+        );
+    }
+    w.phase(AgentRunPhase::Waiting).await;
+    let rows = w
+        .store
+        .handle()
+        .host_input_receipts(&[format!("harness-notice:reminder:{}", notice.id)])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].run_id, w.run.to_string());
+    assert!(matches!(
+        rows[0].provenance,
+        storage::HostInputProvenance::Reminder { .. }
+    ));
+    assert!(rows[0].text.is_empty());
+    let current = w
+        .store
+        .handle()
+        .reminder(THREAD.into(), notice.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.state, ReminderState::Delivered);
+    assert_eq!(
+        current.wake_kind,
+        Some(if done {
+            ReminderWake::Restored
+        } else {
+            ReminderWake::Running
+        })
+    );
+
+    let after = w.requests();
+    assert_eq!(after.len(), first + 2);
+    assert!(
+        after[first + 1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool_call_id"] == "scheduled-read")
+    );
+    for pair in after.windows(2) {
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
+    assert_eq!(w.cached.len(), after.len());
+    assert_eq!(w.cached[0], 0);
+    assert!(w.cached.iter().skip(1).all(|n| *n > 0), "{:?}", w.cached);
+    for diagnosis in w.diagnoses.iter().skip(1) {
+        assert!(
+            diagnosis.as_ref().unwrap().boundaries.is_empty(),
+            "{diagnosis:?}"
+        );
+    }
+    w.runtime.cancel(w.run).unwrap();
+    w.runtime.wait(w.run).await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_reminder_at_running_tool_boundary_preserves_cache() {
+    exercise_scheduled_reminder_cache(ReminderRoute::Running).await;
+}
+#[tokio::test]
+async fn scheduled_reminder_to_waiting_root_preserves_cache() {
+    exercise_scheduled_reminder_cache(ReminderRoute::Waiting).await;
+}
+#[tokio::test]
+async fn overdue_scheduled_reminder_is_first_request_after_same_build_restart_and_preserves_cache()
+{
+    exercise_scheduled_reminder_cache(ReminderRoute::Restart).await;
 }

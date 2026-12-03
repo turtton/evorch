@@ -1261,6 +1261,29 @@ fn take_lane_rows(tx: &Transaction<'_>, thread: &str) -> Result<Work, StorageErr
             }
         }
     }
+    // Older-format offline conversion has no reminder rows. The existing
+    // outbox pass removes references before the reminder body.
+    let reminder_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='reminders')",
+        [],
+        |r| r.get(0),
+    )?;
+    if reminder_table {
+        let (rows, bytes): (u64, u64) = tx.query_row(
+            "SELECT COUNT(*),COALESCE(SUM(OCTET_LENGTH(body)),0)
+             FROM (SELECT body FROM reminders WHERE thread_id=?1 LIMIT ?2)",
+            params![thread, limit],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if rows > 0 {
+            tx.execute("DELETE FROM reminders WHERE id IN (SELECT id FROM reminders WHERE thread_id=?1 LIMIT ?2)",params![thread,limit])?;
+            return Ok(Work {
+                rows,
+                bytes,
+                ..Work::default()
+            });
+        }
+    }
     let (rows, bytes): (u64, u64) = tx.query_row(
         "SELECT COUNT(*), COALESCE(SUM(OCTET_LENGTH(summary) + OCTET_LENGTH(artifact_refs_json) \
             + OCTET_LENGTH(question_refs_json)), 0) FROM \

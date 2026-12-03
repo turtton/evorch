@@ -54,6 +54,51 @@ impl WorkspaceArea {
 }
 
 impl SidebarArchiveReader {
+    pub(crate) fn at_path(path: &std::path::Path) -> Self {
+        Self(SidebarStore::new(path))
+    }
+
+    /// Read project identity and effective archive from the same sidebar
+    /// observation. Never infer eligibility from the SQLite archive mirror.
+    pub(crate) fn reminder_thread(
+        &self,
+        db: &storage::Database,
+        thread: &str,
+    ) -> Option<(String, bool)> {
+        let sidebar = self.effective_sidebar(db).ok()?;
+        let record = sidebar
+            .threads
+            .iter()
+            .find(|t| t.id.to_string() == thread)?;
+        if !sidebar.projects.iter().any(|p| p.id == record.project_id) {
+            return None;
+        }
+        let states = sidebar.resolve_effective_states();
+        let state = states.get(&record.id).filter(|s| s.is_resolved())?;
+        Some((record.project_id.to_string(), state.archived))
+    }
+
+    fn effective_sidebar(
+        &self,
+        db: &storage::Database,
+    ) -> Result<workspace_state::SidebarState, String> {
+        let mut document = self.0.read_unlocked().map_err(|e| e.to_string())?;
+        let deleted = db.tombstones().map_err(|e| e.to_string())?;
+        document.prune_threads(&|id| deleted.contains_thread(id));
+        let projection = db
+            .sidebar_projection_snapshot(
+                document
+                    .sidebar
+                    .threads
+                    .iter()
+                    .map(|t| t.id.to_string())
+                    .collect(),
+            )
+            .map_err(|e| e.to_string())?;
+        Service::apply_membership(&mut document.sidebar, &projection)?;
+        Ok(document.sidebar)
+    }
+
     /// Serialize a disposition of retained Waiting with archive/unarchive.
     /// Call outside CommandHost and never across an await.
     pub fn lock_waiting(&self) -> Result<SidebarArchiveLease, String> {
@@ -174,34 +219,10 @@ impl SidebarArchiveReader {
         thread: &str,
     ) -> runtime::idle_compaction::ThreadArchive {
         use runtime::idle_compaction::ThreadArchive;
-        let Ok(mut document) = self.0.read_unlocked() else {
-            return ThreadArchive::Unknown;
-        };
-        let Ok(deleted) = db.tombstones() else {
-            return ThreadArchive::Unknown;
-        };
-        document.prune_threads(&|id| deleted.contains_thread(id));
-        let sidebar = &mut document.sidebar;
-        let Ok(snapshot) = db.sidebar_projection_snapshot(
-            sidebar.threads.iter().map(|t| t.id.to_string()).collect(),
-        ) else {
-            return ThreadArchive::Unknown;
-        };
-        if Service::apply_membership(sidebar, &snapshot).is_err() {
-            return ThreadArchive::Unknown;
-        }
-        let Some(id) = sidebar
-            .threads
-            .iter()
-            .find(|record| record.id.to_string() == thread)
-            .map(|record| record.id.clone())
-        else {
-            return ThreadArchive::Unknown;
-        };
-        match sidebar.resolve_effective_states().get(&id) {
-            Some(state) if state.is_resolved() && state.archived => ThreadArchive::Archived,
-            Some(state) if state.is_resolved() => ThreadArchive::Active,
-            _ => ThreadArchive::Unknown,
+        match self.reminder_thread(db, thread) {
+            Some((_, true)) => ThreadArchive::Archived,
+            Some((_, false)) => ThreadArchive::Active,
+            None => ThreadArchive::Unknown,
         }
     }
 }

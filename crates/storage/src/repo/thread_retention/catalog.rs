@@ -239,6 +239,11 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         ReclaimThread,
         "destination thread control and lease",
     ),
+    (
+        "reminders",
+        ReclaimThread,
+        "scheduled tasks belong to the deleted thread",
+    ),
     ("lane_state", Keep, "ledger/topology revision singleton"),
     (
         "lane_handoff_questions",

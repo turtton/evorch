@@ -12,9 +12,10 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 97;
+const LATEST_SCHEMA: u32 = 98;
 
-const EXPECTED_TABLES: [&str; 137] = [
+const EXPECTED_TABLES: [&str; 138] = [
+    "reminders",
     "issue_submission_drafts",
     "issue_submissions",
     "history_control",
@@ -154,7 +155,14 @@ const EXPECTED_TABLES: [&str; 137] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 120] = [
+const EXPECTED_INDICES: [&str; 127] = [
+    "reminder_creation",
+    "reminder_due",
+    "reminder_history",
+    "reminder_undelivered",
+    "reminder_agent_registrations",
+    "reminder_receiver",
+    "lane_notifications_reminder",
     "pr_auto_fix_destination",
     "lane_recovery_destination",
     "lane_recovery_saved_root",
@@ -1364,6 +1372,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v98.sql"),
                 include_str!("../../src/migrations/v5.sql"),
                 include_str!("../../undo/undo_v96.sql"),
                 include_str!("../../undo/undo_v95.sql"),
@@ -1524,10 +1533,12 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
             .unwrap()
     };
     let conn = Connection::open(&previous).unwrap();
-    conn.execute_batch(include_str!("../../src/migrations/v5.sql"))
-        .unwrap();
-    conn.pragma_update(None, "user_version", LATEST_SCHEMA - 1)
-        .unwrap();
+    conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v98.sql"),
+        include_str!("../../src/migrations/v5.sql"),
+    ))
+    .unwrap();
+    conn.pragma_update(None, "user_version", 96).unwrap();
     conn.execute_batch("INSERT INTO team_ledger (team_id, revision, state) VALUES ('old-board', 1, '{}');
         INSERT INTO run_ledger (run_id, body, created_at_ns) VALUES ('run-1', '{}', 1);
         INSERT INTO tasks (id, status, created_at_ns, updated_at_ns) VALUES ('ordinary-task', 'pending', 1, 1);

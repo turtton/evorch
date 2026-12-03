@@ -27,6 +27,7 @@ mod learning_jobs;
 mod pull_request_auto_fix;
 mod pull_requests;
 mod recovery;
+mod reminders;
 mod resume_intent;
 mod thread_goal_usage;
 use crate::thread_index::{

@@ -2,6 +2,7 @@
 //! never a mailbox, receipt ledger, retry policy or a guessed sidebar root.
 mod harness;
 pub(crate) mod outbox;
+mod reminders;
 #[cfg(test)]
 mod tests;
 use crate::{AgentRuntime, RunConfig, RunId, lanes::LaneError};
@@ -10,6 +11,7 @@ use event_bus::{AgentRunPhase, LaneReport, LaneStatus};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use harness::{PrNoticeLog, PrNoticeView, prepare_pr_notice_payload, view_pr_notice_payload};
 use outbox::DeliveryClaim;
+pub use reminders::ReminderThread;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -63,6 +65,8 @@ impl LaneDeliveryTarget {
 pub(crate) struct LaneWakeScope {
     pub(crate) thread: String,
     pub(crate) owner: LaneDeliveryOwner,
+    pub(crate) reminder: bool,
+    pub(crate) received_reminder_project: Option<String>,
 }
 thread_local! {
     static LANE_WAKE: std::cell::RefCell<Option<LaneWakeScope>> =
@@ -144,6 +148,19 @@ pub(crate) fn wake_failure_nack(error: &crate::RuntimeError) -> LaneDeliveryNack
 /// not names or a historical run list. Implementations must not retain runtime.
 pub trait LaneDeliveryHost: Send + Sync {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack>;
+    /// Renew reminder execution authority without publishing a new binding.
+    fn resolve_reminder(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
+        self.resolve(thread)
+    }
+    /// Read authoritative project, archive and binding at a reminder boundary.
+    /// `lock` requests the sidebar lease through synchronous admission/commit.
+    fn reminder_thread(
+        &self,
+        _thread: &str,
+        _lock: bool,
+    ) -> Result<ReminderThread, LaneDeliveryNack> {
+        Err(LaneDeliveryNack::UnknownThread)
+    }
     /// One synchronous scheduling operation; no model work or delivery happens here.
     /// The default uses the runtime's Stop/restore gate and automatic (not user) path.
     fn restore_root(
@@ -168,6 +185,12 @@ pub enum LaneDeliveryOutcome {
     Stopped,
     Delivered { notifications: usize },
     Nacked(LaneDeliveryNack),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeliverySource {
+    Lane,
+    PullRequest,
+    Reminder,
 }
 pub(crate) struct PendingDelivery {
     pub claim: DeliveryClaim,
@@ -285,15 +308,31 @@ impl AgentRuntime {
             // lease horizon, never recursively on a NACK or a storage failure.
             let mut tick = tokio::time::interval(Duration::from_nanos(LEASE_NS.cast_unsigned()));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut first_tick = true;
+            let mut archive_changes = weak
+                .upgrade()
+                .and_then(|r| r.shared.idle_compaction.archive())
+                .map(|a| a.changes());
             loop {
-                let _scheduled = tick.tick().await;
+                let _scheduled = tokio::select! {
+                    scheduled = tick.tick() => Some(scheduled),
+                    changed = async {
+                        match &mut archive_changes {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if changed.is_err() { archive_changes = None; continue; }
+                        None
+                    }
+                };
                 #[cfg(test)]
                 let completed = if let Some(steps) = &steps {
                     let (release, wait) = oneshot::channel();
                     let (done, completed) = oneshot::channel();
                     if steps
                         .send(WorkerStep {
-                            scheduled: _scheduled,
+                            scheduled: _scheduled.unwrap_or_else(tokio::time::Instant::now),
                             release,
                             completed,
                         })
@@ -311,6 +350,16 @@ impl AgentRuntime {
                 let Some(runtime) = weak.upgrade() else {
                     return;
                 };
+                if _scheduled.is_some() {
+                    match runtime.promote_due_reminders(first_tick) {
+                        Ok(scanned) => first_tick &= !scanned,
+                        Err(error) => runtime.lane_delivery_diagnostic(
+                            None,
+                            "reminder_promotion_failed",
+                            &error.to_string(),
+                        ),
+                    }
+                }
                 if let Err(error) = runtime.monitor_lanes() {
                     runtime.lane_delivery_diagnostic(
                         None,
@@ -404,18 +453,18 @@ impl AgentRuntime {
     /// up at another boundary/expiry, not an unbounded immediate retry loop.
     pub async fn drive_pending_lane_deliveries(&self) -> Result<(), LaneError> {
         let store = self.delivery_store()?;
-        let scan = |pr| async move {
+        let scan = |source| async move {
             let mut first_error = None;
             let mut after = String::new();
             loop {
-                let threads = if pr {
-                    store
+                let threads = match source {
+                    DeliverySource::PullRequest => store
                         .handle
-                        .pending_pr_delivery_destinations(after.clone())?
-                } else {
-                    store
+                        .pending_pr_delivery_destinations(after.clone())?,
+                    DeliverySource::Lane => store
                         .handle
-                        .pending_lane_delivery_destinations(after.clone())?
+                        .pending_lane_delivery_destinations(after.clone())?,
+                    DeliverySource::Reminder => unreachable!("reminders use the lane scan"),
                 };
                 if threads.is_empty() {
                     break;
@@ -435,8 +484,26 @@ impl AgentRuntime {
         };
         // A busy destination in one source must not delay independent destinations
         // in the other. The shared destination Flight still fences both scans.
-        let (lane, pr) = tokio::join!(scan(false), scan(true));
+        let (lane, pr) = tokio::join!(
+            scan(DeliverySource::Lane),
+            scan(DeliverySource::PullRequest)
+        );
         lane.and(pr)
+    }
+
+    fn promote_due_reminders(&self, startup: bool) -> Result<bool, LaneError> {
+        let Some(_producer) = self.producer_gate().try_enter() else {
+            return Ok(false);
+        };
+        let host = self
+            .lane_monitor_host()
+            .ok_or_else(|| LaneError::new("unknown_host", "no delivery host"))?;
+        let now = host.now_ns();
+        let store = self.delivery_store()?;
+        while store.handle.promote_due_reminders_page(now, startup)?
+            == storage::lane_delivery::LANE_DELIVERY_PAGE_MAX
+        {}
+        Ok(true)
     }
     pub(crate) fn delivery_store(&self) -> Result<&crate::RunStore, LaneError> {
         self.shared
@@ -543,22 +610,68 @@ impl AgentRuntime {
             thread,
         };
         let mut total = 0;
+        let mut unavailable = false;
+        let store = self.delivery_store()?;
+        let reminders = store.handle.has_pending_reminder(thread.to_owned())?;
         // One bounded batch of each source, under the SAME destination flight.
-        for pr in [false, true] {
+        for source in [
+            DeliverySource::Lane,
+            DeliverySource::PullRequest,
+            DeliverySource::Reminder,
+        ] {
+            if source == DeliverySource::Reminder && !reminders {
+                continue;
+            }
+            if reminders
+                && source != DeliverySource::Reminder
+                && !store.handle.has_earlier_reminder_delivery_work(
+                    thread.to_owned(),
+                    source == DeliverySource::PullRequest,
+                )?
+            {
+                continue;
+            }
             let outcome = self
-                .drive_delivery_source(thread, host.as_ref(), pr)
+                .drive_delivery_source(thread, host.as_ref(), source)
                 .await?;
             match outcome {
                 LaneDeliveryOutcome::Delivered { notifications } => total += notifications,
                 LaneDeliveryOutcome::Empty => {}
+                LaneDeliveryOutcome::Nacked(LaneDeliveryNack::PayloadUnavailable) => {
+                    unavailable = true;
+                    self.lane_delivery_diagnostic(
+                        None,
+                        "lane_delivery_payload_unavailable",
+                        thread,
+                    );
+                }
                 other => {
+                    if reminders
+                        && matches!(
+                            other,
+                            LaneDeliveryOutcome::Stopped
+                                | LaneDeliveryOutcome::Nacked(LaneDeliveryNack::Stopped)
+                        )
+                    {
+                        // The reminder source records its own archive holds.
+                        if source != DeliverySource::Reminder {
+                            self.record_reminder_delay(
+                                thread,
+                                storage::reminders::ReminderDelay::Stopped,
+                            );
+                        }
+                    }
                     // A partially successful mixed batch must still expose its
                     // typed NACK; committed receipts make retries idempotent.
                     return Ok(other);
                 }
             }
         }
-        if total != 0 {
+        if unavailable {
+            Ok(LaneDeliveryOutcome::Nacked(
+                LaneDeliveryNack::PayloadUnavailable,
+            ))
+        } else if total != 0 {
             Ok(LaneDeliveryOutcome::Delivered {
                 notifications: total,
             })
@@ -570,10 +683,37 @@ impl AgentRuntime {
         &self,
         thread: &str,
         host: &dyn LaneDeliveryHost,
-        pr: bool,
+        source: DeliverySource,
     ) -> Result<LaneDeliveryOutcome, LaneError> {
+        let store = self.delivery_store()?;
         let delivery = &self.shared.lanes.delivery;
-        let target = match host.resolve(thread) {
+        // A cold continuation of accepted reminder input is still a reminder
+        // wake, even though it is found by the shared receipt recovery scan.
+        let recovering_reminder = if source == DeliverySource::Lane {
+            self.unpresented_reminder(thread)?
+        } else {
+            None
+        };
+        let target = match if source == DeliverySource::Reminder {
+            // Resolve identity and project proof independently of renewal. A
+            // confirmed project move can retire a reminder even when the old
+            // execution authority can no longer be renewed for that thread.
+            host.reminder_thread(thread, false).and_then(|observed| {
+                Ok(LaneDeliveryTarget {
+                    root_run_id: observed
+                        .owner
+                        .root_run_id
+                        .parse()
+                        .map_err(|_| LaneDeliveryNack::UnknownThread)?,
+                    generation: observed.owner.generation,
+                    authority: RunConfig::default(),
+                })
+            })
+        } else if recovering_reminder.is_some() {
+            host.resolve_reminder(thread)
+        } else {
+            host.resolve(thread)
+        } {
             Ok(t) => t,
             Err(reason) => return Ok(LaneDeliveryOutcome::Nacked(reason)),
         };
@@ -594,10 +734,11 @@ impl AgentRuntime {
                 }
             }
         }
-        if let Err(reason) = self.check_delivery_target(thread, &target) {
+        if source != DeliverySource::Reminder
+            && let Err(reason) = self.check_delivery_target(thread, &target)
+        {
             return Ok(LaneDeliveryOutcome::Nacked(reason));
         }
-        let store = self.delivery_store()?;
         let mut active = self.inspect_agent(target.root_run_id).is_ok_and(|r| {
             matches!(
                 r.phase,
@@ -605,7 +746,7 @@ impl AgentRuntime {
             )
         });
         // Receipt recovery is per destination, not per source kind.
-        if !active && !pr {
+        if !active && source == DeliverySource::Lane {
             // Receipt/ACK is not completion of the receiver's provider turn.
             // Recover the exact saved input before storage's receipt-only ACK
             // repair removes the last outbox trigger. No notification is appended.
@@ -631,7 +772,11 @@ impl AgentRuntime {
                             .is_some_and(|o| o.root_run_id == target.root_run_id.to_string())
                 })
             {
-                let current = match host.resolve(thread) {
+                let current = match if recovering_reminder.is_some() {
+                    host.resolve_reminder(thread)
+                } else {
+                    host.resolve(thread)
+                } {
                     Ok(current) if current.owner() == target.owner() => current,
                     Ok(_) => {
                         return Ok(LaneDeliveryOutcome::Nacked(
@@ -643,7 +788,20 @@ impl AgentRuntime {
                 if let Err(reason) = self.check_delivery_target(thread, &current) {
                     return Ok(LaneDeliveryOutcome::Nacked(reason));
                 }
-                let prepared = {
+                let reminder = recovering_reminder
+                    .filter(|r| r.receiver_run_id == Some(current.root_run_id.to_string()));
+                if let Some(r) = &reminder {
+                    match self.check_reminder_thread(host, thread, &current.owner(), false) {
+                        Ok(authority) if r.project_id == authority.project_id => {}
+                        Ok(_) => {
+                            return Ok(LaneDeliveryOutcome::Nacked(
+                                LaneDeliveryNack::BindingConflict,
+                            ));
+                        }
+                        Err(reason) => return Ok(LaneDeliveryOutcome::Nacked(reason)),
+                    }
+                }
+                let mut prepared = {
                     let destination = destination.as_ref().ok_or_else(|| {
                         LaneError::new("unknown_thread", "destination disappeared")
                     })?;
@@ -659,7 +817,16 @@ impl AgentRuntime {
                         &prepared.episode,
                     )));
                 }
-                if let Err(reason) = self.restore_for_delivery(host, thread, &current) {
+                if reminder.is_some() {
+                    prepared.report_target = None;
+                }
+                if let Err(reason) = self.restore_for_delivery(
+                    host,
+                    thread,
+                    &current,
+                    reminder.is_some(),
+                    reminder.as_ref().map(|r| r.project_id.clone()),
+                ) {
                     if let Some(kind) = failure_kind(reason) {
                         self.persist_restore_failure(&current, host, None, prepared, kind);
                     }
@@ -682,7 +849,9 @@ impl AgentRuntime {
                         return Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed));
                     }
                 }
-                if let Err(reason) = self.resolve_restored_recovery(&current, host, prepared) {
+                if let Err(reason) =
+                    self.resolve_restored_recovery(&current, host, prepared, reminder.is_some())
+                {
                     return Ok(LaneDeliveryOutcome::Nacked(reason));
                 }
                 if let Err(reason) = self.check_delivery_target(thread, &target) {
@@ -691,14 +860,23 @@ impl AgentRuntime {
                 active = true;
             }
         }
-        if !pr {
+        if source == DeliverySource::Lane {
             self.resume_forwarded_lane_answers(target.root_run_id, thread)
                 .await?;
         }
         let claim = {
             let destination = store.handle.lane_delivery_destination(thread.to_owned())?;
             if destination.as_ref().is_some_and(|d| d.stopped) {
+                if source == DeliverySource::Reminder {
+                    self.record_reminder_delay(thread, storage::reminders::ReminderDelay::Stopped);
+                }
                 return Ok(LaneDeliveryOutcome::Stopped);
+            }
+            if source == DeliverySource::Reminder
+                && let Err(reason) =
+                    self.check_reminder_thread(host, thread, &target.owner(), false)
+            {
+                return Ok(LaneDeliveryOutcome::Nacked(reason));
             }
             let owner = target.owner();
             let epoch = if let Some(d) = destination
@@ -723,7 +901,7 @@ impl AgentRuntime {
                 lease_until_ns: host.now_ns().saturating_add(LEASE_NS),
                 allow_non_waking: active,
             };
-            if pr {
+            if source == DeliverySource::PullRequest {
                 // A PR payload may fill the entire 16 KiB batch. Keep one stable
                 // reference; unselected rows stay pending for the next trigger.
                 match store.handle.claim_pr_delivery(request)? {
@@ -731,6 +909,13 @@ impl AgentRuntime {
                         c.notifications.truncate(1);
                         DeliveryClaim::PullRequest(c)
                     }
+                    LaneClaimResult::Empty => return Ok(LaneDeliveryOutcome::Empty),
+                    LaneClaimResult::Busy => return Ok(LaneDeliveryOutcome::Busy),
+                    LaneClaimResult::Stopped => return Ok(LaneDeliveryOutcome::Stopped),
+                }
+            } else if source == DeliverySource::Reminder {
+                match store.handle.claim_reminder(request)? {
+                    LaneClaimResult::Claimed(c) => DeliveryClaim::Reminder(c),
                     LaneClaimResult::Empty => return Ok(LaneDeliveryOutcome::Empty),
                     LaneClaimResult::Busy => return Ok(LaneDeliveryOutcome::Busy),
                     LaneClaimResult::Stopped => return Ok(LaneDeliveryOutcome::Stopped),
@@ -834,16 +1019,27 @@ impl AgentRuntime {
                 Ok(LaneDeliveryOutcome::Delivered { notifications })
             }
             Err(reason) => {
+                if claim.reminder().is_some()
+                    && matches!(
+                        reason,
+                        LaneDeliveryNack::RestoreFailed | LaneDeliveryNack::StorageFailed
+                    )
+                {
+                    self.record_reminder_delay(thread, storage::reminders::ReminderDelay::Retry);
+                }
                 let nack = || {
-                    if host.now_ns() < claim.lease_until_ns()
-                        && let Err(error) = claim.nack(&store.handle, reason, host.now_ns())
-                    {
+                    if host.now_ns() >= claim.lease_until_ns() {
+                        return false;
+                    }
+                    if let Err(error) = claim.nack(&store.handle, reason, host.now_ns()) {
                         self.lane_delivery_diagnostic(
                             Some(target.root_run_id),
                             "lane_delivery_nack_failed",
                             &error.to_string(),
                         );
+                        return false;
                     }
+                    true
                 };
                 let failing_nudge = reason == LaneDeliveryNack::RestoreFailed
                     && claim.lane().is_some_and(|c| {
@@ -875,8 +1071,10 @@ impl AgentRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&target.root_run_id);
-                if !failing_nudge {
-                    nack();
+                if !failing_nudge && !nack() && reason == LaneDeliveryNack::PayloadUnavailable {
+                    return Ok(LaneDeliveryOutcome::Nacked(
+                        LaneDeliveryNack::BindingConflict,
+                    ));
                 }
                 Ok(LaneDeliveryOutcome::Nacked(reason))
             }
@@ -889,10 +1087,14 @@ impl AgentRuntime {
         host: &dyn LaneDeliveryHost,
         thread: &str,
         target: &LaneDeliveryTarget,
+        reminder: bool,
+        received_reminder_project: Option<String>,
     ) -> Result<(), LaneDeliveryNack> {
         let _scope = enter_lane_wake(LaneWakeScope {
             thread: thread.to_owned(),
             owner: target.owner(),
+            reminder,
+            received_reminder_project,
         });
         host.restore_root(self, target)
     }
@@ -901,9 +1103,14 @@ impl AgentRuntime {
         target: &LaneDeliveryTarget,
         host: &dyn LaneDeliveryHost,
         attempt: storage::lane_delivery::LaneRecoveryAttempt,
+        reminder: bool,
     ) -> Result<(), LaneDeliveryNack> {
         let thread = &attempt.episode.destination_thread_id;
-        let current = host.resolve(thread)?;
+        let current = if reminder {
+            host.resolve_reminder(thread)?
+        } else {
+            host.resolve(thread)?
+        };
         if current.owner() != target.owner() {
             return Err(LaneDeliveryNack::BindingConflict);
         }
@@ -926,7 +1133,16 @@ impl AgentRuntime {
     ) {
         let thread = attempt.episode.destination_thread_id.clone();
         let recorded = (|| {
-            let current = host.resolve(&thread)?;
+            let current = if claim.and_then(DeliveryClaim::reminder).is_some()
+                || self
+                    .unpresented_reminder(&thread)
+                    .map_err(|_| LaneDeliveryNack::StorageFailed)?
+                    .is_some()
+            {
+                host.resolve_reminder(&thread)?
+            } else {
+                host.resolve(&thread)?
+            };
             if current.owner() != target.owner() {
                 return Err(LaneDeliveryNack::BindingConflict);
             }
@@ -1001,18 +1217,36 @@ impl AgentRuntime {
         let store = self
             .delivery_store()
             .map_err(|_| LaneDeliveryNack::StorageFailed)?;
-        let current = host.resolve(thread)?;
-        if current.owner() != *claim.owner() {
-            return Err(LaneDeliveryNack::BindingConflict);
-        }
-        self.check_delivery_target(thread, &current)?;
-        claim.check_nudge(self, &current, false)?;
         let received = claim
             .received_ids(&store.handle)
             .map_err(|_| LaneDeliveryNack::StorageFailed)?;
         if received.len() == claim.len() {
             return Ok(0);
         }
+        if let Some(reminder) = claim.reminder() {
+            let gate = self.stop_restore_gate(target.root_run_id);
+            let _stop = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let binding = self.shared.plan_authority.get(thread);
+            let _binding = binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.with_reminder_claim_authority(host, reminder, true)?;
+            if active {
+                self.record_reminder_delay(thread, storage::reminders::ReminderDelay::TurnBoundary);
+            }
+        }
+        let current = if claim.reminder().is_some() {
+            host.resolve_reminder(thread)?
+        } else {
+            host.resolve(thread)?
+        };
+        if current.owner() != *claim.owner() {
+            return Err(LaneDeliveryNack::BindingConflict);
+        }
+        self.check_delivery_target(thread, &current)?;
+        claim.check_nudge(self, &current, false)?;
         #[cfg(test)]
         if let Ok(gate) = tests::BEFORE_QUEUE.try_with(Arc::clone) {
             gate.wait().await;
@@ -1040,7 +1274,9 @@ impl AgentRuntime {
             Ok(())
         } else {
             (|| {
-                self.validate_pending_lane_wake(target.root_run_id)?;
+                if claim.reminder().is_none() {
+                    self.validate_pending_lane_wake(target.root_run_id)?;
+                }
                 claim.check_nudge(self, &current, false)?;
                 let prepared = if let Some(batch) = claim.lane().filter(|batch| {
                     batch
@@ -1085,20 +1321,30 @@ impl AgentRuntime {
                             .remove(&target.root_run_id);
                         return Err(LaneDeliveryNack::ChatResumeRequired);
                     }
-                    store
-                        .handle
-                        .lane_by_thread(thread)
-                        .map_err(|_| LaneDeliveryNack::StorageFailed)?
-                        .map(|lane| storage::lane_delivery::LaneRecoveryReportTarget {
-                            lane_id: lane.lane_id,
-                            management_revision: lane.management_revision,
-                            generation: lane.generation,
-                            report_seq: lane.latest_report_seq,
-                        })
+                    if claim.reminder().is_some() {
+                        None
+                    } else {
+                        store
+                            .handle
+                            .lane_by_thread(thread)
+                            .map_err(|_| LaneDeliveryNack::StorageFailed)?
+                            .map(|lane| storage::lane_delivery::LaneRecoveryReportTarget {
+                                lane_id: lane.lane_id,
+                                management_revision: lane.management_revision,
+                                generation: lane.generation,
+                                report_seq: lane.latest_report_seq,
+                            })
+                    }
                 } else {
                     None
                 };
-                let restored = self.restore_for_delivery(host, thread, &current);
+                let restored = self.restore_for_delivery(
+                    host,
+                    thread,
+                    &current,
+                    claim.reminder().is_some(),
+                    None,
+                );
                 if let Some(kind) = restored.err().and_then(failure_kind) {
                     // Only a classified failure of a source without a prepared episode
                     // is recorded, and only now: ordinary PR and nudge failures are not
@@ -1146,7 +1392,7 @@ impl AgentRuntime {
             return Err(LaneDeliveryNack::RestoreFailed);
         }
         if let Some(attempt) = admission_recovery {
-            self.resolve_restored_recovery(&current, host, attempt)?;
+            self.resolve_restored_recovery(&current, host, attempt, claim.reminder().is_some())?;
         }
         let phase = self.lane_delivery_phase(target.root_run_id);
         if let Some(mut phase) = phase {
@@ -1164,7 +1410,10 @@ impl AgentRuntime {
     }
     /// Caller in wake_chat holds restore_gate until restore registration. This
     /// is not a receipt acceptance: stale claims must not wake an unfinished turn.
-    pub(crate) fn validate_pending_lane_wake(&self, run_id: RunId) -> Result<(), LaneDeliveryNack> {
+    pub(crate) fn validate_pending_lane_wake(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<ReminderThread>, LaneDeliveryNack> {
         let claim = self
             .shared
             .lanes
@@ -1173,17 +1422,41 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&run_id)
-            .and_then(|pending| pending.claim.lane().cloned());
+            .map(|pending| pending.claim.clone());
         let Some(claim) = claim else {
-            return Ok(());
+            if let Some(scope) = current_lane_wake()
+                && let Some(project) = scope.received_reminder_project
+            {
+                let host = self
+                    .lane_monitor_host()
+                    .ok_or(LaneDeliveryNack::UnknownThread)?;
+                let authority =
+                    self.check_reminder_thread(host.as_ref(), &scope.thread, &scope.owner, true)?;
+                if authority.project_id != project
+                    || !self.reminder_general_root(&scope.thread, &scope.owner)?
+                {
+                    return Err(LaneDeliveryNack::BindingConflict);
+                }
+                return Ok(Some(authority));
+            }
+            return Ok(None);
         };
         let host = self
             .lane_monitor_host()
             .ok_or(LaneDeliveryNack::UnknownThread)?;
+        if let Some(reminder) = claim.reminder() {
+            let (authority, _) =
+                self.with_reminder_claim_authority(host.as_ref(), reminder, true)?;
+            return Ok(Some(authority));
+        }
+        let Some(claim) = claim.lane() else {
+            return Ok(None);
+        };
         self.delivery_store()
             .map_err(|_| LaneDeliveryNack::StorageFailed)?
             .handle
-            .validate_lane_delivery_claim(claim, host.now_ns())
+            .validate_lane_delivery_claim(claim.clone(), host.now_ns())
+            .map(|()| None)
             .map_err(|error| match error {
                 storage::StorageError::LaneDeliveryConflict(_)
                 | storage::StorageError::Tombstoned { .. } => LaneDeliveryNack::BindingConflict,
@@ -1777,6 +2050,7 @@ impl crate::agent_loop::LoopState {
         let accepted = match &pending.claim {
             DeliveryClaim::Lane(claim) => self.accept_lane_batch(&runtime, claim),
             DeliveryClaim::PullRequest(claim) => self.accept_pr_batch(&runtime, claim),
+            DeliveryClaim::Reminder(claim) => self.accept_reminder_batch(&runtime, claim),
         };
         let result = accepted.as_ref().map(|v| *v).map_err(|reason| *reason);
         let _ = pending.result.send(result);

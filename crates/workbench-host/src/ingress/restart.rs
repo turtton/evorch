@@ -10,6 +10,13 @@ pub(super) fn busy() -> WorkbenchError {
     )
 }
 impl CommandHost {
+    pub(super) fn reminder_command_permit(&self) -> Result<HostCommandPermit, WorkbenchError> {
+        self.service
+            .restart_gate()
+            .enter(CommandAccess::NewWork)
+            .map_err(|_| busy())
+    }
+
     pub fn sidebar_archive_reader(&self) -> Option<crate::areas::workspace::SidebarArchiveReader> {
         self.areas.workspace.archive_reader()
     }

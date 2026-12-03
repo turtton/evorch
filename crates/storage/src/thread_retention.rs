@@ -119,6 +119,7 @@ pub enum RetentionStatus {
 pub enum BlockReason {
     Pinned,
     EvalSample,
+    UndeliveredReminder,
     FamilyMemberNotDue(String),
     FamilyMemberBlocked(String),
     FamilyUnresolved(String),

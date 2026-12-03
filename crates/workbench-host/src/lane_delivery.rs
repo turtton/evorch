@@ -11,11 +11,11 @@
 
 use std::path::PathBuf;
 
-use crate::lane::{BindingTable, memory_boundary};
+use crate::lane::{BindingTable, ThreadBinding, memory_boundary};
 use config::agent_categories::CategoryId;
-use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget};
-use runtime::{Role, RunConfig, WeakAgentRuntime};
-use storage::lane_delivery::LaneDeliveryNack;
+use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget, ReminderThread};
+use runtime::{AgentRuntime, Role, RunConfig, RunId, WeakAgentRuntime};
+use storage::lane_delivery::{LaneDeliveryNack, LaneDeliveryOwner};
 
 /// Resolves lane delivery destinations from the host's trusted thread/project bindings.
 /// It holds the runtime weakly: the runtime owns this host.
@@ -23,6 +23,7 @@ pub struct HostLaneDeliveryHost {
     runtime: WeakAgentRuntime,
     bindings: BindingTable,
     memory_config: Option<storage::StorageConfig>,
+    reminder_writer: Option<storage::StorageHandle>,
     sidebar_path: Option<PathBuf>,
 }
 
@@ -31,23 +32,22 @@ impl HostLaneDeliveryHost {
         runtime: WeakAgentRuntime,
         bindings: BindingTable,
         memory_config: Option<storage::StorageConfig>,
+        reminder_writer: Option<storage::StorageHandle>,
         sidebar_path: Option<PathBuf>,
     ) -> Self {
         Self {
             runtime,
             bindings,
             memory_config,
+            reminder_writer,
             sidebar_path,
         }
     }
-}
-
-impl LaneDeliveryHost for HostLaneDeliveryHost {
-    fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
-        let runtime = self
-            .runtime
-            .upgrade()
-            .ok_or(LaneDeliveryNack::UnknownThread)?;
+    fn root_binding(
+        &self,
+        runtime: &AgentRuntime,
+        thread: &str,
+    ) -> Result<(RunId, u64, Option<ThreadBinding>), LaneDeliveryNack> {
         let binding = self.bindings.get(thread);
         // A lane thread's root and generation are the lane ledger's: it is the only record that
         // moves with every start or restart, and a delivery to a stale pair is refused.
@@ -67,6 +67,82 @@ impl LaneDeliveryHost for HostLaneDeliveryHost {
                 0,
             ),
         };
+        Ok((root, generation, binding))
+    }
+}
+
+impl LaneDeliveryHost for HostLaneDeliveryHost {
+    fn reminder_thread(
+        &self,
+        thread: &str,
+        lock: bool,
+    ) -> Result<ReminderThread, LaneDeliveryNack> {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or(LaneDeliveryNack::UnknownThread)?;
+        let reader = crate::areas::workspace::SidebarArchiveReader::at_path(
+            self.sidebar_path
+                .as_deref()
+                .ok_or(LaneDeliveryNack::UnknownThread)?,
+        );
+        let lease = if lock {
+            Some(Box::new(
+                reader
+                    .lock_waiting()
+                    .map_err(|_| LaneDeliveryNack::BindingConflict)?,
+            ) as Box<dyn Send>)
+        } else {
+            None
+        };
+        let binding = self.bindings.observe();
+        let fence = self
+            .reminder_writer
+            .as_ref()
+            .and_then(storage::StorageHandle::observe_reminder_archive)
+            .ok_or(LaneDeliveryNack::BindingConflict)?
+            .with_binding(move || binding.is_current());
+        let (project_id, archived) = runtime
+            .with_storage_reader(|db| Ok(reader.reminder_thread(db, thread)))
+            .map_err(|_| LaneDeliveryNack::StorageFailed)?
+            .flatten()
+            .ok_or(LaneDeliveryNack::UnknownThread)?;
+        let (root, generation, _) = self.root_binding(&runtime, thread)?;
+        if !fence.is_current() {
+            return Err(LaneDeliveryNack::BindingConflict);
+        }
+        Ok(ReminderThread {
+            project_id,
+            archived,
+            owner: LaneDeliveryOwner {
+                root_run_id: root.to_string(),
+                generation,
+            },
+            fence,
+            lease,
+        })
+    }
+
+    fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
+        self.renew_target(thread, false)
+    }
+
+    fn resolve_reminder(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
+        self.renew_target(thread, true)
+    }
+}
+
+impl HostLaneDeliveryHost {
+    fn renew_target(
+        &self,
+        thread: &str,
+        reminder: bool,
+    ) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or(LaneDeliveryNack::UnknownThread)?;
+        let (root, generation, binding) = self.root_binding(&runtime, thread)?;
         let saved_role = runtime
             .restore_diagnostics(root)
             .ok()
@@ -88,9 +164,18 @@ impl LaneDeliveryHost for HostLaneDeliveryHost {
             }
             _ => LaneDeliveryNack::RestoreFailed,
         })?;
-        runtime
-            .bind_thread_root(thread, root)
-            .map_err(|_| LaneDeliveryNack::RestoreFailed)?;
+        if reminder {
+            let current = self.reminder_thread(thread, false)?;
+            if current.owner.root_run_id != root.to_string()
+                || current.owner.generation != generation
+            {
+                return Err(LaneDeliveryNack::BindingConflict);
+            }
+        } else {
+            runtime
+                .bind_thread_root(thread, root)
+                .map_err(|_| LaneDeliveryNack::RestoreFailed)?;
+        }
         let authority = RunConfig {
             conversation: worker || saved_role.as_deref() == Some(Role::Orchestrator.name()),
             category: worker.then(|| CategoryId::Conversation.to_string()),
