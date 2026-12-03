@@ -90,6 +90,15 @@ define_meta_ops! {
     SubmitGoalReview => "submit_goal_review" => crate::thread_goals::tools::spec => |state, runtime, input| {
         crate::thread_goals::tools::dispatch(state, runtime, "submit_goal_review", input)
     },
+    ScheduleReminder => "schedule_reminder" => crate::scheduled_reminders::spec => |state, runtime, input| {
+        crate::scheduled_reminders::dispatch(state, runtime, "schedule_reminder", input)
+    },
+    ListReminders => "list_reminders" => crate::scheduled_reminders::spec => |state, runtime, input| {
+        crate::scheduled_reminders::dispatch(state, runtime, "list_reminders", input)
+    },
+    CancelReminder => "cancel_reminder" => crate::scheduled_reminders::spec => |state, runtime, input| {
+        crate::scheduled_reminders::dispatch(state, runtime, "cancel_reminder", input)
+    },
     Delegate => "delegate" => specs::delegate => |state, runtime, input| {
         delegation::delegate(state, runtime, input).await
     },

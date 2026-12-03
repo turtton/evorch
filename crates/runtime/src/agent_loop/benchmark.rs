@@ -263,6 +263,12 @@ impl LoopState {
 fn thread_goal_tool(name: &str) -> bool {
     matches!(
         name,
-        "create_goal" | "get_goal" | "submit_goal_check" | "submit_goal_review"
+        "create_goal"
+            | "get_goal"
+            | "submit_goal_check"
+            | "submit_goal_review"
+            | "schedule_reminder"
+            | "list_reminders"
+            | "cancel_reminder"
     )
 }

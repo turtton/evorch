@@ -296,14 +296,48 @@ pub(crate) fn cancel(
         ReminderState::Failed => return Err(reject("already_failed")),
         ReminderState::Pending | ReminderState::Scheduled => {}
     }
-    tx.execute(
-        "UPDATE reminders SET state='cancelled',revision=revision+1 WHERE id=?1",
-        [id],
-    )?;
-    obsolete(&tx, id)?;
+    cancel_row(&tx, id)?;
     let result = get(&tx, thread, id)?.ok_or_else(|| reject("unknown_reminder"))?;
     tx.commit()?;
     Ok(result)
+}
+
+/// The one cancel step: the reminder and its unread outbox row change together.
+fn cancel_row(conn: &Connection, id: &str) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE reminders SET state='cancelled',revision=revision+1 WHERE id=?1",
+        [id],
+    )?;
+    obsolete(conn, id)
+}
+
+/// Cancel every undelivered reminder an agent registered on `thread`, inside the
+/// caller's transaction. A delivered, failed or already cancelled one is not touched,
+/// so a receipt that committed first stands; a user's reminder is never touched.
+pub(crate) fn cancel_agent_for_thread(
+    conn: &Connection,
+    thread: &str,
+) -> Result<Vec<ReminderChange>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT id,revision+1 FROM reminders WHERE thread_id=?1 AND creator_kind='agent'
+           AND state IN ('scheduled','pending') ORDER BY due_at_ns,id",
+    )?;
+    let rows = statement
+        .query_map([thread], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    rows.into_iter()
+        .map(|(id, revision)| {
+            cancel_row(conn, &id)?;
+            Ok(ReminderChange {
+                thread_id: thread.to_owned(),
+                id,
+                revision,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn promote_due_page(

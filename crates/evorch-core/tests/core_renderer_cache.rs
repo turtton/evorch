@@ -219,7 +219,11 @@ impl World {
         )
         .unwrap();
         let model: Arc<dyn runtime::AgentModel> = match hide_artifact_tool {
-            Some(hidden) => Arc::new(WithoutArtifactTool(model, hidden)),
+            Some(hidden) => Arc::new(WithoutArtifactTool(
+                model,
+                hidden,
+                &[runtime::artifacts::INSPECT_ARTIFACT],
+            )),
             None => model,
         };
         let _only_boot = HELPER_ENV.lock().await;

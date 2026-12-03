@@ -30,6 +30,7 @@ pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
     let recorded = recorded_tools();
     successor
         .iter()
+        .filter(|tool| !super::reminder_tools_schema::TOOLS.contains(&tool.name.as_str()))
         .map(|tool| {
             recorded
                 .iter()
@@ -113,6 +114,15 @@ pub(super) fn assert_transition(
     new: &[ToolSpec],
 ) {
     assert!(matches!(wire, Wire::Codex));
+    // The reminder tools joined after the recorded predecessor; they are asserted apart.
+    let reminder = |name: &str| super::reminder_tools_schema::TOOLS.contains(&name);
+    let new_all = new;
+    let stripped: Vec<ToolSpec> = new
+        .iter()
+        .filter(|tool| !reminder(&tool.name))
+        .cloned()
+        .collect();
+    let new = &stripped[..];
     let (before, after) = (&requests[boundary - 1], &requests[boundary]);
     // The recorded predecessor really is the unmarked build: none of its tools is marked.
     assert!(old.iter().all(|tool| !tool.codex_nullable_closed_v1));
@@ -146,6 +156,8 @@ pub(super) fn assert_transition(
     assert!(marked.len() > 10, "{marked:?}");
 
     let (old_defs, new_defs) = (definitions(before, lite), definitions(after, lite));
+    let new_defs_all = new_defs.clone();
+    let new_defs: Vec<_> = new_defs.into_iter().filter(|d| !reminder(&d.0)).collect();
     // The wire lists the definitions by name.
     let sorted = |tools: &[ToolSpec]| {
         let mut names = names(tools);
@@ -172,7 +184,7 @@ pub(super) fn assert_transition(
     changed.sort_unstable();
     expected_changed.sort_unstable();
     assert_eq!(changed, expected_changed, "exactly the marked tools change");
-    for (name, _, parameters) in &new_defs {
+    for (name, _, parameters) in &new_defs_all {
         let mut missing = Vec::new();
         unrequired(parameters, "", &mut missing);
         assert!(
@@ -231,13 +243,18 @@ pub(super) fn assert_transition(
         );
         assert_eq!(
             after["input"][0]["tools"],
-            super::nullable_oracle::lite_namespace(new)
+            super::nullable_oracle::lite_namespace(new_all)
         );
         assert_ne!(before["input"][0]["tools"], after["input"][0]["tools"]);
     } else {
         assert_eq!(before["tools"], wait_schema::wire_tools(wire, old));
-        assert_eq!(after["tools"], wait_schema::wire_tools(wire, new));
+        assert_eq!(after["tools"], wait_schema::wire_tools(wire, new_all));
     }
+    assert_eq!(
+        new_defs_all.len() - new_defs.len(),
+        super::reminder_tools_schema::TOOLS.len(),
+        "the only definitions beyond the predecessor are the reminder tools"
+    );
     wait_liveness::assert_tools_only_boundary(wire, lite, requests, boundary);
 }
 

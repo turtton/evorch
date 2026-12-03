@@ -107,11 +107,18 @@ async fn run_async(root: PathBuf) {
     )
     .unwrap();
     let predecessor_catalog = std::env::var("EVORCH_EXEC_CACHE_OLD_CATALOG").unwrap();
-    let old_catalog = predecessor_catalog == "1";
+    let reminder_tools = predecessor_catalog == "reminder-tools";
+    let old_catalog = predecessor_catalog == "1" || reminder_tools;
     let before_setup_catalog = predecessor_catalog == "before-setup";
+    let hidden: &'static [&'static str] = if reminder_tools {
+        &["schedule_reminder", "list_reminders", "cancel_reminder"]
+    } else {
+        &[runtime::artifacts::INSPECT_ARTIFACT]
+    };
     let model = Arc::new(WithoutArtifactTool(
         model,
         Arc::new(AtomicBool::new(old_catalog)),
+        hidden,
     ));
     let bootstrap = BootstrapOptions {
         config_dir: config_dir.clone(),
@@ -166,12 +173,12 @@ async fn run_async(root: PathBuf) {
         // The fixture ELF represents a different compiled builtin catalog. Both
         // the live model and the M2 factory must agree on the missing tool.
         let mut catalog = host.runtime.restart_builtin_tool_catalog(&[]);
-        let omitted = if before_setup_catalog {
-            "setup_propose_routing"
+        let omitted: &[&str] = if before_setup_catalog {
+            &["setup_propose_routing"]
         } else {
-            "inspect_artifact"
+            hidden
         };
-        catalog.retain(|tool| tool.name != omitted);
+        catalog.retain(|tool| !omitted.contains(&tool.name.as_str()));
         host.runtime
             .set_restart_builtin_catalog_for_fixture(catalog)
             .unwrap();

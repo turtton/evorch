@@ -119,6 +119,18 @@ impl ExecutionPolicy {
                         ["create_goal", "get_goal", "submit_goal_check"].map(str::to_owned),
                     );
                 }
+                // A fixed part of the root Orchestrator's schema, lane or not. No child
+                // sees them, and no run state adds or removes them.
+                if is_root && self.role_name == Role::Orchestrator.name() {
+                    self.capabilities.allowed_tools.extend(
+                        [
+                            crate::scheduled_reminders::SCHEDULE,
+                            crate::scheduled_reminders::LIST,
+                            crate::scheduled_reminders::CANCEL,
+                        ]
+                        .map(str::to_owned),
+                    );
+                }
                 if config.conversation
                     && is_root
                     && matches!(self.role_name.as_str(), "Worker" | "Orchestrator")
@@ -557,6 +569,9 @@ mod tests {
                         "lane_detach",
                         "lane_send",
                         "lane_revise_brief",
+                        "schedule_reminder",
+                        "list_reminders",
+                        "cancel_reminder",
                     ]
                     .map(str::to_owned),
                 );
@@ -994,5 +1009,102 @@ mod lane_management_exposure_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scheduled_reminder_exposure_tests {
+    use super::*;
+    use crate::RunPurpose;
+
+    const TOOLS: [&str; 3] = ["schedule_reminder", "list_reminders", "cancel_reminder"];
+
+    #[test]
+    fn only_a_general_root_orchestrator_has_the_reminder_tools_lane_or_not() {
+        let all_roles = [
+            Role::Orchestrator,
+            Role::Explorer,
+            Role::Worker,
+            Role::Reviewer,
+            Role::WebResearcher,
+            Role::Planner,
+            Role::Advisor,
+            Role::MultimodalLooker,
+            Role::Evaluator,
+        ];
+        for role in all_roles {
+            for root in [false, true] {
+                for lane in [None, Some(event_bus::LaneScope::Lane)] {
+                    for conversation in [false, true] {
+                        let config = crate::RunConfig {
+                            lane_scope: lane,
+                            conversation,
+                            ..Default::default()
+                        };
+                        let policy = ExecutionPolicy::for_role(role).for_run_config(&config, root);
+                        for name in TOOLS {
+                            assert_eq!(
+                                policy.authorize(name).is_ok(),
+                                role == Role::Orchestrator && root,
+                                "{} root={root} lane={lane:?} conversation={conversation} {name}",
+                                role.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_other_run_purpose_gets_them() {
+        for purpose in [
+            RunPurpose::Setup {
+                binding: uuid::Uuid::nil(),
+            },
+            RunPurpose::ThreadGoalReview {
+                root_run_id: crate::RunId::new(1),
+                epoch: 0,
+            },
+            RunPurpose::LessonExtract {
+                source_run_id: crate::RunId::new(1),
+            },
+        ] {
+            let config = crate::RunConfig {
+                purpose,
+                ..Default::default()
+            };
+            for role in [Role::Orchestrator, Role::Worker, Role::Reviewer] {
+                let policy = ExecutionPolicy::for_role(role).for_run_config(&config, true);
+                for name in TOOLS {
+                    assert!(policy.authorize(name).is_err(), "{} {name}", role.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_specs_keep_one_fixed_order_in_the_root_orchestrators_catalog() {
+        let specs: Vec<_> = crate::META_OPS
+            .iter()
+            .map(|name| crate::meta::tool_spec(name))
+            .collect();
+        let policy = ExecutionPolicy::for_role(Role::Orchestrator)
+            .for_run_config(&crate::RunConfig::default(), true);
+        let names: Vec<_> = policy
+            .filter_tool_specs(specs.clone())
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        let at = names.iter().position(|n| n == TOOLS[0]).unwrap();
+        assert_eq!(&names[at..at + 3], TOOLS);
+        let child = ExecutionPolicy::for_role(Role::Orchestrator)
+            .for_run_config(&crate::RunConfig::default(), false);
+        assert!(
+            child
+                .filter_tool_specs(specs)
+                .iter()
+                .all(|spec| !TOOLS.contains(&spec.name.as_str()))
+        );
     }
 }
