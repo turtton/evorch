@@ -4,14 +4,15 @@ use super::product_exec::{
     artifact::ProductArtifact, env::IsolatedEnv, launch::KEY_ENV, wire::MockProvider,
 };
 use super::public_clean_stop::{boot, interrupt_natural_wait, observe_exit};
+use super::public_restart_archive::set_family_archived;
 use super::public_restart_product::{ReleaseOnDrop, chat, connect, until_waiting};
 use mock_openai::{
     ResponseGate, ScriptedResponse,
     cache_contract::{CacheProtocol, assert_append_only},
 };
 use serde_json::{Value, json};
-use std::io::Read;
-use storage::recovery::restart::RestartPhase;
+use std::{io::Read, path::Path};
+use storage::recovery::restart::{RestartPhase, clean_stop::Inventory};
 use workbench_protocol::{
     commands::{Command, ContinueChat},
     events::UiEvent,
@@ -40,8 +41,29 @@ fn starts_with(request: &Value, prompt: &str) -> bool {
         })
 }
 
+fn inventory_diagnostic(path: &Path, restart: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let sql =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let inventory: String = sql.query_row(
+        "SELECT inventory_json FROM restart_transactions WHERE restart_id=?1",
+        [restart],
+        |row| row.get(0),
+    )?;
+    let inventory: Inventory = serde_json::from_str(&inventory)?;
+    let excluded: Vec<_> = inventory
+        .excluded
+        .into_iter()
+        .map(|member| (member.run_id, member.reason))
+        .collect();
+    Ok(format!(
+        "members={:?}, excluded={excluded:?}",
+        inventory.members
+    ))
+}
+
 pub(super) fn drive(artifact: &ProductArtifact, adopt: bool) {
     let env = IsolatedEnv::new();
+    let path = env.config_dir().join("evorch-events.db");
     let project = env.project_dir();
     let effect = project.join("effect");
     let entered = project.join("entered");
@@ -104,7 +126,8 @@ pub(super) fn drive(artifact: &ProductArtifact, adopt: bool) {
         else {
             unreachable!()
         };
-        independent.thread = ThreadId::new("independent-thread").unwrap();
+        let independent_thread = ThreadId::new("independent-thread").unwrap();
+        independent.thread = independent_thread.clone();
         let independent = desktop
             .command(Command::Conversation(ConversationCommand::SendChat(
                 independent,
@@ -114,6 +137,16 @@ pub(super) fn drive(artifact: &ProductArtifact, adopt: bool) {
             .run_id
             .unwrap();
         until_waiting(&desktop, &mut events, independent.as_str()).await;
+        // The explicit cut may precede a live run's clean-stop ACK. This unrelated
+        // component only needs to be adoptable, not to execute after adoption.
+        set_family_archived(&desktop, independent_thread.clone(), true).await;
+        let db = storage::Database::open_read_only(&path).unwrap();
+        assert!(
+            db.archived_waiting_thread(independent_thread.as_str(), independent.as_str())
+                .unwrap()
+                .is_some(),
+            "the independent Waiting root must have a durable archive identity before the cut"
+        );
         let parent = desktop
             .command(chat("parent-before-cut", "Parent delegates a shell"))
             .await
@@ -140,14 +173,15 @@ pub(super) fn drive(artifact: &ProductArtifact, adopt: bool) {
     gate.release();
     drop(desktop);
 
-    let path = env.config_dir().join("evorch-events.db");
     let db = storage::Database::open_read_only(&path).unwrap();
     let tx = db.restart_transaction(seal.id.as_str()).unwrap().unwrap();
     assert_eq!(tx.phase, RestartPhase::Sealed);
     assert!(
         tx.expected
             .iter()
-            .any(|member| member.run_id == independent.as_str())
+            .any(|member| member.run_id == independent.as_str()),
+        "independent run {independent} missing from expected capture; inventory: {:?}",
+        inventory_diagnostic(&path, seal.id.as_str())
     );
     let children = db
         .direct_child_snapshot_ids(parent.as_str())
