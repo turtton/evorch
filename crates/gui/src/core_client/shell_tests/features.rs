@@ -29,6 +29,7 @@ pub(super) fn values(pull_requests_on: bool) -> FeatureValues {
             timeout_seconds: 30,
         },
         agent_web_tools: true,
+        sandbox_escalation: Default::default(),
         browser: BrowserFeature {
             enabled: true,
             executable: None,

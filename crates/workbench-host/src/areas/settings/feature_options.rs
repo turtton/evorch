@@ -19,15 +19,16 @@
 //!   revision is applied as well; when something was, it stays waiting.
 use super::*;
 use config::{
-    BrowserToolsConfig, Config, FeatureSettingsEdit, IdleCompactionConfig, IdleCompactionEdit,
-    IdleDelay, IdleDelayEdit, PullRequestsConfig, ThreadRetentionConfig,
+    BrowserToolsConfig, Config, EscalationApproval, FeatureSettingsEdit, IdleCompactionConfig,
+    IdleCompactionEdit, IdleDelay, IdleDelayEdit, PullRequestsConfig, ThreadRetentionConfig,
     edit_feature_settings_text,
 };
 use std::num::NonZeroU32;
 use workbench_protocol::namespaces::settings::{
     BrowserFeature, FeatureSection, FeatureSettingsPatch, FeatureSettingsView, FeatureValues,
     IdleCompactionFeature, IdleDelayChoice, IdleModelDelay, IdleProfileDefault, IdleProviderDelay,
-    PullRequestFeature, SaveFeatureSettings, SettingsProblem, ThreadCleanupFeature,
+    PullRequestFeature, SandboxEscalationFeature, SandboxEscalationMode, SaveFeatureSettings,
+    SettingsProblem, ThreadCleanupFeature,
 };
 
 /// What the running core lets the settings area read and change of the Features it can
@@ -40,6 +41,14 @@ pub trait FeatureRuntime: Send + Sync {
     fn apply_pull_requests(&self, settings: PullRequestsConfig) -> Result<(), String>;
     fn web_tools_enabled(&self) -> Option<bool>;
     fn set_web_tools_enabled(&self, enabled: bool);
+    fn sandbox_escalation(&self) -> Option<(EscalationApproval, bool)>;
+    /// # Errors
+    /// The core has no running escalation policy to apply the settings to.
+    fn apply_sandbox_escalation(
+        &self,
+        mode: EscalationApproval,
+        fallback: bool,
+    ) -> Result<(), String>;
     /// The idle compaction settings the running core follows.
     fn idle_compaction(&self) -> Option<IdleCompactionConfig> {
         None
@@ -70,6 +79,20 @@ impl FeatureRuntime for runtime::AgentRuntime {
         runtime::AgentRuntime::set_web_tools_enabled(self, enabled);
     }
 
+    fn sandbox_escalation(&self) -> Option<(EscalationApproval, bool)> {
+        let policy = self.execution_policy(runtime::Role::Worker);
+        Some((policy.escalation_approval, policy.escalate_to_user_on_deny))
+    }
+
+    fn apply_sandbox_escalation(
+        &self,
+        mode: EscalationApproval,
+        fallback: bool,
+    ) -> Result<(), String> {
+        self.set_sandbox_escalation(mode, fallback);
+        Ok(())
+    }
+
     fn idle_compaction(&self) -> Option<IdleCompactionConfig> {
         Some(runtime::AgentRuntime::idle_compaction_settings(self))
     }
@@ -96,6 +119,14 @@ impl FeatureRuntime for Unwired {
     }
 
     fn set_web_tools_enabled(&self, _: bool) {}
+
+    fn sandbox_escalation(&self) -> Option<(EscalationApproval, bool)> {
+        None
+    }
+
+    fn apply_sandbox_escalation(&self, _: EscalationApproval, _: bool) -> Result<(), String> {
+        Err("no running escalation policy".into())
+    }
 }
 
 /// What the files held when they were last read.
@@ -192,12 +223,37 @@ fn pull_requests_of(pr: &PullRequestsConfig) -> PullRequestFeature {
     }
 }
 
+fn escalation_of(mode: EscalationApproval, fallback: bool) -> SandboxEscalationFeature {
+    SandboxEscalationFeature {
+        mode: match mode {
+            EscalationApproval::Auto => SandboxEscalationMode::Auto,
+            EscalationApproval::User => SandboxEscalationMode::User,
+            EscalationApproval::Off => SandboxEscalationMode::Off,
+            EscalationApproval::Yolo => SandboxEscalationMode::Yolo,
+        },
+        escalate_to_user_on_deny: fallback,
+    }
+}
+
+fn escalation_mode(mode: SandboxEscalationMode) -> EscalationApproval {
+    match mode {
+        SandboxEscalationMode::Auto => EscalationApproval::Auto,
+        SandboxEscalationMode::User => EscalationApproval::User,
+        SandboxEscalationMode::Off => EscalationApproval::Off,
+        SandboxEscalationMode::Yolo => EscalationApproval::Yolo,
+    }
+}
+
 pub(super) fn values_of(config: &Config) -> FeatureValues {
     let browser = &config.tools.browser;
     let retention = &config.storage.thread_retention;
     FeatureValues {
         pull_requests: pull_requests_of(&config.pull_requests),
         agent_web_tools: config.sandbox.web_tools_enabled,
+        sandbox_escalation: escalation_of(
+            config.sandbox.escalation_approval,
+            config.sandbox.escalate_to_user_on_deny,
+        ),
         browser: BrowserFeature {
             enabled: browser.enabled,
             executable: browser
@@ -223,6 +279,9 @@ fn differing(saved: &FeatureValues, running: &FeatureValues) -> Vec<FeatureSecti
     }
     if saved.agent_web_tools != running.agent_web_tools {
         sections.push(FeatureSection::AgentWebTools);
+    }
+    if saved.sandbox_escalation != running.sandbox_escalation {
+        sections.push(FeatureSection::SandboxEscalation);
     }
     if saved.browser != running.browser {
         sections.push(FeatureSection::Browser);
@@ -257,6 +316,13 @@ fn edit_of(
             ..baseline.pull_requests
         }),
         web_tools_enabled: patch.agent_web_tools,
+        escalation_approval: patch
+            .sandbox_escalation
+            .and_then(|patch| patch.mode)
+            .map(escalation_mode),
+        escalate_to_user_on_deny: patch
+            .sandbox_escalation
+            .and_then(|patch| patch.escalate_to_user_on_deny),
         browser: patch
             .browser
             .as_ref()
@@ -352,6 +418,9 @@ impl Inner {
         if let Some(enabled) = self.features.web_tools_enabled() {
             values.agent_web_tools = enabled;
         }
+        if let Some((mode, fallback)) = self.features.sandbox_escalation() {
+            values.sandbox_escalation = escalation_of(mode, fallback);
+        }
         if let Some(idle) = self.features.idle_compaction() {
             // `compaction.enabled` is read from the file: the switch is not this feature's.
             let compaction_enabled = values.idle_compaction.compaction_enabled;
@@ -375,30 +444,46 @@ impl Inner {
         let sections = changes.sections();
         let store = self.store.clone();
         let quoted = expected_revision.clone();
-        let (revision, effective) = Self::blocking(move || {
+        let check_escalation = sections.contains(&FeatureSection::SandboxEscalation);
+        let saved = Self::blocking(move || {
+            let verify = |effective: &Config| {
+                let overridden = edit_of(&changes, effective)?.differing(effective);
+                if overridden.is_empty() {
+                    Ok(())
+                } else {
+                    Err(SaveError::Invalid(format!(
+                        "{} would not take effect: another configuration layer overrides it",
+                        overridden.join(", ")
+                    )))
+                }
+            };
             let revision = store.save_edited(
                 &quoted,
                 |text, baseline| {
                     let edit = edit_of(&changes, baseline)?;
                     edit_feature_settings_text(text, &edit, baseline).map_err(SaveError::from)
                 },
-                |effective| {
-                    let edit = edit_of(&changes, effective)?;
-                    let overridden = edit.differing(effective);
-                    if overridden.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(SaveError::Invalid(format!(
-                            "{} would not take effect: another configuration layer overrides it",
-                            overridden.join(", ")
-                        )))
-                    }
-                },
+                verify,
             )?;
-            Ok::<_, SaveError>((revision, store.effective_strict()))
+            let effective = store.effective_strict().and_then(|config| {
+                // A hand edit or a drop-in can race the write, outside the core's writer lock.
+                if check_escalation {
+                    if store.revision()? != revision {
+                        return Err(SaveError::Stale);
+                    }
+                    verify(&config)?;
+                }
+                Ok(config)
+            });
+            Ok::<_, SaveError>((revision, effective))
         })
-        .await?
-        .map_err(Failure::from)?;
+        .await?;
+        if check_escalation && matches!(saved, Err(SaveError::Stale)) {
+            // A stale quote can also be caused by a hand edit. Publish the new saved
+            // projection before reporting the conflict, without applying anything.
+            self.reread().await?;
+        }
+        let (revision, effective) = saved.map_err(Failure::from)?;
         let message = self.apply_features(&sections, effective);
         // Applied from the moment the new file is published, as for a save of the quota switch:
         // the same step that makes the snapshot is the one that advances what is applied.
@@ -421,6 +506,7 @@ impl Inner {
         let live = [
             FeatureSection::PullRequests,
             FeatureSection::AgentWebTools,
+            FeatureSection::SandboxEscalation,
             FeatureSection::IdleCompaction,
         ];
         if !sections.iter().any(|section| live.contains(section)) {
@@ -444,6 +530,14 @@ impl Inner {
         if sections.contains(&FeatureSection::AgentWebTools) {
             self.features
                 .set_web_tools_enabled(config.sandbox.web_tools_enabled);
+        }
+        if sections.contains(&FeatureSection::SandboxEscalation)
+            && let Err(reason) = self.features.apply_sandbox_escalation(
+                config.sandbox.escalation_approval,
+                config.sandbox.escalate_to_user_on_deny,
+            )
+        {
+            failed.push(format!("Sandbox escalation: {}", sanitize(&reason)));
         }
         if sections.contains(&FeatureSection::IdleCompaction) {
             self.features.apply_idle_compaction(&config);

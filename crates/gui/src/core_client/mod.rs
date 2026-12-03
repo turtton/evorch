@@ -1373,6 +1373,10 @@ impl CoreClientScreen {
                 selection: &selection,
             };
             let mut pass = s.features.begin_dock_pass(minimized, view);
+            let escalation = pass
+                .settings()
+                .map(|settings| settings.escalation_view())
+                .unwrap_or_default();
             let root = shell::selected_root(&pass, &selection);
             let thread = selection.thread.as_ref();
             let current = thread
@@ -1390,6 +1394,7 @@ impl CoreClientScreen {
                     cache: &s.cache,
                     held_transcript,
                     connected: s.connected,
+                    escalation,
                     drafts: &mut s.drafts,
                     attachment_drafts: &s.attachment_drafts,
                     new_conversations: &s.new_conversations,
@@ -1799,6 +1804,15 @@ fn apply_effect(
             shell::Effect::Settings(features::settings::SettingsIntent::Features) => {
                 if let Some(settings) = shared.features.settings_mut() {
                     settings.open_features();
+                }
+            }
+            shell::Effect::Settings(features::settings::SettingsIntent::SandboxEscalation(
+                patch,
+            )) => {
+                if shared.connected
+                    && let Some(settings) = shared.features.settings_mut()
+                {
+                    settings.queue_escalation(patch);
                 }
             }
             shell::Effect::Settings(features::settings::SettingsIntent::RestartCore) => {

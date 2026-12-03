@@ -45,7 +45,7 @@ fn full_edit() -> FeatureSettingsEdit {
             archived_delete_after_days: 30,
             ..Default::default()
         }),
-        idle_compaction: None,
+        ..Default::default()
     }
 }
 
@@ -95,7 +95,7 @@ fn a_value_that_is_already_effective_and_absent_is_not_written() {
         web_tools_enabled: Some(true),
         browser: Some(baseline.tools.browser.clone()),
         thread_retention: Some(baseline.storage.thread_retention),
-        idle_compaction: None,
+        ..Default::default()
     };
 
     // When: it is applied.
@@ -212,6 +212,7 @@ fn idle_edit(delays: Vec<IdleDelayEdit>) -> FeatureSettingsEdit {
             threshold_percent: Some(55),
             delays,
         }),
+        ..Default::default()
     }
 }
 
@@ -314,4 +315,30 @@ fn a_delay_out_of_range_is_refused_by_the_effective_load() {
         &edited,
     );
     assert!(loaded.is_err());
+}
+
+#[test]
+fn escalation_creates_only_nondefault_named_keys_in_an_absent_sandbox() {
+    let text = "# Keep the rest of this document\nversion = 3\n";
+    let baseline = effective(text);
+    let default = FeatureSettingsEdit {
+        escalation_approval: Some(config::EscalationApproval::Auto),
+        escalate_to_user_on_deny: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        edit_feature_settings_text(text, &default, &baseline).unwrap(),
+        text
+    );
+
+    let edit = FeatureSettingsEdit {
+        escalate_to_user_on_deny: Some(true),
+        ..default
+    };
+    let updated = edit_feature_settings_text(text, &edit, &baseline).unwrap();
+    assert_eq!(
+        updated,
+        format!("{text}\n[sandbox]\nescalate_to_user_on_deny = true\n")
+    );
+    assert!(edit.differing(&effective(&updated)).is_empty());
 }

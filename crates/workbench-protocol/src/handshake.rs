@@ -38,10 +38,11 @@ impl ProtocolVersion {
     /// (`ExecutionEvent::CacheMissChanged`). Version 15 adds the idle compaction: the reservation
     /// of a waiting run (`RunSummary::idle_compact_due_at`), the divider row of a manual or idle
     /// compaction (`MessageRole::Compaction`, `CommittedMessage::compaction`) and its settings
-    /// (`FeatureValues::idle_compaction`, `FeatureSettingsPatch::idle_compaction`). Each is an
+    /// (`FeatureValues::idle_compaction`, `FeatureSettingsPatch::idle_compaction`). Version 16 adds the live sandbox escalation
+    /// section to Feature settings. Each is an
     /// unknown field to a peer one version behind, so earlier versions are not spoken at all and a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(15);
+    pub const CURRENT: Self = Self(16);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

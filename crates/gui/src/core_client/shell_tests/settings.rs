@@ -179,7 +179,8 @@ fn open(
     entry: &str,
     answer: impl Fn(&FeatureAction) -> Option<FeatureReply>,
 ) -> std::collections::BTreeSet<String> {
-    screen.settle();
+    // The composer may have requested the shared feature view before the menu opens.
+    let initial = screen.settle();
     let before = japanese_texts(screen);
     screen.harness.get_by_label("⚙").click();
     screen.harness.run_steps(2);
@@ -188,9 +189,9 @@ fn open(
         None => screen.harness.get_by_label_contains(entry).click(),
     }
     screen.harness.run_steps(2);
-    let replies: Vec<_> = screen
-        .settle()
+    let replies: Vec<_> = initial
         .into_iter()
+        .chain(screen.settle())
         .filter_map(|action| match action {
             Action::Feature(action) => {
                 answer(&action).map(|reply| (action.feature, action.tag, reply))

@@ -110,6 +110,7 @@ fn feature_values(browser_enabled: bool) -> FeatureValues {
     FeatureValues {
         pull_requests: pull_requests(),
         agent_web_tools: true,
+        sandbox_escalation: Default::default(),
         browser: BrowserFeature {
             enabled: browser_enabled,
             ..browser()
@@ -277,6 +278,10 @@ pub fn samples() -> AreaSamples {
                 changes: FeatureSettingsPatch {
                     pull_requests: Some(pull_requests()),
                     agent_web_tools: Some(false),
+                    sandbox_escalation: Some(SandboxEscalationPatch {
+                        mode: Some(SandboxEscalationMode::User),
+                        escalate_to_user_on_deny: None,
+                    }),
                     browser: Some(browser()),
                     thread_cleanup: Some(ThreadCleanupFeature {
                         auto_archive_after_days: 0,

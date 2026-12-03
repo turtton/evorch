@@ -56,6 +56,7 @@ mod roles;
 mod routing;
 mod rows;
 use self::providers::{LoginAfterSave, ProviderAction};
+pub(in crate::core_client) use feature_options::EscalationView;
 use feature_options::FeatureOptions;
 use modal::{Modal, ModalSave, ViewError, ViewRequest};
 use model_fetch::Fetch;
@@ -72,6 +73,8 @@ pub enum SettingsIntent {
     ConfigFile,
     /// Open the Features modal.
     Features,
+    /// Apply a partial edit from the global shield next to the composer.
+    SandboxEscalation(workbench_protocol::namespaces::settings::SandboxEscalationPatch),
     /// Bring the Restart tab forward (from the Features modal's band).
     RestartCore,
 }
@@ -84,7 +87,7 @@ enum Pending {
     },
     Operation(OperationId),
     Command(OperationId),
-    /// The Features modal's view of the settings.
+    /// The Features view shared by settings screens and the composer shield.
     FeatureView,
     /// The read of what a finished fetch of provider models found.
     ProviderModels(OperationId),
@@ -151,6 +154,8 @@ pub struct SettingsFeature {
     form_serial: u64,
     /// The Features modal (its own draft, view and save).
     features: FeatureOptions,
+    /// The workbench composer consumes live escalation settings without opening a modal.
+    composer_shield: bool,
     /// The provider selected in the Providers list (the form edits it), when one is.
     selected: Option<String>,
     login_after_save: Option<LoginAfterSave>,
@@ -200,6 +205,7 @@ impl Default for SettingsFeature {
             saved_write: None,
             form_serial: 0,
             features: FeatureOptions::default(),
+            composer_shield: false,
             selected: None,
             login_after_save: None,
             fetch: None,
@@ -216,6 +222,15 @@ impl Default for SettingsFeature {
             quiet_refreshes: BTreeSet::new(),
             provider_quoted: BTreeMap::new(),
             confirm_close: false,
+        }
+    }
+}
+
+impl SettingsFeature {
+    pub(super) fn with_composer_shield() -> Self {
+        Self {
+            composer_shield: true,
+            ..Self::default()
         }
     }
 }
@@ -776,6 +791,16 @@ impl Feature for SettingsFeature {
                 self.features.changed_elsewhere();
             }
             UiEvent::Settings(SettingsEvent::SettingsOperationCompleted { operation }) => {
+                // A save can re-apply already persisted settings without changing the file
+                // revision. Other clients still need to re-read the running projection.
+                if operation.kind == SettingsOperationKind::SaveFeatureSettings
+                    && operation.operation.state == OperationState::Ready
+                    && !self
+                        .operations
+                        .contains_key(&operation.operation.operation_id)
+                {
+                    self.features.changed_elsewhere();
+                }
                 self.operation_update(operation.clone());
             }
             UiEvent::Auth(_) => self.auth.event(event),
