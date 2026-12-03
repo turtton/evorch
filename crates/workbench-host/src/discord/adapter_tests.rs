@@ -769,3 +769,21 @@ async fn after_a_rate_limit_nothing_is_sent_to_that_route_again_and_a_401_stops_
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn an_answer_that_ignores_the_requested_position_ends_the_walk_with_an_error() {
+    let (server, adapter) = started().await;
+    // The same newest page every time, whatever `before` says.
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([message(50, "5"), message(49, "5")])),
+        )
+        .mount(&server)
+        .await;
+    let mut scan = HistoryScan::resume(id("50"), None, id("50"));
+    assert_eq!(
+        adapter.scan_page(&mut scan).await.unwrap_err(),
+        RestError::Malformed
+    );
+    assert_eq!(scan.next_before(), &id("50"));
+}

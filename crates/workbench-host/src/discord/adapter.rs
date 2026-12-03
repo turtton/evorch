@@ -674,6 +674,14 @@ impl DiscordAdapter {
         let raw = self
             .detection_page(&PageAnchor::Before(scan.next_before.clone()), PAGE_LIMIT)
             .await?;
+        // An answer that is not below the requested position would make the walk repeat
+        // itself forever; it is a broken answer, not a page.
+        if raw
+            .newest()
+            .is_some_and(|newest| value_of(newest) >= value_of(&scan.next_before))
+        {
+            return Err(RestError::Malformed);
+        }
         let oldest = raw.oldest().cloned();
         let full = raw.messages.len() >= usize::from(PAGE_LIMIT);
         let floor = scan.floor.as_ref().map_or(0, value_of);
