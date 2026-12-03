@@ -525,14 +525,11 @@ async fn a_core_runs_a_dead_cores_pending_job_from_its_stored_evidence() {
         .run_context(&source.to_string())
         .unwrap()
         .unwrap();
-    let messages = |content: &str| {
-        json!([
-            {"role":"user","content":[{"type":"text","text":"oversized"}]},
-            {"role":"assistant","content":[{"type":"text","text":content}]},
-        ])
-        .to_string()
-    };
-    context.messages_json = messages("before restart");
+    context.messages_json = json!([
+        {"role":"user","content":[{"type":"text","text":"oversized"}]},
+        {"role":"assistant","content":[{"type":"text","text":"before restart"}]},
+    ])
+    .to_string();
     fixture
         .storage
         .handle()
