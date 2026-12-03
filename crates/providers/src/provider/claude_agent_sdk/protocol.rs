@@ -12,9 +12,19 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Keep in sync with `MAX_FRAME_BYTES` in `frames.mjs`.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Keep in sync with `MAX_CHUNK_BYTES` in `result-stream.mjs`: the data of one chunk.
+pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+/// Keep in sync with `MAX_RESULT_BYTES` in `result-stream.mjs`: the text and image
+/// data of one tool result. The host's own tools stay far below it (an image is at
+/// most 5,242,880 bytes as base64); a result above it is refused, never trimmed.
+pub const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+/// Keep in sync with `MAX_RESULT_BLOCKS` in `result-stream.mjs`.
+pub const MAX_RESULT_BLOCKS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
+    #[error("a tool result of {bytes} bytes in {blocks} blocks exceeds the bridge limits")]
+    ResultTooLarge { bytes: usize, blocks: usize },
     #[error("bridge frame length {0} is outside 1..={MAX_FRAME_BYTES}")]
     BadLength(u32),
     #[error("bridge pipe ended inside a frame")]
@@ -39,6 +49,17 @@ pub enum ToolContent {
     },
 }
 
+/// The declared shape of one block of a streamed tool result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockHead {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// Bytes of the block's text or base64 data.
+    pub length: usize,
+}
+
 /// A host tool as the SDK sees it: `mcp__evorch__<name>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogTool {
@@ -60,6 +81,12 @@ pub struct StartFrame {
     pub system_prompt: String,
     pub catalog: Vec<CatalogTool>,
     pub mcp_timeout_ms: u64,
+    /// The CLI's output cap for this session (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    /// The SDK's `effort` option: low, medium, high, xhigh or max.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub cli: CliLaunch,
     pub cwd: String,
     pub config_dir: String,
@@ -76,10 +103,27 @@ pub enum HostFrame {
         turn_id: String,
         text: String,
     },
-    ToolResult {
+    /// User-side text for the turn that is already running (it is waiting for tool
+    /// results). The bridge queues it with the SDK's `next` priority, so the Claude
+    /// Code process attaches it to its next inference, after the results.
+    QueueInput {
+        input_id: String,
+        text: String,
+    },
+    /// A host tool result is a bounded stream (`tool_result_begin`, chunks, `tool_result_end`),
+    /// because one result can be larger than one frame. See [`tool_result_frames`].
+    ToolResultBegin {
         call_id: String,
-        content: Vec<ToolContent>,
         is_error: bool,
+        blocks: Vec<BlockHead>,
+    },
+    ToolResultChunk {
+        call_id: String,
+        block: usize,
+        data: String,
+    },
+    ToolResultEnd {
+        call_id: String,
     },
     Shutdown,
 }
@@ -135,6 +179,11 @@ pub enum BridgeFrame {
         content: Vec<Value>,
         usage: Value,
     },
+    /// The SDK took the text of a [`HostFrame::QueueInput`] into an inference: the
+    /// Claude Code process echoed it when it folded it into its next request.
+    InputConsumed {
+        input_id: String,
+    },
     /// An MCP call the SDK is now blocked on until [`HostFrame::ToolResult`].
     ToolCall {
         turn_id: Option<String>,
@@ -184,6 +233,72 @@ pub enum BridgeFrame {
         detail: Option<Value>,
     },
     Bye,
+}
+
+fn data(part: &ToolContent) -> &str {
+    match part {
+        ToolContent::Text { text } => text,
+        ToolContent::Image { data, .. } => data,
+    }
+}
+
+/// The frames that carry one host tool result: its declared blocks, then the data of
+/// each block in chunks of at most [`MAX_CHUNK_BYTES`] (text is cut on character
+/// boundaries), then the end. Content, order, MIME types and `is_error` are kept
+/// exactly; nothing is shortened.
+///
+/// # Errors
+/// The result is above [`MAX_RESULT_BYTES`] or [`MAX_RESULT_BLOCKS`].
+pub fn tool_result_frames(
+    call_id: &str,
+    content: &[ToolContent],
+    is_error: bool,
+) -> Result<Vec<HostFrame>, ProtocolError> {
+    let bytes: usize = content.iter().map(|part| data(part).len()).sum();
+    if content.is_empty() || content.len() > MAX_RESULT_BLOCKS || bytes > MAX_RESULT_BYTES {
+        return Err(ProtocolError::ResultTooLarge {
+            bytes,
+            blocks: content.len(),
+        });
+    }
+    let mut frames = vec![HostFrame::ToolResultBegin {
+        call_id: call_id.to_owned(),
+        is_error,
+        blocks: content
+            .iter()
+            .map(|part| BlockHead {
+                kind: match part {
+                    ToolContent::Text { .. } => "text",
+                    ToolContent::Image { .. } => "image",
+                },
+                mime_type: match part {
+                    ToolContent::Text { .. } => None,
+                    ToolContent::Image { mime_type, .. } => Some(mime_type.clone()),
+                },
+                length: data(part).len(),
+            })
+            .collect(),
+    }];
+    for (block, part) in content.iter().enumerate() {
+        let mut rest = data(part);
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(MAX_CHUNK_BYTES);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let (head, tail) = rest.split_at(cut);
+            frames.push(HostFrame::ToolResultChunk {
+                call_id: call_id.to_owned(),
+                block,
+                data: head.to_owned(),
+            });
+            rest = tail;
+        }
+    }
+    frames.push(HostFrame::ToolResultEnd {
+        call_id: call_id.to_owned(),
+    });
+    Ok(frames)
 }
 
 pub fn encode(frame: &HostFrame) -> Result<Vec<u8>, ProtocolError> {
@@ -322,21 +437,89 @@ mod tests {
 
     #[test]
     fn host_frames_encode_with_the_node_side_shape() {
-        let bytes = encode(&HostFrame::ToolResult {
-            call_id: "toolu_1".into(),
-            content: vec![ToolContent::Text { text: "no".into() }],
-            is_error: true,
-        })
-        .unwrap();
+        let frames =
+            tool_result_frames("toolu_1", &[ToolContent::Text { text: "no".into() }], true)
+                .unwrap();
+        assert_eq!(frames.len(), 3);
+        let value: Value = serde_json::from_slice(&encode(&frames[0]).unwrap()[4..]).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"type":"tool_result_begin","call_id":"toolu_1","is_error":true,"blocks":[{"type":"text","length":2}]})
+        );
+        let value: Value = serde_json::from_slice(&encode(&frames[1]).unwrap()[4..]).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"type":"tool_result_chunk","call_id":"toolu_1","block":0,"data":"no"})
+        );
+        let bytes = encode(&frames[2]).unwrap();
         let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
         assert_eq!(length, bytes.len() - 4);
         let value: Value = serde_json::from_slice(&bytes[4..]).unwrap();
         assert_eq!(
             value,
-            serde_json::json!({"type":"tool_result","call_id":"toolu_1","content":[{"type":"text","text":"no"}],"is_error":true})
+            serde_json::json!({"type":"tool_result_end","call_id":"toolu_1"})
         );
         let shutdown: Value =
             serde_json::from_slice(&encode(&HostFrame::Shutdown).unwrap()[4..]).unwrap();
         assert_eq!(shutdown, serde_json::json!({"type":"shutdown"}));
+    }
+
+    /// The largest image the host's tools accept, as base64, is above one frame.
+    #[test]
+    fn a_result_above_one_frame_travels_in_bounded_chunks_and_keeps_its_content() {
+        let picture = "A".repeat(5_242_880);
+        let text = "é".repeat(1_500_000);
+        let content = vec![
+            ToolContent::Text { text: text.clone() },
+            ToolContent::Image {
+                data: picture.clone(),
+                mime_type: "image/png".into(),
+            },
+        ];
+        let frames = tool_result_frames("toolu_9", &content, false).unwrap();
+        let mut texts = String::new();
+        let mut images = String::new();
+        for frame in &frames {
+            let bytes = encode(frame).expect("every frame fits MAX_FRAME_BYTES");
+            assert!(bytes.len() - 4 <= MAX_FRAME_BYTES);
+            if let HostFrame::ToolResultChunk { block, data, .. } = frame {
+                assert!(data.len() <= MAX_CHUNK_BYTES);
+                if *block == 0 {
+                    texts.push_str(data)
+                } else {
+                    images.push_str(data)
+                }
+            }
+        }
+        assert_eq!(
+            texts, text,
+            "text is cut on character boundaries and kept whole"
+        );
+        assert_eq!(images, picture);
+        let HostFrame::ToolResultBegin {
+            call_id, blocks, ..
+        } = &frames[0]
+        else {
+            panic!("begins first")
+        };
+        assert_eq!(call_id, "toolu_9");
+        assert_eq!(blocks[1].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(blocks[1].length, 5_242_880);
+        assert!(matches!(
+            frames.last(),
+            Some(HostFrame::ToolResultEnd { .. })
+        ));
+    }
+
+    #[test]
+    fn a_result_beyond_the_bridge_limits_is_refused_not_trimmed() {
+        let big = ToolContent::Text {
+            text: "x".repeat(MAX_RESULT_BYTES + 1),
+        };
+        assert!(matches!(
+            tool_result_frames("c", &[big], false),
+            Err(ProtocolError::ResultTooLarge { .. })
+        ));
+        assert!(tool_result_frames("c", &[], false).is_err());
     }
 }

@@ -52,15 +52,20 @@ fn parts(body: &Value) -> (usize, usize, usize) {
 }
 
 #[derive(Clone, Default)]
-struct NativeEndpoint(Arc<Mutex<Vec<Value>>>);
+struct NativeEndpoint(Arc<Mutex<Vec<(Value, Value)>>>);
+
+/// The output limit the preset of `config_with` asks for.
+const OUTPUT_LIMIT: u64 = 64_000;
 
 impl Respond for NativeEndpoint {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let raw: Value = serde_json::from_slice(&request.body).unwrap();
         let model_input = mock_openai::claude_contract::claude_model_input(&request.body)
             .unwrap_or_else(|error| panic!("native request: {error}"));
-        let _ = raw;
-        self.0.lock().unwrap().push(model_input);
+        self.0
+            .lock()
+            .unwrap()
+            .push((model_input, raw["max_tokens"].clone()));
         let events = [
             (
                 "message_start",
@@ -120,6 +125,10 @@ async fn sdk_rows(role: Role, label: &'static str) -> Vec<Row> {
     until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     let requests = rig.mock.requests();
     assert_eq!(requests.len(), 2);
+    // The limit is in effect on the request the Claude Code process really sent.
+    for request in &requests {
+        assert_eq!(request.body["max_tokens"], OUTPUT_LIMIT);
+    }
     let rows = requests
         .iter()
         .zip(["first", "follow-up"])
@@ -246,10 +255,15 @@ async fn native_rows(role: Role, label: &'static str) -> Vec<Row> {
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     let inputs = endpoint.0.lock().unwrap().clone();
     assert_eq!(inputs.len(), 2);
+    // The same limit is in effect on the native request, so the two inputs are compared
+    // under the same generation settings.
+    for (_, limit) in &inputs {
+        assert_eq!(*limit, OUTPUT_LIMIT);
+    }
     inputs
         .iter()
         .zip(["first", "follow-up"])
-        .map(|(body, turn)| {
+        .map(|((body, _), turn)| {
             let (system, tools, messages) = parts(body);
             Row {
                 backend: "native",

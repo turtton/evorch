@@ -6,6 +6,7 @@
 //! No test here waits on a clock: each one waits for an event (a phase, a request
 //! reaching the mock, an approval request, the ledger accounting for its children).
 mod claude_agent_sdk_support;
+mod support;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -341,11 +342,270 @@ async fn a_chat_keeps_one_session_across_turns_and_stopping_it_reclaims_everythi
     assert_eq!(requests[1].message_count, requests[0].message_count + 2);
 
     // Stopping an idle chat is what thread retention does to a deleted thread's run
-    // (`stop_retention_idle` delivers the same stop between turns).
+    // (`stop_retention_idle` delivers the same stop between turns). That entry point needs
+    // the workbench host's persistence bridge to be flushed first (its gate counts the
+    // bridge's pending writes), so the real deletion path is exercised by the host's own
+    // retention tests; the reclaim of this backend is checked here through the same stop.
     rig.runtime.stop(run, runtime::StopScope::SelfOnly).unwrap();
     until_phase(&mut events, run, AgentRunPhase::Stopped).await;
     rig.settle().await;
     assert_eq!(providers::provider::claude_agent_sdk::live_sessions(), 0);
     assert!(rig.session_dirs().is_empty(), "{:?}", rig.session_dirs());
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+/// Every text of the conversation of a request, tool-result content included.
+fn all_texts(request: &mock::Recorded) -> Vec<String> {
+    let messages = request.body["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    collect_texts(&serde_json::Value::Array(messages), &mut out);
+    out
+}
+
+fn collect_texts(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|t| t.as_str()) == Some("text")
+                && let Some(text) = map.get("text").and_then(|t| t.as_str())
+            {
+                out.push(text.to_owned());
+            }
+            map.values().for_each(|v| collect_texts(v, out));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| collect_texts(v, out)),
+        _ => {}
+    }
+}
+
+/// The texts that follow the assistant's tool call (the SDK's own envelope included).
+fn texts_after_the_call(request: &mock::Recorded) -> Vec<String> {
+    let messages = request.body["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let call = messages
+        .iter()
+        .rposition(|message| message["role"] == "assistant")
+        .expect("the request carries the assistant's call");
+    let mut out = Vec::new();
+    collect_texts(
+        &serde_json::Value::Array(messages[call + 1..].to_vec()),
+        &mut out,
+    );
+    out
+}
+
+// Given: a tool call waiting for approval, and two follow-ups the user asked to have
+// delivered at the next turn
+// When: the call is approved
+// Then: the result is returned once under its own call ID; both follow-ups reach the
+// model in order in the very inference that carries the result; the tool ran once, no
+// extra inference ran, and the SDK confirmed taking the input (it is not lost).
+#[tokio::test(flavor = "multi_thread")]
+async fn follow_ups_that_come_with_a_tool_result_reach_the_same_inference_in_order() {
+    let mut registry = None;
+    let rig = Rig::start_with(gate_on_read(&mut registry)).await;
+    let registry = registry.unwrap();
+    let storage = support::ReviewStorage::new();
+    storage.attach(&rig.runtime);
+    let mut events = rig.bus.subscribe();
+    let run = rig.spawn(&read_call("a.txt"));
+    until_approval(&mut events).await;
+    rig.runtime
+        .send_message(run, "first follow-up".into())
+        .unwrap();
+    rig.runtime
+        .send_message(run, "second follow-up".into())
+        .unwrap();
+    rig.runtime.deliver_follow_ups_next_turn(run).unwrap();
+    let pending = registry.list_pending(None, 1).pop().unwrap();
+    registry
+        .resolve(
+            &pending.id,
+            pending.revision,
+            ApprovalDecision::Approve,
+            ApprovalProvenance::DESKTOP,
+        )
+        .unwrap();
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Done);
+
+    assert_eq!(rig.executed.count(), 1, "the tool ran once");
+    let requests = rig.mock.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the follow-ups ride the result's inference"
+    );
+    assert_eq!(
+        requests[1].tool_results.len(),
+        1,
+        "the result is returned once"
+    );
+    assert_eq!(requests[1].tool_results[0].id, "toolu_mock1a");
+    assert_eq!(
+        host_part(&requests[1].tool_results[0].text),
+        "contents of a.txt"
+    );
+    let texts = texts_after_the_call(&requests[1]);
+    let joined = texts.join("\n");
+    let first = joined
+        .find("first follow-up")
+        .expect("the first follow-up arrived");
+    let second = joined
+        .find("second follow-up")
+        .expect("the second follow-up arrived");
+    assert!(first < second, "host order is kept: {texts:?}");
+    assert_eq!(joined.matches("first follow-up").count(), 1);
+    assert!(
+        all_texts(&requests[0])
+            .iter()
+            .all(|text| !text.contains("follow-up")),
+        "nothing was delivered before the result"
+    );
+    rig.settle().await;
+}
+
+/// The image part of the (only) tool result of a request, as the CLI sent it.
+fn result_image(request: &mock::Recorded) -> (String, String, String) {
+    let result = request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result")
+        .expect("the result block");
+    let image = result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "image")
+        .expect("the image part");
+    (
+        result["tool_use_id"].as_str().unwrap().to_owned(),
+        image["source"]["media_type"].as_str().unwrap().to_owned(),
+        image["source"]["data"].as_str().unwrap().to_owned(),
+    )
+}
+
+// Given: a tool result image the host's own tools accept (a PNG of about 3.9 MB, 5.2 MB
+// as base64: more than one IPC frame), and a small one
+// When: each is delivered through the SDK
+// Then: neither ends the run; the small one reaches the model byte for byte with its
+// MIME type, and the large one under its call ID as an image. (Claude Code itself
+// re-encodes a large image before it goes to the model; the bridge's own byte-exact
+// transfer of the large one is the unit tests of both ends of the frames.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_near_the_host_limit_is_delivered_and_a_small_one_arrives_unchanged() {
+    let png = huge_png();
+    assert!(
+        png.len() > 3_800_000 && png.len() <= 3_932_160,
+        "{}",
+        png.len()
+    );
+    let sent = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+    assert!(sent.len() > providers::provider::claude_agent_sdk::MAX_FRAME_BYTES);
+    let rig = Rig::start().await;
+
+    let run = rig.spawn(&format!(r#"go [call-tool:{SHOT}:{{"path":"huge.png"}}]"#));
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Done);
+    let requests = rig.mock.requests();
+    let (id, media_type, data) = result_image(requests.last().unwrap());
+    assert_eq!(id, "toolu_mock1a");
+    assert!(
+        ["image/png", "image/jpeg"].contains(&media_type.as_str()),
+        "{media_type}"
+    );
+    assert!(!data.is_empty());
+
+    let run = rig.spawn(&format!(r#"go [call-tool:{SHOT}:{{"path":"small.png"}}]"#));
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Done);
+    let requests = rig.mock.requests();
+    let (id, media_type, data) = result_image(requests.last().unwrap());
+    assert_eq!(id, "toolu_mock3a");
+    assert_eq!(media_type, "image/png");
+    assert_eq!(data, PNG, "the host's own bytes");
+    assert_eq!(rig.executed.count(), 2);
+    rig.settle().await;
+}
+
+/// Why the run ended in the error phase, as the lifecycle event says.
+fn error_reason(events: &[Event]) -> String {
+    events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                to: AgentRunPhase::Error,
+                reason,
+                ..
+            }) => reason.clone(),
+            _ => None,
+        })
+        .expect("the run ended in the error phase")
+}
+
+// Given: an output limit and a reasoning effort the SDK can honour
+// When: a run asks for them
+// Then: the request the Claude Code process really sends carries both.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_output_limit_and_the_reasoning_effort_reach_the_request() {
+    let rig = Rig::start_configured(|config| {
+        config
+            .model_presets
+            .get_mut("output-limit")
+            .unwrap()
+            .max_output_tokens = Some(12_345);
+    })
+    .await;
+    for effort in ["low", "high", "max"] {
+        let run = rig.spawn_with_effort("hello", Some(effort));
+        assert_eq!(rig.finish(run).await, AgentRunPhase::Done);
+        let request = rig.mock.requests().pop().unwrap();
+        let body = &request.body;
+        assert_eq!(
+            body["max_tokens"], 12_345,
+            "the limit is the host's, not the CLI's"
+        );
+        assert_eq!(body["output_config"]["effort"], effort);
+    }
+    rig.settle().await;
+}
+
+// Given: settings the SDK cannot honour (an effort the model lacks or `none`, a
+// temperature)
+// When: a run asks for one
+// Then: it is refused before anything is sent, with the reason, and nothing started.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_the_sdk_cannot_honour_are_refused_before_anything_is_sent() {
+    for effort in ["xhigh", "none", "turbo"] {
+        let rig = Rig::start().await;
+        let mut events = rig.bus.subscribe();
+        let run = rig.spawn_with_effort("hello", Some(effort));
+        assert_eq!(rig.finish(run).await, AgentRunPhase::Error, "{effort}");
+        let reason = error_reason(&events.drain_pending_snapshot());
+        assert!(
+            reason.contains("reasoning effort") && reason.contains(effort),
+            "{reason}"
+        );
+        assert!(
+            rig.mock.requests().is_empty(),
+            "nothing reached the upstream: {effort}"
+        );
+        rig.settle().await;
+        assert!(rig.children().is_empty());
+    }
+    let rig = Rig::start_configured(|config| {
+        config.agents.worker.base.generation.temperature = Some(0.7);
+    })
+    .await;
+    let mut events = rig.bus.subscribe();
+    let run = rig.spawn_routed("hello");
+    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+    let reason = error_reason(&events.drain_pending_snapshot());
+    assert!(reason.contains("temperature"), "{reason}");
+    assert!(rig.mock.requests().is_empty());
+    rig.settle().await;
+    assert!(rig.children().is_empty());
 }

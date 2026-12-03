@@ -38,8 +38,79 @@ pub const SHOT: &str = "grep";
 pub const BIG: &str = "write";
 pub const FAIL: &str = "edit";
 
+/// A valid PNG of about 3.9 MB (the host's tools accept images up to 3,932,160
+/// bytes): stored (uncompressed) deflate blocks of pseudo-random pixels, so it stays
+/// this large. Its base64 form is about 5.2 MB, above one IPC frame.
+pub fn huge_png() -> Vec<u8> {
+    const WIDTH: u32 = 1024;
+    const HEIGHT: u32 = 1270;
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut raw = Vec::with_capacity((1 + 3 * WIDTH as usize) * HEIGHT as usize);
+    for _ in 0..HEIGHT {
+        raw.extend_from_slice(&[0u8]);
+        for _ in 0..3 * WIDTH {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw.push((state >> 24) as u8);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(block) = chunks.next() {
+        zlib.push(u8::from(chunks.peek().is_none()));
+        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let crc = |bytes: &[u8]| {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    };
+    let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc(&body).to_be_bytes());
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend_from_slice(&WIDTH.to_be_bytes());
+    header.extend_from_slice(&HEIGHT.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
 /// A 1x1 PNG.
 pub const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// What every host tool of the rig says about itself, as the catalog must carry it.
+pub const HOST_TOOL_DESCRIPTION: &str = "A host tool of the SDK backend E2E";
+
+pub fn host_tool_schema() -> Value {
+    json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
+}
 
 pub fn bundle_dir() -> PathBuf {
     std::env::var_os("EVORCH_CLAUDE_AGENT_SDK_BUNDLE")
@@ -86,11 +157,11 @@ impl Tool for HostTool {
     }
 
     fn description(&self) -> &str {
-        "A host tool of the SDK backend E2E"
+        HOST_TOOL_DESCRIPTION
     }
 
     fn schema(&self) -> Value {
-        json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
+        host_tool_schema()
     }
 
     fn permissions(&self) -> Permissions {
@@ -106,9 +177,14 @@ impl Tool for HostTool {
         let path = input["path"].as_str().unwrap_or_default();
         Ok(match self.kind {
             Kind::Read => ToolResult::success(format!("contents of {path}")),
+            // The path `huge.png` asks for an image near the host's own limit.
             Kind::Shot => ToolResult::success("a screenshot").with_image(ToolImage {
                 media_type: "image/png".into(),
-                data: PNG.into(),
+                data: if path == "huge.png" {
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, huge_png())
+                } else {
+                    PNG.into()
+                },
                 path: None,
             }),
             Kind::Big => ToolResult::success("line of a long output\n".repeat(60_000)),
@@ -248,18 +324,24 @@ impl Rig {
 
     /// `configure` may add an approval gate or a policy to the executor.
     pub async fn start_with(configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>)) -> Self {
-        Self::start_inner(false, configure).await
+        Self::start_inner(false, configure, |_| {}).await
+    }
+
+    /// `adjust` may change the configuration before the model is composed from it.
+    pub async fn start_configured(adjust: impl FnOnce(&mut Config)) -> Self {
+        Self::start_inner(false, |_, _| {}, adjust).await
     }
 
     /// The product's own instructions (the real prompt catalog) and tools (the standard
     /// tool set plus the runtime's meta operations) instead of the test tools.
     pub async fn start_product() -> Self {
-        Self::start_inner(true, |_, _| {}).await
+        Self::start_inner(true, |_, _| {}, |_| {}).await
     }
 
     async fn start_inner(
         product: bool,
         configure: impl FnOnce(&mut ToolExecutor, &Arc<EventBus>),
+        adjust: impl FnOnce(&mut Config),
     ) -> Self {
         let mock = mock::Mock::start().await;
         let dir = test_socket_dir::SplitDir::new();
@@ -270,7 +352,8 @@ impl Rig {
         providers::provider::claude_agent_sdk::install_host_services(ledger.clone(), &work_base)
             .unwrap();
         let bus = Arc::new(EventBus::new(1024));
-        let config = config_with(sdk_profile(&mock, ca));
+        let mut config = config_with(sdk_profile(&mock, ca));
+        adjust(&mut config);
         let model = compose_model(&config, &bus).expect("the SDK profile composes");
         let executed = Arc::new(Executed::default());
         let mut executor = if product {
@@ -313,6 +396,17 @@ impl Rig {
     }
 
     pub fn spawn(&self, prompt: &str) -> RunId {
+        self.spawn_with_effort(prompt, None)
+    }
+
+    /// Like [`Self::spawn`], but the model is chosen by the worker role's route, so the
+    /// role's generation settings apply.
+    pub fn spawn_routed(&self, prompt: &str) -> RunId {
+        self.runtime
+            .delegate_background(Role::Worker, prompt.to_owned(), RunConfig::default())
+    }
+
+    pub fn spawn_with_effort(&self, prompt: &str, effort: Option<&str>) -> RunId {
         self.runtime.delegate_background(
             Role::Worker,
             prompt.to_owned(),
@@ -320,7 +414,7 @@ impl Rig {
                 model_preference: Some(ModelPreference {
                     profile: PROFILE.into(),
                     model: Some(MODEL.into()),
-                    reasoning_effort: None,
+                    reasoning_effort: effort.map(str::to_owned),
                     daybreak: Default::default(),
                     speed: Default::default(),
                 }),

@@ -79,6 +79,7 @@ pub(super) struct RunSession {
     pub model: String,
     pub system_digest: String,
     pub catalog_digest: String,
+    pub generation: super::client::Generation,
     /// Shapes of the host messages the session already holds, in order.
     pub history: Vec<String>,
     /// Call IDs of the last assistant batch, until the host answers them.
@@ -94,6 +95,7 @@ impl RunSession {
         model: String,
         system_digest: String,
         catalog_digest: String,
+        generation: super::client::Generation,
     ) -> Self {
         Self {
             bridge: Some(bridge),
@@ -102,6 +104,7 @@ impl RunSession {
             model,
             system_digest,
             catalog_digest,
+            generation,
             history: Vec::new(),
             pending: Vec::new(),
             turns: 0,

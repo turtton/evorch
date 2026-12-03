@@ -668,9 +668,15 @@ pub struct ProviderProfileConfig {
 }
 
 impl ProviderProfileConfig {
-    /// この種別の quota を取得できるか。
+    /// この profile の quota を取得できるか。種別が対応していても、`agent-sdk` の
+    /// profile は取得しない (取得は native の認証・refresh で実サービスへ接続するため。
+    /// ADR 0048: offline 指定の profile は実サービスへ送信しない)。
     pub fn quota_supported(&self) -> bool {
         self.provider_type.quota_supported()
+            && !matches!(
+                self.backend,
+                Some(super::ProviderBackendConfig::AgentSdk { .. })
+            )
     }
 
     /// フッターに quota を表示するか (明示値、なければ種別の既定。取得できない種別は常に false)。

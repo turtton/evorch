@@ -71,7 +71,7 @@ impl ClaudeAgentSdkClient {
         Ok((bundle, upstream))
     }
 
-    fn validate(request: &ChatRequest) -> Result<String, ProviderError> {
+    fn validate(request: &ChatRequest) -> Result<(String, Generation), ProviderError> {
         let Some(observation) = &request.observation else {
             return Err(unavailable("a request needs the run it belongs to"));
         };
@@ -90,7 +90,60 @@ impl ClaudeAgentSdkClient {
                 "structured output, service tiers, access programs and tool-choice limits cannot be honoured",
             ));
         }
-        Ok(observation.run_id.clone())
+        Ok((observation.run_id.clone(), Generation::of(request)?))
+    }
+}
+
+/// What the host asked for in generation settings, as far as the SDK can honour it.
+/// A setting it cannot honour is refused before anything is sent, never ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Generation {
+    /// The CLI's output cap (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`); `None` keeps its own.
+    pub max_output_tokens: Option<u64>,
+    /// The SDK's `effort` option; `None` keeps its own.
+    pub effort: Option<String>,
+}
+
+/// The efforts the SDK's `effort` option takes. `none` (thinking off) has no option.
+const SDK_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+impl Generation {
+    fn of(request: &ChatRequest) -> Result<Self, ProviderError> {
+        if request.temperature.is_some() {
+            return Err(unavailable(
+                "a temperature cannot be honoured (the SDK has no such option); remove it from this profile's role or category",
+            ));
+        }
+        if request.max_tokens == Some(0) {
+            return Err(unavailable(
+                "an output limit of 0 tokens cannot be honoured",
+            ));
+        }
+        let effort = match request.reasoning_effort.as_deref() {
+            None => None,
+            Some(level)
+                if SDK_EFFORTS.contains(&level)
+                    && crate::provider::claude::effort_levels(&request.model).contains(&level) =>
+            {
+                Some(level.to_owned())
+            }
+            Some(level) => {
+                return Err(unavailable(format!(
+                    "the reasoning effort {level:?} cannot be honoured for {} (supported here: {})",
+                    request.model,
+                    crate::provider::claude::effort_levels(&request.model)
+                        .iter()
+                        .filter(|level| SDK_EFFORTS.contains(level))
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        };
+        Ok(Self {
+            max_output_tokens: request.max_tokens,
+            effort,
+        })
     }
 }
 
@@ -150,11 +203,12 @@ impl ProviderClient for ClaudeAgentSdkClient {
         _auth: &ProviderAuth,
         request: &ChatRequest,
     ) -> Result<DeltaStream, ProviderError> {
-        let run_id = Self::validate(request)?;
+        let (run_id, generation) = Self::validate(request)?;
         let (reservation, taken) = hub::take(&run_id).map_err(unavailable)?;
         let step = Step {
             settings: self.settings.clone(),
             run_id,
+            generation,
             model: request.model.clone(),
             system: convert::system_text(&request.messages),
             tools: request.tools.clone(),
@@ -205,6 +259,7 @@ struct Step {
     run_id: String,
     model: String,
     system: String,
+    generation: Generation,
     tools: Vec<crate::ToolSpec>,
     /// The conversation without the instructions.
     messages: Vec<crate::Message>,
@@ -271,14 +326,16 @@ async fn run_step(
         || session.model != step.model
         || session.system_digest != system_digest
         || session.catalog_digest != catalog_digest
+        || session.generation != step.generation
     {
         return Err(unavailable(
-            "the profile, model, instructions or tool catalog changed under a live session; it \
+            "the profile, model, instructions, tool catalog, output limit or reasoning effort changed under a live session; it \
              cannot be reseeded in this build",
         ));
     }
     let plan = convert::plan(&conversation, &session.history, &session.pending)?;
     let mut outstanding = Vec::new();
+    let mut awaiting_input = None;
     match plan.input {
         Input::Turn(text) => {
             session.turns += 1;
@@ -289,10 +346,22 @@ async fn run_step(
                 .await
                 .map_err(bridge_error)?;
         }
-        Input::Results(results) => outstanding = results,
+        Input::Results { results, queued } => {
+            if let Some(text) = queued {
+                session.turns += 1;
+                let input_id = format!("q{}", session.turns);
+                session
+                    .bridge()
+                    .queue_input(&input_id, &text)
+                    .await
+                    .map_err(bridge_error)?;
+                awaiting_input = Some(input_id);
+            }
+            outstanding = results;
+        }
     }
     session.pending.clear();
-    let done = pump(session.bridge(), outstanding, observer, tx).await?;
+    let done = pump(session.bridge(), outstanding, awaiting_input, observer, tx).await?;
     session.history.extend(plan.consumed);
     session.history.push(convert::shape(&done.response.message));
     session.pending = done.calls;
@@ -329,7 +398,7 @@ async fn start_session(
         unavailable(format!("the session directory cannot be created: {error}"))
     })?;
     let work = WorkDir(work_dir.clone());
-    let config = BridgeConfig::offline(
+    let mut config = BridgeConfig::offline(
         bundle,
         work_dir,
         step.model.clone(),
@@ -338,6 +407,8 @@ async fn start_session(
         host.ledger,
         upstream,
     );
+    config.max_output_tokens = step.generation.max_output_tokens;
+    config.effort = step.generation.effort.clone();
     let bridge = BridgeSession::start(config).await.map_err(bridge_error)?;
     Ok(Box::new(RunSession::new(
         bridge,
@@ -346,6 +417,7 @@ async fn start_session(
         step.model.clone(),
         system_digest.to_owned(),
         catalog_digest.to_owned(),
+        step.generation.clone(),
     )))
 }
 
@@ -377,6 +449,7 @@ struct Done {
 async fn pump(
     bridge: &mut BridgeSession,
     mut outstanding: Vec<HostResult>,
+    mut awaiting_input: Option<String>,
     observer: &mut AttemptObserver,
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<Done, ProviderError> {
@@ -396,6 +469,11 @@ async fn pump(
                 usage,
                 ..
             } => {
+                if awaiting_input.is_some() {
+                    return Err(unavailable(
+                        "the SDK ran an inference without the user input queued for it; the input would be lost",
+                    ));
+                }
                 if finished.is_some() {
                     return Err(unavailable(
                         "the SDK ran an inference step the host did not ask for",
@@ -442,6 +520,11 @@ async fn pump(
                         SystemTime::now(),
                     ));
                 }
+                if awaiting_input.is_some() {
+                    return Err(unavailable(
+                        "the turn ended without taking the user input queued for it; the input would be lost",
+                    ));
+                }
                 return finished
                     .map(|step| Done {
                         response: step.response,
@@ -456,6 +539,14 @@ async fn pump(
                     rejected: status.as_deref() == Some("rejected"),
                     resets_at,
                 });
+            }
+            BridgeFrame::InputConsumed { input_id } => {
+                if awaiting_input.as_deref() != Some(input_id.as_str()) {
+                    return Err(unavailable(format!(
+                        "the SDK reports input {input_id} as taken, which the host did not queue"
+                    )));
+                }
+                awaiting_input = None;
             }
             BridgeFrame::SessionInit { .. } => {}
             BridgeFrame::Rejected { reason, .. } => {
@@ -546,5 +637,48 @@ mod tests {
         let error = refusal(request("agent", image)).await;
         assert!(error.contains("text only"), "{error}");
         assert_eq!(hub::live_sessions(), 0);
+    }
+
+    fn generation(model: &str, extra: serde_json::Value) -> Result<Generation, ProviderError> {
+        let mut request = request("agent", json!([{"type": "text", "text": "hi"}]));
+        request.model = model.to_owned();
+        let mut value = serde_json::to_value(&request).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Generation::of(&serde_json::from_value(value).unwrap())
+    }
+
+    #[test]
+    fn generation_settings_are_passed_on_or_refused_never_ignored() {
+        let ok = generation(
+            "claude-sonnet-4-6",
+            json!({"reasoning_effort": "max", "max_tokens": 4096}),
+        )
+        .unwrap();
+        assert_eq!(ok.max_output_tokens, Some(4096));
+        assert_eq!(ok.effort.as_deref(), Some("max"));
+        let none = generation("claude-sonnet-4-6", json!({"max_tokens": null})).unwrap();
+        assert_eq!((none.max_output_tokens, none.effort), (None, None));
+
+        let refused = |model: &str, extra: serde_json::Value| {
+            generation(model, extra).unwrap_err().to_string()
+        };
+        assert!(refused("claude-sonnet-4-6", json!({"temperature": 0.2})).contains("temperature"));
+        assert!(refused("claude-sonnet-4-6", json!({"max_tokens": 0})).contains("0 tokens"));
+        // `none` has no SDK option; `xhigh` is not offered for this model; an unknown model has no efforts.
+        for (model, effort) in [
+            ("claude-sonnet-4-6", "none"),
+            ("claude-sonnet-4-6", "xhigh"),
+            ("claude-sonnet-4-6", "turbo"),
+            ("claude-test", "high"),
+        ] {
+            let error = refused(model, json!({"reasoning_effort": effort}));
+            assert!(
+                error.contains("reasoning effort") && error.contains(effort),
+                "{error}"
+            );
+        }
     }
 }

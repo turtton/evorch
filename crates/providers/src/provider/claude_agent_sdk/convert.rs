@@ -95,7 +95,13 @@ pub(super) struct HostResult {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Input {
     Turn(String),
-    Results(Vec<HostResult>),
+    /// Answers for the waiting batch, and the user-side text that came with them in
+    /// the host's order. The text is handed to the SDK before the results are
+    /// returned, so that it attaches to the same inference as the results.
+    Results {
+        results: Vec<HostResult>,
+        queued: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,7 +150,8 @@ pub(super) fn plan(
     let input = if pending.is_empty() {
         Input::Turn(turn_text(tail)?)
     } else {
-        Input::Results(results(tail, pending)?)
+        let (results, queued) = results(tail, pending)?;
+        Input::Results { results, queued }
     };
     Ok(Plan { input, consumed })
 }
@@ -181,8 +188,11 @@ fn turn_text(tail: &[&Message]) -> Result<String, ProviderError> {
     Ok(text)
 }
 
-fn results(tail: &[&Message], pending: &[String]) -> Result<Vec<HostResult>, ProviderError> {
+type Answered = (Vec<HostResult>, Option<String>);
+
+fn results(tail: &[&Message], pending: &[String]) -> Result<Answered, ProviderError> {
     let mut answered: Vec<HostResult> = Vec::new();
+    let mut texts: Vec<&str> = Vec::new();
     for message in tail {
         for block in &message.content {
             let ContentBlock::ToolResult {
@@ -191,11 +201,27 @@ fn results(tail: &[&Message], pending: &[String]) -> Result<Vec<HostResult>, Pro
                 is_error,
             } = block
             else {
-                return Err(refuse(
-                    "input arrived together with tool results; the session cannot take it before \
-                     the turn that is waiting for them ends",
-                ));
+                if message.role != Role::User {
+                    return Err(refuse(
+                        "an assistant message arrived that the session did not produce",
+                    ));
+                }
+                match block {
+                    ContentBlock::Text { text } => texts.push(text),
+                    ContentBlock::Image { .. } => {
+                        return Err(refuse(
+                            "an image in a user message cannot be delivered (this backend takes text only)",
+                        ));
+                    }
+                    _ => return Err(refuse("a user message carries a block it cannot deliver")),
+                }
+                continue;
             };
+            if !texts.is_empty() {
+                return Err(refuse(
+                    "user input arrived before a tool result; the order cannot be kept",
+                ));
+            }
             if !pending.contains(tool_call_id) {
                 return Err(refuse(format!(
                     "a result for {tool_call_id} arrived but that call is not waiting"
@@ -219,7 +245,16 @@ fn results(tail: &[&Message], pending: &[String]) -> Result<Vec<HostResult>, Pro
             "the batch is not complete: {missing} has no result yet"
         )));
     }
-    Ok(answered)
+    let queued = if texts.is_empty() {
+        None
+    } else {
+        let text = texts.join("\n\n");
+        if text.trim().is_empty() {
+            return Err(refuse("the user input that came with the results is empty"));
+        }
+        Some(text)
+    };
+    Ok((answered, queued))
 }
 
 fn tool_content(content: &[ToolResultContent]) -> Vec<ToolContent> {
@@ -494,7 +529,7 @@ mod tests {
             result("a", false),
         ];
         let pending = ["a".to_owned(), "b".to_owned()];
-        let Input::Results(results) = plan(&refs(&all), &shapes(&history), &pending)
+        let Input::Results { results, queued } = plan(&refs(&all), &shapes(&history), &pending)
             .unwrap()
             .input
         else {
@@ -505,6 +540,59 @@ mod tests {
             .map(|r| (r.call_id.as_str(), r.is_error))
             .collect();
         assert_eq!(order, [("b", true), ("a", false)]);
+        assert_eq!(queued, None);
+    }
+
+    #[test]
+    fn input_that_comes_with_the_results_is_kept_in_order_and_queued_not_dropped() {
+        let history = [user("go"), assistant_calling(&["a"])];
+        let pending = ["a".to_owned()];
+        let all = [
+            user("go"),
+            assistant_calling(&["a"]),
+            result("a", false),
+            user("first follow-up"),
+            user("second follow-up"),
+        ];
+        let plan = plan(&refs(&all), &shapes(&history), &pending).unwrap();
+        let Input::Results { results, queued } = plan.input else {
+            panic!("expected results")
+        };
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            queued.as_deref(),
+            Some("first follow-up\n\nsecond follow-up")
+        );
+        assert_eq!(
+            plan.consumed,
+            shapes(&all[2..]),
+            "all of it is consumed together"
+        );
+        let before = [
+            user("go"),
+            assistant_calling(&["a"]),
+            user("too early"),
+            result("a", false),
+        ];
+        assert!(detail(plan_of(&before, &history, &pending)).contains("order"));
+        let image = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "AA".into(),
+            }],
+        };
+        let with_image = [
+            user("go"),
+            assistant_calling(&["a"]),
+            result("a", false),
+            image,
+        ];
+        assert!(detail(plan_of(&with_image, &history, &pending)).contains("text only"));
+    }
+
+    fn plan_of(all: &[Message], history: &[Message], pending: &[String]) -> ProviderError {
+        plan(&refs(all), &shapes(history), pending).unwrap_err()
     }
 
     #[test]
@@ -526,10 +614,6 @@ mod tests {
             .contains("twice")
         );
         assert!(check(vec![result("a", false), result("zzz", false)]).contains("zzz"));
-        assert!(
-            check(vec![result("a", false), result("b", false), user("hello")])
-                .contains("input arrived together")
-        );
     }
 
     #[test]

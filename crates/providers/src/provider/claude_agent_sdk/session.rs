@@ -33,7 +33,7 @@ use super::{
     bundle::{BridgeBundle, BundleError},
     protocol::{
         BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, Isolation, McpServerStatus,
-        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode,
+        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode, tool_result_frames,
     },
 };
 
@@ -110,6 +110,9 @@ pub struct BridgeConfig {
     pub system_prompt: String,
     pub catalog: Vec<CatalogTool>,
     pub mcp_timeout_ms: u64,
+    /// Output cap and reasoning effort of the session; `None` leaves the SDK's own.
+    pub max_output_tokens: Option<u64>,
+    pub effort: Option<String>,
     /// Where the child's only permitted destination, `api.anthropic.com:443`,
     /// is really connected.
     pub upstream: LoopbackUpstream,
@@ -140,6 +143,8 @@ impl BridgeConfig {
             system_prompt,
             catalog,
             mcp_timeout_ms: DEFAULT_MCP_TIMEOUT_MS,
+            max_output_tokens: None,
+            effort: None,
             upstream,
             ledger,
             bwrap_program: None,
@@ -401,6 +406,8 @@ impl BridgeSession {
             system_prompt: config.system_prompt.clone(),
             catalog: config.catalog.clone(),
             mcp_timeout_ms: config.mcp_timeout_ms,
+            max_output_tokens: config.max_output_tokens,
+            effort: config.effort.clone(),
             cli: CliLaunch {
                 path: bundle.cli().to_string_lossy().into_owned(),
                 library_path: bundle.library_path().to_string_lossy().into_owned(),
@@ -483,6 +490,18 @@ impl BridgeSession {
         .await
     }
 
+    /// Hands user-side text to the turn that waits for tool results.
+    ///
+    /// # Errors
+    /// The pipe is closed.
+    pub async fn queue_input(&mut self, input_id: &str, text: &str) -> Result<(), BridgeError> {
+        self.send(&HostFrame::QueueInput {
+            input_id: input_id.to_owned(),
+            text: text.to_owned(),
+        })
+        .await
+    }
+
     /// Answers one pending MCP call, exactly once. The host calls this only after
     /// its own approval and execution decided what the result is.
     ///
@@ -494,15 +513,16 @@ impl BridgeSession {
         content: Vec<ToolContent>,
         is_error: bool,
     ) -> Result<(), BridgeError> {
+        // Before the call is taken off the pending list: a result the bridge cannot
+        // carry is an error of this step, not an answered call.
+        let frames = tool_result_frames(call_id, &content, is_error)?;
         if !self.pending.remove(call_id) {
             return Err(BridgeError::UnknownCall(call_id.to_owned()));
         }
-        self.send(&HostFrame::ToolResult {
-            call_id: call_id.to_owned(),
-            content,
-            is_error,
-        })
-        .await
+        for frame in &frames {
+            self.send(frame).await?;
+        }
+        Ok(())
     }
 
     pub fn pending_calls(&self) -> impl Iterator<Item = &str> {
