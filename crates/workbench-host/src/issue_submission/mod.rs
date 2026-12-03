@@ -1,5 +1,7 @@
 mod gh;
 mod render;
+#[cfg(test)]
+pub(crate) mod runner_seam;
 mod service;
 mod setup;
 

@@ -892,8 +892,15 @@ async fn a_boundary_pass_reports_its_stages_through_the_cores_events_and_never_r
         write_boundary_config(root, mode);
         let model = Arc::new(Model::default());
         model.gate_review.store(true, Ordering::SeqCst);
-        let (mut boot, roots) =
-            open_boundary_core(&dir, &model, &["core-thread", "other-thread"]).await;
+        // The host's `gh` runner is the recording one: nothing of the issue path may even
+        // be attempted, and the recorder is known to be the one the service holds.
+        let runner = Arc::new(crate::issue_submission::runner_seam::RecordingRunner::default());
+        let (mut boot, roots) = crate::issue_submission::runner_seam::scope(
+            runner.clone(),
+            open_boundary_core(&dir, &model, &["core-thread", "other-thread"]),
+        )
+        .await;
+        assert_eq!(runner.adopted(), 1, "{mode}: the service took the recorder");
         let mut subscription = boot
             .host
             .lock()
@@ -949,6 +956,11 @@ async fn a_boundary_pass_reports_its_stages_through_the_cores_events_and_never_r
                 .unwrap();
             assert_eq!(count, 0, "{mode}: nothing enters {table}");
         }
+        assert_eq!(
+            runner.calls(),
+            Vec::<Vec<String>>::new(),
+            "{mode}: no gh command (auth, create or any other) was requested"
+        );
     }
 
     // A job that fails is shown as failed, and the conversation is unaffected.
