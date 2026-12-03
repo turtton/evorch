@@ -142,18 +142,39 @@ impl Palette {
     }
 }
 
+#[cfg(test)]
+// GUI unit tests render on their own test threads, so isolate installed palettes there.
+std::thread_local! {
+    static CURRENT: std::cell::Cell<Palette> = const {
+        std::cell::Cell::new(Palette::graphite())
+    };
+}
+
+#[cfg(not(test))]
 static CURRENT: std::sync::RwLock<Palette> = std::sync::RwLock::new(Palette::graphite());
 
 pub fn palette() -> Palette {
-    *CURRENT
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    #[cfg(test)]
+    {
+        CURRENT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        *CURRENT
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 pub fn install_palette(p: Palette) {
-    *CURRENT
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = p;
+    #[cfg(test)]
+    CURRENT.with(|current| current.set(p));
+    #[cfg(not(test))]
+    {
+        *CURRENT
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = p;
+    }
 }
 pub const STATUS_STROKE: f32 = 1.0;
 
