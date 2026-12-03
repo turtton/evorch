@@ -37,6 +37,12 @@ struct Workers {
     index_owner: Option<thread_index::ThreadIndexOwner>,
     tasks: Vec<JoinHandle<()>>,
 }
+type RestartDrainReports = (DrainReport, DrainReport);
+type StorageDrainTask = JoinHandle<(
+    OwnedStorageBridge,
+    Result<Option<RestartDrainReports>, String>,
+)>;
+
 /// Owned, non-serializable cleanup state. No method grants exec permission.
 /// A timed-out join remains in this owner; no abort/detach/discard fallback.
 pub struct PlannedExit {
@@ -47,7 +53,7 @@ pub struct PlannedExit {
     joining: Option<JoinHandle<(Workers, Result<(), String>)>>,
     fence: Option<JoinHandle<()>>,
     bridge: Option<OwnedStorageBridge>,
-    flushing: Option<JoinHandle<(OwnedStorageBridge, Result<(), String>)>>,
+    flushing: Option<StorageDrainTask>,
     writer: storage::StorageHandle,
     completed: Option<ExitStage>,
     failure: Option<String>,
@@ -260,9 +266,7 @@ impl CleanStopExit {
     }
 }
 
-fn drain_restart_bridge(
-    bridge: &mut OwnedStorageBridge,
-) -> Result<(DrainReport, DrainReport), String> {
+fn drain_restart_bridge(bridge: &mut OwnedStorageBridge) -> Result<RestartDrainReports, String> {
     // Always join the subscriber, even when the flush report or ACK failed.
     let flushed = bridge.flush_report();
     let tail = bridge.shutdown_report();
@@ -274,6 +278,37 @@ fn drain_restart_bridge(
         }
     };
     Ok((checked(flushed)?, checked(tail)?))
+}
+
+fn warn_planned_drain_rejections(flushed: &DrainReport, tail: &DrainReport) {
+    if let Some(sample) = flushed.first_oversize().or_else(|| tail.first_oversize()) {
+        let rejected = flushed
+            .rejected_oversize()
+            .saturating_add(tail.rejected_oversize());
+        tracing::warn!(
+            target: "evorch_core::restart_diagnostic",
+            rejected,
+            kind = sample.kind,
+            subkind = sample.subkind,
+            actual = sample.actual,
+            max = sample.max,
+            "planned restart drained storage after oversized stream events were rejected"
+        );
+    }
+    if let Some(sample) = flushed.first_secret().or_else(|| tail.first_secret()) {
+        let rejected = flushed
+            .rejected_secret()
+            .saturating_add(tail.rejected_secret());
+        tracing::warn!(
+            target: "evorch_core::restart_diagnostic",
+            rejected,
+            kind = sample.kind,
+            subkind = sample.subkind,
+            field = sample.field,
+            rule = %sample.rule,
+            "planned restart drained storage after secret guard rejected stream events"
+        );
+    }
 }
 
 impl PlannedExit {
@@ -473,22 +508,29 @@ impl PlannedExit {
                 if self.flushing.is_none() {
                     let mut bridge = self.bridge.take().ok_or("planned bridge missing")?;
                     self.flushing = Some(tokio::task::spawn_blocking(move || {
-                        let mut failure = None;
-                        remember(&mut failure, bridge.flush().map_err(|e| e.to_string()));
-                        // The same task may outlive its M2 budget. Always reclaim
-                        // the subscriber, including a late failed/unknown ACK;
-                        // cleanup must not inherit an unjoined short-circuit.
-                        remember(
-                            &mut failure,
-                            bridge.try_shutdown().map_err(|e| e.to_string()),
-                        );
-                        if !bounded || failure.is_none() {
+                        let writer_barrier = |bridge: &OwnedStorageBridge| {
                             tracing::debug!(target: "restart_drain", phase = "writer_barrier_begin");
                             let result = bridge.handle().barrier().map_err(|e| e.to_string());
                             tracing::debug!(target: "restart_drain", phase = "writer_barrier_end", ok = result.is_ok());
-                            remember(&mut failure, result);
-                        }
-                        let result = failure.map_or(Ok(()), Err);
+                            result
+                        };
+                        let result = if bounded {
+                            drain_restart_bridge(&mut bridge).and_then(|reports| {
+                                writer_barrier(&bridge)?;
+                                Ok(Some(reports))
+                            })
+                        } else {
+                            // A new cleanup drain is strict and still attempts
+                            // both the subscriber join and writer barrier on failure.
+                            let mut failure = None;
+                            remember(&mut failure, bridge.flush().map_err(|e| e.to_string()));
+                            remember(
+                                &mut failure,
+                                bridge.try_shutdown().map_err(|e| e.to_string()),
+                            );
+                            remember(&mut failure, writer_barrier(&bridge));
+                            failure.map_or(Ok(None), Err)
+                        };
                         (bridge, result)
                     }));
                 }
@@ -505,7 +547,10 @@ impl PlannedExit {
                 self.flushing = None;
                 let (bridge, result) = joined.map_err(|_| "planned bridge worker panicked")?;
                 self.bridge = Some(bridge);
-                result?;
+                let reports = result?;
+                if bounded && let Some((flushed, tail)) = reports {
+                    warn_planned_drain_rejections(&flushed, &tail);
+                }
             }
         }
         Ok(())

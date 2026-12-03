@@ -172,9 +172,38 @@ async fn stop_before_atomic_capture_cancels_planned_attempt_and_stale_capture_is
 }
 #[tokio::test]
 async fn capture_commit_failure_is_failed_closed_before_any_m2_stage() {
+    capture_commit_failure(false).await;
+}
+
+#[tokio::test]
+async fn cleanup_started_after_capture_failure_keeps_strict_event_size_error() {
+    capture_commit_failure(true).await;
+}
+
+async fn capture_commit_failure(oversize: bool) {
     let (_dir, mut host) = boot().await;
     let witness = cleanup_service(&mut host);
     let core = RestartCoordinator::new(&host);
+    let expected_cleanup = if oversize {
+        let event = event_bus::Event::new(event_bus::DiagnosticEvent {
+            source: "test".into(),
+            severity: event_bus::DiagnosticSeverity::Warning,
+            code: "cleanup-drain-fixture".into(),
+            detail: "x".repeat(300 * 1024),
+            run_id: None,
+            thread_id: None,
+            call_id: None,
+        });
+        let error = storage::StorageError::LimitExceeded {
+            limit: storage::LimitKind::EventSize,
+            actual: serde_json::to_vec(&event.kind).unwrap().len() as u64,
+            max: host.storage_config().hard_limits.max_event_bytes,
+        };
+        host.runtime.event_bus().emit(event);
+        Err(error.to_string())
+    } else {
+        Ok(())
+    };
     let id = core.request_planned(BTreeMap::new()).unwrap();
     core.wait_sealed(id).await.unwrap();
     let tx = transaction(&host);
@@ -193,7 +222,11 @@ async fn capture_commit_failure_is_failed_closed_before_any_m2_stage() {
     core.transition_to_shutdown();
     shutdown_joins_service(&mut host, witness).await;
     let resources = core.0.state.lock().unwrap().finalization.clone().unwrap();
-    assert!(resources.lock().await.cleanup().await.is_ok());
+    assert_eq!(resources.lock().await.cleanup().await, expected_cleanup);
+    if oversize {
+        assert_eq!(resources.lock().await.cleanup().await, expected_cleanup);
+        assert_eq!(core.0.state.lock().unwrap().completed_stage, None);
+    }
     assert!(host.spawn_ledger.is_fenced());
 }
 #[tokio::test]
