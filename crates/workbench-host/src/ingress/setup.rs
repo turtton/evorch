@@ -152,6 +152,22 @@ impl CommandHost {
         let payload = json.pointer("/payload/payload").unwrap_or(&Value::Null);
         let mut targets = Targets::default();
         targets.collect(payload);
+        let explicit_setup = targets.projects.contains(&setup::PROJECT);
+        if runtime.setup_workspace().is_none()
+            && !self
+                .projects
+                .entries()
+                .iter()
+                .any(|(id, _)| id.as_str() == setup::PROJECT)
+        {
+            // An embedded host without setup should not need a workspace
+            // document to classify ordinary lane commands.
+            return if explicit_setup {
+                Err(setup::denied())
+            } else {
+                Ok(())
+            };
+        }
         let document = if targets.threads.is_empty() {
             None
         } else {
@@ -161,7 +177,7 @@ impl CommandHost {
                     .map_err(|_| setup::unavailable())?,
             )
         };
-        let reserved = targets.projects.contains(&setup::PROJECT)
+        let reserved = explicit_setup
             || targets.paths.iter().any(|path| {
                 runtime.setup_workspace().is_some_and(|root| {
                     let path = std::path::Path::new(path);

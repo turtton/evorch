@@ -540,8 +540,11 @@ impl AgentRuntime {
                 &execution,
             );
         }
-        let role = Role::from_name(&descriptor.role)
-            .map_err(|error| fail(RunRestoreFailure::UnsupportedConfig(error.to_string())))?;
+        let role = Role::from_name(&descriptor.role).map_err(|_| {
+            fail(RunRestoreFailure::CorruptContext(
+                CorruptContextError::goal_identity(),
+            ))
+        })?;
         if previous.is_some_and(|(previous_role, _)| previous_role != role)
             || record.role != descriptor.role
             || descriptor.parent_run_id.is_some()
