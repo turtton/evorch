@@ -104,6 +104,27 @@ async fn history_restore_checks_both_record_and_descriptor_flags() {
     );
 }
 
+async fn wait_for_restored_root(events: &mut event_bus::EventReceiver, root: RunId) {
+    let root = root.to_string();
+    loop {
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to,
+            ..
+        }) = events.recv().await.unwrap().kind
+            && run_id == root
+        {
+            match to {
+                AgentRunPhase::Waiting => return,
+                AgentRunPhase::Done | AgentRunPhase::Error | AgentRunPhase::Stopped => {
+                    panic!("root terminated during restore: {to:?}")
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn continue_root_after_restart_renews_authority_and_keeps_root_identity() {
     let fixture = Fixture::new();
@@ -118,21 +139,7 @@ async fn continue_root_after_restart_renews_authority_and_keeps_root_identity() 
             .unwrap(),
         root
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if matches!(
-                events.recv().await.unwrap().kind,
-                event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                    to: AgentRunPhase::Waiting,
-                    ..
-                })
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_restored_root(&mut events, root).await;
     assert_eq!(
         restarted.inspect_agent(root).unwrap().role_name,
         Role::Orchestrator.name()
@@ -170,21 +177,7 @@ async fn root_reference_memory_is_renewed_not_restored() {
     restarted
         .continue_goal(root, "fresh default authority".into(), RunConfig::default())
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if matches!(
-                events.recv().await.unwrap().kind,
-                event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
-                    to: AgentRunPhase::Waiting,
-                    ..
-                })
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_restored_root(&mut events, root).await;
     restarted.cancel(root).unwrap();
     restarted.wait(root).await.unwrap();
     // With no current memory grant, the next checkpoint has no renewal requirement.
