@@ -974,7 +974,7 @@ async fn issue_submission_migration_preserves_all_fences_scope_and_report_replay
     drop(service);
     _storage.close();
     let conn = rusqlite::Connection::open(dir.path().join("test.sqlite")).unwrap();
-    conn.execute_batch(include_str!("../../../../storage/undo/undo_v101.sql"))
+    conn.execute_batch(include_str!("../../../../storage/undo/undo_v103.sql"))
         .unwrap();
     conn.execute_batch(include_str!("../../../../storage/undo/undo_v100.sql"))
         .unwrap();
