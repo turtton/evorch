@@ -145,6 +145,18 @@ async fn until(
     }
 }
 
+/// Frames the bridge had already queued (a rate-limit report, say) come before the
+/// end of the pipe.
+async fn drain_to_eof(session: &mut BridgeSession) {
+    loop {
+        match session.next_frame().await {
+            Ok(_) => {}
+            Err(BridgeError::Eof { .. }) => return,
+            Err(error) => panic!("expected the pipe to end, got {error}"),
+        }
+    }
+}
+
 async fn run_turn(session: &mut BridgeSession, id: &str, text: &str) -> Vec<BridgeFrame> {
     session.send_turn(id, text).await.unwrap();
     until(session, |f| matches!(f, BridgeFrame::TurnResult { .. })).await
@@ -454,10 +466,7 @@ async fn an_mcp_timeout_kills_the_cli_before_any_followup_inference() {
     };
     assert_eq!(code, "mcp_tool_timeout", "{frames:#?}");
     // The bridge exits right after reporting.
-    assert!(matches!(
-        rig.session.next_frame().await,
-        Err(BridgeError::Eof { .. })
-    ));
+    drain_to_eof(&mut rig.session).await;
     assert_all_gone(&pids).await;
     assert_eq!(
         rig.mock.requests().len(),
@@ -489,10 +498,7 @@ async fn cancelling_from_the_host_leaves_no_descendant() {
     let pids: Vec<u32> = before.iter().map(|p| p.pid).collect();
     let handle = rig.session.kill_handle();
     handle.kill().unwrap();
-    assert!(matches!(
-        rig.session.next_frame().await,
-        Err(BridgeError::Eof { .. })
-    ));
+    drain_to_eof(&mut rig.session).await;
     rig.session.kill().await.unwrap();
     assert_all_gone(&pids).await;
     assert_eq!(rig.mock.requests().len(), 1);

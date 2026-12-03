@@ -89,6 +89,7 @@ fn compose_routed_model_matches_compose_runtime_output() {
                 default_model: "live".into(),
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         )]),
         routing: RoutingConfig {

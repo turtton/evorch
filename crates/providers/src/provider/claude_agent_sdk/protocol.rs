@@ -152,6 +152,25 @@ pub enum BridgeFrame {
         duration_ms: Option<u64>,
         #[serde(default)]
         usage: Value,
+        /// The HTTP status the CLI saw when the turn failed (429, 401, ...).
+        #[serde(default)]
+        api_error_status: Option<u16>,
+        /// The CLI's own short message for a failed turn.
+        #[serde(default)]
+        error_text: Option<String>,
+    },
+    /// The plan window the CLI reports (5h/7d). Observation only: it carries no
+    /// request outcome.
+    RateLimit {
+        #[serde(default)]
+        status: Option<String>,
+        /// Unix seconds at which the window resets.
+        #[serde(default)]
+        resets_at: Option<f64>,
+        #[serde(default)]
+        rate_limit_type: Option<String>,
+        #[serde(default)]
+        utilization: Option<f64>,
     },
     Rejected {
         turn_id: Option<String>,

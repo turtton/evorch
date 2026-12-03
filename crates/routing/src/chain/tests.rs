@@ -22,6 +22,7 @@ fn profile(name: &str) -> ProviderProfile {
         default_model: format!("{name}-model"),
         edit_tool: None,
         show_quota: None,
+        backend: None,
     };
     ProviderProfile::try_from((name, &config)).expect("profile")
 }

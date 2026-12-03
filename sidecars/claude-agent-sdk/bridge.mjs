@@ -325,6 +325,20 @@ async function startSession(query, start) {
             num_turns: m.num_turns,
             duration_ms: m.duration_ms,
             usage: m.usage,
+            // Why a failed turn failed: the HTTP status the CLI saw (429 and friends)
+            // and its own short message. Nothing else of the result body is forwarded.
+            api_error_status: m.is_error && Number.isInteger(m.api_error_status) ? m.api_error_status : null,
+            error_text: m.is_error && typeof m.result === "string" ? m.result.slice(0, 512) : null,
+          });
+        } else if (m.type === "rate_limit_event") {
+          // The plan's 5h/7d window as the CLI reports it; the host decides what it means.
+          const info = m.rate_limit_info ?? {};
+          send({
+            type: "rate_limit",
+            status: typeof info.status === "string" ? info.status : null,
+            resets_at: Number.isFinite(info.resetsAt) ? info.resetsAt : null,
+            rate_limit_type: typeof info.rateLimitType === "string" ? info.rateLimitType : null,
+            utilization: Number.isFinite(info.utilization) ? info.utilization : null,
           });
         }
         // `assistant`/`user` echoes are not host history and are never forwarded.

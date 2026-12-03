@@ -476,6 +476,24 @@ impl BootstrappedHost {
         let planned = claimed.is_some();
         let successor_epoch = claimed.as_ref().map(|c| c.successor_epoch());
         let spawn_ledger = sandbox::SpawnLedger::new();
+        #[cfg(target_os = "linux")]
+        {
+            // Every session the SDK backend starts is accounted for in this ledger and
+            // keeps its transcript copy under this process's own directory.
+            let base = options.ownership_root.join("claude-agent-sdk");
+            match providers::provider::claude_agent_sdk::install_host_services(
+                spawn_ledger.clone(),
+                &base,
+            ) {
+                Ok(0) => {}
+                Ok(swept) => tracing::info!(swept, "removed stale Claude Agent SDK session copies"),
+                Err(error) => tracing::warn!(
+                    %error,
+                    base = %base.display(),
+                    "stale Claude Agent SDK session copies could not be fully removed"
+                ),
+            }
+        }
         let adapters =
             adapters.unwrap_or_else(|| lane_pr::PullRequestAdapters::owned(spawn_ledger.clone()));
         let (

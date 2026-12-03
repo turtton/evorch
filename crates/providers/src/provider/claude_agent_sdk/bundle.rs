@@ -99,6 +99,45 @@ impl BridgeBundle {
         Ok(bundle)
     }
 
+    /// Opens a bundle that is a Nix store output: the directory and every path its
+    /// manifest names must resolve inside `/nix/store`, which nothing but the Nix
+    /// daemon can write. This is the only way a configured path reaches the launcher,
+    /// so a manifest cannot point the sandbox at a binary of someone else's choosing.
+    ///
+    /// # Errors
+    /// [`Self::open`]'s, or a path that resolves outside the store.
+    pub fn open_trusted(dir: &Path) -> Result<Self, BundleError> {
+        Self::open_in_store(dir, Path::new("/nix/store"))
+    }
+
+    fn open_in_store(dir: &Path, store: &Path) -> Result<Self, BundleError> {
+        let bundle = Self::open(dir)?;
+        let in_store = |path: &Path| {
+            path.canonicalize()
+                .is_ok_and(|real| real.starts_with(store))
+        };
+        let named = [
+            dir,
+            bundle.entry.as_path(),
+            bundle.node.as_path(),
+            bundle.cli.as_path(),
+            bundle.loader.as_path(),
+            bundle.library_path.as_path(),
+        ];
+        for path in named
+            .into_iter()
+            .chain(bundle.ro_paths.iter().map(PathBuf::as_path))
+        {
+            if !in_store(path) {
+                return Err(BundleError::Invalid(format!(
+                    "{} is not inside the Nix store",
+                    path.display()
+                )));
+            }
+        }
+        Ok(bundle)
+    }
+
     /// Hashes the Claude Code executable (about 200 MB; run it on a blocking thread).
     ///
     /// # Errors
@@ -216,6 +255,43 @@ mod tests {
                 .verify_cli()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn only_a_bundle_inside_the_store_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = bundle_in(dir.path(), b"abc", ABC_SHA);
+        let real = path.canonicalize().unwrap();
+        // The directory is a store for this check: everything resolves inside it.
+        assert!(BridgeBundle::open_in_store(&path, &real).is_ok());
+        // The same bundle read against another store root is refused.
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            BridgeBundle::open_in_store(&path, &elsewhere.path().canonicalize().unwrap()),
+            Err(BundleError::Invalid(_))
+        ));
+        // The real store check refuses a temporary directory outright.
+        assert!(matches!(
+            BridgeBundle::open_trusted(&path),
+            Err(BundleError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_manifest_path_that_leaves_the_store_is_refused() {
+        let store = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = bundle_in(store.path(), b"abc", ABC_SHA);
+        // One closure path points outside the store.
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path.join("bundle.json")).unwrap())
+                .unwrap();
+        manifest["ro_paths"] = serde_json::json!([store.path().join("tools"), outside.path()]);
+        std::fs::write(path.join("bundle.json"), manifest.to_string()).unwrap();
+        assert!(matches!(
+            BridgeBundle::open_in_store(&path, &store.path().canonicalize().unwrap()),
+            Err(BundleError::Invalid(_))
+        ));
     }
 
     #[test]

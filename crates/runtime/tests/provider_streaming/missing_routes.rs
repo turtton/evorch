@@ -26,6 +26,7 @@ fn configured(mock: &StreamingMockOpenAi) -> Config {
                 default_model: "gpt-4o".into(),
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         )]),
         ..Config::default()

@@ -154,3 +154,12 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 - **Ready 受理前の実効 catalog 照合。** 接続済みの `evorch` がちょうど 1 個で、その tools が host の catalog と一致しなければ `CatalogMismatch` で起動失敗（空・未接続・名前違い・不足・過剰・重複・外部 server・host catalog 空を `an_empty_unconnected_or_unexpected_effective_catalog_is_refused` で検査、正常系は E2E の全試験）。
 - **中継を作れないときの起動失敗。** `an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream`: 中継 socket のパスが `sun_path` を超える work_dir で起動すると `Spawn` エラー、ledger の登録 0、mock への到達 0、socket は残らない。
 - 再測定（同 head の別実行）では入力待ちの RSS が ready 後 約 317 MiB、1 ターン後 約 330 MiB で、上の測定（約 266–298 MiB）より大きい。ホスト負荷・実行順で揺れるため、範囲として約 266–331 MiB と読む。
+
+## 1B-a（routing・runtime 接続）
+
+- 設定は `[providers.X] backend = { type = "agent-sdk", offline_mock = { bundle, address, ca_file } }` のみ。`anthropic-subscription` 以外、loopback 以外の `address`、`/nix/store` 外の `bundle` は読み込み時の設定エラー。`offline_mock` は必須で、実サービスへ向ける表現は存在しない。`bundle` は実行時にも `BridgeBundle::open_trusted`（bundle と manifest の全パスが `/nix/store` 配下）で再検証する。
+- tool は SDK 内で実行しない。SDK の確定 batch を 1 回の `Completed(ToolUse)` として agent loop に渡し、host が許可した後に各 ToolResult を対応する MCP 呼出しへ 1 回だけ返す。
+- run の終端（`publish_terminal_relay`）で session の process group を kill し、その後に transcript 副本を削除する。core 起動時は、死んだ pid の副本ディレクトリだけを掃除する（生きている別 core の副本は残す）。
+- 計数：このリポジトリには Claude の offline tokenizer がない。`claude_agent_sdk_input_size` は cache 対象の入力のバイト数（billing header と `cache_control` を除く system + tools + messages）と、製品の estimator と同じ 1 token = 4 byte の推定値を出す。これは token の実測値ではなく、段階 2 の前に検証済みの計数方法が必要。
+- 1B-b へ：binding の保存・復元、明示 compaction、model switch、両 restart と境界ごとの cache 確認、bridge の resume/seed frame、ユーザー添付画像（現状は明示エラー）。
+- CI：runtime group で `nix build .#claude-agent-sdk-bridge` を行い `EVORCH_CLAUDE_AGENT_SDK_BUNDLE` を設定する。bundle がなければ試験は失敗する（skip しない）。

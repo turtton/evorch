@@ -15,6 +15,16 @@ pub use api_key_quota::ApiKeyQuotaWindow;
 pub mod claude;
 pub mod cursor;
 
-// ADR 0048: resident Claude Agent SDK bridge. Not connected to routing yet.
+// ADR 0048: resident Claude Agent SDK backend of `anthropic-subscription`.
 #[cfg(target_os = "linux")]
 pub mod claude_agent_sdk;
+
+/// A run reached a terminal state: ends its Claude Agent SDK session, process
+/// group and transcript copy. A no-op for a run that never used the SDK, and on
+/// platforms without the backend.
+pub fn release_agent_sdk_run(run_id: &str) {
+    #[cfg(target_os = "linux")]
+    claude_agent_sdk::release_run(run_id);
+    #[cfg(not(target_os = "linux"))]
+    let _ = run_id;
+}

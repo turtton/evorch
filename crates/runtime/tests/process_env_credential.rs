@@ -60,6 +60,7 @@ fn config() -> Config {
                 default_model: "local-model".to_string(),
                 edit_tool: None,
                 show_quota: None,
+                backend: None,
             },
         )]),
         ..Config::default()

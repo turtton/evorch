@@ -662,6 +662,9 @@ pub struct ProviderProfileConfig {
     /// [`Self::show_quota_enabled`] だけが行う。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_quota: Option<bool>,
+    /// 推論 backend (`anthropic-subscription` だけ。ADR 0048)。省略時は native。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<super::ProviderBackendConfig>,
 }
 
 impl ProviderProfileConfig {
@@ -812,6 +815,7 @@ impl Default for ProviderProfileConfig {
             default_model: "claude-sonnet-4-5".to_string(),
             edit_tool: None,
             show_quota: None,
+            backend: None,
         }
     }
 }
@@ -833,6 +837,7 @@ struct ProviderProfileDe {
     default_model: String,
     edit_tool: Option<EditToolConfig>,
     show_quota: Option<bool>,
+    backend: Option<super::ProviderBackendConfig>,
 }
 
 // 省略フィールドは公開構造体の既定値で補完する (コンテナ serde(default) の契約)。
@@ -851,6 +856,7 @@ impl Default for ProviderProfileDe {
             default_model: String::new(),
             edit_tool: None,
             show_quota: None,
+            backend: None,
         }
     }
 }
@@ -871,6 +877,13 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             .is_some_and(|var| var.trim().is_empty())
         {
             return Err("api_key_env must not be empty".to_string());
+        }
+        if let Some(problem) = value
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.problem(value.provider_type))
+        {
+            return Err(problem);
         }
         let credential = match value.api_key_env {
             Some(var) => CredentialRefConfig::Env { var },
@@ -949,6 +962,7 @@ impl TryFrom<ProviderProfileDe> for ProviderProfileConfig {
             default_model,
             edit_tool: value.edit_tool,
             show_quota: value.show_quota,
+            backend: value.backend,
         })
     }
 }

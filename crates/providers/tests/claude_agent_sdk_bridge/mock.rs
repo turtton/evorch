@@ -7,6 +7,9 @@
 //! tool_use blocks, a request that carries tool_result blocks with a closing
 //! text, anything else with a plain reply.
 
+// Shared with the runtime E2E (`#[path]`): each user compiles only what it uses.
+#![allow(dead_code)]
+
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -27,6 +30,7 @@ pub struct ToolResultSeen {
     pub id: String,
     pub is_error: bool,
     pub text: String,
+    pub images: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -37,18 +41,42 @@ pub struct Recorded {
     pub tool_results: Vec<ToolResultSeen>,
     pub last_is_tool_result: bool,
     pub last_user_text: String,
+    /// The request body as the CLI sent it.
+    pub body: Value,
+    /// Bytes of the cache-relevant input (system without the billing header, tools,
+    /// messages, no `cache_control`), and how many of them a previous request of this
+    /// mock already carried as a prefix: the input-derived cache.
+    pub prompt_bytes: usize,
+    pub cached_bytes: usize,
 }
 
-#[derive(Default)]
+/// One token is counted as this many bytes of input. No offline tokenizer of the
+/// model exists, so the mock states its counting method instead of faking one.
+pub const BYTES_PER_TOKEN: usize = 4;
+
 struct State {
     requests: Vec<Recorded>,
     other_paths: Vec<String>,
+    prompts: Vec<Vec<u8>>,
+    count: tokio::sync::watch::Sender<usize>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            requests: Vec::new(),
+            other_paths: Vec::new(),
+            prompts: Vec::new(),
+            count: tokio::sync::watch::channel(0).0,
+        }
+    }
 }
 
 pub struct Mock {
     pub addr: SocketAddr,
     pub ca_pem: String,
     state: Arc<Mutex<State>>,
+    release: Arc<tokio::sync::watch::Sender<bool>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -80,12 +108,15 @@ impl Mock {
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State::default()));
         let shared = Arc::clone(&state);
+        let release = Arc::new(tokio::sync::watch::channel(false).0);
+        let released = Arc::clone(&release);
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let (acceptor, state) = (acceptor.clone(), Arc::clone(&shared));
+                let (acceptor, state, release) =
+                    (acceptor.clone(), Arc::clone(&shared), Arc::clone(&released));
                 tokio::spawn(async move {
                     if let Ok(tls) = acceptor.accept(tcp).await {
-                        let _ = serve(tls, &state).await;
+                        let _ = serve(tls, &state, &release).await;
                     }
                 });
             }
@@ -94,6 +125,7 @@ impl Mock {
             addr,
             ca_pem,
             state,
+            release,
             task,
         }
     }
@@ -105,11 +137,24 @@ impl Mock {
     pub fn other_paths(&self) -> Vec<String> {
         self.state.lock().unwrap().other_paths.clone()
     }
+
+    /// Resolves once at least `count` Messages requests have arrived (their headers
+    /// count, as everywhere in this mock).
+    pub async fn wait_requests(&self, count: usize) {
+        let mut seen = self.state.lock().unwrap().count.subscribe();
+        let _ = seen.wait_for(|n| *n >= count).await;
+    }
+
+    /// Lets every request that carries `[hold]`, now and later, answer.
+    pub fn release(&self) {
+        self.release.send_replace(true);
+    }
 }
 
 async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     mut stream: S,
     state: &Mutex<State>,
+    release: &tokio::sync::watch::Sender<bool>,
 ) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -145,6 +190,9 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             tool_results: Vec::new(),
             last_is_tool_result: false,
             last_user_text: String::new(),
+            body: Value::Null,
+            prompt_bytes: 0,
+            cached_bytes: 0,
         });
         state.requests.len()
     } else {
@@ -176,14 +224,51 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         return respond_json(&mut stream, status, "{}").await;
     }
     let body: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
-    let recorded = describe(&body);
+    let mut recorded = describe(&body);
+    let prompt = prompt_bytes(&body);
     let reply = plan_reply(&recorded);
-    state.lock().unwrap().requests[ordinal - 1] = recorded;
+    let (hold, rate_limited) = (
+        recorded.last_user_text.contains("[hold]"),
+        recorded.last_user_text.contains("[http-429]"),
+    );
+    let usage;
+    {
+        let mut state = state.lock().unwrap();
+        // The cache is derived from what this request carries: the longest prefix
+        // an earlier request of the mock already carried.
+        let cached = state
+            .prompts
+            .iter()
+            .map(|old| old.iter().zip(&prompt).take_while(|(a, b)| a == b).count())
+            .max()
+            .unwrap_or(0);
+        recorded.prompt_bytes = prompt.len();
+        recorded.cached_bytes = cached;
+        let tokens = |bytes: usize| bytes.div_ceil(BYTES_PER_TOKEN) as u64;
+        let read = tokens(cached);
+        usage = (tokens(prompt.len()) - read, read, 0);
+        state.prompts.push(prompt);
+        state.requests[ordinal - 1] = recorded;
+        let arrived = state.requests.len();
+        state.count.send_replace(arrived);
+    }
+    if hold {
+        let _ = release.subscribe().wait_for(|open| *open).await;
+    }
+    if rate_limited {
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+        let response = format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 7\r\nanthropic-ratelimit-unified-status: rejected\r\nanthropic-ratelimit-unified-reset: 4102444800\r\nanthropic-ratelimit-unified-representative-claim: five_hour\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        return stream.shutdown().await;
+    }
     stream
         .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n")
         .await?;
     stream
-        .write_all(sse(&body, ordinal, &reply).as_bytes())
+        .write_all(sse(&body, ordinal, &reply, usage).as_bytes())
         .await?;
     stream.shutdown().await
 }
@@ -223,6 +308,12 @@ fn describe(body: &Value) -> Recorded {
                     id: block["tool_use_id"].as_str().unwrap_or_default().to_owned(),
                     is_error: block["is_error"].as_bool().unwrap_or(false),
                     text: block_text(&block["content"]),
+                    images: block["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|part| part["type"] == "image")
+                        .count(),
                 });
             }
         }
@@ -252,7 +343,47 @@ fn describe(body: &Value) -> Recorded {
         tool_results,
         last_is_tool_result,
         last_user_text,
+        body: body.clone(),
+        prompt_bytes: 0,
+        cached_bytes: 0,
     }
+}
+
+/// The cache-relevant input of a request, as bytes: the system blocks (the CLI's
+/// per-request billing header excluded, as ADR 0048 leaves it to the SDK), the tools
+/// and the messages, with `cache_control` markers removed.
+fn prompt_bytes(body: &Value) -> Vec<u8> {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("cache_control");
+                map.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut system = body["system"].clone();
+    if let Value::Array(blocks) = &mut system {
+        blocks.retain(|b| {
+            !b["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("x-anthropic-billing-header"))
+        });
+    }
+    let mut out = Vec::new();
+    for mut part in [system, body["tools"].clone()] {
+        strip(&mut part);
+        out.extend(serde_json::to_vec(&part).unwrap());
+        out.push(b'\n');
+    }
+    for message in body["messages"].as_array().into_iter().flatten() {
+        let mut message = message.clone();
+        strip(&mut message);
+        out.extend(serde_json::to_vec(&message).unwrap());
+        out.push(b'\n');
+    }
+    out
 }
 
 enum Reply {
@@ -286,7 +417,7 @@ fn plan_reply(request: &Recorded) -> Reply {
     })
 }
 
-fn sse(body: &Value, ordinal: usize, reply: &Reply) -> String {
+fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> String {
     let mut out = String::new();
     let mut send = |event: &str, data: Value| {
         out.push_str(&format!("event: {event}\ndata: {data}\n\n"));
@@ -296,7 +427,7 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply) -> String {
         "message_start",
         json!({"type":"message_start","message":{"id":format!("msg_mock_{ordinal}"),"type":"message","role":"assistant","model":model,
             "content":[],"stop_reason":null,"stop_sequence":null,
-            "usage":{"input_tokens":20,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}),
+            "usage":{"input_tokens":usage.0,"output_tokens":1,"cache_creation_input_tokens":usage.2,"cache_read_input_tokens":usage.1}}}),
     );
     match reply {
         Reply::Text(text) => {

@@ -226,6 +226,7 @@ async fn claude_compaction_case(tool_loop: bool) {
             excluded_models: vec![],
             edit_tool: None,
             show_quota: None,
+            backend: None,
         },
     );
     config.routing.routes.insert(
