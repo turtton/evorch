@@ -125,6 +125,14 @@
         "repeat_target": 2
       }
     },
+    "issue_submission": {
+      "description": "Explicit GitHub issue reporting (trusted user configuration only).",
+      "$ref": "#/$defs/IssueSubmissionConfig",
+      "default": {
+        "mode": "confirm",
+        "repository": "turtton/evorch"
+      }
+    },
     "metrics": {
       "description": "メトリクス設定。",
       "$ref": "#/$defs/MetricsConfig",
@@ -1327,6 +1335,34 @@
         }
       },
       "additionalProperties": false
+    },
+    "IssueRepository": {
+      "description": "A normalized GitHub.com repository. The host never infers the destination\nfrom a checkout, remote or environment variable.",
+      "type": "string"
+    },
+    "IssueSubmissionConfig": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "`confirm` (default) requires a preview and explicit consent. `auto` sends\non manual activation without a preview. `disabled` forbids sending.",
+          "$ref": "#/$defs/IssueSubmissionMode",
+          "default": "confirm"
+        },
+        "repository": {
+          "description": "GitHub.com destination as `owner/repo`. User configuration only.",
+          "$ref": "#/$defs/IssueRepository",
+          "default": "turtton/evorch"
+        }
+      },
+      "additionalProperties": false
+    },
+    "IssueSubmissionMode": {
+      "type": "string",
+      "enum": [
+        "confirm",
+        "auto",
+        "disabled"
+      ]
     },
     "MetadataSource": {
       "type": "string",

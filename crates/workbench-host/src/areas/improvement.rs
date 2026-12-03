@@ -7,8 +7,8 @@
 //! client read; see [`super::memory::update`] for the task around it. Triage
 //! names no path: the core renders the candidate into a file it names itself
 //! (from the candidate id, in its own draft directory) and the only write it
-//! makes to the candidate is attaching that file name. Nothing is sent
-//! anywhere.
+//! makes to the candidate is attaching that file name. That file is never uploaded;
+//! the issue submission service renders only registered observation fields.
 //!
 //! Reads are operations of [`read_ops`](super::diagnostics::read_ops) (see the
 //! `memory` area for the shape): the database is opened read-only on a blocking
@@ -87,6 +87,7 @@ pub struct ImprovementArea {
     storage: Option<storage::StorageHandle>,
     draft_dir: Option<PathBuf>,
     publish_gate: Option<PublishGate>,
+    issue_submission: Option<crate::issue_submission::IssueSubmission>,
 }
 
 #[derive(Clone)]
@@ -133,7 +134,7 @@ impl ImprovementArea {
         let source = handles
             .source("improvement")
             .map_err(|e| BootstrapError::from(e.message))?;
-        Ok(Self::from_parts(
+        let mut area = Self::from_parts(
             handles.tasks.clone(),
             source,
             handles.database.clone(),
@@ -144,7 +145,12 @@ impl ImprovementArea {
             handles.storage.clone(),
             crate::bootstrap::learning::draft_dir(&handles.config, &handles.database),
             None,
-        ))
+        );
+        area.issue_submission = Some(
+            crate::issue_submission::IssueSubmission::new(handles)
+                .map_err(|error| BootstrapError::from(error.message))?,
+        );
+        Ok(area)
     }
 
     /// The service over its parts: the host's tasks, the namespace's event
@@ -178,6 +184,7 @@ impl ImprovementArea {
             storage: None,
             draft_dir: None,
             publish_gate: None,
+            issue_submission: None,
         }
     }
 
@@ -216,6 +223,10 @@ impl ImprovementArea {
     pub fn with_publish_gate(mut self, gate: PublishGate) -> Self {
         self.publish_gate = Some(gate);
         self
+    }
+
+    pub(crate) fn issue_submission(&self) -> Option<&crate::issue_submission::IssueSubmission> {
+        self.issue_submission.as_ref()
     }
 
     fn wired(&self) -> Result<&Wired, WorkbenchError> {
@@ -286,6 +297,7 @@ impl ImprovementArea {
     ) -> Result<ReadOutcome<ImprovementDetail>, WorkbenchError> {
         let wired = self.wired()?.clone();
         let id = get.candidate.as_str().to_owned();
+        let issue_submission = self.issue_submission.clone();
         let Snapshot { view, data } = self.reads.submit(
             &get.operation_id,
             digest_of(&("get", &get.project, &get.candidate)),
@@ -297,7 +309,9 @@ impl ImprovementArea {
                     .map_err(storage_error)?
                     .filter(|candidate| candidate.project == slug)
                     .ok_or_else(|| error(ErrorCode::NotFound, "unknown candidate"))?;
-                Ok(ImprovementRead::Detail(Box::new(detail(&candidate)?)))
+                let mut detail = detail(&candidate)?;
+                detail.issue_reporting = issue_submission.and_then(|service| service.reporting());
+                Ok(ImprovementRead::Detail(Box::new(detail)))
             },
         )?;
         Ok(ReadOutcome {
@@ -329,15 +343,18 @@ impl ImprovementArea {
                 "improvement cannot be changed in this host",
             ));
         };
-        let action = command.action();
-        let candidate = command.candidate().clone();
+        let update = command
+            .candidate_update()
+            .expect("only candidate updates reach this area");
+        let action = update.action;
+        let candidate = update.candidate.clone();
         let id = candidate.as_str().to_owned();
-        let expected = command.expected_revision().0;
+        let expected = update.expected_revision.0;
         let storage = storage.clone();
         let draft_dir = self.draft_dir.clone();
         let gate = self.publish_gate.clone();
         let request = serde_json::to_vec(command).unwrap_or_default();
-        let project = command.project().clone();
+        let project = update.project.clone();
         let pending_candidate = candidate.clone();
         updates.submit(
             command.operation_id(),
@@ -679,6 +696,7 @@ fn detail(candidate: &ImprovementCandidate) -> Result<ImprovementDetail, Workben
     Ok(ImprovementDetail {
         summary: summary(candidate)?,
         evidence: bounded(&candidate.evidence),
+        issue_reporting: None,
         draft_file: candidate.draft_path.as_deref().and_then(|path| {
             Path::new(path)
                 .file_name()

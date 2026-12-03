@@ -26,7 +26,13 @@ pub const PROJECT_CONFIG_DIR: &str = ".agents/evorch";
 const DROPIN_DIR: &str = "config.d";
 /// File-local snapshots for executable/capability settings. Restore the trusted
 /// subsections after merging project/env/CLI data (only restart within core).
-const TRUSTED_SECTIONS: &[&str] = &["comment_checker", "tools", "pull_requests", "core"];
+const TRUSTED_SECTIONS: &[&str] = &[
+    "comment_checker",
+    "tools",
+    "pull_requests",
+    "core",
+    "issue_submission",
+];
 
 /// [`Config::load`] の読み込みオプション。
 #[derive(Debug, Clone)]
@@ -95,6 +101,17 @@ impl Config {
         .core
         .restart)
     }
+
+    /// Re-read the user layer at the point of issue submission, without
+    /// applying any project, environment, or CLI overrides.
+    pub fn load_issue_submission_settings(config_dir: &Path) -> Result<Self, ConfigError> {
+        Self::load_strict(&LoadOptions {
+            user_config_dir: Some(config_dir.to_owned()),
+            read_env: false,
+            ..Default::default()
+        })
+    }
+
     /// オプションに従って各レイヤーを読み込み、マージした設定を返す。
     ///
     /// レイヤーの優先順位 (低い順):
@@ -272,6 +289,16 @@ impl Config {
                 ConfigError::Migration(format!("invalid trusted pull requests config: {err}"))
             })?;
 
+        let issue_submission: crate::IssueSubmissionConfig = trusted["issue_submission"]
+            .clone()
+            .try_into()
+            .map_err(|_| {
+                crate::save::invalid_field(
+                    "issue_submission",
+                    "invalid mode or GitHub.com owner/repo",
+                )
+            })?;
+
         let trusted_cpu_limit = sandbox_table(&mut merged.value)?.get("cpu_limit").cloned();
         if let Some(value) = &trusted_cpu_limit
             && parse_cpu_limit(value).is_none()
@@ -320,6 +347,10 @@ impl Config {
                 tracing::warn!(field = %path, "ignoring unknown config field");
             }
         }
+        // Do not accept modes or destinations from untrusted layers.
+        merged["issue_submission"] = toml::Value::try_from(issue_submission).map_err(|_| {
+            crate::save::invalid_field("issue_submission", "cannot normalize settings")
+        })?;
         crate::strict::validate_strict(&merged)?;
         merged["comment_checker"] = toml::Value::try_from(checker)
             .map_err(|err| ConfigError::Migration(err.to_string()))?;

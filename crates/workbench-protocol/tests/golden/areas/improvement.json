@@ -1,4 +1,16 @@
 {
+  "command/improvement/confirm_issue_submission": {
+    "payload": {
+      "payload": {
+        "draft_ref": "report-1",
+        "expected_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "operation_id": "confirm-1",
+        "project": "project-1"
+      },
+      "type": "confirm_issue_submission"
+    },
+    "type": "improvement"
+  },
   "command/improvement/dismiss_improvement": {
     "payload": {
       "payload": {
@@ -20,6 +32,19 @@
         "project": "project-1"
       },
       "type": "mark_improvement_reviewed"
+    },
+    "type": "improvement"
+  },
+  "command/improvement/report_improvement": {
+    "payload": {
+      "payload": {
+        "candidate": "cand-1",
+        "expected_revision": "4",
+        "expected_settings": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "operation_id": "report-1",
+        "project": "project-1"
+      },
+      "type": "report_improvement"
     },
     "type": "improvement"
   },
@@ -66,6 +91,16 @@
     },
     "type": "improvement"
   },
+  "query/improvement/get_issue_submission": {
+    "payload": {
+      "payload": {
+        "draft_ref": "report-1",
+        "project": "project-1"
+      },
+      "type": "get_issue_submission"
+    },
+    "type": "improvement"
+  },
   "query/improvement/list_improvement": {
     "payload": {
       "payload": {
@@ -90,6 +125,11 @@
             "text": "{\"busy\":true}",
             "total_bytes": 13,
             "truncated": false
+          },
+          "issue_reporting": {
+            "mode": "confirm",
+            "repository": "github.com/owner/repo",
+            "settings_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
           },
           "recent_runs": [
             "run-1",
@@ -215,6 +255,24 @@
     },
     "type": "improvement"
   },
+  "query_reply/improvement/submission": {
+    "payload": {
+      "payload": {
+        "draft_ref": "report-1",
+        "state": {
+          "preview": {
+            "body": "Unverified observation\n",
+            "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "repository": "github.com/owner/repo",
+            "title": "[evorch] A report"
+          },
+          "status": "awaiting_confirmation"
+        }
+      },
+      "type": "submission"
+    },
+    "type": "improvement"
+  },
   "query_reply/improvement/update": {
     "payload": {
       "payload": {
@@ -270,6 +328,15 @@
         }
       },
       "type": "improvement_update_completed"
+    },
+    "type": "improvement"
+  },
+  "ui_event/improvement/issue_submission_changed": {
+    "payload": {
+      "payload": {
+        "draft_ref": "report-1"
+      },
+      "type": "issue_submission_changed"
     },
     "type": "improvement"
   }

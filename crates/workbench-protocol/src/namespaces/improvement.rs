@@ -16,10 +16,17 @@
 //! `triage_improvement` names no path and no text. The core renders a draft
 //! of the candidate into its own draft directory under a file name it derives
 //! from the candidate id, and attaches that file to the candidate. The draft
-//! is never sent anywhere by the core; the view names it by file name only.
+//! is separate from GitHub issue submission and is never uploaded.
 //!
 //! A candidate's evidence is bounded text and its draft is named by file name
 //! only; no path of the host is ever part of a view.
+pub mod submission;
+
+use submission::{
+    ConfirmIssueSubmission, GetIssueSubmission, IssueReporting, ReportImprovement, SubmissionView,
+    validate_digest,
+};
+
 use super::diagnostics::{BoundedText, OperationTarget, ReadOutcome};
 use crate::{
     handshake::{Capability, WireLimits},
@@ -40,16 +47,20 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "mark_improvement_reviewed",
     "dismiss_improvement",
     "triage_improvement",
+    "report_improvement",
+    "confirm_issue_submission",
 ];
 pub const QUERY_OPERATIONS: &[&str] = &[
     "list_improvement",
     "get_improvement",
     "get_improvement_operation",
     "get_improvement_update",
+    "get_issue_submission",
 ];
 pub const EVENT_TYPES: &[&str] = &[
     "improvement_operation_changed",
     "improvement_update_completed",
+    "issue_submission_changed",
 ];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -90,6 +101,8 @@ pub enum ImprovementCommand {
     MarkImprovementReviewed(UpdateImprovement),
     DismissImprovement(UpdateImprovement),
     TriageImprovement(TriageImprovement),
+    ReportImprovement(ReportImprovement),
+    ConfirmIssueSubmission(ConfirmIssueSubmission),
 }
 
 impl ImprovementCommand {
@@ -98,8 +111,15 @@ impl ImprovementCommand {
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
-        // Every field is a validated id or a number.
-        Ok(())
+        match self {
+            Self::ReportImprovement(report) => {
+                validate_digest("expected_settings", &report.expected_settings)
+            }
+            Self::ConfirmIssueSubmission(confirm) => {
+                validate_digest("expected_digest", &confirm.expected_digest)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn operation_id(&self) -> &OperationId {
@@ -108,44 +128,49 @@ impl ImprovementCommand {
                 &update.operation_id
             }
             Self::TriageImprovement(triage) => &triage.operation_id,
+            Self::ReportImprovement(report) => &report.operation_id,
+            Self::ConfirmIssueSubmission(confirm) => &confirm.operation_id,
         }
     }
 
-    pub fn project(&self) -> &ProjectId {
-        match self {
-            Self::MarkImprovementReviewed(update) | Self::DismissImprovement(update) => {
-                &update.project
-            }
-            Self::TriageImprovement(triage) => &triage.project,
-        }
+    pub fn candidate_update(&self) -> Option<CandidateUpdate<'_>> {
+        let (project, candidate, expected_revision, action) = match self {
+            Self::MarkImprovementReviewed(update) => (
+                &update.project,
+                &update.candidate,
+                update.expected_revision,
+                ImprovementAction::MarkReviewed,
+            ),
+            Self::DismissImprovement(update) => (
+                &update.project,
+                &update.candidate,
+                update.expected_revision,
+                ImprovementAction::Dismiss,
+            ),
+            Self::TriageImprovement(triage) => (
+                &triage.project,
+                &triage.subject.candidate,
+                triage.subject.expected_revision,
+                ImprovementAction::Triage,
+            ),
+            _ => return None,
+        };
+        Some(CandidateUpdate {
+            operation_id: self.operation_id(),
+            project,
+            candidate,
+            expected_revision,
+            action,
+        })
     }
+}
 
-    pub fn candidate(&self) -> &ImprovementCandidateId {
-        match self {
-            Self::MarkImprovementReviewed(update) | Self::DismissImprovement(update) => {
-                &update.candidate
-            }
-            Self::TriageImprovement(triage) => &triage.subject.candidate,
-        }
-    }
-
-    pub fn expected_revision(&self) -> Revision {
-        match self {
-            Self::MarkImprovementReviewed(update) | Self::DismissImprovement(update) => {
-                update.expected_revision
-            }
-            Self::TriageImprovement(triage) => triage.subject.expected_revision,
-        }
-    }
-
-    /// The action of the shared vocabulary the command asks for.
-    pub fn action(&self) -> ImprovementAction {
-        match self {
-            Self::MarkImprovementReviewed(_) => ImprovementAction::MarkReviewed,
-            Self::DismissImprovement(_) => ImprovementAction::Dismiss,
-            Self::TriageImprovement(_) => ImprovementAction::Triage,
-        }
-    }
+pub struct CandidateUpdate<'a> {
+    pub operation_id: &'a OperationId,
+    pub project: &'a ProjectId,
+    pub candidate: &'a ImprovementCandidateId,
+    pub expected_revision: Revision,
+    pub action: ImprovementAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +183,7 @@ impl ImprovementCommand {
 pub enum ImprovementResult {
     /// The update's operation, pending or settled.
     Operation(ImprovementUpdateView),
+    Submission(SubmissionView),
 }
 
 /// An update and how it stands (see [`super::memory::MemoryUpdateView`]).
@@ -261,6 +287,8 @@ pub struct ImprovementList {
 pub struct ImprovementDetail {
     pub summary: ImprovementSummary,
     pub evidence: BoundedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_reporting: Option<IssueReporting>,
     /// The draft's file name, when one was attached; never its directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_file: Option<String>,
@@ -277,6 +305,9 @@ impl ImprovementDetail {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.summary.validate()?;
         self.evidence.validate()?;
+        if let Some(reporting) = &self.issue_reporting {
+            reporting.validate()?;
+        }
         if let Some(file) = &self.draft_file {
             check_line("draft_file", file, MAX_NAME_BYTES, false)?;
         }
@@ -317,6 +348,7 @@ pub enum ImprovementQuery {
     GetImprovementOperation(OperationTarget),
     /// The update an earlier command started, whatever its state.
     GetImprovementUpdate(OperationTarget),
+    GetIssueSubmission(GetIssueSubmission),
 }
 
 impl ImprovementQuery {
@@ -329,6 +361,7 @@ impl ImprovementQuery {
             Self::ListImprovement(list) => list.page.validate(),
             Self::GetImprovement(_)
             | Self::GetImprovementOperation(_)
+            | Self::GetIssueSubmission(_)
             | Self::GetImprovementUpdate(_) => Ok(()),
         }
     }
@@ -346,6 +379,7 @@ pub enum ImprovementReply {
     Detail(Box<ReadOutcome<ImprovementDetail>>),
     Operation(OperationView),
     Update(Box<ImprovementUpdateView>),
+    Submission(SubmissionView),
 }
 
 impl ImprovementReply {
@@ -356,6 +390,7 @@ impl ImprovementReply {
             Self::Detail(outcome) => outcome.validate_with(ImprovementDetail::validate),
             Self::Operation(view) => view.validate(),
             Self::Update(view) => view.validate(),
+            Self::Submission(view) => view.validate(),
         }
     }
 }
@@ -372,6 +407,8 @@ pub enum ImprovementEvent {
     ImprovementOperationChanged { view: OperationView },
     /// An update ended; also readable with `get_improvement_update`.
     ImprovementUpdateCompleted { update: ImprovementUpdateView },
+    /// Only a lookup hint. Preview text is available solely on scoped lookup.
+    IssueSubmissionChanged { draft_ref: OperationId },
 }
 
 impl ImprovementEvent {
@@ -379,6 +416,7 @@ impl ImprovementEvent {
         match self {
             Self::ImprovementOperationChanged { view } => view.validate(),
             Self::ImprovementUpdateCompleted { update } => update.validate(),
+            Self::IssueSubmissionChanged { .. } => Ok(()),
         }
     }
 }

@@ -46,6 +46,10 @@ impl StopSignal {
         let _ = self.0.wait_for(|stop| *stop).await;
     }
 
+    pub(crate) fn watch(&self) -> watch::Receiver<bool> {
+        self.0.clone()
+    }
+
     pub fn is_stopped(&self) -> bool {
         *self.0.borrow()
     }

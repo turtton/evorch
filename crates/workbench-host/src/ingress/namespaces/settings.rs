@@ -18,9 +18,13 @@ impl CommandHost {
         &mut self,
         command: SettingsCommand,
         _provenance: &Provenance,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
         restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
-        let submitted = self.areas.settings.submit(command, Some(restart))?;
+        let submitted = self
+            .areas
+            .settings
+            .submit(command, Some(restart), verified)?;
         let mut reply = CommandReply::with_result(CommandResult::Settings(
             SettingsResult::Operation(submitted.view),
         ));

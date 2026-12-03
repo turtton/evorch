@@ -116,7 +116,7 @@ HOST_FORBIDDEN_EXTERNAL='^(eframe|egui|egui[-_][a-z_-]+|epaint|emath|ecolor|wgpu
 # client protocol; the core-side workbench-host crate is where DTO
 # conversion belongs. gui, evorch and workspace-ui are the clients and are
 # deliberately not listed.
-CORE_CRATES="${WORKBENCH_BOUNDARY_CORE_CRATES:-agents apply-patch browser browser-cef catalog config evorch-js-worker evorch-offline event-bus js-engine model providers recorder routing runtime sandbox secret-guard storage tools}"
+CORE_CRATES="${WORKBENCH_BOUNDARY_CORE_CRATES:-agents apply-patch browser browser-cef catalog config evorch-js-worker evorch-offline event-bus issue-report js-engine model providers recorder routing runtime sandbox secret-guard storage tools}"
 # WORKBENCH_BOUNDARY_CORE_CRATES exists only so the fixture tests can use small
 # graphs; CI runs the script with the built-in list.
 

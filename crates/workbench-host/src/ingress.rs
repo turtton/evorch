@@ -552,13 +552,14 @@ impl CommandHost {
         command: Command,
         provenance: Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
-        self.handle_command_preparing_archive(command, provenance, None)
+        self.handle_command_preparing_archive(command, provenance, None, None)
     }
 
     fn handle_command_preparing_archive(
         &mut self,
         command: Command,
         provenance: Provenance,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
         deferred: Option<&mut Option<DeferredCommand>>,
     ) -> Result<CommandReply, WorkbenchError> {
         let _retention_admission = self.service.runtime().retention_workspace_admission();
@@ -581,12 +582,13 @@ impl CommandHost {
             return Ok(CommandReply::accepted());
         }
         let Some(slot) = deferred else {
-            return self.dispatch_command(command, &provenance, permit, None);
+            return self.dispatch_command(command, &provenance, verified, permit, None);
         };
         let mut archive_waiting = None;
         let result = self.dispatch_command(
             command,
             &provenance,
+            verified,
             permit.clone(),
             Some(&mut archive_waiting),
         );
@@ -630,7 +632,7 @@ impl CommandHost {
         command: Command,
         provenance: Provenance,
     ) -> Result<CommandReply, WorkbenchError> {
-        self.handle_request_inner(session, request, command, provenance, None)
+        self.handle_request_inner(session, request, command, provenance, None, None)
     }
 
     /// Finish the returned command outside CommandHost, then keep its admission
@@ -645,9 +647,29 @@ impl CommandHost {
         Result<CommandReply, WorkbenchError>,
         Option<DeferredCommand>,
     ) {
+        self.handle_verified_request_preparing_archive(session, request, command, provenance, None)
+    }
+
+    pub fn handle_verified_request_preparing_archive(
+        &mut self,
+        session: &SessionId,
+        request: &RequestId,
+        command: Command,
+        provenance: Provenance,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
+    ) -> (
+        Result<CommandReply, WorkbenchError>,
+        Option<DeferredCommand>,
+    ) {
         let mut deferred = None;
-        let reply =
-            self.handle_request_inner(session, request, command, provenance, Some(&mut deferred));
+        let reply = self.handle_request_inner(
+            session,
+            request,
+            command,
+            provenance,
+            verified,
+            Some(&mut deferred),
+        );
         (reply, deferred)
     }
 
@@ -657,11 +679,21 @@ impl CommandHost {
         request: &RequestId,
         command: Command,
         provenance: Provenance,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
         mut deferred: Option<&mut Option<DeferredCommand>>,
     ) -> Result<CommandReply, WorkbenchError> {
         let acknowledgement = matches!(
             &command,
             Command::Browser(BrowserCommand::AcknowledgeRendererOperation { .. })
+        );
+        // Issue submission has an authenticated, scope-bound status query.
+        // A generic request receipt must not retain a replayed private preview.
+        let issue_submission = matches!(
+            &command,
+            Command::Improvement(
+                workbench_protocol::namespaces::improvement::ImprovementCommand::ReportImprovement(_)
+                    | workbench_protocol::namespaces::improvement::ImprovementCommand::ConfirmIssueSubmission(_)
+            )
         );
         let subject = match &command {
             Command::Questions(QuestionsCommand::AnswerUserQuestion(q)) => self
@@ -685,7 +717,12 @@ impl CommandHost {
             _ => None,
         };
         let result = self
-            .handle_command_preparing_archive(command, provenance.clone(), deferred.as_deref_mut())
+            .handle_command_preparing_archive(
+                command,
+                provenance.clone(),
+                verified,
+                deferred.as_deref_mut(),
+            )
             .map_err(|error| error.for_request(request.clone()));
         if let Some(job) = deferred.and_then(Option::as_mut) {
             job.request = Some((session.clone(), request.clone(), provenance));
@@ -693,7 +730,7 @@ impl CommandHost {
         }
         // Clients do not recover best-effort ACKs by receipt. Recording one for every
         // renderer result would evict recoverable command outcomes across sessions.
-        if acknowledgement {
+        if acknowledgement || issue_submission {
             return result;
         }
         let recorded = self
@@ -766,8 +803,18 @@ impl CommandHost {
         query: &Query,
         provenance: &Provenance,
     ) -> Result<QueryReply, WorkbenchError> {
+        self.handle_verified_query(session, query, provenance, None)
+    }
+
+    pub fn handle_verified_query(
+        &self,
+        session: &SessionId,
+        query: &Query,
+        provenance: &Provenance,
+        verified: Option<crate::issue_submission::VerifiedLocal>,
+    ) -> Result<QueryReply, WorkbenchError> {
         provenance.validate()?;
-        self.dispatch_query(session, query, provenance)
+        self.dispatch_query(session, query, provenance, verified)
     }
 
     /// Complete immutable arguments for an authenticated human's confirmation.

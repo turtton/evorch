@@ -680,6 +680,23 @@ pub(super) fn run_writer_with_index(
                 };
                 let _ = reply.send(result);
             }
+            Ok(Command::SaveIssueDraft(draft, reply)) => {
+                let _ = reply.send(crate::issue_submissions::save_draft(
+                    &state.conn,
+                    &draft.0,
+                    &draft.1,
+                ));
+            }
+            Ok(Command::ClaimIssue(request, reply)) => {
+                let claimed = with_full_intent_commit(&mut state, false, |state| {
+                    crate::issue_submissions::claim(&state.conn, &request)
+                })
+                .map_err(IntentCommitError::into_write_error);
+                let _ = reply.send(claimed);
+            }
+            Ok(Command::FinishIssue(request, reply)) => {
+                let _ = reply.send(crate::issue_submissions::finish(&state.conn, &request));
+            }
             Ok(Command::SetImprovementStatus(id, status, reply)) => {
                 let result = crate::improvement::set_status(&state.conn, &id, status);
                 let _ = reply.send(result);
