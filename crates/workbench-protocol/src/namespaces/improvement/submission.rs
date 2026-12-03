@@ -19,6 +19,20 @@ pub struct ReportImprovement {
     pub expected_settings: String,
 }
 
+/// Prepare a confirmation-only GitHub draft from a setup diagnostic summary the
+/// core issued. The project, content, destination and mode are never supplied
+/// by the client: the core fixes the reserved setup project and renders the
+/// public report itself. `operation_id` doubles as the draft reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareSetupIssue {
+    pub operation_id: OperationId,
+    /// The summary reference returned by `get_setup_summary`.
+    pub summary_ref: OperationId,
+    /// Quote the setup reporting settings the summary displayed.
+    pub expected_settings: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmIssueSubmission {

@@ -1337,7 +1337,7 @@
       "type": "object",
       "properties": {
         "mode": {
-          "description": "`confirm` (default) requires a preview and explicit consent. `auto` sends\non manual activation without a preview. `disabled` forbids sending.",
+          "description": "`confirm` (default) requires a preview and explicit consent. `auto` sends\na manual self-improvement report without a preview; setup reports always\nrequire a preview and consent. `disabled` forbids sending.",
           "$ref": "#/$defs/IssueSubmissionMode",
           "default": "confirm"
         },

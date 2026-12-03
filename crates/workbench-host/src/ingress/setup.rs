@@ -390,9 +390,12 @@ fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {
             | "dismiss_improvement"
             | "triage_improvement"
             | "report_improvement"
-            | "confirm_issue_submission"
             | "resolve_issue_submission",
         ) => Some(false),
+        // The setup assistant's own confirmation-only reports: the sole
+        // improvement operations that may address the reserved scope. Each
+        // is bound to the setup draft by the submission service.
+        ("improvement", "prepare_setup_issue" | "confirm_issue_submission") => Some(true),
         ("lanes", "manage_lane" | "close_lane" | "resume_lane_deliveries") => Some(false),
         ("lifecycle", "restart" | "quarantine" | "owned_graphs") => Some(false),
         ("maintenance", "start_maintenance" | "cancel_maintenance") => Some(false),
@@ -530,5 +533,20 @@ mod tests {
             }
         }
         assert_eq!(setup_operation("workspace", "made_up_command"), None);
+    }
+
+    #[test]
+    fn only_setup_issue_prepare_and_confirm_may_address_the_reserved_scope_of_improvement() {
+        for operation in workbench_protocol::namespaces::improvement::COMMAND_OPERATIONS {
+            let allowed = matches!(
+                *operation,
+                "prepare_setup_issue" | "confirm_issue_submission"
+            );
+            assert_eq!(
+                setup_operation("improvement", operation),
+                Some(allowed),
+                "{operation}"
+            );
+        }
     }
 }

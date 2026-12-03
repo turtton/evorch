@@ -43,10 +43,14 @@ enum Apply {
 pub(crate) type Routes = [RouteState; INITIAL_ROLES.len()];
 pub(crate) const UNKNOWN_ROUTES: Routes = [RouteState::Unknown; INITIAL_ROLES.len()];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingsEvidence {
     load: Load,
     apply: Apply,
     routes: Routes,
+    /// Saved and applied revisions: two readings that render the same text but
+    /// come from different settings are different evidence.
+    revisions: Option<(String, Option<String>)>,
 }
 
 impl Default for SettingsEvidence {
@@ -55,6 +59,7 @@ impl Default for SettingsEvidence {
             load: Load::Unknown,
             apply: Apply::Unknown,
             routes: UNKNOWN_ROUTES,
+            revisions: None,
         }
     }
 }
@@ -80,6 +85,13 @@ impl SettingsEvidence {
             load,
             apply,
             routes,
+            revisions: Some((
+                snapshot.revision.as_str().to_owned(),
+                snapshot
+                    .applied_revision
+                    .as_ref()
+                    .map(|applied| applied.as_str().to_owned()),
+            )),
         }
     }
 }
@@ -143,6 +155,10 @@ pub(crate) struct SetupFailureSummary {
 impl SetupFailureSummary {
     pub(crate) fn new(settings: SettingsEvidence, incident: Option<SelectedFailure>) -> Self {
         Self { settings, incident }
+    }
+
+    pub(crate) fn settings(&self) -> &SettingsEvidence {
+        &self.settings
     }
 
     pub(crate) fn render(&self) -> String {

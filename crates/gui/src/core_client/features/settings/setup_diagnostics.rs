@@ -10,7 +10,9 @@ use workbench_protocol::{
 };
 
 use super::{FeatureContext, Pending, SettingsFeature};
+use crate::core_client::features::improvement::{SETUP_DISABLED, SetupReport};
 use crate::core_client::features::{FeatureError, Selection};
+use workbench_protocol::namespaces::improvement::submission::ReportingMode;
 
 #[derive(Default)]
 pub(super) enum DiagnosticView {
@@ -127,7 +129,7 @@ impl SettingsFeature {
     pub(super) fn render_setup_diagnostics(
         &mut self,
         egui: &egui::Context,
-        ctx: &FeatureContext<'_>,
+        ctx: &mut FeatureContext<'_>,
     ) {
         if matches!(self.diagnostic_view, DiagnosticView::Closed)
             || self.setup.open && self.setup.with_diagnostics && self.modal.is_some()
@@ -136,6 +138,7 @@ impl SettingsFeature {
         }
         let mut choose = None;
         let mut ask = false;
+        let mut report = None;
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::new("setup-diagnostics")).show(egui, |ui| {
             ui.set_max_width(640.0);
@@ -173,6 +176,7 @@ impl SettingsFeature {
                             ui.label("The connection changed. Open a fresh summary to consult the setup assistant.");
                         }
                         ask = ui.add_enabled(*current && ctx.connected() && ctx.has(Capability::SetupAssistant), egui::Button::new("Ask setup assistant with this summary…")).clicked();
+                        report = report_controls(ui, view, *current && ctx.connected() && ctx.has(Capability::Commands) && ctx.has(Capability::Queries));
                     }
                 }
             });
@@ -185,11 +189,41 @@ impl SettingsFeature {
                 DiagnosticView::Queued(DiagnosticsQuery::GetSetupSummary(GetSetupSummary {
                     selection: Some(selection),
                 }));
+        } else if let Some(intent) = report {
+            ctx.setup_report(intent);
         } else if ask {
             self.open_setup();
             self.setup.with_diagnostics = true;
         }
     }
+}
+
+fn report_controls(
+    ui: &mut egui::Ui,
+    view: &SetupSummaryView,
+    enabled: bool,
+) -> Option<SetupReport> {
+    let Some(settings) = &view.issue_reporting else {
+        ui.label("GitHub reporting settings are unavailable. Check Config file.");
+        return None;
+    };
+    if settings.mode == ReportingMode::Disabled {
+        ui.label(SETUP_DISABLED);
+        return None;
+    }
+    ui.label(format!(
+        "Destination: {}. Nothing is sent until you confirm the exact report.",
+        settings.repository
+    ));
+    if settings.mode == ReportingMode::Auto {
+        ui.label("Your settings allow automatic reports, but a setup report is always shown for confirmation first.");
+    }
+    ui.add_enabled(enabled, egui::Button::new("Review GitHub report…"))
+        .clicked()
+        .then(|| SetupReport {
+            summary_ref: view.summary_ref.clone(),
+            expected_settings: settings.settings_digest.clone(),
+        })
 }
 
 pub(super) fn summary_text(ui: &mut egui::Ui, view: &SetupSummaryView) {
@@ -213,7 +247,7 @@ mod tests {
     };
 
     fn sample() -> SetupSummaryView {
-        SetupSummaryView { summary_ref: OperationId::new("summary-1").unwrap(), text: "Settings read: Loaded\nSettings application: Not yet applied\nSelected failure: Timeout\nTime (UTC): 2023-11-14T22:13:20Z".into() }
+        SetupSummaryView { summary_ref: OperationId::new("summary-1").unwrap(), issue_reporting: None, text: "Settings read: Loaded\nSettings application: Not yet applied\nSelected failure: Timeout\nTime (UTC): 2023-11-14T22:13:20Z".into() }
     }
 
     fn copy(
@@ -354,7 +388,7 @@ mod tests {
         copy(&mut screen, &view);
         screen
             .get_by_label("Ask setup assistant with this summary…")
-            .click();
+            .click_accesskit();
         use crate::core_client::features::settings::tests::{
             feature_view, provider, revision, snapshot,
         };
@@ -489,5 +523,101 @@ mod tests {
             .close_modal();
         screen.run_steps(2);
         copy(&mut screen, &view);
+    }
+
+    fn open_summary(
+        issue_reporting: Option<
+            workbench_protocol::namespaces::improvement::submission::IssueReporting,
+        >,
+    ) -> egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>
+    {
+        let mut feature = SettingsFeature::default();
+        feature.diagnose_setup(None);
+        let mut screen = screen_with_capabilities(
+            Box::new(feature),
+            None,
+            &[Capability::Commands, Capability::Queries],
+        );
+        let sent = asked(&mut screen);
+        let tag = sent
+            .iter()
+            .find(|a| matches!(&a.request, FeatureRequest::Query(Query::Diagnostics(_))))
+            .unwrap()
+            .tag;
+        let view = SetupSummaryView {
+            issue_reporting,
+            ..sample()
+        };
+        answer(
+            &mut screen,
+            tag,
+            FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::SetupSummary(
+                view,
+            )))),
+        );
+        screen
+    }
+
+    fn reporting(
+        mode: ReportingMode,
+    ) -> Option<workbench_protocol::namespaces::improvement::submission::IssueReporting> {
+        Some(
+            workbench_protocol::namespaces::improvement::submission::IssueReporting {
+                mode,
+                repository: "github.com/owner/repo".into(),
+                settings_digest: "c".repeat(64),
+            },
+        )
+    }
+
+    #[test]
+    fn a_click_on_review_asks_for_one_report_and_viewing_or_copying_never_does() {
+        for mode in [ReportingMode::Confirm, ReportingMode::Auto] {
+            let mut screen = open_summary(reporting(mode));
+            screen.get_by_label("Destination: github.com/owner/repo. Nothing is sent until you confirm the exact report.");
+            assert_eq!(
+                screen
+                    .query_by_label("Your settings allow automatic reports, but a setup report is always shown for confirmation first.")
+                    .is_some(),
+                mode == ReportingMode::Auto
+            );
+            copy(&mut screen, &sample());
+            screen.run_steps(3);
+            assert!(screen.state().frame.setup_reports.is_empty());
+            assert!(asked(&mut screen).is_empty());
+            screen.get_by_label("Review GitHub report…").click();
+            screen.run_steps(2);
+            let asked_for = std::mem::take(&mut screen.state_mut().frame.setup_reports);
+            assert_eq!(
+                asked_for,
+                vec![SetupReport {
+                    summary_ref: OperationId::new("summary-1").unwrap(),
+                    expected_settings: "c".repeat(64),
+                }]
+            );
+            assert!(
+                asked(&mut screen).is_empty(),
+                "the improvement feature sends, not Settings"
+            );
+        }
+    }
+
+    #[test]
+    fn review_is_absent_when_reporting_is_disabled_unreadable_or_the_connection_changed() {
+        let screen = open_summary(reporting(ReportingMode::Disabled));
+        screen.get_by_label(SETUP_DISABLED);
+        assert!(screen.query_by_label("Review GitHub report…").is_none());
+        let screen = open_summary(None);
+        screen.get_by_label("GitHub reporting settings are unavailable. Check Config file.");
+        assert!(screen.query_by_label("Review GitHub report…").is_none());
+        let mut screen = open_summary(reporting(ReportingMode::Confirm));
+        screen.state_mut().feature.reset();
+        screen.run_steps(2);
+        assert!(
+            screen
+                .get_by_label("Review GitHub report…")
+                .accesskit_node()
+                .is_disabled()
+        );
     }
 }

@@ -698,6 +698,7 @@ impl CommandHost {
             &command,
             Command::Improvement(
                 workbench_protocol::namespaces::improvement::ImprovementCommand::ReportImprovement(_)
+                    | workbench_protocol::namespaces::improvement::ImprovementCommand::PrepareSetupIssue(_)
                     | workbench_protocol::namespaces::improvement::ImprovementCommand::ConfirmIssueSubmission(_)
                     | workbench_protocol::namespaces::improvement::ImprovementCommand::ResolveIssueSubmission(_)
             )

@@ -1,6 +1,7 @@
 //! Producer-specific ingress and the shared scope-bound submission ingress.
 use workbench_protocol::commands::{CommandDisposition, CommandReply, CommandResult};
 use workbench_protocol::errors::{ErrorCode, WorkbenchError};
+use workbench_protocol::ids::ProjectId;
 use workbench_protocol::namespaces::improvement::{
     ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
 };
@@ -12,6 +13,17 @@ use crate::{
     queries::error,
 };
 
+fn is_setup_scope(project: &ProjectId) -> bool {
+    project.as_str() == crate::setup::PROJECT
+}
+
+fn setup_only() -> WorkbenchError {
+    error(
+        ErrorCode::PermissionDenied,
+        "This operation is not available for the setup assistant",
+    )
+}
+
 impl CommandHost {
     fn issue_submission(&self) -> Result<&IssueSubmission, WorkbenchError> {
         self.areas.improvement.issue_submission().ok_or_else(|| {
@@ -22,6 +34,19 @@ impl CommandHost {
         })
     }
 
+    /// The reserved setup scope is addressed without a project root: asking for
+    /// it must never create the setup workspace. An existing registration that
+    /// contradicts the reserved root is refused.
+    fn setup_scope_available(&self) -> Result<(), WorkbenchError> {
+        if let (Some(sidebar), Some(root)) = (
+            &self.lane_sidebar_path,
+            self.service.runtime().setup_workspace(),
+        ) {
+            crate::setup::check_project(sidebar, root)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::ingress) fn improvement_command(
         &mut self,
         command: ImprovementCommand,
@@ -29,23 +54,44 @@ impl CommandHost {
         restart: crate::bootstrap::restart::HostCommandPermit,
     ) -> Result<CommandReply, WorkbenchError> {
         let submission = match command {
+            ImprovementCommand::PrepareSetupIssue(prepare) => {
+                self.setup_scope_available()?;
+                let source = self.setup_handle();
+                self.issue_submission()?
+                    .prepare_only(prepare, verified, source, restart)?
+            }
             ImprovementCommand::ReportImprovement(report) => {
+                if is_setup_scope(&report.project) {
+                    return Err(setup_only());
+                }
                 let root = self.project_root(&report.project)?;
                 self.issue_submission()?
                     .report(report, root, verified, restart)?
             }
             ImprovementCommand::ConfirmIssueSubmission(confirm) => {
-                self.project_root(&confirm.project)?;
+                let setup = if is_setup_scope(&confirm.project) {
+                    self.setup_scope_available()?;
+                    Some(self.setup_handle())
+                } else {
+                    self.project_root(&confirm.project)?;
+                    None
+                };
                 self.issue_submission()?
-                    .confirm(confirm, verified, restart)?
+                    .confirm(confirm, verified, setup, restart)?
             }
             ImprovementCommand::ResolveIssueSubmission(resolve) => {
+                if is_setup_scope(&resolve.project) {
+                    return Err(setup_only());
+                }
                 self.project_root(&resolve.project)?;
                 self.issue_submission()?
                     .resolve(resolve, verified, restart)?
             }
             command => {
                 let update = command.candidate_update().expect("candidate update");
+                if is_setup_scope(update.project) {
+                    return Err(setup_only());
+                }
                 let root = self.project_root(update.project)?;
                 let submitted = self.areas.improvement.submit(&command, root, restart)?;
                 let mut reply = CommandReply::with_result(CommandResult::Improvement(
@@ -85,8 +131,14 @@ impl CommandHost {
                 ImprovementReply::Update(Box::new(improvement.update_of(&target.operation_id)?))
             }
             ImprovementQuery::GetIssueSubmission(get) => {
-                self.project_root(&get.project)?;
-                let view = self.issue_submission()?.status(get, verified)?;
+                let setup = if is_setup_scope(&get.project) {
+                    self.setup_scope_available()?;
+                    Some(self.setup_handle())
+                } else {
+                    self.project_root(&get.project)?;
+                    None
+                };
+                let view = self.issue_submission()?.status(get, verified, setup)?;
                 view.validate()?;
                 ImprovementReply::Submission(view)
             }
