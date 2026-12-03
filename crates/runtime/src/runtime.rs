@@ -283,6 +283,7 @@ pub(crate) struct Shared {
     pub(crate) spawn_ledger: OnceLock<sandbox::SpawnLedger>,
     /// Trust the host declared per canonical project root; undeclared roots keep the shared rules' trust.
     pub(crate) setup: OnceLock<(PathBuf, Arc<dyn crate::setup::SetupProposalSink>)>,
+    pub(crate) discord_intake: OnceLock<Arc<dyn crate::discord_intake::DiscordIntakeAuthority>>,
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
     pub(crate) allowed_directories: Mutex<HashMap<PathBuf, sandbox::LivePaths>>,
@@ -949,6 +950,7 @@ impl AgentRuntime {
                 active_project_root: Mutex::new(None),
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
+                discord_intake: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
@@ -1403,6 +1405,7 @@ impl AgentRuntime {
                 active_project_root: Mutex::new(None),
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
+                discord_intake: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
                 thread_read_dirs: Mutex::new(HashMap::new()),
@@ -1784,6 +1787,10 @@ impl AgentRuntime {
             self.fail_admission(run_id, parent, &config, error.clone());
             return Err(error);
         }
+        if let Err(error) = self.validate_discord_intake(parent, role, &config) {
+            self.fail_admission(run_id, parent, &config, error.clone());
+            return Err(error);
+        }
         let scratch_admission = if self
             .shared
             .sandbox_root
@@ -2097,6 +2104,9 @@ impl AgentRuntime {
             .validate_setup_project(parent, role, &config)
             .is_err()
         {
+            return None;
+        }
+        if self.validate_discord_intake(parent, role, &config).is_err() {
             return None;
         }
         let start_capture = start_thread.zip(

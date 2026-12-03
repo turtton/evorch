@@ -6,6 +6,7 @@ pub mod comment_checker;
 pub mod compaction;
 pub mod core;
 pub mod cursor_model;
+pub mod discord;
 pub mod edit_tool;
 pub mod eval;
 pub mod idle_compaction;
@@ -40,6 +41,11 @@ pub use compaction::{CompactionConfig, SummarizerKind};
 pub use core::{
     CoreConfig, RestartConfig, RestartTargetConfig, WebConfig, reject_restart_target_changes,
     validate_restart_target_id,
+};
+pub use discord::{
+    ConnectionGeneration, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
+    DiscordCredentialKind, DiscordCredentialRef, DiscordId, DiscordRule, DiscordStanding,
+    DiscordVisibility, PolicyVersion,
 };
 pub use edit_tool::{EditToolConfig, EditToolSelection, gpt_generation};
 pub use eval::{EvalBudgetConfig, EvalConfig};
@@ -144,6 +150,9 @@ pub struct Config {
     pub pull_requests: PullRequestsConfig,
     /// Explicit GitHub issue reporting (trusted user configuration only).
     pub issue_submission: IssueSubmissionConfig,
+    /// Project Discord intake bindings (ADR 0047). Trusted user configuration only,
+    /// and off until a binding is enabled.
+    pub discord: DiscordConfig,
 }
 
 impl Default for Config {
@@ -175,6 +184,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             pull_requests: PullRequestsConfig::default(),
             issue_submission: IssueSubmissionConfig::default(),
+            discord: DiscordConfig::default(),
         }
     }
 }

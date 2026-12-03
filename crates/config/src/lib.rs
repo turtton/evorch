@@ -7,6 +7,8 @@
 
 pub mod agent_categories;
 pub mod binding_change;
+pub mod discord_contract;
+pub mod discord_trust;
 mod env;
 pub mod error;
 pub mod load;
@@ -31,6 +33,11 @@ mod schema;
 mod strict;
 pub mod types;
 
+pub use discord_contract::{
+    AuthorKind, ConfirmedReply, DetectedMessage, NoticeCandidate, RefKind, RefUnavailable,
+    ReplyRejected, ScopedRef, current_visibility,
+};
+pub use discord_trust::{MessageMentions, RoleResolution, TrustDecision, Visibility};
 pub use error::ConfigError;
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, project_cpu_limit, project_main_config_path,
@@ -87,6 +94,11 @@ pub use types::{
 pub use types::{
     ChainPurpose, DaybreakAccess, ModelAttributes, ModelSpeed, chain_kind_problems,
     route_attribute_problems, route_mixing_problems, scope_kind_problems,
+};
+pub use types::{
+    ConnectionGeneration, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
+    DiscordCredentialKind, DiscordCredentialRef, DiscordId, DiscordRule, DiscordStanding,
+    DiscordVisibility, PolicyVersion,
 };
 pub use types::{
     CoreConfig, RestartConfig, RestartTargetConfig, reject_restart_target_changes,

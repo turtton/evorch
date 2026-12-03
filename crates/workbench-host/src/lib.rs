@@ -23,6 +23,7 @@ pub mod attachments;
 pub mod bootstrap;
 pub mod commands;
 pub mod connections;
+pub mod discord_binding;
 pub mod ingress;
 pub mod invocations;
 pub mod issue_submission;

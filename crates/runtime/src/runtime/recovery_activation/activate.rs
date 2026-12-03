@@ -547,6 +547,23 @@ impl AgentRuntime {
             return Err(error("current recovery authority identity mismatch"));
         }
         let role = Role::from_name(&record.role).map_err(|_| error("unknown saved role"))?;
+        let saved_thread = record
+            .recipe
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.thread_id.as_ref());
+        if self
+            .verify_discord_intake_restore(
+                record.recipe.descriptor.as_ref(),
+                config,
+                role,
+                record.parent,
+            )
+            .map_err(|_| error(crate::discord_intake::REFUSED))?
+            && saved_thread != record.thread.as_ref()
+        {
+            return Err(error(crate::discord_intake::REFUSED));
+        }
         if self
             .verify_setup_restore(
                 record.recipe.descriptor.as_ref(),
