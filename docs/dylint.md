@@ -1,6 +1,6 @@
 # dylint lints
 
-evorch checks its own rules about test code (and, in later PRs, error handling)
+evorch checks its own rules about test code and error handling
 with [Dylint](https://github.com/trailofbits/dylint) lints: Rust lints that see
 types and definitions, which a text search cannot. They live in `lints/`, run on
 a pinned nightly of their own, and are a CI job of their own (`dylint`). Nothing
@@ -19,7 +19,7 @@ runs take seconds.
 | command | does |
 |---|---|
 | `bootstrap` | links the pinned nightly into a private rustup, installs `cargo-dylint` and `dylint-link` 6.4.0, clones rust-clippy, builds the lint library and the driver, and verifies every identity |
-| `ui [--bless]` | the UI snapshots in `lints/ui/` and the real-Tokio fixture in `lints/fixtures/tokio-test-policy/`. The latter also sends its Cargo JSON through the baseline gate. `--bless` rewrites the `.stderr` files after a deliberate change; review the snapshot diffs |
+| `ui [--bless]` | the UI snapshots in `lints/ui/` and the Tokio and error-cause fixtures in `lints/fixtures/`. The fixtures also send their Cargo JSON through the baseline gate. `--bless` rewrites the `.stderr` files after a deliberate change; review the snapshot diffs |
 | `baseline-test` | the tests of the baseline gate and of the sharing between runs (`scripts/tests/test_dylint_baseline.sh`, `test_check_dylint_runs.sh`; no compiler) |
 | `check [-p PKG]...` | the lints over the product workspace, then the baseline gate. With `-p` only new sites are checked (no coverage check, no list of gone entries) |
 | `shrink-baseline` | a full check, then deletes the baseline entries whose sites are gone |
@@ -61,12 +61,52 @@ runs take seconds.
 | `evorch_std_thread_sleep` | warn | `std::thread::sleep` in test code. The path is resolved to the standard library's function, so `use std::thread::sleep as nap`, `thread::sleep` and `.for_each(std::thread::sleep)` are found, and a function named `sleep` of your own is not. A paused Tokio clock is **no** exception: the call blocks the OS thread in real time either way. |
 | `evorch_tokio_real_time_sleep` | warn | A directly awaited `tokio::time::sleep` in the body of a Tokio test with a wall clock. |
 | `evorch_tokio_fixed_completion_timeout` | warn | An immediately awaited `tokio::time::timeout` with a positive fixed duration around `AgentRuntime::wait(...)` or a Tokio `JoinHandle` passed by value, where `.expect(...)` or `.unwrap()` on the outer result fails the wall-clock test when the deadline expires. |
+| `evorch_error_cause_stringified` | warn | A typed error used as `ToString::to_string` or a `format!` argument directly in a `String` field of another error enum ([ERR-01](error-handling.md#err-01-原因の保持)). |
 | `evorch_unjustified_suppression` | forbid | an exception to an evorch lint without a reason, with a blank reason, or on a whole module or crate (see [Exceptions](#exceptions)). Forbid, so `allow(evorch_unjustified_suppression)` is a compile error. |
 | `evorch_driver_probe` | allow | not a rule: it finds `std::time::Duration` through `clippy_utils::sym::Duration`. Only its UI test turns it on. A driver that lacks the extra symbols of its rust-clippy revision (below) still loads and still finds everything that needs no such symbol, so this probe is what fails when the driver is wrong. |
 
 Why a lint: the test policy (`.agents/skills/test-policy`) forbids waiting for a
 fixed time in a test. A grep cannot tell a test from product code, an alias from
 the real function, or a paused clock from a real one.
+
+### Which error conversions are gated?
+
+The lint checks explicitly written tuple and named enum variants, inside or
+outside `map_err`. It resolves the constructor, `String`, the `ToString` method
+or standard `format!` macro and its typed arguments (including captures and
+`Debug` formatting). The enum and the cause must implement `std::error::Error`;
+references, bounded generic causes and boxed error trait objects are also
+recognized. A value that only implements `Display`, logs and non-error DTOs are
+not flagged. Passing the same local cause separately to the constructor as a
+typed field is accepted; the lint does not verify that `source()` returns that
+field. `#[from]` and `?` do not stringify a cause.
+
+This is not a check of all of ERR-01: it does not track a string through a local
+variable or a helper, recognize struct (non-enum) errors, or inspect
+macro-generated constructors. It does not check the semantics of `kind()` or
+log output (ERR-02), or cloning, equality and downcasts (ERR-03). Reviewers
+still check those and any other error boundaries the lint cannot see.
+
+For an [ERR-04 exception](error-handling.md#err-04-許可する例外), both the
+reasoned `allow` and the boundary comment are required. Put the comment on
+the line immediately above the enum construction:
+
+```rust
+#[cfg_attr(
+    dylint_lib = "evorch_lints",
+    allow(evorch_error_cause_stringified, reason = "final human-facing CLI exit")
+)]
+fn present(err: std::io::Error) -> CliOutcomeError {
+    // error-boundary: presentation — final human-facing CLI exit
+    CliOutcomeError::Text(err.to_string())
+}
+```
+
+The lint checks the marker format and the four permitted IDs; a reviewer
+checks that the reason and the actual boundary agree. A fixed redaction such
+as returning a discriminant without storing or printing the cause's text
+does not match the lint. Existing detections are frozen by site, not fixed
+en masse (ERR-05).
 
 ### Which Tokio waits are gated?
 
@@ -380,12 +420,13 @@ the older cache. The measured keys of the introduction are in the PR description
 | path | what |
 |---|---|
 | `lints/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` | the library package (an independent workspace), its pin and the `dylint-link` linker |
-| `lints/src/` | `lib.rs` registers the lints; `std_thread_sleep.rs`, `suppression.rs` (exceptions), `site.rs` (the baseline key), `driver_probe.rs` |
+| `lints/src/` | `lib.rs` registers the lints; `std_thread_sleep.rs`, `tokio_test_policy.rs`, `error_cause.rs`, `suppression.rs` (exceptions), `site.rs` (the baseline key), `driver_probe.rs` |
 | `lints/ui/`, `lints/tests/ui.rs` | UI fixtures and their expected `.stderr` (no baseline: they test the lints' own power) |
 | `lints/baselines/` | the baselines |
 | `scripts/check-dylint.sh` | the entry |
 | `scripts/dylint-baseline.sh`, `scripts/tests/test_dylint_baseline.sh`, `scripts/tests/test_check_dylint_runs.sh` | the gate and its tests; the tests of per-run directories and the bootstrap lock |
 | `scripts/tests/test_dylint_site_keys.sh`, `lints/fixtures/site-keys/` | end-to-end site identity tests over real Cargo diagnostics and source variants |
+| `scripts/tests/test_error_cause.sh`, `lints/fixtures/error-cause/` | error conversions and exception UI with the workspace's existing `thiserror` version; cold/warm Cargo JSON and a new site through the comparator |
 | `flake.nix` | `dylintToolchain`, `devShells.dylint`, the `lints/` filter of the crane source |
 | `.github/workflows/ci.yml` | the `dylint` job |
 
