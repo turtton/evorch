@@ -434,10 +434,63 @@ async fn the_core_bootstrap_delivers_a_lane_report_and_a_lead_answer_by_restorin
     core.boot.shutdown().await.unwrap();
 }
 
+#[derive(Clone, Default)]
+struct EpochLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for EpochLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl EpochLog {
+    fn capture() -> Self {
+        use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+        let log = Self::default();
+        let sink = log.clone();
+        tracing_subscriber::registry()
+            .with(evorch_core::logging::file_layer(move || sink.clone()))
+            .try_init()
+            .expect("the test process has no other tracing subscriber");
+        log
+    }
+
+    fn changes_from(&self, previous_epoch: u64) -> String {
+        let captured = self.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&captured);
+        let previous_epoch = format!("previous_epoch={previous_epoch} ");
+        let lines = text
+            .lines()
+            .filter(|line| {
+                line.contains("event=\"epoch_changed\"") && line.contains(&previous_epoch)
+            })
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            format!("no epoch_changed line for {previous_epoch:?}")
+        } else {
+            lines.join("\n")
+        }
+    }
+}
+
 /// What a client that subscribed before an action is told about afterwards.
-struct Client(workbench_host::subscriptions::Subscription);
+struct Client {
+    subscription: workbench_host::subscriptions::Subscription,
+    epoch_log: Option<EpochLog>,
+}
 
 impl Client {
+    fn with_epoch_log(mut self, log: EpochLog) -> Self {
+        self.epoch_log = Some(log);
+        self
+    }
+
     /// Waits for the next event `wanted` accepts. The core announces what changed after it is
     /// stored, so a read made once this returns already sees the change.
     async fn until<T>(
@@ -445,14 +498,20 @@ impl Client {
         waiting_for: &str,
         wanted: impl Fn(&workbench_protocol::events::UiEvent) -> Option<T>,
     ) -> T {
-        let subscription_id = self.0.started.subscription_id.clone();
-        let start_cursor = self.0.started.high_water;
+        let subscription_id = self.subscription.started.subscription_id.clone();
+        let start_cursor = self.subscription.started.high_water;
         let mut last_cursor = start_cursor;
         loop {
-            let Some(envelope) = self.0.recv().await else {
+            let Some(envelope) = self.subscription.recv().await else {
+                let epoch_diagnostics = self
+                    .epoch_log
+                    .as_ref()
+                    .map(|log| log.changes_from(start_cursor.core_epoch.get()))
+                    .unwrap_or_else(|| "not captured".into());
                 panic!(
                     "subscription {subscription_id:?} ended while waiting for {waiting_for}; \
-                     start cursor {start_cursor:?}, last cursor {last_cursor:?}"
+                     start cursor {start_cursor:?}, last cursor {last_cursor:?}; \
+                     epoch_changed diagnostics: {epoch_diagnostics}"
                 );
             };
             last_cursor = envelope.cursor;
@@ -460,10 +519,16 @@ impl Client {
                 workbench_protocol::namespaces::ProjectionEvent::ResyncRequired { reason },
             ) = &envelope.event
             {
+                let epoch_diagnostics = self
+                    .epoch_log
+                    .as_ref()
+                    .map(|log| log.changes_from(start_cursor.core_epoch.get()))
+                    .unwrap_or_else(|| "not captured".into());
                 panic!(
                     "subscription {subscription_id:?} required resync while waiting for \
                      {waiting_for}: {reason:?}; start cursor {start_cursor:?}, \
-                     resync cursor {last_cursor:?}"
+                     resync cursor {last_cursor:?}; \
+                     epoch_changed diagnostics: {epoch_diagnostics}"
                 );
             }
             if let Some(found) = wanted(&envelope.event) {
@@ -502,8 +567,9 @@ impl Core {
     /// A client subscribed to one thread only.
     fn client_of(&self, thread: &str) -> Client {
         let host = self.boot.host.lock().unwrap();
-        Client(
-            host.projection()
+        Client {
+            subscription: host
+                .projection()
                 .subscribe_with_snapshot(&workbench_protocol::events::Subscribe {
                     scope: workbench_protocol::events::SubscriptionScope::Thread {
                         thread: ThreadId::new(thread).unwrap(),
@@ -511,19 +577,22 @@ impl Core {
                     after: None,
                 })
                 .unwrap(),
-        )
+            epoch_log: None,
+        }
     }
 
     fn client(&self) -> Client {
         let host = self.boot.host.lock().unwrap();
-        Client(
-            host.projection()
+        Client {
+            subscription: host
+                .projection()
                 .subscribe_with_snapshot(&workbench_protocol::events::Subscribe {
                     scope: workbench_protocol::events::SubscriptionScope::All,
                     after: None,
                 })
                 .unwrap(),
-        )
+            epoch_log: None,
+        }
     }
 
     fn query(&self, id: &str, query: Query) -> QueryReply {
@@ -800,11 +869,11 @@ impl Core {
 
 impl Client {
     /// Waits for the lane to be announced with its close standing (`true`) or gone (`false`).
-    async fn lane_close(&mut self, lane_id: &str, standing: bool) {
+    async fn lane_close(&mut self, stage: &str, lane_id: &str, standing: bool) {
         use workbench_protocol::events::UiEvent;
         use workbench_protocol::namespaces::LanesEvent;
 
-        let waiting_for = format!("lane {lane_id:?} close standing={standing}");
+        let waiting_for = format!("{stage}: lane {lane_id:?} close standing={standing}");
         self.until(&waiting_for, |event| match event {
             UiEvent::Lanes(LanesEvent::LaneChanged { lane, .. })
                 if lane.lane_id.as_str() == lane_id && lane.current_close.is_some() == standing =>
@@ -819,6 +888,7 @@ impl Client {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
+    let epoch_log = EpochLog::capture();
     let mut core = Core::open().await;
     let lead = core.start_lead();
     core.phase(&[lead], AgentRunPhase::Waiting).await;
@@ -829,13 +899,15 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
         .unwrap();
     core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
         .await;
-    // Only lane-thread events matter here; an all-events subscription can
-    // overflow its bounded queue while this test synchronously drives updates.
-    let mut client = core.client_of(&lane.thread_id);
+    // A thread scope limits unrelated queue pressure, but EpochChanged is global;
+    // capture the epoch_changed log so a resync failure identifies its invalidator.
+    let mut client = core.client_of(&lane.thread_id).with_epoch_log(epoch_log);
 
     // A message through the conversation command.
     core.close_by_hand(&lane.lane_id, "close-1");
-    client.lane_close(&lane.lane_id, true).await;
+    client
+        .lane_close("after first manual close", &lane.lane_id, true)
+        .await;
     let ReplyPayload::Command(_) = core.request(
         "reopen",
         RequestBody::Command(Command::Conversation(ConversationCommand::SendChat(
@@ -854,7 +926,9 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
     ) else {
         panic!("expected a command reply");
     };
-    client.lane_close(&lane.lane_id, false).await;
+    client
+        .lane_close("after conversation command", &lane.lane_id, false)
+        .await;
     assert!(
         core.lane_detail(&lane.lane_id)
             .summary
@@ -864,11 +938,15 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
 
     // A message sent to the live root run itself is the same input.
     core.close_by_hand(&lane.lane_id, "close-2");
-    client.lane_close(&lane.lane_id, true).await;
+    client
+        .lane_close("after second manual close", &lane.lane_id, true)
+        .await;
     core.boot
         .runtime
         .send_message(lane.root_run_id, "and once more".into())
         .unwrap();
-    client.lane_close(&lane.lane_id, false).await;
+    client
+        .lane_close("after direct runtime input", &lane.lane_id, false)
+        .await;
     core.boot.shutdown().await.unwrap();
 }
