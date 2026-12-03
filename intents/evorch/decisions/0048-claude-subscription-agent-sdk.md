@@ -77,3 +77,15 @@ native 継続は厳密な wire 制御に有利だが、互換 fingerprint と tr
 既存の hosted `web_search`、model discovery、reasoning/output 上限、quota 手動更新・追加使用料金表示などは、自動的に SDK 同等機能になるわけではない。SDK で安全に提供できない機能は capability を「利用不可／最終観測のみ」とし、既存の明示された host fallback のみ認める。裏で旧 OAuth Messages や別課金経路を呼ばない。利用者に見える差は既定化前に確認する。
 
 **Related：** ADR 0003、0004、0008、0015、0020、0021、0027、0030、0045。採択時に `docs/claude-compatibility.md` の *deferred* を従来の判断・測定条件として残し、本 ADR を現在の方針としてリンクする。
+
+## Subsequent decisions（2026-12-04）
+
+### ADR の Status・Decision 4、元計画のユーザー判断事項の更新
+
+| 対象 | ADR・計画への追記 |
+|---|---|
+| `AGENTS.md` | 例外文は `question-6e98f6472e360213113abfc037f9df1e` で承認済み。ローカル main の `AGENTS.md:43–45` に反映されている。コード PR では重複編集せず、例外の範囲も変えない。 |
+| 利用条件 | `question-e413ba97738d19eadfcc259267194645` の**選択肢 A 原文**：「推奨どおり。offline 試作を進め、段階2 は個人利用条件の確認後、段階3以降は提供条件確認後」。**本人の付記コメント原文**：「senpiも同じアプローチでうまくいっていて、あそこが承認取っているわけないので気にしなくていい」。**段階2・3の開始条件から許諾の取得・確認を外す根拠は、A の文面ではなく付記コメントと、今回示されたその趣旨である。許諾の確認は行っていない。** ユーザーの進行判断を記録するもので、先例を第三者の承認取得や再配布権の証拠とはしない。実測、artifact 公開、既定切替、native 撤去の許可を兼ねない。 |
+| 認証境界 | `question-4eed7e4ff75d284929b6c48f62c7d317` により、**本人が公式ログインした専用 profile の必要最小限の認証面だけ**を SDK 推論子に見せる。一般の tool 子プロセスに対する ADR 0008/0021 の境界は変えない。旧 refresh token は移さず、API key・Console・他アカウント・有料 overflow への無言の fallback はしない。 |
+
+ADR は **Proposed のまま**とする。上記は後日の決定として main に追記し、当初の plan-review や 1A が live 利用を承認していたかのようには書き換えない。
