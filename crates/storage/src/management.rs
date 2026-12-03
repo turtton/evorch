@@ -130,7 +130,7 @@ impl CasOutcome {
 /// Whether `op` may be done to a lesson in this state: the rule behind the lesson
 /// actions the read side lists and behind [`crate::StorageHandle::update_memory`].
 pub fn memory_denial(op: MemoryOp, status: MemoryStatus, favorite: bool) -> Option<Denial> {
-    let rejected = status == MemoryStatus::Rejected;
+    let rejected = matches!(status, MemoryStatus::Rejected | MemoryStatus::Retired);
     let settled = |ok: bool| {
         if ok {
             None
@@ -190,7 +190,7 @@ impl Database {
     }
 }
 
-fn memory_revision_in(conn: &Connection, id: &str) -> Result<u64, StorageError> {
+pub(crate) fn memory_revision_in(conn: &Connection, id: &str) -> Result<u64, StorageError> {
     let rows: i64 = conn.query_row(
         "SELECT COUNT(*) FROM memory_ledger
          WHERE entry_id = ?1 AND kind IN ('lesson', 'favorite', 'unfavorite')",

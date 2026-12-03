@@ -565,12 +565,15 @@ fn boundary_step(
         storage::learning_progress::BoundaryPlan::Diff(diff) => diff,
     };
     let digest = diff.digest.clone();
-    let snapshot = Arc::new(SourceSnapshot::from_window(diff.window)?);
+    let mut snapshot = SourceSnapshot::from_window(diff.window)?;
     if !snapshot.has_evidence() {
         return Ok(Step::Done(BoundaryOutcome::Skipped(
             BoundarySkip::NoEvidence,
         )));
     }
+    // Only a boundary pass may change the lessons in use; it reads them frozen with its evidence.
+    snapshot.subtraction = runtime.capture_subtraction_scope(&project, false);
+    let snapshot = Arc::new(snapshot);
     // The last look before the job exists: input that arrived meanwhile withdraws an idle pass.
     if cancel.is_cancelled() {
         return Ok(Step::Done(BoundaryOutcome::Cancelled(

@@ -2,13 +2,13 @@ use super::*;
 use crate::learning_jobs::LearningAttemptChange as C;
 use crate::memory::{Lesson, LessonScope, MemoryStatus};
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    storage: Storage,
-    config: StorageConfig,
+pub(super) struct Fixture {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) storage: Storage,
+    pub(super) config: StorageConfig,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (storage, config) = open(&dir, "attempts.db");
         Self {
@@ -17,13 +17,13 @@ impl Fixture {
             config,
         }
     }
-    fn db(&self) -> Database {
+    pub(super) fn db(&self) -> Database {
         Database::open(&self.config).unwrap()
     }
-    fn job(&self) -> LearningJob {
+    pub(super) fn job(&self) -> LearningJob {
         self.db().learning_job("job").unwrap().unwrap()
     }
-    fn admit(&self) {
+    pub(super) fn admit(&self) {
         self.storage
             .handle()
             .admit_learning_job(
@@ -37,7 +37,7 @@ impl Fixture {
             )
             .unwrap();
     }
-    fn change(&self, change: C) -> LearningJob {
+    pub(super) fn change(&self, change: C) -> LearningJob {
         let key = self.job().key();
         assert!(
             self.storage
@@ -47,14 +47,14 @@ impl Fixture {
         );
         self.job()
     }
-    fn start(&self) {
+    pub(super) fn start(&self) {
         self.change(C::Start);
         self.change(C::BindRun {
             run: format!("extract-{}", self.job().attempt),
             review: false,
         });
     }
-    fn lessons(&self, count: usize) -> Vec<Lesson> {
+    pub(super) fn lessons(&self, count: usize) -> Vec<Lesson> {
         (1..=count)
             .map(|slot| Lesson {
                 id: format!("project:job:{slot}"),
@@ -66,10 +66,10 @@ impl Fixture {
             })
             .collect()
     }
-    fn extracted(&self, count: usize) {
+    pub(super) fn extracted(&self, count: usize) {
         self.change(C::ExtractionReady(self.lessons(count)));
     }
-    fn reviewed(&self) {
+    pub(super) fn reviewed(&self) {
         self.change(C::BindRun {
             run: "review".into(),
             review: true,
@@ -85,7 +85,7 @@ impl Fixture {
             },
         ]));
     }
-    fn assert_clean(&self) {
+    pub(super) fn assert_clean(&self) {
         let db = self.db();
         assert!(db.learning_job_evidence("job").unwrap().is_none());
         assert_eq!(

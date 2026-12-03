@@ -225,7 +225,8 @@ async fn goal_lineage_snapshot_is_frozen_before_first_inspection() {
                 StackCandidateArgs {
                     content: "Based on a message outside the window".into(),
                     evidence_refs: vec!["run-4@2:m1:b0".into()],
-                    scope: LessonScope::Project,
+                    scope: Some(LessonScope::Project),
+                    ..Default::default()
                 }
             )
             .is_err()
@@ -432,7 +433,8 @@ async fn typed_review_requires_independent_evidence_and_is_idempotent() {
     let args = || StackCandidateArgs {
         content: "Always verify child tool outcomes".into(),
         evidence_refs: vec!["run-2@1:m1:b0".into()],
-        scope: LessonScope::Project,
+        scope: Some(LessonScope::Project),
+        ..Default::default()
     };
     assert!(
         fixture
@@ -466,7 +468,8 @@ async fn typed_review_requires_independent_evidence_and_is_idempotent() {
                 StackCandidateArgs {
                     content: "fabricated".into(),
                     evidence_refs: vec!["run-4@1:m1:b0".into()],
-                    scope: LessonScope::Project,
+                    scope: Some(LessonScope::Project),
+                    ..Default::default()
                 }
             )
             .is_err()
@@ -492,6 +495,7 @@ async fn typed_review_requires_independent_evidence_and_is_idempotent() {
         verdict: LessonVerdict::Approve,
         rationale: "Checked child evidence".into(),
         evidence_refs: candidates[0].evidence_refs.clone(),
+        cross_project_basis: None,
     };
     assert!(
         fixture

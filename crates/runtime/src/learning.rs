@@ -26,6 +26,15 @@ pub struct LessonCandidate {
     pub content: String,
     pub evidence_refs: Vec<String>,
     pub scope: LessonScope,
+    /// What the candidate does; `Add` unless a boundary or manual job proposed a subtraction.
+    #[serde(default)]
+    pub change: operations::LessonChange,
+    /// The lessons a Retire, Replace or Merge consumes, at the revision the extractor read.
+    #[serde(default)]
+    pub sources: Vec<storage::learning_jobs::LessonSourceRef>,
+    /// Why the change is right. Audit text: it is never lesson content.
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +52,9 @@ pub struct LessonReview {
     pub verdict: LessonVerdict,
     pub rationale: String,
     pub evidence_refs: Vec<String>,
+    /// What shows a user-scope change holds in every project. Required to approve one.
+    #[serde(default)]
+    pub cross_project_basis: Option<String>,
 }
 
 #[derive(Default)]
@@ -76,6 +88,10 @@ pub(crate) struct FrozenLearning {
 pub(crate) struct SourceSnapshot {
     runs: BTreeMap<String, SourceRun>,
     omitted_runs: usize,
+    /// The lessons a boundary or manual job may retire, replace or merge. A job without
+    /// it can only add lessons.
+    #[serde(default)]
+    pub(crate) subtraction: Option<operations::SubtractionScope>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,12 +129,34 @@ fn default_source_limit() -> usize {
     MAX_SOURCE_PAGE
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StackCandidateArgs {
+    #[serde(default)]
+    pub operation: operations::LessonChange,
+    #[serde(default)]
     pub content: String,
     pub evidence_refs: Vec<String>,
-    pub scope: LessonScope,
+    /// Required to add a lesson or to write a replacement body; a Retire takes its source's.
+    #[serde(default)]
+    pub scope: Option<LessonScope>,
+    /// The lessons a Retire, Replace or Merge consumes, as listed by `inspect_lesson_snapshot`.
+    #[serde(default)]
+    pub source_ids: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectLessonsArgs {
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default = "default_lesson_limit")]
+    pub limit: usize,
+}
+fn default_lesson_limit() -> usize {
+    2
 }
 
 #[derive(Deserialize)]
@@ -377,7 +415,6 @@ impl AgentRuntime {
         if review {
             return Err("only lesson extraction can stack candidates".into());
         }
-        bounded_text(&args.content, MAX_CONTENT_BYTES, "content")?;
         validate_refs(&args.evidence_refs, false)?;
         let mut staging = self
             .shared
@@ -398,10 +435,18 @@ impl AgentRuntime {
                     .into(),
             );
         }
+        let change = operations::validate_candidate(
+            entry.snapshot.subtraction.as_ref(),
+            &entry.candidates,
+            &args,
+        )?;
         if let Some(existing) = entry.candidates.iter().find(|candidate| {
-            candidate.content == args.content
+            candidate.content == change.content
                 && candidate.evidence_refs == args.evidence_refs
-                && candidate.scope == args.scope
+                && candidate.scope == change.scope
+                && candidate.change == args.operation
+                && candidate.sources == change.sources
+                && candidate.reason == args.reason
         }) {
             return Ok(json!({"candidate_id":existing.id,"status":"staged"}));
         }
@@ -411,9 +456,12 @@ impl AgentRuntime {
         let id = format!("lesson-{}-{}", extraction, entry.candidates.len() + 1);
         entry.candidates.push(LessonCandidate {
             id: id.clone(),
-            content: args.content,
+            content: change.content,
             evidence_refs: args.evidence_refs,
-            scope: args.scope,
+            scope: change.scope,
+            change: args.operation,
+            sources: change.sources,
+            reason: args.reason,
         });
         Ok(json!({"candidate_id":id,"status":"staged"}))
     }
@@ -515,6 +563,9 @@ impl AgentRuntime {
         {
             return Err("approval must verify every candidate evidence reference".into());
         }
+        if review.verdict == LessonVerdict::Approve {
+            operations::require_cross_project_basis(&candidate, &review)?;
+        }
         if let Some(existing) = entry.submissions.get(&candidate.id) {
             if existing != &review {
                 return Err("a verdict is already staged for this candidate".into());
@@ -546,6 +597,15 @@ fn purpose(caller: RunId, config: &RunConfig) -> Result<(RunId, RunId, bool), St
 }
 
 impl SourceSnapshot {
+    /// No conversation at all: the evidence of a manual review.
+    pub(crate) fn empty() -> Self {
+        Self {
+            runs: BTreeMap::new(),
+            omitted_runs: 0,
+            subtraction: None,
+        }
+    }
+
     pub(crate) fn to_json(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(|error| error.to_string())
     }
@@ -620,6 +680,7 @@ impl SourceSnapshot {
         Ok(Self {
             runs,
             omitted_runs: window.omitted_runs,
+            subtraction: None,
         })
     }
 
@@ -755,5 +816,7 @@ fn bound_output(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+mod operations;
+pub(crate) use operations::{extractor_instructions, operation, ordered, reviewer_instructions};
 #[cfg(test)]
 mod tests;
