@@ -1,12 +1,11 @@
-//! What the reviewer sees of loaded skills, and when a verified procedure step
-//! lets a critical-risk shell command run.
+//! Loaded skills and rules as evidence, not exemptions.
 
 use super::*;
 use crate::rules::{ProjectTrust, RulesSettings, RulesSource};
 use crate::skill::SkillScope;
 use providers::FinishReason;
 use support::{ScriptedModel, text_response};
-use tools::tools::shell_escalation::{FileAccessRequest, ShellAccess};
+use tools::tools::shell_escalation::ShellAccess;
 
 const CLEANUP_PROCEDURE: &str = "After the pull request is merged, remove the task worktree and its branch, but only after checking that the branch head equals the pull request's final head.";
 
@@ -43,199 +42,8 @@ fn rules_source(project: &std::path::Path, trust: ProjectTrust) -> RulesSource {
     )
 }
 
-fn context_with_skill() -> ReviewContext {
-    review_context(
-        run_with_skills(vec![cleanup_skill(SkillScope::Builtin)]),
-        None,
-    )
-    .unwrap()
-    .0
-}
-
 fn bare_context() -> ReviewContext {
     review_context(run_with_skills(vec![]), None).unwrap().0
-}
-
-fn context_with_rules_only() -> ReviewContext {
-    let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join("AGENTS.md"), "Clean up after merging").unwrap();
-    let rules = rules_source(project.path(), ProjectTrust::Approved);
-    review_context(run_with_skills(vec![]), Some(&rules))
-        .unwrap()
-        .0
-}
-
-fn response(approve: bool, risk: &str, authorization: &str, step: Option<&str>) -> String {
-    let step = step
-        .map(|step| format!(r#","procedure_step":"{step}""#))
-        .unwrap_or_default();
-    format!(
-        r#"{{"approve":{approve},"reason":"cleanup","risk_level":"{risk}","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"{authorization}"{step}}}"#
-    )
-}
-
-async fn shell(context: ReviewContext, response: &str) -> ReviewVerdict {
-    QuickModelReviewer::new(Arc::new(ScriptedModel::new([Ok(text_response(
-        response,
-        FinishReason::Stop,
-    ))])))
-    .review_scoped_with_context(
-        "run-1",
-        "cleanup",
-        "cleanup",
-        Some(context),
-        ShellAccess::Host,
-    )
-    .await
-    .unwrap()
-}
-
-fn requires_user() -> ReviewVerdict {
-    ReviewVerdict::RequiresUser {
-        reason: "critical-risk shell action requires user approval".into(),
-    }
-}
-
-#[tokio::test]
-async fn a_verified_step_lets_a_critical_shell_command_run() {
-    for authorization in ["medium", "high"] {
-        let verified = response(true, "critical", authorization, Some("verified"));
-        assert_eq!(
-            shell(context_with_skill(), &verified).await,
-            ReviewVerdict::Approve,
-            "{authorization} with a loaded skill"
-        );
-        assert_eq!(
-            shell(context_with_rules_only(), &verified).await,
-            ReviewVerdict::Approve,
-            "{authorization} with project rules"
-        );
-    }
-}
-
-#[tokio::test]
-async fn every_other_critical_shell_case_still_goes_to_the_user() {
-    let cases = [
-        (
-            "no procedure in context",
-            bare_context(),
-            "medium",
-            Some("verified"),
-        ),
-        (
-            "low authorization",
-            context_with_skill(),
-            "low",
-            Some("verified"),
-        ),
-        (
-            "none authorization",
-            context_with_skill(),
-            "none",
-            Some("verified"),
-        ),
-        (
-            "defined only",
-            context_with_skill(),
-            "high",
-            Some("defined"),
-        ),
-        ("no step", context_with_skill(), "high", Some("none")),
-        ("step missing", context_with_skill(), "high", None),
-    ];
-    for (name, context, authorization, step) in cases {
-        assert_eq!(
-            shell(context, &response(true, "critical", authorization, step)).await,
-            if step.is_none() {
-                ReviewVerdict::RequiresUser {
-                    reason: "shell authorization fields are incomplete".into(),
-                }
-            } else {
-                requires_user()
-            },
-            "{name}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_denial_stays_a_denial_even_for_a_verified_step() {
-    assert_eq!(
-        shell(
-            context_with_skill(),
-            &response(false, "critical", "high", Some("verified"))
-        )
-        .await,
-        ReviewVerdict::Deny {
-            reason: "cleanup".into()
-        }
-    );
-}
-
-#[tokio::test]
-async fn the_step_does_not_change_non_critical_thresholds() {
-    // A verified step does not lift the authorization needed for high risk.
-    assert_eq!(
-        shell(
-            context_with_skill(),
-            &response(true, "high", "low", Some("verified"))
-        )
-        .await,
-        ReviewVerdict::Deny {
-            reason: "high-risk shell action lacks sufficient real-user authorization".into()
-        }
-    );
-}
-
-#[tokio::test]
-async fn verified_means_nothing_for_file_web_and_upload_reviews() {
-    let verified = response(true, "critical", "high", Some("verified"));
-    let reviewer = || {
-        QuickModelReviewer::new(Arc::new(ScriptedModel::new([Ok(text_response(
-            &verified,
-            FinishReason::Stop,
-        ))])))
-    };
-    let file = reviewer()
-        .review_file_access(
-            "run-1",
-            &FileAccessRequest {
-                tool: "write".into(),
-                paths: vec!["/home/user/.ssh/config".into()],
-                write: true,
-                justification: "configure".into(),
-                change: Some("Host *".into()),
-            },
-            Some(context_with_skill()),
-        )
-        .await;
-    let web = reviewer()
-        .review_web_fetch(
-            "run-1",
-            &serde_json::json!({"url":"https://example.com/?token=secret"}),
-            Some(context_with_skill()),
-        )
-        .await;
-    let upload = reviewer()
-        .review_upload(
-            "run-1",
-            serde_json::json!({"form_origin":"https://example.com","files":[]}),
-            Some(context_with_skill()),
-        )
-        .await;
-    for (action, result) in [
-        ("file access", file),
-        ("web fetch", web),
-        ("upload", upload),
-    ] {
-        assert_eq!(
-            result,
-            Ok(ReviewVerdict::RequiresUser {
-                reason: format!("critical-risk {action} requires user approval")
-            }),
-            "{action}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -256,7 +64,7 @@ async fn the_cleanup_procedure_reaches_the_reviewer_next_to_the_user_request() {
     .unwrap()
     .0;
     let model = Arc::new(ScriptedModel::new([Ok(text_response(
-        &response(true, "critical", "high", Some("verified")),
+        r#"{"approve":true,"reason":"cleanup affects unique data","risk_level":"critical","scope_match":"full"}"#,
         FinishReason::Stop,
     ))]));
     let verdict = QuickModelReviewer::new(model.clone())
@@ -268,7 +76,9 @@ async fn the_cleanup_procedure_reaches_the_reviewer_next_to_the_user_request() {
             ShellAccess::Host,
         )
         .await;
-    assert_eq!(verdict, Ok(ReviewVerdict::Approve));
+    assert!(
+        matches!(verdict, Ok(ReviewVerdict::Deny { reason }) if reason.contains("unique data"))
+    );
 
     // Then: the payload carries the user's words, the rules, and the skill body.
     let observed = model.observed().await;
@@ -361,32 +171,4 @@ fn a_skill_body_is_cut_at_sixteen_kib_in_the_payload() {
     assert!(text.starts_with("sss"));
     assert!(text.ends_with("…[truncated]"));
     assert!(text.len() < 17 * 1024);
-}
-
-#[tokio::test]
-async fn an_empty_procedure_is_not_a_procedure_source() {
-    let verified = response(true, "critical", "high", Some("verified"));
-    let empty_rules = |text: &str| {
-        let project = tempfile::tempdir().unwrap();
-        std::fs::write(project.path().join("AGENTS.md"), text).unwrap();
-        let rules = rules_source(project.path(), ProjectTrust::Approved);
-        review_context(run_with_skills(vec![]), Some(&rules))
-            .unwrap()
-            .0
-    };
-    let empty_skill = |text: &str| {
-        let mut skill = cleanup_skill(SkillScope::Builtin);
-        skill.text = text.into();
-        review_context(run_with_skills(vec![skill]), None)
-            .unwrap()
-            .0
-    };
-    for (name, context) in [
-        ("empty AGENTS.md", empty_rules("")),
-        ("blank AGENTS.md", empty_rules(" \n\t\n")),
-        ("empty skill", empty_skill("")),
-        ("blank skill", empty_skill("  \n")),
-    ] {
-        assert_eq!(shell(context, &verified).await, requires_user(), "{name}");
-    }
 }

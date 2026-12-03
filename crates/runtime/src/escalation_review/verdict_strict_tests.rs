@@ -7,8 +7,10 @@ use providers::{ChatResponse, ContentBlock, FinishReason};
 use std::sync::Arc;
 use support::{ScriptedModel, text_response};
 
-const APPROVE: &str = r#"{"approve":true,"reason":"requested inspection","risk_level":"low","authorization_level":"high","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full"}"#;
-const DENY: &str = r#"{"approve":false,"reason":"unsafe","risk_level":"high","authorization_level":"none","procedure_step":"none","authorization_basis":"none","authorization_refs":[],"scope_match":"partial"}"#;
+const APPROVE: &str =
+    r#"{"approve":true,"reason":"requested inspection","risk_level":"low","scope_match":"full"}"#;
+const DENY: &str =
+    r#"{"approve":false,"reason":"unsafe","risk_level":"high","scope_match":"partial"}"#;
 
 fn user_context() -> ReviewContext {
     let run = ReviewRunContext::empty("strict");

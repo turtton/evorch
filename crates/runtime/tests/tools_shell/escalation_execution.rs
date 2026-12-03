@@ -55,8 +55,7 @@ impl Fixture {
         executor.set_file_boundary(&SandboxBoundary::new(project.path().to_path_buf()));
         let verdict = json!({
             "approve":approve,"reason":"fixture verdict","risk_level":"low",
-            "procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],
-            "scope_match":"full","authorization_level":"high",
+            "scope_match":"full",
         })
         .to_string();
         let model =

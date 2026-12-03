@@ -657,7 +657,7 @@ enum NetworkGate {
 pub(crate) const MALFORMED_ARGUMENTS: &str = "The tool call arguments were not valid JSON, so the tool was not run. Call it again with a JSON object that matches the tool's input schema.";
 
 struct WebDispatch {
-    settings: (config::EscalationApproval, u64),
+    settings: crate::sandbox_settings::EscalationSnapshot,
     upload: Option<tools::executor::BrowserUploadApproval>,
 }
 
@@ -665,7 +665,7 @@ struct WebDispatch {
 struct WebSettings {
     /// Scope policy decisions need the global enable check, but do not depend
     /// on the escalation mode. Per-call review decisions depend on both.
-    escalation: Option<(config::EscalationApproval, u64)>,
+    escalation: Option<crate::sandbox_settings::EscalationSnapshot>,
 }
 
 enum ReadyCall {

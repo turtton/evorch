@@ -430,6 +430,48 @@ impl RunStore {
             .review_lineage_ancestors(run_id)
     }
 
+    /// Resolve the review root's lane through a runtime thread binding or a saved
+    /// binding, then verify the exact root in the thread and lane ledgers. A legacy
+    /// name lookup alone (or a claimed lane id in text) cannot establish membership.
+    pub(crate) fn review_lane(
+        &self,
+        root: &str,
+        live_thread: Option<&str>,
+    ) -> Result<Option<storage::lanes::LaneRecord>, StorageError> {
+        self.with_database(|db| {
+            let saved = db.thread_of_run(root)?;
+            let Some(thread_id) =
+                live_thread.or(saved.as_ref().map(|binding| binding.thread_id.as_str()))
+            else {
+                return Ok(None);
+            };
+            let thread = db.thread(thread_id)?;
+            let lane = db.lane_by_thread(thread_id)?;
+            let invalid =
+                || StorageError::Serialization("review lane binding cannot be verified".into());
+            let Some(lane) = lane else {
+                if thread.is_some_and(|thread| {
+                    thread.lineage_kind == Some(storage::threads::ThreadLineageKind::Lane)
+                        && thread.fork_point_run_id.is_none()
+                }) {
+                    return Err(invalid());
+                }
+                return Ok(None);
+            };
+            if lane.root_run_id.as_deref() != Some(root)
+                || !thread.is_some_and(|thread| thread.root_run_id.as_deref() == Some(root))
+                || saved.as_ref().is_none_or(|binding| {
+                    binding.thread_id != thread_id
+                        || binding.root_run_id != root
+                        || binding.depth != 0
+                })
+            {
+                return Err(invalid());
+            }
+            Ok(Some(lane))
+        })
+    }
+
     pub(crate) fn review_lineage_edges(
         &self,
         run_id: &str,
@@ -452,11 +494,6 @@ pub(crate) fn materialize_review_context(
     lineage.push(id.clone());
     let rows = store.review_evidence_for_lineage(&lineage)?;
     let acceptances = store.review_attachment_acceptances_for_lineage(&lineage)?;
-    if lineage.len() == 1 && rows.is_empty() {
-        return Err(StorageError::Serialization(
-            "review lineage is unavailable for legacy run".into(),
-        ));
-    }
     let mut roots = Vec::new();
     for ancestor in &lineage {
         if store.review_lineage_edges(ancestor)?.is_empty() {
@@ -468,8 +505,14 @@ pub(crate) fn materialize_review_context(
             "review lineage has no unique root".into(),
         ));
     }
+    let root_run_id = roots.remove(0);
+    if lineage.len() == 1 && rows.is_empty() && store.review_lane(&root_run_id, None)?.is_none() {
+        return Err(StorageError::Serialization(
+            "review lineage is unavailable for legacy run".into(),
+        ));
+    }
     Ok(ReviewRunContext {
-        root_run_id: roots.remove(0),
+        root_run_id,
         lineage_run_ids: lineage,
         user_requests: std::sync::Arc::new(Mutex::new(SharedUserRequests::restored(
             rows.into_iter().map(request_from_evidence).collect(),

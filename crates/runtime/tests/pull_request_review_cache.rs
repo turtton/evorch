@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use event_bus::{AgentRunPhase, EventBus};
 use providers::{FinishReason, Role as MessageRole};
 use runtime::RunConfig;
+use runtime::escalation_review::REVIEW_INSTRUCTION;
 use sandbox::DirectSandbox;
 use serde_json::{Value, json};
 use support::{ScriptedModel, text_response, tool_response};
@@ -79,7 +80,7 @@ async fn a_facts_update_changes_only_the_facts_in_the_next_review() {
         .expect("registered child");
     assert_eq!(world.runtime.wait(second).await, Ok(AgentRunPhase::Done));
 
-    let reviews = reviews(&model, "Review a shell sandbox permission request.").await;
+    let reviews = reviews(&model, REVIEW_INSTRUCTION).await;
     assert_eq!(
         reviews.len(),
         2,
@@ -223,7 +224,7 @@ async fn a_title_edit_changes_neither_the_review_input_nor_the_agents_requests()
             .is_some_and(|body| body.contains("Renamed after review")),
         "the description moved with the title and is stored"
     );
-    let reviews = reviews(&model, "Review a shell sandbox permission request.").await;
+    let reviews = reviews(&model, REVIEW_INSTRUCTION).await;
     assert_eq!(reviews.len(), 2);
     let normalized = |mut payload: Value| {
         // The age is measured against the clock when the review is made.
@@ -451,7 +452,8 @@ async fn upload_world(model: Arc<ScriptedModel>) -> (World, Arc<UploadPage>, tem
     (world(model, executor, bus), page, workspace)
 }
 
-const APPROVE: &str = r#"{"approve":true,"reason":"requested","risk_level":"medium","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"high","procedure_step":"none"}"#;
+const APPROVE: &str =
+    r#"{"approve":true,"reason":"requested","risk_level":"medium","scope_match":"full"}"#;
 
 // Given: a linked thread whose stored facts are old / When: an upload is reviewed through the real
 // browser_upload_file path / Then: the review gets the stored facts marked stale, nothing is

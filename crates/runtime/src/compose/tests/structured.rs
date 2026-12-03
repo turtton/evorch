@@ -63,7 +63,13 @@ async fn one_review_deadline_covers_structured_and_legacy_attempts() {
     use crate::escalation_review::ReviewError;
 
     let (reviewer, mut requests) = controlled_review();
-    let review = reviewer.review("run-review", "pwd", "inspect directory");
+    let run = crate::escalation_review::ReviewRunContext::empty("run-review");
+    run.add_user_request("run-review", "Inspect the working directory.");
+    let context = crate::escalation_review::review_context(run, None)
+        .unwrap()
+        .0;
+    let review =
+        reviewer.review_with_context("run-review", "pwd", "inspect directory", Some(context));
     tokio::pin!(review);
     assert!(futures_util::poll!(&mut review).is_pending());
     let (mut structured, reply) = requests.recv().await.unwrap();
@@ -93,7 +99,13 @@ async fn one_review_deadline_covers_structured_and_legacy_attempts() {
 #[tokio::test(start_paused = true)]
 async fn transport_timeout_never_retries_in_legacy_mode() {
     let (reviewer, mut requests) = controlled_review();
-    let review = reviewer.review("run-review", "pwd", "inspect directory");
+    let run = crate::escalation_review::ReviewRunContext::empty("run-review");
+    run.add_user_request("run-review", "Inspect the working directory.");
+    let context = crate::escalation_review::review_context(run, None)
+        .unwrap()
+        .0;
+    let review =
+        reviewer.review_with_context("run-review", "pwd", "inspect directory", Some(context));
     tokio::pin!(review);
     let mut attempts = 0;
     let result = loop {

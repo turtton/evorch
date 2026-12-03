@@ -28,12 +28,9 @@ use sha2::{Digest as _, Sha256};
 
 use providers::{AttemptLog, AttemptRecord};
 
-use super::{
-    AuthorizationLevel, ProcedureStep, ReviewContext, ReviewError, ReviewVerdict, RiskLevel,
-    WireVerdict,
-};
+use super::{ReviewContext, ReviewError, ReviewVerdict, RiskLevel, ScopeMatch, WireVerdict};
 
-pub const MANIFEST_VERSION: u32 = 2;
+pub const MANIFEST_VERSION: u32 = 3;
 
 /// User-request references kept in the record itself; any further ones follow in
 /// continuation events of this many each, so none is dropped.
@@ -142,6 +139,15 @@ pub struct ReviewedContext {
     /// keys as the payload text has them), so it can be recomputed from the payload alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_facts: Option<Digest>,
+    /// Exact ledger revision and digest of the bounded evidence as sent, never its body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lane_brief: Option<LaneBriefRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneBriefRecord {
+    pub brief_revision: u64,
+    pub sent: Digest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,19 +186,15 @@ pub enum OutcomeStatus {
 pub enum Decision {
     Approve,
     Deny,
-    RequiresUser,
 }
 
 /// The reviewer's verdict and what the thresholds made of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerdictRecord {
     pub approve: bool,
-    pub risk_level: Option<RiskLevel>,
-    pub authorization_level: Option<AuthorizationLevel>,
-    pub procedure_step: ProcedureStep,
-    pub authorization_basis: Option<super::AuthorizationBasis>,
-    pub authorization_refs: Option<Vec<usize>>,
-    pub scope_match: Option<super::ScopeMatch>,
+    pub risk_level: RiskLevel,
+    pub scope_match: ScopeMatch,
+    pub reason: Digest,
     pub decision: Decision,
 }
 
@@ -425,6 +427,10 @@ impl ReviewContext {
                 .iter()
                 .map(super::LoadedSkillView::manifest_entry)
                 .collect(),
+            lane_brief: self.lane_brief.as_ref().map(|brief| LaneBriefRecord {
+                brief_revision: brief.brief_revision,
+                sent: Digest::of(&serde_json::json!(brief).to_string()),
+            }),
             harness_facts: self.harness_facts.as_ref().map(|facts| {
                 // Through `Value` like the payload itself, so the text is the one that was sent.
                 let value = serde_json::to_value(facts).unwrap_or_default();
@@ -532,15 +538,11 @@ impl Audit {
                 verdict: Some(VerdictRecord {
                     approve: wire.approve,
                     risk_level: wire.risk_level,
-                    authorization_level: wire.authorization_level,
-                    procedure_step: wire.procedure_step.unwrap_or_default(),
-                    authorization_basis: wire.authorization_basis,
-                    authorization_refs: wire.authorization_refs.clone(),
                     scope_match: wire.scope_match,
+                    reason: Digest::of(&wire.reason),
                     decision: match verdict {
                         ReviewVerdict::Approve => Decision::Approve,
                         ReviewVerdict::Deny { .. } => Decision::Deny,
-                        ReviewVerdict::RequiresUser { .. } => Decision::RequiresUser,
                     },
                 }),
             },

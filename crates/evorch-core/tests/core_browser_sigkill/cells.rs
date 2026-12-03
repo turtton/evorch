@@ -33,7 +33,8 @@ const EXIT: Duration = Duration::from_secs(30);
 /// `cef_p` run, where no script runs).
 const PAGE_RSS_KIB: u64 = 300 * 1024;
 const CEF_HEADING: &str = "B3-08 CEF fixture";
-const REVIEW_APPROVAL: &str = r#"{"approve":true,"reason":"requested navigation","risk_level":"low","procedure_step":"none","authorization_basis":"ordinary_task","authorization_refs":[0],"scope_match":"full","authorization_level":"medium"}"#;
+const REVIEW_APPROVAL: &str =
+    r#"{"approve":true,"reason":"requested navigation","risk_level":"low","scope_match":"full"}"#;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Engine {

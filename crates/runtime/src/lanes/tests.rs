@@ -1,4 +1,6 @@
 use super::*;
+#[path = "audit_tests.rs"]
+mod audit;
 #[path = "plan_tests.rs"]
 mod plan;
 #[path = "recovery_tests.rs"]

@@ -501,17 +501,24 @@ fn review_manifest(run_id: &str) -> ReviewManifest {
             project_rules: None,
             loaded_skills: Vec::new(),
             harness_facts: None,
+            lane_brief: Some(runtime::escalation_review::LaneBriefRecord {
+                brief_revision: 4,
+                sent: Digest {
+                    sha256: "4".repeat(64),
+                    bytes: 42,
+                },
+            }),
         }),
         outcome: Outcome {
             status: OutcomeStatus::Decided,
             verdict: Some(VerdictRecord {
                 approve: false,
-                risk_level: None,
-                authorization_level: None,
-                procedure_step: Default::default(),
-                authorization_basis: None,
-                authorization_refs: None,
-                scope_match: None,
+                risk_level: runtime::escalation_review::RiskLevel::Medium,
+                scope_match: runtime::escalation_review::ScopeMatch::Partial,
+                reason: Digest {
+                    sha256: "f".repeat(64),
+                    bytes: 16,
+                },
                 decision: Decision::Deny,
             }),
         },
@@ -620,6 +627,14 @@ fn run_shows_each_review_manifest_with_its_attempts_and_complete_user_requests()
     assert_eq!(first["thread_id"], "thread-1");
     assert_eq!(first["manifest"]["payload"]["sha256"], "2".repeat(64));
     assert_eq!(first["manifest"]["outcome"]["verdict"]["decision"], "deny");
+    assert_eq!(
+        first["manifest"]["context"]["lane_brief"]["brief_revision"],
+        4
+    );
+    assert_eq!(
+        first["manifest"]["context"]["lane_brief"]["sent"]["sha256"],
+        "4".repeat(64)
+    );
     let ids: Vec<_> = first["manifest"]["context"]["user_requests"]
         .as_array()
         .unwrap()

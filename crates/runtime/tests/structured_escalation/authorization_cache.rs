@@ -1,12 +1,12 @@
-//! The new explicit critical route must leave the main agent's cache untouched.
+//! Automatic refusals and live settings changes preserve the main agent's cache.
 use super::*;
 use event_bus::{AgentRunPhase, EventKind, ProviderEvent};
 use runtime::{AgentRuntime, RunConfig};
 use std::sync::Arc;
 
 #[tokio::test]
-async fn explicit_shell_review_keeps_the_wire_prefix_and_reuses_the_input_cache() {
-    const CRITICAL: &str = r#"{"approve":true,"reason":"explicit user permission","risk_level":"critical","authorization_level":"high","procedure_step":"none","authorization_basis":"explicit_permission","authorization_refs":[0],"scope_match":"full"}"#;
+async fn critical_shell_denial_keeps_the_wire_prefix_and_reuses_the_input_cache() {
+    const CRITICAL: &str = r#"{"approve":true,"reason":"explicit user permission","risk_level":"critical","scope_match":"full"}"#;
     let command = |cwd: &str| {
         json!({"command":"pwd", "cwd":cwd, "sandbox_access":"unsandboxed", "justification":"run the requested command"}).to_string()
     };
@@ -70,8 +70,8 @@ async fn explicit_shell_review_keeps_the_wire_prefix_and_reuses_the_input_cache(
         assert!(
             turns[i + 1]["messages"]
                 .to_string()
-                .contains(cwd.to_str().unwrap()),
-            "the reviewed cwd is where the command actually ran"
+                .contains("critical risk; explicit user permission"),
+            "a critical model approval becomes a refusal ToolResult, not execution"
         );
     }
     // These are derived from the real wire input, not canned cached-token fixtures.
@@ -187,7 +187,7 @@ async fn switching_auto_to_yolo_keeps_the_next_turns_wire_prefix_and_input_cache
         .map(|r| r.body)
         .collect();
     assert_eq!(requests.len(), 5, "no review request in yolo");
-    assert_review_schema(&requests[1]["response_format"], false);
+    assert_review_schema(&requests[1]["response_format"]);
     let main = [&requests[0], &requests[2], &requests[3], &requests[4]];
     for pair in main.windows(2) {
         assert_append_only(CacheProtocol::OpenAi, pair[0], pair[1]).unwrap();
