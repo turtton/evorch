@@ -435,6 +435,7 @@ impl ConfigStore {
                         _ => changed(),
                     })?;
                 self.strict_check(text).map_err(|_| changed())?;
+                self.guard_issue_submission(&current, text, save.config(), None)?;
                 self.write(text, expected)?;
                 Ok(revision_of(text.as_bytes()))
             },
@@ -789,11 +790,8 @@ impl ConfigStore {
         Ok(candidate)
     }
 
-    /// The restart targets of the file are the one thing a client may not
-    /// change: a target is an executable the core may start. Judged on both the
-    /// file's own text and the effective configuration, so neither a key moved
-    /// between layers nor a spelling the parser reads differently gets through.
-    /// An omission counts as a removal.
+    /// Only a verified local human may edit issue submission settings, in
+    /// either the file's own text or the effective configuration.
     fn guard_issue_submission(
         &self,
         current_text: &str,
@@ -822,6 +820,10 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// A client may not change the restart targets: a target is an executable
+    /// the core may start. Judged on both the file's own text and the effective
+    /// configuration, so neither a key moved between layers nor a spelling
+    /// the parser reads differently gets through. An omission counts as a removal.
     fn guard_restart_targets(
         &self,
         current_text: &str,

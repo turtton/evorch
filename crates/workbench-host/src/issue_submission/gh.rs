@@ -210,7 +210,10 @@ pub(super) async fn auth(
 ) -> Result<(), NotSentReason> {
     match runner
         .run(
-            Spec::new(&["auth", "status", "--hostname", "github.com"], None),
+            Spec::new(
+                &["auth", "status", "--active", "--hostname", "github.com"],
+                None,
+            ),
             deadline,
             stop,
         )

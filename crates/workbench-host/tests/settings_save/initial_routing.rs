@@ -89,7 +89,10 @@ impl Fixture {
 #[tokio::test]
 async fn initial_routing_adds_only_missing_routes_and_accepts_other_valid_providers() {
     use config::binding_change::INITIAL_ROLES;
-    let initial = routing_text(&INITIAL_ROLES[..4]);
+    let initial = format!(
+        "{}\n[issue_submission]\nmode = 'confirm'\n",
+        routing_text(&INITIAL_ROLES[..4])
+    );
     let mut f = Fixture::new(&initial);
     #[cfg(unix)]
     let file_mode = {
@@ -139,6 +142,10 @@ async fn initial_routing_adds_only_missing_routes_and_accepts_other_valid_provid
         ..Default::default()
     })
     .unwrap();
+    assert_eq!(
+        cfg.issue_submission.mode,
+        config::types::issue_submission::IssueSubmissionMode::Confirm
+    );
     for role in &INITIAL_ROLES[4..] {
         let candidates = &cfg.routing.routes[*role];
         assert_eq!(candidates.len(), 1);
