@@ -46,6 +46,7 @@ mod account_capabilities;
 mod compaction;
 mod config_file;
 mod feature_options;
+mod initial_routing;
 mod modal;
 mod model_fetch;
 mod model_shell;
@@ -88,6 +89,7 @@ enum Pending {
     FeatureView,
     /// The read of what a finished fetch of provider models found.
     ProviderModels(OperationId),
+    InitialRoutingPreview(OperationId),
     /// The view of one role profile the Routing and Agent roles screens edit.
     Bindings(ViewRequest),
 }
@@ -106,6 +108,7 @@ struct PendingProviderSave {
     serial: u64,
     name: String,
     observed_gone: bool,
+    initial_routing: bool,
 }
 
 /// A provider save that worked while the snapshot held may still be the one from before it.
@@ -179,6 +182,8 @@ pub struct SettingsFeature {
     provider_quoted: BTreeMap<OperationId, SettingsRevision>,
     /// Closing was asked while edits were unsaved; the footer asks whether to discard them.
     confirm_close: bool,
+    initial_routing: initial_routing::InitialRouting,
+    read_initial_routing: Option<OperationId>,
 }
 
 impl Default for SettingsFeature {
@@ -216,6 +221,8 @@ impl Default for SettingsFeature {
             quiet_refreshes: BTreeSet::new(),
             provider_quoted: BTreeMap::new(),
             confirm_close: false,
+            initial_routing: Default::default(),
+            read_initial_routing: None,
         }
     }
 }
@@ -352,6 +359,8 @@ impl SettingsFeature {
     }
 
     fn close_modal(&mut self) {
+        self.initial_routing = Default::default();
+        self.read_initial_routing = None;
         self.modal = None;
         // What the closed modal asked or saved is not an answer for the one opened next.
         self.modal_epoch += 1;
@@ -405,6 +414,10 @@ impl SettingsFeature {
             return;
         }
         self.lost.insert(id.clone());
+        self.close_initial_operation(
+            id,
+            "The routing operation result is unknown. Check the saved settings.".into(),
+        );
         self.feature_save_dropped(
             id,
             Some("The result of the save could not be confirmed (the core may have restarted). Check what was saved.".into()),
@@ -479,6 +492,8 @@ impl SettingsFeature {
                         | SettingsOperationKind::SaveRoleBinding
                         | SettingsOperationKind::CreateRoleProfile
                         | SettingsOperationKind::DeleteRoleProfile
+                        | SettingsOperationKind::PrepareInitialRouting
+                        | SettingsOperationKind::ResolveInitialRouting
                 ))
         {
             return;
@@ -497,6 +512,14 @@ impl SettingsFeature {
         }
         if kind == SettingsOperationKind::FetchProviderModels {
             self.fetch_ended(&id, state, message);
+            return;
+        }
+        if matches!(
+            kind,
+            SettingsOperationKind::PrepareInitialRouting
+                | SettingsOperationKind::ResolveInitialRouting
+        ) {
+            self.initial_operation_ended(&id, state, revision, message.as_deref());
             return;
         }
         if state.is_final() && !matches!(state, OperationState::Ready) {
@@ -732,6 +755,11 @@ impl Feature for SettingsFeature {
 
     fn reset(&mut self) {
         self.auth.reset();
+        self.initial_routing = Default::default();
+        self.read_initial_routing = None;
+        if let Some(save) = &mut self.provider_saving {
+            save.initial_routing = false;
+        }
         // A save whose end the reconnect may have hidden starts no sign-in.
         if self
             .login_after_save
@@ -848,6 +876,16 @@ impl Feature for SettingsFeature {
                 };
                 self.fetch_read(&id, found);
             }
+            (Pending::InitialRoutingPreview(id), FeatureReply::Query(result)) => {
+                let found = match result {
+                    Ok(QueryReply::Settings(SettingsReply::InitialRoutingPreview(found))) => {
+                        Ok(found)
+                    }
+                    Ok(_) => Err("The core answered with something else.".to_owned()),
+                    Err(error) => Err(error.message),
+                };
+                self.initial_preview_arrived(&id, found);
+            }
             (Pending::Command(id), FeatureReply::Command(result)) => match result {
                 Ok(reply) => {
                     if let Some(CommandResult::Settings(SettingsResult::Operation(view))) =
@@ -868,6 +906,7 @@ impl Feature for SettingsFeature {
                         // asked for, not sent again.
                         self.to_check.insert(id);
                     } else {
+                        self.close_initial_operation(&id, error.message.clone());
                         self.feature_save_dropped(&id, Some(error.message.clone()));
                         self.operations.remove(&id);
                         self.saving.remove(&id);
@@ -917,6 +956,13 @@ impl Feature for SettingsFeature {
             ctx.query(
                 tag,
                 Query::Settings(SettingsQuery::GetProviderModels { operation_id: id }),
+            );
+        }
+        if let Some(operation_id) = self.read_initial_routing.take() {
+            let tag = self.tag(Pending::InitialRoutingPreview(operation_id.clone()));
+            ctx.query(
+                tag,
+                Query::Settings(SettingsQuery::GetInitialRoutingPreview { operation_id }),
             );
         }
         // The snapshot is read for whatever shows it: the Config file tab, or the Model Settings

@@ -899,6 +899,7 @@ impl SettingsFeature {
 
     /// Choosing another provider (or adding one) drops what was waiting on the one left.
     fn leave_provider(&mut self) {
+        self.initial_routing = Default::default();
         self.selected = None;
         self.form = None;
         self.confirm_delete = None;
@@ -920,12 +921,14 @@ impl SettingsFeature {
             return;
         };
         form.error = None;
+        self.initial_routing = Default::default();
         let operation_id = new_operation();
         self.provider_saving = Some(PendingProviderSave {
             id: operation_id.clone(),
             serial: form.serial,
             name: provider.name().to_owned(),
             observed_gone: false,
+            initial_routing: !then_sign_in,
         });
         self.login_after_save = then_sign_in.then(|| LoginAfterSave {
             operation: operation_id.clone(),
@@ -960,6 +963,12 @@ impl SettingsFeature {
             .as_ref()
             .is_some_and(|form| form.serial == save.serial);
         if worked {
+            if current
+                && save.initial_routing
+                && let Some(revision) = &revision
+            {
+                self.initial_offer(id.clone(), save.name.clone(), revision.clone());
+            }
             // The policy hides results until a snapshot can verify the saved connection.
             let name = Some(save.name);
             if let Some(form) = self.form.as_mut().filter(|_| current) {

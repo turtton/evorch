@@ -52,6 +52,8 @@ pub const COMMAND_OPERATIONS: &[&str] = &[
     "reload_models",
     "save_feature_settings",
     "fetch_provider_models",
+    "prepare_initial_routing",
+    "resolve_initial_routing",
     "save_route",
     "delete_route",
     "save_role_binding",
@@ -65,6 +67,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_settings_operation",
     "list_settings_operations",
     "get_provider_models",
+    "get_initial_routing_preview",
     "get_binding_settings",
 ];
 pub const EVENT_TYPES: &[&str] = &["settings_snapshot_changed", "settings_operation_completed"];
@@ -334,6 +337,8 @@ pub enum SettingsOperationKind {
     ReloadModels,
     SaveFeatureSettings,
     FetchProviderModels,
+    PrepareInitialRouting,
+    ResolveInitialRouting,
     SaveRoute,
     DeleteRoute,
     SaveRoleBinding,
@@ -350,6 +355,7 @@ pub struct SettingsOperationView {
     pub operation: OperationView,
     pub kind: SettingsOperationKind,
     /// The revision a `Ready` save wrote (`reload_models`: the one it applied).
+    /// On a failed `resolve_initial_routing`, present only if the file was already written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<SettingsRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -586,6 +592,8 @@ pub enum SettingsCommand {
     ReloadModels(ReloadModels),
     SaveFeatureSettings(SaveFeatureSettings),
     FetchProviderModels(FetchProviderModels),
+    PrepareInitialRouting(PrepareInitialRouting),
+    ResolveInitialRouting(ResolveInitialRouting),
     SaveRoute(SaveRoute),
     DeleteRoute(DeleteRoute),
     SaveRoleBinding(Box<SaveRoleBinding>),
@@ -608,6 +616,8 @@ impl SettingsCommand {
             Self::ReloadModels(c) => &c.operation_id,
             Self::SaveFeatureSettings(c) => &c.operation_id,
             Self::FetchProviderModels(c) => &c.operation_id,
+            Self::PrepareInitialRouting(c) => &c.operation_id,
+            Self::ResolveInitialRouting(c) => &c.operation_id,
             Self::SaveRoute(c) => &c.operation_id,
             Self::DeleteRoute(c) => &c.operation_id,
             Self::SaveRoleBinding(c) => &c.operation_id,
@@ -625,6 +635,8 @@ impl SettingsCommand {
             Self::ReloadModels(_) => SettingsOperationKind::ReloadModels,
             Self::SaveFeatureSettings(_) => SettingsOperationKind::SaveFeatureSettings,
             Self::FetchProviderModels(_) => SettingsOperationKind::FetchProviderModels,
+            Self::PrepareInitialRouting(_) => SettingsOperationKind::PrepareInitialRouting,
+            Self::ResolveInitialRouting(_) => SettingsOperationKind::ResolveInitialRouting,
             Self::SaveRoute(_) => SettingsOperationKind::SaveRoute,
             Self::DeleteRoute(_) => SettingsOperationKind::DeleteRoute,
             Self::SaveRoleBinding(_) => SettingsOperationKind::SaveRoleBinding,
@@ -650,6 +662,10 @@ impl SettingsCommand {
             Self::DeleteProvider(c) => check_line("name", &c.name, MAX_NAME_BYTES, false),
             Self::SaveFeatureSettings(c) => c.changes.validate(),
             Self::FetchProviderModels(c) => c.validate(),
+            Self::PrepareInitialRouting(c) => {
+                check_line("provider", &c.provider, MAX_NAME_BYTES, false)
+            }
+            Self::ResolveInitialRouting(_) => Ok(()),
             Self::SaveRoute(c) => c.validate(),
             Self::DeleteRoute(c) => c.validate(),
             Self::SaveRoleBinding(c) => c.validate(),
@@ -657,6 +673,23 @@ impl SettingsCommand {
             Self::DeleteRoleProfile(c) => c.validate(),
         }
     }
+}
+
+/// Prepare a preview from the saved settings, never from client-supplied TOML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareInitialRouting {
+    pub operation_id: OperationId,
+    pub expected_revision: SettingsRevision,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveInitialRouting {
+    pub operation_id: OperationId,
+    pub prepare_id: OperationId,
+    pub approved: bool,
 }
 
 /// What a command answers: the operation it started, in the state it has now.
@@ -696,6 +729,9 @@ pub enum SettingsQuery {
     /// What a finished `fetch_provider_models` found. It lives as long as the
     /// operation does.
     GetProviderModels {
+        operation_id: OperationId,
+    },
+    GetInitialRoutingPreview {
         operation_id: OperationId,
     },
     /// One role profile of the saved file as the Routing and Agent roles screens edit it
@@ -738,7 +774,72 @@ pub enum SettingsReply {
         operations: Vec<SettingsOperationView>,
     },
     ProviderModels(ProviderModelCandidates),
+    InitialRoutingPreview(InitialRoutingPreview),
     BindingSettings(Box<BindingSettingsView>),
+}
+
+/// A bounded, credential-free view. The host alone holds the proposed bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialRoutingPreview {
+    pub prepare_id: OperationId,
+    pub revision: SettingsRevision,
+    pub destination: String,
+    pub provider: String,
+    pub default_model: String,
+    pub started_without_providers: bool,
+    pub rows: Vec<InitialRoutingRow>,
+    pub problems: Vec<String>,
+}
+
+impl InitialRoutingPreview {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_line("destination", &self.destination, MAX_VALUE_BYTES, false)?;
+        check_line("provider", &self.provider, MAX_NAME_BYTES, false)?;
+        check_line("default_model", &self.default_model, MAX_NAME_BYTES, true)?;
+        check_count("rows", self.rows.len(), 9)?;
+        check_count("problems", self.problems.len(), 4)?;
+        for row in &self.rows {
+            check_line("role", &row.role, MAX_NAME_BYTES, false)?;
+            check_line("before", &row.before, MAX_MESSAGE_BYTES, false)?;
+            check_line("after", &row.after, MAX_MESSAGE_BYTES, false)?;
+            check_line("reason", &row.reason, MAX_MESSAGE_BYTES, false)?;
+        }
+        for problem in &self.problems {
+            check_line("problem", problem, MAX_MESSAGE_BYTES, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn can_approve(&self) -> bool {
+        self.problems.is_empty()
+            && !self
+                .rows
+                .iter()
+                .any(|row| row.status == InitialRoutingStatus::Conflict)
+            && self
+                .rows
+                .iter()
+                .any(|row| row.status == InitialRoutingStatus::Add)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialRoutingRow {
+    pub role: String,
+    pub status: InitialRoutingStatus,
+    pub before: String,
+    pub after: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialRoutingStatus {
+    Keep,
+    Add,
+    Conflict,
 }
 
 /// Credential-free metadata from one applied project-model snapshot.
@@ -861,6 +962,7 @@ impl SettingsReply {
                 MAX_FEATURE_SECTIONS,
             ),
             Self::ProviderModels(found) => found.validate(),
+            Self::InitialRoutingPreview(preview) => preview.validate(),
             Self::BindingSettings(view) => view.validate(),
             Self::Operation(operation) => operation.validate(),
             Self::Operations { operations } => {

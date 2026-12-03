@@ -625,7 +625,7 @@ pub(crate) fn checked_text_for_save(
     checked_text_for_save_text(path, doc.to_string(), scope)
 }
 
-fn checked_text_for_save_text(
+pub(crate) fn checked_text_for_save_text(
     path: &Path,
     text: String,
     scope: SaveScope<'_>,

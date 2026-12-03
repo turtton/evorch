@@ -44,7 +44,7 @@ impl<'a> LayeredSaveContext<'a> {
         prepared.revalidate(self.scope())
     }
 
-    const fn scope(&self) -> SaveScope<'_> {
+    pub(crate) const fn scope(&self) -> SaveScope<'_> {
         SaveScope::Layered(self.options)
     }
 }

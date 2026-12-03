@@ -56,6 +56,17 @@
     },
     "type": "settings"
   },
+  "command/settings/prepare_initial_routing": {
+    "payload": {
+      "payload": {
+        "expected_revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "operation_id": "op-prepare",
+        "provider": "work"
+      },
+      "type": "prepare_initial_routing"
+    },
+    "type": "settings"
+  },
   "command/settings/refresh_settings": {
     "payload": {
       "payload": {
@@ -71,6 +82,17 @@
         "operation_id": "op-reload"
       },
       "type": "reload_models"
+    },
+    "type": "settings"
+  },
+  "command/settings/resolve_initial_routing": {
+    "payload": {
+      "payload": {
+        "approved": true,
+        "operation_id": "op-resolve",
+        "prepare_id": "op-prepare"
+      },
+      "type": "resolve_initial_routing"
     },
     "type": "settings"
   },
@@ -257,6 +279,15 @@
     "payload": {
       "payload": {},
       "type": "get_feature_settings"
+    },
+    "type": "settings"
+  },
+  "query/settings/get_initial_routing_preview": {
+    "payload": {
+      "payload": {
+        "operation_id": "op-prepare"
+      },
+      "type": "get_initial_routing_preview"
     },
     "type": "settings"
   },
@@ -504,6 +535,30 @@
     },
     "type": "settings"
   },
+  "query_reply/settings/initial_routing_preview": {
+    "payload": {
+      "payload": {
+        "default_model": "model-a",
+        "destination": "/settings/config.toml",
+        "prepare_id": "op-prepare",
+        "problems": [],
+        "provider": "work",
+        "revision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "rows": [
+          {
+            "after": "routing.routes.worker = [{ profile = \"work\" }]",
+            "before": "Undefined",
+            "reason": "Uses the provider's default model.",
+            "role": "worker",
+            "status": "add"
+          }
+        ],
+        "started_without_providers": true
+      },
+      "type": "initial_routing_preview"
+    },
+    "type": "settings"
+  },
   "query_reply/settings/model_choices": {
     "payload": {
       "payload": {
@@ -525,14 +580,17 @@
   "query_reply/settings/operation": {
     "payload": {
       "payload": {
-        "kind": "reload_models",
+        "kind": "resolve_initial_routing",
+        "message": "The models could not be reloaded.",
         "operation": {
           "operation_id": "op-1",
           "revision": "4",
           "state": {
-            "type": "pending"
+            "code": "internal",
+            "type": "failed"
           }
-        }
+        },
+        "revision": "2222222222222222222222222222222222222222222222222222222222222222"
       },
       "type": "operation"
     },
@@ -542,6 +600,27 @@
     "payload": {
       "payload": {
         "operations": [
+          {
+            "kind": "save_document",
+            "operation": {
+              "operation_id": "op-1",
+              "revision": "4",
+              "state": {
+                "type": "ready"
+              }
+            },
+            "revision": "2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          {
+            "kind": "reload_models",
+            "operation": {
+              "operation_id": "op-1",
+              "revision": "4",
+              "state": {
+                "type": "pending"
+              }
+            }
+          },
           {
             "kind": "save_document",
             "message": "core.restart.targets: restart targets may only be changed locally",
@@ -657,12 +736,14 @@
     "payload": {
       "payload": {
         "operation": {
-          "kind": "save_document",
+          "kind": "resolve_initial_routing",
+          "message": "The models could not be reloaded.",
           "operation": {
             "operation_id": "op-1",
             "revision": "4",
             "state": {
-              "type": "ready"
+              "code": "internal",
+              "type": "failed"
             }
           },
           "revision": "2222222222222222222222222222222222222222222222222222222222222222"

@@ -3482,3 +3482,5 @@ mod account {
         assert!(fetches(&mut screen).is_empty());
     }
 }
+
+mod initial_routing_review;

@@ -21,6 +21,18 @@ pub(crate) struct Screen {
 }
 
 pub(crate) fn screen(feature: Box<dyn Feature>, thread: Option<&str>) -> Harness<'static, Screen> {
+    screen_with_capabilities(
+        feature,
+        thread,
+        &[Capability::Queries, Capability::Commands],
+    )
+}
+
+pub(crate) fn screen_with_capabilities(
+    feature: Box<dyn Feature>,
+    thread: Option<&str>,
+    capabilities: &'static [Capability],
+) -> Harness<'static, Screen> {
     let state = Screen {
         feature,
         selection: Selection {
@@ -32,11 +44,10 @@ pub(crate) fn screen(feature: Box<dyn Feature>, thread: Option<&str>) -> Harness
         visible: true,
     };
     Harness::new_ui_state(
-        |ui, screen: &mut Screen| {
-            let capabilities = [Capability::Queries, Capability::Commands];
+        move |ui, screen: &mut Screen| {
             let view = FeatureView {
                 connected: true,
-                capabilities: &capabilities,
+                capabilities,
                 cache: &screen.cache,
                 selection: &screen.selection,
             };
