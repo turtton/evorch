@@ -20,11 +20,6 @@ const GOAL_COMMAND: SlashCommandSpec = SlashCommandSpec {
 };
 
 pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
-    SlashCommandSpec {
-        name: "team",
-        description: "Submit a team goal with explicit delegation value",
-        argument_hint: Some("<delegation value> | <goal>"),
-    },
     GOAL_COMMAND,
     SlashCommandSpec {
         name: "help",
@@ -142,7 +137,7 @@ fn is_offered(spec: &SlashCommandSpec, offered: Option<&[&str]>) -> bool {
 mod tests {
     use super::*;
 
-    const OFFERED: &[&str] = &["team", "goal", "help", "new", "compaction"];
+    const OFFERED: &[&str] = &["goal", "help", "new", "compaction"];
 
     fn names(specs: Vec<&SlashCommandSpec>) -> Vec<&'static str> {
         specs.iter().map(|spec| spec.name).collect()
@@ -151,7 +146,7 @@ mod tests {
     #[test]
     fn completions_among_keeps_declaration_order_and_drops_what_is_not_offered() {
         let all = names(completions_among("/", Some(OFFERED)));
-        assert_eq!(all, ["team", "goal", "help", "new", "compaction"]);
+        assert_eq!(all, ["goal", "help", "new", "compaction"]);
         assert_eq!(
             names(completions_among("/c", Some(OFFERED))),
             ["compaction"]

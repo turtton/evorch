@@ -58,7 +58,6 @@ fn candidate(runtime: &AgentRuntime) -> PreparedRunCandidate {
             None,
             execution,
             &intents,
-            true,
         )
         .unwrap()
 }

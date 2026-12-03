@@ -9,12 +9,9 @@ use tools::ToolResult;
 use super::LoopState;
 use crate::policy::is_meta_op;
 
-/// Runtime-owned team-ledger calls that are not meta operations.
-const TEAM_OPS: &[&str] = &["task_claim", "task_complete", "finding_append"];
-
 /// Whether the runtime reports `name` as an ordinary tool call in the transcript.
 pub(super) fn is_visible_op(name: &str) -> bool {
-    (is_meta_op(name) && name != "finish") || TEAM_OPS.contains(&name)
+    is_meta_op(name) && name != "finish"
 }
 
 impl LoopState {
@@ -99,7 +96,7 @@ mod tests {
         ] {
             assert!(is_visible_op(name), "{name}");
         }
-        assert!(is_visible_op("task_claim"));
+        assert!(!is_visible_op("task_claim"));
         assert!(!is_visible_op("read"), "executor tools report themselves");
     }
 }

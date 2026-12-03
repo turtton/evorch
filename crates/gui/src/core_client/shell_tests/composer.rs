@@ -12,8 +12,7 @@ use super::*;
 use crate::attachments::{AttachmentFile, ClipboardBackend, ClipboardRgba};
 use crate::core_client::ClientAttachmentDraft;
 
-const HELP: &str = "/team <delegation value> | <goal> — Submit a team goal with explicit delegation value\n\
-/goal <text> — Track an objective in this conversation\n\
+const HELP: &str = "/goal <text> — Track an objective in this conversation\n\
 /help — Show available commands\n\
 /new — Start a new thread\n\
 /compaction — Request context compaction at the next turn boundary\n\
@@ -115,7 +114,6 @@ fn a_slash_offers_the_commands_the_core_client_carries_out() {
     let mut screen = composer();
     screen.type_message("/");
     for offered in [
-        "/team <delegation value> | <goal>",
         "/goal <text>",
         "/help",
         "/new",
@@ -141,7 +139,7 @@ fn tab_moves_the_highlight_and_enter_accepts_it() {
 
     screen.press(Key::Enter);
 
-    assert_eq!(screen.draft("thr-1"), "/goal ");
+    assert_eq!(screen.draft("thr-1"), "/help ");
     assert!(screen.commands().is_empty());
 }
 
@@ -215,28 +213,10 @@ fn goal_submits_to_the_thread_and_keeps_the_pending_files() {
     );
 }
 
-// Given: the composer of thr-1
-// When: "/team review | ship it" is sent, and then "/compaction"
-// Then: a team goal with that delegation value is submitted, then the thread's
-//       compaction is requested
+// Compaction requests reach the core for the active thread.
 #[test]
-fn team_and_compaction_reach_the_core() {
+fn compaction_reaches_the_core() {
     let mut screen = composer();
-    screen.type_message("/team review | ship it");
-    screen.press(Key::Enter);
-    let commands = screen.commands();
-    let [Command::Execution(ExecutionCommand::SubmitGoal(goal))] = commands.as_slice() else {
-        panic!("one goal: {commands:?}");
-    };
-    assert_eq!(goal.objective, "ship it");
-    assert_eq!(
-        goal.delegation,
-        Some(Delegation::Team {
-            value: "review".into()
-        })
-    );
-    screen.accept("thr-1");
-
     screen.type_message("/compaction");
     screen.press(Key::Enter);
     let commands = screen.commands();
@@ -378,7 +358,7 @@ fn plain_text_is_sent_as_a_chat_message() {
 
 // Given: the composer of thr-1
 // When: "/team bad" is sent, and then "/help"
-// Then: the usage shows in the transcript and the draft is kept to correct; /help
+// Then: the unknown-command notice shows in the transcript and the draft is kept to correct; /help
 //       lists the offered commands and clears the draft; nothing reaches the core
 #[test]
 fn usage_and_help_show_in_the_transcript_without_sending() {
@@ -387,7 +367,7 @@ fn usage_and_help_show_in_the_transcript_without_sending() {
     screen.press(Key::Enter);
     screen
         .harness
-        .get_by_label("usage: /team <delegation value> | <goal>");
+        .get_by_label("unknown command /team — type /help");
     assert_eq!(screen.draft("thr-1"), "/team bad");
 
     screen.shared.lock().unwrap().drafts.clear();
@@ -801,7 +781,7 @@ fn a_hidden_composer_leaves_tab_and_dropped_files_to_the_window() {
     screen.harness.get_by_label("Message").focus();
     screen.harness.run_steps(2);
     screen.press(Key::Enter);
-    assert_eq!(screen.draft("thr-1"), "/team ");
+    assert_eq!(screen.draft("thr-1"), "/goal ");
     assert!(
         screen
             .shared
@@ -935,7 +915,7 @@ fn offer_models_with_efforts(default: &str) {
 // When: it is drawn
 // Then: the role button and model button are one row in that order, the input
 //       follows that row directly (no row of its own for the model or its note),
-//       the note is the model button's hover text, and the team toggle is absent
+//       the note is the model button's hover text
 #[test]
 fn the_model_button_sits_beside_the_role_button_on_one_row() {
     let mut screen = composer();
@@ -948,10 +928,6 @@ fn the_model_button_sits_beside_the_role_button_on_one_row() {
     assert!(
         model.center().y > role.min.y && model.center().y < role.max.y,
         "one row: {role:?} {model:?}"
-    );
-    assert!(
-        harness.query_by_label_contains("Team objective").is_none(),
-        "the Team objective toggle is removed"
     );
     // A row of the model (or of its note) between the buttons and the input would put
     // the input a button's height lower.

@@ -237,8 +237,7 @@ impl Core {
             dir.path().join("scratch"),
         )));
         let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current())
-            .with_event_bus(bus.clone())
-            .with_team_writer(bridge.handle());
+            .with_event_bus(bus.clone());
         let mut projects = StaticProjects::default();
         projects.insert(&ProjectId::new("project").unwrap(), dir.path().into());
         let host = CommandHost::new(service).with_projects(projects);

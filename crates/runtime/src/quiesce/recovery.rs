@@ -33,13 +33,12 @@ impl ResumePolicy {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct RecoveryRecipe {
     /// A key for the host's CURRENT configuration, not a path to an old DB/permit.
     pub settings_reference: String,
     pub policy: ResumePolicy,
     pub goal_id: Option<String>,
-    pub team: Option<crate::restore::TeamRestoreIdentity>,
     pub lane: Option<event_bus::LaneScope>,
     pub descriptor: Option<RunRestoreDescriptor>,
 }
@@ -209,7 +208,6 @@ pub enum RecoveryReason {
 #[serde(rename_all = "snake_case")]
 pub enum RequiredRecoveryAuthority {
     CurrentConfiguration,
-    CurrentTeamAndClaimFence,
     CliContinuity,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

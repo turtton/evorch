@@ -3,8 +3,6 @@
 use config::agent_categories::CategoryId;
 use runtime::{Role, RunConfig, RunId};
 
-use crate::lane::TeamSource;
-
 use super::{
     ChatInput, CommandService, ComposerRole, HostEvent, NoticeOutcome, RejectKind, ReservedFork,
 };
@@ -90,22 +88,6 @@ impl CommandService {
                 .resume_chat_observed(run_id, authority, observation)
                 .map(Some)
         }
-    }
-
-    pub(super) fn renew_team_authority(
-        &self,
-        thread: &str,
-        run: RunId,
-        prompt: Option<&str>,
-        authority: &mut RunConfig,
-    ) -> Result<(), String> {
-        TeamSource {
-            runtime: &self.runtime,
-            memory_config: self.memory_config.as_ref(),
-            team_writer: self.team_writer.as_ref(),
-            goal_project: self.bindings.goal_projects.get(thread).map(String::as_str),
-        }
-        .renew(thread, run, prompt, authority)
     }
 
     pub(super) fn submit_chat(
@@ -330,44 +312,10 @@ impl CommandService {
                 .get(&thread_id)
                 .copied()
                 .unwrap_or(run_id);
-            let mut authority = RunConfig {
+            let authority = RunConfig {
                 model_preference: submission.model_preference.selection().flatten(),
                 ..initial.clone()
             };
-            if self
-                .runtime
-                .restore_diagnostics(run_id)
-                .ok()
-                .flatten()
-                .is_some_and(|d| d.renewable_team.is_some())
-            {
-                let Some(project) = self.bindings.goal_projects.get(&thread_id) else {
-                    return vec![HostEvent::ChatRejected {
-                        kind: RejectKind::Conflict,
-                        thread_id,
-                        reason: "Current project binding is required to continue this team".into(),
-                    }];
-                };
-                let (Some(config), Some(writer)) = (&self.memory_config, &self.team_writer) else {
-                    return vec![HostEvent::ChatRejected {
-                        kind: RejectKind::Unsupported,
-                        thread_id,
-                        reason: "Current team storage is unavailable".into(),
-                    }];
-                };
-                authority.team_store = Some(runtime::team_context::TeamStore {
-                    config: config.clone(),
-                    writer: writer.clone(),
-                    id: format!("{project}:{thread_id}"),
-                });
-                authority.topology = runtime::CoordinationTopology::DynamicTeam { max_workers: 3 };
-                authority.delegation_value = Some(if resume_only {
-                    "Resume the existing team coordination".into()
-                } else {
-                    submission.text.clone()
-                });
-                authority.finding_store = Some(config.db_path.clone());
-            }
             let _guard = self.handle.enter();
             let continuation = if resume_only {
                 self.resume_chat(run_id, authority, resume_observation.clone())
@@ -428,24 +376,12 @@ impl CommandService {
                 role == Role::Worker.name() || role == Role::Orchestrator.name()
             });
             let worker = saved_role.as_deref() == Some(Role::Worker.name());
-            let mut authority = RunConfig {
+            let authority = RunConfig {
                 conversation,
                 category: worker.then(|| CategoryId::Conversation.to_string()),
                 model_preference: submission.model_preference.selection().flatten(),
                 ..initial.clone()
             };
-            if let Err(reason) = self.renew_team_authority(
-                &thread_id,
-                run_id,
-                (!resume_only).then_some(submission.text.as_str()),
-                &mut authority,
-            ) {
-                return vec![HostEvent::ChatRejected {
-                    kind: RejectKind::Failed,
-                    thread_id,
-                    reason,
-                }];
-            }
             let _guard = self.handle.enter();
             let continuation = if resume_only {
                 self.resume_chat(run_id, authority, resume_observation.clone())

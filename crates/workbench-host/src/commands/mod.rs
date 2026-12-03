@@ -93,7 +93,6 @@ pub struct CommandService {
     restart_stop: crate::invocations::StopSlot,
     invocations: Arc<crate::invocations::InvocationRegistry>,
     event_bus: Option<Arc<EventBus>>,
-    team_writer: Option<storage::StorageHandle>,
     memory_config: Option<storage::StorageConfig>,
     sidebar_path: Option<PathBuf>,
     recovering_roots: recovery::PendingRoots,
@@ -128,7 +127,6 @@ impl CommandService {
             restart_stop,
             invocations,
             event_bus: None,
-            team_writer: None,
             memory_config: None,
             sidebar_path: None,
             runtime,
@@ -152,7 +150,6 @@ impl CommandService {
             self.runtime.downgrade(),
             self.lane_bindings(),
             self.memory_config.clone(),
-            self.team_writer.clone(),
             self.sidebar_path.clone(),
         ));
         let _guard = self.handle.enter();
@@ -179,11 +176,6 @@ impl CommandService {
         self
     }
 
-    pub fn with_team_writer(mut self, writer: storage::StorageHandle) -> Self {
-        self.set_team_writer(writer);
-        self
-    }
-
     pub fn set_web_tools_enabled(&mut self, enabled: bool) {
         self.runtime.set_web_tools_enabled(enabled);
     }
@@ -194,10 +186,6 @@ impl CommandService {
 
     pub fn set_memory_storage(&mut self, config: storage::StorageConfig) {
         self.memory_config = Some(config);
-    }
-
-    pub fn set_team_writer(&mut self, writer: storage::StorageHandle) {
-        self.team_writer = Some(writer);
     }
 
     pub fn restart_gate(&self) -> crate::bootstrap::restart::HostRestartGate {
@@ -243,10 +231,6 @@ impl CommandService {
 
     pub fn memory_config(&self) -> Option<&storage::StorageConfig> {
         self.memory_config.as_ref()
-    }
-
-    pub fn team_writer(&self) -> Option<&storage::StorageHandle> {
-        self.team_writer.as_ref()
     }
 
     /// Asks for the model applied to the project at `root` to be kept when the next

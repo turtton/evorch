@@ -7,25 +7,22 @@ impl AgentRuntime {
         &self,
         record: &storage::RunContextRecord,
         descriptor: &RunRestoreDescriptor,
-        authority: &RunConfig,
     ) -> Result<(), RuntimeError> {
-        self.validate_history_restore_inner(record, descriptor, authority, false)
+        self.validate_history_restore_inner(record, descriptor, false)
     }
 
     pub(super) fn validate_retained_history_restore(
         &self,
         record: &storage::RunContextRecord,
         descriptor: &RunRestoreDescriptor,
-        authority: &RunConfig,
     ) -> Result<(), RuntimeError> {
-        self.validate_history_restore_inner(record, descriptor, authority, true)
+        self.validate_history_restore_inner(record, descriptor, true)
     }
 
     fn validate_history_restore_inner(
         &self,
         record: &storage::RunContextRecord,
         descriptor: &RunRestoreDescriptor,
-        authority: &RunConfig,
         retained_root: bool,
     ) -> Result<(), RuntimeError> {
         let fail = |reason: String| RuntimeError::RunRestoreFailed {
@@ -47,59 +44,12 @@ impl AgentRuntime {
             self.validate_stopped_history_tree(record, "root", retained_root)?;
             return Ok(());
         }
-        if !descriptor.renewable_team_root() {
-            return Err(fail(
-                descriptor
-                    .non_restorable_reason
-                    .clone()
-                    .unwrap_or_else(|| "実行設定".into()),
-            ));
-        }
-        let team = descriptor
-            .renewable_team
-            .as_ref()
-            .expect("validated team identity");
-        if team.coordinator_run_id.to_string() != record.run_id
-            || record.parent_run_id.is_some()
-            || record.role != agents::Role::Orchestrator.name()
-        {
-            return Err(fail("team coordinator identity mismatch".into()));
-        }
-        let store = authority.team_store.as_ref().ok_or_else(|| {
-            fail("current_team_authority_required: provide the current durable team store".into())
-        })?;
-        if store.id != team.team_id
-            || authority.topology.worker_limit().is_none()
-            || authority
-                .delegation_value
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-            || authority.team_task.is_some()
-        {
-            return Err(fail("current_team_authority_required: team identity, topology and delegation value must be explicitly renewed".into()));
-        }
-        self.validate_stopped_history_tree(record, "team", false)?;
-        // Read only from caller-granted storage. Expired claims are also blocked:
-        // expiry alone cannot prove a prior process has stopped applying effects.
-        let current = crate::team_context::TeamContext::persistent(
-            team.coordinator_run_id,
-            store,
-            authority
-                .topology
-                .worker_limit()
-                .expect("validated team topology"),
-        )
-        .map_err(|error| fail(format!("team storage validation failed: {error}")))?;
-        if current
-            .board
-            .snapshot()
-            .map_err(|error| fail(error.to_string()))?
-            .iter()
-            .any(|task| matches!(task.state, crate::team::ClaimState::Claimed(_)))
-        {
-            return Err(fail("team_reconciliation_required: persisted task claims must be reconciled before continuing".into()));
-        }
-        Ok(())
+        Err(fail(
+            descriptor
+                .non_restorable_reason
+                .clone()
+                .unwrap_or_else(|| "実行設定".into()),
+        ))
     }
 
     fn validate_stopped_history_tree(
@@ -531,23 +481,12 @@ mod tests {
             assert_eq!(
                 fixture
                     .runtime
-                    .continue_goal(
-                        fixture.root,
-                        "continue".into(),
-                        RunConfig {
-                            delegation_value: Some("current authority".into()),
-                            ..Default::default()
-                        },
-                    )
+                    .continue_goal(fixture.root, "continue".into(), RunConfig::default(),)
                     .unwrap(),
                 fixture.root
             );
             let entry = fixture.runtime.entry(fixture.root).unwrap();
             assert_eq!(*entry.phase_rx.borrow(), AgentRunPhase::Pending);
-            assert_eq!(
-                entry.config.delegation_value.as_deref(),
-                Some("current authority")
-            );
             drop(entry);
             assert_eq!(
                 fixture.runtime.entry(child).unwrap().parent,

@@ -7,8 +7,6 @@ pub mod authority;
 pub mod bindings;
 #[path = "recovery_catalog.rs"]
 pub mod catalog;
-#[path = "recovery_current.rs"]
-pub mod current;
 use super::BootstrapError;
 #[cfg(any(test, feature = "test-support"))]
 use runtime::quiesce::RecoveryRecipe;

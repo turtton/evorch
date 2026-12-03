@@ -384,7 +384,7 @@ mod tests {
             "target": {"role": "worker", "category": null},
             "prompt": "p", "review_of": null, "output_attachments": null,
             "background": null, "interactive": null, "name": null, "plan_task_id": null,
-            "load_skills": null, "task": null
+            "load_skills": null
         });
         assert_eq!(
             normalized("delegate", delegate.clone()),

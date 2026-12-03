@@ -144,7 +144,7 @@ impl RunRestoreDescriptor {
     /// Records written before outcome recovery gave uncertainty precedence over
     /// authority-renewal reasons. Only current-authority, root chat restoration
     /// may reinterpret that marker. It must never revive disk execution authority
-    /// or bypass consumed/unsupported records. Team identity still needs renewal.
+    /// or bypass consumed/unsupported records.
     pub(crate) fn conversation_descriptor(&self) -> Self {
         let mut descriptor = self.clone();
         if !self.interrupted_tool_calls.is_empty()
@@ -152,14 +152,8 @@ impl RunRestoreDescriptor {
             && self.non_restorable_reason.as_deref() == Some(UNRESOLVED_TOOL_CALLS_REASON)
         {
             descriptor.restorable = false;
-            descriptor.non_restorable_reason = Some(
-                if self.renewable_team.is_some() {
-                    super::TEAM_RENEWAL_REQUIRED_REASON
-                } else {
-                    super::ROOT_CONTEXT_RENEWAL_REQUIRED_REASON
-                }
-                .into(),
-            );
+            descriptor.non_restorable_reason =
+                Some(super::ROOT_CONTEXT_RENEWAL_REQUIRED_REASON.into());
         }
         descriptor.interrupted_tool_calls.clear();
         descriptor

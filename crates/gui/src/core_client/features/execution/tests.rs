@@ -1638,7 +1638,7 @@ fn plan_changed(revision: u64) -> UiEvent {
 
 #[test]
 fn plan_summary_is_read_from_maintain_while_the_tab_is_hidden() {
-    // Given: the Execution tab is never drawn (Teams is in front of it).
+    // Given: the Execution tab is never drawn (a different tab is in front of it).
     let mut hidden = Hidden::new("t1");
 
     // When: the dock maintains the hidden feature.

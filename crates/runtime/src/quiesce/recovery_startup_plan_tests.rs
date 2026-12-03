@@ -18,7 +18,6 @@ fn recipe() -> RecoveryRecipe {
         settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
         policy: ResumePolicy::CoreOwned,
         goal_id: Some("goal".into()),
-        team: None,
         lane: None,
         descriptor: None,
     }

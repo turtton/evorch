@@ -41,7 +41,6 @@ pub mod memory;
 pub mod pull_requests;
 pub mod settings;
 pub mod tasks;
-pub mod teams;
 pub mod workspace;
 
 use crate::bootstrap::BootstrapError;
@@ -127,7 +126,6 @@ pub struct Areas {
     pub workspace: workspace::WorkspaceArea,
     pub mcp: mcp::McpArea,
     pub execution: execution::ExecutionArea,
-    pub teams: teams::TeamsArea,
     pub lanes: lanes::LanesArea,
     pub settings: settings::SettingsArea,
     pub auth: auth::AuthArea,
@@ -152,7 +150,6 @@ impl Areas {
             workspace: workspace::WorkspaceArea::new(handles)?,
             mcp: mcp::McpArea::new(handles)?,
             execution: execution::ExecutionArea::new(handles)?,
-            teams: teams::TeamsArea::new(handles)?,
             lanes: lanes::LanesArea::new(handles)?,
             settings: settings::SettingsArea::new(handles)?,
             auth: auth::AuthArea::new(handles)?,

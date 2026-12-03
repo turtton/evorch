@@ -11,8 +11,7 @@ use sandbox::credential::FileCredentialStore;
 /// GUI production runs lose streaming at the hot-swappable model boundary.
 ///
 /// GUI startup wraps the production model (`gui/src/bin/evorch-gui.rs:601-615`).
-/// Chat submits Worker runs (`gui/src/runtime_sink.rs:439-452`); team goals
-/// select Orchestrator (`runtime_sink.rs:351-355`). Both reach the agent loop.
+/// Worker and Orchestrator runs both reach the same agent loop.
 /// `compose/live.rs:42-62` implements only `SwitchableModel::complete`, so an
 /// agent-loop streaming call (`agent_loop.rs:634-640`) enters the deferred default
 /// (`model.rs:63-94`). That calls the wrapper's `complete` (`live.rs:50-52`),

@@ -821,7 +821,7 @@ mod tests {
         )
     }
 
-    // Given: the default dock with Lanes closed, Teams in front, a wider sidebar, a
+    // Given: the default dock with Lanes closed, Working note in front, a wider sidebar, a
     //        File tab beside Execution and the Terminal folded; run tabs and a selection
     // When: it is saved, loaded and restored into a fresh file registry
     // Then: the restored dock extracts to the same layout, the file is registered and
@@ -831,8 +831,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut dock = shell::default_dock();
         remove(&mut dock, CoreTab::Feature(FeatureId::Lanes));
-        let teams = dock.find_tab(&CoreTab::Feature(FeatureId::Teams)).unwrap();
-        dock.set_active_tab(teams).unwrap();
+        let note = dock.find_tab(&CoreTab::WorkingNote).unwrap();
+        dock.set_active_tab(note).unwrap();
         if let Ok(Node::Horizontal(split)) =
             dock.node_mut(NodePath::new(SurfaceIndex::main(), NodeIndex::root()))
         {
@@ -915,15 +915,15 @@ mod tests {
     }
 
     // Given: a leaf with an unknown kind, an unknown feature, the workspace feature, a
-    //        second Conversation, a file path twice and a relative one, Teams in front
+    //        second Conversation, a file path twice and a relative one, Notifications in front
     // When: the file is loaded
-    // Then: those tabs are dropped, the others are kept in order, and Teams stays in front
+    // Then: those tabs are dropped, the others are kept in order, and the same known tab stays in front
     #[test]
     fn unknown_and_repeated_tabs_are_dropped_and_the_rest_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.md");
         let path_tab = json!({"kind": "file", "path": path});
-        let second = json!({"type": "tabs", "active": 9, "tabs": [
+        let second = json!({"type": "tabs", "active": 8, "tabs": [
             tab("conversation"), tab("bogus"), feature("nonsense"), feature("workspace"),
             tab("conversation"), path_tab, path_tab, {"kind": "file", "path": "relative.rs"},
             tab("notifications"), feature("teams"),
@@ -956,11 +956,8 @@ mod tests {
                     SavedTab::Conversation,
                     SavedTab::File { path },
                     SavedTab::Notifications,
-                    SavedTab::Feature {
-                        feature: FeatureId::Teams
-                    },
                 ],
-                active: 3,
+                active: 2,
                 collapsed: false
             }
         );
@@ -1356,11 +1353,10 @@ mod tests {
 
     /// The names the file keeps the features by. They must not change, or saved layouts
     /// lose their tabs.
-    const PINNED: [(FeatureId, &str); 15] = [
+    const PINNED: [(FeatureId, &str); 14] = [
         (FeatureId::Workspace, "workspace"),
         (FeatureId::Mcp, "mcp"),
         (FeatureId::Execution, "execution"),
-        (FeatureId::Teams, "teams"),
         (FeatureId::Lanes, "lanes"),
         (FeatureId::Settings, "settings"),
         (FeatureId::Diagnostics, "diagnostics"),
@@ -1380,18 +1376,17 @@ mod tests {
             FeatureId::Workspace => 0,
             FeatureId::Mcp => 1,
             FeatureId::Execution => 2,
-            FeatureId::Teams => 3,
-            FeatureId::Lanes => 4,
-            FeatureId::Settings => 5,
-            FeatureId::Diagnostics => 6,
-            FeatureId::Memory => 7,
-            FeatureId::Improvement => 8,
-            FeatureId::Evaluation => 9,
-            FeatureId::PullRequests => 10,
-            FeatureId::Maintenance => 11,
-            FeatureId::Artifacts => 12,
-            FeatureId::Browser => 13,
-            FeatureId::Restart => 14,
+            FeatureId::Lanes => 3,
+            FeatureId::Settings => 4,
+            FeatureId::Diagnostics => 5,
+            FeatureId::Memory => 6,
+            FeatureId::Improvement => 7,
+            FeatureId::Evaluation => 8,
+            FeatureId::PullRequests => 9,
+            FeatureId::Maintenance => 10,
+            FeatureId::Artifacts => 11,
+            FeatureId::Browser => 12,
+            FeatureId::Restart => 13,
         }
     }
 

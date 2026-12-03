@@ -41,7 +41,6 @@ mod shell_wait_tests;
 #[cfg(test)]
 mod shell_wake_tests;
 mod stop_context;
-mod team;
 mod tool_calls;
 pub(crate) mod tool_catalog;
 pub(crate) mod tools_waiting;
@@ -1010,17 +1009,13 @@ pub(crate) async fn run_agent(
                 artifacts: state
                     .runtime()
                     .is_some_and(|r| r.artifact_pages().is_some()),
-                run_js: state.task.config.team.is_none()
-                    && state.runtime().is_some_and(|r| {
-                        r.run_js_offered_to(state.task.role, state.task.config.category.as_deref())
-                    }),
+                run_js: state.runtime().is_some_and(|r| {
+                    r.run_js_offered_to(state.task.role, state.task.config.category.as_deref())
+                }),
                 run_js_settings: &run_js_settings,
                 family,
             },
         );
-        if !is_restored {
-            state.add_team_tools();
-        }
         if benchmark_mode {
             state.filter_benchmark_tools();
         }

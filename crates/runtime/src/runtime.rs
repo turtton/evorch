@@ -224,7 +224,6 @@ pub(crate) struct Shared {
     pub(crate) learning_jobs_changed: watch::Sender<u64>,
     pub(crate) input_adoption_changed: Arc<tokio::sync::Notify>,
     pub(crate) learning_executions: crate::learning_suspend::LearningExecutions,
-    topology: OnceLock<crate::CoordinationTopology>,
     pub(crate) bus: Arc<EventBus>,
     pub(crate) executor: Mutex<Arc<ToolExecutor>>,
     pub(crate) artifacts: OnceLock<Arc<crate::artifacts::ArtifactStore>>,
@@ -420,7 +419,6 @@ struct PreparedRunCandidate {
     channels: LoopChannels,
     entry: RunEntry,
     start_capture: Option<(String, std::path::PathBuf)>,
-    worker_slot: Option<Result<tokio::sync::OwnedSemaphorePermit, String>>,
     prompt_origin: Option<crate::PromptOrigin>,
     review_run: crate::escalation_review::ReviewRunContext,
 }
@@ -849,16 +847,6 @@ impl AgentRuntime {
         Ok(())
     }
 
-    pub fn team_tasks(&self) -> Vec<(RunId, Vec<crate::team::TeamTask>)> {
-        lock_runs(&self.shared.runs)
-            .iter()
-            .filter_map(|(id, entry)| {
-                let team = entry.config.team.as_ref()?;
-                (*id == team.coordinator).then(|| (*id, team.board.snapshot().unwrap_or_default()))
-            })
-            .collect()
-    }
-
     pub(crate) fn from_weak(shared: &Weak<Shared>) -> Option<Self> {
         shared.upgrade().map(|shared| Self { shared })
     }
@@ -907,7 +895,6 @@ impl AgentRuntime {
                 auto_wakes: Mutex::new(HashMap::new()),
                 wake_reset_generations: Mutex::new(HashMap::new()),
                 question_delivery: Mutex::new(Default::default()),
-                topology: OnceLock::new(),
                 producers: crate::producer::ProducerGate::default(),
                 learning_gate: crate::producer::ProducerGate::default(),
                 learning_origin: OnceLock::new(),
@@ -1129,10 +1116,6 @@ impl AgentRuntime {
             config.sandbox.escalation_approval,
             config.sandbox.escalate_to_user_on_deny,
         );
-        let _ = self
-            .shared
-            .topology
-            .set(crate::CoordinationTopology::from_config(&config.team));
         {
             let mut current = self
                 .shared
@@ -1367,7 +1350,6 @@ impl AgentRuntime {
                 bus,
                 executor: Mutex::new(executor),
                 model,
-                topology: OnceLock::new(),
                 system_prompts: OnceLock::new(),
                 mcp_service: OnceLock::new(),
                 system_prompt_preamble: OnceLock::new(),
@@ -1470,7 +1452,6 @@ impl AgentRuntime {
     /// 構造的に使われる (issue #71 / AC3)。
     pub fn entry_router(&self) -> EntryRouter {
         EntryRouter::new(Arc::clone(&self.shared.model), Arc::clone(&self.shared.bus))
-            .with_topology(self.shared.topology.get().copied().unwrap_or_default())
     }
 
     /// run を登録してバックグラウンド実行を開始し、その ID を返す。
@@ -1480,20 +1461,8 @@ impl AgentRuntime {
     }
 
     /// Prepare the exact final input before attachment validation or registration.
-    pub(crate) fn prepare_child_initial_prompt(
-        &self,
-        parent: RunId,
-        prompt: String,
-        config: &RunConfig,
-    ) -> String {
-        let in_team = lock_runs(&self.shared.runs)
-            .get(&parent)
-            .is_some_and(|entry| entry.config.team.is_some());
-        augment_initial_prompt(
-            prompt,
-            config.memory.as_ref(),
-            config.team_task.as_ref().filter(|_| in_team),
-        )
+    pub(crate) fn prepare_child_initial_prompt(prompt: String, config: &RunConfig) -> String {
+        augment_initial_prompt(prompt, config.memory.as_ref())
     }
 
     /// 指定した親 run の子として run を登録してバックグラウンド実行を開始し、その ID を返す。
@@ -1690,7 +1659,6 @@ impl AgentRuntime {
             review_seed,
             execution,
             intents,
-            true,
         ) else {
             return run_id;
         };
@@ -2037,7 +2005,6 @@ impl AgentRuntime {
         review_seed: Option<ReviewSeed>,
         execution: Arc<ExecutionControl>,
         intents: &HashMap<RunId, cancellation::SpawnIntent>,
-        inherit_parent: bool,
     ) -> Option<PreparedRunCandidate> {
         let _retention = self.deny_deleted_spawn(run_id, parent, &config).ok()?;
         // I and A are held by the registration caller. Observing cancellation
@@ -2118,49 +2085,6 @@ impl AgentRuntime {
             config.budget = config.budget.clone().with_unlimited_resources();
         }
         self.shared.bind_project(parent, &mut config);
-        if inherit_parent
-            && let Some(parent) = parent
-            && let Some(entry) = lock_runs(&self.shared.runs).get(&parent)
-        {
-            config.topology = entry.config.topology;
-            config.team = entry.config.team.clone();
-            config.delegation_value = entry.config.delegation_value.clone();
-        }
-        if inherit_parent && parent.is_none() {
-            config.team = None;
-        }
-        let team_setup = if (config.topology.worker_limit().is_some() || config.team.is_some())
-            && config
-                .delegation_value
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-        {
-            Err("team mode requires explicit delegation value".to_string())
-        } else if role == Role::Orchestrator
-            && config.team.is_none()
-            && let Some(limit) = config.topology.worker_limit()
-        {
-            match config.team_store.as_ref() {
-                Some(store) => crate::team_context::TeamContext::persistent(run_id, store, limit)
-                    .map(|team| config.team = Some(team))
-                    .map_err(|error| error.to_string()),
-                None => Err("team mode requires shared durable storage".to_string()),
-            }
-        } else {
-            Ok(())
-        };
-        let worker_slot = match (team_setup, &config.team, role) {
-            (Err(error), _, _) => Some(Err(error)),
-            (Ok(()), Some(team), Role::Worker) => Some(team.reserve_worker().and_then(|slot| {
-                if let Some(spec) = &config.team_task {
-                    team.board
-                        .enqueue(spec.clone())
-                        .map_err(|error| error.to_string())?;
-                }
-                Ok(slot)
-            })),
-            _ => None,
-        };
         let start_capture = start_thread.zip(
             self.shared
                 .run_project(&config)
@@ -2209,10 +2133,6 @@ impl AgentRuntime {
                     .memory
                     .as_ref()
                     .filter(|_| handoff.is_none() && !history_only),
-                config
-                    .team_task
-                    .as_ref()
-                    .filter(|_| config.team.is_some() && !history_only),
             )
         });
         let name = config
@@ -2343,7 +2263,6 @@ impl AgentRuntime {
             channels,
             entry,
             start_capture,
-            worker_slot,
             prompt_origin,
             review_run,
         })
@@ -2359,7 +2278,6 @@ impl AgentRuntime {
             channels,
             mut entry,
             start_capture,
-            worker_slot,
             prompt_origin,
             review_run,
         } = candidate;
@@ -2545,58 +2463,14 @@ impl AgentRuntime {
             } else {
                 learning
             };
-            let _slot = match worker_slot {
-                Some(Ok(slot)) => Some(slot),
-                Some(Err(reason)) => {
-                    if let Some(shared) = weak.upgrade() {
-                        let runtime = AgentRuntime { shared };
-                        user_inbox::seal_off_thread(Arc::clone(&channels.user_inbox)).await;
-                        runtime.drop_unstarted_host_input(
-                            task.run_id,
-                            task.initial_prompt_id.as_deref(),
-                        );
-                        if let Err(error) = runtime
-                            .mark_unreachable_host_inputs(&task.run_id.to_string(), "spawn_failed")
-                        {
-                            runtime.host_input_diagnostic(task.run_id, &error.to_string());
-                        }
-                        runtime.prepare_terminal_dispatch(task.run_id);
-                        runtime.end_intent(
-                            task.run_id,
-                            &task.publication.incarnation(),
-                            crate::quiesce::StopReason::Terminal,
-                        );
-                        let dispatch = runtime.publish_terminal(
-                            task.run_id,
-                            LifecycleEvent::AgentRunStateChanged {
-                                run_id: task.run_id.to_string(),
-                                from: AgentRunPhase::Pending,
-                                to: AgentRunPhase::Error,
-                                reason: Some(reason), waiting: None,
-                            },
-                        );
-                        return RunReturn { learning: None, dispatch };
-                    }
-                    return RunReturn::default();
-                }
-                None => None,
-            };
             // Recorded before the agent loop, so no model request or tool call can
             // change the tree first.
             if let Some((thread_id, root)) = start_capture {
                 crate::thread_start::record(&weak, thread_id, task.run_id, root).await;
             }
-            let _monitor = task.config.team.clone().map(|team| {
-                crate::team_context::monitor(
-                    weak.clone(),
-                    team,
-                    task.run_id,
-                    channels.phase_tx.subscribe(),
-                )
-            });
             Self::run_guarded_learning_tail(weak, task, channels, learning).await
             }.await;
-            // The run body (including slot and monitor) has returned, but the
+            // The run body has returned, but the
             // terminal dispatch guard must outlive the receipts and their
             // runtime reference. Shared can hold the exclusive DB writer lease.
             if let Some(shared) = finish.upgrade() {
@@ -4859,18 +4733,11 @@ pub(crate) fn loop_shared_for(
 fn augment_initial_prompt(
     mut prompt: String,
     memory: Option<&crate::memory::MemoryBoundary>,
-    task: Option<&crate::team::TaskSpec>,
 ) -> String {
     if let Some(memory) = memory {
         prompt = memory.augment(prompt);
     }
-    match task {
-        Some(task) => format!(
-            "{prompt}\nTeam task id: {:?}. Claim it with task_claim before editing; pass its generation to task_complete. Owned paths: {:?}",
-            task.id, task.paths
-        ),
-        None => prompt,
-    }
+    prompt
 }
 
 #[cfg(test)]
@@ -5334,7 +5201,7 @@ mod review_provenance_tests {
             )
             .expect("a non-Orchestrator child is admitted");
         runtime
-            .send_internal_message(root, "Team leases expired".into())
+            .send_internal_message(root, "Internal status update".into())
             .expect("internal message");
         runtime
             .send_message(root, "Implement the fix".into())

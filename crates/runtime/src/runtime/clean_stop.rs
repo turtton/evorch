@@ -151,7 +151,6 @@ impl AgentRuntime {
                     reason.get_or_insert("shell active at end of natural wait");
                 } else if !record.recipe.policy.core_owned()
                     || record.recipe.goal_id.is_some()
-                    || record.recipe.team.is_some()
                     || record.recipe.lane.is_some() != lane.is_some()
                     || lane.as_ref().is_some_and(|l| {
                         l.generation == 0

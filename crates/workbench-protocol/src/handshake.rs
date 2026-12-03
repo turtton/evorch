@@ -38,11 +38,11 @@ impl ProtocolVersion {
     /// (`ExecutionEvent::CacheMissChanged`). Version 15 adds the idle compaction: the reservation
     /// of a waiting run (`RunSummary::idle_compact_due_at`), the divider row of a manual or idle
     /// compaction (`MessageRole::Compaction`, `CommittedMessage::compaction`) and its settings
-    /// (`FeatureValues::idle_compaction`, `FeatureSettingsPatch::idle_compaction`). Version 16 adds the live sandbox escalation
-    /// section to Feature settings. Each is an
-    /// unknown field to a peer one version behind, so earlier versions are not spoken at all and a
+    /// (`FeatureValues::idle_compaction`, `FeatureSettingsPatch::idle_compaction`). Version 16
+    /// adds the live sandbox escalation section to Feature settings. Version 17 removes the
+    /// Teams namespace and Team delegation. Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(16);
+    pub const CURRENT: Self = Self(17);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

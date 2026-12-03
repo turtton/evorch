@@ -88,7 +88,6 @@ fn recipes(run: RunId) -> BTreeMap<RunId, RecoveryRecipe> {
             settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: ResumePolicy::CoreOwned,
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: None,
         },

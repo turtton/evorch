@@ -31,7 +31,6 @@ use crate::namespaces::{
     pull_requests::{PullRequestsCommand, PullRequestsResult},
     questions::{QuestionsCommand, QuestionsResult},
     settings::{SettingsCommand, SettingsResult},
-    teams::{TeamsCommand, TeamsResult},
     workspace::{WorkspaceCommand, WorkspaceResult},
 };
 use crate::validation::{ValidationError, check_all, check_count, check_line, check_text};
@@ -185,8 +184,6 @@ pub struct PacketReference {
 pub enum Delegation {
     /// The thread's own orchestrator works the goal.
     Direct,
-    /// The GUI team mode; the value is an objective, not a packet reference.
-    Team { value: String },
     /// Hand the goal to a packet or issue the host resolves.
     Reference { value: String },
 }
@@ -277,7 +274,6 @@ pub enum Command {
     Settings(SettingsCommand),
     Auth(AuthCommand),
     Mcp(McpCommand),
-    Teams(TeamsCommand),
     Diagnostics(DiagnosticsCommand),
     Memory(MemoryCommand),
     Evaluation(EvaluationCommand),
@@ -290,7 +286,7 @@ pub enum Command {
 
 impl Command {
     /// Wire names of every namespace, for rejecting unknown ones precisely.
-    pub const TYPES: [&'static str; 20] = crate::namespaces::NAMESPACE_NAMES;
+    pub const TYPES: [&'static str; 19] = crate::namespaces::NAMESPACE_NAMES;
 
     /// The capability a core must offer before this command may be sent.
     pub fn required_capability(&self) -> Capability {
@@ -306,7 +302,6 @@ impl Command {
             Self::Settings(c) => c.required_capability(),
             Self::Auth(c) => c.required_capability(),
             Self::Mcp(c) => c.required_capability(),
-            Self::Teams(c) => c.required_capability(),
             Self::Diagnostics(c) => c.required_capability(),
             Self::Memory(c) => c.required_capability(),
             Self::Evaluation(c) => c.required_capability(),
@@ -332,7 +327,6 @@ impl Command {
             Self::Settings(c) => c.validate(),
             Self::Auth(c) => c.validate(),
             Self::Mcp(c) => c.validate(),
-            Self::Teams(c) => c.validate(),
             Self::Diagnostics(c) => c.validate(),
             Self::Memory(c) => c.validate(),
             Self::Evaluation(c) => c.validate(),
@@ -425,14 +419,8 @@ impl SubmitGoal {
         check_all(&self.constraints, |c| {
             check_text("constraints", c, MAX_CONSTRAINT_BYTES, false)
         })?;
-        match &self.delegation {
-            Some(Delegation::Reference { value }) => {
-                check_line("delegation.value", value, MAX_REFERENCE_BYTES, false)?
-            }
-            Some(Delegation::Team { value }) => {
-                check_text("delegation.value", value, MAX_OBJECTIVE_BYTES, false)?
-            }
-            _ => (),
+        if let Some(Delegation::Reference { value }) = &self.delegation {
+            check_line("delegation.value", value, MAX_REFERENCE_BYTES, false)?;
         }
         Ok(())
     }
@@ -469,7 +457,6 @@ pub enum CommandResult {
     Settings(SettingsResult),
     Auth(AuthResult),
     Mcp(McpResult),
-    Teams(TeamsResult),
     Diagnostics(DiagnosticsResult),
     Memory(MemoryResult),
     Evaluation(EvaluationResult),

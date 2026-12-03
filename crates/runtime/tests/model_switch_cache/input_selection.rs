@@ -230,7 +230,6 @@ summarizer = "structural"
                     policy: ResumePolicy::CoreOwned,
                     descriptor: None,
                     goal_id: None,
-                    team: None,
                     lane: None,
                 },
             )]);

@@ -12,7 +12,6 @@ mod compressed_run_contexts;
 mod deferred_run_reader;
 mod eval_sample;
 mod events_after;
-mod findings;
 mod handoffs;
 mod immutable_read;
 mod read_api;

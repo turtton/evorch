@@ -7,7 +7,7 @@ use event_bus::{
     AgentMessageEvent, AgentMessageKind, AgentRunPhase, EventBus, EventKind, LifecycleEvent,
 };
 use providers::FinishReason;
-use runtime::{AgentRuntime, CoordinationTopology, RunConfig, RunId};
+use runtime::{AgentRuntime, RunConfig, RunId};
 use sandbox::DirectSandbox;
 use tokio::sync::Notify;
 use tools::ToolExecutor;
@@ -159,51 +159,4 @@ async fn relay_holds_report_for_a_finished_root_and_requests_its_wake() {
         AgentRunPhase::Done
     );
     assert!(runtime.take_inbox(parent).unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn spawn_failure_relays_metadata_only_terminal_notice() {
-    // Given: the team's single worker slot is occupied.
-    let (runtime, bus, _model) = fixture().await;
-    let root = tempfile::tempdir().unwrap();
-    let config = storage::StorageConfig {
-        db_path: root.path().join("team.db"),
-        ..Default::default()
-    };
-    let writer = storage::Storage::open(config.clone()).unwrap();
-    let store = runtime::team_context::TeamStore {
-        config,
-        writer: writer.handle(),
-        id: "relay-test".into(),
-    };
-    let mut receiver = bus.subscribe();
-    let parent = runtime.delegate_background(
-        Role::Orchestrator,
-        "PARENT".into(),
-        RunConfig {
-            topology: CoordinationTopology::DynamicTeam { max_workers: 1 },
-            team_store: Some(store),
-            delegation_value: Some("independent work".into()),
-            ..Default::default()
-        },
-    );
-    running(&mut receiver, parent).await;
-    let occupied = runtime
-        .delegate_background_as_child(parent, Role::Worker, "PENDING", RunConfig::default())
-        .unwrap();
-    running(&mut receiver, occupied).await;
-    // When: registration rejects another worker before the agent loop starts.
-    let prompt = "confidential rejected task";
-    let child = runtime
-        .delegate_background_as_child(parent, Role::Worker, prompt, RunConfig::default())
-        .unwrap();
-    assert_eq!(runtime.wait(child).await, Ok(AgentRunPhase::Error));
-    // Then: the bypass path delivers exactly one metadata-only failure.
-    let content = notice(&runtime, parent, child);
-    assert!(content.starts_with("failed:"));
-    assert!(!content.contains(prompt));
-    runtime.cancel(parent).unwrap();
-    assert_eq!(runtime.wait(parent).await, Ok(AgentRunPhase::Error));
-    runtime.cancel(occupied).unwrap();
-    assert_eq!(runtime.wait(occupied).await, Ok(AgentRunPhase::Error));
 }

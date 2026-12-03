@@ -34,7 +34,6 @@ pub struct RestartRecipeMember {
     pub replay_secret_detected: bool,
     pub waiting: bool,
     pub lane: bool,
-    pub team: bool,
     pub goal: bool,
     pub internal: bool,
     /// Project/model selector and interaction flags, without exposing settings.
@@ -427,10 +426,6 @@ impl AgentRuntime {
                     waiting: *entry.phase_rx.borrow() == AgentRunPhase::Waiting
                         && archive_waiting_intent(intent),
                     lane: config.lane_scope.is_some(),
-                    team: config.team.is_some()
-                        || config.team_task.is_some()
-                        || config.team_store.is_some()
-                        || config.topology.worker_limit().is_some(),
                     goal: false,
                     internal: config.learning_internal
                         || config.purpose != crate::RunPurpose::General,
@@ -561,9 +556,6 @@ impl AgentRuntime {
                             c.conversation,
                             &c.project_root,
                             &c.lane_scope,
-                            &c.team,
-                            &c.team_task,
-                            &c.topology,
                             &c.task_id
                         )
                     ),
@@ -1240,7 +1232,6 @@ mod admission_observation_tests {
                 settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                 policy: ResumePolicy::CoreOwned,
                 goal_id: None,
-                team: None,
                 lane: None,
                 descriptor: None,
             },

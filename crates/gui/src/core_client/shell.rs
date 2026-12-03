@@ -138,7 +138,7 @@ const RIGHT_BOTTOM: [FeatureId; 2] = [FeatureId::Artifacts, FeatureId::PullReque
 const SIDEBAR_FRACTION: f32 = crate::dock::MIN_SIDEBAR_FRACTION;
 /// The conversation's share of the width right of the projects. The rest, about a quarter
 /// of the window, holds the right-hand columns: wide enough at the default 1280 pt window
-/// for the Agents, Jobs, Note and Teams tabs side by side without the tab bar scrolling.
+/// for the Subagents, Shell jobs and Working note tabs without the tab bar scrolling.
 const CONVERSATION_FRACTION: f32 = 0.67;
 /// The conversation's share of the centre column above the Terminal, as in the
 /// embedded workbench.
@@ -162,7 +162,6 @@ pub fn default_leaves() -> [Vec<CoreTab>; 6] {
             CoreTab::Feature(FeatureId::Execution),
             CoreTab::ShellJobs,
             CoreTab::WorkingNote,
-            CoreTab::Feature(FeatureId::Teams),
         ],
         with(&[], &RIGHT_BOTTOM),
         vec![CoreTab::Terminal],
@@ -316,7 +315,6 @@ pub fn feature_icon(feature: FeatureId) -> &'static str {
         FeatureId::Workspace => icons::FOLDER_SIMPLE,
         FeatureId::Mcp => icons::PLUGS,
         FeatureId::Execution => icons::ROBOT,
-        FeatureId::Teams => icons::USERS_THREE,
         FeatureId::Lanes => icons::STACK,
         FeatureId::Settings => icons::FILE_TEXT,
         FeatureId::Diagnostics => icons::CHART_BAR,
@@ -339,9 +337,7 @@ const COMPACT_TAB_GAP: f32 = 1.0;
 fn is_compact(tab: CoreTab) -> bool {
     matches!(
         tab,
-        CoreTab::Feature(FeatureId::Execution | FeatureId::Teams)
-            | CoreTab::ShellJobs
-            | CoreTab::WorkingNote
+        CoreTab::Feature(FeatureId::Execution) | CoreTab::ShellJobs | CoreTab::WorkingNote
     )
 }
 
@@ -1130,7 +1126,7 @@ mod tests {
 
     // Given: the default dock
     // When: its right-hand top leaf is read
-    // Then: Subagents, Shell jobs, Working note and Teams are there in that order, with
+    // Then: Subagents, Shell jobs and Working note are there in that order, with
     //       Subagents in front
     #[test]
     fn the_subagents_leaf_holds_shell_jobs_and_the_working_note_before_teams() {
@@ -1139,12 +1135,7 @@ mod tests {
 
         assert_eq!(
             leaf_of(&dock, execution),
-            [
-                execution,
-                CoreTab::ShellJobs,
-                CoreTab::WorkingNote,
-                CoreTab::Feature(FeatureId::Teams),
-            ]
+            [execution, CoreTab::ShellJobs, CoreTab::WorkingNote,]
         );
         assert_eq!(front(&dock, execution), execution);
     }
@@ -1165,12 +1156,7 @@ mod tests {
         let execution = CoreTab::Feature(FeatureId::Execution);
         assert_eq!(
             leaf_of(&dock, execution),
-            [
-                execution,
-                CoreTab::ShellJobs,
-                CoreTab::WorkingNote,
-                CoreTab::Feature(FeatureId::Teams),
-            ]
+            [execution, CoreTab::ShellJobs, CoreTab::WorkingNote,]
         );
         assert_eq!(front(&dock, execution), CoreTab::ShellJobs);
     }
@@ -1199,32 +1185,29 @@ mod tests {
         assert_eq!(front(&dock, lanes), lanes);
     }
 
-    // Given: Teams closed, and then the other tabs of its leaf too
-    // When: Teams is focused each time
+    // Given: Working note closed, and then the other tabs of its leaf too
+    // When: Working note is focused each time
     // Then: it goes back after the tabs it had before it; without them, to the
     //       conversation's leaf
     #[test]
     fn a_tab_whose_leaf_is_gone_opens_beside_the_conversation() {
-        let teams = CoreTab::Feature(FeatureId::Teams);
+        let note = CoreTab::WorkingNote;
         let execution = CoreTab::Feature(FeatureId::Execution);
         let mut dock = default_dock();
-        remove(&mut dock, teams);
-        focus(&mut dock, teams);
-        assert_eq!(
-            leaf_of(&dock, teams),
-            [execution, CoreTab::ShellJobs, CoreTab::WorkingNote, teams]
-        );
+        remove(&mut dock, note);
+        focus(&mut dock, note);
+        assert_eq!(leaf_of(&dock, note), [execution, CoreTab::ShellJobs, note]);
 
-        for tab in [teams, execution, CoreTab::ShellJobs, CoreTab::WorkingNote] {
+        for tab in [note, execution, CoreTab::ShellJobs] {
             remove(&mut dock, tab);
         }
-        focus(&mut dock, teams);
+        focus(&mut dock, note);
         assert_eq!(
-            leaf_of(&dock, teams),
+            leaf_of(&dock, note),
             [
                 CoreTab::Conversation,
                 CoreTab::Feature(FeatureId::Browser),
-                teams
+                note
             ]
         );
     }

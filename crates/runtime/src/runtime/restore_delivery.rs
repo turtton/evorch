@@ -207,7 +207,7 @@ impl AgentRuntime {
                 .map_err(|error| fail(RunRestoreFailure::UnsupportedConfig(error.to_string())))?;
             self.reject_nested_orchestrator(&record, &descriptor)?;
             // Owner-free current and ownership-only legacy snapshots follow the
-            // same disk path. Never rebuild team/root authority from the recipe.
+            // same disk path. Never rebuild root authority from the recipe.
             let mut restored = match self.renewed_child_state(&bundle, &descriptor) {
                 Ok(restored) => restored,
                 Err(_) if from_child => {
