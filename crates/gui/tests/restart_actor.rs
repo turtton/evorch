@@ -474,6 +474,8 @@ async fn a_goodbye_and_the_end_of_the_stream_arriving_together_is_still_a_goodby
             let core = world.core(7);
             let gui = Gui::start(world.launcher());
             gui.until(|s| Gui::epoch(s) == Some(7)).await;
+            // Match shutdown order: prevent new sessions before sending the goodbye.
+            core.stop_admitting();
             core.push(workbench_protocol::events::UiEvent::Projection(
                 workbench_protocol::namespaces::ProjectionEvent::SubscriptionClosed {
                     reason: workbench_protocol::events::CloseReason::CoreShuttingDown,
@@ -482,6 +484,11 @@ async fn a_goodbye_and_the_end_of_the_stream_arriving_together_is_still_a_goodby
             core.stop_after_flush();
             gui.until(|s| s.status.contains("announced its shutdown"))
                 .await;
+            assert_eq!(
+                core.state().subscribes.len(),
+                1,
+                "goodbye must not resubscribe"
+            );
             assert_eq!(starts(&world), 0, "a goodbye is not a crash");
             gui.actions.send(Action::Shutdown).await.unwrap();
             gui.actor.await.unwrap();
@@ -512,6 +519,8 @@ async fn a_goodbye_read_while_the_snapshot_is_paged_is_still_a_goodbye() {
             })
         })
         .await;
+        // Keep the paged subscription alive, but prevent a reconnect on goodbye.
+        core.stop_admitting();
         core.push(workbench_protocol::events::UiEvent::Projection(
             workbench_protocol::namespaces::ProjectionEvent::SubscriptionClosed {
                 reason: workbench_protocol::events::CloseReason::CoreShuttingDown,
@@ -520,6 +529,11 @@ async fn a_goodbye_read_while_the_snapshot_is_paged_is_still_a_goodbye() {
         core.stop_after_flush();
         gui.until(|s| s.status.contains("announced its shutdown"))
             .await;
+        assert_eq!(
+            core.state().subscribes.len(),
+            1,
+            "goodbye must not resubscribe"
+        );
         assert_eq!(
             starts(&world),
             0,

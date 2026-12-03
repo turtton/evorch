@@ -407,6 +407,12 @@ impl FakeCore {
         }
     }
 
+    /// Close admission before a shutdown notice, while preserving established subscriptions.
+    pub fn stop_admitting(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        self.accept.abort();
+    }
+
     /// The core goes away: the socket disappears, then every connection ends.
     ///
     /// A real core ends its sessions first, but it removes its socket before it
