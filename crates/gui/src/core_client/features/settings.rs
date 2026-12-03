@@ -147,6 +147,8 @@ pub struct SettingsFeature {
     pending: BTreeMap<u64, Pending>,
     snapshot: Option<SettingsSnapshot>,
     draft: Option<Draft>,
+    /// The Config file text box: colours, completions and what they were made from.
+    editor: config_file::editor::Editor,
     /// The operations this screen started, running or finished.
     operations: BTreeMap<OperationId, SettingsOperationView>,
     /// Operations whose end is to be asked for.
@@ -211,6 +213,7 @@ impl Default for SettingsFeature {
             pending: BTreeMap::new(),
             snapshot: None,
             draft: None,
+            editor: Default::default(),
             operations: BTreeMap::new(),
             to_check: BTreeSet::new(),
             lost: BTreeSet::new(),
@@ -286,9 +289,7 @@ fn failure_label(code: ErrorCode) -> &'static str {
         ErrorCode::StaleRevision => {
             "The settings were changed elsewhere. Re-read them before saving."
         }
-        ErrorCode::PermissionDenied => {
-            "Restart targets (core.restart.targets) cannot be changed from this screen. Change them in the settings file on the machine that runs the core."
-        }
+        ErrorCode::PermissionDenied => "The settings were not saved: this change is not permitted.",
         ErrorCode::InvalidRequest => "The settings could not be saved (they are not valid).",
         ErrorCode::StorageUnavailable => "The settings file cannot be written.",
         _ => "The operation failed.",

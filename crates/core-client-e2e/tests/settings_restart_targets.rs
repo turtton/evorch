@@ -1,15 +1,15 @@
-//! The restart targets (`core.restart.targets`) cannot be changed by a settings
-//! save from any client: not from the desktop screen, drawn and clicked with
-//! egui_kittest over the shared actor and a Unix socket, and not from a Web
-//! client over HTTP. Both reach the production core composition
-//! (`BootstrappedHost`, real `SettingsArea` and config files); only the model
-//! and the per-run sandbox are replaced. Every wait observes an explicit state
-//! of the shared client or an event of the core, never a duration.
+//! The restart targets (`core.restart.targets`) can be changed by a settings save only from
+//! the desktop: the screen, drawn and clicked with egui_kittest over the shared actor and a
+//! Unix socket the core checked the peer user of, saves a changed target; a Web client over
+//! HTTP, to the same core, cannot add, change, rename or omit one. Both reach the production
+//! core composition (`BootstrappedHost`, real `SettingsArea` and config files); only the
+//! model and the per-run sandbox are replaced. Every wait observes an explicit state of the
+//! shared client or an event of the core, never a duration.
 //!
-//! The targets decide which programs the core may start on a planned restart,
-//! so a client reachable over the network (a Web client through Tailscale, say)
-//! must not be able to point them somewhere else: that would turn a settings
-//! save into the start of an arbitrary program.
+//! The targets decide which programs the core may start on a planned restart, so a client
+//! reachable over the network (a Web client through Tailscale, say) must not be able to point
+//! them somewhere else: that would turn a settings save into the start of an arbitrary
+//! program. The person at the machine, whose user the core verified, may.
 use async_trait::async_trait;
 use egui::{Key, Modifiers, accesskit::Role};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -33,6 +33,8 @@ use workbench_protocol::{
 };
 
 const TARGET: &str = "[core.restart.targets.web]\npath = '/usr/bin/true'\n";
+/// What the desktop saves in place of `TARGET`.
+const DESKTOP_TARGET: &str = "[core.restart.targets.web]\npath = '/bin/sh'\n";
 const PROVIDER: &str = "[providers.local]\n\
 type = 'openai-compatible'\n\
 base_url = 'https://llm.example.invalid/v1'\n\
@@ -172,7 +174,7 @@ async fn ended(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_client_can_change_the_restart_targets_by_saving_settings() {
+async fn only_the_verified_local_desktop_can_change_the_restart_targets_by_saving_settings() {
     let dir = test_socket_dir::SplitDir::new();
     let root = dir.path().canonicalize().unwrap();
     let base = format!("version = 3\n{TARGET}{PROVIDER}");
@@ -258,9 +260,10 @@ async fn no_client_can_change_the_restart_targets_by_saving_settings() {
             },
         );
 
-    // The desktop: the screen shows the file; the person replaces it with a
-    // document that has no restart targets at all and saves.
+    // The desktop: the screen shows the file; the person replaces it with one whose restart
+    // target points elsewhere and saves. The core verified this connection's peer user.
     until(&mut window, |w| shows(w, "Saved settings are applied.")).await;
+    let after = format!("version = 3\n{DESKTOP_TARGET}{PROVIDER}");
     window
         .get_all_by_role(Role::MultilineTextInput)
         .next()
@@ -273,22 +276,23 @@ async fn no_client_can_change_the_restart_targets_by_saving_settings() {
         .get_all_by_role(Role::MultilineTextInput)
         .next()
         .unwrap()
-        .type_text("version = 3");
+        .type_text(&after);
     window.run_steps(4);
     window.get_by_label("Save file").click();
     window.run_steps(4);
     until(&mut window, |w| {
-        shows(w, "cannot be changed from this screen")
+        shows(w, "Saved. Reload models to apply it.")
     })
     .await;
     assert_eq!(
         std::fs::read_to_string(root.join("config.toml")).unwrap(),
-        base,
-        "the desktop's save did not reach the file"
+        after,
+        "the desktop's save reached the file"
     );
+    assert_ne!(after, base);
 
     // A Web client over HTTP: whole-document saves that remove, rewrite, rename
-    // and add a target, each quoting the current revision.
+    // and add a target, each quoting the revision the desktop's save made.
     let web_server = workbench_web::WebServer::start(
         workbench_web::WebServerConfig {
             enabled: true,
@@ -317,27 +321,22 @@ async fn no_client_can_change_the_restart_targets_by_saving_settings() {
             other => panic!("{other:?}"),
         }
     };
-    assert_eq!(snapshot.document, base);
+    assert_eq!(snapshot.document, after);
     let cases = [
         ("omitted", format!("version = 3\n{PROVIDER}")),
         (
             "removed",
             format!("version = 3\n[core]\nidle_grace_secs = 9\n{PROVIDER}"),
         ),
-        (
-            "path-changed",
-            format!("version = 3\n[core.restart.targets.web]\npath = '/bin/sh'\n{PROVIDER}"),
-        ),
+        ("path-changed", format!("version = 3\n{TARGET}{PROVIDER}")),
         (
             "renamed",
-            format!(
-                "version = 3\n[core.restart.targets.other]\npath = '/usr/bin/true'\n{PROVIDER}"
-            ),
+            format!("version = 3\n[core.restart.targets.other]\npath = '/bin/sh'\n{PROVIDER}"),
         ),
         (
             "added",
             format!(
-                "version = 3\n{TARGET}[core.restart.targets.extra]\npath = '/bin/ls'\n{PROVIDER}"
+                "version = 3\n{DESKTOP_TARGET}[core.restart.targets.extra]\npath = '/bin/ls'\n{PROVIDER}"
             ),
         ),
     ];
@@ -364,7 +363,7 @@ async fn no_client_can_change_the_restart_targets_by_saving_settings() {
         );
         assert_eq!(
             std::fs::read_to_string(root.join("config.toml")).unwrap(),
-            base,
+            after,
             "{name} reached the file"
         );
     }
@@ -405,7 +404,7 @@ async fn no_client_can_change_the_restart_targets_by_saving_settings() {
     let file = std::fs::read_to_string(root.join("config.toml")).unwrap();
     assert!(file.contains("[providers.added]"), "{file}");
     assert!(file.contains("[core.restart.targets.web]"), "{file}");
-    assert!(file.contains("path = '/usr/bin/true'"), "{file}");
+    assert!(file.contains("path = '/bin/sh'"), "{file}");
 
     actions.send(Action::Shutdown).await.unwrap();
     desktop.await.unwrap();

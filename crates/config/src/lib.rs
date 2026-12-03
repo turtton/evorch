@@ -7,6 +7,7 @@
 
 pub mod agent_categories;
 pub mod binding_change;
+mod editor_catalog;
 mod env;
 pub mod error;
 pub mod load;
@@ -31,6 +32,7 @@ mod schema;
 mod strict;
 pub mod types;
 
+pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
 pub use load::{
     LoadOptions, PROJECT_CONFIG_DIR, project_cpu_limit, project_main_config_path,
@@ -76,9 +78,9 @@ pub use types::{
     EditToolSelection, EscalationApproval, EvalBudgetConfig, EvalConfig, FallbackConfig,
     GenerationOverridesConfig, MetadataSource, MetricsConfig, ModelEntryConfig, ModelKind,
     ModelPresetConfig, PanelConfig, PermissionConfig, ProviderProfileConfig, ProviderTypeConfig,
-    ResolvedAgentBinding, RoleBindingConfig, RouteCandidateConfig, RoutingConfig, RulesConfig,
-    SandboxConfig, SelfImprovementConfig, SummarizerKind, WorkerBindingConfig,
-    WorkerCategoryBindingConfig, gpt_generation,
+    ResolvedAgentBinding, ReviewRouteOverlap, RoleBindingConfig, RouteCandidateConfig,
+    RoutingConfig, RulesConfig, SandboxConfig, SelfImprovementConfig, SummarizerKind,
+    WorkerBindingConfig, WorkerCategoryBindingConfig, gpt_generation,
 };
 pub use types::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,

@@ -186,6 +186,75 @@ pub enum LaneDeliveryOutcome {
     Delivered { notifications: usize },
     Nacked(LaneDeliveryNack),
 }
+/// A delivery-side refusal. Only the destination-descriptor decode failure is told apart
+/// from a plain NACK: it is reported to the host as `UnknownThread`, exactly as before, but
+/// counts toward the destination's stall. Never persisted and never crosses `LaneDeliveryHost`,
+/// the wake error or the pending-delivery channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Plain(LaneDeliveryNack),
+    DescriptorDecode,
+}
+impl Refusal {
+    pub(crate) fn nack(self) -> LaneDeliveryNack {
+        match self {
+            Self::Plain(nack) => nack,
+            Self::DescriptorDecode => LaneDeliveryNack::UnknownThread,
+        }
+    }
+}
+impl From<LaneDeliveryNack> for Refusal {
+    fn from(nack: LaneDeliveryNack) -> Self {
+        Self::Plain(nack)
+    }
+}
+/// What one destination attempt learned about its own final result, marked at the failure
+/// point where it is returned (never inferred from error text).
+#[derive(Default)]
+struct AttemptNote {
+    descriptor_decode: bool,
+    ack_failed: bool,
+}
+impl AttemptNote {
+    fn refused(&mut self, refusal: Refusal) -> LaneDeliveryNack {
+        self.descriptor_decode |= refusal == Refusal::DescriptorDecode;
+        refusal.nack()
+    }
+}
+/// Consecutive failed attempts of one destination at which it is reported as stalled.
+const STALL_THRESHOLD: u8 = 3;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StallCause {
+    StorageFailed,
+    DescriptorDecode,
+}
+enum AttemptClass {
+    /// `Some` for a NACK that is reported on its own.
+    Failure(Option<StallCause>),
+    Recovery,
+    Neutral,
+}
+fn classify_attempt(
+    result: &Result<LaneDeliveryOutcome, LaneError>,
+    note: &AttemptNote,
+) -> AttemptClass {
+    match result {
+        Err(_) if note.ack_failed => AttemptClass::Neutral,
+        Err(_) => AttemptClass::Failure(None),
+        Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::StorageFailed)) => {
+            AttemptClass::Failure(Some(StallCause::StorageFailed))
+        }
+        Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::UnknownThread))
+            if note.descriptor_decode =>
+        {
+            AttemptClass::Failure(Some(StallCause::DescriptorDecode))
+        }
+        Ok(LaneDeliveryOutcome::Delivered { .. } | LaneDeliveryOutcome::Empty) => {
+            AttemptClass::Recovery
+        }
+        Ok(_) => AttemptClass::Neutral,
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeliverySource {
     Lane,
@@ -209,6 +278,9 @@ pub(crate) struct DeliveryRuntime {
     pub(crate) monitor: Mutex<crate::lane_monitor::LaneMonitor>,
     host: Mutex<Option<Arc<dyn LaneDeliveryHost>>>,
     flying: Mutex<HashSet<String>>,
+    /// Consecutive failed attempts per destination thread (process-local, saturating at
+    /// `STALL_THRESHOLD`); only a failing destination has an entry.
+    stalls: Mutex<HashMap<String, u8>>,
     pub pending: Mutex<HashMap<RunId, PendingDelivery>>,
     pub version: watch::Sender<u64>,
     harness_resumes: watch::Sender<u64>,
@@ -222,6 +294,7 @@ impl Default for DeliveryRuntime {
             worker_steps: Mutex::new(None),
             host: Mutex::new(None),
             flying: Mutex::new(HashSet::new()),
+            stalls: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             version: watch::channel(0).0,
             harness_resumes: watch::channel(0).0,
@@ -453,22 +526,32 @@ impl AgentRuntime {
     /// up at another boundary/expiry, not an unbounded immediate retry loop.
     pub async fn drive_pending_lane_deliveries(&self) -> Result<(), LaneError> {
         let store = self.delivery_store()?;
+        let failing = self.failing_destinations();
         let scan = |source| async move {
+            let mut listed = HashSet::new();
             let mut first_error = None;
             let mut after = String::new();
-            loop {
-                let threads = match source {
-                    DeliverySource::PullRequest => store
-                        .handle
-                        .pending_pr_delivery_destinations(after.clone())?,
+            let enumerated = loop {
+                let page = match source {
+                    DeliverySource::PullRequest => {
+                        store.handle.pending_pr_delivery_destinations(after.clone())
+                    }
                     DeliverySource::Lane => store
                         .handle
-                        .pending_lane_delivery_destinations(after.clone())?,
+                        .pending_lane_delivery_destinations(after.clone()),
                     DeliverySource::Reminder => unreachable!("reminders use the lane scan"),
                 };
+                let threads = match page {
+                    Ok(threads) => threads,
+                    Err(error) => {
+                        first_error.get_or_insert(LaneError::from(error));
+                        break false;
+                    }
+                };
                 if threads.is_empty() {
-                    break;
+                    break true;
                 }
+                listed.extend(threads.iter().cloned());
                 let mut drives: FuturesUnordered<_> = threads
                     .iter()
                     .map(|thread| self.drive_lane_deliveries(thread))
@@ -479,16 +562,21 @@ impl AgentRuntime {
                     }
                 }
                 after = threads.last().expect("nonempty page").clone();
-            }
-            first_error.map_or(Ok(()), Err)
+            };
+            (listed, enumerated, first_error)
         };
         // A busy destination in one source must not delay independent destinations
         // in the other. The shared destination Flight still fences both scans.
-        let (lane, pr) = tokio::join!(
+        let ((mut listed, lane_done, lane_error), (pr_listed, pr_done, pr_error)) = tokio::join!(
             scan(DeliverySource::Lane),
             scan(DeliverySource::PullRequest)
         );
-        lane.and(pr)
+        // Absence proves nothing unless both enumerations ran to their end.
+        if lane_done && pr_done {
+            listed.extend(pr_listed);
+            self.forget_unlisted_destinations(&failing, &listed);
+        }
+        lane_error.or(pr_error).map_or(Ok(()), Err)
     }
 
     fn promote_due_reminders(&self, startup: bool) -> Result<bool, LaneError> {
@@ -523,10 +611,20 @@ impl AgentRuntime {
         thread: &str,
         target: &LaneDeliveryTarget,
     ) -> Result<(), LaneDeliveryNack> {
+        self.check_delivery_target_classified(thread, target)
+            .map_err(Refusal::nack)
+    }
+    /// [`Self::check_delivery_target`], keeping a descriptor decode failure apart from a
+    /// plain `UnknownThread` for the delivery attempt's own classification.
+    pub(crate) fn check_delivery_target_classified(
+        &self,
+        thread: &str,
+        target: &LaneDeliveryTarget,
+    ) -> Result<(), Refusal> {
         if let Some(current_thread) = self.thread_of_live_run(target.root_run_id)
             && current_thread != thread
         {
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
         let store = self
             .delivery_store()
@@ -536,8 +634,7 @@ impl AgentRuntime {
             .map_err(|_| LaneDeliveryNack::StorageFailed)?
             .ok_or(LaneDeliveryNack::UnknownThread)?;
         let descriptor: crate::restore::RunRestoreDescriptor =
-            serde_json::from_str(&record.config_json)
-                .map_err(|_| LaneDeliveryNack::UnknownThread)?;
+            serde_json::from_str(&record.config_json).map_err(|_| Refusal::DescriptorDecode)?;
         // Restore eligibility applies only when saved history will be reused. A
         // newly registered live incarnation legitimately has a consumed snapshot
         // until its first checkpoint, and remains fenced by root/epoch below.
@@ -548,10 +645,10 @@ impl AgentRuntime {
             && (descriptor.has_uncertain_effects()
                 || (!descriptor.restorable && !descriptor.renewable_root_context()))
         {
-            return Err(LaneDeliveryNack::RestoreFailed);
+            return Err(LaneDeliveryNack::RestoreFailed.into());
         }
         if record.parent_run_id.is_some() || descriptor.thread_id.as_deref() != Some(thread) {
-            return Err(LaneDeliveryNack::UnknownThread);
+            return Err(LaneDeliveryNack::UnknownThread.into());
         }
         // Every cold restore, including recovery of already-received input,
         // must start from a committed recovery boundary. Pending presentation
@@ -562,10 +659,10 @@ impl AgentRuntime {
                 "Done" | "Error" | "Checkpoint"
             )
         {
-            return Err(LaneDeliveryNack::Stopped);
+            return Err(LaneDeliveryNack::Stopped.into());
         }
         if self.operator_stopped(target.root_run_id) {
-            return Err(LaneDeliveryNack::Stopped);
+            return Err(LaneDeliveryNack::Stopped.into());
         }
         if let Some(lane) = store
             .handle
@@ -573,18 +670,18 @@ impl AgentRuntime {
             .map_err(|_| LaneDeliveryNack::StorageFailed)?
         {
             if lane.is_operator_stopped() {
-                return Err(LaneDeliveryNack::Stopped);
+                return Err(LaneDeliveryNack::Stopped.into());
             }
             if lane.root_run_id.as_deref() != Some(&target.root_run_id.to_string())
                 || lane.generation != target.generation
             {
-                return Err(LaneDeliveryNack::BindingConflict);
+                return Err(LaneDeliveryNack::BindingConflict.into());
             }
         } else if self
             .current_thread_root(thread)
             .is_some_and(|root| root != target.root_run_id)
         {
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
         Ok(())
     }
@@ -616,6 +713,20 @@ impl AgentRuntime {
             state: delivery,
             thread,
         };
+        let mut note = AttemptNote::default();
+        let result = self
+            .drive_destination_attempt(thread, host.as_ref(), &mut note)
+            .await;
+        self.record_delivery_attempt(thread, classify_attempt(&result, &note));
+        result
+    }
+    /// One attempt of a destination under its flight: its final result is classified once.
+    async fn drive_destination_attempt(
+        &self,
+        thread: &str,
+        host: &dyn LaneDeliveryHost,
+        note: &mut AttemptNote,
+    ) -> Result<LaneDeliveryOutcome, LaneError> {
         let mut total = 0;
         let mut unavailable = false;
         let store = self.delivery_store()?;
@@ -638,8 +749,9 @@ impl AgentRuntime {
             {
                 continue;
             }
+            *note = AttemptNote::default();
             let outcome = self
-                .drive_delivery_source(thread, host.as_ref(), source)
+                .drive_delivery_source(thread, host, source, note)
                 .await?;
             match outcome {
                 LaneDeliveryOutcome::Delivered { notifications } => total += notifications,
@@ -691,6 +803,7 @@ impl AgentRuntime {
         thread: &str,
         host: &dyn LaneDeliveryHost,
         source: DeliverySource,
+        note: &mut AttemptNote,
     ) -> Result<LaneDeliveryOutcome, LaneError> {
         let store = self.delivery_store()?;
         let delivery = &self.shared.lanes.delivery;
@@ -742,7 +855,9 @@ impl AgentRuntime {
             }
         }
         if source != DeliverySource::Reminder
-            && let Err(reason) = self.check_delivery_target(thread, &target)
+            && let Err(reason) = self
+                .check_delivery_target_classified(thread, &target)
+                .map_err(|refusal| note.refused(refusal))
         {
             return Ok(LaneDeliveryOutcome::Nacked(reason));
         }
@@ -792,7 +907,10 @@ impl AgentRuntime {
                     }
                     Err(reason) => return Ok(LaneDeliveryOutcome::Nacked(reason)),
                 };
-                if let Err(reason) = self.check_delivery_target(thread, &current) {
+                if let Err(reason) = self
+                    .check_delivery_target_classified(thread, &current)
+                    .map_err(|refusal| note.refused(refusal))
+                {
                     return Ok(LaneDeliveryOutcome::Nacked(reason));
                 }
                 let reminder = recovering_reminder
@@ -856,12 +974,16 @@ impl AgentRuntime {
                         return Ok(LaneDeliveryOutcome::Nacked(LaneDeliveryNack::RestoreFailed));
                     }
                 }
-                if let Err(reason) =
-                    self.resolve_restored_recovery(&current, host, prepared, reminder.is_some())
+                if let Err(reason) = self
+                    .resolve_restored_recovery(&current, host, prepared, reminder.is_some())
+                    .map_err(|refusal| note.refused(refusal))
                 {
                     return Ok(LaneDeliveryOutcome::Nacked(reason));
                 }
-                if let Err(reason) = self.check_delivery_target(thread, &target) {
+                if let Err(reason) = self
+                    .check_delivery_target_classified(thread, &target)
+                    .map_err(|refusal| note.refused(refusal))
+                {
                     return Ok(LaneDeliveryOutcome::Nacked(reason));
                 }
                 active = true;
@@ -940,7 +1062,7 @@ impl AgentRuntime {
         let mut recovery_failure = None;
         let execute = tokio::select! {
             biased;
-            result = self.deliver_lane_claim(thread, &target, host, &claim, active, &mut recovery_failure) => result,
+            result = self.deliver_lane_claim(thread, &target, host, &claim, active, &mut recovery_failure, &mut *note) => result,
             _ = tokio::time::sleep(Duration::from_nanos(remaining)) => {
                 self.lane_delivery_diagnostic(
                     Some(target.root_run_id),
@@ -991,7 +1113,7 @@ impl AgentRuntime {
                 // fence. Obsolete nudges must never overwrite that report.
                 match claim.check_nudge(self, &target, false) {
                     Ok(()) => Err(LaneDeliveryNack::RestoreFailed),
-                    Err(reason) => Err(reason),
+                    Err(refusal) => Err(note.refused(refusal)),
                 }
             }
             other => other,
@@ -1021,6 +1143,7 @@ impl AgentRuntime {
                             &nack.to_string(),
                         );
                     }
+                    note.ack_failed = true;
                     return Err(error.into());
                 }
                 Ok(LaneDeliveryOutcome::Delivered { notifications })
@@ -1111,7 +1234,7 @@ impl AgentRuntime {
         host: &dyn LaneDeliveryHost,
         attempt: storage::lane_delivery::LaneRecoveryAttempt,
         reminder: bool,
-    ) -> Result<(), LaneDeliveryNack> {
+    ) -> Result<(), Refusal> {
         let thread = &attempt.episode.destination_thread_id;
         let current = if reminder {
             host.resolve_reminder(thread)?
@@ -1119,14 +1242,15 @@ impl AgentRuntime {
             host.resolve(thread)?
         };
         if current.owner() != target.owner() {
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
-        self.check_delivery_target(thread, &current)?;
-        self.delivery_store()
+        self.check_delivery_target_classified(thread, &current)?;
+        Ok(self
+            .delivery_store()
             .map_err(|_| LaneDeliveryNack::StorageFailed)?
             .handle
             .resolve_lane_recovery(attempt)
-            .map_err(|_| LaneDeliveryNack::StorageFailed)
+            .map_err(|_| LaneDeliveryNack::StorageFailed)?)
     }
     /// Both fresh notification delivery and already-accepted receipt recovery use
     /// the same stable source episode; neither a claim nor a new owner resets it.
@@ -1211,6 +1335,7 @@ impl AgentRuntime {
             );
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_lane_claim(
         &self,
         thread: &str,
@@ -1219,6 +1344,7 @@ impl AgentRuntime {
         claim: &DeliveryClaim,
         active: bool,
         recovery_failure: &mut Option<storage::lane_delivery::LaneRecoveryAttempt>,
+        note: &mut AttemptNote,
     ) -> Result<usize, LaneDeliveryNack> {
         let delivery = &self.shared.lanes.delivery;
         let store = self
@@ -1239,7 +1365,8 @@ impl AgentRuntime {
             let _binding = binding
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.with_reminder_claim_authority(host, reminder, true)?;
+            self.with_reminder_claim_authority_classified(host, reminder, true)
+                .map_err(|refusal| note.refused(refusal))?;
             if active {
                 self.record_reminder_delay(thread, storage::reminders::ReminderDelay::TurnBoundary);
             }
@@ -1252,8 +1379,11 @@ impl AgentRuntime {
         if current.owner() != *claim.owner() {
             return Err(LaneDeliveryNack::BindingConflict);
         }
-        self.check_delivery_target(thread, &current)?;
-        claim.check_nudge(self, &current, false)?;
+        self.check_delivery_target_classified(thread, &current)
+            .map_err(|refusal| note.refused(refusal))?;
+        claim
+            .check_nudge(self, &current, false)
+            .map_err(|refusal| note.refused(refusal))?;
         #[cfg(test)]
         if let Ok(gate) = tests::BEFORE_QUEUE.try_with(Arc::clone) {
             gate.wait().await;
@@ -1284,7 +1414,9 @@ impl AgentRuntime {
                 if claim.reminder().is_none() {
                     self.validate_pending_lane_wake(target.root_run_id)?;
                 }
-                claim.check_nudge(self, &current, false)?;
+                claim
+                    .check_nudge(self, &current, false)
+                    .map_err(|refusal| note.refused(refusal))?;
                 let prepared = if let Some(batch) = claim.lane().filter(|batch| {
                     batch
                         .notifications
@@ -1399,7 +1531,8 @@ impl AgentRuntime {
             return Err(LaneDeliveryNack::RestoreFailed);
         }
         if let Some(attempt) = admission_recovery {
-            self.resolve_restored_recovery(&current, host, attempt, claim.reminder().is_some())?;
+            self.resolve_restored_recovery(&current, host, attempt, claim.reminder().is_some())
+                .map_err(|refusal| note.refused(refusal))?;
         }
         let phase = self.lane_delivery_phase(target.root_run_id);
         if let Some(mut phase) = phase {
@@ -1576,6 +1709,121 @@ impl AgentRuntime {
                 thread_id: None,
                 call_id: None,
             }));
+    }
+    /// Whether the delivery attempts of `thread` failed `STALL_THRESHOLD` times in a row and
+    /// none has recovered or been found not pending since. Process-local, read-only: the host
+    /// reads it whenever it rebuilds the thread's summary.
+    #[must_use]
+    pub fn lane_delivery_scan_stalled(&self, thread: &str) -> bool {
+        self.shared
+            .lanes
+            .delivery
+            .stalls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread)
+            .is_some_and(|failures| *failures >= STALL_THRESHOLD)
+    }
+    /// Apply one attempt's classification to its destination, then report. The counter lock
+    /// is released before anything is emitted.
+    fn record_delivery_attempt(&self, thread: &str, class: AttemptClass) {
+        let (reached, cleared) = {
+            let mut stalls = self
+                .shared
+                .lanes
+                .delivery
+                .stalls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match class {
+                AttemptClass::Failure(_) => {
+                    let failures = stalls.entry(thread.to_owned()).or_insert(0);
+                    let reached = *failures + 1 == STALL_THRESHOLD;
+                    *failures = (*failures + 1).min(STALL_THRESHOLD);
+                    (reached, false)
+                }
+                AttemptClass::Recovery => (
+                    false,
+                    stalls
+                        .remove(thread)
+                        .is_some_and(|failures| failures >= STALL_THRESHOLD),
+                ),
+                AttemptClass::Neutral => (false, false),
+            }
+        };
+        if let AttemptClass::Failure(Some(cause)) = class {
+            let cause = match cause {
+                StallCause::StorageFailed => "storage_failed",
+                StallCause::DescriptorDecode => "descriptor_decode",
+            };
+            self.emit_stall_diagnostic(
+                event_bus::event::diagnostic_codes::LANE_DELIVERY_ATTEMPT_FAILED,
+                thread,
+                format!("destination_thread_id={thread}\ncause={cause}"),
+            );
+        }
+        if reached {
+            self.emit_stall_diagnostic(
+                event_bus::event::diagnostic_codes::LANE_DELIVERY_STALLED,
+                thread,
+                format!("destination_thread_id={thread}\nconsecutive_failures={STALL_THRESHOLD}"),
+            );
+        }
+        if cleared {
+            self.emit_stall_cleared(thread, "recovered");
+        }
+    }
+    fn emit_stall_cleared(&self, thread: &str, reason: &str) {
+        self.emit_stall_diagnostic(
+            event_bus::event::diagnostic_codes::LANE_DELIVERY_STALL_CLEARED,
+            thread,
+            format!("destination_thread_id={thread}\nreason={reason}"),
+        );
+    }
+    /// A diagnostic that names its destination thread directly. It never goes through
+    /// `lane_state_changed`, so it needs no lane and no database read.
+    fn emit_stall_diagnostic(&self, code: &str, thread: &str, detail: String) {
+        self.shared
+            .bus
+            .emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                source: "lane_delivery".into(),
+                severity: event_bus::DiagnosticSeverity::Warning,
+                code: code.into(),
+                detail,
+                run_id: None,
+                thread_id: Some(thread.to_owned()),
+                call_id: None,
+            }));
+    }
+    /// The destinations with a recorded failure now.
+    fn failing_destinations(&self) -> Vec<String> {
+        self.shared
+            .lanes
+            .delivery
+            .stalls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+    /// After a pass whose Lane and PR enumerations both completed: a destination that was
+    /// failing when the pass began and was listed by neither has nothing left to deliver.
+    fn forget_unlisted_destinations(&self, failing: &[String], listed: &HashSet<String>) {
+        for thread in failing.iter().filter(|thread| !listed.contains(*thread)) {
+            let cleared = self
+                .shared
+                .lanes
+                .delivery
+                .stalls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(thread)
+                .is_some_and(|failures| failures >= STALL_THRESHOLD);
+            if cleared {
+                self.emit_stall_cleared(thread, "not_pending");
+            }
+        }
     }
 }
 

@@ -687,6 +687,32 @@ pub fn copy_role(dst: &mut Agents, src: &Agents, address: &str) {
     }
 }
 
+/// The first final-review route that is also in the Worker's effective model chain, for
+/// the draft in front of the user. `category` is the category's own binding when one is
+/// being looked at; every empty part falls back to `base` (and an empty Worker chain to the
+/// implicit route named `worker`), as the core resolves them. This is advice for the editor
+/// only: it never blocks a save.
+pub fn review_route_overlap(base: &Binding, category: Option<&Binding>) -> Option<String> {
+    let review = category
+        .map(|binding| binding.review_models.as_slice())
+        .filter(|models| !models.is_empty())
+        .unwrap_or(&base.review_models);
+    let worker = category
+        .map(|binding| binding.models.as_slice())
+        .filter(|models| !models.is_empty())
+        .unwrap_or(&base.models);
+    review
+        .iter()
+        .find(|entry| {
+            if worker.is_empty() {
+                entry.route == "worker"
+            } else {
+                worker.iter().any(|w| w.route == entry.route)
+            }
+        })
+        .map(|entry| entry.route.clone())
+}
+
 /// The routes one chain editor offers (ADR 0038).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChainRoutes {

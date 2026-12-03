@@ -21,12 +21,18 @@
 //!   update.
 //! * `save_document` replaces the whole file; `save_provider` and
 //!   `delete_provider` change one profile and leave the rest of the file as it
-//!   is. Both go through the same checks the core applies when it starts, and
-//!   **neither can change `core.restart.targets`** (the executables a planned
-//!   restart may start): a document that adds, removes, changes or omits a
-//!   target is refused whoever sent it. Only a local edit of the file changes
-//!   them. The check runs against the file as it is when the revision is
-//!   compared, inside the same critical section as the write.
+//!   is. Both go through the same checks the core applies when it starts.
+//!   **`core.restart.targets`** (the executables a planned restart may start)
+//!   is changed only by a `save_document` that the core received over a
+//!   verified local connection (the Unix socket peer is the core's own OS
+//!   user): the same save from the Web (loopback and Tailscale Serve
+//!   included) or from any unverified connection that adds, removes, changes
+//!   or omits a target is refused with `PermissionDenied` and writes nothing.
+//!   A save that keeps them as they are needs no proof, and the provider saves
+//!   never change them. The check runs against the file as it is when the
+//!   revision is compared, inside the same critical section as the write, and
+//!   the proof is checked again just before the file is replaced. A saved
+//!   change is not a restart, nor its approval.
 //! * No secret is part of this namespace. A credential is only a reference
 //!   (environment variable name, keychain service and account); the secret
 //!   itself belongs to the `auth` namespace.
@@ -382,8 +388,10 @@ pub struct RefreshSettings {
 }
 
 /// Replace the whole file with `text`. The text must load exactly as the core
-/// loads its configuration at start, and must keep `core.restart.targets` as it
-/// is in the file.
+/// loads its configuration at start. It may change `core.restart.targets` only
+/// when the core verified the connection as local (same OS user); otherwise it
+/// must keep them as they are in the file, or the save is refused with
+/// `PermissionDenied`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveDocument {

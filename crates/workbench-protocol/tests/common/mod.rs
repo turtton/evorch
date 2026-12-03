@@ -394,6 +394,7 @@ pub fn thread_summary() -> ThreadSummary {
         lead_thread: Some(ThreadId::new("thr-lead").unwrap()),
         branch_origin: None,
         lane: false,
+        lane_delivery_scan_stalled: false,
         plan_progress: None,
         reminders: None,
         revision: Revision(12),
@@ -426,6 +427,15 @@ pub fn lane_thread() -> ThreadSummary {
         id: ThreadId::new("thr-lane").unwrap(),
         lead_thread: None,
         lane: true,
+        ..thread_summary()
+    }
+}
+
+/// A thread whose lane delivery attempts have failed repeatedly.
+pub fn stalled_thread() -> ThreadSummary {
+    ThreadSummary {
+        id: ThreadId::new("thr-stalled").unwrap(),
+        lane_delivery_scan_stalled: true,
         ..thread_summary()
     }
 }

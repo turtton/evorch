@@ -98,6 +98,25 @@ pub struct AgentInvocationContext {
     pub cache_observation: Option<providers::cache_observation::AgentCacheObservation>,
 }
 
+/// Final-review candidates as configured, plus the same-route overlap with the Worker chain.
+///
+/// The overlap is observation only: `models` is never filtered or reordered because of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCandidates {
+    pub models: Vec<config::ChainEntryConfig>,
+    pub overlap: Option<config::ReviewRouteOverlap>,
+}
+
+impl ReviewCandidates {
+    /// Candidates with no Worker-chain overlap.
+    pub fn new(models: Vec<config::ChainEntryConfig>) -> Self {
+        Self {
+            models,
+            overlap: None,
+        }
+    }
+}
+
 /// One immutable recovery model plus the concrete identity it represents.
 /// Mutable wrappers retain their invocation semantics without hiding reloads.
 pub struct RecoveryModelSnapshot {
@@ -449,10 +468,10 @@ pub trait AgentModel: Send + Sync {
     }
 
     /// Resolve final-review candidates in this project's effective configuration.
-    fn review_models(
-        &self,
-        _category: Option<&str>,
-    ) -> Result<Vec<config::ChainEntryConfig>, RuntimeError> {
+    ///
+    /// The candidates are returned exactly as configured, in order, even when one of them
+    /// is also in the Worker chain; that overlap is reported alongside, never acted on.
+    fn review_models(&self, _category: Option<&str>) -> Result<ReviewCandidates, RuntimeError> {
         Err(RuntimeError::Model {
             reason: "review_models is not configured for this project".into(),
         })

@@ -58,6 +58,10 @@ struct Fixture {
     host: CommandHost,
     settings: SettingsArea,
     reload: Arc<Reload>,
+    /// Who the commands are made as: a human on the web unless a test says otherwise.
+    provenance: workbench_protocol::envelope::Provenance,
+    /// The message the last finished operation ended with.
+    message: Option<String>,
 }
 
 impl Fixture {
@@ -119,6 +123,8 @@ impl Fixture {
             host,
             settings,
             reload,
+            provenance: common::web(),
+            message: None,
         }
     }
 
@@ -144,18 +150,15 @@ impl Fixture {
     fn run(&mut self, command: SettingsCommand) -> Result<CommandDisposition, WorkbenchError> {
         let reply = self
             .host
-            .handle_command(Command::Settings(command), common::web())?;
+            .handle_command(Command::Settings(command), self.provenance.clone())?;
         Ok(reply.disposition)
     }
 
     async fn finish(&mut self, id: &str, command: SettingsCommand) -> OperationState {
         self.run(command).unwrap();
-        self.settings
-            .wait_operation(&op(id))
-            .await
-            .unwrap()
-            .operation
-            .state
+        let view = self.settings.wait_operation(&op(id)).await.unwrap();
+        self.message = view.message;
+        view.operation.state
     }
 
     async fn save_document(&mut self, id: &str, text: &str) -> OperationState {
@@ -307,7 +310,7 @@ async fn a_save_is_not_applied_until_the_models_are_reloaded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn restart_targets_cannot_be_changed_by_a_whole_document_save() {
+async fn restart_targets_cannot_be_changed_by_a_whole_document_save_without_a_local_proof() {
     let base = format!("version = 3\n{TARGET}{PROVIDER}");
     let mut f = Fixture::new(&base);
     let cases = [
@@ -334,9 +337,25 @@ async fn restart_targets_cannot_be_changed_by_a_whole_document_save() {
             ),
         ),
     ];
-    for (name, text) in cases {
-        assert_eq!(f.save_document(name, &text).await, denied(), "{name}");
-        assert_eq!(f.file(), base, "{name} reached the file");
+    // A client that only says it is the desktop has no proof either.
+    let claimed = workbench_protocol::envelope::Provenance::human(
+        workbench_protocol::envelope::Surface::Desktop,
+        workbench_protocol::ids::ClientId::new("claims-desktop").unwrap(),
+    );
+    for (who, provenance) in [("web", common::web()), ("desktop", claimed)] {
+        f.provenance = provenance;
+        for (name, text) in &cases {
+            let id = format!("{who}-{name}");
+            assert_eq!(f.save_document(&id, text).await, denied(), "{id}");
+            assert_eq!(f.file(), base, "{id} reached the file");
+            let message = f.message.take().unwrap_or_default();
+            assert!(
+                message.contains(
+                    "Remote or unverified connections cannot change core.restart.targets"
+                ),
+                "{id}: {message}"
+            );
+        }
     }
 
     // A save that leaves them alone goes through, and keeps them.

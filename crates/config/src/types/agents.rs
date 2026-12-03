@@ -430,25 +430,77 @@ pub struct WorkerBindingConfig {
     pub categories: BTreeMap<String, WorkerCategoryBindingConfig>,
 }
 
+/// A final-review route that is also in the same category's effective Worker chain.
+///
+/// This is only advisory: the configuration stays valid and the review chain is used as
+/// written. Only identical route names are compared; distinct aliases need not be distinct
+/// models and no model family is inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRouteOverlap {
+    /// Worker category the effective chains were resolved for (`None` for the base).
+    pub category: Option<String>,
+    /// Setting address of the review chain that supplied the route
+    /// (`worker.review_models` or `worker.categories.<c>.review_models`).
+    pub address: String,
+    /// The first review candidate whose route is also in the Worker chain.
+    pub route: String,
+}
+
+impl ReviewRouteOverlap {
+    /// Config path of the review chain, under `prefix` (`""` or `role_profiles.<name>.`).
+    pub fn path(&self, prefix: &str) -> String {
+        chain_path(prefix, &self.address)
+    }
+}
+
 impl AgentsConfig {
-    /// Validate only cross-chain route names. Distinct aliases need not be distinct models.
-    pub fn review_chain_overlap(&self, category: Option<&str>) -> Result<(), ConfigError> {
+    /// The first review route that is also in the effective Worker chain, if any.
+    ///
+    /// Distinct aliases need not be distinct models, so only identical route names count.
+    /// An overlap is not an error; callers decide how to surface it.
+    ///
+    /// # Errors
+    /// The Worker binding for `category` cannot be resolved.
+    pub fn review_route_overlap(
+        &self,
+        category: Option<&str>,
+    ) -> Result<Option<ReviewRouteOverlap>, ConfigError> {
         let (review, address) = self.worker.review_chain(category);
         let worker = self.binding_for("worker", category)?;
-        if let Some(entry) = review
+        Ok(review
             .iter()
             .find(|r| worker.models.iter().any(|w| w.route == r.route))
-        {
-            return Err(ConfigError::InvalidField {
-                path: chain_path("", &address),
-                message: format!(
-                    "route `{}` is also in the effective Worker chain ({})",
-                    entry.route,
-                    category.unwrap_or("base")
-                ),
-            });
-        }
-        Ok(())
+            .map(|entry| ReviewRouteOverlap {
+                category: category.map(str::to_owned),
+                address,
+                route: entry.route.clone(),
+            }))
+    }
+
+    /// Every review-route overlap in the base Worker and each public Worker category.
+    ///
+    /// A category that sets neither `models` nor `review_models` inherits both from the
+    /// base and is covered by the base's entry; one that overrides only one side is
+    /// reported with its own category.
+    pub fn review_route_overlaps(&self) -> Vec<ReviewRouteOverlap> {
+        std::iter::once(None)
+            .chain(
+                crate::agent_categories::public_worker_categories()
+                    .map(|category| Some(category.id.as_str().to_owned())),
+            )
+            .filter(|category| {
+                category.as_deref().is_none_or(|name| {
+                    self.worker.categories.get(name).is_some_and(|binding| {
+                        !binding.models.is_empty() || !binding.review_models.is_empty()
+                    })
+                })
+            })
+            .filter_map(|category| {
+                self.review_route_overlap(category.as_deref())
+                    .ok()
+                    .flatten()
+            })
+            .collect()
     }
 }
 
@@ -694,8 +746,11 @@ review_models = [{route = "other"}]
             &mut agents,
             &[("other".into(), "implementation".into())].into(),
         );
-        assert!(agents.review_chain_overlap(Some("wide")).is_err());
-        assert!(agents.review_chain_overlap(None).is_ok());
+        let overlap = agents.review_route_overlap(Some("wide")).unwrap().unwrap();
+        assert_eq!(overlap.route, "implementation");
+        assert_eq!(overlap.category.as_deref(), Some("wide"));
+        assert_eq!(overlap.address, "worker.categories.wide.review_models");
+        assert_eq!(agents.review_route_overlap(None).unwrap(), None);
         assert_eq!(
             agents
                 .binding_for("worker", Some("wide"))
@@ -706,7 +761,7 @@ review_models = [{route = "other"}]
         chain_at_mut(&mut agents, "worker.categories.wide.review_models")
             .unwrap()
             .clear();
-        assert!(agents.review_chain_overlap(Some("wide")).is_ok());
+        assert_eq!(agents.review_route_overlap(Some("wide")).unwrap(), None);
         assert_eq!(
             agents.worker.review_chain(Some("wide")).0,
             agents.worker.review_chain(None).0

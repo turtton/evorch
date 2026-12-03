@@ -107,7 +107,7 @@ R3 不合格後に lead が継続を決めた場合、例えば Worker に修正
 
 **対抗モデルは運用者が category ごとに設定する。** 最終レビュー開始時に、対象の実装を取りまとめた**主担当 Worker を一つ**明示し、その category の `review_models`、未指定なら Worker base の `review_models` を使う。例として横断枠の Claude 系実装には GPT 系、集中枠の GPT 系実装には Claude 系を割り当てる。複数 Worker が寄与しても全員のモデルの補集合は取らない。別 category の Worker が修正しても、R1 で選んだ基準は R3 まで変えない。
 
-候補列は ADR 0030 の route と effort を再利用する。Reviewer の role・権限・instructions は Reviewer のまま、**モデルチェーンの出どころだけ**を変える。初版は名称から「系統」を推定・強制しない。同一 route を両側に設定する明らかな誤りは検証するが、別名の先に同じモデルがある場合まで独立性を証明するものではない。候補未設定・枯渇時は停止し、親が設定変更か明示的な例外をユーザーに求める。通常 Reviewer に黙って落とさない。
+候補列は ADR 0030 の route と effort を再利用する。Reviewer の role・権限・instructions は Reviewer のまま、**モデルチェーンの出どころだけ**を変える。初版は名称から「系統」を推定・強制しない。同一 route 名が両側にある場合は警告し、設定順で続行する。重複によって設定の保存・読み込み・`review_of` を失敗させない（[issue #1367](https://github.com/turtton/evorch/issues/1367)、[PR #1370](https://github.com/turtton/evorch/pull/1370)）。別名の先に同じモデルがある場合まで独立性を証明するものではない。候補未設定・枯渇時は停止し、親が設定変更か明示的な例外をユーザーに求める。通常 Reviewer に黙って落とさない。
 
 ## Alternatives
 
@@ -155,8 +155,8 @@ PR2 は保留する（issue #1179）。現行コードには、提出型 Planner
 
 - **変更範囲：** Worker base/category に `review_models` を追加し、既存の route・effort の列を再利用する。`config/src/types/agents.rs`、profile・strict load/save・設定画面、`runtime/src/meta/{delegation,specs}.rs`、モデル解決・復元が対象。**PR3 の設定型変更に対応する生成 schema も PR3 に含める**。例：`worker:wide` の `models` は `claude-sonnet`、`review_models` は `gpt-sol`。
 - **インターフェース：** 最終審査の Reviewer 委譲には `review_of: <主担当Workerのrun_id>` を指定する。呼出元の直接子で、対象版の成果を返した Worker であることを確認し、その category から候補を引く。別親・別 role・`plan-review` との併用を拒否する。最初に選んだ主担当と候補列は Reviewer の run 記述に保持し、復元時や修正担当交代時に引き直さない。
-- **検証の境界：** profile 解決後に候補 route の存在と、主担当 Worker の有効チェーンとの同一 route 名の重複を検査する。候補内の fallback は ADR 0030 に従う。モデル名からの系統推定、全担当の系統突合、新しいモデル分類表は作らない。指定なしの通常 Reviewer は既存用途に必要であり、その判定を最終合格に流用しないのは親の規則とする。
-- **受入・cache：** base 継承、同一 route 拒否、未設定・枯渇、複数担当、R1 後に別 category が修正しても基準が変わらないこと、通常・内部 Reviewer が不変であることを試す。対抗 Reviewer の起動は親のモデル切替ではない。Reviewer 自身のチェーン切替時だけ既存の switch 境界を通し、次ターンで新 prefix を再利用する。
+- **検証の境界：** profile 解決後に候補 route の存在を検査する。主担当 Worker の有効チェーンと同一 route 名が重複する場合は警告し、設定順で続行する。重複しても設定の保存・読み込み・`review_of` は失敗させない（[issue #1367](https://github.com/turtton/evorch/issues/1367)、[PR #1370](https://github.com/turtton/evorch/pull/1370)）。候補内の fallback は ADR 0030 に従う。モデル名からの系統推定、全担当の系統突合、新しいモデル分類表は作らない。指定なしの通常 Reviewer は既存用途に必要であり、その判定を最終合格に流用しないのは親の規則とする。
+- **受入・cache：** base 継承、同一 route の重複警告と設定順での続行、未設定・枯渇、複数担当、R1 後に別 category が修正しても基準が変わらないこと、通常・内部 Reviewer が不変であることを試す。対抗 Reviewer の起動は親のモデル切替ではない。Reviewer 自身のチェーン切替時だけ既存の switch 境界を通し、次ターンで新 prefix を再利用する。
 
 PR2 と PR3 は PR1 の設定・category 確定後に並行できる。PR2 は Planner branch・提出・sandbox、PR3 は Reviewer branch・モデル解決を担当する。delegate schema、run 記述、復元 fixture は合流して確認する。
 

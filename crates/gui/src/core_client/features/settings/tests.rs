@@ -151,7 +151,7 @@ fn completed(view: SettingsOperationView) -> UiEvent {
 }
 
 /// A screen that has read the snapshot (saved `a`, applied `applied`).
-fn loaded(applied: char) -> Harness<'static, Screen> {
+pub(super) fn loaded(applied: char) -> Harness<'static, Screen> {
     let mut screen = screen(Box::<SettingsFeature>::default(), None);
     let first = asked(&mut screen);
     assert_eq!(first.len(), 1);
@@ -244,7 +244,7 @@ pub(super) fn edit_provider(screen: &mut Harness<'static, Screen>) {
     screen.run_steps(4);
 }
 
-fn type_into_document(screen: &mut Harness<'static, Screen>, text: &str) {
+pub(super) fn type_into_document(screen: &mut Harness<'static, Screen>, text: &str) {
     screen.get_by_role(Role::MultilineTextInput).focus();
     screen.run_steps(4);
     screen.get_by_role(Role::MultilineTextInput).type_text(text);
@@ -321,14 +321,19 @@ fn a_save_quotes_the_revision_of_its_draft_and_is_not_sent_twice() {
 
 #[test]
 fn a_refused_save_keeps_the_draft_and_says_why() {
+    let reason = "Remote or unverified connections cannot change core.restart.targets. Use a verified local connection on the machine running the core.";
+    let other = "issue submission settings require a verified local human";
     let cases = [
         (
             ErrorCode::StaleRevision,
+            None,
             "The settings were changed elsewhere. Re-read them before saving.",
         ),
-        (ErrorCode::PermissionDenied, "core.restart.targets"),
+        // The core's own reason is what the screen shows.
+        (ErrorCode::PermissionDenied, Some(reason), reason),
+        (ErrorCode::PermissionDenied, Some(other), other),
     ];
-    for (code, expected) in cases {
+    for (code, message, expected) in cases {
         let mut screen = loaded('a');
         type_into_document(&mut screen, "# edited\n");
         screen.get_by_label("Save file").click();
@@ -345,17 +350,28 @@ fn a_refused_save_keeps_the_draft_and_says_why() {
                 OperationState::Pending,
             )),
         );
-        screen.state_mut().feature.event(&completed(view(
+        let mut failed = view(
             &save.operation_id,
             SettingsOperationKind::SaveDocument,
             OperationState::Failed { code },
-        )));
+        );
+        failed.message = message.map(str::to_owned);
+        screen.state_mut().feature.event(&completed(failed));
         screen.run_steps(4);
         let shown = screen
             .query_all_by_label_contains(expected)
             .next()
             .is_some();
         assert!(shown, "{code:?} says why");
+        if message == Some(other) {
+            assert!(
+                screen
+                    .query_all_by_label_contains("core.restart.targets")
+                    .next()
+                    .is_none(),
+                "a refusal on other grounds is not blamed on the restart targets"
+            );
+        }
         // The edit is still there, and the snapshot is read again.
         let again = asked(&mut screen);
         assert!(again.iter().any(|a| matches!(

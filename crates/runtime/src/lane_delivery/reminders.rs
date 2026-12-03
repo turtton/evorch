@@ -42,16 +42,19 @@ impl AgentRuntime {
         &self,
         thread: &str,
         owner: &LaneDeliveryOwner,
-    ) -> Result<crate::Role, LaneDeliveryNack> {
+    ) -> Result<crate::Role, Refusal> {
         let descriptor = self.reminder_root_descriptor(thread, owner)?;
-        crate::Role::from_name(&descriptor.role).map_err(|_| LaneDeliveryNack::UnknownThread)
+        Ok(
+            crate::Role::from_name(&descriptor.role)
+                .map_err(|_| LaneDeliveryNack::UnknownThread)?,
+        )
     }
 
     fn reminder_root_descriptor(
         &self,
         thread: &str,
         owner: &LaneDeliveryOwner,
-    ) -> Result<crate::restore::RunRestoreDescriptor, LaneDeliveryNack> {
+    ) -> Result<crate::restore::RunRestoreDescriptor, Refusal> {
         let run = self.check_reminder_root_identity(thread, owner)?;
         let store = self
             .delivery_store()
@@ -60,14 +63,14 @@ impl AgentRuntime {
             .restore_record(run)
             .map_err(|_| LaneDeliveryNack::StorageFailed)?
             .ok_or(LaneDeliveryNack::UnknownThread)?;
-        let d: crate::restore::RunRestoreDescriptor = serde_json::from_str(&record.config_json)
-            .map_err(|_| LaneDeliveryNack::UnknownThread)?;
+        let d: crate::restore::RunRestoreDescriptor =
+            serde_json::from_str(&record.config_json).map_err(|_| Refusal::DescriptorDecode)?;
         if d.parent_run_id.is_some()
             || record.parent_run_id.is_some()
             || d.thread_id.as_deref() != Some(thread)
             || record.role != d.role
         {
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
         Ok(d)
     }
@@ -80,6 +83,14 @@ impl AgentRuntime {
         thread: &str,
         owner: &LaneDeliveryOwner,
     ) -> Result<bool, LaneDeliveryNack> {
+        self.reminder_general_root_classified(thread, owner)
+            .map_err(Refusal::nack)
+    }
+    pub(super) fn reminder_general_root_classified(
+        &self,
+        thread: &str,
+        owner: &LaneDeliveryOwner,
+    ) -> Result<bool, Refusal> {
         let descriptor = self.reminder_root_descriptor(thread, owner)?;
         if crate::Role::from_name(&descriptor.role).map_err(|_| LaneDeliveryNack::UnknownThread)?
             != crate::Role::Orchestrator
@@ -107,7 +118,7 @@ impl AgentRuntime {
                 .iter()
                 .any(|(root, bound)| bound == thread && *root != run)
         {
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
         Ok(run)
     }
@@ -121,7 +132,7 @@ impl AgentRuntime {
     ) -> Result<ReminderThread, LaneDeliveryNack> {
         let observed = host.reminder_thread(thread, lock)?;
         if observed.owner != *owner || !observed.fence.is_current() {
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
         let run = self.check_reminder_root_identity(thread, owner)?;
         if self.operator_stopped(run) {
@@ -174,6 +185,15 @@ impl AgentRuntime {
         claim: &ReminderClaim,
         lock: bool,
     ) -> Result<(ReminderThread, Reminder), LaneDeliveryNack> {
+        self.with_reminder_claim_authority_classified(host, claim, lock)
+            .map_err(Refusal::nack)
+    }
+    pub(super) fn with_reminder_claim_authority_classified(
+        &self,
+        host: &dyn LaneDeliveryHost,
+        claim: &ReminderClaim,
+        lock: bool,
+    ) -> Result<(ReminderThread, Reminder), Refusal> {
         let thread = &claim.destination_thread_id;
         let observed = self.check_reminder_thread(host, thread, &claim.owner, lock)?;
         let r = self.claimed_reminder(claim)?;
@@ -189,7 +209,7 @@ impl AgentRuntime {
         };
         if let Some(failure) = failure {
             if !lock {
-                return Err(LaneDeliveryNack::BindingConflict);
+                return Err(LaneDeliveryNack::BindingConflict.into());
             }
             // Only call under the run gates and the host's effective sidebar
             // lease. The writer revalidates revision, claim/owner and receipt.
@@ -212,10 +232,10 @@ impl AgentRuntime {
                 }
                 .event(),
             );
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
-        if !self.reminder_general_root(thread, &claim.owner)? {
-            return Err(LaneDeliveryNack::UnknownThread);
+        if !self.reminder_general_root_classified(thread, &claim.owner)? {
+            return Err(LaneDeliveryNack::UnknownThread.into());
         }
         store
             .handle
@@ -266,7 +286,7 @@ impl crate::agent_loop::LoopState {
         if thread != claim.destination_thread_id
             || self.task.run_id.to_string() != claim.owner.root_run_id
         {
-            return Err(LaneDeliveryNack::BindingConflict);
+            return Err(LaneDeliveryNack::BindingConflict.into());
         }
         let host = runtime
             .lane_monitor_host()

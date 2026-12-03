@@ -152,6 +152,9 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // restore: a legacy child Orchestrator was refused (ADR 0044); a one-time
         // migration notice, not a harness fault.
         NESTED_ORCHESTRATOR_REJECTED => Ignored,
+        // run output: the user accepted a review route shared with the Worker chain;
+        // a configuration choice, not a harness fault.
+        REVIEW_ROUTE_OVERLAP => Ignored,
         // A removed build-owned description target is expected catalog-change telemetry,
         // not evidence of a model or harness failure.
         SAVED_TOOL_DESCRIPTION_TARGET_REMOVED => Ignored,
@@ -205,6 +208,11 @@ fn known_class(code: &str) -> Option<CandidateClass> {
         // alone do not show a harness defect (snapshot, disk and provider causes
         // look the same), so it is evidence, not a candidate.
         LANE_RESTORE_RETRY_SUPPRESSED => TransientOrExternal,
+        // lane_delivery: storage or descriptor-decode failures of one destination's delivery
+        // attempts. Storage and snapshot causes look the same as external faults, so they are
+        // evidence only; the end of a stall report is routine.
+        LANE_DELIVERY_ATTEMPT_FAILED | LANE_DELIVERY_STALLED => TransientOrExternal,
+        LANE_DELIVERY_STALL_CLEARED => Ignored,
         // Includes tool-result codes (unknown_run/run_output_denied), not bus diagnostics.
         _ => return None,
     })

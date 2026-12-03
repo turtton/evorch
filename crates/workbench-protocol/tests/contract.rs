@@ -549,6 +549,29 @@ fn a_lane_thread_is_marked_without_a_lead_and_an_ordinary_one_carries_no_marker(
 }
 
 #[test]
+fn a_stalled_delivery_flag_is_omitted_when_false_and_denies_unknown_fields_otherwise() {
+    let ordinary = serde_json::to_value(thread_summary()).unwrap();
+    assert!(
+        ordinary.get("lane_delivery_scan_stalled").is_none(),
+        "{ordinary}"
+    );
+    let stalled = serde_json::to_value(stalled_thread()).unwrap();
+    assert_eq!(stalled["lane_delivery_scan_stalled"], json!(true));
+    assert_eq!(
+        serde_json::from_value::<ThreadSummary>(stalled.clone()).unwrap(),
+        stalled_thread()
+    );
+    assert!(
+        !serde_json::from_value::<ThreadSummary>(ordinary)
+            .unwrap()
+            .lane_delivery_scan_stalled
+    );
+    let mut extra = stalled;
+    extra["another_flag"] = json!(true);
+    assert!(serde_json::from_value::<ThreadSummary>(extra).is_err());
+}
+
+#[test]
 fn plan_progress_is_omitted_when_absent_and_carries_only_the_two_counts() {
     let ordinary = serde_json::to_value(thread_summary()).unwrap();
     assert!(ordinary.get("plan_progress").is_none(), "{ordinary}");

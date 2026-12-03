@@ -454,6 +454,9 @@ fn draw_tree(
                     plan_bar::paint(ui, progress);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if row.summary.lane_delivery_scan_stalled {
+                        crate::panes::lane_widgets::delivery_stalled_icon(ui);
+                    }
                     let note = if archived {
                         ui.spacing_mut().item_spacing.x = SP_1;
                         if row.display_root && restore_button(ui).clicked() {

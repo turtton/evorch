@@ -418,6 +418,7 @@ fn views_golden() {
                 }));
                 view
             }),
+            ("stalled_thread".into(), stalled_thread()),
         ],
     );
     check(

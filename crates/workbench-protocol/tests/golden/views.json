@@ -36,6 +36,16 @@
     "title": "Fix login",
     "updated_at": "1793799134000"
   },
+  "stalled_thread": {
+    "id": "thr-stalled",
+    "lane_delivery_scan_stalled": true,
+    "lead_thread": "thr-lead",
+    "project": "proj-1",
+    "revision": "12",
+    "state": "waiting_for_user",
+    "title": "Fix login",
+    "updated_at": "1793799134000"
+  },
   "thread_reminders": {
     "id": "thr-1",
     "lead_thread": "thr-lead",

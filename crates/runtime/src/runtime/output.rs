@@ -555,12 +555,35 @@ impl AgentRuntime {
                 Ok(category.clone())
             })?
         };
-        let models = self
+        let candidates = self
             .shared
             .model_for(caller_config)
             .review_models(category.as_deref())
             .map_err(|e| e.to_string())?;
-        Ok(crate::ReviewBasis { worker, models })
+        if let Some(overlap) = &candidates.overlap {
+            self.shared
+                .bus
+                .emit(event_bus::Event::new(event_bus::DiagnosticEvent {
+                    source: "agent_runtime".into(),
+                    severity: event_bus::DiagnosticSeverity::Warning,
+                    code: event_bus::event::diagnostic_codes::REVIEW_ROUTE_OVERLAP.into(),
+                    detail: format!(
+                        "Final-review route `{}` ({}, from agents.{}) is also in the effective \
+                     chain of Worker {worker}; the configured review candidates are used as \
+                     written, so the review may not be independent.",
+                        overlap.route,
+                        overlap.category.as_deref().unwrap_or("base"),
+                        overlap.address,
+                    ),
+                    run_id: Some(caller.to_string()),
+                    thread_id: None,
+                    call_id: None,
+                }));
+        }
+        Ok(crate::ReviewBasis {
+            worker,
+            models: candidates.models,
+        })
     }
 
     /// No storage/continuation enrichment, restoration, wake, ACK or progress.

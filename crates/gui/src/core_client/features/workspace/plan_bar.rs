@@ -179,6 +179,7 @@ mod row_tests {
             lead_thread: None,
             branch_origin: None,
             lane: false,
+            lane_delivery_scan_stalled: false,
             plan_progress: plan.map(|(completed, total)| ThreadPlanProgress { completed, total }),
             reminders: None,
             revision: Revision(1),
