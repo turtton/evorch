@@ -324,9 +324,10 @@ impl DiscordBinding {
         Ok(())
     }
 
-    /// Identity of the connection. A different value is a different connection: pending
-    /// notices, references and approvals are not carried across it (ADR 0047 §1).
-    pub fn generation(&self) -> ConnectionGeneration {
+    /// Content of what identifies the connection. It only detects a change: the value that
+    /// stands for a connection is the issued generation of [`crate::discord_epoch`], which
+    /// never comes back once the content has changed (ADR 0047 §1).
+    pub fn connection_fingerprint(&self) -> ConnectionFingerprint {
         let mut digest = Framed::new("evorch.discord.connection.v1");
         digest.text(&self.project_root.to_string_lossy());
         digest.text(self.guild_id.as_str());
@@ -335,12 +336,12 @@ impl DiscordBinding {
         digest.text(&self.intake_thread);
         digest.text(&self.credential.service);
         digest.text(&self.credential.account);
-        ConnectionGeneration(digest.finish())
+        ConnectionFingerprint(digest.finish())
     }
 
-    /// Version of what the owner allows on this connection. A change invalidates old
-    /// references and approvals but not the read position or the send budget.
-    pub fn policy_version(&self) -> PolicyVersion {
+    /// Content of what the owner allows on this connection. Like the connection
+    /// fingerprint it only detects a change; the issued policy version is the value in use.
+    pub fn policy_fingerprint(&self) -> PolicyFingerprint {
         let mut digest = Framed::new("evorch.discord.policy.v1");
         digest.flag(self.enabled);
         digest.flag(self.content_disclosure_confirmed);
@@ -363,7 +364,7 @@ impl DiscordBinding {
                 digest.text(rule.note.as_deref().unwrap_or(""));
             }
         }
-        PolicyVersion(digest.finish())
+        PolicyFingerprint(digest.finish())
     }
 }
 
@@ -462,12 +463,12 @@ macro_rules! digest_id {
 }
 
 digest_id!(
-    /// Identity of one connection: project, guild, channel, bot and intake thread.
-    ConnectionGeneration
+    /// Content digest of one connection: project, guild, channel, bot and intake thread.
+    ConnectionFingerprint
 );
 digest_id!(
-    /// Version of the owner's visibility and reply policy for one connection.
-    PolicyVersion
+    /// Content digest of the owner's visibility and reply policy for one connection.
+    PolicyFingerprint
 );
 
 #[cfg(test)]
@@ -630,17 +631,24 @@ mod tests {
     }
 
     #[test]
-    fn generation_follows_the_destination_and_policy_follows_the_owner_rules() {
+    fn the_connection_fingerprint_follows_the_destination_and_the_policy_fingerprint_the_owner_rules()
+     {
         let base = binding();
         let mut policy_edit = binding();
         policy_edit.auto_reply = true;
-        assert_eq!(base.generation(), policy_edit.generation());
-        assert_ne!(base.policy_version(), policy_edit.policy_version());
+        assert_eq!(
+            base.connection_fingerprint(),
+            policy_edit.connection_fingerprint()
+        );
+        assert_ne!(base.policy_fingerprint(), policy_edit.policy_fingerprint());
 
         let mut rule_edit = binding();
         rule_edit.users.insert(id("5"), DiscordRule::default());
-        assert_eq!(base.generation(), rule_edit.generation());
-        assert_ne!(base.policy_version(), rule_edit.policy_version());
+        assert_eq!(
+            base.connection_fingerprint(),
+            rule_edit.connection_fingerprint()
+        );
+        assert_ne!(base.policy_fingerprint(), rule_edit.policy_fingerprint());
 
         for edit in [
             (|b: &mut DiscordBinding| b.channel_id = id("201")) as fn(&mut DiscordBinding),
@@ -652,20 +660,23 @@ mod tests {
         ] {
             let mut moved = binding();
             edit(&mut moved);
-            assert_ne!(base.generation(), moved.generation());
-            assert_eq!(base.policy_version(), moved.policy_version());
+            assert_ne!(
+                base.connection_fingerprint(),
+                moved.connection_fingerprint()
+            );
+            assert_eq!(base.policy_fingerprint(), moved.policy_fingerprint());
         }
     }
 
     #[test]
     fn digests_round_trip_through_hex_and_reject_other_text() {
-        let generation = binding().generation();
+        let fingerprint = binding().connection_fingerprint();
         assert_eq!(
-            ConnectionGeneration::from_hex(&generation.to_hex()),
-            Some(generation)
+            ConnectionFingerprint::from_hex(&fingerprint.to_hex()),
+            Some(fingerprint)
         );
         for bad in ["", "zz", &"A".repeat(64), &"a".repeat(63)] {
-            assert_eq!(ConnectionGeneration::from_hex(bad), None);
+            assert_eq!(ConnectionFingerprint::from_hex(bad), None);
         }
     }
 }

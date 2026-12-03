@@ -8,6 +8,7 @@
 pub mod agent_categories;
 pub mod binding_change;
 pub mod discord_contract;
+pub mod discord_epoch;
 pub mod discord_trust;
 mod env;
 pub mod error;
@@ -37,6 +38,7 @@ pub use discord_contract::{
     AuthorKind, ConfirmedReply, DetectedMessage, NoticeCandidate, RefKind, RefUnavailable,
     ReplyRejected, ScopedRef, current_visibility,
 };
+pub use discord_epoch::{ConnectionGeneration, DiscordEpochLedger, DiscordEpochs, PolicyVersion};
 pub use discord_trust::{MessageMentions, RoleResolution, TrustDecision, Visibility};
 pub use error::ConfigError;
 pub use load::{
@@ -96,9 +98,9 @@ pub use types::{
     route_attribute_problems, route_mixing_problems, scope_kind_problems,
 };
 pub use types::{
-    ConnectionGeneration, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
+    ConnectionFingerprint, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
     DiscordCredentialKind, DiscordCredentialRef, DiscordId, DiscordRule, DiscordStanding,
-    DiscordVisibility, PolicyVersion,
+    DiscordVisibility, PolicyFingerprint,
 };
 pub use types::{
     CoreConfig, RestartConfig, RestartTargetConfig, reject_restart_target_changes,

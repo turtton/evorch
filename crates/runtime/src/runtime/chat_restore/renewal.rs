@@ -40,12 +40,21 @@ impl AgentRuntime {
             self.validate_stopped_history_tree(record, "setup root", retained_root)?;
             return Ok(());
         }
+        // The thread being restored into: the one this run is bound to now, else the saved
+        // one. The saved marker must name it, and the current binding must too.
+        let target_thread = record
+            .run_id
+            .parse::<crate::RunId>()
+            .ok()
+            .and_then(|run| self.goal_thread(run))
+            .or_else(|| descriptor.thread_id.clone());
         let intake = self
             .verify_discord_intake_restore(
                 Some(descriptor),
                 authority,
                 role,
                 descriptor.parent_run_id,
+                target_thread.as_deref(),
             )
             .map_err(|_| fail(crate::discord_intake::REFUSED.into()))?;
         if intake {

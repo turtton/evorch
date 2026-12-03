@@ -558,6 +558,7 @@ impl AgentRuntime {
                 config,
                 role,
                 record.parent,
+                record.thread.as_deref(),
             )
             .map_err(|_| error(crate::discord_intake::REFUSED))?
             && saved_thread != record.thread.as_ref()

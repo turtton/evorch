@@ -43,9 +43,9 @@ pub use core::{
     validate_restart_target_id,
 };
 pub use discord::{
-    ConnectionGeneration, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
+    ConnectionFingerprint, DISCORD_KEYRING_SERVICE, DiscordBinding, DiscordConfig,
     DiscordCredentialKind, DiscordCredentialRef, DiscordId, DiscordRule, DiscordStanding,
-    DiscordVisibility, PolicyVersion,
+    DiscordVisibility, PolicyFingerprint,
 };
 pub use edit_tool::{EditToolConfig, EditToolSelection, gpt_generation};
 pub use eval::{EvalBudgetConfig, EvalConfig};

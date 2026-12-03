@@ -225,3 +225,46 @@ credential = {{ type = \"keyring\", service = \"evorch\", account = \"discord-al
     let integer_id = user_dir(&BINDING.replace("channel_id = \"200\"", "channel_id = 200"));
     assert!(strict(&integer_id).is_err());
 }
+
+#[test]
+fn a_value_of_the_wrong_type_is_never_echoed_in_the_error() {
+    const SECRET: &str = "MTA0fictional.secret.value-do-not-leak";
+    let wrong_types = [
+        (
+            "credential given as text",
+            r#"credential = { type = "keyring", service = "evorch", account = "discord-main" }"#,
+            format!("credential = \"{SECRET}\""),
+        ),
+        (
+            "enabled given as text",
+            "enabled = true",
+            format!("enabled = \"{SECRET}\""),
+        ),
+        (
+            "guild given as a table",
+            "guild_id = \"100\"",
+            format!("guild_id = {{ x = \"{SECRET}\" }}"),
+        ),
+        (
+            "credential type unknown",
+            "type = \"keyring\"",
+            format!("type = \"{SECRET}\""),
+        ),
+    ];
+    for (case, from, to) in wrong_types {
+        let dir = user_dir(&BINDING.replace(from, &to));
+        let strict_error = strict(&dir).expect_err(case);
+        let discord_error = Config::load_discord_settings(dir.path()).expect_err(case);
+        let unresolved_error = Config::load_unresolved(&LoadOptions {
+            user_config_dir: Some(dir.path().into()),
+            read_env: false,
+            ..Default::default()
+        })
+        .expect_err(case);
+        for error in [strict_error, discord_error, unresolved_error] {
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains(SECRET), "{case}: {text}");
+            assert!(text.contains("discord"), "{case}: {text}");
+        }
+    }
+}

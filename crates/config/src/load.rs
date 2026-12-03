@@ -389,13 +389,15 @@ impl Config {
 /// Only the user layers reach here (`trusted` is taken before the project, environment and
 /// CLI layers merge), so a binding can be neither enabled nor changed from them.
 fn normalize_discord(section: &toml::Value) -> Result<toml::Value, ConfigError> {
+    // The parser echoes the offending value, which may be a pasted secret; say only that
+    // the shape is wrong.
     let settings: crate::DiscordConfig =
-        section
-            .clone()
-            .try_into()
-            .map_err(|error: toml::de::Error| {
-                crate::save::invalid_field("discord", &error.to_string())
-            })?;
+        section.clone().try_into().map_err(|_: toml::de::Error| {
+            crate::save::invalid_field(
+                "discord",
+                "settings have the wrong shape; check the types of the Discord keys",
+            )
+        })?;
     settings.validate()?;
     toml::Value::try_from(settings)
         .map_err(|_| crate::save::invalid_field("discord", "cannot normalize settings"))

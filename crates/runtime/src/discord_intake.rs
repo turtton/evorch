@@ -19,7 +19,7 @@ pub(crate) const REFUSED: &str =
 #[derive(Debug, Clone, Copy)]
 pub struct IntakeClaim<'a> {
     pub project_root: &'a Path,
-    pub thread: Option<&'a str>,
+    pub thread: &'a str,
     pub generation: ConnectionGeneration,
 }
 
@@ -27,7 +27,7 @@ pub struct IntakeClaim<'a> {
 /// never authority: it is compared with what this says now.
 pub trait DiscordIntakeAuthority: Send + Sync {
     /// Whether the user's current, enabled binding for this project root names this
-    /// connection and, when a thread is given, this thread as its intake.
+    /// connection and this thread as its intake, and the thread holds no work history.
     fn is_current(&self, claim: IntakeClaim<'_>) -> bool;
 }
 
@@ -76,20 +76,27 @@ impl AgentRuntime {
         parent: Option<RunId>,
         role: Role,
         config: &RunConfig,
+        thread: Option<&str>,
     ) -> Result<(), crate::RuntimeError> {
         let Some(generation) = config.purpose.discord_intake() else {
             return Ok(());
         };
+        // The destination thread is part of the claim: without one, or with another
+        // project's or a working thread, nothing is accepted.
         let current = valid_config(config, role, parent)
-            && config.project_root.as_deref().is_some_and(|root| {
-                self.shared.discord_intake.get().is_some_and(|authority| {
-                    authority.is_current(IntakeClaim {
-                        project_root: root,
-                        thread: None,
-                        generation,
+            && config
+                .project_root
+                .as_deref()
+                .zip(thread)
+                .is_some_and(|(root, thread)| {
+                    self.shared.discord_intake.get().is_some_and(|authority| {
+                        authority.is_current(IntakeClaim {
+                            project_root: root,
+                            thread,
+                            generation,
+                        })
                     })
-                })
-            });
+                });
         if current {
             Ok(())
         } else {
@@ -117,20 +124,22 @@ impl AgentRuntime {
         (self.goal_thread(run).as_deref() == Some(thread)
             && authority.is_current(IntakeClaim {
                 project_root: &root,
-                thread: Some(thread),
+                thread,
                 generation,
             }))
         .then_some(generation)
     }
 
     /// A saved intake marker identifies which authority must be renewed; it is not
-    /// authority. Err when it and the presented configuration disagree.
+    /// authority. Err when it and the presented configuration disagree, or when the thread
+    /// being restored into is not the saved one and the current binding's intake.
     pub(crate) fn verify_discord_intake_restore(
         &self,
         descriptor: Option<&crate::restore::RunRestoreDescriptor>,
         config: &RunConfig,
         role: Role,
         parent: Option<RunId>,
+        thread: Option<&str>,
     ) -> Result<bool, crate::RuntimeError> {
         let saved = descriptor.and_then(|d| d.discord_intake);
         if saved != config.purpose.discord_intake() {
@@ -138,7 +147,7 @@ impl AgentRuntime {
                 reason: REFUSED.into(),
             });
         }
-        self.validate_discord_intake(parent, role, config)?;
+        self.validate_discord_intake(parent, role, config, thread)?;
         let Some(descriptor) = descriptor.filter(|_| saved.is_some()) else {
             return Ok(false);
         };
@@ -146,7 +155,7 @@ impl AgentRuntime {
             || descriptor.restorable
             || descriptor.parent_run_id.is_some()
             || descriptor.role != Role::Orchestrator.name()
-            || descriptor.thread_id.is_none()
+            || descriptor.thread_id.as_deref() != thread
             || config.project_root != descriptor.project_root
             || descriptor
                 .mcp_snapshot
@@ -171,16 +180,19 @@ mod tests {
     use super::*;
     use crate::ExecutionPolicy;
 
+    const THREAD: &str = "thread-intake";
+
+    /// Current only while `0` is set and only for the one intake thread.
     struct Authority(AtomicBool);
 
     impl DiscordIntakeAuthority for Authority {
-        fn is_current(&self, _: IntakeClaim<'_>) -> bool {
-            self.0.load(Ordering::SeqCst)
+        fn is_current(&self, claim: IntakeClaim<'_>) -> bool {
+            self.0.load(Ordering::SeqCst) && claim.thread == THREAD
         }
     }
 
     fn generation(seed: u8) -> ConnectionGeneration {
-        ConnectionGeneration::from_hex(&format!("{seed:02x}").repeat(32)).unwrap()
+        ConnectionGeneration::from_u64(u64::from(seed))
     }
 
     fn intake_config() -> RunConfig {
@@ -305,7 +317,7 @@ mod tests {
         let config = intake_config();
         let refused = |runtime: &AgentRuntime, config: &RunConfig, role, parent| {
             runtime
-                .validate_discord_intake(parent, role, config)
+                .validate_discord_intake(parent, role, config, Some(THREAD))
                 .is_err()
         };
         assert!(refused(&runtime, &config, Role::Orchestrator, None));
@@ -321,6 +333,15 @@ mod tests {
             Role::Orchestrator,
             Some(RunId::new(1))
         ));
+        // The destination thread is part of the claim: unspecified or another thread fails.
+        for thread in [None, Some("thread-other"), Some("")] {
+            assert!(
+                runtime
+                    .validate_discord_intake(None, Role::Orchestrator, &config, thread)
+                    .is_err(),
+                "{thread:?}"
+            );
+        }
         // Ordinary purposes are untouched by the declaration.
         assert!(!refused(
             &runtime,
@@ -345,11 +366,21 @@ mod tests {
         assert!(runtime.list_agents().is_empty());
     }
 
+    #[tokio::test]
+    async fn an_authorised_intake_root_without_a_destination_thread_is_refused() {
+        let runtime = runtime();
+        runtime.declare_discord_intake(Arc::new(Authority(AtomicBool::new(true))));
+        let run = runtime.delegate_background(Role::Orchestrator, "intake".into(), intake_config());
+        let error = runtime.wait(run).await.unwrap_err();
+        assert!(error.to_string().contains(REFUSED), "{error}");
+        assert!(runtime.list_agents().is_empty());
+    }
+
     fn saved(config: &RunConfig) -> crate::restore::RunRestoreDescriptor {
         serde_json::from_value(json!({
             "role": "Orchestrator", "interactive": true, "keep_alive": true,
             "load_skills": [], "restorable": false, "non_restorable_reason": RENEWAL_REQUIRED,
-            "project_root": config.project_root, "thread_id": "thread-intake",
+            "project_root": config.project_root, "thread_id": THREAD,
             "discord_intake": config.purpose.discord_intake(),
             "tool_names": [DISCORD_READ, DISCORD_REPLY]
         }))
@@ -368,9 +399,25 @@ mod tests {
                 config,
                 Role::Orchestrator,
                 None,
+                Some(THREAD),
             )
         };
         assert!(matches!(verify(&descriptor, &config), Ok(true)));
+        // The thread restored into must be the saved one, and the binding must name it.
+        for thread in [None, Some("thread-other")] {
+            assert!(
+                runtime
+                    .verify_discord_intake_restore(
+                        Some(&descriptor),
+                        &config,
+                        Role::Orchestrator,
+                        None,
+                        thread,
+                    )
+                    .is_err(),
+                "{thread:?}"
+            );
+        }
         // The marker never turns into ordinary authority.
         assert!(verify(&descriptor, &RunConfig::default()).is_err());
         assert!(

@@ -4,10 +4,9 @@
 
 use serde_json::{Value, json};
 
+use crate::discord_epoch::{ConnectionGeneration, DiscordEpochs, PolicyVersion};
 use crate::discord_trust::{MessageMentions, RoleResolution, TrustDecision, Visibility};
-use crate::types::discord::{
-    ConnectionGeneration, DiscordBinding, DiscordId, DiscordStanding, Framed, PolicyVersion,
-};
+use crate::types::discord::{DiscordBinding, DiscordId, DiscordStanding, Framed};
 
 /// Who wrote a message, as far as detection may care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +43,7 @@ impl NoticeCandidate {
     /// so a suppressed message leaves no record and no count.
     pub fn from_detected(
         binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
         message: &DetectedMessage,
         roles: RoleResolution<'_>,
     ) -> Option<Self> {
@@ -56,8 +56,8 @@ impl NoticeCandidate {
         let decision = binding.judge_author(&message.author, roles);
         decision.visibility.can_notify().then(|| Self {
             message: message.id.clone(),
-            generation: binding.generation(),
-            policy: binding.policy_version(),
+            generation: epochs.generation,
+            policy: epochs.policy,
             standing: decision.standing,
             direct_mention: message.mentions.directly_mentions(&binding.bot_user_id),
         })
@@ -109,11 +109,16 @@ pub struct ScopedRef {
 const REF_PREFIX: &str = "dref1";
 
 impl ScopedRef {
-    pub fn issue(kind: RefKind, binding: &DiscordBinding, message: DiscordId) -> Self {
+    pub fn issue(
+        kind: RefKind,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        message: DiscordId,
+    ) -> Self {
         Self {
             kind,
-            generation: binding.generation(),
-            policy: binding.policy_version(),
+            generation: epochs.generation,
+            policy: epochs.policy,
             channel: binding.channel_id.clone(),
             message,
         }
@@ -141,10 +146,16 @@ impl ScopedRef {
             _ => return Err(RefUnavailable),
         };
         let id = |text: &str| DiscordId::try_from(text).map_err(|_| RefUnavailable);
+        let counter = |text: &str| {
+            (!text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| text.parse::<u64>().ok())
+                .flatten()
+                .ok_or(RefUnavailable)
+        };
         Ok(Self {
             kind,
-            generation: ConnectionGeneration::from_hex(generation).ok_or(RefUnavailable)?,
-            policy: PolicyVersion::from_hex(policy).ok_or(RefUnavailable)?,
+            generation: ConnectionGeneration::from_u64(counter(generation)?),
+            policy: PolicyVersion::from_u64(counter(policy)?),
             channel: id(channel)?,
             message: id(message)?,
         })
@@ -156,11 +167,12 @@ impl ScopedRef {
         &self,
         kind: RefKind,
         binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
     ) -> Result<&DiscordId, RefUnavailable> {
         if !binding.enabled
             || self.kind != kind
-            || self.generation != binding.generation()
-            || self.policy != binding.policy_version()
+            || self.generation != epochs.generation
+            || self.policy != epochs.policy
             || self.channel != binding.channel_id
         {
             return Err(RefUnavailable);
@@ -203,11 +215,12 @@ impl ConfirmedReply {
     /// reference that no longer opens for the binding.
     pub fn new(
         binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
         target: &ScopedRef,
         text: String,
     ) -> Result<Self, ReplyRejected> {
         let target = target
-            .open(RefKind::Message, binding)
+            .open(RefKind::Message, binding, epochs)
             .map_err(|_| ReplyRejected::Unsupported)?
             .clone();
         if text.trim().is_empty() {
@@ -223,8 +236,8 @@ impl ConfirmedReply {
             return Err(ReplyRejected::Unsupported);
         }
         Ok(Self {
-            generation: binding.generation(),
-            policy: binding.policy_version(),
+            generation: epochs.generation,
+            policy: epochs.policy,
             guild: binding.guild_id.clone(),
             channel: binding.channel_id.clone(),
             target,
@@ -241,10 +254,8 @@ impl ConfirmedReply {
     }
 
     /// Whether the binding still is the one this was decided under.
-    pub fn is_current(&self, binding: &DiscordBinding) -> bool {
-        binding.enabled
-            && self.generation == binding.generation()
-            && self.policy == binding.policy_version()
+    pub fn is_current(&self, binding: &DiscordBinding, epochs: &DiscordEpochs) -> bool {
+        binding.enabled && self.generation == epochs.generation && self.policy == epochs.policy
     }
 
     /// The only JSON body ever sent: a same-channel reply that fails if its target is
@@ -267,8 +278,8 @@ impl ConfirmedReply {
     /// mention policy.
     pub fn digest_hex(&self) -> String {
         let mut digest = Framed::new("evorch.discord.reply.v1");
-        digest.text(&self.generation.to_hex());
-        digest.text(&self.policy.to_hex());
+        digest.text(&self.generation.to_string());
+        digest.text(&self.policy.to_string());
         digest.text(self.guild.as_str());
         digest.text(self.channel.as_str());
         digest.text(self.target.as_str());
@@ -287,12 +298,24 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::discord_epoch::DiscordEpochLedger;
     use crate::types::discord::{
         DiscordCredentialKind, DiscordCredentialRef, DiscordRule, DiscordVisibility,
     };
 
     fn id(text: &str) -> DiscordId {
         DiscordId::try_from(text).expect("snowflake")
+    }
+
+    fn epochs_in(ledger: &mut DiscordEpochLedger, binding: &DiscordBinding) -> DiscordEpochs {
+        let mut config = crate::types::discord::DiscordConfig::default();
+        config.bindings.insert("main".into(), binding.clone());
+        ledger.observe(&config);
+        ledger.epochs(binding).expect("observed")
+    }
+
+    fn epochs(binding: &DiscordBinding) -> DiscordEpochs {
+        epochs_in(&mut DiscordEpochLedger::default(), binding)
     }
 
     fn binding() -> DiscordBinding {
@@ -331,23 +354,45 @@ mod tests {
     fn notices_exclude_non_humans_the_bot_itself_and_disabled_bindings() {
         let enabled = binding();
         let roles = RoleResolution::Resolved(&[]);
-        let notice =
-            NoticeCandidate::from_detected(&enabled, &message("5", AuthorKind::Human), roles)
-                .expect("human message");
+        let notice = NoticeCandidate::from_detected(
+            &enabled,
+            &epochs(&enabled),
+            &message("5", AuthorKind::Human),
+            roles,
+        )
+        .expect("human message");
         assert!(notice.direct_mention);
-        assert_eq!(notice.generation, enabled.generation());
+        assert_eq!(notice.generation, epochs(&enabled).generation);
         for kind in [AuthorKind::Bot, AuthorKind::Webhook, AuthorKind::System] {
-            assert!(NoticeCandidate::from_detected(&enabled, &message("5", kind), roles).is_none());
+            assert!(
+                NoticeCandidate::from_detected(
+                    &enabled,
+                    &epochs(&enabled),
+                    &message("5", kind),
+                    roles
+                )
+                .is_none()
+            );
         }
         assert!(
-            NoticeCandidate::from_detected(&enabled, &message("300", AuthorKind::Human), roles)
-                .is_none()
+            NoticeCandidate::from_detected(
+                &enabled,
+                &epochs(&enabled),
+                &message("300", AuthorKind::Human),
+                roles
+            )
+            .is_none()
         );
         let mut disabled = binding();
         disabled.enabled = false;
         assert!(
-            NoticeCandidate::from_detected(&disabled, &message("5", AuthorKind::Human), roles)
-                .is_none()
+            NoticeCandidate::from_detected(
+                &disabled,
+                &epochs(&disabled),
+                &message("5", AuthorKind::Human),
+                roles
+            )
+            .is_none()
         );
     }
 
@@ -371,8 +416,13 @@ mod tests {
         let roles = RoleResolution::Resolved(&[]);
         for author in ["6", "7"] {
             assert!(
-                NoticeCandidate::from_detected(&owner, &message(author, AuthorKind::Human), roles)
-                    .is_none()
+                NoticeCandidate::from_detected(
+                    &owner,
+                    &epochs(&owner),
+                    &message(author, AuthorKind::Human),
+                    roles
+                )
+                .is_none()
             );
         }
         assert_eq!(
@@ -394,30 +444,49 @@ mod tests {
     #[test]
     fn a_reference_opens_only_for_its_kind_connection_and_policy() {
         let base = binding();
-        let message_ref = ScopedRef::issue(RefKind::Message, &base, id("900"));
+        let issued = epochs(&base);
+        let message_ref = ScopedRef::issue(RefKind::Message, &base, &issued, id("900"));
         let decoded = ScopedRef::decode(&message_ref.encode()).unwrap();
         assert_eq!(decoded, message_ref);
-        assert_eq!(decoded.open(RefKind::Message, &base), Ok(&id("900")));
-        assert_eq!(decoded.open(RefKind::Cursor, &base), Err(RefUnavailable));
+        assert_eq!(
+            decoded.open(RefKind::Message, &base, &issued),
+            Ok(&id("900"))
+        );
+        assert_eq!(
+            decoded.open(RefKind::Cursor, &base, &issued),
+            Err(RefUnavailable)
+        );
 
         let mut policy = binding();
         policy.auto_reply = false;
-        assert_eq!(decoded.open(RefKind::Message, &policy), Err(RefUnavailable));
+        let mut ledger = DiscordEpochLedger::default();
+        epochs_in(&mut ledger, &base);
+        let after_policy = epochs_in(&mut ledger, &policy);
+        assert_eq!(
+            decoded.open(RefKind::Message, &policy, &after_policy),
+            Err(RefUnavailable)
+        );
         let mut moved = binding();
         moved.channel_id = id("201");
-        assert_eq!(decoded.open(RefKind::Message, &moved), Err(RefUnavailable));
+        assert_eq!(
+            decoded.open(RefKind::Message, &moved, &issued),
+            Err(RefUnavailable)
+        );
         let mut disabled = binding();
         disabled.enabled = false;
         assert_eq!(
-            decoded.open(RefKind::Message, &disabled),
+            decoded.open(RefKind::Message, &disabled, &issued),
             Err(RefUnavailable)
         );
 
         for bad in [
             "",
             "dref1",
-            "dref2.m.a.b.c.d",
-            "dref1.x.00.00.1.1",
+            "dref2.m.1.1.c.d",
+            "dref1.x.1.1.1.1",
+            "dref1.m.01.1.1.1",
+            "dref1.m.+1.1.1.1",
+            "dref1.m.18446744073709551616.1.1.1",
             &format!("{}.extra", message_ref.encode()),
         ] {
             assert_eq!(ScopedRef::decode(bad), Err(RefUnavailable), "{bad}");
@@ -425,10 +494,53 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_and_a_reply_stay_dead_after_the_settings_go_a_b_a() {
+        let a = binding();
+        let mut b = binding();
+        b.auto_reply = false;
+        let mut ledger = DiscordEpochLedger::default();
+        let first = epochs_in(&mut ledger, &a);
+        let message_ref = ScopedRef::issue(RefKind::Message, &a, &first, id("900"));
+        let cursor = ScopedRef::issue(RefKind::Cursor, &a, &first, id("900"));
+        let reply = ConfirmedReply::new(&a, &first, &message_ref, "Thanks.".into()).unwrap();
+
+        epochs_in(&mut ledger, &b);
+        let again = epochs_in(&mut ledger, &a);
+        assert_eq!(again.generation, first.generation);
+        assert_ne!(again.policy, first.policy);
+        assert_eq!(
+            message_ref.open(RefKind::Message, &a, &again),
+            Err(RefUnavailable)
+        );
+        assert_eq!(
+            cursor.open(RefKind::Cursor, &a, &again),
+            Err(RefUnavailable)
+        );
+        assert!(!reply.is_current(&a, &again));
+        assert_eq!(
+            ConfirmedReply::new(&a, &again, &message_ref, "Thanks.".into()).unwrap_err(),
+            ReplyRejected::Unsupported
+        );
+
+        let mut elsewhere = binding();
+        elsewhere.intake_thread = "thread-2".into();
+        epochs_in(&mut ledger, &elsewhere);
+        let back = epochs_in(&mut ledger, &a);
+        assert_ne!(back.generation, first.generation);
+        assert_eq!(
+            message_ref.open(RefKind::Message, &a, &back),
+            Err(RefUnavailable)
+        );
+        assert!(!reply.is_current(&a, &back));
+    }
+
+    #[test]
     fn a_confirmed_reply_has_one_fixed_payload_and_a_digest_bound_to_all_of_it() {
         let base = binding();
-        let target = ScopedRef::issue(RefKind::Message, &base, id("900"));
-        let reply = ConfirmedReply::new(&base, &target, "Thanks, looking.".into()).unwrap();
+        let issued = epochs(&base);
+        let target = ScopedRef::issue(RefKind::Message, &base, &issued, id("900"));
+        let reply =
+            ConfirmedReply::new(&base, &issued, &target, "Thanks, looking.".into()).unwrap();
         let payload = reply.payload();
         assert_eq!(payload["content"], "Thanks, looking.");
         assert_eq!(
@@ -441,25 +553,30 @@ mod tests {
         assert_eq!(payload["flags"], 4);
         assert_eq!(payload.as_object().unwrap().len(), 4);
 
-        let same = ConfirmedReply::new(&base, &target, "Thanks, looking.".into()).unwrap();
+        let same = ConfirmedReply::new(&base, &issued, &target, "Thanks, looking.".into()).unwrap();
         assert_eq!(same.digest_hex(), reply.digest_hex());
-        let other_text = ConfirmedReply::new(&base, &target, "Thanks.".into()).unwrap();
+        let other_text = ConfirmedReply::new(&base, &issued, &target, "Thanks.".into()).unwrap();
         assert_ne!(other_text.digest_hex(), reply.digest_hex());
-        let other_target = ScopedRef::issue(RefKind::Message, &base, id("901"));
-        let moved = ConfirmedReply::new(&base, &other_target, "Thanks, looking.".into()).unwrap();
+        let other_target = ScopedRef::issue(RefKind::Message, &base, &issued, id("901"));
+        let moved =
+            ConfirmedReply::new(&base, &issued, &other_target, "Thanks, looking.".into()).unwrap();
         assert_ne!(moved.digest_hex(), reply.digest_hex());
 
         let mut changed = binding();
         changed.users.insert(id("5"), DiscordRule::default());
-        assert!(!reply.is_current(&changed));
-        assert!(reply.is_current(&base));
+        let mut ledger = DiscordEpochLedger::default();
+        epochs_in(&mut ledger, &base);
+        let after = epochs_in(&mut ledger, &changed);
+        assert!(!reply.is_current(&changed, &after));
+        assert!(reply.is_current(&base, &issued));
     }
 
     #[test]
     fn reply_text_is_never_cut_and_unsendable_text_is_refused() {
         let base = binding();
-        let target = ScopedRef::issue(RefKind::Message, &base, id("900"));
-        let make = |text: String| ConfirmedReply::new(&base, &target, text);
+        let issued = epochs(&base);
+        let target = ScopedRef::issue(RefKind::Message, &base, &issued, id("900"));
+        let make = |text: String| ConfirmedReply::new(&base, &issued, &target, text);
         assert!(make("あ".repeat(1_000)).is_ok());
         assert_eq!(
             make("あ".repeat(1_001)).unwrap_err(),
@@ -470,9 +587,9 @@ mod tests {
             make("a\u{0}b".into()).unwrap_err(),
             ReplyRejected::Unsupported
         );
-        let cursor = ScopedRef::issue(RefKind::Cursor, &base, id("900"));
+        let cursor = ScopedRef::issue(RefKind::Cursor, &base, &issued, id("900"));
         assert_eq!(
-            ConfirmedReply::new(&base, &cursor, "x".into()).unwrap_err(),
+            ConfirmedReply::new(&base, &issued, &cursor, "x".into()).unwrap_err(),
             ReplyRejected::Unsupported
         );
     }

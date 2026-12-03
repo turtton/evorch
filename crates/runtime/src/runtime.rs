@@ -1787,7 +1787,16 @@ impl AgentRuntime {
             self.fail_admission(run_id, parent, &config, error.clone());
             return Err(error);
         }
-        if let Err(error) = self.validate_discord_intake(parent, role, &config) {
+        let intake_thread = config
+            .purpose
+            .discord_intake()
+            .and_then(|_| match &continuation {
+                RunContinuation::FreshThread(thread) => Some(thread.clone()),
+                _ => self.goal_thread(run_id),
+            });
+        if let Err(error) =
+            self.validate_discord_intake(parent, role, &config, intake_thread.as_deref())
+        {
             self.fail_admission(run_id, parent, &config, error.clone());
             return Err(error);
         }
@@ -2106,7 +2115,14 @@ impl AgentRuntime {
         {
             return None;
         }
-        if self.validate_discord_intake(parent, role, &config).is_err() {
+        let intake_thread = config
+            .purpose
+            .discord_intake()
+            .and_then(|_| start_thread.clone().or_else(|| self.goal_thread(run_id)));
+        if self
+            .validate_discord_intake(parent, role, &config, intake_thread.as_deref())
+            .is_err()
+        {
             return None;
         }
         let start_capture = start_thread.zip(

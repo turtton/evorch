@@ -375,7 +375,7 @@ async fn fork_seed_refuses_a_discord_intake_source() {
         )
         .unwrap();
     let mut descriptor: serde_json::Value = serde_json::from_str(&json).unwrap();
-    descriptor["discord_intake"] = serde_json::json!("ab".repeat(32));
+    descriptor["discord_intake"] = serde_json::json!(1);
     let marked = descriptor.to_string();
     connection
         .execute(
