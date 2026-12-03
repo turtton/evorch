@@ -649,6 +649,125 @@ async fn a_goal_that_took_the_roots_leaves_a_close_or_idle_nothing_new_with_or_w
     runtime.wait(target).await.unwrap();
 }
 
+fn table_count(model: &Model, table: &str) -> i64 {
+    rusqlite::Connection::open(model._dir.path().join("review.db"))
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+/// A goal completes on its root (with a related root when `related`); then an idle period
+/// or a close of that root comes. Nothing is new to either, so each is skipped after its
+/// plan and no job, claim or extraction is added.
+async fn goal_then_boundary_finds_nothing(related: bool, idle: bool) {
+    let script = if related {
+        vec![
+            Step::Create,
+            Step::Escalate,
+            Step::Stop,
+            Step::Check(true),
+            Step::Stop,
+        ]
+    } else {
+        vec![
+            Step::Create,
+            Step::Stop,
+            Step::Check(true),
+            Step::Stop,
+            Step::Stop,
+        ]
+    };
+    let (runtime, model, mut events) = harness(script, vec![]);
+    let (runtime, clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let (root, related_root) = if related {
+        let source = start(&runtime, Role::Worker, true);
+        let target = loop {
+            if let event_bus::EventKind::Lifecycle(
+                event_bus::LifecycleEvent::EscalationRequested { new_run_id, .. },
+            ) = events.recv().await.unwrap().kind
+            {
+                break crate::meta::parse_run_id(&new_run_id).unwrap();
+            }
+        };
+        phase(&mut events, target, AgentRunPhase::Waiting).await;
+        assert_eq!(
+            runtime.goal_for_root(target).unwrap().related_root_run_ids,
+            vec![source.to_string()]
+        );
+        (target, Some(source))
+    } else {
+        let root = start(&runtime, Role::Worker, true);
+        phase(&mut events, root, AgentRunPhase::Waiting).await;
+        (root, None)
+    };
+    runtime.wait_learning(root).await.unwrap().unwrap();
+    let label = format!("related={related} idle={idle}");
+    let before = (
+        windows_listed(&runtime, &model).len(),
+        table_count(&model, "learning_jobs"),
+        table_count(&model, "learning_claims"),
+    );
+
+    let outcome = if idle {
+        clock.wait_for_sleepers(1).await;
+        clock.advance(IDLE_DEBOUNCE);
+        loop {
+            let result = results.recv().await.unwrap();
+            if result.root == root {
+                assert_eq!(result.trigger, BoundaryTrigger::Idle, "{label}");
+                break result.outcome;
+            }
+        }
+    } else {
+        let handle = runtime
+            .request_boundary_learning(close_request(root, "close-after-goal"))
+            .unwrap();
+        settled(handle).await
+    };
+    assert_eq!(
+        outcome,
+        BoundaryOutcome::Skipped(BoundarySkip::NoChange),
+        "{label}"
+    );
+    if let (false, Some(source)) = (idle, related_root) {
+        let handle = runtime
+            .request_boundary_learning(close_request(source, "close-related"))
+            .unwrap();
+        assert_eq!(
+            settled(handle).await,
+            BoundaryOutcome::Skipped(BoundarySkip::NoChange),
+            "{label}: the related root"
+        );
+    }
+    assert!(
+        runtime.boundary_plans_for_test() >= 1,
+        "{label}: it planned"
+    );
+    assert_eq!(
+        (
+            windows_listed(&runtime, &model).len(),
+            table_count(&model, "learning_jobs"),
+            table_count(&model, "learning_claims"),
+        ),
+        before,
+        "{label}: no extraction, job or claim is added"
+    );
+    runtime.stop(root, StopScope::SelfOnly).unwrap();
+    runtime.wait(root).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_goal_leaves_idle_and_close_nothing_new_in_each_related_root_case() {
+    for related in [false, true] {
+        for idle in [false, true] {
+            goal_then_boundary_finds_nothing(related, idle).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_idle_pass_does_not_block_a_goal_that_completes_later() {
     let (runtime, model, mut events) = harness(
@@ -724,4 +843,51 @@ async fn a_done_pass_ends_the_conversation_for_boundaries_and_a_boundary_leaves_
     let ordinals = first_ordinals(&runtime, &model);
     assert_eq!(ordinals.len(), 2, "the boundary pass and the Done pass");
     assert!(ordinals[1] > 0, "Done started after what the boundary took");
+}
+
+#[tokio::test]
+async fn a_done_that_finds_nothing_unseen_after_a_boundary_is_skipped_without_a_job() {
+    let (runtime, model, _events) = harness(vec![Step::Stop], vec![]);
+    let (runtime, _clock) = boundary_runtime(runtime, &model, true, 20);
+    let mut results = runtime.subscribe_boundary_results();
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *runtime.shared.boundary.done_hold.lock().unwrap() = Some((arrived.clone(), release.clone()));
+    let root = start(&runtime, Role::Worker, false);
+
+    // The run is Done and its last message is saved; its Done pass has not frozen anything.
+    arrived.notified().await;
+    assert_eq!(
+        runtime.inspect_agent(root).unwrap().phase,
+        AgentRunPhase::Done
+    );
+    assert_eq!(table_count(&model, "learning_jobs"), 0);
+
+    // A close takes all of it, and that job ends.
+    let handle = runtime
+        .request_boundary_learning(close_request(root, "close-before-done-pass"))
+        .unwrap();
+    let task = admitted(&mut results).await;
+    assert!(matches!(
+        settled(handle).await,
+        BoundaryOutcome::Admitted { .. }
+    ));
+    job_ended(&runtime, &task).await;
+    let taken = (
+        windows_listed(&runtime, &model).len(),
+        table_count(&model, "learning_jobs"),
+        table_count(&model, "learning_claims"),
+    );
+    assert_eq!(taken, (1, 1, 1));
+
+    // The Done pass resumes: nothing is unseen, so it ends without a job, claim or extraction.
+    release.notify_one();
+    runtime.wait_learning(root).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            windows_listed(&runtime, &model).len(),
+            table_count(&model, "learning_jobs"),
+            table_count(&model, "learning_claims"),
+        ),
+        taken
+    );
 }

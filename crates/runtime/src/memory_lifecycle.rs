@@ -508,6 +508,14 @@ impl PendingLearning {
             }
             // The evidence is frozen with the admission, so a job that runs later
             // (or after a restart) reads exactly what was admitted.
+            #[cfg(test)]
+            {
+                let hold = runtime.shared.boundary.done_hold.lock().unwrap().take();
+                if let Some((arrived, release)) = hold {
+                    arrived.notify_one();
+                    release.notified().await;
+                }
+            }
             let (writer, runner, entry) = (queue.clone(), runtime.clone(), entry.clone());
             let (task_id, project, prompt, daily_limit) = (
                 self.task_id.clone(),

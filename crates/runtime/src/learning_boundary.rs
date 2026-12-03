@@ -146,6 +146,9 @@ pub(crate) struct BoundaryState {
     /// Told each time a request finds a job of its source still open and waits for it.
     #[cfg(test)]
     pub(crate) busy: Notify,
+    /// Holds the next Done pass just before it freezes its evidence: (arrived, release).
+    #[cfg(test)]
+    pub(crate) done_hold: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl Default for BoundaryState {
@@ -158,6 +161,8 @@ impl Default for BoundaryState {
             hold: Mutex::default(),
             #[cfg(test)]
             busy: Notify::new(),
+            #[cfg(test)]
+            done_hold: Mutex::default(),
         }
     }
 }
