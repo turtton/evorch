@@ -31,11 +31,6 @@ fn conversation_has_one_capability_and_rejects_client_authority_and_paths() {
             .validate()
             .is_err()
     );
-    let team = Delegation::Team {
-        value: "review this change".into(),
-    };
-    assert_eq!(
-        serde_json::from_value::<Delegation>(serde_json::to_value(&team).unwrap()).unwrap(),
-        team
-    );
+    let retired = serde_json::json!({"type":"team", "payload":{"value":"review"}});
+    assert!(serde_json::from_value::<Delegation>(retired).is_err());
 }

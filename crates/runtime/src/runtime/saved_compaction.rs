@@ -110,7 +110,7 @@ impl AgentRuntime {
         let mut record = bundle.record.clone();
         let mut descriptor: RunRestoreDescriptor =
             serde_json::from_str(&record.config_json).map_err(|error| fail(error.to_string()))?;
-        self.validate_history_restore(&record, &descriptor, &authority)?;
+        self.validate_history_restore(&record, &descriptor)?;
         let role = Role::from_name(&descriptor.role).map_err(|error| fail(error.to_string()))?;
         if descriptor.parent_run_id.is_some()
             || record.parent_run_id.is_some()

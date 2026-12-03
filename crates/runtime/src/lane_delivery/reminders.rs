@@ -73,7 +73,7 @@ impl AgentRuntime {
     }
 
     /// Writer stores an explicit non-restorability reason for every non-General
-    /// purpose: `learning_purpose` is not renewable context or team authority.
+    /// purpose: `learning_purpose` is not renewable context.
     /// Accept only the existing positive restore/renewal classifications.
     pub fn reminder_general_root(
         &self,
@@ -88,7 +88,6 @@ impl AgentRuntime {
         }
         Ok(descriptor.restorable
             || descriptor.renewable_root_context()
-            || descriptor.renewable_team_root()
             || descriptor.renewable_ownership_only())
     }
 

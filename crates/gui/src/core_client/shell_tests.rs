@@ -1116,16 +1116,13 @@ mod progress_band {
         }
     }
 
-    fn teams_in_front() -> Screen {
-        teams_in_front_at(egui::vec2(1440.0, 900.0))
+    fn shell_jobs_in_front() -> Screen {
+        shell_jobs_in_front_at(egui::vec2(1440.0, 900.0))
     }
 
-    fn teams_in_front_at(size: egui::Vec2) -> Screen {
+    fn shell_jobs_in_front_at(size: egui::Vec2) -> Screen {
         let mut screen = screen(size);
-        shell::focus(
-            &mut screen.harness.state_mut().dock,
-            CoreTab::Feature(FeatureId::Teams),
-        );
+        shell::focus(&mut screen.harness.state_mut().dock, CoreTab::ShellJobs);
         screen.settle_band();
         screen
     }
@@ -1134,12 +1131,12 @@ mod progress_band {
         matches!(request, FeatureRequest::Query(Query::Execution(query)) if wanted(query))
     }
 
-    // Given: thr-1 has a goal and a plan half done, and Teams is in front of Execution
+    // Given: thr-1 has a goal and a plan half done, and Shell jobs is in front of Execution
     // When: the window is drawn
     // Then: the conversation's band above the composer shows the goal and the plan
     #[test]
-    fn the_conversation_shows_the_goal_and_plan_band_while_teams_is_in_front() {
-        let mut screen = teams_in_front();
+    fn the_conversation_shows_the_goal_and_plan_band_while_shell_jobs_is_in_front() {
+        let mut screen = shell_jobs_in_front();
         // A newer plan is read again though the Execution tab is not drawn.
         screen.shared.lock().unwrap().features.event(
             &workbench_protocol::events::UiEvent::Execution(
@@ -1182,7 +1179,7 @@ mod progress_band {
             (1440.0, 900.0, "plan-band-details"),
             (1024.0, 768.0, "plan-band-details-narrow"),
         ] {
-            let mut screen = teams_in_front_at(egui::vec2(width, height));
+            let mut screen = shell_jobs_in_front_at(egui::vec2(width, height));
             screen.harness.get_by_label("Show goal details").click();
             screen.harness.run_steps(4);
             screen.capture(suffix);
@@ -1228,7 +1225,7 @@ mod progress_band {
         // The window's tab bar and header take about 120 px, so this leaves a pane of about
         // 400 px, the height the embedded composer's equivalent test used.
         let size = egui::vec2(800.0, 520.0);
-        let mut screen = teams_in_front_at(size);
+        let mut screen = shell_jobs_in_front_at(size);
         let draft = |screen: &Screen, text: &str| {
             screen.shared.lock().unwrap().drafts.insert(
                 "thr-1".into(),
@@ -1295,7 +1292,7 @@ mod progress_band {
     // Then: the details are open again once the goal is back
     #[test]
     fn goal_details_stay_open_across_a_reconnect() {
-        let mut screen = teams_in_front();
+        let mut screen = shell_jobs_in_front();
         screen.harness.get_by_label("Show goal details").click();
         screen.harness.run_steps(2);
         screen.harness.get_by_label("Hide goal details");
@@ -1322,7 +1319,7 @@ mod progress_band {
     //       plan's tree and history are read
     #[test]
     fn open_plan_opens_the_plan_tab_beside_execution_and_reads_the_tree() {
-        let mut screen = teams_in_front();
+        let mut screen = shell_jobs_in_front();
         screen.harness.get_by_label("Open plan").click();
         let asked = screen.settle_band();
         assert!(asked.iter().any(|r| is_query(r, |q| matches!(
@@ -1354,7 +1351,7 @@ mod progress_band {
     // Then: exactly one SetGoalChecksPaused for that goal is sent, nothing else
     #[test]
     fn pause_goal_checks_in_the_band_sends_set_goal_checks_paused() {
-        let mut screen = teams_in_front();
+        let mut screen = shell_jobs_in_front();
         screen.harness.get_by_label("Pause goal checks").click();
         let asked = screen.settle_band();
         let commands: Vec<_> = asked
@@ -1379,7 +1376,7 @@ mod progress_band {
     // Then: it returns beside Execution
     #[test]
     fn plan_tab_closes_and_reopens_from_panels() {
-        let mut screen = teams_in_front();
+        let mut screen = shell_jobs_in_front();
         screen.harness.get_by_label("Open plan").click();
         screen.settle_band();
         let dock = &mut screen.harness.state_mut().dock;
@@ -2844,10 +2841,7 @@ mod run_tabs {
     fn a_stopped_root_with_running_subagents_offers_stop_subagents() {
         let mut screen = with_subagent();
         // Execution's per-run Stop is not the conversation's: keep its cards out of sight.
-        shell::focus(
-            &mut screen.harness.state_mut().dock,
-            CoreTab::Feature(FeatureId::Teams),
-        );
+        shell::focus(&mut screen.harness.state_mut().dock, CoreTab::ShellJobs);
         screen.settle_runs();
         let set_root = |screen: &mut Screen, phase| {
             let mut shared = screen.shared.lock().unwrap();

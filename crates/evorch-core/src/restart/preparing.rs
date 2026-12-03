@@ -381,7 +381,7 @@ impl RestartCoordinator {
     }
 }
 
-/// Same runs with the same policy, goal, team and lane; descriptors may differ.
+/// Same runs with the same policy, goal and lane; descriptors may differ.
 #[cfg(target_os = "linux")]
 pub(super) fn same_members(left: &public::Recipes, right: &public::Recipes) -> bool {
     let stripped = |recipes: &public::Recipes| {

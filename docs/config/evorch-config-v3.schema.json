@@ -273,13 +273,6 @@
         }
       }
     },
-    "team": {
-      "$ref": "#/$defs/TeamConfig",
-      "default": {
-        "enabled": false,
-        "max_workers": 3
-      }
-    },
     "tools": {
       "$ref": "#/$defs/ToolsConfig",
       "default": {
@@ -2371,23 +2364,6 @@
           "const": "structural"
         }
       ]
-    },
-    "TeamConfig": {
-      "type": "object",
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": false
-        },
-        "max_workers": {
-          "type": "integer",
-          "format": "uint8",
-          "default": 3,
-          "maximum": 3,
-          "minimum": 1
-        }
-      },
-      "additionalProperties": false
     },
     "ThreadIndexConfig": {
       "description": "会話全文索引の設定（ADR 0041 Phase B）。\n\n`max_bytes` は物理ファイルサイズではなく、索引本文・属性・行オーバーヘッドを含む\n論理会計に対する予算です。超過すると古い run（作成時刻の昇順）から索引を外します。",

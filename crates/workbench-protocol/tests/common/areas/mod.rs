@@ -1,6 +1,6 @@
 //! Wire samples of the namespaces later PRs fill in, one file per area.
 //!
-//! A PR that gives an area (`workspace`, `mcp`, `execution`, `teams`, `lanes`
+//! A PR that gives an area (`workspace`, `mcp`, `execution`, `lanes`
 //! or one of the reserved ones, whose files are empty slots) new
 //! operations adds their samples to its own file here (`samples()`), and the
 //! shared consistency tests (`tests/namespaces.rs`) and the golden check
@@ -26,7 +26,6 @@ pub mod mcp;
 pub mod memory;
 pub mod pull_requests;
 pub mod settings;
-pub mod teams;
 pub mod workspace;
 
 /// Samples of the operations one area added.
@@ -56,7 +55,6 @@ pub fn all() -> Vec<AreaSamples> {
         conversation::samples(),
         mcp::samples(),
         execution::samples(),
-        teams::samples(),
         lanes::samples(),
         settings::samples(),
         auth::samples(),

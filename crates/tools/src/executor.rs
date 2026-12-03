@@ -503,7 +503,7 @@ impl ToolExecutor {
 
     /// 登録済みツール（shell や apply_patch）の既定作業ディレクトリを更新する。
     /// A relative `cwd` is made absolute against the process directory first,
-    /// so every later resolution, the team guard's included, uses one root.
+    /// so validation and execution use the same root.
     pub fn set_default_cwd(&self, cwd: std::path::PathBuf) {
         let cwd = absolute_root(cwd);
         *self
@@ -1435,7 +1435,7 @@ fn capabilities_of(permissions: &Permissions) -> Capabilities {
 /// at execution, which joins an absolute root only once, while a relative root
 /// would be joined twice and name a different place each time. When the path
 /// cannot be made absolute (it is empty or the process directory is gone),
-/// it is kept; the team guard rejects such a root.
+/// the original path is kept.
 fn absolute_root(cwd: std::path::PathBuf) -> std::path::PathBuf {
     std::path::absolute(&cwd).unwrap_or(cwd)
 }

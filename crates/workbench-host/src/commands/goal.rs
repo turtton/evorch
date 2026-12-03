@@ -12,30 +12,10 @@ impl CommandService {
         let objective = submission.goal.clone();
         let criteria = vec![objective.clone()];
         let prompt = render_entry_prompt(&submission);
-        let mut initial = RunConfig::default();
-        if let Some(value) = submission.delegation_value {
-            if value.trim().is_empty() {
-                return vec![HostEvent::CommandRejected {
-                    kind: RejectKind::Invalid,
-                    reason: "team mode requires explicit delegation value".into(),
-                }];
-            }
-            let (Some(config), Some(writer)) = (&self.memory_config, &self.team_writer) else {
-                return vec![HostEvent::CommandRejected {
-                    kind: RejectKind::Unsupported,
-                    reason: "team storage is unavailable".into(),
-                }];
-            };
-            initial.team_store = Some(runtime::team_context::TeamStore {
-                config: config.clone(),
-                writer: writer.clone(),
-                id: format!("{}:{}", submission.project_id, thread_id),
-            });
-            initial.topology = runtime::CoordinationTopology::DynamicTeam { max_workers: 3 };
-            initial.delegation_value = Some(value);
-            initial.finding_store = Some(config.db_path.clone());
-        }
-        initial.initial_thread_goal = Some((objective, criteria));
+        let initial = RunConfig {
+            initial_thread_goal: Some((objective, criteria)),
+            ..Default::default()
+        };
         let previous_project = self
             .bindings
             .goal_projects

@@ -297,7 +297,6 @@ impl AgentRuntime {
                     None,
                     execution.clone(),
                     &indexes,
-                    false,
                 )
                 .ok_or_else(|| error("recovery candidate was replaced"))?;
             if candidate.entry.config.project_root != source.record.project {
@@ -305,12 +304,8 @@ impl AgentRuntime {
                     "project binding changed while building recovery candidate",
                 ));
             }
-            if candidate.task.startup_failure.is_some()
-                || candidate.worker_slot.as_ref().is_some_and(Result::is_err)
-            {
-                return Err(error(
-                    "recovery candidate failed startup or worker admission",
-                ));
+            if candidate.task.startup_failure.is_some() {
+                return Err(error("recovery candidate failed startup"));
             }
             if let Some(tx) = &captured {
                 let member = tx
@@ -562,27 +557,6 @@ impl AgentRuntime {
             return Err(error(
                 "current execution settings differ from the checkpoint",
             ));
-        }
-        match (&record.recipe.team, &config.team) {
-            (None, None)
-                if config.team_task.is_none() && config.topology.worker_limit().is_none() => {}
-            (Some(saved), Some(current))
-                if saved.team_id == current.id
-                    && saved.coordinator_run_id == current.coordinator =>
-            {
-                if current
-                    .board
-                    .snapshot()
-                    .map_err(error)?
-                    .iter()
-                    .any(|task| matches!(task.state, crate::team::ClaimState::Claimed(_)))
-                {
-                    return Err(error(
-                        "current team claims must be reconciled before activation",
-                    ));
-                }
-            }
-            _ => return Err(error("current team identity mismatch")),
         }
         Ok(())
     }

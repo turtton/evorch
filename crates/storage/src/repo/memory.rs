@@ -4,8 +4,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Clone)]
 pub(crate) enum Mutation {
-    Finding(Lesson),
-    Team(crate::team::TeamSnapshot),
     Candidates(Vec<Lesson>),
     Candidate(Lesson),
     Validate { id: String, evidence: String },
@@ -15,9 +13,6 @@ pub(crate) enum Mutation {
 }
 
 pub(crate) fn append(conn: &Connection, mutation: &Mutation) -> Result<(), StorageError> {
-    if let Mutation::Team(snapshot) = mutation {
-        return crate::team::append(conn, snapshot);
-    }
     let transaction = conn.unchecked_transaction()?;
     match mutation {
         Mutation::Candidates(lessons) => {
@@ -33,7 +28,6 @@ pub(crate) fn append(conn: &Connection, mutation: &Mutation) -> Result<(), Stora
 
 pub(crate) fn apply(transaction: &Connection, mutation: &Mutation) -> Result<(), StorageError> {
     let (lesson, status) = match mutation {
-        Mutation::Finding(finding) => return crate::memory::append_finding(transaction, finding),
         Mutation::Candidate(lesson) => {
             let guard = crate::entity::SecretGuard::from_env();
             for text in [
@@ -105,17 +99,13 @@ pub(crate) fn apply(transaction: &Connection, mutation: &Mutation) -> Result<(),
                     }
                     MemoryStatus::Rejected
                 }
-                Mutation::Candidate(_)
-                | Mutation::Candidates(_)
-                | Mutation::Finding(_)
-                | Mutation::Team(_)
-                | Mutation::SetFavorite { .. } => {
+                Mutation::Candidate(_) | Mutation::Candidates(_) | Mutation::SetFavorite { .. } => {
                     return Err(invalid("invalid transition"));
                 }
             };
             (entry.lesson, status)
         }
-        Mutation::Candidates(_) | Mutation::Team(_) => {
+        Mutation::Candidates(_) => {
             return Err(invalid("invalid transition"));
         }
     };

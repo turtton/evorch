@@ -289,7 +289,7 @@ fn m2_product_worker() {
         }
         let id = core.request_planned(BTreeMap::from([(runs[0], runtime::quiesce::RecoveryRecipe {
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(), policy: runtime::quiesce::ResumePolicy::CoreOwned,
-            goal_id: None, team: None, lane: None, descriptor: None,
+            goal_id: None, lane: None, descriptor: None,
         })])).unwrap();
         core.wait_sealed(id).await.unwrap();
         eprintln!("D3B worker sealed");

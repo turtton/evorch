@@ -17,8 +17,6 @@ pub struct GoalSubmission {
     /// Root of the project the thread belongs to; its runs work there.
     #[serde(default)]
     pub project_root: Option<std::path::PathBuf>,
-    #[serde(default)]
-    pub delegation_value: Option<String>,
     pub project_id: String,
     pub thread_id: String,
     pub goal: String,
@@ -199,7 +197,6 @@ mod tests {
     fn goal_submission_serializes_references_and_constraints() {
         let command = WorkbenchCommand::SubmitGoal(GoalSubmission {
             project_root: None,
-            delegation_value: None,
             project_id: "evorch".into(),
             thread_id: "thread-1".into(),
             goal: "implement issue".into(),

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Text, images, and whether this input came from the host user (rather than an
-/// internal team notification). Only host input contributes to the GUI queue.
+/// internal notification). Only host input contributes to the GUI queue.
 /// The fourth field is its durable prompt UUID; the fifth is an incarnation-local
 /// enqueue sequence (zero for internal notices), never a durable identity.
 pub(crate) type UserInput = (

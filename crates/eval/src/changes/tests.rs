@@ -132,7 +132,7 @@ fn an_apply_patch_override_equal_to_the_responses_wire_default_is_refused() {
 
 #[test]
 fn only_fixed_builtin_tools_can_have_their_description_changed() {
-    // Given: descriptions for the run_js tool, a team tool and an unknown name.
+    // Given: descriptions for the run_js tool, a retired tool and an unknown name.
     let baseline = baseline();
     for tool in [
         "run_js",

@@ -324,7 +324,6 @@ async fn assert_recovery_cache(path: ResumePath) {
                             ResumePolicy::CoreOwnedArchivedWaiting { thread }
                         }),
                     goal_id: None,
-                    team: None,
                     lane: None,
                     descriptor: None,
                 },

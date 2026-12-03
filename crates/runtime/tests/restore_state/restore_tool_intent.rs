@@ -427,16 +427,10 @@ async fn existing_unresolved_snapshot_recovers_but_consumed_or_unsupported_recor
     }
     descriptor.non_restorable_reason =
         Some("unresolved_tool_calls: inspect actual effects before starting a new run".into());
-    // Existing unknown outcomes must not hide a renewable team's authority
-    // checks, even for old records where the uncertainty reason took priority.
-    let mut team_descriptor = descriptor.clone();
-    team_descriptor.role = "Orchestrator".into();
-    team_descriptor.renewable_team = Some(runtime::restore::TeamRestoreIdentity {
-        team_id: "project:team".into(),
-        coordinator_run_id: root,
-    });
-    record.role = "Orchestrator".into();
-    record.config_json = serde_json::to_string(&team_descriptor).unwrap();
+    // Discarded Team authority cannot be hidden by the older uncertainty reason.
+    let mut legacy = serde_json::to_value(&descriptor).unwrap();
+    legacy["renewable_team"] = json!({"team_id": "retired", "coordinator_run_id":root});
+    record.config_json = legacy.to_string();
     fixture
         .storage
         .handle()
@@ -447,9 +441,9 @@ async fn existing_unresolved_snapshot_recovers_but_consumed_or_unsupported_recor
             .continue_goal(root, "continue".into(), RunConfig::default())
             .unwrap_err()
             .to_string()
-            .contains("current_team_authority_required")
+            .contains("Team runs cannot be restored")
     );
-    record.role = "Worker".into();
+    assert!(model.observed().await.is_empty());
     record.config_json = serde_json::to_string(&descriptor).unwrap();
     fixture
         .storage

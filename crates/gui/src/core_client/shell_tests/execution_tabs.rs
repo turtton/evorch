@@ -94,7 +94,6 @@ fn the_four_tabs_fit_the_column_whatever_the_subagent_count() {
     let ids = [
         ("Shell jobs tab", CoreTab::ShellJobs),
         ("Working note tab", CoreTab::WorkingNote),
-        ("Teams tab", CoreTab::Feature(FeatureId::Teams)),
     ];
     let [width, height] = crate::window::DEFAULT_INNER_SIZE;
     let sizes = [egui::vec2(width, height), egui::vec2(1440.0, 900.0)];
@@ -201,12 +200,6 @@ fn execution_tabs_show_text_only_in_front_and_reveal_background_names_on_hover()
         ("Subagents(10)", execution, icons::ROBOT, "Agents 9+"),
         ("Shell jobs", CoreTab::ShellJobs, icons::TERMINAL, "Jobs"),
         ("Working note", CoreTab::WorkingNote, icons::NOTEPAD, "Note"),
-        (
-            "Teams",
-            CoreTab::Feature(FeatureId::Teams),
-            icons::USERS_THREE,
-            "Teams",
-        ),
     ];
     assert_eq!(screen.front_of_leaf(execution), execution);
     screen.capture("agents-front");

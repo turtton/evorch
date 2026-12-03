@@ -172,7 +172,7 @@ impl AgentRuntime {
     ) -> Result<Option<RunId>, E> {
         let _retention_admission = self.retention_run_admission(run_id);
         let _dispatch = self.dispatch_registration_guard().map_err(&error)?;
-        // A retained root has no lane/team authority. The sidebar lease and
+        // A retained root has no lane authority. The sidebar lease and
         // writer CAS fence its thread and intent; the per-run gate serializes
         // Stop through registration. Taking the global lane restore gate here
         // would make unrelated host commands wait for this writer ACK.
@@ -499,9 +499,9 @@ impl AgentRuntime {
         let mut descriptor: RunRestoreDescriptor = serde_json::from_str(&record.config_json)
             .map_err(|error| fail(RunRestoreFailure::from_descriptor_decode(error)))?;
         if retained.is_some() {
-            self.validate_retained_history_restore(&record, &descriptor, &authority)?;
+            self.validate_retained_history_restore(&record, &descriptor)?;
         } else {
-            self.validate_history_restore(&record, &descriptor, &authority)?;
+            self.validate_history_restore(&record, &descriptor)?;
         }
         // Expand once, before any evidence, receipt or snapshot is written.
         let host = prompt
@@ -1328,7 +1328,7 @@ impl AgentRuntime {
                             serde_json::from_str(&record.config_json).map_err(|error| {
                                 fail(RunRestoreFailure::from_descriptor_decode(error))
                             })?;
-                        self.validate_history_restore(&record, &descriptor, &config)?;
+                        self.validate_history_restore(&record, &descriptor)?;
                         config.lane_scope = config.lane_scope.or(descriptor.lane_scope);
                         config.spawn_credits = descriptor.spawn_credits.clone();
                         if Role::from_name(&record.role) != Ok(role)

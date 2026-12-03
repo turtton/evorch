@@ -309,19 +309,6 @@ pub fn start(
     }
 }
 
-/// Whether `thread` is a branch that has not had its first message: it has its origin and no
-/// root run of its own. The core takes only a chat message there.
-pub fn is_unsent(cache: &Cache, thread: &ThreadId) -> bool {
-    cache
-        .threads
-        .get(thread.as_str())
-        .is_some_and(|summary| summary.branch_origin.is_some())
-        && !cache
-            .runs
-            .values()
-            .any(|run| &run.thread == thread && run.parent_run.is_none())
-}
-
 /// The role a thread's composer is held to before its first message: the role of the
 /// conversation it was branched from, which the core reserved for it. Without a root run of
 /// its own, a branch would otherwise offer a choice the core refuses.

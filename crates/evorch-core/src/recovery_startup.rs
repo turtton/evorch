@@ -47,7 +47,6 @@ pub enum StartupBlocked {
     CurrentBindingRequired,
     CurrentSettingsRequired,
     CliContinuityRequired,
-    TeamReconciliationRequired,
     StorageUnavailable,
     CatalogUnavailable,
     AlreadyActivated,
@@ -60,7 +59,6 @@ impl From<CurrentAuthorityProblem> for StartupBlocked {
             CurrentAuthorityProblem::CurrentBindingRequired => Self::CurrentBindingRequired,
             CurrentAuthorityProblem::CurrentSettingsRequired => Self::CurrentSettingsRequired,
             CurrentAuthorityProblem::CliContinuityRequired => Self::CliContinuityRequired,
-            CurrentAuthorityProblem::TeamReconciliationRequired => Self::TeamReconciliationRequired,
             CurrentAuthorityProblem::StorageUnavailable => Self::StorageUnavailable,
         }
     }
@@ -335,7 +333,6 @@ impl<'a> StartupCoordinator<'a> {
             runtime: self.inputs.runtime,
             bindings: &bindings,
             storage: self.inputs.storage,
-            writer: self.inputs.writer,
             config_dir: &self.inputs.options.config_dir,
         }
         .resolve_for_release(&records, &resume)?;
@@ -437,7 +434,6 @@ impl<'a> StartupCoordinator<'a> {
             runtime: self.inputs.runtime,
             bindings: &bindings,
             storage: self.inputs.storage,
-            writer: self.inputs.writer,
             config_dir: &self.inputs.options.config_dir,
         };
         let authority = provider.resolve_current(&records, &resume)?;

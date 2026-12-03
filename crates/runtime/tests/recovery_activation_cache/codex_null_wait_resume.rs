@@ -32,7 +32,6 @@ fn parent_call(kind: Kind) -> (ScriptedResponse, Value, &'static str) {
                 "load_skills": null,
                 "output_attachments": null,
                 "plan_task_id": null,
-                "task": null,
             });
             (
                 call(DELEGATE_ID, "delegate", input.clone()),
@@ -156,7 +155,6 @@ async fn restore_and_finish(kind: Kind) {
                     settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                     policy: ResumePolicy::CoreOwned,
                     goal_id: None,
-                    team: None,
                     lane: None,
                     descriptor: None,
                 },

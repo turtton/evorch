@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use crate::lane::{BindingTable, TeamSource, ThreadBinding, memory_boundary};
+use crate::lane::{BindingTable, ThreadBinding, memory_boundary};
 use config::agent_categories::CategoryId;
 use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget, ReminderThread};
 use runtime::{AgentRuntime, Role, RunConfig, RunId, WeakAgentRuntime};
@@ -23,7 +23,7 @@ pub struct HostLaneDeliveryHost {
     runtime: WeakAgentRuntime,
     bindings: BindingTable,
     memory_config: Option<storage::StorageConfig>,
-    team_writer: Option<storage::StorageHandle>,
+    reminder_writer: Option<storage::StorageHandle>,
     sidebar_path: Option<PathBuf>,
 }
 
@@ -32,14 +32,14 @@ impl HostLaneDeliveryHost {
         runtime: WeakAgentRuntime,
         bindings: BindingTable,
         memory_config: Option<storage::StorageConfig>,
-        team_writer: Option<storage::StorageHandle>,
+        reminder_writer: Option<storage::StorageHandle>,
         sidebar_path: Option<PathBuf>,
     ) -> Self {
         Self {
             runtime,
             bindings,
             memory_config,
-            team_writer,
+            reminder_writer,
             sidebar_path,
         }
     }
@@ -97,7 +97,7 @@ impl LaneDeliveryHost for HostLaneDeliveryHost {
         };
         let binding = self.bindings.observe();
         let fence = self
-            .team_writer
+            .reminder_writer
             .as_ref()
             .and_then(storage::StorageHandle::observe_reminder_archive)
             .ok_or(LaneDeliveryNack::BindingConflict)?
@@ -164,21 +164,19 @@ impl HostLaneDeliveryHost {
             }
             _ => LaneDeliveryNack::RestoreFailed,
         })?;
-        let current_project = if reminder {
+        if reminder {
             let current = self.reminder_thread(thread, false)?;
             if current.owner.root_run_id != root.to_string()
                 || current.owner.generation != generation
             {
                 return Err(LaneDeliveryNack::BindingConflict);
             }
-            Some(current.project_id)
         } else {
             runtime
                 .bind_thread_root(thread, root)
                 .map_err(|_| LaneDeliveryNack::RestoreFailed)?;
-            None
-        };
-        let mut authority = RunConfig {
+        }
+        let authority = RunConfig {
             conversation: worker || saved_role.as_deref() == Some(Role::Orchestrator.name()),
             category: worker.then(|| CategoryId::Conversation.to_string()),
             memory: memory_boundary(
@@ -189,18 +187,6 @@ impl HostLaneDeliveryHost {
             project_root,
             ..RunConfig::default()
         };
-        TeamSource {
-            runtime: &runtime,
-            memory_config: self.memory_config.as_ref(),
-            team_writer: self.team_writer.as_ref(),
-            goal_project: current_project.as_deref().or_else(|| {
-                binding
-                    .as_ref()
-                    .and_then(|binding| binding.goal_project.as_deref())
-            }),
-        }
-        .renew(thread, root, None, &mut authority)
-        .map_err(|_| LaneDeliveryNack::RestoreFailed)?;
         Ok(LaneDeliveryTarget {
             root_run_id: root,
             generation,

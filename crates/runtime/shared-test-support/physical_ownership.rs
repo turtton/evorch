@@ -100,7 +100,6 @@ pub fn recovery_record(root: &Path, thread: &str) -> RunRecoveryRecord {
             settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: ResumePolicy::CoreOwned,
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: Some(
                 serde_json::from_value(serde_json::json!({

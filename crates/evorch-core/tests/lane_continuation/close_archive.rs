@@ -198,8 +198,9 @@ async fn startup_backfills_and_projects_a_preexisting_close_then_reclaims_scratc
             [&lane.lane_id],
         )
         .unwrap();
-        // Rewind the fixture to v89. Use the shared test undo for the issue
-        // ledger so opening the fixture can apply v96 to both tables again.
+        // Recreate the old ledger and undo the issue tables before replaying from v89.
+        tx.execute_batch(include_str!("../../../storage/src/migrations/v5.sql"))
+            .unwrap();
         tx.execute_batch(include_str!("../../../storage/undo/undo_v96.sql"))
             .unwrap();
         tx.execute_batch(

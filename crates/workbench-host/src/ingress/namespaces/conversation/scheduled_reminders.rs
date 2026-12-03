@@ -53,7 +53,7 @@ impl CommandHost {
         let now = host.now_ns();
         let result = self
             .service
-            .team_writer()
+            .reminder_writer()
             .ok_or_else(unavailable)?
             .create_reminder(
                 NewReminder {
@@ -101,7 +101,7 @@ impl CommandHost {
             ));
         }
         self.service
-            .team_writer()
+            .reminder_writer()
             .ok_or_else(unavailable)?
             .cancel_reminder(current, thread.to_string(), id, true)
             .map_err(storage_error)
@@ -267,7 +267,7 @@ mod tests {
         let mut projects = StaticProjects::default();
         projects.insert(&project, dir.path().into());
         let mut service = CommandService::new(runtime, tokio::runtime::Handle::current())
-            .with_team_writer(writer.clone())
+            .with_reminder_writer(writer.clone())
             .with_sidebar_path(store.path().to_path_buf());
         service.bindings.chat_runs.insert("t".into(), root);
         service.publish_lane_bindings();

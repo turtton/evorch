@@ -277,7 +277,6 @@ impl AgentRuntime {
                     settings_reference: String::new(),
                     policy: ResumePolicy::Unsupported,
                     goal_id: None,
-                    team: None,
                     lane: None,
                     descriptor: None,
                 });
@@ -726,9 +725,6 @@ impl AgentRuntime {
                         != crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE
                     {
                         return Err(RecoveryReason::CurrentSettingsRequired);
-                    }
-                    if r.recipe.team.is_some() {
-                        required.push(RequiredRecoveryAuthority::CurrentTeamAndClaimFence);
                     }
                     candidates.push(r.run_id);
                 }

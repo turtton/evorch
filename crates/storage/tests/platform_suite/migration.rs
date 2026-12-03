@@ -12,9 +12,9 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 97;
+const LATEST_SCHEMA: u32 = 98;
 
-const EXPECTED_TABLES: [&str; 139] = [
+const EXPECTED_TABLES: [&str; 138] = [
     "reminders",
     "issue_submission_drafts",
     "issue_submissions",
@@ -111,7 +111,6 @@ const EXPECTED_TABLES: [&str; 139] = [
     "user_question_links",
     "run_ledger",
     "run_contexts",
-    "team_ledger",
     "task_queue_ledger",
     "memory_ledger",
     "memory_entries",
@@ -1373,7 +1372,8 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
-                include_str!("../../undo/undo_v97.sql"),
+                include_str!("../../undo/undo_v98.sql"),
+                include_str!("../../src/migrations/v5.sql"),
                 include_str!("../../undo/undo_v96.sql"),
                 include_str!("../../undo/undo_v95.sql"),
                 include_str!("../../undo/undo_v94.sql"),
@@ -1487,7 +1487,16 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
         ids(database.search_memory("p", "quokka", None).unwrap()),
         ["a", "c"]
     );
-    assert_eq!(database.findings("p").unwrap().len(), 1);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM memory_ledger WHERE kind='finding' AND project='p'",
+                [],
+                |row| row.get::<_, u32>(0)
+            )
+            .unwrap(),
+        1
+    );
     assert_eq!(database.memory_history("a").unwrap().len(), 3);
 
     // And: the rebuilt tables take the new ledger kinds, and sequence numbers go on.
@@ -1498,4 +1507,71 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     assert_eq!(after.len(), ledger_before.len() + 1);
     assert_eq!((after[10].0, after[10].6.as_str()), (11, "favorite"));
     assert_eq!(entry_rows(&connection), entries_before);
+}
+
+#[test]
+fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
+    let dir = TempDir::new().unwrap();
+    let previous = dir.path().join("before-removal.db");
+    let fresh = dir.path().join("fresh.db");
+    for path in [&previous, &fresh] {
+        drop(Database::open(&config_for(path)).unwrap());
+    }
+    let schema = |path: &std::path::Path| {
+        let conn = Connection::open(path).unwrap();
+        conn.prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let conn = Connection::open(&previous).unwrap();
+    conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v98.sql"),
+        include_str!("../../src/migrations/v5.sql"),
+    ))
+    .unwrap();
+    conn.pragma_update(None, "user_version", 96).unwrap();
+    conn.execute_batch("INSERT INTO team_ledger (team_id, revision, state) VALUES ('old-board', 1, '{}');
+        INSERT INTO run_ledger (run_id, body, created_at_ns) VALUES ('run-1', '{}', 1);
+        INSERT INTO tasks (id, status, created_at_ns, updated_at_ns) VALUES ('ordinary-task', 'pending', 1, 1);
+        INSERT INTO memory_ledger (entry_id, project, task_id, content, evidence, status, kind) VALUES
+            ('lesson-1', 'project', 'ordinary-task', 'lesson text', 'test', 'candidate', 'lesson'),
+            ('finding-1', 'project', 'ordinary-task', 'old finding', 'test', 'candidate', 'finding');").unwrap();
+    drop(conn);
+
+    drop(Database::open(&config_for(&previous)).unwrap());
+    assert_eq!(schema(&previous), schema(&fresh));
+    assert!(
+        schema(&fresh)
+            .iter()
+            .all(|(_, name, _)| !name.starts_with("team_ledger"))
+    );
+    let conn = Connection::open(&previous).unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT count(*) FROM run_ledger WHERE run_id='run-1' AND body='{}'",
+            1,
+        ),
+        (
+            "SELECT count(*) FROM tasks WHERE id='ordinary-task' AND status='pending'",
+            1,
+        ),
+        (
+            "SELECT count(*) FROM memory_ledger WHERE (kind='lesson' AND content='lesson text') OR (kind='finding' AND content='old finding')",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+            expected
+        );
+    }
 }

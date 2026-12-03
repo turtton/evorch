@@ -10,7 +10,6 @@ use workbench_protocol::namespaces::{
     QuestionsReply,
     execution::{RunDetailsQuery, RunScope},
     lanes::ListLanes,
-    teams::TeamsQuery,
 };
 
 use event_bus::{EventBus, EventKind, ProviderEvent};
@@ -19,7 +18,7 @@ use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
 use mock_openai::{ScriptedResponse, StreamingMockOpenAi};
 use recorder::storage_bridge::{OwnedStorageBridge, StorageBridge};
 use workbench_client::{ClientConfig, UnixTransport, WorkbenchClient};
-use workbench_host::areas::{Areas, execution::ExecutionArea, lanes::LanesArea, teams::TeamsArea};
+use workbench_host::areas::{Areas, execution::ExecutionArea, lanes::LanesArea};
 use workbench_host::{CommandHost, commands::CommandService, projects::StaticProjects};
 use workbench_protocol::{commands::*, envelope::*, events::*, handshake::*, ids::*, queries::*};
 use workbench_web::{WebServer, WebServerConfig};
@@ -38,7 +37,7 @@ fn send(thread: &str, submission: &str, text: &str) -> Command {
     }))
 }
 
-/// Read-only queries a screen sends to show runs, the team board and lanes. They are
+/// Read-only queries a screen sends to show runs and lanes. They are
 /// asked between two turns: the next provider request must still extend the first.
 fn display_queries() -> Vec<Query> {
     let thread = ThreadId::new("thread").unwrap();
@@ -51,25 +50,12 @@ fn display_queries() -> Vec<Query> {
         Query::Execution(ExecutionQuery::GetThreadExecution(ThreadTarget {
             thread: thread.clone(),
         })),
-        Query::Teams(TeamsQuery::GetTeam(ThreadTarget {
-            thread: thread.clone(),
-        })),
-        Query::Teams(TeamsQuery::ListTeamTasks(ThreadQuery {
-            thread: thread.clone(),
-            page: Default::default(),
-        })),
         Query::Lanes(LanesQuery::ListLanes(ListLanes {
             lead_thread: thread.clone(),
             policy: None,
             detached: false,
             page: Default::default(),
         })),
-        Query::Teams(TeamsQuery::GetTeamTask(
-            workbench_protocol::namespaces::teams::TeamTaskRef {
-                thread,
-                task_id: "task-claimed".into(),
-            },
-        )),
         Query::Lanes(LanesQuery::GetLane {
             lane_id: workbench_protocol::lane_attention::LaneId::new(DISPLAY_LANE).unwrap(),
         }),
@@ -203,13 +189,11 @@ context_window_tokens = 1000000
     std::fs::write(&sidebar_path, serde_json::to_vec(&sidebar).unwrap()).unwrap();
     let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current())
         .with_event_bus(bus.clone())
-        .with_team_writer(bridge.handle())
         .with_sidebar_path(sidebar_path);
     let mut projects = StaticProjects::default();
     projects.insert(&ProjectId::new("project").unwrap(), dir.path().into());
     let areas = Areas {
         execution: ExecutionArea::with_runtime(runtime.clone()),
-        teams: TeamsArea::with_runtime(runtime.clone()),
         lanes: LanesArea::with_runtime(runtime.clone()),
         ..Areas::default()
     };
@@ -271,8 +255,6 @@ context_window_tokens = 1000000
             page: Default::default(),
         },
     ));
-    // The thread's team board as a coordinator saved it (a claim included), so the team reads
-    // below return real tasks. Only a store write: no provider request is made.
     bridge
         .handle()
         .upsert_threads_host(&[storage::threads::ThreadUpsert {
@@ -282,16 +264,6 @@ context_window_tokens = 1000000
             ..Default::default()
         }])
         .unwrap();
-    let board = runtime::team::TeamBoard::durable(bridge.handle(), "project:thread".into());
-    for id in ["task-ready", "task-claimed"] {
-        board
-            .enqueue(runtime::team::TaskSpec {
-                id: id.into(),
-                paths: vec![format!("src/{id}.rs").into()],
-            })
-            .unwrap();
-    }
-    board.claim("task-claimed", "worker-1", 1).unwrap();
     bridge
         .handle()
         .create_lane(storage::lanes::NewLane {
@@ -320,7 +292,7 @@ context_window_tokens = 1000000
         panic!("run details reply")
     };
     assert_eq!(runs.items.len(), 1, "the thread's one root run is listed");
-    // The thread has one root run, a saved team board and a stored lane that has not started
+    // The thread has one root run and a stored lane that has not started
     // (a started lane would add provider requests of its own): every read must succeed with
     // what exists, or the prefix check below would only prove that failing queries leave it
     // alone.
@@ -330,29 +302,8 @@ context_window_tokens = 1000000
         panic!("thread execution reply")
     };
     assert_eq!(execution.root_run, Some(runs.items[0].summary.id.clone()));
-    let QueryReply::Teams(workbench_protocol::namespaces::teams::TeamsReply::Team(team)) =
-        client.query(display[2].clone()).await.unwrap()
-    else {
-        panic!("team reply")
-    };
-    assert_eq!((team.ready, team.claimed, team.complete), (1, 1, 0));
-    let QueryReply::Teams(workbench_protocol::namespaces::teams::TeamsReply::Tasks(tasks)) =
-        client.query(display[3].clone()).await.unwrap()
-    else {
-        panic!("team tasks reply")
-    };
-    assert_eq!(
-        tasks
-            .items
-            .iter()
-            .map(|task| task.task_id.as_str())
-            .collect::<Vec<_>>(),
-        ["task-claimed", "task-ready"],
-        "the saved board's tasks are listed"
-    );
-    assert_eq!(tasks.items[0].owner.as_deref(), Some("worker-1"));
     let QueryReply::Lanes(LanesReply::Lanes(lanes)) =
-        client.query(display[4].clone()).await.unwrap()
+        client.query(display[2].clone()).await.unwrap()
     else {
         panic!("lanes reply")
     };
@@ -365,17 +316,8 @@ context_window_tokens = 1000000
         [DISPLAY_LANE],
         "the stored lane is listed"
     );
-    let QueryReply::Teams(workbench_protocol::namespaces::teams::TeamsReply::Task(task)) =
-        client.query(display[5].clone()).await.unwrap()
-    else {
-        panic!("team task reply")
-    };
-    assert_eq!(
-        (task.task_id.as_str(), task.owner.as_deref()),
-        ("task-claimed", Some("worker-1"))
-    );
     let QueryReply::Lanes(LanesReply::Lane(lane_detail)) =
-        client.query(display[6].clone()).await.unwrap()
+        client.query(display[3].clone()).await.unwrap()
     else {
         panic!("lane detail reply")
     };

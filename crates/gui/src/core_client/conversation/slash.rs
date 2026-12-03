@@ -1,9 +1,7 @@
 //! The slash commands the core client carries out, with the embedded workbench's
 //! wording. A command the core client has no way to carry (external commands) is not
 //! offered and reads as unknown.
-use workbench_protocol::commands::{
-    Command, ComposerRole, ContinueChat, Delegation, SubmitGoal, ThreadTarget,
-};
+use workbench_protocol::commands::{Command, ComposerRole, ContinueChat, SubmitGoal, ThreadTarget};
 use workbench_protocol::ids::{ProjectId, ThreadId};
 use workbench_protocol::namespaces::{ConversationCommand, ExecutionCommand};
 
@@ -11,7 +9,6 @@ use crate::composer_input::slash::{ComposerInput, help_text_among, parse_input};
 
 /// The built-in commands offered here, in the embedded workbench's order.
 pub(super) const OFFERED: &[&str] = &[
-    "team",
     "goal",
     "help",
     "new",
@@ -79,21 +76,7 @@ pub(super) fn dispatch(text: &str, ctx: &Ctx<'_>) -> Outcome {
         "run" if args.is_empty() => Outcome::Usage("usage: /run <text>".into()),
         "run" => Outcome::Run(args.into()),
         "goal" if args.is_empty() => Outcome::Usage("usage: /goal <text>".into()),
-        "goal" => goal(ctx, args, None),
-        "team" => match args.split_once('|') {
-            Some((value, objective))
-                if !value.trim().is_empty() && !objective.trim().is_empty() =>
-            {
-                goal(
-                    ctx,
-                    objective.trim(),
-                    Some(Delegation::Team {
-                        value: value.trim().into(),
-                    }),
-                )
-            }
-            _ => Outcome::Usage("usage: /team <delegation value> | <goal>".into()),
-        },
+        "goal" => goal(ctx, args),
         "help" => Outcome::Help(help_text_among(Some(OFFERED))),
         "new" => Outcome::NewConversation,
         name => unknown(name),
@@ -104,14 +87,14 @@ fn unknown(name: &str) -> Outcome {
     Outcome::Usage(format!("unknown command /{name} — type /help"))
 }
 
-fn goal(ctx: &Ctx<'_>, objective: &str, delegation: Option<Delegation>) -> Outcome {
+fn goal(ctx: &Ctx<'_>, objective: &str) -> Outcome {
     let goal = SubmitGoal {
         project: ctx.project.clone(),
         thread: ctx.thread.clone(),
         objective: objective.into(),
         references: vec![],
         constraints: vec![],
-        delegation,
+        delegation: None,
     };
     Outcome::Command(Box::new(if ctx.exists {
         Command::Execution(ExecutionCommand::SubmitGoal(goal))
@@ -147,11 +130,9 @@ mod tests {
         }
     }
 
-    // Given: /goal and /team on a thread the core has and on a new conversation
-    // Then: the core's thread gets SubmitGoal and the new one CreateGoal; /team
-    //       carries its delegation value, trimmed
+    // The existing thread gets SubmitGoal and a new one gets CreateGoal.
     #[test]
-    fn goal_and_team_submit_or_create_the_goal() {
+    fn goal_submits_or_creates_the_goal() {
         for exists in [true, false] {
             let (submitted, goal) = goal_of(run("/goal  ship it ", exists));
             assert_eq!(submitted, exists);
@@ -160,15 +141,7 @@ mod tests {
                 ("ship it", None)
             );
 
-            let (submitted, goal) = goal_of(run("/team 3 lanes | fix the login ", exists));
-            assert_eq!(submitted, exists);
-            assert_eq!(goal.objective, "fix the login");
-            assert_eq!(
-                goal.delegation,
-                Some(Delegation::Team {
-                    value: "3 lanes".into()
-                })
-            );
+            assert_eq!(run("/team review | ship it", exists), unknown("team"));
         }
     }
 
@@ -176,16 +149,6 @@ mod tests {
     fn usage_errors_keep_the_legacy_wording() {
         for (text, exists, notice) in [
             ("/goal", true, "usage: /goal <text>"),
-            (
-                "/team bad",
-                true,
-                "usage: /team <delegation value> | <goal>",
-            ),
-            (
-                "/team | goal",
-                true,
-                "usage: /team <delegation value> | <goal>",
-            ),
             ("/compaction now", true, "usage: /compaction"),
             ("/compaction", false, "Select or start a thread first"),
             ("/btw", true, "usage: /btw <question>"),
@@ -223,7 +186,7 @@ mod tests {
         let Outcome::Help(help) = run("/help", true) else {
             panic!("help")
         };
-        assert!(help.starts_with("/team <delegation value> | <goal> — "));
+        assert!(!help.contains("/team"));
         assert!(help.contains("/continue — Resume the current conversation after a stop or error"));
         assert!(help.contains("/run <text> — ") && help.contains("/btw <question> — "));
         assert_eq!(run("/new", false), Outcome::NewConversation);

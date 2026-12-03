@@ -33,6 +33,14 @@ use workbench_protocol::{
 };
 
 async fn archive(client: &WorkbenchClient, archived: bool) {
+    set_family_archived(client, ThreadId::new("restart-thread").unwrap(), archived).await;
+}
+
+pub(super) async fn set_family_archived(
+    client: &WorkbenchClient,
+    thread: ThreadId,
+    archived: bool,
+) {
     let QueryReply::Workspace(WorkspaceReply::Families(families)) = client
         .query(Query::Workspace(WorkspaceQuery::ListFamilies(
             PageRequest::default(),
@@ -42,7 +50,6 @@ async fn archive(client: &WorkbenchClient, archived: bool) {
     else {
         panic!("expected a workspace family listing")
     };
-    let thread = ThreadId::new("restart-thread").unwrap();
     let family = families
         .items
         .into_iter()

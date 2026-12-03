@@ -47,7 +47,6 @@ impl HeldSummary {
                 settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                 policy: ResumePolicy::CoreOwned,
                 goal_id: None,
-                team: None,
                 lane: None,
                 descriptor: None,
             },

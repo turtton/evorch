@@ -56,7 +56,7 @@ impl LoopState {
                 }
             } else if tool.name == "delegate" {
                 if let Some(properties) = tool.input_schema["properties"].as_object_mut() {
-                    for name in ["background", "interactive", "task"] {
+                    for name in ["background", "interactive"] {
                         properties.remove(name);
                     }
                 }

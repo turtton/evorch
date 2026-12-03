@@ -80,7 +80,7 @@ pub enum ConversationCommand {
         thread: ThreadId,
         fork_seed: ForkSeed,
     },
-    /// Start the desktop team/goal entry point without a synthetic chat prompt.
+    /// Start the goal entry point without a synthetic chat prompt.
     CreateGoal(SubmitGoal),
     BeginAttachment {
         project: ProjectId,

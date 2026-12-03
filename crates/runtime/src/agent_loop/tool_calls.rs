@@ -882,26 +882,12 @@ impl LoopState {
                 // Outside every catalog, yet it must reach the fixed refusal below
                 // rather than an unknown-tool rejection.
                 let retired = name == crate::conversation_plan::RETIRED_TODO_TOOL;
-                let local = retired
-                    || is_meta_op(&name)
-                    || matches!(
-                        name.as_str(),
-                        "task_claim" | "task_complete" | "finding_append"
-                    );
+                let local = retired || is_meta_op(&name);
                 let mut permission = normalization.and_then(|()| {
-                    if matches!(
-                        name.as_str(),
-                        "task_claim" | "task_complete" | "finding_append"
-                    ) {
+                    if self.shared.executor.requires_scope_gate(&name) {
                         Ok(())
                     } else {
-                        self.guard_team_artifact(&name, &input).and_then(|()| {
-                            if self.shared.executor.requires_scope_gate(&name) {
-                                Ok(())
-                            } else {
-                                self.policy.authorize(&name).map_err(|e| e.to_string())
-                            }
-                        })
+                        self.policy.authorize(&name).map_err(|e| e.to_string())
                     }
                 });
                 if retired {
@@ -1101,17 +1087,11 @@ impl LoopState {
                         // Each awaited delegate is its own call in the transcript, so it
                         // reports its lifecycle like any other runtime-owned operation.
                         self.ledger_tool_started(&call.name, &call.id, &call.input);
-                        let child = match self
-                            .guard_team_artifact(&call.name, &call.input)
-                            .and_then(|()| {
-                                self.policy
-                                    .authorize(&call.name)
-                                    .map_err(|error| error.to_string())
-                            }) {
+                        let child = match self.policy.authorize(&call.name) {
                             Ok(()) => meta::spawn_delegate(self, &runtime, call.input),
                             Err(error) => Err(meta::DispatchResult {
                                 observations: Default::default(),
-                                result: ToolResult::error(error),
+                                result: ToolResult::error(error.to_string()),
                                 live_content: None,
                                 terminal: meta::Terminal::Continue,
                             }),
@@ -1463,13 +1443,6 @@ impl LoopState {
                             &error,
                         );
                         ToolResult::error(error.agent_message())
-                    } else if matches!(
-                        name.as_str(),
-                        "task_claim" | "task_complete" | "finding_append"
-                    ) {
-                        self.team_tool(&name, input.clone()).await
-                    } else if let Err(error) = self.guard_team_artifact(&name, &input) {
-                        ToolResult::error(error)
                     } else if name == crate::conversation_plan::RETIRED_TODO_TOOL {
                         ToolResult::error(crate::conversation_plan::RETIRED_TODO_WRITE)
                     } else if let Err(error) = self.policy.authorize(&name) {
@@ -1800,7 +1773,6 @@ fn call_rule_targets(name: &str, input: &Value) -> Vec<PathBuf> {
 /// writers, apply_patch included, and exclusive tools always run alone.
 pub(super) fn shares_wave(executor: &tools::ToolExecutor, name: &str) -> bool {
     !is_meta_op(name)
-        && !matches!(name, "task_claim" | "task_complete" | "finding_append")
         && !executor
             .tool_permissions(name)
             .is_some_and(|permissions| permissions.fs_write)

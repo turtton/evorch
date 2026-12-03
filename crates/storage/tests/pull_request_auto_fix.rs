@@ -35,9 +35,9 @@ impl Fixture {
         storage.close();
         let conn = Connection::open(&config.db_path).unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
-        conn.execute_batch(include_str!("../undo/undo_v97.sql"))
+        conn.execute_batch(include_str!("../undo/undo_v98.sql"))
             .unwrap();
-        conn.pragma_update(None, "user_version", 96).unwrap();
+        conn.pragma_update(None, "user_version", 97).unwrap();
         drop(conn);
         let storage = Storage::open(config.clone()).unwrap();
         Self {
@@ -889,7 +889,8 @@ fn v50_outbox_upgrade_preserves_lane_wire_ids_and_title() {
     let undo = std::fs::read_to_string(root.join("undo/undo_v51.sql")).unwrap();
     let conn = Connection::open(&config.db_path).unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
-    let management_undo = std::fs::read_to_string(root.join("undo/undo_v97.sql")).unwrap()
+    let management_undo = std::fs::read_to_string(root.join("undo/undo_v98.sql")).unwrap()
+        + &std::fs::read_to_string(root.join("src/migrations/v5.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v96.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v95.sql")).unwrap()
         + &std::fs::read_to_string(root.join("undo/undo_v94.sql")).unwrap()
@@ -1203,7 +1204,8 @@ fn v51_upgrade_preserves_a_ready_notice_and_its_outbox_with_an_initial_generatio
         .unwrap();
     f.sql()
         .execute_batch(concat!(
-            include_str!("../undo/undo_v97.sql"),
+            include_str!("../undo/undo_v98.sql"),
+            include_str!("../src/migrations/v5.sql"),
             include_str!("../undo/undo_v96.sql"),
             include_str!("../undo/undo_v95.sql"),
             include_str!("../undo/undo_v94.sql"),

@@ -103,7 +103,6 @@ async fn held_shell() -> (Fixture, Arc<ShellModel>) {
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: runtime::quiesce::ResumePolicy::CoreOwned,
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: None,
         },

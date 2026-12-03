@@ -23,11 +23,6 @@ fn every_startup_blocked_reason_maps_to_the_closed_public_vocabulary() {
             D::CliContinuityRequired,
         ),
         (
-            S::TeamReconciliationRequired,
-            P::TeamReconciliationRequired,
-            D::TeamReconciliationRequired,
-        ),
-        (
             S::StorageUnavailable,
             P::StorageUnavailable,
             D::StorageUnavailable,

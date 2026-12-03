@@ -1093,13 +1093,12 @@ impl Projection {
             Query::Lifecycle(q) => self.lifecycle_query(q).map(QueryReply::Lifecycle),
             Query::Projection(q) => self.projection_query(q).map(QueryReply::Projection),
             // Every other namespace is answered by the host's area service for
-            // it (lane management, MCP, teams, ...), never by this projection;
+            // it (lane management, MCP, ...), never by this projection;
             // a namespace gaining operations does not change this match.
             Query::Lanes(_)
             | Query::Settings(_)
             | Query::Auth(_)
             | Query::Mcp(_)
-            | Query::Teams(_)
             | Query::Diagnostics(_)
             | Query::Memory(_)
             | Query::Evaluation(_)
@@ -1770,9 +1769,6 @@ fn thread_of(event: &UiEvent) -> Option<&ThreadId> {
             | ExecutionEvent::CacheMissChanged { thread, .. }
             | ExecutionEvent::ConversationPlanChanged { thread, .. },
         ) => Some(thread),
-        UiEvent::Teams(workbench_protocol::namespaces::teams::TeamsEvent::TeamChanged { team }) => {
-            Some(&team.thread)
-        }
         UiEvent::Lanes(workbench_protocol::namespaces::LanesEvent::LaneChanged {
             lane, ..
         }) => Some(lane.lead_thread_id.as_ref().unwrap_or(&lane.thread_id)),

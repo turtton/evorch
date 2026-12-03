@@ -477,7 +477,8 @@ fn opening_a_v84_close_backfills_the_archive_reason_without_reclosing() {
     {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
-            include_str!("../../undo/undo_v97.sql"),
+            include_str!("../../undo/undo_v98.sql"),
+            include_str!("../../src/migrations/v5.sql"),
             include_str!("../../undo/undo_v96.sql"),
             include_str!("../../undo/undo_v95.sql"),
             include_str!("../../undo/undo_v94.sql"),

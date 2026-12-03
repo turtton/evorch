@@ -159,7 +159,6 @@ fn projection(record: &RunRecoveryRecord, thread: &str) -> Value {
             "settings_reference": CORE_RECOVERY_SETTINGS_REFERENCE,
             "policy": serde_json::to_value(ResumePolicy::CoreOwned).unwrap(),
             "goal_id": null,
-            "team": null,
             "lane": null,
         })
     );
