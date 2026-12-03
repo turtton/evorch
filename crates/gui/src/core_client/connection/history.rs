@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex};
 use workbench_client::WorkbenchClient;
 use workbench_protocol::namespaces::{ConversationQuery, ConversationReply};
 use workbench_protocol::{
+    errors::ErrorCode,
     ids::{PageCursor, RunId, ThreadId},
     queries::{HistoryDirection, PageRequest, Query, QueryReply, ReadCommittedHistory},
+    views::CommittedMessage,
 };
 
 use super::{Shared, failure_reason, queue, update};
@@ -76,27 +78,21 @@ async fn refresh(
     let Some(reach) = reach else {
         return read(client, shared, ctx, thread, run, false).await;
     };
-    let mut pages = Vec::new();
-    let mut cursor = None;
-    let next_cursor = loop {
-        let reply = query_page(client, &thread, run.as_ref(), cursor).await;
-        let Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) = reply else {
-            update(shared, ctx, |s| {
-                s.status = format!("Could not read the history: {}", failure_reason(&reply));
-            });
-            return;
-        };
-        let reached = page
-            .items
-            .iter()
-            .any(|message| message.run == reach.0 && message.index == reach.1);
-        pages.push(page.items);
-        match page.next_cursor {
-            Some(next) if !reached => cursor = Some(next),
-            next => break next,
+    // A refused cursor means the history changed again while it was read back, so the chain
+    // starts over from the newest page once. A second refusal leaves what is shown as it is.
+    let mut restarted = false;
+    let (rows, next_cursor) = loop {
+        match read_back(client, &thread, run.as_ref(), &reach).await {
+            Ok(chain) => break chain,
+            Err(Unread::Stale(_)) if !std::mem::replace(&mut restarted, true) => (),
+            Err(Unread::Stale(reason) | Unread::Failed(reason)) => {
+                update(shared, ctx, |s| {
+                    s.status = format!("Could not read the history: {reason}");
+                });
+                return;
+            }
         }
     };
-    let rows: Vec<_> = pages.into_iter().rev().flatten().collect();
     update(shared, ctx, |s| {
         if run
             .as_ref()
@@ -114,6 +110,50 @@ async fn refresh(
     if run.is_none() {
         queue::read_receipts(client, shared, ctx, thread).await;
     }
+}
+
+/// Why a history could not be read back to the row it reached; the text is what the status
+/// shows.
+enum Unread {
+    /// The core refused a cursor: the history changed since it was issued.
+    Stale(String),
+    Failed(String),
+}
+
+/// One walk from the newest page of a history to the page that holds `reach`, or to the
+/// oldest page. Gives the rows, oldest first, and the cursor of the oldest page.
+async fn read_back(
+    client: &WorkbenchClient,
+    thread: &ThreadId,
+    run: Option<&(RunId, RunGeneration)>,
+    reach: &(RunId, workbench_protocol::wire::Sequence),
+) -> Result<(Vec<CommittedMessage>, Option<PageCursor>), Unread> {
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    let next_cursor = loop {
+        let reply = query_page(client, thread, run, cursor.take()).await;
+        let Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) = reply else {
+            let reason = failure_reason(&reply);
+            return Err(match reply {
+                Err(workbench_client::ClientError::Server(error))
+                    if error.code == ErrorCode::Conflict =>
+                {
+                    Unread::Stale(reason)
+                }
+                _ => Unread::Failed(reason),
+            });
+        };
+        let reached = page
+            .items
+            .iter()
+            .any(|message| message.run == reach.0 && message.index == reach.1);
+        pages.push(page.items);
+        match page.next_cursor {
+            Some(next) if !reached => cursor = Some(next),
+            next => break next,
+        }
+    };
+    Ok((pages.into_iter().rev().flatten().collect(), next_cursor))
 }
 
 async fn query_page(
@@ -721,5 +761,184 @@ mod tests {
     #[tokio::test]
     async fn a_reminder_change_leaves_a_runs_older_reads_working() {
         a_reminder_change_leaves_older_reads_working(true).await;
+    }
+
+    /// Rows 5..=12 shown in two pages, with the cursor of the page before row 5.
+    fn shown_before_delivery(shared: &Arc<Mutex<Shared>>, scope_is_run: bool) {
+        let mut state = shared.lock().unwrap();
+        let rows = |range: std::ops::RangeInclusive<u64>| range.map(row).collect::<Vec<_>>();
+        let page = |rows, cursor: &str| Page {
+            items: rows,
+            next_cursor: Some(PageCursor::new(cursor).unwrap()),
+            snapshot_revision: Revision(2),
+        };
+        if scope_is_run {
+            let cache = &mut state.cache;
+            cache.run_history_page("run-a", page(rows(9..=12), "old-8"), false);
+            cache.run_history_page("run-a", page(rows(5..=8), "old-4"), true);
+        } else {
+            let cache = &mut state.cache;
+            cache.history_page("thr-1", page(rows(9..=12), "old-8"), false);
+            cache.history_page("thr-1", page(rows(5..=8), "old-4"), true);
+        }
+    }
+
+    /// The reply of a core whose snapshot changes while a history is read back: the first
+    /// `times` reads of the cursor `refused` are a conflict, as a cursor of the snapshot
+    /// before the change is, and any other read is answered from the new snapshot.
+    fn changing_snapshot(
+        cursor: Option<&str>,
+        refused: &str,
+        times: usize,
+        seen: &mut usize,
+    ) -> ReplyResult {
+        if cursor == Some(refused) && *seen < times {
+            *seen += 1;
+            return after_delivery(Some("stale"));
+        }
+        after_delivery(cursor)
+    }
+
+    /// Reads the history again, answering what it asks until it returns, and gives the
+    /// cursors of its history reads in order. The input receipts that follow a thread's
+    /// are answered with an unusable reply.
+    async fn refreshed(
+        client: &WorkbenchClient,
+        core: &mut workbench_client::fake::FakeServer,
+        shared: &Arc<Mutex<Shared>>,
+        scope: Option<(RunId, RunGeneration)>,
+        mut answer: impl FnMut(Option<&str>) -> ReplyResult,
+    ) -> Vec<Option<String>> {
+        let (thread, _) = ids();
+        let ctx = egui::Context::default();
+        let asked_run = scope.as_ref().map(|(run, _)| run.clone());
+        let (done, mut finished) = tokio::sync::oneshot::channel::<()>();
+        let refreshing = async {
+            refresh(client, shared, &ctx, thread, scope).await;
+            done.send(()).unwrap();
+        };
+        let answering = async {
+            let mut asked = Vec::new();
+            loop {
+                tokio::select! {
+                    request = core.recv_request() => {
+                        let request = request.unwrap();
+                        let is_history_read = matches!(
+                            &request.body,
+                            workbench_protocol::envelope::RequestBody::Query(
+                                Query::Conversation(ConversationQuery::ReadCommittedHistory(_))
+                            )
+                        );
+                        if is_history_read {
+                            let cursor = asked_cursor(&request, asked_run.as_ref());
+                            core.reply(&request.request_id, answer(cursor.as_deref()));
+                            asked.push(cursor);
+                        } else {
+                            core.reply(&request.request_id, unusable());
+                        }
+                    }
+                    _ = &mut finished => break asked,
+                }
+            }
+        };
+        tokio::join!(refreshing, answering).1
+    }
+
+    fn cursors(asked: &[Option<&str>]) -> Vec<Option<String>> {
+        asked
+            .iter()
+            .map(|cursor| cursor.map(str::to_owned))
+            .collect()
+    }
+
+    // Given: a thread (or a run) shown with rows 5..=12, and a reminder that fires
+    // When: the snapshot changes while the history is read back, so the core refuses the
+    //       cursor of the second page once
+    // Then: the history is read again from the newest page, the rows stay, the card is in
+    //       once, and reading further back with the new cursor returns the rows before
+    async fn a_conflict_while_reading_back_starts_again_from_the_newest_page(scope_is_run: bool) {
+        let (thread, run) = ids();
+        let shared = connected();
+        let generation = keep(&shared);
+        let scope = scope_is_run.then(|| (run.clone(), generation));
+        shown_before_delivery(&shared, scope_is_run);
+        let (client, mut core) = connect().await;
+        let asked_run = scope_is_run.then_some(&run);
+        let mut refused = 0;
+        let asked = refreshed(&client, &mut core, &shared, scope.clone(), |cursor| {
+            changing_snapshot(cursor, "new-9", 1, &mut refused)
+        })
+        .await;
+        assert_eq!(
+            asked,
+            cursors(&[None, Some("new-9"), None, Some("new-9"), Some("new-5")])
+        );
+        let (rows, cursor) = kept(&shared, asked_run);
+        assert_eq!(rows, (2..=13).collect::<Vec<_>>());
+        assert_eq!(cursor.as_deref(), Some("new-1"));
+        let cards = {
+            let state = shared.lock().unwrap();
+            let history = match asked_run {
+                None => &state.cache.history["thr-1"],
+                Some(run) => &state.cache.run_history[run.as_str()],
+            };
+            history.iter().filter(|m| m.reminder.is_some()).count()
+        };
+        assert_eq!(cards, 1);
+
+        let ctx = egui::Context::default();
+        tokio::join!(read(&client, &shared, &ctx, thread, scope, true), async {
+            let request = core.recv_request().await.unwrap();
+            let cursor = asked_cursor(&request, asked_run);
+            assert_eq!(cursor.as_deref(), Some("new-1"));
+            core.reply(&request.request_id, after_delivery(cursor.as_deref()));
+        },);
+        let (rows, cursor) = kept(&shared, asked_run);
+        assert_eq!(rows, (0..=13).collect::<Vec<_>>());
+        assert_eq!(cursor, None);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_while_reading_a_threads_history_back_starts_again() {
+        a_conflict_while_reading_back_starts_again_from_the_newest_page(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_conflict_while_reading_a_runs_history_back_starts_again() {
+        a_conflict_while_reading_back_starts_again_from_the_newest_page(true).await;
+    }
+
+    // Given: a thread (or a run) shown with rows 5..=12, and a reminder that fires
+    // When: the core refuses the cursor of the second page again on the second walk
+    // Then: it is not walked a third time: the rows and the cursor stay as they were, and
+    //       the status says the read failed
+    async fn a_second_conflict_leaves_the_history_as_it_was(scope_is_run: bool) {
+        let (_, run) = ids();
+        let shared = connected();
+        let generation = keep(&shared);
+        let scope = scope_is_run.then(|| (run.clone(), generation));
+        shown_before_delivery(&shared, scope_is_run);
+        let (client, mut core) = connect().await;
+        let mut refused = 0;
+        let asked = refreshed(&client, &mut core, &shared, scope, |cursor| {
+            changing_snapshot(cursor, "new-9", 2, &mut refused)
+        })
+        .await;
+        assert_eq!(asked, cursors(&[None, Some("new-9"), None, Some("new-9")]));
+        let (rows, cursor) = kept(&shared, scope_is_run.then_some(&run));
+        assert_eq!(rows, (5..=12).collect::<Vec<_>>());
+        assert_eq!(cursor.as_deref(), Some("old-4"));
+        let state = shared.lock().unwrap();
+        assert!(state.status.starts_with("Could not read the history"));
+    }
+
+    #[tokio::test]
+    async fn a_second_conflict_leaves_a_threads_history_as_it_was() {
+        a_second_conflict_leaves_the_history_as_it_was(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_second_conflict_leaves_a_runs_history_as_it_was() {
+        a_second_conflict_leaves_the_history_as_it_was(true).await;
     }
 }
