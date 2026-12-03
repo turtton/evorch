@@ -1,5 +1,5 @@
 //! The input of a product configuration through the `agent-sdk` backend, measured
-//! offline (ADR 0048, stage-1 completion for stage 2's `T_max`). The product's own
+//! offline (ADR 0048, stage-1 product input size, not a token measurement). The product's own
 //! instructions and tools (the standard tool set and the runtime's meta operations
 //! for the role) go through the real routing, runtime and bundle; a loopback mock
 //! records what the Claude Code process actually sent. The same conversation through
@@ -274,14 +274,14 @@ async fn product_input_of_the_sdk_backend_against_native() {
         rows.extend(native_rows(role, label).await);
     }
     eprintln!(
-        "T_MAX_TABLE counting: bytes of system+tools+messages (billing header and cache_control excluded); tokens = ceil(bytes/{BYTES_PER_TOKEN}), an estimate, not a tokenizer count"
+        "INPUT_SIZE counting: bytes of system+tools+messages (billing header and cache_control excluded); tokens = ceil(bytes/{BYTES_PER_TOKEN}), an estimate, not a tokenizer count"
     );
     eprintln!(
-        "T_MAX_TABLE backend role turn system_bytes tools_bytes messages_bytes total_bytes est_tokens"
+        "INPUT_SIZE backend role turn system_bytes tools_bytes messages_bytes total_bytes est_tokens"
     );
     for row in &rows {
         eprintln!(
-            "T_MAX_TABLE {} {} {} {} {} {} {} {}",
+            "INPUT_SIZE {} {} {} {} {} {} {} {}",
             row.backend,
             row.role,
             row.turn,
@@ -300,7 +300,7 @@ async fn product_input_of_the_sdk_backend_against_native() {
             .unwrap()
     };
     eprintln!(
-        "T_MAX_TABLE max sdk={} bytes (~{} tokens) native={} bytes (~{} tokens)",
+        "INPUT_SIZE max sdk={} bytes (~{} tokens) native={} bytes (~{} tokens)",
         max("agent-sdk"),
         max("agent-sdk").div_ceil(BYTES_PER_TOKEN),
         max("native"),
