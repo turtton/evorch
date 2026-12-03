@@ -1,6 +1,6 @@
 //! run の永続化 writer と読み取り接続。
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use storage::{
     Database, RunContextRecord, RunLedgerEntry, StorageConfig, StorageError, StorageHandle,
@@ -19,6 +19,14 @@ pub enum RunStoreOpenError {
     /// The database holds a run ID this build cannot parse.
     #[error("a persisted run ID is invalid: {0}")]
     InvalidPersistedRunId(#[source] ParseRunIdError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LearningWindowError {
+    #[error("run store database lock failed: {0}")]
+    Lock(#[source] PoisonError<()>),
+    #[error("{0}")]
+    Storage(#[from] StorageError),
 }
 
 pub struct RunStore {
@@ -234,24 +242,18 @@ impl RunStore {
         Ok(result)
     }
 
-    pub(crate) fn learning_source_contexts(
+    pub(crate) fn learning_window(
         &self,
-        root: RunId,
-    ) -> Result<Vec<RunContextRecord>, StorageError> {
-        self.database
-            .lock()
-            .map_err(|error| StorageError::Io(error.to_string()))?
-            .learning_source_contexts(&root.to_string())
-    }
-
-    pub(crate) fn learning_lineage_contexts(
-        &self,
-        roots: &[String],
-    ) -> Result<Vec<RunContextRecord>, StorageError> {
-        self.database
-            .lock()
-            .map_err(|error| StorageError::Io(error.to_string()))?
-            .learning_lineage_contexts(roots)
+        primary: &str,
+        related: &[String],
+    ) -> Result<storage::LearningWindow, LearningWindowError> {
+        let db = self.database.lock().map_err(|poisoned| {
+            // Error::source requires a 'static cause, so it cannot carry the
+            // borrowed guard. Retain the poison error with a unit payload.
+            drop(poisoned.into_inner());
+            LearningWindowError::Lock(PoisonError::new(()))
+        })?;
+        Ok(db.learning_window(primary, related)?)
     }
 
     pub(crate) fn user_question(
@@ -917,5 +919,45 @@ mod open_tests {
         assert!(matches!(error, RunStoreOpenError::Storage(_)), "{error:?}");
         let source = error.source().expect("the storage error is the source");
         assert!(source.downcast_ref::<StorageError>().is_some());
+    }
+}
+
+#[cfg(test)]
+mod learning_window_tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn learning_window_preserves_storage_and_lock_causes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            db_path: dir.path().join("learning.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let store = RunStore::open(&config, storage.handle()).unwrap();
+        let missing = "missing-root";
+        let Err(error) = store.learning_window(missing, &[]) else {
+            panic!("a missing root must not yield a window");
+        };
+        assert!(
+            error
+                .source()
+                .is_some_and(|source| source.is::<StorageError>())
+        );
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.database.lock().unwrap();
+            panic!("poison the run store lock");
+        }));
+        assert!(panic.is_err());
+        let Err(error) = store.learning_window(missing, &[]) else {
+            panic!("a poisoned lock must not yield a window");
+        };
+        assert!(
+            error
+                .source()
+                .is_some_and(|source| source.is::<PoisonError<()>>())
+        );
     }
 }

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use providers::{ContentBlock, Message, ToolResultContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage::memory::LessonScope;
@@ -68,21 +69,27 @@ struct ReviewStaging {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SourceSnapshot {
     runs: BTreeMap<String, SourceRun>,
+    omitted_runs: usize,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SourceRun {
     parent_run_id: Option<String>,
     phase: String,
+    revision: u64,
+    message_count: usize,
+    selected_count: usize,
+    // Inclusive ordinal ranges, independent of the visible-block filter.
+    selected_ordinals: Vec<[usize; 2]>,
     records: Vec<SourceRecord>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SourceRecord {
-    reference: String,
-    role: String,
-    kind: String,
-    content: String,
+    ordinal: usize,
+    block: usize,
+    role: providers::Role,
+    content: ContentBlock,
 }
 
 #[derive(Deserialize)]
@@ -172,10 +179,13 @@ impl AgentRuntime {
             .run_store
             .get()
             .ok_or("persisted run context is required for learning")?;
-        let records = store
-            .learning_source_contexts(source)
+        let window = store
+            .learning_window(&source.to_string(), &[])
             .map_err(|error| error.to_string())?;
-        Ok(Arc::new(SourceSnapshot::from_records(source, records)?))
+        if window.primary_phase != "Done" {
+            return Err("learning source must be a successfully completed root run".into());
+        }
+        Ok(Arc::new(SourceSnapshot::from_window(window)?))
     }
 
     /// Capture evidence before the completed conversation can accept another turn.
@@ -183,28 +193,15 @@ impl AgentRuntime {
         &self,
         goal: &event_bus::ThreadGoalSnapshot,
     ) -> Result<Arc<SourceSnapshot>, String> {
-        let mut roots = goal.related_root_run_ids.clone();
-        roots.push(goal.root_run_id.clone());
-        roots.sort();
-        roots.dedup();
         let store = self
             .shared
             .run_store
             .get()
             .ok_or("persisted run context is required for learning")?;
-        let records = store
-            .learning_lineage_contexts(&roots)
+        let window = store
+            .learning_window(&goal.root_run_id, &goal.related_root_run_ids)
             .map_err(|error| error.to_string())?;
-        for root in &roots {
-            let record = records
-                .iter()
-                .find(|record| &record.run_id == root)
-                .ok_or("goal root has no persisted context")?;
-            if record.parent_run_id.is_some() {
-                return Err("goal learning source must be a root run".into());
-            }
-        }
-        Ok(Arc::new(SourceSnapshot::from_contexts(records)?))
+        Ok(Arc::new(SourceSnapshot::from_window(window)?))
     }
 
     pub(crate) fn seed_learning_snapshot(
@@ -269,15 +266,7 @@ impl AgentRuntime {
         if review {
             return Err("extraction source snapshot is unavailable".into());
         }
-        let store = self
-            .shared
-            .run_store
-            .get()
-            .ok_or("persisted run context is required for learning")?;
-        let records = store
-            .learning_source_contexts(source)
-            .map_err(|error| error.to_string())?;
-        let snapshot = Arc::new(SourceSnapshot::from_records(source, records)?);
+        let snapshot = self.freeze_run_learning(source)?;
         let mut staging = self
             .shared
             .lesson_staging
@@ -513,76 +502,73 @@ impl SourceSnapshot {
         serde_json::from_str(json).map_err(|error| error.to_string())
     }
 
-    fn from_records(
-        source: RunId,
-        records: Vec<storage::RunContextRecord>,
-    ) -> Result<Self, String> {
-        let source_id = source.to_string();
-        let root = records
-            .iter()
-            .find(|record| record.run_id == source_id)
-            .ok_or("source run has no persisted context")?;
-        if root.parent_run_id.is_some() || root.terminal_phase != "Done" {
-            return Err("learning source must be a successfully completed root run".into());
-        }
-        Self::from_contexts(records)
+    pub(crate) fn has_evidence(&self) -> bool {
+        self.runs.values().any(|run| !run.records.is_empty())
     }
 
-    fn from_contexts(records: Vec<storage::RunContextRecord>) -> Result<Self, String> {
+    fn from_window(window: storage::LearningWindow) -> Result<Self, String> {
         let mut runs = BTreeMap::new();
-        for record in records {
-            // Learning stages cannot become the evidence of another learning stage.
-            let config: Value =
-                serde_json::from_str(&record.config_json).map_err(|error| error.to_string())?;
-            if config
-                .get("non_restorable_reason")
-                .and_then(Value::as_str)
-                .is_some_and(|reason| reason.contains("learning_purpose"))
-            {
-                continue;
-            }
-            let messages: Vec<providers::Message> =
-                serde_json::from_str(&record.messages_json).map_err(|error| error.to_string())?;
+        for run in window.runs {
+            let selected_count = run.messages.len();
+            let mut selected_ordinals: Vec<[usize; 2]> = Vec::new();
             let mut visible = Vec::new();
-            for (message_index, message) in messages.into_iter().enumerate() {
-                let role = match message.role {
-                    providers::Role::System => continue,
-                    providers::Role::User => "user",
-                    providers::Role::Assistant => "assistant",
-                };
-                for (block_index, block) in message.content.into_iter().enumerate() {
-                    let (kind, content) = match block {
-                        providers::ContentBlock::Text { text } => ("text", text),
-                        providers::ContentBlock::ToolUse { id, name, input } => ("tool_use", json!({"id":id,"name":name,"input":input}).to_string()),
-                        providers::ContentBlock::ToolResult { tool_call_id, content, is_error } => ("tool_result", json!({"tool_call_id":tool_call_id,"content":content.iter().map(|part| providers::ToolResultContent::Text { text: part.text_or_image_note().into_owned() }).collect::<Vec<_>>(),"is_error":is_error}).to_string()),
-                        providers::ContentBlock::Compaction { .. } => {
-                            tracing::warn!("この処理では compaction block をスキップします");
-                            continue
+            for (ordinal, value) in run.messages {
+                if let Some(range) = selected_ordinals
+                    .last_mut()
+                    .filter(|range| range[1] + 1 == ordinal)
+                {
+                    range[1] = ordinal;
+                } else {
+                    selected_ordinals.push([ordinal, ordinal]);
+                }
+                let message: Message =
+                    serde_json::from_value(value).map_err(|error| error.to_string())?;
+                if message.role == providers::Role::System {
+                    continue;
+                }
+                for (block, mut content) in message.content.into_iter().enumerate() {
+                    match &mut content {
+                        ContentBlock::Text { .. } | ContentBlock::ToolUse { .. } => {}
+                        ContentBlock::ToolResult { content, .. } => {
+                            for part in content {
+                                if matches!(part, ToolResultContent::Image { .. }) {
+                                    *part = ToolResultContent::Text {
+                                        text: part.text_or_image_note().into_owned(),
+                                    };
+                                }
+                            }
                         }
-                        providers::ContentBlock::Reasoning { .. }
-                        | providers::ContentBlock::Anthropic { .. } | providers::ContentBlock::ResponsesReasoning { .. } | providers::ContentBlock::Image { .. } => continue,
-                    };
+                        ContentBlock::Compaction { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::Anthropic { .. }
+                        | ContentBlock::ResponsesReasoning { .. }
+                        | ContentBlock::Image { .. } => continue,
+                    }
                     visible.push(SourceRecord {
-                        reference: format!(
-                            "{}@{}:m{message_index}:b{block_index}",
-                            record.run_id, record.updated_at_ns
-                        ),
-                        role: role.to_owned(),
-                        kind: kind.to_owned(),
+                        ordinal,
+                        block,
+                        role: message.role,
                         content,
                     });
                 }
             }
             runs.insert(
-                record.run_id,
+                run.run_id,
                 SourceRun {
-                    parent_run_id: record.parent_run_id,
-                    phase: record.terminal_phase,
+                    parent_run_id: run.parent_run_id,
+                    phase: run.phase,
+                    revision: run.revision,
+                    message_count: run.message_count,
+                    selected_count,
+                    selected_ordinals,
                     records: visible,
                 },
             );
         }
-        Ok(Self { runs })
+        Ok(Self {
+            runs,
+            omitted_runs: window.omitted_runs,
+        })
     }
 
     fn page(&self, args: InspectSourceArgs) -> Result<(Value, Vec<String>), String> {
@@ -596,14 +582,23 @@ impl SourceSnapshot {
             if args.offset > self.runs.len() {
                 return Err("offset exceeds run count".into());
             }
-            let runs: Vec<_> = self.runs.iter().skip(args.offset).take(args.limit).map(|(id, run)| json!({
-                "run_id":id,"parent_run_id":run.parent_run_id,"phase":run.phase,"record_count":run.records.len()
-            })).collect();
+            let runs: Vec<_> = self
+                .runs
+                .iter()
+                .skip(args.offset)
+                .take(args.limit)
+                .map(|(id, run)| {
+                    json!({
+                        "run_id":id,"parent_run_id":run.parent_run_id,"phase":run.phase,
+                        "record_count":run.records.len(),"message_window":run.window_summary(),
+                    })
+                })
+                .collect();
             let next = args.offset + runs.len();
-            return Ok((
-                json!({"runs":runs,"next_offset":(next < self.runs.len()).then_some(next),"total":self.runs.len()}),
-                Vec::new(),
-            ));
+            let output = json!({"runs":runs,"omitted_runs":self.omitted_runs,
+                "next_offset":(next < self.runs.len()).then_some(next),"total":self.runs.len()});
+            bound_output(&output)?;
+            return Ok((output, Vec::new()));
         };
         let run = self
             .runs
@@ -620,16 +615,53 @@ impl SourceSnapshot {
             args.limit
         };
         for (index, record) in run.records.iter().enumerate().skip(args.offset).take(limit) {
+            let (kind, text) = match &record.content {
+                ContentBlock::Text { text } => ("text", std::borrow::Cow::Borrowed(text.as_str())),
+                ContentBlock::ToolUse { id, name, input } => (
+                    "tool_use",
+                    json!({"id":id,"name":name,"input":input})
+                        .to_string()
+                        .into(),
+                ),
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } => (
+                    "tool_result",
+                    json!({"tool_call_id":tool_call_id,"content":content,"is_error":is_error})
+                        .to_string()
+                        .into(),
+                ),
+                _ => return Err("unexpected content in learning snapshot".into()),
+            };
+            let reference = format!(
+                "{run_id}@{}:m{}:b{}",
+                run.revision, record.ordinal, record.block
+            );
             let (content, next_content_offset) =
-                byte_slice(&record.content, args.content_offset, SOURCE_CHUNK_BYTES)?;
-            selected.push(json!({"offset":index,"reference":record.reference,"role":record.role,"kind":record.kind,
+                byte_slice(&text, args.content_offset, SOURCE_CHUNK_BYTES)?;
+            selected.push(json!({"offset":index,"reference":reference,"role":record.role,"kind":kind,
                 "content":content,"content_offset":args.content_offset,"next_content_offset":next_content_offset}));
-            references.push(record.reference.clone());
+            references.push(reference);
         }
         let next = args.offset + selected.len();
-        let output = json!({"run_id":run_id,"records":selected,"next_offset":(next < run.records.len()).then_some(next),"total":run.records.len()});
+        let output = json!({"run_id":run_id,"records":selected,"message_window":run.window_summary(),
+            "omitted_runs":self.omitted_runs,"next_offset":(next < run.records.len()).then_some(next),"total":run.records.len()});
         bound_output(&output)?;
         Ok((output, references))
+    }
+}
+
+impl SourceRun {
+    fn window_summary(&self) -> Value {
+        json!({
+            "selected_messages": self.selected_count,
+            "omitted_messages": self.message_count.saturating_sub(self.selected_count),
+            "first_ordinal": self.selected_ordinals.first().map(|range| range[0]),
+            "last_ordinal": self.selected_ordinals.last().map(|range| range[1]),
+            "range_count": self.selected_ordinals.len(),
+        })
     }
 }
 

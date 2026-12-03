@@ -4810,6 +4810,14 @@ async fn learning_wire_case(retry: bool) {
             "inspect_learning_source",
             ["{}"],
         ),
+        ScriptedResponse::tool_call(
+            "inspect-child",
+            MODEL,
+            0,
+            "inspect-child",
+            "inspect_learning_source",
+            [r#"{"run_id":"run-10128"}"#],
+        ),
         text_response("No reusable lesson"),
         text_response("Follow-up answer"),
     ]);
@@ -4840,6 +4848,23 @@ async fn learning_wire_case(retry: bool) {
             Some("learning-wire".into()),
         ));
     let root = harness.runtime.reserve_run_id();
+    // Use a real over-limit lineage, with the last (newest) child still visible.
+    for index in 10001..=10128 {
+        let run_id = format!("run-{index}");
+        storage.handle().upsert_run_context(&storage::RunContextRecord {
+            name: run_id.clone(),
+            run_id,
+            role: "worker".into(),
+            parent_run_id: Some(root.to_string()),
+            config_json: "{}".into(),
+            checkpoints_json: "[]".into(),
+            messages_json: json!([{"role":"user","content":[{"type":"text","text":"retained child evidence"}]}]).to_string(),
+            host_inputs_json: "[]".into(),
+            terminal_phase: "Done".into(),
+            restorable: false,
+            updated_at_ns: index,
+        }).unwrap();
+    }
     harness
         .runtime
         .bind_thread_root("learning-cache", root)
@@ -4900,13 +4925,33 @@ async fn learning_wire_case(retry: bool) {
     events.extend(through_phase(&mut harness.receiver, root, AgentRunPhase::Waiting).await);
     let requests = chat_requests(&harness);
     let offset = usize::from(retry);
-    assert_eq!(requests.len(), 6 + offset);
+    assert_eq!(requests.len(), 7 + offset);
     assert_eq!(harness.mock.remaining_scripts(), 0);
-    // The internal extraction occupies wire calls 3/4, not the conversation.
+    // The internal extraction occupies wire calls 3/4/5, not the conversation.
     // Independent wire assertions and input-derived mock hits both guard reuse.
-    for (before, after) in [(0, 1), (1, 2), (2, 5 + offset), (3 + offset, 4 + offset)] {
+    for (before, after) in [
+        (0, 1),
+        (1, 2),
+        (2, 6 + offset),
+        (3 + offset, 4 + offset),
+        (4 + offset, 5 + offset),
+    ] {
         assert_append_only(CacheProtocol::OpenAi, &requests[before], &requests[after]).unwrap();
     }
+    let tool_reply = |call: &str| -> Value {
+        let message = requests[5 + offset]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == call)
+            .unwrap();
+        serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(tool_reply("inspect")["omitted_runs"], 1);
+    assert_eq!(
+        tool_reply("inspect-child")["records"][0]["content"],
+        "retained child evidence"
+    );
     assert_ne!(requests[2]["tools"], requests[3]["tools"]);
     if retry {
         assert_eq!(requests[3]["messages"], requests[4]["messages"]);
@@ -4933,6 +4978,37 @@ async fn learning_wire_case(retry: bool) {
             "conversation input prefix must remain cached"
         );
     }
+    let lesson_ids: std::collections::HashSet<_> = harness
+        .runtime
+        .list_agents()
+        .into_iter()
+        .filter(|run| run.category.as_deref() == Some("lesson"))
+        .map(|run| run.run_id.to_string())
+        .collect();
+    let mut lesson_usage = std::collections::HashMap::<_, Vec<_>>::new();
+    for event in &events {
+        if let EventKind::Provider(ProviderEvent::RequestCompleted {
+            run_id: Some(run),
+            input_tokens,
+            cache_read_tokens,
+            ..
+        }) = &event.kind
+            && lesson_ids.contains(run)
+        {
+            lesson_usage
+                .entry(run)
+                .or_default()
+                .push((*input_tokens, *cache_read_tokens));
+        }
+    }
+    let lesson_usage = lesson_usage
+        .values()
+        .find(|usage| usage.len() == 3)
+        .unwrap();
+    assert!(
+        lesson_usage.windows(2).all(|pair| pair[1].1 >= pair[0].0),
+        "the input-derived cache must retain internal learning requests: {lesson_usage:?}"
+    );
     assert_eq!(
         harness
             .runtime

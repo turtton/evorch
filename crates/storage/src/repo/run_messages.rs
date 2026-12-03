@@ -561,28 +561,7 @@ pub(crate) fn load_messages(
                 format!("message {expected} is missing (found ordinal {ordinal})"),
             ));
         }
-        let owner = format!("message run={run_id} ordinal={ordinal}");
-        let codec: i64 = row.get(1)?;
-        let ValueRef::Blob(skeleton) = row.get_ref(2)? else {
-            return Err(unresolved(&owner, None, BodyUnresolvedReason::MalformedRow));
-        };
-        let mut message: Value =
-            serde_json::from_str(&decode_skeleton(codec, skeleton, &owner)?)
-                .map_err(|_| corrupt(run_id, format!("message {ordinal} is not valid JSON")))?;
-        resolve_in_place(&mut message, &owner, &mut |token| {
-            load_blob(conn, token, &owner)
-        })?;
-        let text = to_json(&message)?;
-        let plain_len: i64 = row.get(3)?;
-        if i64::try_from(text.len()).ok() != Some(plain_len) {
-            return Err(corrupt(
-                run_id,
-                format!(
-                    "message {ordinal} is {} bytes, its row says {plain_len}",
-                    text.len()
-                ),
-            ));
-        }
+        let (_, text) = decode_message(conn, run_id, ordinal, row)?;
         messages.push(text);
         expected += 1;
     }
@@ -593,6 +572,121 @@ pub(crate) fn load_messages(
         ));
     }
     Ok(messages)
+}
+
+// Row columns 1..=3 are codec, skeleton and the original serialized length.
+fn decode_message(
+    conn: &Connection,
+    run_id: &str,
+    ordinal: i64,
+    row: &Row<'_>,
+) -> Result<(Value, String), StorageError> {
+    let owner = format!("message run={run_id} ordinal={ordinal}");
+    let codec: i64 = row.get(1)?;
+    let ValueRef::Blob(skeleton) = row.get_ref(2)? else {
+        return Err(unresolved(&owner, None, BodyUnresolvedReason::MalformedRow));
+    };
+    let mut message: Value = serde_json::from_str(&decode_skeleton(codec, skeleton, &owner)?)
+        .map_err(|_| corrupt(run_id, format!("message {ordinal} is not valid JSON")))?;
+    resolve_in_place(&mut message, &owner, &mut |token| {
+        load_blob(conn, token, &owner)
+    })?;
+    let text = to_json(&message)?;
+    let plain_len: i64 = row.get(3)?;
+    if i64::try_from(text.len()).ok() != Some(plain_len) {
+        return Err(corrupt(
+            run_id,
+            format!(
+                "message {ordinal} is {} bytes, its row says {plain_len}",
+                text.len()
+            ),
+        ));
+    }
+    Ok((message, text))
+}
+
+/// Verify the ordinal layout and original JSON-array byte count without reading
+/// any skeleton or blob. The unique (run_id, ordinal) key makes count + ends
+/// sufficient to detect gaps, negative ordinals and extra rows.
+pub(crate) fn validate_message_metadata(
+    conn: &Connection,
+    run_id: &str,
+    count: usize,
+    messages_len: i64,
+) -> Result<(), StorageError> {
+    let (actual, min, max, bytes, malformed): (usize, Option<i64>, Option<i64>, i64, bool) = conn
+        .prepare_cached(
+            "SELECT COUNT(*), MIN(ordinal), MAX(ordinal), COALESCE(SUM(plain_len + 1), 0), \
+             COALESCE(MAX(plain_len < 1 OR typeof(plain_len) <> 'integer' \
+                   OR typeof(msg_sha256) <> 'blob' OR length(msg_sha256) <> 32), 0) \
+             FROM run_messages WHERE run_id = ?1",
+        )?
+        .query_row([run_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+    let ends = count > 0 && min == Some(0) && max == Some(len_i64(count - 1, "message ordinal")?);
+    if actual != count
+        || (count != 0 && !ends)
+        || malformed
+        || bytes.checked_add(if count == 0 { 2 } else { 1 }) != Some(messages_len)
+    {
+        return Err(corrupt(
+            run_id,
+            "message metadata does not match the header",
+        ));
+    }
+    Ok(())
+}
+
+/// The newest whole message that can fit, below an exclusive ordinal cursor.
+pub(crate) fn next_learning_message(
+    conn: &Connection,
+    run_id: &str,
+    before: usize,
+    budget: i64,
+) -> Result<Option<(usize, i64)>, StorageError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT ordinal, plain_len FROM run_messages \
+         WHERE run_id = ?1 AND ordinal < ?2 AND plain_len <= ?3 ORDER BY ordinal DESC LIMIT 1",
+        )?
+        .query_row(
+            params![run_id, len_i64(before, "message ordinal")?, budget],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Resolve and verify only an ordinal selected by the metadata reader.
+pub(crate) fn load_learning_message(
+    conn: &Connection,
+    run_id: &str,
+    ordinal: usize,
+) -> Result<Value, StorageError> {
+    let ordinal = len_i64(ordinal, "message ordinal")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT ordinal, codec, skeleton, plain_len, msg_sha256 \
+         FROM run_messages WHERE run_id = ?1 AND ordinal = ?2",
+    )?;
+    let mut rows = stmt.query(params![run_id, ordinal])?;
+    let row = rows
+        .next()?
+        .ok_or_else(|| corrupt(run_id, format!("message {ordinal} is missing")))?;
+    let (message, text) = decode_message(conn, run_id, ordinal, row)?;
+    let sha: Vec<u8> = row.get(4)?;
+    if Sha256::digest(text.as_bytes()).as_slice() != sha {
+        return Err(corrupt(
+            run_id,
+            format!("message {ordinal} has an incorrect SHA-256"),
+        ));
+    }
+    Ok(message)
 }
 
 /// The messages array of a run, as the exact text that was saved.

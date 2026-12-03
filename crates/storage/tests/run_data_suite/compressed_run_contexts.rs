@@ -182,4 +182,16 @@ fn learning_source_limit_counts_plaintext_not_stored_bytes() {
     // When/Then: the oversized one is refused and the small one is read.
     assert!(db.learning_source_contexts("run-limit").is_err());
     assert_eq!(db.learning_source_contexts("run-ok").unwrap().len(), 1);
+    let bounded = db.learning_window("run-limit", &[]).unwrap();
+    let run = &bounded.runs[0];
+    assert!(run.messages.len() > 64);
+    assert!(run.messages.first().unwrap().0 > 0);
+    assert_eq!(run.messages.last().unwrap().0, run.message_count - 1);
+    let selected_bytes: usize = run
+        .messages
+        .iter()
+        .map(|(_, message)| message.to_string().len())
+        .sum();
+    let array_bytes = selected_bytes + run.messages.len() + 1;
+    assert!(array_bytes <= 16 * 1024 * 1024);
 }
