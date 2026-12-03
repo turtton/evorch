@@ -360,3 +360,46 @@ fn an_accepted_candidate_can_be_undone_like_any_edit() {
     assert!(undone.starts_with("version = 3\n"), "{undone:?}");
     assert!(screen.get_by_role(Role::MultilineTextInput).is_focused());
 }
+
+#[test]
+fn a_selection_closes_the_list_even_with_the_pointer_on_it_and_enter_is_not_taken() {
+    let mut screen = loaded('a');
+    type_into_document(&mut screen, "[diagnostics]\nlog_");
+    assert!(shown(&mut screen).is_some());
+    screen.get_by_label("log_dir").hover();
+    screen.run_steps(2);
+    assert!(shown(&mut screen).is_some(), "hovering alone keeps it");
+    press_with(&mut screen, egui::Modifiers::COMMAND, egui::Key::A);
+    assert_eq!(shown(&mut screen), None);
+    assert!(screen.query_by_label("log_dir").is_none());
+    press(&mut screen, egui::Key::Enter);
+    assert_eq!(draft(&mut screen), "\n", "Enter replaces the selection");
+    assert!(!draft_text_contains(&mut screen, "log_dir"));
+}
+
+#[test]
+fn a_paste_over_the_limit_closes_the_list_without_parsing_the_whole_text() {
+    let mut screen = loaded('a');
+    type_into_document(&mut screen, "");
+    let filler =
+        "# xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    // The cursor stays where it was (the start of the second line), under all the filler.
+    let near = format!(
+        "version = 3\n\n{}",
+        filler.repeat((MAX_DOCUMENT_BYTES - 300) / filler.len())
+    );
+    feature(&mut screen).draft.as_mut().unwrap().text = near;
+    screen.run_steps(2);
+    type_more(&mut screen, "[diag");
+    assert!(shown(&mut screen).is_some(), "under the limit it completes");
+    let before = parses(&mut screen);
+    screen.event(egui::Event::Paste("y".repeat(400)));
+    screen.run_steps(4);
+    assert!(draft(&mut screen).len() > MAX_DOCUMENT_BYTES);
+    assert_eq!(shown(&mut screen), None);
+    assert_eq!(
+        parses(&mut screen),
+        before,
+        "the frame that crosses the limit parses nothing"
+    );
+}

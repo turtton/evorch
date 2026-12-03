@@ -81,14 +81,14 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-/// The frame that draws the text for the first time.
+/// The frame that draws the text for the first time: the harness runs it while it is built, so the
+/// build is what is timed (the same set-up cost sits in both sides of the comparison).
 fn first_frame(bytes: usize) -> (Duration, Duration) {
     let (mut with, mut without) = (Vec::new(), Vec::new());
     for _ in 0..FIRST_FRAME_RUNS {
-        let mut harness = plain(synthetic(bytes));
-        without.push(timed(|| harness.step()).1);
-        let mut harness = boxed(synthetic(bytes));
-        with.push(timed(|| harness.step()).1);
+        let text = synthetic(bytes);
+        without.push(timed(|| plain(text.clone())).1);
+        with.push(timed(|| boxed(text)).1);
     }
     (percentile(&mut with, 50), percentile(&mut without, 50))
 }

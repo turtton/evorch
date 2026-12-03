@@ -108,7 +108,7 @@ impl SettingsFeature {
             self.editor.reset();
         }
         ui.label(muted(
-            "Completions open as you type; Ctrl+Space lists them at an empty word. Tab or Enter accepts, Esc closes.",
+            "Completions open as you type; Ctrl+Space lists them at an empty word. Enter accepts; Tab accepts a single candidate or moves between several; Esc closes.",
         ));
         ui.label(muted(
             icons::with_icon(

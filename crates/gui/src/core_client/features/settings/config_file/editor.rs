@@ -109,6 +109,10 @@ impl Editor {
         let ime_id = id.with("ime-composing");
         let ime = ime_composing(ui, ime_id);
         let focused = ui.memory(|memory| memory.has_focus(id));
+        // A selection is not a cursor: no list shows for it, whatever the pointer is over.
+        if cursor_of(ui.ctx(), id).is_some_and(|range| range.primary != range.secondary) {
+            self.open = None;
+        }
         if let Some(open) = &self.open {
             let pointer_on_list = self.popup.is_some_and(|rect| {
                 ui.input(|input| {
@@ -198,6 +202,14 @@ impl Editor {
         let focused = output.response.has_focus();
         ui.data_mut(|data| data.insert_temp(ime_id, ime && focused));
 
+        let selecting = output
+            .cursor_range
+            .is_some_and(|range| range.primary != range.secondary);
+        if text.len() > MAX_DOCUMENT_BYTES {
+            // A paste took the draft over the limit: from here it is a plain box again.
+            self.reset();
+            return;
+        }
         let range = output
             .cursor_range
             .filter(|range| range.primary == range.secondary);
@@ -209,6 +221,7 @@ impl Editor {
             self.dismissed = false;
         }
         match cursor {
+            _ if selecting => self.open = None,
             Some(cursor) if focused && !ime => {
                 let stale = self
                     .open
@@ -247,8 +260,13 @@ impl Editor {
                             picked = completion_list(ui, &open.items, open.selected);
                         });
                     ui.add_space(SP_2 / 2.0);
+                    let hint = if open.items.len() == 1 {
+                        "Tab or Enter accepts · Esc closes"
+                    } else {
+                        "Tab or ↑↓ selects · Enter accepts · Esc closes"
+                    };
                     ui.label(
-                        egui::RichText::new("Tab / Enter accepts · Esc closes")
+                        egui::RichText::new(hint)
                             .small()
                             .color(palette().TEXT_MUTED),
                     );
@@ -322,7 +340,9 @@ impl Editor {
         item: &CompletionItem,
     ) {
         let open = self.open.take();
-        let current = cursor_of(ctx, id).map(|range| range.primary.index.0);
+        let current = cursor_of(ctx, id)
+            .filter(|range| range.primary == range.secondary)
+            .map(|range| range.primary.index.0);
         let valid = open
             .as_ref()
             .is_some_and(|open| open.snapshot == *text && Some(open.cursor) == current)
