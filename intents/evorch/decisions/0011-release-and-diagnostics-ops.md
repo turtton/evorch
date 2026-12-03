@@ -19,11 +19,14 @@ grill backlog の「リリース・更新形態」「Diagnostics の Issue 化�
 
 ### Diagnostics Issue 化
 
-- harness bug と判断された診断の GitHub Issue 化は **送信前にユーザー確認を必須**とする（誤送信・情報漏洩リスクの防止）
-- 設定で **無効化可能**にする（config 項目 `diagnostics.auto_issue.enabled = false` 相当。設定アーキテクチャ確定後に正式定義）
+- GitHub Issue 投稿は設定 `[issue_submission].mode` で `disabled` / `confirm` / `auto` を選択でき、既定値は `confirm` とする
+- `disabled` は投稿しない。`confirm` は送信前にユーザー確認し、構造化された確定値と自由記述から秘密情報を除いた抜粋を含める。`auto` は利用者が明示的に有効にした場合に限り投稿し、構造化された確定値だけを含める。どのモードでも自由記述そのものは送信しない
 - デフォルトの Issue 化先は evorch リポジトリ。ユーザー指定 repo は設定で変更可能（同上、設定確定後に定義）
 
 ## Consequences
 
-- 設定アーキテクチャの backlog に「diagnostics / issue_target 設定項目」が追加される
-- 自己改善 loop（ADR 0006 系）の Issue 化ステップに「operator 承認ゲート」が入る
+- 自己改善 loop（ADR 0006 系）からの Issue 化にも `[issue_submission].mode` と上記の内容制約を適用する
+
+## 改訂履歴
+
+- 2026-12-03: 「Diagnostics Issue 化」と Consequences を、設定可能な投稿モードと内容制約に更新。利用者の回答（question-a23ddd8bf443f72dbed145ccbede6aa0）による。
