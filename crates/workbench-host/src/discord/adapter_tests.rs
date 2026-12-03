@@ -135,6 +135,62 @@ async fn mount_json(server: &MockServer, route: &str, body: Value) {
         .await;
 }
 
+const VIEW: u64 = 1 << 10;
+const HISTORY: u64 = 1 << 16;
+const ADMINISTRATOR: u64 = 1 << 3;
+
+async fn mount_status(server: &MockServer, route: &str, status: u16, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("{API}{route}")))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+fn channel_with(overwrites: Value) -> Value {
+    json!({"id": "200", "type": 0, "guild_id": "100", "permission_overwrites": overwrites})
+}
+
+fn guild_with(owner: &str, roles: Value) -> Value {
+    json!({"owner_id": owner, "roles": roles})
+}
+
+fn everyone(permissions: u64) -> Value {
+    json!({"id": "100", "permissions": permissions.to_string()})
+}
+
+fn bot_member(roles: Value) -> Value {
+    json!({"user": {"id": "300"}, "roles": roles})
+}
+
+fn overwrite(target: &str, kind: u8, allow: u64, deny: u64) -> Value {
+    json!({"id": target, "type": kind, "allow": allow.to_string(), "deny": deny.to_string()})
+}
+
+/// The three answers the permission derivation reads: the channel's overwrites, the guild's
+/// roles and the bot's own member (ID 300).
+async fn mount_access(server: &MockServer, everyone_bits: u64, overwrites: Value) {
+    mount_status(server, "/channels/200", 200, channel_with(overwrites)).await;
+    mount_guild_access(server, everyone_bits).await;
+}
+
+async fn mount_guild_access(server: &MockServer, everyone_bits: u64) {
+    mount_status(
+        server,
+        "/guilds/100",
+        200,
+        guild_with("1", json!([everyone(everyone_bits)])),
+    )
+    .await;
+    mount_status(
+        server,
+        "/guilds/100/members/300",
+        200,
+        bot_member(json!([])),
+    )
+    .await;
+}
+
 fn reply_for(binding: &DiscordBinding, epochs: &DiscordEpochs, text: &str) -> ConfirmedReply {
     let target = ScopedRef::issue(RefKind::Message, binding, epochs, id("900"));
     ConfirmedReply::new(binding, epochs, &target, text.into()).expect("a sendable reply")
@@ -148,10 +204,11 @@ async fn verify_accepts_only_the_bots_text_channel_with_the_content_intent() {
         mount_json(
             &server,
             "/channels/200",
-            json!({"id": "200", "type": 0, "guild_id": "100"}),
+            json!({"id": "200", "type": 0, "guild_id": "100", "permission_overwrites": []}),
         )
         .await;
         mount_json(&server, "/applications/@me", json!({"flags": flags})).await;
+        mount_guild_access(&server, VIEW | HISTORY).await;
         adapter.verify().await.expect("verified");
 
         for request in server.received_requests().await.unwrap() {
@@ -174,49 +231,49 @@ async fn verify_names_the_first_fact_that_does_not_hold() {
     let cases: [(Value, Value, Value, VerifyError); 8] = [
         (
             json!({"id": "301", "bot": true}),
-            json!({"id": "200", "type": 0, "guild_id": "100"}),
+            json!({"id": "200", "type": 0, "guild_id": "100", "permission_overwrites": []}),
             json!({"flags": 1 << 18}),
             VerifyError::BotMismatch,
         ),
         (
             json!({"id": "300"}),
-            json!({"id": "200", "type": 0, "guild_id": "100"}),
+            json!({"id": "200", "type": 0, "guild_id": "100", "permission_overwrites": []}),
             json!({"flags": 1 << 18}),
             VerifyError::BotMismatch,
         ),
         (
             json!({"id": "300", "bot": true}),
-            json!({"id": "200", "type": 11, "guild_id": "100"}),
+            json!({"id": "200", "type": 11, "guild_id": "100", "permission_overwrites": []}),
             json!({"flags": 1 << 18}),
             VerifyError::ChannelMismatch,
         ),
         (
             json!({"id": "300", "bot": true}),
-            json!({"id": "200", "type": 1}),
+            json!({"id": "200", "type": 1, "permission_overwrites": []}),
             json!({"flags": 1 << 18}),
             VerifyError::ChannelMismatch,
         ),
         (
             json!({"id": "300", "bot": true}),
-            json!({"id": "200", "type": 5, "guild_id": "100"}),
+            json!({"id": "200", "type": 5, "guild_id": "100", "permission_overwrites": []}),
             json!({"flags": 1 << 18}),
             VerifyError::ChannelMismatch,
         ),
         (
             json!({"id": "300", "bot": true}),
-            json!({"id": "200", "type": 0, "guild_id": "101"}),
+            json!({"id": "200", "type": 0, "guild_id": "101", "permission_overwrites": []}),
             json!({"flags": 1 << 18}),
             VerifyError::ChannelMismatch,
         ),
         (
             json!({"id": "300", "bot": true}),
-            json!({"id": "201", "type": 0, "guild_id": "100"}),
+            json!({"id": "201", "type": 0, "guild_id": "100", "permission_overwrites": []}),
             json!({"flags": 1 << 18}),
             VerifyError::ChannelMismatch,
         ),
         (
             json!({"id": "300", "bot": true}),
-            json!({"id": "200", "type": 0, "guild_id": "100"}),
+            json!({"id": "200", "type": 0, "guild_id": "100", "permission_overwrites": []}),
             json!({"flags": 1 << 17}),
             VerifyError::MessageContentIntentMissing,
         ),
@@ -324,6 +381,7 @@ async fn a_baseline_tells_an_empty_channel_from_a_missing_one() {
     let (server, adapter) = started().await;
     let history = History::empty();
     mount_history(&server, history.clone()).await;
+    mount_access(&server, VIEW | HISTORY, json!([])).await;
     assert_eq!(adapter.baseline().await.unwrap(), Baseline::EmptyChannel);
     assert!(adapter.begin_scan(None).await.unwrap().is_none());
     history.ids.lock().unwrap().extend([40, 41]);
@@ -566,6 +624,24 @@ async fn member_roles_resolve_or_stay_unresolved_never_guessed() {
         .await;
     mount_json(
         &server,
+        "/guilds/100/members/10",
+        json!({"user": {"id": "10"}}),
+    )
+    .await;
+    mount_json(
+        &server,
+        "/guilds/100/members/11",
+        json!({"user": {"id": "11"}, "roles": null}),
+    )
+    .await;
+    mount_json(
+        &server,
+        "/guilds/100/members/12",
+        json!({"user": {"id": "12"}, "roles": []}),
+    )
+    .await;
+    mount_json(
+        &server,
         "/guilds/100/members/9",
         json!({"roles": (1..=251).map(|n| n.to_string()).collect::<Vec<_>>()}),
     )
@@ -594,6 +670,20 @@ async fn member_roles_resolve_or_stay_unresolved_never_guessed() {
         adapter.member_roles(&id("9")).await.unwrap_err(),
         RestError::Malformed
     );
+    // An answer without `roles` (or with `null`) says nothing about roles: it must not
+    // read as "no role", which would hide a role block. Only an explicit `[]` resolves.
+    for absent in ["10", "11"] {
+        assert_eq!(
+            adapter.member_roles(&id(absent)).await.unwrap_err(),
+            RestError::Malformed
+        );
+    }
+    let none = adapter.member_roles(&id("12")).await.unwrap();
+    assert_eq!(none, MemberRoles::Resolved(Vec::new()));
+    assert!(matches!(
+        none.resolution(),
+        config::RoleResolution::Resolved(list) if list.is_empty()
+    ));
 }
 
 #[tokio::test]
@@ -724,10 +814,11 @@ async fn after_a_rate_limit_nothing_is_sent_to_that_route_again_and_a_401_stops_
     mount_json(
         &server,
         "/channels/200",
-        json!({"id": "200", "type": 0, "guild_id": "100"}),
+        json!({"id": "200", "type": 0, "guild_id": "100", "permission_overwrites": []}),
     )
     .await;
     mount_json(&server, "/applications/@me", json!({"flags": 1 << 18})).await;
+    mount_guild_access(&server, VIEW | HISTORY).await;
     let limited = PostOutcome::NotDelivered(RestError::RateLimited {
         retry_after: Duration::from_secs(3000),
         global: false,
@@ -786,4 +877,340 @@ async fn an_answer_that_ignores_the_requested_position_ends_the_walk_with_an_err
         RestError::Malformed
     );
     assert_eq!(scan.next_before(), &id("50"));
+}
+
+/// Discord answers the history of a channel the bot may not read with `[]`, the same bytes
+/// as a channel without messages. Only the permission tells them apart, so every case
+/// below serves the same empty history and differs in the permission alone.
+#[tokio::test]
+async fn an_empty_history_is_believed_only_with_the_permission_to_read_it() {
+    struct Case {
+        everyone_bits: u64,
+        overwrites: Value,
+        readable: bool,
+    }
+    let case = |everyone_bits, overwrites, readable| Case {
+        everyone_bits,
+        overwrites,
+        readable,
+    };
+    let cases = [
+        case(VIEW | HISTORY, json!([]), true),
+        case(VIEW, json!([]), false),
+        case(HISTORY, json!([]), false),
+        case(0, json!([]), false),
+        case(ADMINISTRATOR, json!([]), true),
+        case(
+            VIEW | HISTORY,
+            json!([overwrite("100", 0, 0, HISTORY)]),
+            false,
+        ),
+        case(VIEW | HISTORY, json!([overwrite("100", 0, 0, VIEW)]), false),
+        case(VIEW, json!([overwrite("100", 0, HISTORY, 0)]), true),
+        case(
+            VIEW | HISTORY,
+            json!([
+                overwrite("100", 0, 0, HISTORY),
+                overwrite("300", 1, HISTORY, 0)
+            ]),
+            true,
+        ),
+        case(
+            VIEW | HISTORY,
+            json!([
+                overwrite("300", 1, 0, HISTORY),
+                overwrite("777", 1, HISTORY, 0)
+            ]),
+            false,
+        ),
+    ];
+    for Case {
+        everyone_bits,
+        overwrites,
+        readable,
+    } in cases
+    {
+        let (server, adapter) = started().await;
+        mount_history(&server, History::empty()).await;
+        mount_access(&server, everyone_bits, overwrites).await;
+        let scan_floor = Some(id("5"));
+        if readable {
+            assert_eq!(adapter.baseline().await.unwrap(), Baseline::EmptyChannel);
+            assert!(adapter.begin_scan(scan_floor).await.unwrap().is_none());
+            assert!(
+                adapter
+                    .detection_page(&PageAnchor::Latest, 10)
+                    .await
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+            assert!(
+                adapter
+                    .read_page(&PageAnchor::Latest, 10)
+                    .await
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+        } else {
+            assert_eq!(
+                adapter.baseline().await.unwrap_err(),
+                RestError::HistoryUnavailable
+            );
+            assert_eq!(
+                adapter.begin_scan(scan_floor).await.unwrap_err(),
+                RestError::HistoryUnavailable
+            );
+            assert_eq!(
+                adapter
+                    .detection_page(&PageAnchor::Latest, 10)
+                    .await
+                    .unwrap_err(),
+                RestError::HistoryUnavailable
+            );
+            assert_eq!(
+                adapter
+                    .read_page(&PageAnchor::Latest, 10)
+                    .await
+                    .unwrap_err(),
+                RestError::HistoryUnavailable
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn permissions_come_from_the_owner_and_the_bots_roles_and_their_overwrites() {
+    // (owner, guild roles, the bot's roles, overwrites, readable)
+    let roles = json!([everyone(VIEW), {"id": "77", "permissions": HISTORY.to_string()}]);
+    let cases = [
+        ("300", json!([everyone(0)]), json!([]), json!([]), true),
+        ("1", roles.clone(), json!(["77"]), json!([]), true),
+        ("1", roles.clone(), json!([]), json!([]), false),
+        (
+            "1",
+            roles.clone(),
+            json!(["77"]),
+            json!([overwrite("77", 0, 0, HISTORY)]),
+            false,
+        ),
+        (
+            "1",
+            roles.clone(),
+            json!([]),
+            json!([overwrite("77", 0, HISTORY, 0)]),
+            false,
+        ),
+        (
+            "1",
+            roles,
+            json!([]),
+            json!([overwrite("300", 1, HISTORY, 0)]),
+            true,
+        ),
+    ];
+    for (owner, guild_roles, bot_roles, overwrites, readable) in cases {
+        let (server, adapter) = started().await;
+        mount_history(&server, History::empty()).await;
+        mount_status(&server, "/channels/200", 200, channel_with(overwrites)).await;
+        mount_status(&server, "/guilds/100", 200, guild_with(owner, guild_roles)).await;
+        mount_status(
+            &server,
+            "/guilds/100/members/300",
+            200,
+            bot_member(bot_roles),
+        )
+        .await;
+        let outcome = adapter.baseline().await;
+        if readable {
+            assert_eq!(outcome.unwrap(), Baseline::EmptyChannel);
+        } else {
+            assert_eq!(outcome.unwrap_err(), RestError::HistoryUnavailable);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_permission_that_cannot_be_confirmed_is_not_a_readable_history() {
+    let good_channel = || channel_with(json!([]));
+    let good_guild = || guild_with("1", json!([everyone(VIEW | HISTORY)]));
+    let good_member = || bot_member(json!([]));
+    // Each case breaks exactly one of the three answers.
+    let cases: Vec<(&str, [(u16, Value); 3])> = vec![
+        (
+            "channel without overwrites",
+            [
+                (200, json!({"id": "200", "type": 0, "guild_id": "100"})),
+                (200, good_guild()),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "overwrite of an unknown kind",
+            [
+                (200, channel_with(json!([overwrite("100", 2, 0, 0)]))),
+                (200, good_guild()),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "overwrite without a deny",
+            [
+                (
+                    200,
+                    channel_with(json!([{"id": "100", "type": 0, "allow": "0"}])),
+                ),
+                (200, good_guild()),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "channel forbidden",
+            [(403, json!({})), (200, good_guild()), (200, good_member())],
+        ),
+        (
+            "guild forbidden",
+            [
+                (200, good_channel()),
+                (403, json!({})),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "guild without roles",
+            [
+                (200, good_channel()),
+                (200, json!({"owner_id": "1"})),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "guild without an owner",
+            [
+                (200, good_channel()),
+                (200, json!({"roles": [everyone(VIEW | HISTORY)]})),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "guild without the everyone role",
+            [
+                (200, good_channel()),
+                (200, guild_with("1", json!([]))),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "permission bits that are not a number",
+            [
+                (200, good_channel()),
+                (
+                    200,
+                    guild_with("1", json!([{"id": "100", "permissions": "many"}])),
+                ),
+                (200, good_member()),
+            ],
+        ),
+        (
+            "bot is not a member",
+            [(200, good_channel()), (200, good_guild()), (404, json!({}))],
+        ),
+        (
+            "member without roles",
+            [
+                (200, good_channel()),
+                (200, good_guild()),
+                (200, json!({"user": {"id": "300"}})),
+            ],
+        ),
+        (
+            "member role the guild does not list",
+            [
+                (200, good_channel()),
+                (200, good_guild()),
+                (200, bot_member(json!(["88"]))),
+            ],
+        ),
+        (
+            "member answer about another user",
+            [
+                (200, good_channel()),
+                (200, good_guild()),
+                (200, json!({"user": {"id": "301"}, "roles": []})),
+            ],
+        ),
+    ];
+    for (name, [channel, guild, member]) in cases {
+        let (server, adapter) = started().await;
+        mount_history(&server, History::empty()).await;
+        mount_status(&server, "/channels/200", channel.0, channel.1).await;
+        mount_status(&server, "/guilds/100", guild.0, guild.1).await;
+        mount_status(&server, "/guilds/100/members/300", member.0, member.1).await;
+        assert_eq!(
+            adapter.baseline().await.unwrap_err(),
+            RestError::HistoryUnavailable,
+            "{name}"
+        );
+    }
+
+    // What a retry can still change keeps its own name, so the caller retries instead of
+    // reporting a lost permission.
+    let (server, adapter) = started().await;
+    mount_history(&server, History::empty()).await;
+    mount_status(&server, "/channels/200", 200, good_channel()).await;
+    mount_status(&server, "/guilds/100", 502, json!({})).await;
+    assert_eq!(
+        adapter.baseline().await.unwrap_err(),
+        RestError::Server(502)
+    );
+    let (server, adapter) = started().await;
+    mount_history(&server, History::empty()).await;
+    mount_status(&server, "/channels/200", 401, json!({})).await;
+    assert_eq!(
+        adapter.baseline().await.unwrap_err(),
+        RestError::Unauthorized
+    );
+}
+
+#[tokio::test]
+async fn a_walk_whose_last_page_is_empty_only_completes_with_the_permission() {
+    let stored = HistoryScan::resume(id("500"), None, id("400"));
+
+    let (server, adapter) = started().await;
+    mount_history(&server, History::empty()).await;
+    mount_access(&server, VIEW, json!([])).await;
+    let mut scan = stored.clone();
+    assert_eq!(
+        adapter.scan_page(&mut scan).await.unwrap_err(),
+        RestError::HistoryUnavailable
+    );
+    // No position moved and the walk is not complete, so the stored position stays.
+    assert_eq!(scan, stored);
+    assert!(!scan.is_complete());
+
+    let (server, adapter) = started().await;
+    mount_history(&server, History::empty()).await;
+    mount_access(&server, VIEW | HISTORY, json!([])).await;
+    let mut scan = stored.clone();
+    let step = adapter.scan_page(&mut scan).await.unwrap();
+    assert!(step.complete && step.page.messages.is_empty());
+    assert!(scan.is_complete());
+}
+
+#[tokio::test]
+async fn verify_refuses_a_bot_that_cannot_read_the_history() {
+    for (everyone_bits, overwrites) in [
+        (VIEW, json!([])),
+        (VIEW | HISTORY, json!([overwrite("100", 0, 0, HISTORY)])),
+    ] {
+        let (server, adapter) = started().await;
+        mount_json(&server, "/users/@me", json!({"id": "300", "bot": true})).await;
+        mount_access(&server, everyone_bits, overwrites).await;
+        mount_json(&server, "/applications/@me", json!({"flags": 1 << 18})).await;
+        assert_eq!(
+            adapter.verify().await.unwrap_err(),
+            VerifyError::HistoryPermissionMissing
+        );
+    }
 }

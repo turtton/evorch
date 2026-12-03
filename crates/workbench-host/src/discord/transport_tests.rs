@@ -11,7 +11,9 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::adapter::*;
-use super::adapter_tests::{BODY_MARKER, TOKEN, adapter_at, binding, epochs_in, id, started};
+use super::adapter_tests::{
+    BODY_MARKER, TOKEN, adapter_at, binding, epochs_in, id, message, started,
+};
 use super::rest::RestError;
 
 fn reply(
@@ -215,7 +217,7 @@ async fn a_global_limit_holds_every_route_and_a_spent_budget_holds_its_route() {
                 .insert_header("x-ratelimit-remaining", "0")
                 .insert_header("x-ratelimit-reset-after", "3000")
                 .insert_header("x-ratelimit-bucket", "bucket-a")
-                .set_body_json(json!([])),
+                .set_body_json(json!([message(50, "5")])),
         )
         .mount(&server)
         .await;

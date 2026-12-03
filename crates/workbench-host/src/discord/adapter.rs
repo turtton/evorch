@@ -44,6 +44,11 @@ const MAX_ROLES_PER_MEMBER: usize = 250;
 const MAX_TIMESTAMP_LEN: usize = 40;
 /// `GATEWAY_MESSAGE_CONTENT` and `GATEWAY_MESSAGE_CONTENT_LIMITED` of the application flags.
 const MESSAGE_CONTENT_FLAGS: u64 = (1 << 18) | (1 << 19);
+const PERMISSION_ADMINISTRATOR: u64 = 1 << 3;
+const PERMISSION_VIEW_CHANNEL: u64 = 1 << 10;
+const PERMISSION_READ_MESSAGE_HISTORY: u64 = 1 << 16;
+const OVERWRITE_ROLE: u64 = 0;
+const OVERWRITE_MEMBER: u64 = 1;
 const CHANNEL_TYPE_GUILD_TEXT: u64 = 0;
 const MESSAGE_TYPE_DEFAULT: u64 = 0;
 const MESSAGE_TYPE_REPLY: u64 = 19;
@@ -63,6 +68,11 @@ pub enum VerifyError {
     /// text would arrive empty.
     #[error("the Discord application lacks the MESSAGE_CONTENT intent")]
     MessageContentIntentMissing,
+    /// The bot cannot read the channel's history (`VIEW_CHANNEL`, `READ_MESSAGE_HISTORY`),
+    /// or that could not be confirmed. Discord would answer every history request with an
+    /// empty list.
+    #[error("the bot cannot read the channel history, or that could not be confirmed")]
+    HistoryPermissionMissing,
 }
 
 /// Why a reply was not even handed to Discord.
@@ -286,6 +296,121 @@ struct RawText {
     poll: Option<IgnoredAny>,
 }
 
+/// A permission overwrite of a channel. Every field is required: an overwrite that lacks
+/// one cannot be applied, and guessing "no deny" could grant access that is not there.
+#[derive(Deserialize)]
+struct RawOverwrite {
+    id: String,
+    #[serde(rename = "type")]
+    kind: u64,
+    allow: String,
+    deny: String,
+}
+
+#[derive(Deserialize)]
+struct RawRole {
+    id: String,
+    permissions: String,
+}
+
+#[derive(Deserialize)]
+struct RawGuild {
+    owner_id: String,
+    roles: Vec<RawRole>,
+}
+
+#[derive(Deserialize)]
+struct RawChannelAccess {
+    permission_overwrites: Vec<RawOverwrite>,
+}
+
+fn permission_bits(text: &str) -> Result<u64, RestError> {
+    text.parse().map_err(|_| RestError::Malformed)
+}
+
+/// Keep what a retry can still change, and fold every other way the permission could not
+/// be established into [`RestError::HistoryUnavailable`].
+fn confirmable(error: RestError) -> RestError {
+    match error {
+        RestError::Unauthorized
+        | RestError::RateLimited { .. }
+        | RestError::Server(_)
+        | RestError::NotSent
+        | RestError::TimedOut
+        | RestError::Interrupted
+        | RestError::HistoryUnavailable => error,
+        _ => RestError::HistoryUnavailable,
+    }
+}
+
+/// Discord's permission algorithm for one member in one channel: the guild owner and
+/// `ADMINISTRATOR` can do everything; otherwise the `@everyone` and member roles' bits,
+/// then the channel's `@everyone`, role and member overwrites in that order.
+fn can_read_history(
+    guild: &DiscordId,
+    bot: &DiscordId,
+    raw_guild: &RawGuild,
+    member_roles: &[DiscordId],
+    overwrites: &[RawOverwrite],
+) -> Result<bool, RestError> {
+    if &id(&raw_guild.owner_id)? == bot {
+        return Ok(true);
+    }
+    let mut everyone = None;
+    let mut known = Vec::with_capacity(raw_guild.roles.len());
+    for role in &raw_guild.roles {
+        let role_id = id(&role.id)?;
+        let bits = permission_bits(&role.permissions)?;
+        if &role_id == guild {
+            everyone = Some(bits);
+        } else {
+            known.push((role_id, bits));
+        }
+    }
+    let mut permissions = everyone.ok_or(RestError::Malformed)?;
+    for role in member_roles {
+        let (_, bits) = known
+            .iter()
+            .find(|(known_id, _)| known_id == role)
+            .ok_or(RestError::Malformed)?;
+        permissions |= bits;
+    }
+    if permissions & PERMISSION_ADMINISTRATOR != 0 {
+        return Ok(true);
+    }
+    let mut role_allow = 0;
+    let mut role_deny = 0;
+    let mut everyone_overwrite = None;
+    let mut member_overwrite = None;
+    for overwrite in overwrites {
+        let target = id(&overwrite.id)?;
+        let pair = (
+            permission_bits(&overwrite.allow)?,
+            permission_bits(&overwrite.deny)?,
+        );
+        match overwrite.kind {
+            OVERWRITE_ROLE if &target == guild => everyone_overwrite = Some(pair),
+            OVERWRITE_ROLE if member_roles.contains(&target) => {
+                role_allow |= pair.0;
+                role_deny |= pair.1;
+            }
+            OVERWRITE_ROLE => {}
+            OVERWRITE_MEMBER if &target == bot => member_overwrite = Some(pair),
+            OVERWRITE_MEMBER => {}
+            _ => return Err(RestError::Malformed),
+        }
+    }
+    if let Some((allow, deny)) = everyone_overwrite {
+        permissions = permissions & !deny | allow;
+    }
+    permissions = permissions & !role_deny | role_allow;
+    if let Some((allow, deny)) = member_overwrite {
+        permissions = permissions & !deny | allow;
+    }
+    let needed = PERMISSION_VIEW_CHANNEL | PERMISSION_READ_MESSAGE_HISTORY;
+    Ok(permissions & needed == needed)
+}
+
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RestError> {
     serde_json::from_slice(bytes).map_err(|_| RestError::Malformed)
 }
@@ -295,6 +420,10 @@ fn id(text: &str) -> Result<DiscordId, RestError> {
 }
 
 /// The connection of one binding to its Discord channel.
+///
+/// The rate-limit state, including a global `429` and a latched `401`, belongs to this
+/// adapter. One bot with several bindings would need the wiring (PR5) to share one
+/// adapter, or the limit state, per bot; this module does not do that.
 #[derive(Debug)]
 pub struct DiscordAdapter {
     rest: DiscordRest,
@@ -373,6 +502,7 @@ impl DiscordAdapter {
             kind: u64,
             #[serde(default)]
             guild_id: Option<String>,
+            permission_overwrites: Vec<RawOverwrite>,
         }
         #[derive(Deserialize)]
         struct Application {
@@ -424,7 +554,77 @@ impl DiscordAdapter {
         if application.flags & MESSAGE_CONTENT_FLAGS == 0 {
             return Err(VerifyError::MessageContentIntentMissing);
         }
-        Ok(())
+        match self
+            .history_access(&channel.permission_overwrites)
+            .await
+            .map_err(confirmable)
+        {
+            Ok(()) => Ok(()),
+            Err(RestError::HistoryUnavailable) => Err(VerifyError::HistoryPermissionMissing),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether the bot can see the channel and read its history, from the guild's roles,
+    /// the bot's own roles and the channel's overwrites.
+    async fn history_access(&self, overwrites: &[RawOverwrite]) -> Result<(), RestError> {
+        let guild: RawGuild = parse(
+            &self
+                .rest
+                .execute(self.call(
+                    "GET /guilds/{guild}".into(),
+                    Method::GET,
+                    format!("/guilds/{}", self.guild),
+                    PAGE_BYTES,
+                ))
+                .await?,
+        )?;
+        let MemberRoles::Resolved(roles) = self.member_roles(&self.bot).await? else {
+            return Err(RestError::HistoryUnavailable);
+        };
+        if can_read_history(&self.guild, &self.bot, &guild, &roles, overwrites)? {
+            Ok(())
+        } else {
+            Err(RestError::HistoryUnavailable)
+        }
+    }
+
+    /// An empty history answer is ambiguous, so it is only believed once the bot's
+    /// permission to read the history is established. The permission is read after the
+    /// answer; a change between the two reads can only turn a believed answer into an
+    /// error on the next one.
+    async fn require_history_access(&self) -> Result<(), RestError> {
+        let channel: RawChannelAccess = parse(
+            &self
+                .rest
+                .execute(self.call(
+                    "GET /channels/{channel}".into(),
+                    Method::GET,
+                    format!("/channels/{}", self.channel),
+                    SMALL_BYTES,
+                ))
+                .await
+                .map_err(confirmable)?,
+        )
+        .map_err(confirmable)?;
+        self.history_access(&channel.permission_overwrites)
+            .await
+            .map_err(confirmable)
+    }
+
+    /// One history answer, parsed. An empty list is returned only when the bot is known
+    /// to be allowed to read the history, so it is a real empty history.
+    async fn history(
+        &self,
+        anchor: &PageAnchor,
+        limit: u8,
+    ) -> Result<(Vec<u8>, Vec<RawMessage>), RestError> {
+        let bytes = self.rest.execute(self.history_call(anchor, limit)).await?;
+        let raws: Vec<RawMessage> = parse(&bytes)?;
+        if raws.is_empty() {
+            self.require_history_access().await?;
+        }
+        Ok((bytes, raws))
     }
 
     fn history_call(&self, anchor: &PageAnchor, limit: u8) -> Call {
@@ -496,8 +696,7 @@ impl DiscordAdapter {
         anchor: &PageAnchor,
         limit: u8,
     ) -> Result<DetectionPage, RestError> {
-        let bytes = self.rest.execute(self.history_call(anchor, limit)).await?;
-        let raws: Vec<RawMessage> = parse(&bytes)?;
+        let (_, raws) = self.history(anchor, limit).await?;
         Ok(DetectionPage {
             messages: self.detect_all(&raws)?,
         })
@@ -508,8 +707,7 @@ impl DiscordAdapter {
     /// # Errors
     /// As [`DiscordAdapter::detection_page`].
     pub async fn read_page(&self, anchor: &PageAnchor, limit: u8) -> Result<ReadPage, RestError> {
-        let bytes = self.rest.execute(self.history_call(anchor, limit)).await?;
-        let raws: Vec<RawMessage> = parse(&bytes)?;
+        let (bytes, raws) = self.history(anchor, limit).await?;
         let texts: Vec<RawText> = parse(&bytes)?;
         let mut messages = raws
             .iter()
@@ -578,9 +776,11 @@ impl DiscordAdapter {
     /// # Errors
     /// [`RestError`] other than "unknown member", which is [`MemberRoles::NotAMember`].
     pub async fn member_roles(&self, user: &DiscordId) -> Result<MemberRoles, RestError> {
+        // `roles` has no default: a member answer without it says nothing about roles,
+        // and `[]` would read as "no role", hiding a role block. Only an explicit empty
+        // list resolves to no roles.
         #[derive(Deserialize)]
         struct Member {
-            #[serde(default)]
             roles: Vec<String>,
             #[serde(default)]
             user: Option<RawUser>,

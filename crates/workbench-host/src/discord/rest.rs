@@ -83,6 +83,12 @@ pub enum RestError {
     /// The request could not be built, or the client could not be created.
     #[error("the Discord request could not be built")]
     InvalidRequest,
+    /// Discord answers the history of a channel the bot may not read with an empty list,
+    /// so an empty answer proves nothing. This says the bot lacks `VIEW_CHANNEL` or
+    /// `READ_MESSAGE_HISTORY` there, or that the permission could not be confirmed. The
+    /// caller changes no stored position and reports an incomplete sync.
+    #[error("the bot cannot read the channel history, or that could not be confirmed")]
+    HistoryUnavailable,
 }
 
 impl RestError {
@@ -247,6 +253,9 @@ impl DiscordRest {
 fn base_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(Policy::none())
+        // reqwest re-sends a request that the protocol says was not processed. One POST
+        // must stay one request on the wire (D-03), so nothing is retried implicitly.
+        .retry(reqwest::retry::never())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
 }
