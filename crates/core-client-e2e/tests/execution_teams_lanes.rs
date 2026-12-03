@@ -2,7 +2,7 @@
 //! egui_kittest) and a Web client against the production core composition
 //! (`BootstrappedHost`, so the areas run their own event tasks): a click on the screen
 //! reaches the core, what the core did comes back to the screen, and the Web client agrees.
-//! Only the model and the per-run sandbox are replaced. The execution, teams and lanes
+//! Only the model and the per-run sandbox are replaced. The execution and lanes
 //! screens never start a CEF browser, so none is started here.
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +22,6 @@ use workbench_protocol::namespaces::{
     WorkspaceQuery, WorkspaceReply,
     execution::{GoalPhase, RunDetailsQuery, RunScope},
     lanes::ListLanes,
-    teams::{TeamTaskRef, TeamsQuery, TeamsReply},
 };
 use workbench_protocol::{envelope::*, ids::*, queries::*};
 
@@ -876,13 +875,7 @@ impl Desktop {
         .await;
     }
 
-    /// Scrolls the list whose first row is `first_row` until the first label named `label`
-    /// is inside the list's visible height.
-    async fn scroll_list_to(&mut self, first_row: &str, label: &str) {
-        self.scroll_list_inset_to(first_row, 0.0, label).await;
-    }
-
-    /// [`Desktop::scroll_list_to`] for a list of cards, given the `list` bounds taken before the
+    /// Scrolls a list of cards, given the `list` bounds taken before the
     /// list was scrolled (a scrolled list's first card is above its top): the first card's name
     /// sits [`CARD_PADDING`] below the list's top, so the list ends that much sooner, and the
     /// label's centre must also clear the card's bottom edge by a few points.
@@ -893,17 +886,6 @@ impl Desktop {
             label,
             |_| list.min + egui::vec2(10.0, 10.0),
             |d| d.within(label, cards),
-        )
-        .await;
-    }
-
-    async fn scroll_list_inset_to(&mut self, first_row: &str, inset: f32, label: &str) {
-        let mut list = self.list_of(first_row);
-        list.max.y -= inset;
-        self.wheel_until(
-            label,
-            |_| list.min + egui::vec2(10.0, 10.0),
-            |d| d.within(label, list),
         )
         .await;
     }
@@ -1604,110 +1586,6 @@ async fn pending_lane_attention_read_and_shown_leaves_the_provider_input_and_sav
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_click_on_a_team_task_opens_the_detail_the_core_and_the_web_client_report() {
-    let world = start().await;
-    // The team board is the lead thread's persisted one, written through the real board (a
-    // claim included) the way a coordinator saves it; the core reads it as a restarted one would.
-    let side = world.boot.storage_writer().clone();
-    side.clone()
-        .upsert_threads_host(&[storage::threads::ThreadUpsert {
-            thread_id: LEAD.to_owned(),
-            project_id: Some(world.project.as_str().to_owned()),
-            project_root: Some(
-                world
-                    ._dir
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            ..Default::default()
-        }])
-        .unwrap();
-    let board = runtime::team::TeamBoard::durable(
-        side.clone(),
-        format!("{}:{LEAD}", world.project.as_str()),
-    );
-    for (id, path) in [
-        ("task-ready", "src/ready.rs"),
-        ("task-claimed", "docs/claimed.md"),
-    ] {
-        board
-            .enqueue(runtime::team::TaskSpec {
-                id: id.to_owned(),
-                paths: vec![std::path::PathBuf::from(path)],
-            })
-            .unwrap();
-    }
-    board
-        .claim("task-claimed", &world.lead.to_string(), 1)
-        .unwrap();
-
-    // What the core and the Web client report for the claimed task.
-    let QueryReply::Teams(TeamsReply::Task(task)) = world
-        .web(
-            "web-task",
-            Query::Teams(TeamsQuery::GetTeamTask(TeamTaskRef {
-                thread: ThreadId::new(LEAD).unwrap(),
-                task_id: "task-claimed".to_owned(),
-            })),
-        )
-        .await
-    else {
-        panic!("a team task expected");
-    };
-    assert_eq!(task.paths, ["docs/claimed.md"]);
-    assert_eq!(task.owner.as_deref(), Some(world.lead.to_string().as_str()));
-    assert_eq!(
-        task.owner_run.as_ref().map(|run| run.as_str()),
-        Some(world.lead.to_string().as_str())
-    );
-    let QueryReply::Teams(TeamsReply::Team(team)) = world
-        .web(
-            "web-team",
-            Query::Teams(TeamsQuery::GetTeam(ThreadTarget {
-                thread: ThreadId::new(LEAD).unwrap(),
-            })),
-        )
-        .await
-    else {
-        panic!("a team overview expected");
-    };
-    assert_eq!((team.ready, team.claimed, team.complete), (1, 1, 0));
-
-    // The screen lists both tasks and the board's counts; a click on one opens its detail.
-    let mut desktop = world.desktop();
-    desktop.select(LEAD);
-    desktop.until(|d| d.shows("task-claimed")).await;
-    assert!(desktop.shows("task-ready"));
-    assert!(desktop.shows_part(&format!(
-        "{} ready · {} claimed · {} complete",
-        team.ready, team.claimed, team.complete
-    )));
-    assert!(
-        !desktop.shows("Task task-claimed"),
-        "no detail before the click"
-    );
-    desktop.click("task-claimed").await;
-    desktop.until(|d| d.shows("Task task-claimed")).await;
-    assert!(desktop.shows_part(&format!("Generation {}", task.claim_generation.0)));
-    assert!(desktop.shows(&format!("Owner: {}", task.owner.as_deref().unwrap())));
-    assert!(desktop.shows(&format!(
-        "Owner run: {}",
-        task.owner_run.as_ref().unwrap().as_str()
-    )));
-    assert!(desktop.shows(&task.paths[0]));
-    assert!(
-        !desktop.shows("Task task-ready"),
-        "only the clicked task is opened"
-    );
-
-    world.boot.runtime.cancel(world.lead).unwrap();
-    let _ = world.boot.runtime.wait(world.lead).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_detached_lane_past_the_first_page_is_shown_and_reattached_from_the_screen() {
     let world = start().await;
     // One more than a default page of detached lanes: the last one is behind the cursor.
@@ -1958,9 +1836,7 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
     // The list holds a full page, so its end is out of view until a person scrolls the list
     // to it: that, not a button, asks for the next page.
     let first_row = first.items[0].name.clone();
-    desktop
-        .scroll_window_to(&first_row, &["Subagents", "Teams"])
-        .await;
+    desktop.scroll_window_to(&first_row, &["Subagents"]).await;
     let list = desktop.list_of(&first_row);
     assert_eq!(
         rows(&desktop),
@@ -2002,104 +1878,9 @@ async fn a_run_history_past_the_first_page_is_paged_and_drilled_into_with_the_po
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_task_past_the_first_page_is_paged_and_opened_with_its_detail_in_view() {
-    let world = start().await;
-    let count = workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize + 1;
-    let side = world.boot.storage_writer().clone();
-    side.clone()
-        .upsert_threads_host(&[storage::threads::ThreadUpsert {
-            thread_id: LEAD.to_owned(),
-            project_id: Some(world.project.as_str().to_owned()),
-            project_root: Some(
-                world
-                    ._dir
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            ..Default::default()
-        }])
-        .unwrap();
-    let board = runtime::team::TeamBoard::durable(
-        side.clone(),
-        format!("{}:{LEAD}", world.project.as_str()),
-    );
-    let id = |n: usize| format!("task-{n:03}");
-    for n in 0..count {
-        board
-            .enqueue(runtime::team::TaskSpec {
-                id: id(n),
-                paths: vec![std::path::PathBuf::from(format!("src/file-{n}.rs"))],
-            })
-            .unwrap();
-    }
-
-    let mut desktop = world.desktop();
-    desktop.select(LEAD);
-    desktop.until(|d| d.shows(&id(0))).await;
-    assert!(
-        !desktop.shows(&id(count - 1)),
-        "the last task is behind the cursor"
-    );
-    desktop
-        .scroll_window_to("Load more tasks", &["Teams", " ready · "])
-        .await;
-    desktop.click("Load more tasks").await;
-    desktop.until(|d| d.shows(&id(count - 1))).await;
-
-    // The last task is drawn last: the list is scrolled to it, and the click opens its detail,
-    // which must then be reachable in the window.
-    desktop.scroll_list_to(&id(0), &id(count - 1)).await;
-    desktop.click(&id(count - 1)).await;
-    let title = format!("Task {}", id(count - 1));
-    desktop.until(|d| d.shows(&title)).await;
-    let path = format!("src/file-{}.rs", count - 1);
-    desktop
-        .scroll_window_to(&path, &["Teams", " ready · ", &title])
-        .await;
-    assert!(desktop.shows(&path));
-
-    world.boot.runtime.cancel(world.lead).unwrap();
-    let _ = world.boot.runtime.wait(world.lead).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_conversation_controls_stay_in_view_beside_a_screenful_of_features() {
     let world = start().await;
     let count = workbench_protocol::limits::DEFAULT_PAGE_SIZE as usize + 1;
-    // The ledger is written first: the runs below keep the database busy.
-    let side = world.boot.storage_writer().clone();
-    side.clone()
-        .upsert_threads_host(&[storage::threads::ThreadUpsert {
-            thread_id: LEAD.to_owned(),
-            project_id: Some(world.project.as_str().to_owned()),
-            project_root: Some(
-                world
-                    ._dir
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            ..Default::default()
-        }])
-        .unwrap();
-    let board = runtime::team::TeamBoard::durable(
-        side.clone(),
-        format!("{}:{LEAD}", world.project.as_str()),
-    );
-    for n in 0..count {
-        board
-            .enqueue(runtime::team::TaskSpec {
-                id: format!("task-{n:03}"),
-                paths: vec![std::path::PathBuf::from(format!("src/file-{n}.rs"))],
-            })
-            .unwrap();
-    }
-
     world.model.1.send_replace(false);
     let mut kids = Vec::new();
     for n in 0..count {
@@ -2146,11 +1927,7 @@ async fn the_conversation_controls_stay_in_view_beside_a_screenful_of_features()
     desktop.until(|d| d.shows_part("criterion 7")).await;
     // Folded again, the details leave the conversation's controls where they were.
     desktop.click("Hide goal details").await;
-    // Teams waits behind Subagents; its Panels entry brings the long task list forward. The
-    // tabs between and the subagents' count widen the tab bar, which pushes Teams past the
-    // window's edge.
-    desktop.open_panel("Teams").await;
-    desktop.until(|d| d.shows("task-000")).await;
+    desktop.open_panel("Shell jobs").await;
     let in_window = |d: &Desktop, control: &str| {
         d.harness
             .query_all_by_label(control)

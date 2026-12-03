@@ -7,13 +7,12 @@ use runtime::{AgentRuntime, Role, RunConfig, RunId};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use workbench_host::areas::{Areas, execution::ExecutionArea, lanes::LanesArea, teams::TeamsArea};
+use workbench_host::areas::{Areas, execution::ExecutionArea, lanes::LanesArea};
 use workbench_host::{CommandHost, commands::CommandService};
 
 fn areas(runtime: &AgentRuntime) -> Areas {
     Areas {
         execution: ExecutionArea::with_runtime(runtime.clone()),
-        teams: TeamsArea::with_runtime(runtime.clone()),
         lanes: LanesArea::with_runtime(runtime.clone()),
         ..Areas::default()
     }

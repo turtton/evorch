@@ -390,7 +390,7 @@ impl Fixture {
                 minimum: 1,
                 maximum: 999,
             },
-            protocol: 1,
+            protocol: workbench_protocol::handshake::ProtocolVersion::CURRENT.0,
             platform: format!("linux-{}", std::env::consts::ARCH),
             tool_catalog: "fixture-catalog".into(),
         };
@@ -432,7 +432,7 @@ impl Fixture {
                 restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
                 snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
                 storage_schema: 62,
-                protocol: 1,
+                protocol: workbench_protocol::handshake::ProtocolVersion::CURRENT.0,
                 platform: description.platform.clone(),
             },
             ProbeLimits::default(),
@@ -470,14 +470,15 @@ impl Fixture {
         (fixture, project)
     }
     /// Make the described target claim another workbench protocol than the
-    /// running core's (1). It stays a valid description.
+    /// running core's. It stays a valid description.
     pub fn describe_target_protocol(&self, protocol: u32) {
         let path = self.root().join("target.sh");
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"protocol\":1"));
+        let protocol_key = format!("\"protocol\":{}", self.description.protocol);
+        assert!(text.contains(&protocol_key));
         std::fs::write(
             path,
-            text.replace("\"protocol\":1", &format!("\"protocol\":{protocol}")),
+            text.replace(&protocol_key, &format!("\"protocol\":{protocol}")),
         )
         .unwrap();
     }

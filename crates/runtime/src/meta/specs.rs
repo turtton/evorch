@@ -26,12 +26,6 @@ pub(super) fn delegate(name: &str) -> ToolSpec {
                 "name": {"type": "string", "description": "Human-readable child name."},
                 "plan_task_id": {"type": "string", "description": "A task ID from plan_read: an open leaf that no child already follows. Omit to create one."},
                 "load_skills": {"type": "array", "items": {"type": "string"}, "description": "Registered skills to load into the child."},
-                "task": {
-                    "type": "object", "description": "Team-mode task assignment.",
-                    "properties": {"id": {"type": "string"}, "paths": {"type": "array", "items": {"type": "string"}}},
-                    "required": ["id", "paths"], "additionalProperties": false
-                },
-
             },
             "required": ["target", "prompt"],
             "additionalProperties": false

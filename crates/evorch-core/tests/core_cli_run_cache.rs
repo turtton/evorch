@@ -139,7 +139,6 @@ context_window_tokens = 1000000
     std::fs::write(&sidebar_path, serde_json::to_vec(&sidebar).unwrap()).unwrap();
     let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current())
         .with_event_bus(bus.clone())
-        .with_team_writer(bridge.handle())
         .with_sidebar_path(sidebar_path);
     let gate = service.restart_gate();
     let mut projects = StaticProjects::default();

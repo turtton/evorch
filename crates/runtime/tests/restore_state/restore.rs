@@ -248,44 +248,6 @@ async fn runs_without_run_store_persist_nothing_and_terminate_normally() {
 }
 
 #[tokio::test]
-async fn team_or_ownership_run_captured_as_not_restorable() {
-    // Given: a run holding a live team board.
-    let (_dir, config, storage, database) = storage_fixture();
-    let (runtime, _) = runtime_with(Arc::new(ScriptedModel::new([Ok(text_response(
-        "done",
-        FinishReason::Stop,
-    ))])));
-    let runtime =
-        runtime.with_run_store(RunStore::open(&config, storage.handle()).expect("run store"));
-    // When: the team run terminates.
-    let run = runtime.delegate_background(
-        Role::Orchestrator,
-        "request".into(),
-        RunConfig {
-            topology: runtime::CoordinationTopology::DynamicTeam { max_workers: 1 },
-            delegation_value: Some("parallel review".into()),
-            team_store: Some(runtime::team_context::TeamStore {
-                config: config.clone(),
-                writer: storage.handle(),
-                id: "snapshot-team".into(),
-            }),
-            ..RunConfig::default()
-        },
-    );
-    assert_eq!(terminal(&runtime, run).await, AgentRunPhase::Done);
-    // Then: persistence records the unsupported capability instead of silently dropping it.
-    let record = database
-        .run_context(&run.to_string())
-        .expect("read")
-        .expect("snapshot");
-    let descriptor: runtime::restore::RunRestoreDescriptor =
-        serde_json::from_str(&record.config_json).expect("descriptor");
-    assert!(!record.restorable);
-    assert!(!descriptor.restorable);
-    assert!(descriptor.non_restorable_reason.is_some());
-}
-
-#[tokio::test]
 async fn error_transition_persists_context_snapshot() {
     // Given: a provider failure and a configured run store.
     let (_dir, config, storage, database) = storage_fixture();

@@ -168,8 +168,8 @@ fn description_changes(
         else {
             return Err(format!(
                 "`{tool}` ({profile}/{model}) is not a fixed builtin tool, so its description \
-                 cannot be changed; the run_js description, team tools, MCP tools and host \
-                 tools are not accepted"
+                 cannot be changed; the run_js description, MCP tools and host tools \
+                 are not accepted"
             ));
         };
         let (baseline_hash, candidate_hash) = (

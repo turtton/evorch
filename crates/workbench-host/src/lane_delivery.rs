@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use crate::lane::{BindingTable, TeamSource, memory_boundary};
+use crate::lane::{BindingTable, memory_boundary};
 use config::agent_categories::CategoryId;
 use runtime::lane_delivery::{LaneDeliveryHost, LaneDeliveryTarget};
 use runtime::{Role, RunConfig, WeakAgentRuntime};
@@ -23,7 +23,6 @@ pub struct HostLaneDeliveryHost {
     runtime: WeakAgentRuntime,
     bindings: BindingTable,
     memory_config: Option<storage::StorageConfig>,
-    team_writer: Option<storage::StorageHandle>,
     sidebar_path: Option<PathBuf>,
 }
 
@@ -32,14 +31,12 @@ impl HostLaneDeliveryHost {
         runtime: WeakAgentRuntime,
         bindings: BindingTable,
         memory_config: Option<storage::StorageConfig>,
-        team_writer: Option<storage::StorageHandle>,
         sidebar_path: Option<PathBuf>,
     ) -> Self {
         Self {
             runtime,
             bindings,
             memory_config,
-            team_writer,
             sidebar_path,
         }
     }
@@ -94,7 +91,7 @@ impl LaneDeliveryHost for HostLaneDeliveryHost {
         runtime
             .bind_thread_root(thread, root)
             .map_err(|_| LaneDeliveryNack::RestoreFailed)?;
-        let mut authority = RunConfig {
+        let authority = RunConfig {
             conversation: worker || saved_role.as_deref() == Some(Role::Orchestrator.name()),
             category: worker.then(|| CategoryId::Conversation.to_string()),
             memory: memory_boundary(
@@ -105,16 +102,6 @@ impl LaneDeliveryHost for HostLaneDeliveryHost {
             project_root,
             ..RunConfig::default()
         };
-        TeamSource {
-            runtime: &runtime,
-            memory_config: self.memory_config.as_ref(),
-            team_writer: self.team_writer.as_ref(),
-            goal_project: binding
-                .as_ref()
-                .and_then(|binding| binding.goal_project.as_deref()),
-        }
-        .renew(thread, root, None, &mut authority)
-        .map_err(|_| LaneDeliveryNack::RestoreFailed)?;
         Ok(LaneDeliveryTarget {
             root_run_id: root,
             generation,

@@ -450,7 +450,7 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 13 client is refused here as well.
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
-    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(16));
+    assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(17));
     let core = workbench_protocol::ids::CoreIdentity::new("core-abc").unwrap();
     for earlier in [
         ProtocolVersion(1),
@@ -468,6 +468,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(13),
         ProtocolVersion(14),
         ProtocolVersion(15),
+        ProtocolVersion(16),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];
@@ -691,4 +692,13 @@ fn the_cache_notice_event_round_trips_with_fixed_vocabulary_only() {
         }),
     };
     assert!(too_many.validate().is_err());
+}
+
+#[test]
+fn retired_teams_namespace_is_not_reserved_or_decodable() {
+    let wire = serde_json::json!({"type": "teams", "payload": {"type":"get_team", "payload":{"thread":"thr-1"}}});
+    assert!(workbench_protocol::namespaces::namespace("teams").is_none());
+    assert!(serde_json::from_value::<workbench_protocol::commands::Command>(wire.clone()).is_err());
+    assert!(serde_json::from_value::<workbench_protocol::queries::Query>(wire.clone()).is_err());
+    assert!(serde_json::from_value::<workbench_protocol::events::UiEvent>(wire).is_err());
 }

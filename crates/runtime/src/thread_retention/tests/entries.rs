@@ -29,10 +29,6 @@ const READ_ONLY: &str = "reads storage, whose readers hide tombstoned rows; chan
 fn table() -> BTreeMap<&'static str, Guard> {
     BTreeMap::from([
         (
-            "team.rs::claim",
-            Exempt("in-memory team task queue of this session; not keyed by threads or runs"),
-        ),
-        (
             "attachments.rs::attachment_read_directories",
             Guarded { via: &[] },
         ),
@@ -191,10 +187,6 @@ fn table() -> BTreeMap<&'static str, Guard> {
         (
             "restore/diagnostics.rs::restore_diagnostics",
             Exempt(READ_ONLY),
-        ),
-        (
-            "team_context.rs::persistent",
-            Exempt("in-memory team context of this session"),
         ),
     ])
 }
@@ -419,20 +411,12 @@ fn archive_admission_entries_are_closed_and_do_not_reuse_live_only_exemptions() 
     ]);
     let exempt = BTreeMap::from([
         (
-            "team.rs::claim",
-            "session task queue, not durable thread/run input",
-        ),
-        (
             "pull_requests/service.rs::inherit",
             "pull-request context inheritance only, not sidebar membership, activity or retention protection",
         ),
         (
             "pull_requests/service.rs::inherit_now",
             "pull-request context inheritance only, not sidebar membership, activity or retention protection",
-        ),
-        (
-            "team_context.rs::persistent",
-            "constructs a session-local view, not durable mutation",
         ),
         (
             "attachments.rs::attachment_read_directories",

@@ -1,5 +1,4 @@
 //! Current binding/owner/configuration, not a serialized recipe, grants authority.
-use super::current::{CurrentTeamProblem, CurrentTeamSource};
 use crate::lane::{BindingTable, memory_boundary};
 use runtime::{
     AgentRuntime, CurrentRecoveryAuthority, RunConfig, RunId,
@@ -12,7 +11,6 @@ pub enum CurrentAuthorityProblem {
     CurrentBindingRequired,
     CurrentSettingsRequired,
     CliContinuityRequired,
-    TeamReconciliationRequired,
     StorageUnavailable,
 }
 
@@ -23,7 +21,6 @@ pub struct CurrentAuthorityProvider<'a> {
     pub runtime: &'a AgentRuntime,
     pub bindings: &'a BindingTable,
     pub storage: &'a storage::StorageConfig,
-    pub writer: &'a storage::StorageHandle,
     pub config_dir: &'a std::path::Path,
 }
 
@@ -36,7 +33,7 @@ impl CurrentAuthorityProvider<'_> {
         self.resolve_impl(records, resume, true)
     }
 
-    /// Release grants no execution capability. Current binding/team checks
+    /// Release grants no execution capability. current binding checks
     /// still apply, but a rejected continuation selector is itself a release reason.
     pub fn resolve_for_release(
         &self,
@@ -119,7 +116,7 @@ impl CurrentAuthorityProvider<'_> {
             )
             .map_err(|_| CurrentAuthorityProblem::CurrentBindingRequired)?
             .ok_or(CurrentAuthorityProblem::CurrentBindingRequired)?;
-            let config = config::Config::load_strict(&config::LoadOptions {
+            config::Config::load_strict(&config::LoadOptions {
                 user_config_dir: Some(self.config_dir.to_path_buf()),
                 project_dir: Some(project.clone()),
                 read_env: false,
@@ -149,22 +146,6 @@ impl CurrentAuthorityProvider<'_> {
             }
             if authority.lane_scope != root_record.recipe.lane {
                 return Err(CurrentAuthorityProblem::CurrentBindingRequired);
-            }
-            if let Some(saved) = &root_record.recipe.team {
-                CurrentTeamSource {
-                    runtime: self.runtime,
-                    binding: &binding,
-                    team_config: &config.team,
-                    storage: self.storage,
-                    writer: self.writer,
-                }
-                .renew(thread, saved, &mut authority)
-                .map_err(|problem| match problem {
-                    CurrentTeamProblem::StorageUnavailable => {
-                        CurrentAuthorityProblem::StorageUnavailable
-                    }
-                    _ => CurrentAuthorityProblem::TeamReconciliationRequired,
-                })?;
             }
             roots.insert(binding.root, authority);
         }
@@ -242,7 +223,6 @@ mod tests {
                 settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                 policy: ResumePolicy::CoreOwned,
                 goal_id: None,
-                team: None,
                 lane: None,
                 descriptor: Some(
                     serde_json::from_value(serde_json::json!({
@@ -270,8 +250,7 @@ mod tests {
             db_path: dir.path().join("current.db"),
             ..Default::default()
         };
-        let storage = storage::Storage::open(config.clone()).unwrap();
-        let writer = storage.handle();
+        let _storage = storage::Storage::open(config.clone()).unwrap();
         let bus = Arc::new(event_bus::EventBus::new(32));
         let runtime = AgentRuntime::new(
             bus.clone(),
@@ -283,7 +262,6 @@ mod tests {
             runtime: &runtime,
             bindings: &bindings,
             storage: &config,
-            writer: &writer,
             config_dir: dir.path(),
         };
         let run = RunId::new(1);

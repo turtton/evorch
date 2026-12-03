@@ -68,13 +68,12 @@ pub(crate) fn apply_run_js_specs(
 
 impl LoopState {
     /// Whether `run_js` is switched on and scoped to this run's role and
-    /// category (`tools.run_js.scopes`), and this is not a team run. The role's
+    /// category (`tools.run_js.scopes`). The role's
     /// capability is checked separately, by the tool list and the policy.
     fn run_js_in_scope(&self) -> bool {
-        self.task.config.team.is_none()
-            && self.runtime().is_some_and(|runtime| {
-                runtime.run_js_offered_to(self.task.role, self.task.config.category.as_deref())
-            })
+        self.runtime().is_some_and(|runtime| {
+            runtime.run_js_offered_to(self.task.role, self.task.config.category.as_deref())
+        })
     }
 
     /// Whether this run may call `run_js` now: it is in scope under the current

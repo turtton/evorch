@@ -132,7 +132,6 @@ impl AgentRuntime {
                 || record.next_message_id > store.next_recovery_message_id
                 || record.recipe.lane.is_some()
                 || record.recipe.goal_id.is_some()
-                || record.recipe.team.is_some()
                 || member
                     .snapshot
                     .as_ref()

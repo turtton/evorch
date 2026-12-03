@@ -464,7 +464,6 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
     ("event_day_bytes", Keep, "accounting follows event deletion"),
     ("downsampled_metrics", Keep, "metrics"),
     ("catalog_updates", Keep, "catalog history"),
-    ("team_ledger", Keep, "team history"),
     ("messages", Keep, "legacy table"),
     ("agent_runs", Keep, "legacy table"),
     ("retention_identity", Keep, "retention bookkeeping"),

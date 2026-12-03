@@ -227,7 +227,6 @@ impl ColdFixture {
                         settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                         policy,
                         goal_id: None,
-                        team: None,
                         lane: None,
                         descriptor: None,
                     },

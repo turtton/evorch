@@ -212,7 +212,6 @@ async fn an_excluded_active_shell_child_restarts_only_after_parent_send() {
                 settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                 policy: runtime::quiesce::ResumePolicy::CoreOwned,
                 goal_id: None,
-                team: None,
                 lane: None,
                 descriptor: None,
             },
@@ -430,10 +429,7 @@ async fn same_id_chat_restores_observe_and_attach_a_nonrestorable_final_worker()
             Ok(tool_response(
                 "worker",
                 "delegate",
-                json!({
-                    "target":{"role":"worker"}, "prompt":"IMPLEMENT",
-                    "task":{"id":"implementation", "paths":[]}
-                }),
+                json!({"target":{"role":"worker"}, "prompt":"IMPLEMENT"}),
             )),
             Ok(response),
             Ok(text_response("Original parent turn", FinishReason::Stop)),
@@ -460,12 +456,17 @@ async fn same_id_chat_restores_observe_and_attach_a_nonrestorable_final_worker()
         let old_ref = saved["output_ref"].as_str().unwrap();
         let db = Database::open_read_only(&f.config.db_path).unwrap();
         let worker_id = worker.to_string();
-        let record = db.run_context(&worker_id).unwrap().unwrap();
+        let mut record = db.run_context(&worker_id).unwrap().unwrap();
         assert_eq!(record.terminal_phase, "Done");
-        assert!(
-            !record.restorable,
-            "team_task was saved but is not restorable"
-        );
+        // A child with a saved memory refusal still has readable final output.
+        let mut descriptor: runtime::restore::RunRestoreDescriptor =
+            serde_json::from_str(&record.config_json).unwrap();
+        let refusal = "復元対象外の実行状態: memory";
+        descriptor.restorable = false;
+        descriptor.non_restorable_reason = Some(refusal.into());
+        record.restorable = false;
+        record.config_json = serde_json::to_string(&descriptor).unwrap();
+        f.storage.handle().upsert_run_context(&record).unwrap();
         let intent = db.resume_intent(&worker_id).unwrap();
         let parent_record = db.run_context(&parent.to_string()).unwrap().unwrap();
         let old_boundary = serde_json::from_str::<Vec<Message>>(&parent_record.messages_json)
@@ -521,6 +522,7 @@ async fn same_id_chat_restores_observe_and_attach_a_nonrestorable_final_worker()
         assert_eq!(reply["output_ref"], old_ref, "{route}");
         assert_eq!(reply["output_bytes"], original.len());
         assert_eq!(reply["continuable"], false);
+        assert_eq!(reply["continuation_blocked"], refusal);
         assert_eq!(
             tool_value(requests.last().unwrap(), "review-with-attachment")["status"],
             "completed"

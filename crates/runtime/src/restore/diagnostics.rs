@@ -1,6 +1,6 @@
 //! Read-only restoration status for CLI, GUI, and task inspection.
 
-use super::{InterruptedToolCall, RestoredState, RunRestoreDescriptor, TeamRestoreIdentity};
+use super::{InterruptedToolCall, RestoredState, RunRestoreDescriptor};
 use crate::{AgentRuntime, CorruptContextError, RunId, RunRestoreFailure, RuntimeError};
 use serde::{Deserialize, Serialize};
 
@@ -15,10 +15,9 @@ pub struct RunRestoreDiagnostics {
     pub message_count: usize,
     pub compaction_checkpoint_count: usize,
     pub disk_restorable: bool,
-    /// Conditional: current ownership/team authority and absence of live claims are checked at entry.
+    /// Conditional: current root authority and the normal history restore guards are checked at entry.
     pub history_available_with_current_authority: bool,
     pub refusal_reason: Option<String>,
-    pub renewable_team: Option<TeamRestoreIdentity>,
     pub interrupted_tool_calls: Vec<InterruptedToolCall>,
     pub durable_task_id: Option<String>,
 }
@@ -69,8 +68,7 @@ impl AgentRuntime {
         let renewable = descriptor.conversation_descriptor();
         let history_available_with_current_authority = (record.restorable && renewable.restorable)
             || descriptor.renewable_ownership_only()
-            || renewable.renewable_root_context()
-            || renewable.renewable_team_root();
+            || renewable.renewable_root_context();
         Ok(Some(RunRestoreDiagnostics {
             run_id,
             role_name: descriptor.role,
@@ -81,7 +79,6 @@ impl AgentRuntime {
             disk_restorable,
             history_available_with_current_authority,
             refusal_reason: renewable.non_restorable_reason,
-            renewable_team: descriptor.renewable_team,
             interrupted_tool_calls: descriptor.interrupted_tool_calls,
             durable_task_id: descriptor.durable_task_id,
         }))

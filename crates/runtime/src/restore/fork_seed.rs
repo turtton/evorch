@@ -34,10 +34,7 @@ impl RestoredState {
                 run_id: record.run_id.clone(),
                 reason: crate::RunRestoreFailure::from_descriptor_decode(error),
             })?;
-        if record.parent_run_id.is_some()
-            || descriptor.parent_run_id.is_some()
-            || descriptor.renewable_team.is_some()
-        {
+        if record.parent_run_id.is_some() || descriptor.parent_run_id.is_some() {
             return Err(unsupported(
                 "fork_seed: only root chat history can be forked".into(),
             ));

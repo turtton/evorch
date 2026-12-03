@@ -407,7 +407,6 @@ async fn prepare_standard(
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy,
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: None,
         },

@@ -946,7 +946,7 @@ fn right_top_leaf(screen: &Screen) -> Vec<CoreTab> {
 //        with Subagents and Teams, a selection, a run tab and a folded thread
 // When: the window opens, a tab is closed, and its state is saved as it closes (no explicit
 //       save), then the window opens again, and the closed tab is opened from Panels
-// Then: the first window shows the four default tabs in order, with nothing of the old
+// Then: the first window shows the three default tabs in order, with nothing of the old
 //       file used and the file untouched until the close; the file is then of this version;
 //       the second window has the tab closed, and Panels brings it back
 #[test]
@@ -974,12 +974,7 @@ fn an_older_session_file_opens_the_default_tabs_and_a_tab_closed_there_stays_clo
     .unwrap();
     std::fs::write(store.path(), &old).unwrap();
     let execution = CoreTab::Feature(FeatureId::Execution);
-    let default_tabs = [
-        execution,
-        CoreTab::ShellJobs,
-        CoreTab::WorkingNote,
-        CoreTab::Feature(FeatureId::Teams),
-    ];
+    let default_tabs = [execution, CoreTab::ShellJobs, CoreTab::WorkingNote];
 
     let mut screen = restored(store.clone(), true);
     screen.settle();
@@ -1001,14 +996,7 @@ fn an_older_session_file_opens_the_default_tabs_and_a_tab_closed_there_stays_clo
 
     let mut screen = restored(store.clone(), true);
     screen.settle();
-    assert_eq!(
-        right_top_leaf(&screen),
-        [
-            execution,
-            CoreTab::WorkingNote,
-            CoreTab::Feature(FeatureId::Teams)
-        ]
-    );
+    assert_eq!(right_top_leaf(&screen), [execution, CoreTab::WorkingNote,]);
     assert!(screen.harness.query_by_label("Shell jobs tab").is_none());
 
     screen.harness.get_by_label("⚙").click();

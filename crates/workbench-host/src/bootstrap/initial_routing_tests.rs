@@ -996,7 +996,7 @@ async fn verify_setup_reuse(
     let mut cold = boot(options).await;
     assert_eq!(cold.runtime.setup_workspace(), Some(root.as_path()));
     let mut events = cold.runtime.event_bus().subscribe();
-    send(&cold, resume);
+    send(&cold, resume.clone());
     turn(&cold, &mut events, run).await;
     assert!(root.read_dir().unwrap().next().is_none());
     mock.enqueue([mock_openai::ScriptedResponse::text_stream(
@@ -1045,4 +1045,37 @@ async fn verify_setup_reuse(
     }
     assert!(root.read_dir().unwrap().next().is_none());
     cold.shutdown().await.unwrap();
+    drop(cold);
+
+    // A checkpoint alone cannot reissue authority on the next boot.
+    let sidebar = workspace_state::SidebarStore::new(options.config_dir.join("sidebar.json"));
+    let lock = sidebar.lock().unwrap();
+    let mut doc = sidebar.read(&lock).unwrap();
+    let saved = doc
+        .sidebar
+        .threads
+        .iter_mut()
+        .find(|row| row.id == workspace_state::ThreadId::new(thread.as_str()))
+        .unwrap();
+    assert!(saved.setup.take().is_some());
+    sidebar.write(&lock, &doc).unwrap();
+    drop(lock);
+    let count = mock.recorded_requests().len();
+    let mut no_authority = boot(options).await;
+    let refused = no_authority
+        .host
+        .lock()
+        .unwrap()
+        .handle_command(resume, crate::provenance::local_desktop())
+        .unwrap_err();
+    assert!(refused.message.contains("Start a new setup conversation"));
+    assert!(!no_authority.runtime.list_agents().iter().any(|agent| {
+        agent.run_id == run
+            && matches!(
+                agent.phase,
+                AgentRunPhase::Pending | AgentRunPhase::Running | AgentRunPhase::Waiting
+            )
+    }));
+    no_authority.shutdown().await.unwrap();
+    assert_eq!(mock.recorded_requests().len(), count);
 }

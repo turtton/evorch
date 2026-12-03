@@ -91,7 +91,6 @@ pub mod memory;
 pub mod pull_requests;
 pub mod restart;
 pub mod settings;
-pub mod teams;
 pub mod workspace;
 
 mod layout;
@@ -118,7 +117,6 @@ pub enum FeatureId {
     Workspace,
     Mcp,
     Execution,
-    Teams,
     Lanes,
     Settings,
     Diagnostics,
@@ -139,7 +137,6 @@ impl FeatureId {
             Self::Workspace => "workspace",
             Self::Mcp => "mcp",
             Self::Execution => "execution",
-            Self::Teams => "teams",
             Self::Lanes => "lanes",
             Self::Settings => "settings",
             Self::Diagnostics => "diagnostics",
@@ -698,7 +695,6 @@ impl Default for Features {
                 Box::<workspace::WorkspaceFeature>::default(),
                 Box::<mcp::McpFeature>::default(),
                 Box::<execution::ExecutionFeature>::default(),
-                Box::<teams::TeamsFeature>::default(),
                 Box::<lanes::LanesFeature>::default(),
                 Box::new(settings::SettingsFeature::with_composer_shield()),
                 Box::<diagnostics::DiagnosticsFeature>::default(),

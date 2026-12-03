@@ -66,9 +66,6 @@ pub(crate) fn valid_config(config: &RunConfig, role: Role, parent: Option<RunId>
         && config.load_skills.is_empty()
         && config.allowed_skill_roots.is_empty()
         && config.initial_thread_goal.is_none()
-        && config.team.is_none()
-        && config.team_store.is_none()
-        && config.topology.worker_limit().is_none()
         && config.memory.is_none()
         && !config.learning_internal
 }

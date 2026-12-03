@@ -1,0 +1,72 @@
+diff --git a/crates/runtime/tests/recovery_activation_cache/mod.rs b/crates/runtime/tests/recovery_activation_cache/mod.rs
+index ad6359ae..ccfee799 100644
+--- a/crates/runtime/tests/recovery_activation_cache/mod.rs
++++ b/crates/runtime/tests/recovery_activation_cache/mod.rs
+@@ -1630,3 +1630,67 @@ pub(super) fn assert_system_kept(requests: &[Value]) {
+         );
+     }
+ }
++
++fn team_fixture_dump(h: &Harness, config: &storage::StorageConfig, label: &str) {
++    let out = std::path::PathBuf::from(std::env::var_os("TEAM_CAPTURE_OUT").unwrap())
++        .join(h.wire.provider_type()).join(label);
++    std::fs::create_dir_all(&out).unwrap();
++    let src = rusqlite::Connection::open(&config.db_path).unwrap();
++    src.execute("VACUUM INTO ?1", [out.join("run.sqlite").to_str().unwrap()]).unwrap();
++    let bodies: Vec<_> = h.mock.recorded_requests().into_iter().filter(|r| r.path == h.wire.path()).map(|r| r.body).collect();
++    std::fs::write(out.join("requests.json"), serde_json::to_vec_pretty(&bodies).unwrap()).unwrap();
++}
++
++#[tokio::test]
++#[ignore]
++async fn capture_before_team_removal() {
++    for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
++        for planned in [false, true] {
++            let h = harness_with_wire(wire, vec![call("legacy-delegate", "delegate", json!({"target":{"role":"worker","category":"retired-category"},"prompt":"Legacy delegation", "task":null})), text_response("saved")], 1_000_000, Arc::new(BulkRead), Vec::new(), None, 0.9, |_| {});
++            let current = settings(&h);
++            let config = storage::StorageConfig { db_path: h._directory.path().join("activation.db"), ..Default::default() };
++            let storage = storage::Storage::open(config.clone()).unwrap();
++            let (old, _, mut events) = process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
++            let run = old.delegate_chat("wire-recovery-thread", Role::Orchestrator, "Keep original task".into(), RunConfig { interactive: true, keep_alive: true, ..Default::default() }).unwrap();
++            through_phase(&mut events, run, AgentRunPhase::Waiting).await;
++            if planned {
++                use storage::recovery::restart::RestartMutation;
++                let recipes = BTreeMap::from([(run, RecoveryRecipe { settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(), policy: ResumePolicy::CoreOwned, goal_id: None, team: None, lane: None, descriptor: None })]);
++                old.begin_planned_restart_quiesce(&recipes).unwrap();
++                old.wait_quiesced().await.unwrap();
++                let fence = old.fence_dispatch_restart().await.unwrap();
++                let gate = runtime::quiesce::HostRestartGate::default();
++                assert!(gate.transition(1, runtime::quiesce::HostRestartPhase::Sealing));
++                let sealed = gate.sealed(&old, 1, fence).await.unwrap();
++                let mut metadata = support::fixture_restart_metadata("routed-wire");
++                metadata.old_builtin_tool_names = old.restart_builtin_tool_names();
++                metadata.planned_target_mut().unwrap().successor_build = "different-fixture-build".into();
++                let tx = storage.handle().mutate_restart("routed-wire".into(), None, RestartMutation::Create(Box::new(metadata))).unwrap();
++                let mut session = sealed.begin_capture(&old, &tx, recipes).unwrap();
++                old.persist_restart_capture_expected(&mut session).unwrap();
++                old.persist_restart_tool_snapshots(&mut session).unwrap();
++                let committed = old.commit_restart_capture(&mut session).unwrap();
++                storage.handle().mutate_restart("routed-wire".into(), Some(committed.revision), RestartMutation::Arm { nonce_hash: "fixture-nonce".into() }).unwrap();
++            } else {
++                old.stop(run, runtime::StopScope::SelfOnly).unwrap();
++                through_phase(&mut events, run, AgentRunPhase::Stopped).await;
++                old.wait(run).await.unwrap();
++            }
++            team_fixture_dump(&h, &config, if planned { "planned" } else { "snapshot" });
++        }
++    }
++    let h = harness_with_wire(Wire::ChatCompletions, vec![text_response("root"), text_response("worker")], 1_000_000, Arc::new(BulkRead), Vec::new(), None, 0.9, |_| {});
++    let current = settings(&h);
++    let config = storage::StorageConfig { db_path: h._directory.path().join("activation.db"), ..Default::default() };
++    let storage = storage::Storage::open(config.clone()).unwrap();
++    let (old, _, _) = process_with_read(&h, &current, &storage, &config, Arc::new(BulkRead));
++    let root = old.delegate_background(Role::Orchestrator, "coordinate".into(), RunConfig {
++        topology: runtime::CoordinationTopology::DynamicTeam { max_workers: 3 },
++        team_store: Some(runtime::team_context::TeamStore { config: config.clone(), writer: storage.handle(), id: "team-fixture".into() }),
++        delegation_value: Some("independent owned tasks".into()), ..Default::default()
++    });
++    assert_eq!(old.wait(root).await.unwrap(), AgentRunPhase::Done);
++    let worker = old.delegate_background_as_child(root, Role::Worker, "work", RunConfig { team_task: Some(runtime::team::TaskSpec { id: "task-a".into(), paths: vec![] }), ..Default::default() }).unwrap();
++    assert_eq!(old.wait(worker).await.unwrap(), AgentRunPhase::Done);
++    team_fixture_dump(&h, &config, "team");
++}

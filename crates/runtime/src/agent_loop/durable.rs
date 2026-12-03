@@ -9,10 +9,9 @@ impl LoopState {
         if self.task.role != crate::Role::Worker {
             return;
         }
-        // chat や headless の単発実行のような durable task 識別子 (task_id /
-        // team_task) を持たない run は durable task ではないため emit しない。
+        // chat や headless の単発実行のような durable task 識別子 (task_id) を持たない run は durable task ではないため emit しない。
         // chat 履歴復元は run_contexts スナップショット経由で、この経路には依存しない。
-        if self.task.config.task_id.is_none() && self.task.config.team_task.is_none() {
+        if self.task.config.task_id.is_none() {
             return;
         }
         let status = match phase {
@@ -48,19 +47,7 @@ impl LoopState {
             .ok()
             .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
         let run_id = self.task.run_id.to_string();
-        let task_id = self
-            .task
-            .config
-            .task_id
-            .as_deref()
-            .or_else(|| {
-                self.task
-                    .config
-                    .team_task
-                    .as_ref()
-                    .map(|task| task.id.as_str())
-            })
-            .unwrap_or(&run_id);
+        let task_id = self.task.config.task_id.as_deref().unwrap_or(&run_id);
         if let Ok(progress) = serde_json::to_value(&*task) {
             self.shared
                 .bus

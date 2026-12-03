@@ -22,7 +22,6 @@ pub mod routing;
 pub mod rules;
 pub mod sandbox;
 pub mod storage;
-pub mod team;
 pub mod tools;
 
 use std::collections::BTreeMap;
@@ -76,7 +75,6 @@ pub use storage::{
     DEFAULT_ARCHIVED_DELETE_AFTER_DAYS, DEFAULT_THREAD_INDEX_MAX_BYTES, MAX_THREAD_INDEX_MAX_BYTES,
     MIN_THREAD_INDEX_MAX_BYTES, StorageConfig, ThreadIndexConfig, ThreadRetentionConfig,
 };
-pub use team::TeamConfig;
 pub use tools::{
     BrowserToolsConfig, DEFAULT_RUN_JS_SCOPES, RUN_JS_SCOPE_ROLES, RunJsConfig, ToolsConfig,
     validate_run_js_scope,
@@ -134,7 +132,6 @@ pub struct Config {
     pub budget: BudgetConfig,
     /// オーケストレーション設定。
     pub orchestration: OrchestrationConfig,
-    pub team: TeamConfig,
     pub sandbox: SandboxConfig,
     /// Write/Edit 成功後の外部コメント検査。
     pub comment_checker: CommentCheckerConfig,
@@ -171,7 +168,6 @@ impl Default for Config {
             compaction: CompactionConfig::default(),
             budget: BudgetConfig::default(),
             orchestration: OrchestrationConfig::default(),
-            team: TeamConfig::default(),
             sandbox: SandboxConfig::default(),
             comment_checker: CommentCheckerConfig::default(),
             tools: ToolsConfig::default(),

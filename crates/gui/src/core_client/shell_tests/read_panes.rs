@@ -6,7 +6,6 @@ use workbench_protocol::{
         evaluation::{EvaluationQuery, EvaluationReply},
         improvement::{ImprovementQuery, ImprovementReply},
         memory::{MemoryQuery, MemoryReply},
-        teams::TeamsQuery,
     },
     operation::{OperationState, OperationView},
 };
@@ -249,46 +248,11 @@ fn answer_evaluation(query: &EvaluationQuery) -> QueryReply {
     QueryReply::Evaluation(reply)
 }
 
-fn answer_teams(query: &TeamsQuery) -> QueryReply {
-    let task = |id: &str, state: &str, owner: Option<&str>| {
-        json!({"task_id": id, "state": state,
-            "paths": ["src/auth/login.rs", "src/auth/session.rs"], "owner": owner,
-            "owner_run": owner.map(|_| "run-6"), "claim_generation": "2", "revision": "1"})
-    };
-    let tasks = [
-        task("task-redirect", "claimed", Some("worker-1")),
-        task("task-tests", "claimed", Some("worker-2")),
-        task("task-docs", "ready", None),
-        task("task-audit", "complete", Some("worker-1")),
-    ];
-    let reply = match query {
-        TeamsQuery::GetTeam(_) => view(json!({"type": "team", "payload": {
-            "thread": "thr-1", "source": "live", "coordinator_run": "run-1",
-            "ready": 1, "claimed": 2, "complete": 1,
-            "members": [
-                {"owner": "worker-1", "run": "run-6", "claimed_tasks": 1},
-                {"owner": "worker-2", "claimed_tasks": 1}],
-            "revision": "1"}})),
-        TeamsQuery::ListTeamTasks(_) => view(json!({"type": "tasks", "payload":
-            page(tasks.to_vec())})),
-        TeamsQuery::GetTeamTask(get) => {
-            let task = tasks
-                .iter()
-                .find(|task| task["task_id"] == get.task_id.as_str())
-                .expect("a listed task")
-                .clone();
-            view(json!({"type": "task", "payload": task}))
-        }
-    };
-    QueryReply::Teams(reply)
-}
-
 fn answer_feature(query: &Query) -> QueryReply {
     match query {
         Query::Memory(query) => answer_memory(query),
         Query::Improvement(query) => answer_improvement(query),
         Query::Evaluation(query) => answer_evaluation(query),
-        Query::Teams(query) => answer_teams(query),
         other => panic!("the read panes test does not answer {other:?}"),
     }
 }
@@ -462,22 +426,4 @@ fn a_relative_link_in_an_evaluation_report_opens_from_its_menu() {
 
     screen.harness.get_by_label("source.rs tab");
     screen.harness.get_by_label("// line 120");
-}
-
-// Given: thr-1 runs a live team of two workers
-// When: the Teams tab reads the board and a claimed task is opened
-// Then: the board, the task rows and the task card are drawn as the legacy Team pane
-#[test]
-fn the_teams_tab_shows_the_board_and_opens_a_task_in_english() {
-    let mut screen = screen(egui::vec2(1440.0, 900.0));
-    screen.settle();
-    screen.read_in_front(FeatureId::Teams);
-    for label in ["Team", "Live board", "1 ready · 2 claimed · 1 complete"] {
-        screen.harness.get_by_label(label);
-    }
-    screen.harness.get_by_label("task-redirect").click();
-    screen.settle_read(FeatureId::Teams);
-    screen.harness.get_by_label("Task task-redirect");
-    screen.harness.get_by_label("Owner: worker-1");
-    screen.capture("teams");
 }

@@ -77,7 +77,7 @@ impl HostRecipeSource {
                     || bindings.projects.contains_key(thread)
                     || members
                         .iter()
-                        .any(|m| !m.replay_secret_detected && (m.team || m.goal || m.internal))
+                        .any(|m| !m.replay_secret_detected && (m.goal || m.internal))
                 {
                     continue;
                 }
@@ -270,9 +270,6 @@ impl HostRecipeSource {
             .map(|m| m.run)
             .collect::<std::collections::BTreeSet<_>>();
         for member in members.iter().filter(|m| !m.replay_secret_detected) {
-            if member.team {
-                return Err(unsupported(member.run, "team"));
-            }
             if member.goal {
                 return Err(unsupported(member.run, "goal"));
             }
@@ -576,9 +573,6 @@ fn read_recipes(
         if descriptor.lane_scope.is_some() != member.lane {
             return Err(unsupported(member.run, "lane"));
         }
-        if descriptor.renewable_team.is_some() {
-            return Err(unsupported(member.run, "team"));
-        }
         if descriptor.durable_task_id.is_some() {
             return Err(unsupported(member.run, "task-associated run"));
         }
@@ -645,7 +639,6 @@ fn read_recipes(
             settings_reference: CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy,
             goal_id: None,
-            team: None,
             lane: descriptor.lane_scope,
             descriptor: Some(descriptor),
         };

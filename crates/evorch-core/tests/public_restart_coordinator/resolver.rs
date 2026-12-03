@@ -374,7 +374,7 @@ async fn resolved_target_with_another_version_fails_once_and_reports_the_refusal
         let f = Fixture::new().await;
         let mut build = Build::install(&f, &format!("printf '%s\\n' '{}'", f.root().display()));
         if protocol {
-            f.describe_target_protocol(3);
+            f.describe_target_protocol(16);
         } else {
             f.describe_target_snapshot_format(evorch_core::restart::SNAPSHOT_FORMAT_VERSION + 1);
         }
@@ -406,7 +406,7 @@ async fn resolved_target_with_another_version_fails_once_and_reports_the_refusal
             .unwrap_or_else(|| panic!("no diagnostic in {log}"));
         if protocol {
             assert!(
-                line.contains("reason=Workbench protocol mismatch: running core v1, restart target v3. A cold restart is required."),
+                line.contains("reason=Workbench protocol mismatch: running core v17, restart target v16. A cold restart is required."),
                 "{line}"
             );
         } else {

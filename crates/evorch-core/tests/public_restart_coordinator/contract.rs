@@ -157,7 +157,6 @@ async fn assert_saved_archive_refuses_with_child(race: ArchiveRace) {
                 settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                 policy: runtime::quiesce::ResumePolicy::CoreOwned,
                 goal_id: None,
-                team: None,
                 lane: None,
                 descriptor: None,
             },
@@ -527,10 +526,10 @@ async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
     // Only a real protocol difference is a confirmed mismatch. protocol 0 is a
     // broken description and another snapshot format is a format difference
     // that is not told apart here: both keep the generic reason.
-    for case in ["protocol 3", "protocol 0", "snapshot format"] {
+    for case in ["protocol 16", "protocol 0", "snapshot format"] {
         let f = Fixture::new().await;
         match case {
-            "protocol 3" => f.describe_target_protocol(3),
+            "protocol 16" => f.describe_target_protocol(16),
             "protocol 0" => f.describe_target_protocol(0),
             _ => {
                 f.describe_target_snapshot_format(evorch_core::restart::SNAPSHOT_FORMAT_VERSION + 1)
@@ -547,11 +546,11 @@ async fn fixed_target_with_another_protocol_is_refused_naming_both_versions() {
                 reason: RestartRefusalReason::TargetExecutableChanged,
             })
         );
-        if case == "protocol 3" {
+        if case == "protocol 16" {
             let message = &failure.message;
             assert!(
                 message.starts_with(&format!(
-                    "{PROTOCOL_MISMATCH_PREFIX} running core v1, restart target v3."
+                    "{PROTOCOL_MISMATCH_PREFIX} running core v17, restart target v16."
                 )),
                 "{message}"
             );
@@ -620,7 +619,7 @@ async fn public_cancel_checks_revision_and_existing_capture_boundary() {
             restart: storage::recovery::restart::RESTART_FORMAT_VERSION,
             snapshot: evorch_core::restart::SNAPSHOT_FORMAT_VERSION,
             storage_schema: 62,
-            protocol: 1,
+            protocol: f.description.protocol,
             platform: &f.description.platform,
         },
         ProbeLimits::default(),
@@ -816,7 +815,6 @@ async fn ordinary_progress_can_commit(at_final_compare: bool) {
             settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
             policy: runtime::quiesce::ResumePolicy::CoreOwned,
             goal_id: None,
-            team: None,
             lane: None,
             descriptor: None,
         },

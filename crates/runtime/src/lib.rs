@@ -52,6 +52,7 @@ pub use runtime::{
     ActivatedReservation, ActivationFailure, ActivationReservation, ActivationReservationProblem,
     AutomaticActivationReservation, ManualActivationReservation,
 };
+pub mod benchmark;
 mod cache_boot;
 mod conversation_plan;
 pub mod mailbox;
@@ -91,8 +92,6 @@ pub mod skill;
 pub mod skill_source;
 pub mod snapshot;
 pub mod state;
-pub mod team;
-pub mod team_context;
 mod thread_context;
 pub mod thread_goals;
 mod thread_lineage;
@@ -102,9 +101,6 @@ mod thread_start;
 pub mod thread_title;
 pub mod tool_descriptions;
 mod tool_input_secret;
-pub mod topology;
-pub use topology::CoordinationTopology;
-pub mod benchmark;
 
 pub use compose::{
     ComposedRuntime, CompositionError, ModelIdentity, ModelSource, RoutedModel, RuntimeComposition,

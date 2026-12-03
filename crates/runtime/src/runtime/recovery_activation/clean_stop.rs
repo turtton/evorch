@@ -188,7 +188,6 @@ impl AgentRuntime {
                 || (member.resume != (intent.active && intent.stop_reason.is_none())
                     && !intent.terminal_replay_revoked())
                 || !record.recipe.policy.core_owned()
-                || record.recipe.team.is_some()
                 || record.recipe.goal_id.is_some()
             {
                 return Err(error("cold member differs from capture"));
@@ -408,7 +407,6 @@ mod tests {
                 settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                 policy: ResumePolicy::CoreOwned,
                 goal_id: None,
-                team: None,
                 lane: Some(LaneScope::Lane),
                 descriptor: None,
             },

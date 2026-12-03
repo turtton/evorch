@@ -8,13 +8,14 @@ use serde::{Deserialize, Serialize};
 use storage::{RunContextRecord, StorageError};
 
 use crate::agent_loop::LoopState;
-use crate::{CoordinationTopology, ModelPreference, RunId};
+use crate::{ModelPreference, RunId};
 
 pub(crate) mod waiting;
 pub(crate) use waiting::validate_recovery_waits;
 mod diagnostics;
 mod escalation;
 mod fork_seed;
+mod legacy_team;
 pub(crate) mod lifecycle;
 pub(crate) mod provenance;
 mod recovery;
@@ -186,18 +187,8 @@ impl RestoredState {
 /// current non-owner guards pass. New snapshots never produce this marker.
 pub(crate) const OWNERSHIP_ONLY_UNRESTORABLE_REASON: &str = "復元対象外の実行状態: ownership";
 
-/// A team root may reuse history only with an explicit current team authority.
-pub(crate) const TEAM_RENEWAL_REQUIRED_REASON: &str = "current_team_authority_required";
 pub(crate) const ROOT_CONTEXT_RENEWAL_REQUIRED_REASON: &str =
     "current_root_context_authority_required";
-
-/// Identity only: no database path, writer, permit, or lease is restored from disk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TeamRestoreIdentity {
-    pub team_id: String,
-    pub coordinator_run_id: RunId,
-}
 
 /// Calls with uncertain effects or in an incomplete batch. Inputs are excluded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +203,7 @@ pub struct InterruptedToolCall {
 
 /// 非直列化の実行権限を含まない復元用設定。拒否理由も snapshot に残す。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct RunRestoreDescriptor {
     #[serde(
         default,
@@ -285,8 +276,6 @@ pub struct RunRestoreDescriptor {
     pub input_selection_transition: Option<InputSelectionTransition>,
     pub restorable: bool,
     pub non_restorable_reason: Option<String>,
-    #[serde(default)]
-    pub renewable_team: Option<TeamRestoreIdentity>,
     #[serde(default)]
     pub interrupted_tool_calls: Vec<InterruptedToolCall>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -374,16 +363,7 @@ impl RunRestoreDescriptor {
     pub(crate) fn renewable_root_context(&self) -> bool {
         !self.has_uncertain_effects()
             && self.parent_run_id.is_none()
-            && self.renewable_team.is_none()
             && self.non_restorable_reason.as_deref() == Some(ROOT_CONTEXT_RENEWAL_REQUIRED_REASON)
-    }
-
-    pub(crate) fn renewable_team_root(&self) -> bool {
-        !self.has_uncertain_effects()
-            && self.parent_run_id.is_none()
-            && self.role == agents::Role::Orchestrator.name()
-            && self.renewable_team.is_some()
-            && self.non_restorable_reason.as_deref() == Some(TEAM_RENEWAL_REQUIRED_REASON)
     }
 }
 
@@ -396,7 +376,7 @@ pub(crate) enum SnapshotError {
     #[error("unobserved shell effects require a durable checkpoint; resources retained")]
     UnrecordedShellEffects,
     #[error("assistant reference cannot be persisted: {0}")]
-    AssistantReference(String),
+    AssistantReference(#[source] Box<crate::RuntimeError>),
     #[error("復元コンテキストを直列化できません: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("復元コンテキストを保存できません: {0}")]
@@ -669,16 +649,7 @@ fn write_snapshot_gated(
     };
     let config = state.run_config();
     let mut unsupported = Vec::new();
-    match config.topology {
-        CoordinationTopology::Single => {}
-        CoordinationTopology::DynamicTeam { .. } => unsupported.push("topology"),
-    }
     for (present, field) in [
-        (config.team.is_some(), "team"),
-        (config.team_task.is_some(), "team_task"),
-        (config.team_store.is_some(), "team_store"),
-        (config.finding_store.is_some(), "finding_store"),
-        (config.delegation_value.is_some(), "delegation_value"),
         (config.memory.is_some(), "memory"),
         (config.learning_internal, "learning_internal"),
         (
@@ -690,32 +661,6 @@ fn write_snapshot_gated(
             unsupported.push(field);
         }
     }
-    let renewable_team = match (&config.team, &config.team_store) {
-        (Some(team), Some(store))
-            if state.task.parent.is_none()
-                && state.run_role() == agents::Role::Orchestrator
-                && config.topology.worker_limit().is_some()
-                && team.coordinator == state.caller_run_id()
-                && team.id == store.id
-                && unsupported.iter().all(|field| {
-                    matches!(
-                        *field,
-                        "topology"
-                            | "team"
-                            | "team_store"
-                            | "delegation_value"
-                            | "memory"
-                            | "finding_store"
-                    )
-                }) =>
-        {
-            Some(TeamRestoreIdentity {
-                team_id: team.id.clone(),
-                coordinator_run_id: team.coordinator,
-            })
-        }
-        _ => None,
-    };
     let mut interrupted_tool_calls = interrupted_tool_calls(&context.messages[end..]);
     for call in lifecycle::uncertain_calls(
         &context.messages[..end],
@@ -749,16 +694,7 @@ fn write_snapshot_gated(
     // Preserve the independent authority-renewal reason even for interrupted runs.
     let non_restorable_reason = if config.purpose.setup_binding().is_some() {
         Some(crate::setup::RENEWAL_REQUIRED.into())
-    } else if renewable_team.is_some() {
-        Some(TEAM_RENEWAL_REQUIRED_REASON.into())
-    } else if state.task.parent.is_none()
-        && unsupported
-            .iter()
-            .any(|field| matches!(*field, "memory" | "finding_store"))
-        && unsupported
-            .iter()
-            .all(|field| matches!(*field, "memory" | "finding_store"))
-    {
+    } else if state.task.parent.is_none() && unsupported.as_slice() == ["memory"] {
         Some(ROOT_CONTEXT_RENEWAL_REQUIRED_REASON.into())
     } else {
         match unsupported.as_slice() {
@@ -796,7 +732,7 @@ fn write_snapshot_gated(
         continuity: state.continuity.clone(),
         pending_reference_id: runtime
             .persist_pending_reference(state.caller_run_id())
-            .map_err(|error| SnapshotError::AssistantReference(error.to_string()))?
+            .map_err(|error| SnapshotError::AssistantReference(Box::new(error)))?
             .map(|pending| pending.reference_id),
         role: state.run_role().name().to_string(),
         name: config.name.clone(),
@@ -816,7 +752,6 @@ fn write_snapshot_gated(
         input_selection_transition: state.input_selection_transition.clone(),
         restorable: non_restorable_reason.is_none(),
         non_restorable_reason,
-        renewable_team,
         interrupted_tool_calls,
         lifecycle_receipts,
         shutdown_dispatch_joins,

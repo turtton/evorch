@@ -62,7 +62,6 @@ async fn seal_runs(core: &RestartCoordinator, runs: &[RunId]) -> RestartId {
                                 .into(),
                             policy: runtime::quiesce::ResumePolicy::CoreOwned,
                             goal_id: None,
-                            team: None,
                             lane: None,
                             descriptor: None,
                         },

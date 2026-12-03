@@ -333,7 +333,7 @@ async fn initial_snapshot_write_failure_refuses_before_any_provider_request() {
     assert!(chat_requests(&h).is_empty());
 }
 #[tokio::test]
-async fn unknown_external_generated_and_team_targets_fail_before_any_provider_request() {
+async fn unknown_external_generated_and_retired_targets_fail_before_any_provider_request() {
     for target in ["unknown", "read", "run_js", "mcp_read", "task_claim"] {
         // BulkRead is deliberately external even though its public name is read.
         let mut h = harness_with_config(

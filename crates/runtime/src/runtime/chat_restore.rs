@@ -172,7 +172,7 @@ impl AgentRuntime {
     ) -> Result<Option<RunId>, E> {
         let _retention_admission = self.retention_run_admission(run_id);
         let _dispatch = self.dispatch_registration_guard().map_err(&error)?;
-        // A retained root has no lane/team authority. The sidebar lease and
+        // A retained root has no lane authority. The sidebar lease and
         // writer CAS fence its thread and intent; the per-run gate serializes
         // Stop through registration. Taking the global lane restore gate here
         // would make unrelated host commands wait for this writer ACK.

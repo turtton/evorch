@@ -236,9 +236,7 @@ pub fn commands() -> Vec<Command> {
             objective: "ship it".into(),
             references: Vec::new(),
             constraints: Vec::new(),
-            delegation: Some(Delegation::Team {
-                value: "review".into(),
-            }),
+            delegation: Some(Delegation::Direct),
         })),
         Command::Conversation(ConversationCommand::BeginAttachment {
             project: project(),

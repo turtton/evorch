@@ -297,7 +297,6 @@ impl AgentRuntime {
             || authority.project_root.as_deref()
                 != Some(std::path::Path::new(&unarchived.project_root))
             || authority.lane_scope.is_some()
-            || authority.team.is_some()
             || !ledger.is_current()
         {
             return Err(RuntimeError::RestartBusy);

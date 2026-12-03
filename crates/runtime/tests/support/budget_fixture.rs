@@ -83,7 +83,7 @@ async fn run_script(count: u32, mut config: RunConfig, batch: Option<bool>) -> V
     config.budget.max_identical_tool_call_repeats = count.saturating_add(1);
     // durable 境界イベントは task 識別子を持たない run では発行されないため、
     // checkpoint を観測する fixture には明示的な identity を持たせる。
-    if config.task_id.is_none() && config.team_task.is_none() {
+    if config.task_id.is_none() {
         config.task_id = Some("budget-checkpoint".into());
     }
     let file = tempfile::NamedTempFile::new().expect("file");

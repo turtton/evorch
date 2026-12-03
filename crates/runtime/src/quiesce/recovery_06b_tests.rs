@@ -39,7 +39,6 @@ async fn saved_with_compactions(
         settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
         policy: ResumePolicy::CoreOwned,
         goal_id: None,
-        team: None,
         lane: None,
         descriptor: None,
     };
@@ -393,7 +392,6 @@ async fn startup_message_ids(retain_correlations: bool) {
         settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
         policy: ResumePolicy::CoreOwned,
         goal_id: None,
-        team: None,
         lane: None,
         descriptor: None,
     };
@@ -911,7 +909,6 @@ async fn activation_commits_once_and_publishes_the_whole_family_before_starting(
                     settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                     policy: ResumePolicy::CoreOwned,
                     goal_id: None,
-                    team: None,
                     lane: None,
                     descriptor: None,
                 },
@@ -1198,7 +1195,6 @@ async fn recovery_provider_admission_is_also_behind_the_component_gate() {
                     settings_reference: crate::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
                     policy: ResumePolicy::CoreOwned,
                     goal_id: None,
-                    team: None,
                     lane: None,
                     descriptor: None,
                 },

@@ -29,7 +29,6 @@ pub mod sidebar;
 pub mod sidebar_widgets;
 pub mod system_footer;
 pub mod tab_attention;
-pub mod team_widgets;
 pub mod terminal;
 pub mod theme_widgets;
 pub mod transcript_widgets;

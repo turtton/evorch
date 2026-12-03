@@ -573,35 +573,6 @@ async fn history_only_readmission_keeps_an_initial_input_it_did_not_consume_with
 }
 
 #[tokio::test]
-async fn setup_failure_retires_intent_before_terminal_publication() {
-    for admission in [false, true] {
-        setup_failure_retires_intent_before_terminal_publication_with_admission(admission).await;
-    }
-}
-
-async fn setup_failure_retires_intent_before_terminal_publication_with_admission(admission: bool) {
-    let fixture = Fixture::for_s2(1, admission);
-    // Invalid team setup fails before LoopState/finalization exists.
-    let run = fixture.runtime.delegate_background(
-        Role::Worker,
-        "work".into(),
-        RunConfig {
-            topology: crate::CoordinationTopology::DynamicTeam { max_workers: 1 },
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        fixture.runtime.wait(run).await.unwrap(),
-        AgentRunPhase::Error
-    );
-    let intent = fixture.intent(run);
-    assert!(!intent.active);
-    assert_eq!(intent.stop_reason, Some(StopReason::Terminal));
-    assert_eq!(fixture.model.calls.load(Ordering::SeqCst), 0);
-    fixture.runtime.quiesce().await.unwrap();
-}
-
-#[tokio::test]
 async fn terminal_snapshot_failure_during_quiesce_never_allows_exit() {
     for admission in [false, true] {
         terminal_snapshot_failure_during_quiesce_never_allows_exit_with_admission(admission).await;

@@ -63,7 +63,7 @@ pub(super) fn assert_transition(
     assert_eq!(names(old), names(new));
     let before = old.iter().find(|tool| tool.name == "delegate").unwrap();
     let after = new.iter().find(|tool| tool.name == "delegate").unwrap();
-    // Only wording moved: same top-level text, same fields, enums and required lists.
+    // Top-level text is unchanged. Compare the verdict wording apart from later removals.
     assert_eq!(
         before.description,
         after
@@ -72,9 +72,10 @@ pub(super) fn assert_transition(
             .expect("the plan link sentence is the last change")
     );
     let after_schema = plan_link_tools::without_plan_link(&after.input_schema);
-    assert_ne!(before.input_schema, after_schema);
+    let old_without_task = team_removal::without_retired_task(&before.input_schema);
+    assert_ne!(old_without_task, after_schema);
     assert_eq!(
-        without_descriptions(&before.input_schema),
+        without_descriptions(&old_without_task),
         without_descriptions(&after_schema)
     );
     let old_branch = reviewer_branch(before);

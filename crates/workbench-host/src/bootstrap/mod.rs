@@ -855,7 +855,6 @@ impl BootstrappedHost {
         let service = CommandService::new(runtime.clone(), tokio::runtime::Handle::current())
             .with_event_bus(bus.clone())
             .with_memory_storage(storage_config.clone())
-            .with_team_writer(handle.clone())
             .with_sidebar_path(options.config_dir.join("sidebar.json"));
         service.bind_lane_delivery();
         let restart_gate = service.restart_gate();

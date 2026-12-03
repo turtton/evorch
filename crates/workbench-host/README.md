@@ -245,8 +245,7 @@ Payload examples (wire u64 values are decimal strings):
   table holds at most 32 images / 8 MiB base64; explicitly discard unused IDs.
   Sent images enter the existing durable runtime input path; clients retain
   unsent bytes and re-upload after an epoch change. No streaming body is added.
-- `Delegation::Team { value }` has the desktop team-objective meaning;
-  `Reference` remains distinct and unsupported rather than silently starting a team.
+- `Delegation::Direct` uses the thread’s own Orchestrator. `Reference` is unsupported.
 - Keep one ClientConfig across reconnects: it preserves both request numbering
   and the logical receipt session. OutcomeUnknown requires GetCommandReceipt;
   Unknown is not proof that a command never ran (bounded receipts/core restart),

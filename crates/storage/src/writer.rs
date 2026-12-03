@@ -1342,20 +1342,6 @@ impl StorageHandle {
         self.request(|reply| Command::InvalidateRunContext(run_id.into(), reply))
     }
 
-    pub fn append_team_snapshot(
-        &self,
-        snapshot: crate::team::TeamSnapshot,
-    ) -> Result<(), StorageError> {
-        self.request(|reply| Command::Memory(crate::repo::memory::Mutation::Team(snapshot), reply))
-    }
-    pub fn append_finding(&self, finding: &crate::memory::Lesson) -> Result<(), StorageError> {
-        self.request(|reply| {
-            Command::Memory(
-                crate::repo::memory::Mutation::Finding(finding.clone()),
-                reply,
-            )
-        })
-    }
     pub(crate) fn queue_mutation(
         &self,
         mutation: crate::task_queue::Mutation,

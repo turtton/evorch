@@ -29,7 +29,6 @@ const ROOT_KEYS: &[&str] = &[
     "compaction",
     "budget",
     "orchestration",
-    "team",
     "sandbox",
     "comment_checker",
     "tools",
@@ -169,7 +168,6 @@ const BUDGET_KEYS: &[&str] = &[
     "max_file_rereads",
     "max_identical_tool_call_repeats",
 ];
-const TEAM_KEYS: &[&str] = &["enabled", "max_workers"];
 const SANDBOX_KEYS: &[&str] = &[
     "cpu_limit",
     "web_tools_enabled",
@@ -312,7 +310,6 @@ pub(crate) fn validate_strict(merged: &toml::Value) -> Result<(), ConfigError> {
     validate_section(root, "rules", RULES_KEYS)?;
     validate_section(root, "compaction", COMPACTION_KEYS)?;
     validate_section(root, "budget", BUDGET_KEYS)?;
-    validate_section(root, "team", TEAM_KEYS)?;
     validate_section(root, "sandbox", SANDBOX_KEYS)?;
     validate_section(root, "comment_checker", COMMENT_CHECKER_KEYS)?;
     validate_section(root, "tools", TOOLS_KEYS)?;
@@ -545,7 +542,6 @@ pub(crate) fn remove_unknown_fields(merged: &mut toml::Value) -> Result<Vec<Stri
         ("rules", RULES_KEYS),
         ("compaction", COMPACTION_KEYS),
         ("budget", BUDGET_KEYS),
-        ("team", TEAM_KEYS),
         ("sandbox", SANDBOX_KEYS),
         ("comment_checker", COMMENT_CHECKER_KEYS),
         ("orchestration", ORCHESTRATION_KEYS),

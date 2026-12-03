@@ -1414,10 +1414,7 @@ impl CommandHost {
 
     fn goal_input(&self, goal: &SubmitGoal) -> Result<GoalInput, WorkbenchError> {
         match &goal.delegation {
-            None | Some(Delegation::Direct) | Some(Delegation::Team { .. }) => {}
-            // The desktop's delegation value starts a team; the protocol's
-            // reference names a packet or issue to resolve. Mapping one onto the
-            // other would start something the client did not ask for.
+            None | Some(Delegation::Direct) => {}
             Some(Delegation::Reference { .. }) => {
                 return Err(unsupported(
                     "delegating a goal to a reference is not available yet",
@@ -1426,10 +1423,6 @@ impl CommandHost {
         }
         Ok(GoalInput {
             project_root: Some(self.project_root(&goal.project)?),
-            delegation_value: match &goal.delegation {
-                Some(Delegation::Team { value }) => Some(value.clone()),
-                _ => None,
-            },
             project_id: goal.project.as_str().to_owned(),
             thread_id: goal.thread.as_str().to_owned(),
             goal: goal.objective.clone(),

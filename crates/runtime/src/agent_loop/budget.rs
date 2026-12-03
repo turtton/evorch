@@ -54,19 +54,7 @@ impl LoopState {
             }
         }
         let run_id = self.task.run_id.to_string();
-        let task_id = self
-            .task
-            .config
-            .task_id
-            .as_deref()
-            .or_else(|| {
-                self.task
-                    .config
-                    .team_task
-                    .as_ref()
-                    .map(|task| task.id.as_str())
-            })
-            .unwrap_or(&run_id);
+        let task_id = self.task.config.task_id.as_deref().unwrap_or(&run_id);
         let decision = self.budget.publish(
             self.escalation_detector.tool_calls(),
             &BudgetContext {
