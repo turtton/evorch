@@ -583,6 +583,45 @@ impl Cache {
         self.older.insert(thread.into(), page.next_cursor);
     }
 
+    /// The newest page read again after a bodyless change. It replaces only the kept tail
+    /// from its own first row on: the older pages already read, and where the next older
+    /// page starts, stay. A page that does not meet the kept rows replaces them as a newest
+    /// page does.
+    pub fn history_refreshed(&mut self, thread: &str, page: Page<CommittedMessage>) {
+        let Some(index) = self
+            .history
+            .get(thread)
+            .and_then(|kept| kept_before_page(kept, &page.items))
+        else {
+            return self.history_page(thread, page, false);
+        };
+        self.history_asked.insert(thread.into());
+        self.history_loading.remove(thread);
+        self.history_failed.remove(thread);
+        self.live_tools_committed(&page.items);
+        if let Some(kept) = self.history.get_mut(thread) {
+            kept.truncate(index);
+            kept.extend(page.items);
+        }
+    }
+
+    /// [`Self::history_refreshed`] for one run's kept history.
+    pub fn run_history_refreshed(&mut self, run: &str, page: Page<CommittedMessage>) {
+        let Some(index) = self
+            .run_history
+            .get(run)
+            .and_then(|kept| kept_before_page(kept, &page.items))
+        else {
+            return self.run_history_page(run, page, false);
+        };
+        self.live_tools_committed(&page.items);
+        if let Some(kept) = self.run_history.get_mut(run) {
+            kept.truncate(index);
+            kept.extend(page.items);
+        }
+        self.run_failed.remove(run);
+    }
+
     /// A page of one run's history, dropped once no tab wants that run any more.
     pub fn run_history_page(&mut self, run: &str, page: Page<CommittedMessage>, older: bool) {
         let Some(existing) = self.run_history.get_mut(run) else {
@@ -611,6 +650,14 @@ fn upsert(messages: &mut Vec<CommittedMessage>, message: CommittedMessage) {
     } else {
         messages.push(message);
     }
+}
+
+/// Where a newest page starts among the kept rows, when older rows are kept before it.
+fn kept_before_page(kept: &[CommittedMessage], page: &[CommittedMessage]) -> Option<usize> {
+    let first = page.first()?;
+    kept.iter()
+        .position(|m| m.run == first.run && m.index == first.index)
+        .filter(|index| *index > 0)
 }
 
 /// A newest page replaces what is kept; an older page goes in front of it.
@@ -1033,5 +1080,38 @@ mod tests {
         deliver(&mut cache, 1, started("two"));
         deliver(&mut cache, 2, finished("two"));
         assert!(cache.live_tools.is_empty());
+    }
+
+    // Given: a thread and a run each kept with their newest page and one older page
+    // When: the newest page is read again after a bodyless reminder change, with a new row in it
+    // Then: the new row is added once, the older rows and the older cursor stay, and a page
+    //       that does not meet the kept rows replaces them like any newest page
+    #[test]
+    fn a_reminder_refresh_replaces_only_the_tail_it_covers() {
+        let rows = |range: std::ops::RangeInclusive<u64>| {
+            range.map(|index| message("r", index)).collect::<Vec<_>>()
+        };
+        let mut cache = Cache::default();
+        assert!(cache.want_run("r"));
+        cache.history_page("thr", page(rows(5..=8), Some("older-1")), false);
+        cache.history_page("thr", page(rows(1..=4), Some("older-2")), true);
+        cache.run_history_page("r", page(rows(5..=8), Some("older-1")), false);
+        cache.run_history_page("r", page(rows(1..=4), Some("older-2")), true);
+
+        cache.history_refreshed("thr", page(rows(7..=9), Some("older-1")));
+        cache.run_history_refreshed("r", page(rows(7..=9), Some("older-1")));
+
+        let all: Vec<_> = rows(1..=9)
+            .iter()
+            .map(|m| (m.run.to_string(), m.index.get()))
+            .collect();
+        assert_eq!(keys(&cache.history["thr"]), all);
+        assert_eq!(keys(&cache.run_history["r"]), all);
+        assert_eq!(cache.older["thr"].as_ref().unwrap().as_str(), "older-2");
+        assert_eq!(cache.run_older["r"].as_ref().unwrap().as_str(), "older-2");
+
+        cache.history_refreshed("thr", page(rows(20..=21), Some("gap")));
+        assert_eq!(keys(&cache.history["thr"]), keys(&rows(20..=21)));
+        assert_eq!(cache.older["thr"].as_ref().unwrap().as_str(), "gap");
     }
 }

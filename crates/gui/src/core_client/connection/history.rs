@@ -37,10 +37,18 @@ pub(super) async fn refresh_for_reminder(
         (cache.history.contains_key(thread.as_str()), runs)
     };
     if thread_open {
-        read(client, shared, ctx, thread.clone(), None, false).await;
+        read_page(client, shared, ctx, thread.clone(), None, Read::Refresh).await;
     }
     for run in runs {
-        read(client, shared, ctx, thread.clone(), Some(run), false).await;
+        read_page(
+            client,
+            shared,
+            ctx,
+            thread.clone(),
+            Some(run),
+            Read::Refresh,
+        )
+        .await;
     }
 }
 
@@ -57,6 +65,30 @@ pub(super) async fn read(
     run: Option<(RunId, RunGeneration)>,
     older: bool,
 ) {
+    let which = if older { Read::Older } else { Read::Newest };
+    read_page(client, shared, ctx, thread, run, which).await;
+}
+
+/// Which page of a history is read, and how the answer joins the rows already kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// The newest page, which replaces what is kept.
+    Newest,
+    /// The newest page read again after a change: it replaces only the tail it covers.
+    Refresh,
+    /// The page before the oldest kept row.
+    Older,
+}
+
+async fn read_page(
+    client: &WorkbenchClient,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    thread: ThreadId,
+    run: Option<(RunId, RunGeneration)>,
+    which: Read,
+) {
+    let older = which == Read::Older;
     let cursor = {
         let state = shared
             .lock()
@@ -100,7 +132,11 @@ pub(super) async fn read(
         }
         match reply {
             Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) => match &run {
+                None if which == Read::Refresh => s.cache.history_refreshed(thread.as_str(), page),
                 None => s.cache.history_page(thread.as_str(), page, older),
+                Some((run, _)) if which == Read::Refresh => {
+                    s.cache.run_history_refreshed(run.as_str(), page);
+                }
                 Some((run, _)) => s.cache.run_history_page(run.as_str(), page, older),
             },
             other => {
@@ -435,5 +471,65 @@ mod tests {
         },);
         let state = shared.lock().unwrap();
         assert_eq!(state.cache.history["thr-1"].len(), 1);
+    }
+
+    fn rows_page(indices: &[u64], older: &str) -> ReplyResult {
+        ReplyResult::Success(ReplyPayload::Query(QueryReply::Conversation(
+            ConversationReply::CommittedHistory(Page {
+                items: indices.iter().map(|index| message(*index)).collect(),
+                next_cursor: Some(PageCursor::new(older).unwrap()),
+                snapshot_revision: Revision(2),
+            }),
+        )))
+    }
+
+    // Given: a thread whose newest page and one older page are shown
+    // When: a reminder fires and the bodyless change re-reads the newest page, which now holds
+    //       the card
+    // Then: the card is added once and the older rows and their cursor stay
+    #[tokio::test]
+    async fn a_reminder_change_keeps_the_older_pages_already_read() {
+        let (thread, _) = ids();
+        let shared = connected();
+        {
+            let mut state = shared.lock().unwrap();
+            state.cache.history_page(
+                "thr-1",
+                Page {
+                    items: (5..=8).map(message).collect(),
+                    next_cursor: Some(PageCursor::new("older-1").unwrap()),
+                    snapshot_revision: Revision(1),
+                },
+                false,
+            );
+            state.cache.history_page(
+                "thr-1",
+                Page {
+                    items: (1..=4).map(message).collect(),
+                    next_cursor: Some(PageCursor::new("older-2").unwrap()),
+                    snapshot_revision: Revision(1),
+                },
+                true,
+            );
+        }
+        let (client, mut core) = connect().await;
+        let ctx = egui::Context::default();
+        tokio::join!(
+            refresh_for_reminder(&client, &shared, &ctx, thread),
+            async {
+                let request = core.recv_request().await.unwrap();
+                core.reply(&request.request_id, rows_page(&[7, 8, 9], "older-1"));
+                let receipts = core.recv_request().await.unwrap();
+                core.reply(&receipts.request_id, unusable());
+            },
+        );
+        let state = shared.lock().unwrap();
+        let kept: Vec<u64> = state.cache.history["thr-1"]
+            .iter()
+            .map(|m| m.index.get())
+            .collect();
+        assert_eq!(kept, (1..=9).collect::<Vec<_>>());
+        let cursor = state.cache.older["thr-1"].as_ref().unwrap();
+        assert_eq!(cursor.as_str(), "older-2");
     }
 }

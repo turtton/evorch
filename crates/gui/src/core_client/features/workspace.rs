@@ -2285,17 +2285,22 @@ mod tests {
             minimized: false,
         };
         feature.maintain(&mut ctx, hidden);
-        // The composer's reminder summary for the shown thread is the only read a pass may
-        // ask for; noting a thread unread sends nothing of its own.
-        assert!(
-            frame.actions.iter().all(|action| matches!(
-                &action.request,
+        // The composer's reminder summary of the shown thread is the one read a pass may ask
+        // for; noting a thread unread sends nothing of its own.
+        let reads: Vec<_> = frame
+            .actions
+            .iter()
+            .map(|action| match &action.request {
                 super::super::FeatureRequest::Query(
                     workbench_protocol::queries::Query::Conversation(
-                        workbench_protocol::conversation::ConversationQuery::ListReminders(_)
-                    )
-                )
-            )),
+                        workbench_protocol::conversation::ConversationQuery::ListReminders(list),
+                    ),
+                ) => Some(&list.thread),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reads.len() <= 1 && reads.iter().all(|read| *read == selection.thread.as_ref()),
             "noting unread sends nothing: {:?}",
             frame.actions
         );
