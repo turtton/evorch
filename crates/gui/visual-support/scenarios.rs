@@ -68,6 +68,7 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
             "Collapse threads of evorch",
             "Message",
             "ログイン後のリダイレクトを修正",
+            "work/gpt-5",
             "Codex · work · 64% 5h · 15% 7d",
         ],
     },
@@ -908,6 +909,27 @@ impl Built {
                             updated_at_unix_ms: None,
                         },
                     ))),
+                    (
+                        FeatureId::Execution,
+                        FeatureRequest::Query(Query::Execution(ExecutionQuery::GetRun(target))),
+                    ) if matches!(
+                        (target.thread.as_str(), target.run.as_str()),
+                        ("thr-1", "run-1") | ("thr-b1", "run-b1")
+                    ) =>
+                    {
+                        let summary =
+                            self.shared.lock().unwrap().cache.runs[target.run.as_str()].clone();
+                        let live = target.run.as_str() == "run-1";
+                        QueryReply::Execution(ExecutionReply::Run(Box::new(view(json!({
+                            "summary": summary,
+                            "name": "Root",
+                            "model": live.then_some("work/gpt-5"),
+                            "lifecycle": if live && self.attention { "active" } else { "terminal" },
+                            "source": if live { "live" } else { "history_only" },
+                            "child_count": 0,
+                            "revision": "4",
+                        })))))
+                    }
                     (
                         FeatureId::Execution,
                         FeatureRequest::Query(Query::Execution(ExecutionQuery::ListRunDetails(_))),

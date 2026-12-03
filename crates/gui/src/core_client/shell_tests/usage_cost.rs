@@ -6,6 +6,7 @@ use workbench_protocol::{
         DiagnosticsQuery, DiagnosticsReply, GetLiveUsage, LIVE_USAGE_MINUTES, LaneUsage, LiveUsage,
         ReadOutcome, ThreadUsage, UsageTotals, UsageValue,
     },
+    namespaces::{ExecutionQuery, ExecutionReply, execution::RunRef},
     operation::{OperationState, OperationView},
 };
 
@@ -60,6 +61,59 @@ fn reply(screen: &mut Screen, tag: u64, reply: DiagnosticsReply) {
         FeatureReply::Query(Ok(QueryReply::Diagnostics(reply))),
     );
     screen.harness.run_steps(2);
+}
+
+fn models_asked(actions: &[Action]) -> Vec<(u64, RunRef)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Feature(FeatureAction {
+                feature: FeatureId::Execution,
+                tag,
+                request: FeatureRequest::Query(Query::Execution(ExecutionQuery::GetRun(target))),
+            }) => Some((*tag, target.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn model_reply(screen: &mut Screen, tag: u64, target: &RunRef, model: Option<&str>) {
+    let run = view(json!({
+        "summary": {"id": target.run, "thread": target.thread, "role": "worker",
+            "phase": "done", "revision": "4"},
+        "name": "Agent",
+        "model": model,
+        "lifecycle": "terminal",
+        "source": if model.is_some() { "live" } else { "history_only" },
+        "child_count": 0, "revision": "4",
+    }));
+    screen.shared.lock().unwrap().features.reply(
+        FeatureId::Execution,
+        tag,
+        FeatureReply::Query(Ok(QueryReply::Execution(ExecutionReply::Run(run)))),
+    );
+    screen.harness.run_steps(2);
+}
+
+fn assert_model_left_of_cost(screen: &Screen, model: &str, cost: &str) -> egui::Rect {
+    let model_rect = screen.harness.get_by_label(model).rect();
+    let cost_rect = screen.harness.get_by_label(cost).rect();
+    assert!(model_rect.right() <= cost_rect.left());
+    assert!(model_rect.y_range().intersects(cost_rect.y_range()));
+    let conversation = screen
+        .harness
+        .state()
+        .dock
+        .find_tab(&CoreTab::Conversation)
+        .unwrap();
+    let leaf = screen
+        .harness
+        .state()
+        .dock
+        .leaf(conversation.node_path())
+        .unwrap();
+    assert!(leaf.rect.contains_rect(cost_rect));
+    model_rect
 }
 
 fn live() -> LiveUsage {
@@ -148,7 +202,13 @@ fn the_header_and_status_line_show_the_cost_of_the_selected_thread() {
 #[test]
 fn the_header_total_adds_the_cost_of_the_lanes_the_thread_opened() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
-    let asked = diagnostics_asked(screen.settle());
+    let actions = screen.settle();
+    let [(root_tag, root)] = &models_asked(&actions)[..] else {
+        panic!("expected one root read");
+    };
+    assert_eq!(root.run.as_str(), "run-1");
+    model_reply(&mut screen, *root_tag, root, Some("work/gpt-5"));
+    let asked = diagnostics_asked(actions);
     let (tag, get) = asked
         .iter()
         .find_map(|(tag, query)| match query {
@@ -183,14 +243,111 @@ fn the_header_total_adds_the_cost_of_the_lanes_the_thread_opened() {
             }),
         })),
     );
-    screen.harness.get_by_label("Total cost $2.50");
+    assert_model_left_of_cost(&screen, "work/gpt-5", "Total cost $2.50");
     screen.harness.get_by_label("Total cost $2.50").hover();
     screen.harness.run_steps(4);
     screen.harness.get_by_label_contains("This thread: $1.50");
     screen.harness.get_by_label_contains("Subagents: $0.50");
+    screen.harness.get_by_label_contains("Lanes (2): $0.50");
+    screen.capture("lanes-hover");
+}
+
+#[test]
+fn the_model_follows_the_selected_root_and_not_late_replies_or_subagents() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let child: RunSummary = view(json!({
+        "id": "run-child", "thread": "thr-1", "parent_run": "run-1",
+        "role": "worker", "phase": "running", "revision": "4",
+    }));
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .cache
+        .runs
+        .insert(child.id.to_string(), child);
+    let actions = screen.settle_with(&|_, reply| {
+        if let WorkspaceReply::ThreadDetail(detail) = reply {
+            match detail.thread.as_str() {
+                "thr-1" => detail.root_run = None,
+                "thr-6" => detail.root_run = Some(RunId::new("run-replacement").unwrap()),
+                _ => {}
+            }
+        }
+    });
+    let reads = models_asked(&actions);
+    let find = |id: &str| {
+        reads
+            .iter()
+            .find(|(_, target)| target.run.as_str() == id)
+            .unwrap()
+    };
+    let (root_tag, root) = find("run-1");
+    let (child_tag, child) = find("run-child");
+    model_reply(&mut screen, *child_tag, child, Some("other/child"));
+
+    screen.harness.get_by_label("Shell jobs tab").click();
+    screen.settle();
+    let execution = CoreTab::Feature(FeatureId::Execution);
+    assert_ne!(screen.front_of_leaf(execution), execution);
+    assert!(screen.harness.query_by_label("other/child").is_none());
+    screen.harness.get_by_label("Total cost $—");
+
     screen
         .harness
-        .get_by_label_contains("Lanes opened from this thread (2, closed ones included): $0.50");
+        .get_by_label("Refactor storage writer")
+        .click();
+    assert!(
+        models_asked(&screen.settle()).is_empty(),
+        "no root is known"
+    );
+    model_reply(&mut screen, *root_tag, root, Some("work/first-root"));
+    assert!(screen.harness.query_by_label("work/first-root").is_none());
+    screen.harness.get_by_label("Total cost $—");
+
+    screen.harness.get_by_label("Fix login redirect").click();
+    screen.harness.run_steps(2);
+    assert!(
+        models_asked(&screen.settle()).is_empty(),
+        "the root is cached"
+    );
+    assert_model_left_of_cost(&screen, "work/first-root", "Total cost $—");
+
+    // ThreadDetail names a different root that isn't in the summary cache.
+    screen
+        .harness
+        .get_by_label("Rebuild the search index")
+        .click();
+    screen.harness.run_steps(2);
+    let actions = screen.settle();
+    let reads = models_asked(&actions);
+    let (tag, target) = reads
+        .iter()
+        .find(|(_, target)| target.run.as_str() == "run-replacement")
+        .unwrap();
+    assert!(screen.harness.query_by_label("work/first-root").is_none());
+    model_reply(&mut screen, *tag, target, None);
+    assert!(
+        models_asked(&screen.settle()).is_empty(),
+        "no repeated read for a history-only root"
+    );
+    screen.harness.get_by_label("Total cost $—");
+}
+
+#[test]
+fn a_long_root_model_leaves_room_for_cost_and_can_be_read_on_hover() {
+    let mut screen = screen(egui::vec2(960.0, 600.0));
+    let [(tag, target)] = &models_asked(&screen.settle())[..] else {
+        panic!("expected one root read");
+    };
+    let long = format!("work/{}", "wide-model-name-".repeat(12));
+    model_reply(&mut screen, *tag, target, Some(&long));
+    let rect = assert_model_left_of_cost(&screen, &long, "Total cost $—");
+    screen.capture("long-model");
+    screen.harness.hover_at(rect.center());
+    screen.harness.run_steps(4);
+    assert_eq!(screen.harness.query_all_by_label(&long).count(), 2);
+    screen.capture("long-model-hover");
 }
 
 // Given: the Usage tab opened from the footer
