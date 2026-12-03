@@ -1,0 +1,559 @@
+//! One resident SDK bridge per evorch run (ADR 0048, decisions 1 and 4).
+//!
+//! The core starts the bridge inside the product bwrap boundary, under the spawn
+//! ledger and process guard, with a restricted egress relay as its only way out.
+//! This type owns that process and the frame pipe. It never executes a tool: a
+//! [`BridgeFrame::ToolCall`] leaves the SDK blocked until the host answers that
+//! Claude tool-use ID with [`BridgeSession::reply_tool`] (a denial is the same
+//! call with `is_error`).
+
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use sandbox::{
+    ChildKind, SpawnLedger,
+    egress::{Connector, EgressPolicy, EgressRelay, global_only_connector},
+    inference::{
+        InferenceSandbox, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET, SANDBOX_TMP,
+        SANDBOX_WORK,
+    },
+    owned::{OwnedChild, OwnedGroup},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, ChildStdout},
+};
+
+use super::{
+    bundle::{BridgeBundle, BundleError},
+    protocol::{
+        BridgeFrame, CatalogTool, CliLaunch, FrameReader, HostFrame, Isolation, McpServerStatus,
+        PROTOCOL_VERSION, ProtocolError, StartFrame, ToolContent, encode,
+    },
+};
+
+/// The Claude Code default (`Im=1e8` in the pinned CLI), written out so that no
+/// ambient setting can change it.
+pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 100_000_000;
+const STDERR_TAIL_BYTES: usize = 8 * 1024;
+const SANDBOX_CA_FILE: &str = "/ca/trusted.pem";
+
+#[derive(Debug, thiserror::Error)]
+pub enum BridgeError {
+    #[error(transparent)]
+    Bundle(#[from] BundleError),
+    #[error("inference sandbox refused to start: {0}")]
+    Sandbox(#[from] sandbox::SandboxError),
+    #[error("cannot start the bridge: {0}")]
+    Spawn(std::io::Error),
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    #[error("bridge did not become ready: {0}")]
+    Startup(String),
+    #[error("bridge reported {code}: {message}")]
+    Fatal { code: String, message: String },
+    #[error("bridge pipe ended; stderr tail: {stderr_tail}")]
+    Eof { stderr_tail: String },
+    #[error("no pending MCP call {0}")]
+    UnknownCall(String),
+    #[error("timed out waiting for the bridge")]
+    Timeout,
+}
+
+#[derive(Clone)]
+pub struct BridgeConfig {
+    pub bundle: BridgeBundle,
+    /// Host directory owned by this session: holds the SDK transcript
+    /// (`config/`) and the relay socket (`relay/`).
+    pub work_dir: PathBuf,
+    pub model: String,
+    pub system_prompt: String,
+    pub catalog: Vec<CatalogTool>,
+    pub mcp_timeout_ms: u64,
+    pub egress: EgressPolicy,
+    pub connector: Connector,
+    /// A CA file the Claude Code child trusts in addition to its own roots.
+    /// Offline tests only: it lets a loopback TLS mock stand in for the upstream.
+    pub extra_trusted_ca: Option<PathBuf>,
+    pub ledger: Option<SpawnLedger>,
+    /// An explicit bubblewrap executable. `None` locates one the usual way; either
+    /// way a bubblewrap that cannot unshare the namespaces refuses the launch.
+    pub bwrap_program: Option<PathBuf>,
+    pub startup_timeout: Duration,
+}
+
+impl BridgeConfig {
+    /// Product defaults: the official inference endpoint through the
+    /// global-address-only connector, the CLI's own MCP timeout, no extra trust.
+    pub fn new(
+        bundle: BridgeBundle,
+        work_dir: PathBuf,
+        model: String,
+        system_prompt: String,
+        catalog: Vec<CatalogTool>,
+    ) -> Self {
+        Self {
+            bundle,
+            work_dir,
+            model,
+            system_prompt,
+            catalog,
+            mcp_timeout_ms: DEFAULT_MCP_TIMEOUT_MS,
+            egress: EgressPolicy::anthropic_inference(),
+            connector: global_only_connector(),
+            extra_trusted_ca: None,
+            ledger: None,
+            bwrap_program: None,
+            startup_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What the bridge reported about the versions it runs and the namespace it found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeIdentity {
+    pub bridge: String,
+    pub node: String,
+    pub sdk: String,
+    pub claude_code: String,
+    pub isolation: Isolation,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadyInfo {
+    /// Claude Code's PID inside the bridge's PID namespace.
+    pub cli_pid: Option<u32>,
+    pub mcp_timeout_ms: u64,
+    pub mcp_servers: Vec<McpServerStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupTimings {
+    /// SHA-256 of the Claude Code executable.
+    pub bundle_verify: Duration,
+    /// Sandbox probe, relay start and process spawn until the bridge's `hello`.
+    pub launch_to_hello: Duration,
+    /// `start` frame until `ready` (bridge-reported: Claude Code up and the MCP server connected).
+    pub start_to_ready: Duration,
+    /// `bundle_verify` excluded: everything from the first launch step to `ready`.
+    pub launch_to_ready: Duration,
+}
+
+pub struct BridgeSession {
+    child: OwnedChild,
+    stdin: ChildStdin,
+    reader: FrameReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_task: tokio::task::JoinHandle<()>,
+    relay: EgressRelay,
+    pending: BTreeSet<String>,
+    identity: BridgeIdentity,
+    ready: ReadyInfo,
+    timings: StartupTimings,
+}
+
+impl BridgeSession {
+    /// Launches and handshakes. Any failure kills what was started; there is no
+    /// weaker retry, and a missing bubblewrap, relay or bundle never falls back
+    /// to an unsandboxed or networked launch.
+    ///
+    /// # Errors
+    /// See [`BridgeError`].
+    pub async fn start(config: BridgeConfig) -> Result<Self, BridgeError> {
+        let verifying = config.bundle.clone();
+        let verify_started = Instant::now();
+        tokio::task::spawn_blocking(move || verifying.verify_cli())
+            .await
+            .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
+        let bundle_verify = verify_started.elapsed();
+
+        let launch_started = Instant::now();
+        let config_dir = config.work_dir.join("config");
+        let relay_dir = config.work_dir.join("relay");
+        for dir in [&config_dir, &relay_dir] {
+            create_private_dir(dir).map_err(BridgeError::Spawn)?;
+        }
+        let relay = EgressRelay::start(
+            relay_dir.join("e.sock"),
+            config.egress.clone(),
+            config.connector.clone(),
+        )
+        .map_err(BridgeError::Spawn)?;
+
+        let bundle = config.bundle.clone();
+        let detect_ledger = config.ledger.clone();
+        let bwrap_program = config.bwrap_program.clone();
+        let (runtime_ro, loader, cfg_dir, socket) = (
+            bundle.ro_paths().to_vec(),
+            bundle.loader().to_path_buf(),
+            config_dir.clone(),
+            relay.socket_path().to_path_buf(),
+        );
+        let mut sandbox = tokio::task::spawn_blocking(move || match bwrap_program {
+            Some(program) => InferenceSandbox::detect_with_program(
+                &program,
+                runtime_ro,
+                Some(loader),
+                cfg_dir,
+                socket,
+                detect_ledger.as_ref(),
+            ),
+            None => InferenceSandbox::detect(
+                runtime_ro,
+                Some(loader),
+                cfg_dir,
+                socket,
+                detect_ledger.as_ref(),
+            ),
+        })
+        .await
+        .map_err(|error| BridgeError::Spawn(std::io::Error::other(error)))??;
+
+        // The dummy credential stands in until the authentication surface is approved.
+        // No HOME or passwd entry exists in the namespace, and Node needs a home directory.
+        let mut env = vec![
+            ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
+            ("TMPDIR".to_owned(), SANDBOX_TMP.to_owned()),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+            (
+                "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+                "offline-dummy".to_owned(),
+            ),
+        ];
+        if let Some(ca) = &config.extra_trusted_ca {
+            sandbox = sandbox.with_ro_file(ca.clone(), PathBuf::from(SANDBOX_CA_FILE))?;
+            env.push(("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()));
+        }
+        let mut command = sandbox.command(
+            bundle.node(),
+            &[bundle.entry().to_string_lossy().into_owned()],
+            &env,
+        );
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = OwnedChild::spawn_blocking(
+            config.ledger.clone(),
+            ChildKind::ClaudeAgentSdk,
+            Some("claude-agent-sdk".to_owned()),
+            command,
+        )
+        .await
+        .map_err(BridgeError::Spawn)?;
+
+        let taken = (child.take_stdin(), child.take_stdout(), child.take_stderr());
+        let (Some(stdin), Some(stdout), Some(mut stderr)) = taken else {
+            let _ = child.kill_and_wait().await;
+            return Err(BridgeError::Startup("bridge pipes are missing".to_owned()));
+        };
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let tail = Arc::clone(&stderr_tail);
+        let stderr_task = tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            while let Ok(read) = stderr.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                if let Ok(mut tail) = tail.lock() {
+                    tail.extend_from_slice(&chunk[..read]);
+                    let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                    tail.drain(..excess);
+                }
+            }
+        });
+
+        let mut session = Self {
+            child,
+            stdin,
+            reader: FrameReader::new(stdout),
+            stderr_tail,
+            stderr_task,
+            relay,
+            pending: BTreeSet::new(),
+            identity: BridgeIdentity {
+                bridge: String::new(),
+                node: String::new(),
+                sdk: String::new(),
+                claude_code: String::new(),
+                isolation: Isolation {
+                    interfaces: Vec::new(),
+                    direct: Default::default(),
+                },
+            },
+            ready: ReadyInfo {
+                cli_pid: None,
+                mcp_timeout_ms: 0,
+                mcp_servers: Vec::new(),
+            },
+            timings: StartupTimings {
+                bundle_verify,
+                launch_to_hello: Duration::ZERO,
+                start_to_ready: Duration::ZERO,
+                launch_to_ready: Duration::ZERO,
+            },
+        };
+        match session.handshake(&config, launch_started).await {
+            Ok(()) => Ok(session),
+            Err(error) => {
+                let _ = session.child.kill_and_wait().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn handshake(
+        &mut self,
+        config: &BridgeConfig,
+        launch_started: Instant,
+    ) -> Result<(), BridgeError> {
+        let deadline = config.startup_timeout;
+        let hello = tokio::time::timeout(deadline, self.read_frame())
+            .await
+            .map_err(|_| BridgeError::Timeout)??;
+        let BridgeFrame::Hello {
+            protocol,
+            bridge,
+            node,
+            sdk,
+            claude_code,
+            isolation,
+        } = hello
+        else {
+            return Err(match hello {
+                BridgeFrame::Fatal { code, message, .. } => BridgeError::Fatal { code, message },
+                other => BridgeError::Startup(format!("expected hello, got {other:?}")),
+            });
+        };
+        let bundle = &config.bundle;
+        if protocol != PROTOCOL_VERSION {
+            return Err(BridgeError::Startup(format!(
+                "bridge speaks protocol {protocol}"
+            )));
+        }
+        if sdk != bundle.sdk_version() || claude_code != bundle.claude_code_version() {
+            return Err(BridgeError::Startup(format!(
+                "bridge runs SDK {sdk} / Claude Code {claude_code}, the bundle pins {} / {}",
+                bundle.sdk_version(),
+                bundle.claude_code_version()
+            )));
+        }
+        let expected_node = format!("v{}", bundle.node_version());
+        if node != expected_node {
+            return Err(BridgeError::Startup(format!(
+                "bridge runs Node {node}, the bundle pins {expected_node}"
+            )));
+        }
+        self.identity = BridgeIdentity {
+            bridge,
+            node,
+            sdk,
+            claude_code,
+            isolation,
+        };
+        self.timings.launch_to_hello = launch_started.elapsed();
+
+        let start_sent = Instant::now();
+        self.send(&HostFrame::Start(Box::new(StartFrame {
+            protocol: PROTOCOL_VERSION,
+            model: config.model.clone(),
+            system_prompt: config.system_prompt.clone(),
+            catalog: config.catalog.clone(),
+            mcp_timeout_ms: config.mcp_timeout_ms,
+            cli: CliLaunch {
+                path: bundle.cli().to_string_lossy().into_owned(),
+                library_path: bundle.library_path().to_string_lossy().into_owned(),
+            },
+            cwd: SANDBOX_WORK.to_owned(),
+            config_dir: SANDBOX_CONFIG_DIR.to_owned(),
+            home: SANDBOX_HOME.to_owned(),
+            tmp_dir: SANDBOX_TMP.to_owned(),
+            relay_socket: SANDBOX_RELAY_SOCKET.to_owned(),
+        })))
+        .await?;
+        let ready = tokio::time::timeout(deadline, self.read_frame())
+            .await
+            .map_err(|_| BridgeError::Timeout)??;
+        match ready {
+            BridgeFrame::Ready {
+                cli_pid,
+                mcp_timeout_ms,
+                mcp_servers,
+                ..
+            } => {
+                self.ready = ReadyInfo {
+                    cli_pid,
+                    mcp_timeout_ms,
+                    mcp_servers,
+                };
+                self.timings.start_to_ready = start_sent.elapsed();
+                self.timings.launch_to_ready = launch_started.elapsed();
+                Ok(())
+            }
+            BridgeFrame::Fatal { code, message, .. } => Err(BridgeError::Fatal { code, message }),
+            other => Err(BridgeError::Startup(format!(
+                "expected ready, got {other:?}"
+            ))),
+        }
+    }
+
+    async fn send(&mut self, frame: &HostFrame) -> Result<(), BridgeError> {
+        let bytes = encode(frame)?;
+        self.stdin
+            .write_all(&bytes)
+            .await
+            .map_err(ProtocolError::Io)?;
+        self.stdin.flush().await.map_err(ProtocolError::Io)?;
+        Ok(())
+    }
+
+    async fn read_frame(&mut self) -> Result<BridgeFrame, BridgeError> {
+        match self.reader.read().await? {
+            Some(frame) => Ok(frame),
+            None => Err(BridgeError::Eof {
+                stderr_tail: self.stderr_tail_text(),
+            }),
+        }
+    }
+
+    /// The next frame from the bridge. A `ToolCall` becomes a pending call the
+    /// host must answer; a `Fatal` means the Claude Code child is already dead.
+    ///
+    /// # Errors
+    /// The pipe broke, ended, or carried something that is not a frame.
+    pub async fn next_frame(&mut self) -> Result<BridgeFrame, BridgeError> {
+        let frame = self.read_frame().await?;
+        if let BridgeFrame::ToolCall { call_id, .. } = &frame {
+            self.pending.insert(call_id.clone());
+        }
+        Ok(frame)
+    }
+
+    /// Starts one turn on the resident session.
+    ///
+    /// # Errors
+    /// The pipe is closed.
+    pub async fn send_turn(&mut self, turn_id: &str, text: &str) -> Result<(), BridgeError> {
+        self.send(&HostFrame::Turn {
+            turn_id: turn_id.to_owned(),
+            text: text.to_owned(),
+        })
+        .await
+    }
+
+    /// Answers one pending MCP call, exactly once. The host calls this only after
+    /// its own approval and execution decided what the result is.
+    ///
+    /// # Errors
+    /// `call_id` is not a pending call, or the pipe is closed.
+    pub async fn reply_tool(
+        &mut self,
+        call_id: &str,
+        content: Vec<ToolContent>,
+        is_error: bool,
+    ) -> Result<(), BridgeError> {
+        if !self.pending.remove(call_id) {
+            return Err(BridgeError::UnknownCall(call_id.to_owned()));
+        }
+        self.send(&HostFrame::ToolResult {
+            call_id: call_id.to_owned(),
+            content,
+            is_error,
+        })
+        .await
+    }
+
+    pub fn pending_calls(&self) -> impl Iterator<Item = &str> {
+        self.pending.iter().map(String::as_str)
+    }
+
+    pub const fn identity(&self) -> &BridgeIdentity {
+        &self.identity
+    }
+
+    pub const fn ready(&self) -> &ReadyInfo {
+        &self.ready
+    }
+
+    pub const fn timings(&self) -> StartupTimings {
+        self.timings
+    }
+
+    /// The bridge process (the bwrap launcher is its parent) as the host sees it.
+    pub fn host_pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub fn egress_stats(&self) -> sandbox::egress::EgressStats {
+        self.relay.stats()
+    }
+
+    pub fn stderr_tail_text(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .map(|tail| String::from_utf8_lossy(&tail).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// A handle that kills the whole process group from another task, for
+    /// cancellation while this session is blocked in [`next_frame`](Self::next_frame).
+    pub fn kill_handle(&self) -> OwnedGroup {
+        self.child.group().clone()
+    }
+
+    /// Stops the bridge, its Claude Code child and every descendant, and waits
+    /// until the guard has reaped them.
+    ///
+    /// # Errors
+    /// The guard could not confirm the reap.
+    pub async fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill_and_wait().await.map(drop)
+    }
+
+    /// Asks the bridge to stop, then makes sure nothing is left.
+    ///
+    /// # Errors
+    /// The guard could not confirm the reap.
+    pub async fn shutdown(mut self) -> std::io::Result<()> {
+        if self.send(&HostFrame::Shutdown).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(Some(frame)) = self.reader.read().await {
+                    if frame == BridgeFrame::Bye {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        self.kill().await
+    }
+}
+
+impl Drop for BridgeSession {
+    fn drop(&mut self) {
+        self.stderr_task.abort();
+    }
+}
+
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mcp_timeout_default_is_the_clis_own_value_written_out() {
+        assert_eq!(DEFAULT_MCP_TIMEOUT_MS, 100_000_000);
+    }
+}

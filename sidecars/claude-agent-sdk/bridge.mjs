@@ -1,0 +1,393 @@
+// Resident Claude Agent SDK bridge (ADR 0048). One process per evorch run, started
+// by the Rust core inside the product bwrap namespace. It keeps one `query()` and
+// its input stream alive, so every turn goes to the same session, and it never
+// executes a tool: each MCP call is held until the host sends the result for that
+// Claude tool-use ID, after the host has run its own approval and agent loop.
+//
+// stdin/stdout carry versioned frames only (frames.mjs); stderr is diagnostics.
+//
+// The CLI child is managed here (`spawnClaudeCodeProcess`) so that it can be
+// SIGKILLed *before* the SDK is answered whenever it is about to continue on a
+// result the host did not provide. `abort()` cannot do this: it sends EOF first
+// and the CLI then issues one more inference (sidecars/claude-agent-sdk/GATE.md).
+
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { startEgressForwarder } from "./egress-forwarder.mjs";
+import { FrameDecoder, PROTOCOL_VERSION, ProtocolError, encodeFrame } from "./frames.mjs";
+import { checkIsolation } from "./isolation.mjs";
+import { CatalogError, SERVER_NAME, TOOL_PREFIX, createEvorchServer } from "./mcp.mjs";
+
+const BRIDGE_VERSION = "1";
+// The CLI's own default (`Im=1e8` in the pinned 2.1.329), written out so that no
+// ambient environment variable can change it. The host may lower it for tests.
+const DEFAULT_MCP_TIMEOUT_MS = 100_000_000;
+const READY_TIMEOUT_MS = 60_000;
+const STDERR_RING_BYTES = 8192;
+
+// Nothing but frames may reach stdout.
+for (const method of ["log", "info", "debug", "warn"]) console[method] = (...args) => console.error(...args);
+
+const here = dirname(fileURLToPath(import.meta.url));
+const diag = (message) => process.stderr.write(`[bridge] ${message}\n`);
+
+let cli;
+let stopping = false;
+let started = false;
+let sdkInfo;
+
+function send(frame) {
+  process.stdout.write(encodeFrame(frame));
+}
+
+function flush(frame) {
+  return new Promise((resolve) => process.stdout.write(encodeFrame(frame), () => resolve()));
+}
+
+function killCli() {
+  if (cli && cli.exitCode === null && cli.signalCode === null) cli.kill("SIGKILL");
+}
+
+// Kill first, report second, exit last. The caller never answers the SDK.
+async function die(code, message, detail) {
+  if (stopping) return new Promise(() => {});
+  stopping = true;
+  killCli();
+  diag(`fatal ${code}: ${message}`);
+  await flush({ type: "fatal", code, message, ...(detail === undefined ? {} : { detail }) });
+  process.exit(code === "isolation_failed" ? 71 : 70);
+}
+
+const never = () => new Promise(() => {});
+
+async function main() {
+  const isolation = await checkIsolation();
+  if (!isolation.ok) {
+    await die("isolation_failed", "network namespace is not loopback-only", isolation);
+    return;
+  }
+  const sdkDir = join(here, "node_modules", "@anthropic-ai", "claude-agent-sdk");
+  const sdkPackage = JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8"));
+  const { query } = await import(pathToFileURL(join(sdkDir, "sdk.mjs")).href);
+  sdkInfo = { sdk: sdkPackage.version, claude_code: sdkPackage.claudeCodeVersion };
+  send({
+    type: "hello",
+    protocol: PROTOCOL_VERSION,
+    bridge: BRIDGE_VERSION,
+    node: process.version,
+    ...sdkInfo,
+    isolation: { interfaces: isolation.interfaces, direct: isolation.direct },
+  });
+
+  const decoder = new FrameDecoder();
+  let session;
+  const handleHostFrame = async (frame) => {
+    if (frame.type === "start") {
+      if (started) throw new ProtocolError("second start frame");
+      started = true;
+      session = await startSession(query, frame);
+      return;
+    }
+    if (!session) throw new ProtocolError(`${frame.type} before start`);
+    await session.handle(frame);
+  };
+  let chain = Promise.resolve();
+  process.stdin.on("data", (chunk) => {
+    try {
+      for (const frame of decoder.push(chunk)) {
+        chain = chain.then(() => handleHostFrame(frame)).catch((error) => failFromError(error));
+      }
+    } catch (error) {
+      void failFromError(error);
+    }
+  });
+  // The host went away: nothing can answer a pending call any more.
+  process.stdin.on("end", () => {
+    if (!stopping) void die("host_closed", decoder.pending ? "host closed mid-frame" : "host closed the pipe");
+  });
+}
+
+function failFromError(error) {
+  const code = error instanceof ProtocolError ? "protocol" : error instanceof CatalogError ? "catalog_rejected" : "bridge_error";
+  return die(code, String(error?.message ?? error));
+}
+
+async function startSession(query, start) {
+  if (start.protocol !== PROTOCOL_VERSION) throw new ProtocolError(`unsupported protocol ${start.protocol}`);
+  for (const key of ["model", "system_prompt", "cwd", "config_dir", "home", "tmp_dir", "relay_socket"]) {
+    if (typeof start[key] !== "string" || start[key] === "") throw new ProtocolError(`start.${key} is missing`);
+  }
+  const cliConfig = start.cli;
+  if (!cliConfig || typeof cliConfig.path !== "string" || !cliConfig.path.startsWith("/")) {
+    throw new ProtocolError("start.cli.path must be an absolute path");
+  }
+  const mcpTimeout = start.mcp_timeout_ms ?? DEFAULT_MCP_TIMEOUT_MS;
+  if (!Number.isSafeInteger(mcpTimeout) || mcpTimeout < 1000) throw new ProtocolError("start.mcp_timeout_ms is invalid");
+  const startedAt = performance.now();
+
+  // ---- turn, batch and call bookkeeping --------------------------------------
+  let turn = null; // { id }
+  let message = null; // the assistant message being streamed
+  const finalized = new Map(); // tool_use id -> { name, input }
+  const waiting = new Map(); // tool_use id -> resolve, calls that arrived before their batch
+  const held = new Map(); // tool_use id -> resolve(result), calls the host has not answered
+  const hostAnswered = new Set();
+  const seenCalls = new Set();
+
+  const sameInput = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+  async function onCall({ toolUseId, name, input }) {
+    if (seenCalls.has(toolUseId)) throw new ProtocolError(`duplicate MCP call for ${toolUseId}`);
+    seenCalls.add(toolUseId);
+    if (!finalized.has(toolUseId)) {
+      // The CLI may call before the SDK stream finished the batch: wait for it.
+      await new Promise((resolve) => waiting.set(toolUseId, resolve));
+    }
+    const block = finalized.get(toolUseId);
+    if (!block || block.name !== `${TOOL_PREFIX}${name}` || !sameInput(block.input, input)) {
+      await die("protocol", `MCP call ${toolUseId} does not match its finalized tool_use block`);
+      return never();
+    }
+    send({ type: "tool_call", turn_id: turn?.id ?? null, call_id: toolUseId, name: block.name, input: block.input });
+    return new Promise((resolve) => held.set(toolUseId, resolve));
+  }
+
+  // ---- SDK stream -> frames ---------------------------------------------------
+  function onStreamEvent(event) {
+    send({ type: "stream_event", turn_id: turn?.id ?? null, event });
+    switch (event.type) {
+      case "message_start":
+        message = { id: event.message.id, usage: { ...event.message.usage }, stop_reason: null, blocks: [] };
+        break;
+      case "content_block_start":
+        message.blocks[event.index] = { ...event.content_block, ...(event.content_block.type === "tool_use" ? { json: "" } : {}) };
+        break;
+      case "content_block_delta": {
+        const block = message.blocks[event.index];
+        const delta = event.delta;
+        if (delta.type === "text_delta") block.text += delta.text;
+        else if (delta.type === "thinking_delta") block.thinking += delta.thinking;
+        else if (delta.type === "signature_delta") block.signature = delta.signature;
+        else if (delta.type === "input_json_delta") block.json += delta.partial_json;
+        break;
+      }
+      case "message_delta":
+        message.stop_reason = event.delta.stop_reason ?? message.stop_reason;
+        Object.assign(message.usage, event.usage);
+        break;
+      case "message_stop":
+        finishMessage();
+        break;
+      default:
+    }
+  }
+
+  function finishMessage() {
+    const content = message.blocks.map((block) => {
+      if (block.type !== "tool_use") return block;
+      const { json, ...rest } = block;
+      return { ...rest, input: json === "" ? {} : JSON.parse(json) };
+    });
+    const uses = content.filter((block) => block.type === "tool_use");
+    for (const use of uses) finalized.set(use.id, { name: use.name, input: use.input });
+    send({
+      type: "completed",
+      turn_id: turn?.id ?? null,
+      message_id: message.id,
+      stop_reason: message.stop_reason,
+      content,
+      usage: message.usage,
+    });
+    // Only now may the held MCP calls proceed to tool_call frames.
+    for (const [id, resolve] of [...waiting]) {
+      if (finalized.has(id)) {
+        waiting.delete(id);
+        resolve();
+      }
+    }
+    if (waiting.size) {
+      void die("protocol", `MCP call ${[...waiting.keys()][0]} is not in the finalized assistant batch`);
+    }
+    message = null;
+  }
+
+  // ---- the SDK query ----------------------------------------------------------
+  const inbox = [];
+  let wake = () => {};
+  async function* input() {
+    for (;;) {
+      while (inbox.length) yield inbox.shift();
+      await new Promise((resolve) => {
+        wake = resolve;
+      });
+    }
+  }
+
+  const forwarder = await startEgressForwarder(start.relay_socket);
+  const proxy = `http://127.0.0.1:${forwarder.port}`;
+  // Allowlisted environment only; nothing is inherited wholesale.
+  const env = {
+    HOME: start.home,
+    TMPDIR: start.tmp_dir,
+    CLAUDE_CONFIG_DIR: start.config_dir,
+    LANG: "C.UTF-8",
+    HTTPS_PROXY: proxy,
+    https_proxy: proxy,
+    NO_PROXY: "",
+    DISABLE_AUTOUPDATER: "1",
+    DISABLE_AUTO_COMPACT: "1",
+    DISABLE_TELEMETRY: "1",
+    ENABLE_TOOL_SEARCH: "false",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    ...(cliConfig.library_path ? { LD_LIBRARY_PATH: cliConfig.library_path } : {}),
+    ...(process.env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN } : {}),
+    ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}),
+  };
+
+  const catalog = start.catalog;
+  const server = createEvorchServer({ catalog, onCall });
+  const stderrRing = [];
+  let stderrBytes = 0;
+
+  const hooks = {
+    PostToolUseFailure: [{
+      hooks: [async (hook) => {
+        if (typeof hook.tool_name === "string" && hook.tool_name.startsWith(TOOL_PREFIX) && !hostAnswered.has(hook.tool_use_id)) {
+          // A result the host never provided (timeout, interrupt, CLI error) is
+          // about to become model input. Do not reply: kill the CLI first.
+          const timeout = /timed out|MCP tool timeout/i.test(hook.error ?? "");
+          await die(timeout ? "mcp_tool_timeout" : "mcp_tool_failed", `unanswered MCP call ${hook.tool_use_id} failed`, {
+            tool_use_id: hook.tool_use_id,
+            error: String(hook.error ?? "").slice(0, 512),
+          });
+          return never();
+        }
+        return {};
+      }],
+    }],
+  };
+
+  const q = query({
+    prompt: input(),
+    options: {
+      cwd: start.cwd,
+      pathToClaudeCodeExecutable: cliConfig.path,
+      env,
+      model: start.model,
+      systemPrompt: start.system_prompt,
+      // No built-in tool, no ambient settings, exactly one MCP server (ADR 0048 §4).
+      tools: [],
+      strictMcpConfig: true,
+      settingSources: [],
+      persistSession: true,
+      mcpServers: { [SERVER_NAME]: { type: "sdk", name: SERVER_NAME, instance: server, timeout: mcpTimeout } },
+      allowedTools: catalog.map((entry) => `${TOOL_PREFIX}${entry.name}`),
+      includePartialMessages: true,
+      hooks,
+      spawnClaudeCodeProcess: ({ command, args, cwd, env: spawnEnv }) => {
+        if (command !== cliConfig.path) throw new Error("SDK asked for an unexpected executable");
+        cli = spawn(command, args, { cwd, env: spawnEnv, stdio: ["pipe", "pipe", "pipe"] });
+        cli.stderr.on("data", (chunk) => {
+          stderrRing.push(chunk);
+          stderrBytes += chunk.length;
+          while (stderrBytes - stderrRing[0].length >= STDERR_RING_BYTES) stderrBytes -= stderrRing.shift().length;
+        });
+        cli.once("exit", (exitCode, signal) => {
+          if (!stopping) {
+            const tail = Buffer.concat(stderrRing).toString("utf8").slice(-STDERR_RING_BYTES);
+            void die("cli_exit", `Claude Code exited (code ${exitCode}, signal ${signal})`, { stderr_tail: tail });
+          }
+        });
+        return cli;
+      },
+    },
+  });
+
+  let initSent = false;
+  (async () => {
+    try {
+      for await (const m of q) {
+        if (m.type === "system" && m.subtype === "init" && !initSent) {
+          initSent = true;
+          send({ type: "session_init", session_id: m.session_id, model: m.model, tools: m.tools, mcp_servers: m.mcp_servers });
+        } else if (m.type === "stream_event") {
+          onStreamEvent(m.event);
+        } else if (m.type === "result") {
+          const finished = turn;
+          turn = null;
+          send({
+            type: "turn_result",
+            turn_id: finished?.id ?? null,
+            subtype: m.subtype,
+            is_error: m.is_error,
+            num_turns: m.num_turns,
+            duration_ms: m.duration_ms,
+            usage: m.usage,
+          });
+        }
+        // `assistant`/`user` echoes are not host history and are never forwarded.
+      }
+      if (!stopping) await die("sdk_stream_ended", "SDK output ended without a shutdown request");
+    } catch (error) {
+      if (!stopping) await die("sdk_error", String(error?.message ?? error));
+    }
+  })();
+
+  const init = await Promise.race([
+    q.initializationResult().then(() => q.mcpServerStatus()),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("session did not become ready")), READY_TIMEOUT_MS).unref()),
+  ]);
+  const servers = init.map((s) => ({ name: s.name, status: s.status, tools: (s.tools ?? []).map((t) => t.name) }));
+  send({
+    type: "ready",
+    ready_ms: Math.round(performance.now() - startedAt),
+    cli_pid: cli?.pid ?? null,
+    mcp_timeout_ms: mcpTimeout,
+    mcp_servers: servers,
+  });
+
+  return {
+    async handle(frame) {
+      switch (frame.type) {
+        case "turn": {
+          if (turn) {
+            send({ type: "rejected", turn_id: frame.turn_id, reason: "turn_in_progress" });
+            return;
+          }
+          if (typeof frame.turn_id !== "string" || typeof frame.text !== "string") throw new ProtocolError("malformed turn");
+          turn = { id: frame.turn_id };
+          inbox.push({ type: "user", message: { role: "user", content: frame.text }, parent_tool_use_id: null, session_id: "" });
+          wake();
+          return;
+        }
+        case "tool_result": {
+          const resolve = held.get(frame.call_id);
+          if (!resolve) throw new ProtocolError(`tool_result for unknown or answered call ${frame.call_id}`);
+          if (!Array.isArray(frame.content) || frame.content.length === 0) throw new ProtocolError("tool_result has no content");
+          held.delete(frame.call_id);
+          hostAnswered.add(frame.call_id);
+          resolve({ content: frame.content, isError: frame.is_error === true });
+          return;
+        }
+        case "shutdown": {
+          stopping = true;
+          forwarder.close();
+          if (cli && cli.exitCode === null && cli.signalCode === null) {
+            cli.kill("SIGTERM");
+            await Promise.race([new Promise((resolve) => cli.once("exit", resolve)), new Promise((resolve) => setTimeout(resolve, 3000))]);
+            killCli();
+          }
+          await flush({ type: "bye" });
+          process.exit(0);
+          return;
+        }
+        default:
+          throw new ProtocolError(`unknown host frame ${frame.type}`);
+      }
+    },
+  };
+}
+
+main().catch((error) => void die("bridge_error", String(error?.stack ?? error)));
