@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use workbench_client::WorkbenchClient;
 use workbench_protocol::namespaces::{ConversationQuery, ConversationReply};
 use workbench_protocol::{
-    ids::{RunId, ThreadId},
+    ids::{PageCursor, RunId, ThreadId},
     queries::{HistoryDirection, PageRequest, Query, QueryReply, ReadCommittedHistory},
 };
 
@@ -37,19 +37,104 @@ pub(super) async fn refresh_for_reminder(
         (cache.history.contains_key(thread.as_str()), runs)
     };
     if thread_open {
-        read_page(client, shared, ctx, thread.clone(), None, Read::Refresh).await;
+        refresh(client, shared, ctx, thread.clone(), None).await;
     }
     for run in runs {
-        read_page(
-            client,
-            shared,
-            ctx,
-            thread.clone(),
-            Some(run),
-            Read::Refresh,
-        )
-        .await;
+        refresh(client, shared, ctx, thread.clone(), Some(run)).await;
     }
+}
+
+/// Reads a history again from its newest page back to the oldest row kept, and swaps the
+/// rows and the cursor of the oldest page in together. A cursor read before a delivered
+/// reminder is not accepted after it, so the old one is not kept; what is shown stays until
+/// the chain is complete, and a failed read leaves it as it is. `index` only says how deep
+/// to read again: the rows are replaced by the chain, never joined to the old ones by key.
+async fn refresh(
+    client: &WorkbenchClient,
+    shared: &Arc<Mutex<Shared>>,
+    ctx: &egui::Context,
+    thread: ThreadId,
+    run: Option<(RunId, RunGeneration)>,
+) {
+    let reach = {
+        let state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if run
+            .as_ref()
+            .is_some_and(|(run, generation)| !state.cache.run_is_current(run.as_str(), *generation))
+        {
+            return;
+        }
+        match &run {
+            None => state.cache.history.get(thread.as_str()),
+            Some((run, _)) => state.cache.run_history.get(run.as_str()),
+        }
+        .and_then(|kept| kept.first())
+        .map(|oldest| (oldest.run.clone(), oldest.index))
+    };
+    let Some(reach) = reach else {
+        return read(client, shared, ctx, thread, run, false).await;
+    };
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    let next_cursor = loop {
+        let reply = query_page(client, &thread, run.as_ref(), cursor).await;
+        let Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) = reply else {
+            update(shared, ctx, |s| {
+                s.status = format!("Could not read the history: {}", failure_reason(&reply));
+            });
+            return;
+        };
+        let reached = page
+            .items
+            .iter()
+            .any(|message| message.run == reach.0 && message.index == reach.1);
+        pages.push(page.items);
+        match page.next_cursor {
+            Some(next) if !reached => cursor = Some(next),
+            next => break next,
+        }
+    };
+    let rows: Vec<_> = pages.into_iter().rev().flatten().collect();
+    update(shared, ctx, |s| {
+        if run
+            .as_ref()
+            .is_some_and(|(run, generation)| !s.cache.run_is_current(run.as_str(), *generation))
+        {
+            return;
+        }
+        match &run {
+            None => s.cache.history_replaced(thread.as_str(), rows, next_cursor),
+            Some((run, _)) => s
+                .cache
+                .run_history_replaced(run.as_str(), rows, next_cursor),
+        }
+    });
+    if run.is_none() {
+        queue::read_receipts(client, shared, ctx, thread).await;
+    }
+}
+
+async fn query_page(
+    client: &WorkbenchClient,
+    thread: &ThreadId,
+    run: Option<&(RunId, RunGeneration)>,
+    cursor: Option<PageCursor>,
+) -> Result<QueryReply, workbench_client::ClientError> {
+    client
+        .query(Query::Conversation(
+            ConversationQuery::ReadCommittedHistory(ReadCommittedHistory {
+                thread: thread.clone(),
+                run: run.map(|(run, _)| run.clone()),
+                direction: HistoryDirection::Backward,
+                page: PageRequest {
+                    cursor,
+                    ..Default::default()
+                },
+            }),
+        ))
+        .await
 }
 
 /// Reads the page on the connection's task and gives the answer to the history it was
@@ -65,30 +150,6 @@ pub(super) async fn read(
     run: Option<(RunId, RunGeneration)>,
     older: bool,
 ) {
-    let which = if older { Read::Older } else { Read::Newest };
-    read_page(client, shared, ctx, thread, run, which).await;
-}
-
-/// Which page of a history is read, and how the answer joins the rows already kept.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Read {
-    /// The newest page, which replaces what is kept.
-    Newest,
-    /// The newest page read again after a change: it replaces only the tail it covers.
-    Refresh,
-    /// The page before the oldest kept row.
-    Older,
-}
-
-async fn read_page(
-    client: &WorkbenchClient,
-    shared: &Arc<Mutex<Shared>>,
-    ctx: &egui::Context,
-    thread: ThreadId,
-    run: Option<(RunId, RunGeneration)>,
-    which: Read,
-) {
-    let older = which == Read::Older;
     let cursor = {
         let state = shared
             .lock()
@@ -132,11 +193,7 @@ async fn read_page(
         }
         match reply {
             Ok(QueryReply::Conversation(ConversationReply::CommittedHistory(page))) => match &run {
-                None if which == Read::Refresh => s.cache.history_refreshed(thread.as_str(), page),
                 None => s.cache.history_page(thread.as_str(), page, older),
-                Some((run, _)) if which == Read::Refresh => {
-                    s.cache.run_history_refreshed(run.as_str(), page);
-                }
                 Some((run, _)) => s.cache.run_history_page(run.as_str(), page, older),
             },
             other => {
@@ -473,63 +530,196 @@ mod tests {
         assert_eq!(state.cache.history["thr-1"].len(), 1);
     }
 
-    fn rows_page(indices: &[u64], older: &str) -> ReplyResult {
+    fn row(index: u64) -> CommittedMessage {
+        message(index)
+    }
+
+    /// The row a delivered reminder adds, as the core sends it.
+    fn card(index: u64) -> CommittedMessage {
+        use workbench_protocol::{
+            ids::ReminderId,
+            namespaces::conversation::{ReminderCreator, ReminderDeliveryView, ReminderWake},
+            views::{MessageContent, MessageRole},
+            wire::{Sequence, UnixMillis},
+        };
+        CommittedMessage {
+            thread: ThreadId::new("thr-1").unwrap(),
+            run: RunId::new("run-a").unwrap(),
+            index: Sequence(index),
+            role: MessageRole::Reminder,
+            content: MessageContent::Inline {
+                text: "Review the results".into(),
+            },
+            context_len: None,
+            tool: None,
+            presentation: None,
+            compaction: None,
+            reminder: Some(Box::new(ReminderDeliveryView {
+                id: ReminderId::new("rem-1").unwrap(),
+                creator: ReminderCreator::Human,
+                due_at: UnixMillis(1_000),
+                delivered_at: UnixMillis(2_000),
+                late_ms: 1_000,
+                delay_reason: None,
+                receiver_run: RunId::new("run-a").unwrap(),
+                wake: ReminderWake::Running,
+            })),
+        }
+    }
+
+    fn rows_page(rows: Vec<CommittedMessage>, older: Option<&str>) -> ReplyResult {
         ReplyResult::Success(ReplyPayload::Query(QueryReply::Conversation(
             ConversationReply::CommittedHistory(Page {
-                items: indices.iter().map(|index| message(*index)).collect(),
-                next_cursor: Some(PageCursor::new(older).unwrap()),
+                items: rows,
+                next_cursor: older.map(|cursor| PageCursor::new(cursor).unwrap()),
                 snapshot_revision: Revision(2),
             }),
         )))
     }
 
-    // Given: a thread whose newest page and one older page are shown
-    // When: a reminder fires and the bodyless change re-reads the newest page, which now holds
-    //       the card
-    // Then: the card is added once and the older rows and their cursor stay
-    #[tokio::test]
-    async fn a_reminder_change_keeps_the_older_pages_already_read() {
-        let (thread, _) = ids();
+    /// What the core answers after the reminder was delivered: pages of four rows from the
+    /// snapshot that holds the card. Any cursor it did not issue is a conflict.
+    fn after_delivery(cursor: Option<&str>) -> ReplyResult {
+        let rows = |range: std::ops::RangeInclusive<u64>| range.map(row).collect::<Vec<_>>();
+        match cursor {
+            None => rows_page([rows(10..=12), vec![card(13)]].concat(), Some("new-9")),
+            Some("new-9") => rows_page(rows(6..=9), Some("new-5")),
+            Some("new-5") => rows_page(rows(2..=5), Some("new-1")),
+            Some("new-1") => rows_page(rows(0..=1), None),
+            Some(_) => ReplyResult::Error(workbench_protocol::errors::WorkbenchError::new(
+                workbench_protocol::errors::ErrorCode::Conflict,
+                "history snapshot changed",
+                workbench_protocol::errors::RetryAdvice::Never,
+            )),
+        }
+    }
+
+    /// The cursor of a history read, after the thread and the run it asks for were checked.
+    fn asked_cursor(
+        request: &workbench_protocol::envelope::RequestEnvelope,
+        run: Option<&RunId>,
+    ) -> Option<String> {
+        let workbench_protocol::envelope::RequestBody::Query(Query::Conversation(
+            ConversationQuery::ReadCommittedHistory(read),
+        )) = &request.body
+        else {
+            panic!("not a history read: {request:?}");
+        };
+        assert_eq!(read.thread.as_str(), "thr-1");
+        assert_eq!(read.run.as_ref(), run);
+        assert!(matches!(read.direction, HistoryDirection::Backward));
+        read.page
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.as_str().to_owned())
+    }
+
+    fn kept(shared: &Arc<Mutex<Shared>>, run: Option<&RunId>) -> (Vec<u64>, Option<String>) {
+        let state = shared.lock().unwrap();
+        let (rows, cursor) = match run {
+            None => (&state.cache.history["thr-1"], &state.cache.older["thr-1"]),
+            Some(run) => (
+                &state.cache.run_history[run.as_str()],
+                &state.cache.run_older[run.as_str()],
+            ),
+        };
+        (
+            rows.iter().map(|m| m.index.get()).collect(),
+            cursor.as_ref().map(|cursor| cursor.as_str().to_owned()),
+        )
+    }
+
+    // Given: a thread (or a run) shown with rows 5..=12 read in two pages, and the cursor
+    //        of the page before row 5
+    // When: a reminder fires, so the history is read again from the newest page back to the
+    //       page that holds row 5, which takes three pages now that the card is in it
+    // Then: the rows stay, the card is in once, the cursor of the old snapshot is gone, and
+    //       reading further back with the new cursor returns the rows before, with no
+    //       conflict and no row lost or repeated
+    async fn a_reminder_change_leaves_older_reads_working(scope_is_run: bool) {
+        let (thread, run) = ids();
         let shared = connected();
+        let generation = keep(&shared);
+        let scope = scope_is_run.then(|| (run.clone(), generation));
         {
             let mut state = shared.lock().unwrap();
-            state.cache.history_page(
-                "thr-1",
-                Page {
-                    items: (5..=8).map(message).collect(),
-                    next_cursor: Some(PageCursor::new("older-1").unwrap()),
-                    snapshot_revision: Revision(1),
-                },
-                false,
-            );
-            state.cache.history_page(
-                "thr-1",
-                Page {
-                    items: (1..=4).map(message).collect(),
-                    next_cursor: Some(PageCursor::new("older-2").unwrap()),
-                    snapshot_revision: Revision(1),
-                },
-                true,
-            );
+            let rows = |range: std::ops::RangeInclusive<u64>| range.map(row).collect::<Vec<_>>();
+            let page = |rows, cursor: &str| Page {
+                items: rows,
+                next_cursor: Some(PageCursor::new(cursor).unwrap()),
+                snapshot_revision: Revision(2),
+            };
+            if scope_is_run {
+                state
+                    .cache
+                    .run_history_page("run-a", page(rows(9..=12), "old-8"), false);
+                state
+                    .cache
+                    .run_history_page("run-a", page(rows(5..=8), "old-4"), true);
+            } else {
+                state
+                    .cache
+                    .history_page("thr-1", page(rows(9..=12), "old-8"), false);
+                state
+                    .cache
+                    .history_page("thr-1", page(rows(5..=8), "old-4"), true);
+            }
         }
         let (client, mut core) = connect().await;
         let ctx = egui::Context::default();
+        let asked_run = scope_is_run.then_some(&run);
         tokio::join!(
-            refresh_for_reminder(&client, &shared, &ctx, thread),
+            refresh(&client, &shared, &ctx, thread.clone(), scope.clone()),
             async {
-                let request = core.recv_request().await.unwrap();
-                core.reply(&request.request_id, rows_page(&[7, 8, 9], "older-1"));
-                let receipts = core.recv_request().await.unwrap();
-                core.reply(&receipts.request_id, unusable());
+                for expected in [None, Some("new-9"), Some("new-5")] {
+                    let request = core.recv_request().await.unwrap();
+                    let cursor = asked_cursor(&request, asked_run);
+                    assert_eq!(cursor.as_deref(), expected);
+                    core.reply(&request.request_id, after_delivery(expected));
+                    if expected.is_some() {
+                        // The rows shown stay until the chain is complete.
+                        assert_eq!(kept(&shared, asked_run).0, (5..=12).collect::<Vec<_>>());
+                    }
+                }
+                if !scope_is_run {
+                    let receipts = core.recv_request().await.unwrap();
+                    core.reply(&receipts.request_id, unusable());
+                }
             },
         );
-        let state = shared.lock().unwrap();
-        let kept: Vec<u64> = state.cache.history["thr-1"]
-            .iter()
-            .map(|m| m.index.get())
-            .collect();
-        assert_eq!(kept, (1..=9).collect::<Vec<_>>());
-        let cursor = state.cache.older["thr-1"].as_ref().unwrap();
-        assert_eq!(cursor.as_str(), "older-2");
+        let (rows, cursor) = kept(&shared, asked_run);
+        assert_eq!(rows, (2..=13).collect::<Vec<_>>());
+        assert_eq!(cursor.as_deref(), Some("new-1"));
+        let cards = |shared: &Arc<Mutex<Shared>>| {
+            let state = shared.lock().unwrap();
+            let history = match asked_run {
+                None => &state.cache.history["thr-1"],
+                Some(run) => &state.cache.run_history[run.as_str()],
+            };
+            history.iter().filter(|m| m.reminder.is_some()).count()
+        };
+        assert_eq!(cards(&shared), 1);
+
+        // Reading further back is the ordinary older read, on the cursor the chain returned.
+        tokio::join!(read(&client, &shared, &ctx, thread, scope, true), async {
+            let request = core.recv_request().await.unwrap();
+            let cursor = asked_cursor(&request, asked_run);
+            assert_eq!(cursor.as_deref(), Some("new-1"));
+            core.reply(&request.request_id, after_delivery(cursor.as_deref()));
+        },);
+        let (rows, cursor) = kept(&shared, asked_run);
+        assert_eq!(rows, (0..=13).collect::<Vec<_>>());
+        assert_eq!(cursor, None);
+        assert_eq!(cards(&shared), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_change_leaves_the_threads_older_reads_working() {
+        a_reminder_change_leaves_older_reads_working(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_reminder_change_leaves_a_runs_older_reads_working() {
+        a_reminder_change_leaves_older_reads_working(true).await;
     }
 }
