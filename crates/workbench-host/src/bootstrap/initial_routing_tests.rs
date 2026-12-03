@@ -853,14 +853,13 @@ default_model = "{MODEL}"
         }
     }
     assert!(root.read_dir().unwrap().next().is_none());
-    let root = root.to_path_buf();
     drop(settings);
     mock.enqueue([ScriptedResponse::text_stream(
         "setup-followup",
         MODEL,
         ["The setup is still here."],
     )]);
-    verify_setup_reuse(core, &options, &mock, project, thread, run, root).await;
+    verify_setup_reuse(core, &options, &mock, project, thread, run, &provider_only).await;
 }
 
 async fn verify_setup_reuse(
@@ -870,14 +869,18 @@ async fn verify_setup_reuse(
     project: &workbench_protocol::ids::ProjectId,
     thread: &workbench_protocol::ids::ThreadId,
     run: runtime::RunId,
-    root: PathBuf,
+    provider_config: &str,
 ) {
     use event_bus::{AgentRunPhase, EventKind, LifecycleEvent, WaitingCause};
     use workbench_protocol::{
         commands::{CommandReply, CommandResult, ContinueChat, SendChat, ThreadTarget},
         conversation::{ConversationCommand as C, ConversationResult, StartSetup},
+        errors::{ErrorCode, RetryAdvice},
         ids::{SubmissionId, ThreadId},
-        namespaces::ExecutionCommand,
+        namespaces::{
+            ExecutionCommand, WorkspaceCommand,
+            workspace::{RegisterProject, WorkspaceRejection, WorkspaceResult},
+        },
     };
     fn send(core: &BootstrappedHost, command: Command) -> CommandReply {
         core.host
@@ -900,6 +903,17 @@ async fn verify_setup_reuse(
             }
         }
     }
+    let root = core.runtime.setup_workspace().unwrap().to_path_buf();
+    let start = |core: &BootstrappedHost, id: &str| {
+        Command::Conversation(C::StartSetup(StartSetup {
+            summary_ref: None,
+            thread: ThreadId::new(id).unwrap(),
+            submission_id: SubmissionId::new(id).unwrap(),
+            expected_revision: snapshot(core).revision,
+            provider: "local".into(),
+            model: MODEL.into(),
+        }))
+    };
     let mut events = core.runtime.event_bus().subscribe();
     let reply = send(
         &core,
@@ -993,6 +1007,77 @@ async fn verify_setup_reuse(
     );
     core.shutdown().await.unwrap();
     drop(core);
+
+    // Moving the config and its existing history changes ConfigIdentity. No
+    // command in the relocated core should move the old reservation.
+    let moved = BootstrapOptions {
+        config_dir: options.config_dir.with_file_name("moved-config"),
+        ..options.clone()
+    };
+    std::fs::rename(&options.config_dir, &moved.config_dir).unwrap();
+    let mut relocated = boot(&moved).await;
+    let moved_root = relocated.runtime.setup_workspace().unwrap();
+    assert_ne!(moved_root, root);
+    let request_count = mock.recorded_requests().len();
+    let reject = |command| {
+        relocated
+            .host
+            .lock()
+            .unwrap()
+            .handle_command(command, crate::provenance::local_desktop())
+            .unwrap_err()
+    };
+    let refusal = reject(start(&relocated, "moved-setup"));
+    assert_eq!(refusal.code, ErrorCode::Conflict);
+    assert_eq!(refusal.retry, RetryAdvice::UserActionRequired);
+    for instruction in ["XDG_RUNTIME_DIR", "--config-dir", "Do not copy"] {
+        assert!(refusal.message.contains(instruction), "{refusal:?}");
+    }
+    for path in [&root, moved_root, &options.config_dir, &moved.config_dir] {
+        assert!(!refusal.message.contains(path.to_str().unwrap()));
+    }
+    assert!(!moved_root.try_exists().unwrap());
+    reject(resume.clone());
+    reject(follow_up("moved-follow-up", vec![]));
+    let alias = moved.config_dir.with_file_name("old-setup-alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    for path in [&root, &alias] {
+        let reply = send(
+            &relocated,
+            Command::Workspace(WorkspaceCommand::RegisterProject(RegisterProject {
+                path: path.to_str().unwrap().into(),
+                name: "Ordinary project".into(),
+            })),
+        );
+        assert!(
+            matches!(
+                reply.result.as_deref(),
+                Some(CommandResult::Workspace(WorkspaceResult::Rejected(
+                    WorkspaceRejection::Invalid { .. }
+                )))
+            ),
+            "{reply:?}"
+        );
+    }
+    let sidebar = workspace_state::SidebarStore::new(moved.config_dir.join("sidebar.json"));
+    let document = sidebar.read_unlocked().unwrap();
+    assert_eq!(
+        document
+            .sidebar
+            .projects
+            .iter()
+            .find(|record| record.id == workspace_state::ProjectId::new(project.as_str()))
+            .unwrap()
+            .repo_root,
+        root
+    );
+    assert_eq!(mock.recorded_requests().len(), request_count);
+    relocated.shutdown().await.unwrap();
+    drop(relocated);
+    std::fs::rename(&moved.config_dir, &options.config_dir).unwrap();
+
+    // Restoring the original environment makes setup available again. Only
+    // the fixture removes this empty leaf to exercise the existing recreate path.
     std::fs::remove_dir(&root).unwrap();
     let mut cold = boot(options).await;
     assert_eq!(cold.runtime.setup_workspace(), Some(root.as_path()));
@@ -1012,17 +1097,7 @@ async fn verify_setup_reuse(
         MODEL,
         ["Started a second setup conversation."],
     )]);
-    let reply = send(
-        &cold,
-        Command::Conversation(C::StartSetup(StartSetup {
-            summary_ref: None,
-            thread: ThreadId::new("second-setup-thread").unwrap(),
-            submission_id: SubmissionId::new("setup-second").unwrap(),
-            expected_revision: snapshot(&cold).revision,
-            provider: "local".into(),
-            model: MODEL.into(),
-        })),
-    );
+    let reply = send(&cold, start(&cold, "second-setup-thread"));
     let second = reply.run_id.unwrap().as_str().parse().unwrap();
     assert_ne!(second, run);
     turn(&cold, &mut events, second).await;
@@ -1080,4 +1155,42 @@ async fn verify_setup_reuse(
     }));
     no_authority.shutdown().await.unwrap();
     assert_eq!(mock.recorded_requests().len(), count);
+
+    // A fresh config has its own setup and DB; it reads no old thread.
+    let fresh = BootstrapOptions {
+        config_dir: options.config_dir.with_file_name("independent-config"),
+        ..options.clone()
+    };
+    // The product's ConfigIdentity creates the config dir before opening the host.
+    core_instance::ConfigIdentity::new(&fresh.config_dir).unwrap();
+    let mut independent = boot(&fresh).await;
+    std::fs::write(fresh.config_dir.join("config.toml"), provider_config).unwrap();
+    independent.shutdown().await.unwrap();
+    drop(independent);
+    let mut independent = boot(&fresh).await;
+    assert!(
+        independent
+            .runtime
+            .with_storage_reader(|db| db.thread(thread.as_str()))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let independent_root = independent.runtime.setup_workspace().unwrap().to_owned();
+    assert_ne!(independent_root, root);
+    mock.enqueue([mock_openai::ScriptedResponse::text_stream(
+        "independent",
+        MODEL,
+        ["Started setup without importing history."],
+    )]);
+    let mut events = independent.runtime.event_bus().subscribe();
+    let reply = send(&independent, start(&independent, "independent-setup"));
+    turn(
+        &independent,
+        &mut events,
+        reply.run_id.unwrap().as_str().parse().unwrap(),
+    )
+    .await;
+    core_instance::prepare_support_workspace(&independent_root).unwrap();
+    independent.shutdown().await.unwrap();
 }

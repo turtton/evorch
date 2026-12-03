@@ -336,6 +336,7 @@ repository = "fixture/never-send"
         start(&caller, unselected.summary_ref).unwrap_err().code,
         bad.code
     );
+    assert!(!workspace.try_exists().unwrap());
     assert!(mock.recorded_requests().is_empty());
     assert_eq!(
         std::fs::read(config_dir.join("sidebar.json")).unwrap(),

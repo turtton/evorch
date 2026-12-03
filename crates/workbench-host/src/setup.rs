@@ -30,6 +30,27 @@ pub(crate) fn unavailable() -> WorkbenchError {
     )
 }
 
+pub(crate) fn workspace_path_unavailable() -> WorkbenchError {
+    WorkbenchError::new(
+        ErrorCode::Conflict,
+        "The reserved setup workspace path has changed or is unavailable. \
+         To use the existing setup, stop the core, \
+         switch back to the original OS account (same UID), restore the configuration directory to \
+         its original path, and restore XDG_RUNTIME_DIR to its original value (or unset it if it \
+         was unset). Restart the core with the original --config-dir and open Model Settings. \
+         If you cannot restore that environment, use your current account's private \
+         XDG_RUNTIME_DIR (or unset it if your session does not provide one) and choose a new, empty \
+         configuration directory owned by your current account. From outside the old setup workspace, run \
+         `evorch-core --config-dir /path/to/new-empty-dir` and \
+         `evorch-gui --config-dir /path/to/new-empty-dir` using the new path. Configure a provider \
+         in Model Settings, restart the new core if prompted, and start a new setup conversation. \
+         Do not copy evorch-events.db, sidebar.json, or the old setup workspace, and do not \
+         register the old setup workspace as a project: old setup history is bound to its original \
+         workspace and must stay separate.",
+        RetryAdvice::UserActionRequired,
+    )
+}
+
 pub(crate) fn denied() -> WorkbenchError {
     WorkbenchError::new(
         ErrorCode::PermissionDenied,
@@ -74,8 +95,7 @@ pub(crate) fn check_project(sidebar: &Path, root: &Path) -> Result<(), Workbench
         .map_err(|_| unavailable())?;
     for project in &doc.sidebar.projects {
         if project.id == workspace_state::ProjectId::new(PROJECT) {
-            if project.repo_root != root
-                || project.trust != workspace_state::TrustState::Unapproved
+            if project.trust != workspace_state::TrustState::Unapproved
                 || !project.allowed_directories.is_empty()
                 || doc
                     .sidebar
@@ -84,6 +104,9 @@ pub(crate) fn check_project(sidebar: &Path, root: &Path) -> Result<(), Workbench
                     .any(|t| t.project_id == project.id && t.setup.is_none())
             {
                 return Err(unavailable());
+            }
+            if project.repo_root != root {
+                return Err(workspace_path_unavailable());
             }
         } else if project.repo_root == root
             || project.repo_root.canonicalize().is_ok_and(|p| p == root)
