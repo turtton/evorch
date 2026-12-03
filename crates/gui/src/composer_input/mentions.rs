@@ -43,6 +43,8 @@ pub enum CompletionKind {
     File,
     Dir,
     Skill,
+    /// A table, key or value of the Config file editor.
+    Setting,
 }
 
 /// One candidate: accepting it replaces `range` of the draft with `replacement`.

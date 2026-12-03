@@ -113,3 +113,129 @@ fn generated_schema_covers_all_config_sections() {
         );
     }
 }
+
+/// GUI が同梱する補完カタログのパス。
+fn editor_catalog_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+        .join("../gui/assets/config-editor-catalog.json")
+}
+
+/// カタログを `path` の順にたどった節点を返す。`*` は任意名の子、`[]` は配列の要素。
+fn catalog_node(catalog: &serde_json::Value, path: &[&str]) -> serde_json::Value {
+    let nodes = catalog["nodes"].as_array().expect("nodes");
+    let mut node = &nodes[catalog["root"].as_u64().expect("root") as usize];
+    for segment in path {
+        let next = match *segment {
+            "*" => &node["any"],
+            "[]" => &node["item"],
+            name => &node["keys"][name],
+        };
+        node = &nodes[next
+            .as_u64()
+            .unwrap_or_else(|| panic!("カタログに {segment} がない: {path:?}"))
+            as usize];
+    }
+    node.clone()
+}
+
+fn catalog_keys(catalog: &serde_json::Value, path: &[&str]) -> Vec<String> {
+    catalog_node(catalog, path)["keys"]
+        .as_object()
+        .map(|keys| keys.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+// Given: 現行型から生成した補完カタログ / When: GUI の同梱物と比べる
+// Then: 一致する (再生成 command 以外の手編集や schema との drift を検知する)
+#[test]
+fn checked_in_editor_catalog_matches_generated_catalog() {
+    let path = editor_catalog_path();
+    let checked_in = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("補完カタログを読み取れない: {}: {e}", path.display()));
+
+    assert!(
+        checked_in == config::editor_catalog_json(),
+        "補完カタログが生成器出力と一致しない (drift)。\
+         再生成: cargo run -p config --example dump_editor_catalog -- {}",
+        path.display()
+    );
+}
+
+// Given: 生成した補完カタログ / When: 代表的な経路の候補を調べる
+// Then: ルート・入れ子・任意名・配列の下で期待どおりの名前が並ぶ
+#[test]
+fn editor_catalog_lists_expected_names_by_context() {
+    let catalog: serde_json::Value =
+        serde_json::from_str(&config::editor_catalog_json()).expect("カタログは JSON");
+
+    let root = catalog_keys(&catalog, &[]);
+    for section in ["diagnostics", "providers", "routing", "core", "version"] {
+        assert!(root.iter().any(|name| name == section), "root に {section}");
+    }
+    assert_eq!(
+        catalog_keys(&catalog, &["diagnostics"]),
+        [
+            "log_dir",
+            "log_level",
+            "persistence",
+            "retain_terminal_task_progress"
+        ]
+    );
+    let profile = catalog_keys(&catalog, &["providers", "*"]);
+    for key in ["api_protocol", "base_url", "default_model", "models"] {
+        assert!(profile.iter().any(|name| name == key), "profile に {key}");
+    }
+    assert!(catalog_node(&catalog, &["providers"])["keys"].is_null());
+    assert_eq!(
+        catalog_keys(&catalog, &["routing", "routes", "*", "[]"]),
+        ["auto", "daybreak", "model", "profile", "speed"]
+    );
+    assert_eq!(
+        catalog_keys(&catalog, &["providers", "*", "models", "[]"])
+            .first()
+            .map(String::as_str),
+        Some("cache_read_price")
+    );
+}
+
+// Given: 生成した補完カタログ / When: 値の候補を調べる
+// Then: boolean と文字列 enum だけが候補になり、説明文だけの文字列型には候補がない
+#[test]
+fn editor_catalog_offers_only_boolean_and_enum_values() {
+    let catalog: serde_json::Value =
+        serde_json::from_str(&config::editor_catalog_json()).expect("カタログは JSON");
+
+    assert_eq!(
+        catalog_node(&catalog, &["diagnostics", "persistence"])["strings"],
+        serde_json::json!(["off", "warnings", "all"])
+    );
+    assert_eq!(
+        catalog_node(&catalog, &["metrics", "enabled"])["bool"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        catalog_node(&catalog, &["providers", "*", "show_quota"])["bool"],
+        serde_json::json!(true)
+    );
+    let log_level = catalog_node(&catalog, &["diagnostics", "log_level"]);
+    assert!(log_level["strings"].is_null() && log_level["bool"].is_null());
+    let model = catalog_node(&catalog, &["routing", "routes", "*", "[]", "model"]);
+    assert!(model["strings"].is_null(), "モデル名は候補にしない");
+}
+
+// Given: 生成した補完カタログ / When: core.restart を調べる
+// Then: targets とその配下は含まれず、隣の timeout_secs は含まれる
+#[test]
+fn editor_catalog_leaves_out_restart_targets_only() {
+    let catalog: serde_json::Value =
+        serde_json::from_str(&config::editor_catalog_json()).expect("カタログは JSON");
+
+    assert_eq!(
+        catalog_keys(&catalog, &["core", "restart"]),
+        ["timeout_secs"]
+    );
+    assert_eq!(
+        catalog_keys(&catalog, &["core"]),
+        ["idle_grace_secs", "restart"]
+    );
+}

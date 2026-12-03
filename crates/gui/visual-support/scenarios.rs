@@ -100,6 +100,10 @@ pub const SCENARIOS: &[ScenarioSpec] = &[
         required: &["Add", "Refresh credentials", "ACCOUNT", "qwen3-coder"],
     },
     ScenarioSpec {
+        id: "config-file-completion",
+        required: &["config.toml", "log_dir", "log_level"],
+    },
+    ScenarioSpec {
         id: "conversation-composing",
         required: &[
             "Composing…",
@@ -1035,6 +1039,28 @@ impl Built {
         Ok(())
     }
 
+    /// The Config file tab with a synthetic setting typed in: every colour of the editor, and the
+    /// completions that open at `log_`.
+    fn open_config_file_completion(&mut self) -> Result<(), String> {
+        self.harness.get_by_label("⚙").click();
+        self.harness.run_steps(2);
+        self.harness.get_by_label_contains("Config file").click();
+        self.harness.run_steps(2);
+        self.settle()?;
+        self.harness.run_steps(4);
+        self.harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .focus();
+        self.harness.run_steps(4);
+        self.harness
+            .get_by_role(egui::accesskit::Role::MultilineTextInput)
+            .type_text(
+                "\n# Logging\n[diagnostics]\npersistence = \"warnings\"\nretain_terminal_task_progress = true\nlog_",
+            );
+        self.harness.run_steps(6);
+        self.settle()
+    }
+
     fn open_core_lifecycle(&mut self, blocked: bool) -> Result<(), String> {
         self.restart_blocked = Some(blocked);
         {
@@ -1120,6 +1146,9 @@ pub fn build(id: &str, forbidden: &[String]) -> Result<Built, String> {
     built.settle()?;
     if id == "settings-models" {
         built.open_model_settings()?;
+    }
+    if id == "config-file-completion" {
+        built.open_config_file_completion()?;
     }
     if matches!(id, "core-lifecycle" | "core-lifecycle-blocked") {
         built.open_core_lifecycle(id == "core-lifecycle-blocked")?;
