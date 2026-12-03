@@ -138,6 +138,8 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
         ("conversation/continue_chat", Commands),
         ("conversation/compact_chat", Commands),
         ("conversation/deliver_follow_ups_next_turn", Commands),
+        ("conversation/schedule_reminder", Commands),
+        ("conversation/cancel_reminder", Commands),
         ("execution/stop_chat", Commands),
         ("execution/stop_run", Commands),
         ("execution/submit_goal", Commands),
@@ -154,6 +156,7 @@ fn each_operation_asks_for_the_capability_it_always_asked_for() {
     let queries_expected = [
         ("conversation/get_input_receipts", InputReceipts),
         ("conversation/read_committed_history", CommittedBodies),
+        ("conversation/list_reminders", Queries),
         ("workspace/list_projects", Queries),
         ("workspace/list_threads", Queries),
         ("workspace/get_thread", Queries),

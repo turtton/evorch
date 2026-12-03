@@ -331,12 +331,6 @@ pub fn queries() -> Vec<Query> {
                 page: page_req(),
             },
         )),
-        Query::Conversation(ConversationQuery::ListReminders(ListReminders {
-            project: project(),
-            thread: thread(),
-            status: ReminderListStatus::Active,
-            page: page_req(),
-        })),
         Query::Projection(ProjectionQuery::ReadBody(ReadBody {
             body_id: BodyId::new("body-1").unwrap(),
             offset: ByteOffset(65_536),
@@ -366,6 +360,14 @@ pub fn queries() -> Vec<Query> {
     values.push(Query::Lanes(LanesQuery::GetLaneManagement {
         lane_id: workbench_protocol::lane_attention::LaneId::new("lane-1").unwrap(),
     }));
+    values.push(Query::Conversation(ConversationQuery::ListReminders(
+        ListReminders {
+            project: project(),
+            thread: thread(),
+            status: ReminderListStatus::Active,
+            page: page_req(),
+        },
+    )));
     values
 }
 
