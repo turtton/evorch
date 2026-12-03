@@ -1928,6 +1928,7 @@ fn the_global_shield_is_explicit_and_follows_the_running_value_in_new_and_existi
     answer_escalation(&mut screen, reconnected.clone());
     screen.harness.get_by_label("New thread in evorch").click();
     screen.settle();
+    screen.harness.run_steps(2);
     screen.harness.get_by_label("Escalation: Auto").click();
     screen.harness.run_steps(2);
     screen
