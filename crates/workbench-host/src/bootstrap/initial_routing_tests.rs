@@ -443,7 +443,6 @@ async fn setup_flow_fixture() {
                 )],
             ),
             ScriptedResponse::text_stream("setup-ready", MODEL, ["Review the proposal."]),
-            ScriptedResponse::text_stream("setup-followup", MODEL, ["The setup is still here."]),
         ],
         vec![MODEL.into(), ALTERNATE.into()],
     );
@@ -519,6 +518,9 @@ default_model = "{MODEL}"
     assert!(core.config.routing.routes.is_empty());
     let mut events = core.runtime.event_bus().subscribe();
     let revision = snapshot(&core).revision;
+    let stale = SettingsRevision::new("0".repeat(64)).unwrap();
+    assert!(start(&core, stale).is_err());
+    assert!(mock.recorded_requests().is_empty());
     let reply = start(&core, revision.clone()).unwrap();
     let Some(CommandResult::Conversation(ConversationResult::SetupStarted { project, thread })) =
         reply.result.as_deref()
@@ -533,7 +535,7 @@ default_model = "{MODEL}"
         core: &BootstrappedHost,
         events: &mut event_bus::EventReceiver,
         run: runtime::RunId,
-        tokens: &mut Vec<u64>,
+        tokens: &mut Vec<(u64, u64)>,
     ) {
         let id = run.to_string();
         loop {
@@ -544,9 +546,10 @@ default_model = "{MODEL}"
             match event.kind {
                 EventKind::Provider(ProviderEvent::RequestCompleted {
                     run_id: Some(run_id),
+                    input_tokens,
                     cache_read_tokens,
                     ..
-                }) if run_id == id => tokens.push(cache_read_tokens),
+                }) if run_id == id => tokens.push((input_tokens, cache_read_tokens)),
                 EventKind::Lifecycle(LifecycleEvent::AgentRunStateChanged {
                     run_id,
                     to: AgentRunPhase::Waiting,
@@ -582,10 +585,51 @@ default_model = "{MODEL}"
     };
     let mut tampered = send("tamper", "Do not send this");
     tampered.composer_role = workbench_protocol::commands::ComposerRole::Orchestrator;
+    let mut moved = send("wrong-project", "Do not send this");
+    moved.project = workbench_protocol::ids::ProjectId::new("ordinary-project").unwrap();
+    let mut fork = send("fork", "Do not fork this");
+    fork.fork_seed = Some(workbench_protocol::commands::ForkSeed {
+        source_run_id: wire_run.clone(),
+        context_len: workbench_protocol::wire::MessageCount(1),
+    });
+    let preference = |model| workbench_protocol::commands::ModelPreference {
+        profile: "local".into(),
+        model,
+        speed: Default::default(),
+        daybreak: Default::default(),
+        reasoning_effort: None,
+    };
+    let mut changed = send("change", "Do not change the model");
+    changed.model_preference = Some(preference(Some(ALTERNATE.into())));
+    let mut cleared = send("clear", "Do not clear the model");
+    cleared.model_preference = Some(preference(None));
+    for invalid in [
+        tampered,
+        moved,
+        fork,
+        changed,
+        cleared,
+        send("goal", "/goal test"),
+    ] {
+        assert!(
+            command(
+                &core,
+                Command::Conversation(ConversationCommand::SendChat(invalid))
+            )
+            .is_err()
+        );
+    }
     assert!(
         command(
             &core,
-            Command::Conversation(ConversationCommand::SendChat(tampered))
+            Command::Conversation(ConversationCommand::ContinueChat(
+                workbench_protocol::commands::ContinueChat {
+                    project: project.clone(),
+                    thread: thread.clone(),
+                    composer_role: Default::default(),
+                    model_preference: Some(preference(Some(ALTERNATE.into()))),
+                },
+            )),
         )
         .is_err()
     );
@@ -610,11 +654,11 @@ default_model = "{MODEL}"
     assert!(system.contains("user-level setup fixture guidance"));
     assert!(system.contains("You are the evorch setup assistant"));
     assert!(!system.contains("USER SKILL OVERRIDE BODY"));
-    assert_eq!(cache_reads[0], 0);
-    assert!(
-        cache_reads[1..].iter().all(|tokens| *tokens > 0),
-        "{cache_reads:?}"
-    );
+    assert_eq!(cache_reads[0].1, 0);
+    for pair in cache_reads.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(pair[1].1, pair[0].0);
+    }
     for r in &requests {
         assert_eq!(r["model"], MODEL);
         let tools = r["tools"].as_array().unwrap();
@@ -645,6 +689,85 @@ default_model = "{MODEL}"
         requests[2]["messages"]
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_only);
+    // Keep a normal Worker with sent tool history alive while setup is approved
+    // and applies new routes. A same-name user skill cannot authorize the tool.
+    mock.enqueue([
+        ScriptedResponse::tool_call(
+            "ordinary-forged-setup",
+            MODEL,
+            0,
+            "ordinary-call",
+            "setup_propose_routing",
+            [r#"{"overrides":[]}"#],
+        ),
+        ScriptedResponse::text_stream("ordinary-first", MODEL, ["Ordinary conversation."]),
+    ]);
+    let ordinary_input = "This is an ordinary conversation.";
+    let ordinary = core
+        .runtime
+        .delegate_chat(
+            "ordinary-with-setup-skill",
+            Role::Worker,
+            ordinary_input.into(),
+            RunConfig {
+                project_root: Some(options.project_root.clone()),
+                model_preference: Some(runtime::ModelPreference {
+                    profile: "local".into(),
+                    model: Some(MODEL.into()),
+                    daybreak: Default::default(),
+                    speed: Default::default(),
+                    reasoning_effort: None,
+                }),
+                load_skills: vec!["evorch-setup".into()],
+                interactive: true,
+                keep_alive: true,
+                conversation: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut ordinary_cache = Vec::new();
+    waiting(&core, &mut events, ordinary, &mut ordinary_cache).await;
+    let ordinary_requests = || {
+        mock.recorded_requests()
+            .into_iter()
+            .filter(|r| {
+                r.path == "/v1/chat/completions"
+                    && r.body["messages"].as_array().is_some_and(|messages| {
+                        messages.iter().any(|message| {
+                            message["role"] == "user"
+                                && message["content"].as_str() == Some(ordinary_input)
+                        })
+                    })
+            })
+            .map(|r| r.body)
+            .collect::<Vec<_>>()
+    };
+    let before = ordinary_requests();
+    assert_eq!(before.len(), 2);
+    let ordinary_system = before[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(ordinary_system.contains("USER SKILL OVERRIDE BODY"));
+    assert!(!ordinary_system.contains("You are the evorch setup assistant"));
+    assert!(
+        before[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| { tool["function"]["name"] != "setup_propose_routing" })
+    );
+    assert!(
+        before[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["tool_call_id"] == "ordinary-call"
+                    && !message["content"]
+                        .to_string()
+                        .contains("submitted for review")
+            })
+    );
     let settings = core.host.lock().unwrap().areas.settings.clone();
     let proposals: Vec<_> = settings
         .operations()
@@ -675,6 +798,27 @@ default_model = "{MODEL}"
         }),
     )
     .await;
+    mock.enqueue([ScriptedResponse::text_stream(
+        "ordinary-after-reload",
+        MODEL,
+        ["Ordinary follow-up after approval."],
+    )]);
+    core.runtime
+        .send_message(ordinary, "Continue the ordinary conversation.".into())
+        .unwrap();
+    waiting(&core, &mut events, ordinary, &mut ordinary_cache).await;
+    let after = ordinary_requests();
+    assert_eq!(after.len(), 3);
+    assert_eq!(&after[..2], &before);
+    assert_eq!(ordinary_cache.len(), 3);
+    for pair in ordinary_cache.windows(2) {
+        assert!(pair[0].0 > 0);
+        assert_eq!(pair[1].1, pair[0].0);
+    }
+    for pair in after.windows(2) {
+        use mock_openai::cache_contract::{CacheProtocol, assert_append_only};
+        assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+    }
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.starts_with(&provider_only));
     assert!(saved.contains(&format!("model = \"{ALTERNATE}\"")));
@@ -710,6 +854,11 @@ default_model = "{MODEL}"
     assert!(root.read_dir().unwrap().next().is_none());
     let root = root.to_path_buf();
     drop(settings);
+    mock.enqueue([ScriptedResponse::text_stream(
+        "setup-followup",
+        MODEL,
+        ["The setup is still here."],
+    )]);
     verify_setup_reuse(core, &options, &mock, project, thread, run, root).await;
 }
 
@@ -875,11 +1024,18 @@ async fn verify_setup_reuse(
     let second = reply.run_id.unwrap().as_str().parse().unwrap();
     assert_ne!(second, run);
     turn(&cold, &mut events, second).await;
-    for req in mock
+    let setups = mock
         .recorded_requests()
         .into_iter()
-        .filter(|r| r.path == "/v1/chat/completions")
-    {
+        .filter(|r| {
+            r.path == "/v1/chat/completions"
+                && r.body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("You are the evorch setup assistant"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(setups.len(), 7);
+    for req in setups {
         assert_eq!(req.body["model"], MODEL);
         assert_eq!(req.body["tools"].as_array().unwrap().len(), 1);
         assert_eq!(

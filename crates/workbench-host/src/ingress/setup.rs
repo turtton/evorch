@@ -218,21 +218,17 @@ impl CommandHost {
                     || send.fork_seed.is_some()
                     || !send.skills.is_empty()
                     || send.text.trim_start().starts_with("/goal")
-                    || send.model_preference.as_ref().is_some_and(|p| {
-                        p.profile != bound.provider
-                            || p.model.as_deref() != Some(bound.model.as_str())
-                            || p.reasoning_effort.is_some()
-                            || p.speed != Default::default()
-                            || p.daybreak != Default::default()
-                    })
+                    || !inherits_selection(send.model_preference.as_ref(), &bound)
                 {
                     return Err(setup::denied());
                 }
             }
             Command::Conversation(ConversationCommand::ContinueChat(input)) => {
+                let bound =
+                    setup::binding(sidebar, input.thread.as_str())?.ok_or_else(setup::denied)?;
                 if input.project.as_str() != setup::PROJECT
                     || input.composer_role != ComposerRole::Worker
-                    || setup::binding(sidebar, input.thread.as_str())?.is_none()
+                    || !inherits_selection(input.model_preference.as_ref(), &bound)
                 {
                     return Err(setup::denied());
                 }
@@ -255,6 +251,19 @@ impl CommandHost {
         }
         Ok(())
     }
+}
+
+fn inherits_selection(
+    given: Option<&workbench_protocol::commands::ModelPreference>,
+    bound: &SetupThreadBinding,
+) -> bool {
+    given.is_none_or(|p| {
+        p.profile == bound.provider
+            && p.model.as_deref() == Some(bound.model.as_str())
+            && p.reasoning_effort.is_none()
+            && p.speed == Default::default()
+            && p.daybreak == Default::default()
+    })
 }
 
 fn setup_operation(namespace: &str, operation: &str) -> Option<bool> {

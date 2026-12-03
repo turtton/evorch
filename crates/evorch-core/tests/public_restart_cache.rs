@@ -504,8 +504,6 @@ context_window_tokens = 1000000
         requests[0]["tools"][0]["function"]["name"],
         "setup_propose_routing"
     );
-    let (report, footprint) = product.stop();
-    assert!(report.success(), "{}", report.stderr);
     let db = rusqlite::Connection::open_with_flags(
         env.config_dir().join("evorch-events.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -513,7 +511,28 @@ context_window_tokens = 1000000
     .unwrap();
     let evidence = db.prepare("SELECT evidence_json FROM restart_run_tools WHERE run_id=?1 AND evidence_json IS NOT NULL").unwrap()
         .query_map([&run], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-    assert_eq!(evidence.len(), 1);
+    if evidence.len() != 1 {
+        let dispositions = db
+            .prepare(
+                "SELECT t.phase, c.disposition, c.reason FROM restart_transactions t \
+             JOIN restart_components c USING (restart_id)",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        panic!(
+            "missing planned tool comparison: {dispositions:?}\n{}",
+            product.process.stderr()
+        );
+    }
     let evidence: Value = serde_json::from_str(&evidence[0]).unwrap();
     assert_eq!(evidence["boundary"], false);
     let usages = db.prepare("SELECT input_tokens, cache_read_tokens FROM usage_requests WHERE run_id=?1 ORDER BY at_ns, rowid").unwrap()
@@ -526,6 +545,8 @@ context_window_tokens = 1000000
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), provider_text);
     drop(db);
+    let (report, footprint) = product.stop();
+    assert!(report.success(), "{}", report.stderr);
     drop(env);
     assert!(footprint.remains().is_empty());
 }
