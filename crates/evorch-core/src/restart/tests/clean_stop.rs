@@ -118,6 +118,116 @@ async fn clean_stop_retires_parked_chat_without_terminal_intent() {
 }
 
 #[tokio::test]
+async fn clean_stop_seals_after_a_non_audit_secret_rejection() {
+    clean_stop_with_secret_rejection(false).await;
+}
+
+#[tokio::test]
+async fn clean_stop_does_not_seal_after_an_escalation_audit_secret_rejection() {
+    clean_stop_with_secret_rejection(true).await;
+}
+
+async fn clean_stop_with_secret_rejection(reject_audit: bool) {
+    use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, MessageEvent};
+    use storage::recovery::restart::RestartPhase;
+
+    let (_dir, mut host) = boot_composition(Arc::new(Model::default()), true).await;
+    let core = RestartCoordinator::new(&host);
+    let run = chat(&host, "parked").await.to_string();
+    let meta = metadata(&host);
+    let path = host.storage_config().db_path.clone();
+    let bus = host.runtime.event_bus();
+    let secret = ["AK", "IA", &"Q".repeat(16)].concat();
+    let rejected = Event::new(MessageEvent::MessageCompleted {
+        run_id: run.clone(),
+        text: format!("rejected observation {secret}"),
+    });
+    let audit = Event::new(DiagnosticEvent {
+        source: "sandbox".into(),
+        severity: DiagnosticSeverity::Warning,
+        code: event_bus::event::diagnostic_codes::ESCALATION_REVIEW_MANIFEST.into(),
+        detail: format!("rejected audit {secret}"),
+        run_id: None,
+        thread_id: None,
+        call_id: None,
+    });
+    let marker = Event::new(DiagnosticEvent {
+        source: "test".into(),
+        severity: DiagnosticSeverity::Warning,
+        code: "after-secret-rejection".into(),
+        detail: "normal observation".into(),
+        run_id: None,
+        thread_id: None,
+        call_id: None,
+    });
+    bus.emit(rejected.clone());
+    if reject_audit {
+        bus.emit(audit.clone());
+    }
+    bus.emit(marker.clone());
+
+    // Leave all write results to the clean-stop drain.
+    let operation = core
+        .request_clean_stop(&mut host, CleanStopOrigin::Internal, 0, meta.clone())
+        .unwrap();
+    let result = operation.finished().await;
+    let db = storage::Database::open_read_only(&path).unwrap();
+    let row = db
+        .restart_headers()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.restart_id == meta.restart_id)
+        .unwrap();
+    let authority = row.authority.unwrap();
+    let events = db.events_all_ordered().unwrap();
+    assert!(!events.iter().any(|row| row.event.kind == rejected.kind));
+    assert!(!events.iter().any(|row| row.event.kind == audit.kind));
+    assert!(events.iter().any(|row| row.event.kind == marker.kind));
+    let intent = db.resume_intent(&run).unwrap().unwrap();
+    assert!(
+        db.restart_tool_snapshot(&meta.restart_id, &run, &intent.incarnation)
+            .unwrap()
+            .is_some()
+    );
+
+    if reject_audit {
+        let CleanStopProgress::Unsealed { id, reason } = result else {
+            panic!("expected an unsealed stop after an escalation audit refusal");
+        };
+        assert_eq!(id.as_deref(), Some(meta.restart_id.as_str()));
+        assert!(reason.starts_with("secret guard rejected event field Diagnostic.payload:"));
+        assert_ne!(row.phase, RestartPhase::Sealed);
+        assert!(authority.seal_revision.is_none());
+        assert!(authority.seal_digest.is_none());
+    } else {
+        let CleanStopProgress::Sealed {
+            id,
+            revision,
+            digest,
+        } = result
+        else {
+            // Report only safe facts, not the potentially regressed error text.
+            let secret_unsealed = matches!(
+                &result,
+                CleanStopProgress::Unsealed { reason, .. }
+                    if reason.starts_with("secret guard rejected event field MessageCompleted.text:")
+            );
+            panic!(
+                "expected Sealed; Unsealed by message secret guard={secret_unsealed}, \
+                 phase={:?}, seal_revision_present={}, seal_digest_present={}",
+                row.phase,
+                authority.seal_revision.is_some(),
+                authority.seal_digest.is_some(),
+            );
+        };
+        assert_eq!(id, meta.restart_id);
+        assert_eq!(row.phase, RestartPhase::Sealed);
+        assert_eq!(authority.seal_revision, Some(revision));
+        assert_eq!(authority.seal_digest.as_deref(), Some(digest.as_str()));
+    }
+}
+
+#[tokio::test]
 async fn clean_stop_does_not_seal_when_non_audit_oversize_precedes_audit_oversize() {
     use event_bus::{DiagnosticEvent, DiagnosticSeverity, Event, event::diagnostic_codes};
     use storage::recovery::restart::RestartPhase;

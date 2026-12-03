@@ -16,7 +16,7 @@ mod monitor;
 mod run_order;
 mod usage_ledger;
 use coalescing::{COALESCE_INTERVAL, EventQueue, QueuedEvent, WRITE_QUEUE_CAPACITY};
-pub use drain::{DrainReport, OversizeSample};
+pub use drain::{DrainReport, OversizeSample, SecretRejectionSample};
 pub use lifecycle::OwnedStorageBridge;
 pub use monitor::{StorageBridgeMonitor, StorageBridgeSnapshot};
 
@@ -122,6 +122,7 @@ pub struct StorageBridge {
 
 enum AppendFailure {
     NonAuditOversize(OversizeSample),
+    NonAuditSecret(SecretRejectionSample),
     Fatal(StorageError),
 }
 
@@ -186,6 +187,7 @@ impl StorageBridge {
         self.handle_event_checked(event)
             .map_err(|failure| match failure {
                 AppendFailure::NonAuditOversize(sample) => sample.storage_error(),
+                AppendFailure::NonAuditSecret(sample) => sample.storage_error(),
                 AppendFailure::Fatal(error) => error,
             })
     }
@@ -236,26 +238,42 @@ impl StorageBridge {
                 self.halt.failed(error);
             }
         }
-        result.map_err(|error| match error {
-            StorageError::LimitExceeded {
-                limit: LimitKind::EventSize,
-                actual,
-                max,
-            } => {
-                let sample = OversizeSample::new(event, actual, max);
-                self.monitor.warn(&format!(
-                    "stream event rejected by EventSize: kind={} subkind={} run_id={:?} actual={} max={}",
-                    sample.kind, sample.subkind, sample.run_id, sample.actual, sample.max
-                ));
-                if matches!(&event.kind, EventKind::Diagnostic(d) if d.is_escalation_audit()) {
-                    AppendFailure::Fatal(error)
-                } else {
-                    AppendFailure::NonAuditOversize(sample)
+        result.map_err(|error| {
+            let audit = matches!(&event.kind, EventKind::Diagnostic(d) if d.is_escalation_audit());
+            match error {
+                StorageError::LimitExceeded {
+                    limit: LimitKind::EventSize,
+                    actual,
+                    max,
+                } => {
+                    let sample = OversizeSample::new(event, actual, max);
+                    self.monitor.warn(&format!(
+                        "stream event rejected by EventSize: kind={} subkind={} run_id={:?} actual={} max={}",
+                        sample.kind, sample.subkind, sample.run_id, sample.actual, sample.max
+                    ));
+                    if audit {
+                        AppendFailure::Fatal(error)
+                    } else {
+                        AppendFailure::NonAuditOversize(sample)
+                    }
                 }
-            }
-            _ => {
-                self.monitor.warn(&format!("failed to persist event: {error}"));
-                AppendFailure::Fatal(error)
+                StorageError::SecretDetected {
+                    entity: "event",
+                    field,
+                    rule,
+                } => {
+                    let sample = SecretRejectionSample::new(&event.kind, field, rule);
+                    self.monitor.warn(&sample.bridge_warning());
+                    if audit {
+                        AppendFailure::Fatal(error)
+                    } else {
+                        AppendFailure::NonAuditSecret(sample)
+                    }
+                }
+                _ => {
+                    self.monitor.warn(&format!("failed to persist event: {error}"));
+                    AppendFailure::Fatal(error)
+                }
             }
         })
     }
@@ -390,6 +408,9 @@ async fn run_subscribed(
                             Ok(()) => {}
                             Err(AppendFailure::NonAuditOversize(sample)) => {
                                 report.record_oversize(sample);
+                            }
+                            Err(AppendFailure::NonAuditSecret(sample)) => {
+                                report.record_secret(sample);
                             }
                             Err(AppendFailure::Fatal(error)) => {
                                 report.record_fatal(error.to_string());

@@ -4,7 +4,7 @@ use event_bus::{
     event::diagnostic_codes,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use storage::{Database, StorageConfig};
+use storage::{Database, StorageConfig, StorageError};
 
 // These tests exercise explicit flush/shutdown, so keep deltas queued until
 // those boundaries rather than allowing the unrelated deadline to race them.
@@ -295,6 +295,146 @@ fn start_owner(bus: &Arc<EventBus>, storage: Storage) -> OwnedStorageBridge {
         Duration::from_secs(60),
     )
     .unwrap()
+}
+
+const REJECTED_RUN: &str = "rejected-event-run";
+const REJECTED_THREAD: &str = "rejected-event-thread";
+const REJECTED_CALL: &str = "rejected-event-call";
+const REJECTED_BODY: &str = "rejected-event-body";
+
+fn synthetic_credential() -> String {
+    ["AK", "IA", &"Q".repeat(16)].concat()
+}
+
+fn secret_diagnostic() -> Event {
+    Event::new(DiagnosticEvent {
+        source: "test".into(),
+        severity: DiagnosticSeverity::Warning,
+        code: "secret-observation".into(),
+        detail: format!("{REJECTED_BODY}: {}", synthetic_credential()),
+        run_id: Some(REJECTED_RUN.into()),
+        thread_id: Some(REJECTED_THREAD.into()),
+        call_id: Some(REJECTED_CALL.into()),
+    })
+}
+
+fn secret_error() -> StorageError {
+    StorageError::SecretDetected {
+        entity: "event",
+        field: "Diagnostic.payload",
+        rule: secret_guard::SecretRule::ApiKeyShape("aws-access-key-id"),
+    }
+}
+
+#[test]
+fn non_audit_secret_rejection_is_failed_not_stored_and_has_safe_evidence() {
+    let (_dir, storage, db) = fixture();
+    let bus = Arc::new(EventBus::new(32));
+    let rejected = secret_diagnostic();
+    let accepted = delta("following event");
+    let (send, receive) = std::sync::mpsc::channel();
+    let (rejected_kind, accepted_kind) = (rejected.kind.clone(), accepted.kind.clone());
+    assert!(
+        bus.persistence_notifications()
+            .install(Arc::new(move |event, stage| {
+                if stage != PersistenceStage::Published {
+                    let _ = send.send((
+                        event.kind == rejected_kind,
+                        event.kind == accepted_kind,
+                        stage,
+                    ));
+                }
+            }))
+    );
+    let mut owner = start_owner(&bus, storage);
+    bus.emit(rejected);
+    bus.emit(accepted.clone());
+
+    let report = owner.flush_report().unwrap();
+    assert_eq!(report.rejected_secret(), 1);
+    assert!(report.fatal_error().is_none());
+    let sample = report.first_secret().unwrap();
+    assert_eq!((sample.kind, sample.subkind), ("Diagnostic", ""));
+    assert_eq!(sample.field, "Diagnostic.payload");
+    assert_eq!(
+        sample.rule,
+        secret_guard::SecretRule::ApiKeyShape("aws-access-key-id")
+    );
+    let warning = sample.bridge_warning();
+    assert!(warning.contains("kind=Diagnostic subkind= field=Diagnostic.payload"));
+    assert!(warning.contains("field=Diagnostic.payload rule=aws-access-key-id"));
+    let strict_error = report.clone().into_strict_result().unwrap_err().to_string();
+    assert!(strict_error == secret_error().to_string());
+    for evidence in [format!("{report:?}"), warning, strict_error] {
+        for forbidden in [
+            REJECTED_RUN,
+            REJECTED_THREAD,
+            REJECTED_CALL,
+            REJECTED_BODY,
+            synthetic_credential().as_str(),
+        ] {
+            assert!(!evidence.contains(forbidden), "unsafe rejection evidence");
+        }
+    }
+    assert_eq!(owner.monitor().snapshot().failed_events, 1);
+    let rows = db.events_all_ordered().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].event == accepted);
+    assert_eq!(
+        receive.try_iter().collect::<Vec<_>>(),
+        [
+            (true, false, PersistenceStage::Failed),
+            (false, true, PersistenceStage::Committed),
+        ]
+    );
+    owner.try_shutdown().unwrap();
+}
+
+#[test]
+fn mixed_secret_oversize_and_fatal_failures_preserve_strict_fifo_order() {
+    let (_dir, storage, _) = fixture();
+    let bus = Arc::new(EventBus::new(32));
+    let mut owner = start_owner(&bus, storage);
+    let secret = secret_diagnostic();
+    let oversize = oversized_tool();
+    let audit = oversized_audit();
+    let fatal = size_error(&audit);
+    let cases = [
+        ([&secret, &oversize, &audit], secret_error().to_string()),
+        ([&oversize, &audit, &secret], size_error(&oversize)),
+        ([&audit, &secret, &oversize], fatal.clone()),
+    ];
+    for (events, expected) in cases {
+        for event in events {
+            bus.emit(event.clone());
+        }
+        let report = owner.flush_report().unwrap();
+        assert_eq!(report.rejected_secret(), 1);
+        assert_eq!(report.rejected_oversize(), 1);
+        assert!(report.fatal_error() == Some(fatal.as_str()));
+        assert!(report.into_strict_result().unwrap_err().to_string() == expected);
+    }
+    owner.try_shutdown().unwrap();
+}
+
+#[test]
+fn strict_flush_and_repeated_shutdown_reject_secret_in_their_own_intervals() {
+    let (_dir, storage, _) = fixture();
+    let bus = Arc::new(EventBus::new(32));
+    let mut owner = start_owner(&bus, storage);
+    let expected = secret_error().to_string();
+    bus.emit(secret_diagnostic());
+    assert!(owner.flush().unwrap_err().to_string() == expected);
+    owner.flush().unwrap();
+
+    bus.emit(secret_diagnostic());
+    bus.emit(secret_diagnostic());
+    let tail = owner.shutdown_report().unwrap();
+    assert_eq!(tail.rejected_secret(), 2);
+    assert_eq!(tail.rejected_oversize(), 0);
+    assert!(tail.fatal_error().is_none());
+    assert!(owner.try_shutdown().unwrap_err().to_string() == expected);
+    assert!(owner.try_shutdown().unwrap_err().to_string() == expected);
 }
 
 #[test]
