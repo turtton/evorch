@@ -459,7 +459,16 @@ pub(crate) fn persist_prepared_context_gated(
     gate: Arc<dyn storage::thread_index::SnapshotCommitGate>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     let end = safe_context_end(&context.messages);
-    write_snapshot_gated(state, context, "Checkpoint", end, &[], None, Some(gate))
+    write_snapshot_gated(
+        state,
+        context,
+        "Checkpoint",
+        end,
+        &[],
+        None,
+        None,
+        Some(gate),
+    )
 }
 
 /// Record uncertain tool effects before dispatch. A failed write must prevent dispatch.
@@ -597,6 +606,24 @@ pub(crate) fn persist_pr_delivery(
     )
 }
 
+pub(crate) fn persist_discord_delivery(
+    state: &LoopState,
+    context: &crate::AgentContext,
+    claim: &storage::discord_notice::DiscordNoticeClaim,
+    now: i64,
+) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
+    write_snapshot_gated(
+        state,
+        context,
+        "Checkpoint",
+        context.messages.len(),
+        &[],
+        None,
+        Some((claim, now)),
+        None,
+    )
+}
+
 pub(crate) fn persist_reminder_delivery(
     state: &LoopState,
     context: &crate::AgentContext,
@@ -640,7 +667,16 @@ fn write_snapshot_with_context(
         Option<storage::reminders::ReminderArchiveFence>,
     )>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
-    write_snapshot_gated(state, context, terminal_phase, end, settled, lane, None)
+    write_snapshot_gated(
+        state,
+        context,
+        terminal_phase,
+        end,
+        settled,
+        lane,
+        None,
+        None,
+    )
 }
 
 /// [`write_snapshot_with_context`] whose writer asks `gate` right before the last durable
@@ -656,6 +692,7 @@ fn write_snapshot_gated(
         i64,
         Option<storage::reminders::ReminderArchiveFence>,
     )>,
+    discord: Option<(&storage::discord_notice::DiscordNoticeClaim, i64)>,
     gate: Option<Arc<dyn storage::thread_index::SnapshotCommitGate>>,
 ) -> Result<crate::checkpoint::SnapshotReference, SnapshotError> {
     context
@@ -874,7 +911,13 @@ fn write_snapshot_gated(
         .ok_or(SnapshotError::RevisionUnknown)?;
     let write = context.provenance.write(record, expected)?;
     let _commit = runtime.shared.quiesce.begin_snapshot_commit();
-    let (saved, applied) = if let Some((claim, now, archive)) = lane {
+    let (saved, applied) = if let Some((claim, now)) = discord {
+        let saved = store
+            .handle
+            .adopt_discord_notices(claim.clone(), write, now)?
+            .ok_or(SnapshotError::RevisionUnknown)?;
+        (saved, Vec::new())
+    } else if let Some((claim, now, archive)) = lane {
         use crate::lane_delivery::outbox::DeliveryClaim;
         let saved = match claim {
             DeliveryClaim::Lane(claim) => {

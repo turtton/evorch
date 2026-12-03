@@ -823,8 +823,9 @@ pub(super) fn analyze_runs_converted(conn: &Connection) -> Result<Analysis, Stor
 const GROWTH_PER_MESSAGE: u64 = 384;
 const GROWTH_PER_BLOB: u64 = 160;
 const GROWTH_PER_RUN: u64 = 2_048;
-/// The tables and indexes the conversion creates, whatever the data.
-const GROWTH_FIXED: u64 = 512 * 1024;
+/// The tables and indexes the conversion creates, whatever the data, and the empty ones each
+/// schema version adds (a table and each of its indexes take a page).
+const GROWTH_FIXED: u64 = 576 * 1024;
 /// What migrations 34 to 39 add (new tables, one rebuilt index table), when they run first.
 const GROWTH_MIGRATIONS: u64 = 32 * 1024 * 1024;
 

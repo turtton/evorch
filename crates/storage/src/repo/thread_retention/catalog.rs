@@ -244,6 +244,16 @@ pub(crate) const CATALOG: &[(&str, Treatment, &str)] = &[
         ReclaimThread,
         "scheduled tasks belong to the deleted thread",
     ),
+    (
+        "discord_notices",
+        ReclaimThread,
+        "opaque notice IDs of the deleted intake thread",
+    ),
+    (
+        "discord_scan_state",
+        ReclaimThread,
+        "scan position of the deleted intake thread",
+    ),
     ("lane_state", Keep, "ledger/topology revision singleton"),
     (
         "lane_handoff_questions",
