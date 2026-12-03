@@ -12,10 +12,13 @@ use workbench_protocol::framing::encode_frame;
 use workbench_protocol::handshake::*;
 use workbench_protocol::ids::*;
 use workbench_protocol::limits::*;
+use workbench_protocol::namespaces::conversation::{
+    CompactionLiveState, CompactionLiveView, CompactionPath,
+};
 use workbench_protocol::namespaces::{
-    ConversationCommand, ConversationReply, ExecutionCommand, LifecycleReply, ProjectionQuery,
-    ProjectionReply, QuestionsCommand, QuestionsEvent, QuestionsReply, WorkspaceEvent,
-    WorkspaceQuery, WorkspaceReply,
+    ConversationCommand, ConversationEvent, ConversationReply, ExecutionCommand, LifecycleReply,
+    ProjectionQuery, ProjectionReply, QuestionsCommand, QuestionsEvent, QuestionsReply,
+    WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
 };
 use workbench_protocol::queries::*;
 use workbench_protocol::validation::ValidationError;
@@ -1082,14 +1085,18 @@ fn a_waiting_reason_is_two_named_values_and_absent_otherwise() {
     }
 }
 
-// Given: compaction rows of both origins
+// Given: compaction rows of every origin
 // When: they are validated and put on the wire
-// Then: they carry the origin and the sizes, and a row that is not a compaction row cannot carry
-//       the data, nor can a compaction row lack it or carry anything else
+// Then: they carry the origin, the sizes, the operation and the summary as their content, and a
+//       row that is not a compaction row cannot carry the data, nor can a compaction row lack it,
+//       carry anything else, or carry an id longer than a name may be
 #[test]
-fn a_compaction_row_carries_exactly_its_divider_data() {
+fn a_compaction_row_carries_exactly_its_data_and_its_summary() {
     for origin in [
+        CompactionOrigin::Automatic,
         CompactionOrigin::Manual,
+        CompactionOrigin::Agent,
+        CompactionOrigin::ModelSwitch,
         CompactionOrigin::Idle { delay_minutes: 55 },
     ] {
         let row = compaction_message(origin);
@@ -1097,6 +1104,8 @@ fn a_compaction_row_carries_exactly_its_divider_data() {
         let wire = serde_json::to_value(&row).unwrap();
         assert_eq!(wire["role"], "compaction");
         assert_eq!(wire["compaction"]["tokens_before"], 182_000);
+        assert_eq!(wire["compaction"]["operation"], "compaction-7");
+        assert_eq!(wire["compaction"]["threshold_percent"], 80);
         let back: CommittedMessage = serde_json::from_value(wire).unwrap();
         assert_eq!(back, row);
     }
@@ -1107,7 +1116,20 @@ fn a_compaction_row_carries_exactly_its_divider_data() {
     assert_eq!(idle["compaction"]["origin"]["type"], "idle");
     assert_eq!(idle["compaction"]["origin"]["payload"]["delay_minutes"], 55);
 
+    // A summary kept apart is the row's content too.
+    CommittedMessage {
+        content: MessageContent::Body(body_ref()),
+        ..compaction_message(CompactionOrigin::Manual)
+    }
+    .validate()
+    .unwrap();
+
     let row = compaction_message(CompactionOrigin::Manual);
+    let with = |edit: &dyn Fn(&mut CompactionView)| {
+        let mut row = row.clone();
+        edit(row.compaction.as_mut().unwrap());
+        row
+    };
     for bad in [
         CommittedMessage {
             compaction: None,
@@ -1118,22 +1140,60 @@ fn a_compaction_row_carries_exactly_its_divider_data() {
             ..row.clone()
         },
         CommittedMessage {
-            content: MessageContent::Inline {
-                text: "a summary".into(),
-            },
-            ..row.clone()
-        },
-        CommittedMessage {
             context_len: Some(MessageCount(1)),
             ..row.clone()
         },
         CommittedMessage {
             tool: Some(tool_call()),
-            ..row
+            ..row.clone()
         },
+        with(&|view| view.operation = Some("o".repeat(257))),
+        with(&|view| view.checkpoint_id = "c".repeat(257)),
     ] {
         assert!(bad.validate().is_err(), "{bad:?}");
     }
+}
+
+// Given: the live state of a compaction in each shape, well and badly formed
+// When: it is validated and put on the wire
+// Then: only a model summary has text, a truncated preview has text, and the operation is named
+#[test]
+fn a_live_compaction_is_bounded_and_only_a_model_summary_has_text() {
+    let live = |state| {
+        let view = compaction_live(state);
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CompactionLiveView>(wire).unwrap(),
+            view
+        );
+        view.validate()
+    };
+    let running = |mode, preview: &str, truncated| CompactionLiveState::Running {
+        mode,
+        preview: preview.into(),
+        preview_truncated: truncated,
+    };
+    live(running(None, "", false)).unwrap();
+    live(running(Some(CompactionPath::Official), "", false)).unwrap();
+    live(running(Some(CompactionPath::ModelSummary), "text", true)).unwrap();
+    live(CompactionLiveState::Completed).unwrap();
+    live(CompactionLiveState::DidNotComplete).unwrap();
+    assert!(live(running(Some(CompactionPath::Structural), "text", false)).is_err());
+    assert!(live(running(None, "text", false)).is_err());
+    assert!(live(running(Some(CompactionPath::ModelSummary), "", true)).is_err());
+    let huge = "x".repeat(16 * 1024 + 1);
+    assert!(live(running(Some(CompactionPath::ModelSummary), &huge, false)).is_err());
+    let unnamed = CompactionLiveView {
+        operation: String::new(),
+        ..compaction_live(CompactionLiveState::Completed)
+    };
+    assert!(unnamed.validate().is_err());
+    let event =
+        ConversationEvent::CompactionChanged(compaction_live(CompactionLiveState::Completed));
+    event.validate().unwrap();
+    SnapshotItem::Compaction(compaction_live(CompactionLiveState::Completed))
+        .validate()
+        .unwrap();
 }
 
 // Given: a run with a planned compaction and one without

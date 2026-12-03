@@ -42,9 +42,12 @@ impl ProtocolVersion {
     /// adds the live sandbox escalation section to Feature settings. Version 17 removes the
     /// Teams namespace and Team delegation. Version 18 adds the thread's stalled lane delivery
     /// flag (`ThreadSummary::lane_delivery_scan_stalled`). Version 19 adds scheduled reminders and
-    /// their delivery history rows. Earlier versions are not spoken at all, so a
+    /// their delivery history rows. Version 20 adds the live compaction card
+    /// (`ConversationEvent::CompactionChanged`, `SnapshotItem::Compaction`) and widens the compaction row
+    /// (`MessageRole::Compaction`) to every reason, with the summary as its content and the operation, window,
+    /// range and checkpoint in `CompactionView`. Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(19);
+    pub const CURRENT: Self = Self(20);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

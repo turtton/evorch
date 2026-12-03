@@ -2935,6 +2935,7 @@ fn snapshot_query_reads_every_frozen_item_after_connection_closure() {
             }
             SnapshotItem::Run(r) => format!("run:{}", r.id),
             SnapshotItem::ToolActivity(t) => format!("tool:{}:{}", t.run, t.call_id),
+            SnapshotItem::Compaction(c) => format!("compaction:{}:{}", c.run, c.operation),
             SnapshotItem::ShellJob(j) => format!("shell:{}:{}", j.run, j.job_uid),
             SnapshotItem::Question(q) => format!("question:{}", q.id),
             SnapshotItem::Approval(a) => format!("approval:{}", a.id),

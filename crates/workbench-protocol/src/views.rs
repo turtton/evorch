@@ -415,33 +415,65 @@ pub enum MessageRole {
     Artifacts,
     /// Metadata marking a completed, persisted turn; not a message body.
     TurnBoundary,
-    /// A divider marking that the conversation's history was replaced by a summary: a
-    /// manual compaction or an idle one. The row carries a [`CompactionView`] and no content.
+    /// A divider marking that the conversation's history was replaced by a summary. The row
+    /// carries a [`CompactionView`]; its content is the summary text.
     Compaction,
     /// An accepted scheduled input. The row carries its body and verified delivery metadata.
     Reminder,
 }
 
-/// What started a compaction a [`MessageRole::Compaction`] row marks.
+/// What started the compaction a [`MessageRole::Compaction`] row records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum CompactionOrigin {
+    /// The context passed its threshold.
+    Automatic,
     /// The person asked for it.
     Manual,
+    /// The agent chose to.
+    Agent,
+    /// The conversation moved to another model.
+    ModelSwitch,
     /// The core compacted the conversation while it waited for input, before its prompt
     /// cache expired. `delay_minutes` is the delay that was configured for the route when it
     /// started, not a measured wait.
     Idle { delay_minutes: u32 },
 }
 
-/// The facts a compaction divider shows. The summary itself is never part of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The facts a compaction row shows. The summary is the row's content, not part of this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactionView {
     pub origin: CompactionOrigin,
     /// Estimated tokens of the context before and after the replacement.
     pub tokens_before: u64,
     pub tokens_after: u64,
+    /// The operation, which joins the row to its live card
+    /// ([`crate::namespaces::conversation::CompactionLiveView`]). Absent when the id is
+    /// longer than a name may be: such an operation has no live card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// The context window the compaction measured against, in tokens.
+    pub context_window_tokens: u64,
+    /// The threshold it fired at, as a whole percent of the window.
+    pub threshold_percent: u32,
+    /// The messages replaced: from `range_start` (included) to `range_end` (excluded).
+    pub range_start: u64,
+    pub range_end: u64,
+    /// The checkpoint that keeps the replaced context.
+    pub checkpoint_id: String,
+    /// `checkpoint_id` was cut to the length a name may have: it is not the checkpoint's id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_id_truncated: bool,
+}
+
+impl CompactionView {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(operation) = &self.operation {
+            check_bytes("operation", operation, MAX_NAME_BYTES, false)?;
+        }
+        check_bytes("checkpoint_id", &self.checkpoint_id, MAX_NAME_BYTES, true)
+    }
 }
 
 /// A body stored apart from its message because it is large.
@@ -560,7 +592,7 @@ impl CommittedMessage {
             (_, None) => {}
         }
         match (self.role, &self.compaction) {
-            (MessageRole::Compaction, Some(_)) => {
+            (MessageRole::Compaction, Some(compaction)) => {
                 if self.tool.is_some() || self.presentation.is_some() || self.context_len.is_some()
                 {
                     return Err(ValidationError::Inconsistent {
@@ -568,13 +600,7 @@ impl CommittedMessage {
                         reason: "a compaction row carries nothing else",
                     });
                 }
-                if !matches!(&self.content, MessageContent::Inline { text } if text.is_empty()) {
-                    return Err(ValidationError::Inconsistent {
-                        field: "content",
-                        reason: "a compaction row has no content",
-                    });
-                }
-                return Ok(());
+                return compaction.validate();
             }
             (MessageRole::Compaction, None) => {
                 return Err(ValidationError::Inconsistent {

@@ -12,6 +12,7 @@ use super::cache::Cache;
 use super::connection::Action;
 use super::features::pull_requests::PullRequestChips;
 use super::find::{FindFrame, Scope as FindScope};
+use super::live_compaction::LiveCompaction;
 use super::shell::Effect;
 use super::tool_activity::LiveTool;
 use crate::panes::markdown_render::render_conversation_markdown;
@@ -91,7 +92,9 @@ fn rows_match(
     count: impl FnMut(&CommittedMessage) -> bool,
 ) -> bool {
     let messages = thread_rows(cache, thread, inherited);
-    messages.clone().any(count) || !live_rows(cache, Scope::Thread(thread), messages).is_empty()
+    messages.clone().any(count)
+        || !live_rows(cache, Scope::Thread(thread), messages.clone()).is_empty()
+        || !live_compaction_rows(cache, Scope::Thread(thread), messages).is_empty()
 }
 
 fn can_replace_held_row(message: &CommittedMessage) -> bool {
@@ -126,6 +129,32 @@ fn live_rows<'a>(
             Scope::Run { run, .. } => &tool.run == run,
         };
         in_scope && !recorded.contains(&(tool.run.as_str(), tool.call_id.as_str()))
+    })
+}
+
+/// The compaction cards to draw after the rows: the operations that run, and those that ended
+/// without a committed row. A committed row is the record of its operation, so a live card
+/// must not duplicate it.
+fn live_compaction_rows<'a>(
+    cache: &'a Cache,
+    scope: Scope<'_>,
+    messages: impl Iterator<Item = &'a CommittedMessage>,
+) -> Vec<&'a LiveCompaction> {
+    let recorded: std::collections::HashSet<_> = messages
+        .filter_map(|m| Some((m.run.as_str(), m.compaction.as_ref()?.operation.as_deref()?)))
+        .collect();
+    cache.live_compactions.shown(|card| {
+        let in_scope = match scope {
+            Scope::Thread(thread) => {
+                &card.thread == thread
+                    && cache
+                        .runs
+                        .get(card.run.as_str())
+                        .is_none_or(|run| run.parent_run.is_none())
+            }
+            Scope::Run { run, .. } => &card.run == run,
+        };
+        in_scope && !recorded.contains(&(card.run.as_str(), card.operation.as_str()))
     })
 }
 
@@ -330,10 +359,12 @@ pub(super) fn render_transcript(
     let memory = ui.make_persistent_id(salt).with("view-anchor");
     let before: Option<(Option<(String, f32)>, u64)> = ui.data(|data| data.get_temp(memory));
     let live = live_rows(cache, scope, messages.iter().copied());
+    let compactions = live_compaction_rows(cache, scope, messages.iter().copied());
     let shown = data_fingerprint(
         cache,
         &messages,
         &live,
+        &compactions,
         (older.is_some_and(Option::is_some), older_failed),
     )
     .wrapping_add(branching::layout_key(&inherited, footers.as_ref()));
@@ -410,7 +441,7 @@ pub(super) fn render_transcript(
                         .as_ref()
                         .is_some_and(|footers| footers.wants(message))
                 });
-                if !read_only && items.is_empty() && previews.is_empty() {
+                if !read_only && items.is_empty() && previews.is_empty() && compactions.is_empty() {
                     empty(ui);
                 }
                 for item in items {
@@ -453,8 +484,13 @@ pub(super) fn render_transcript(
                     ticking = cards::live(ui, &mut env, &live, now, &mut view);
                     ui.add_space(SP_2);
                 }
+                if !compactions.is_empty() {
+                    let now = cache.live_compactions.now();
+                    ticking |= compaction::live(ui, &compactions, now, &mut view);
+                }
                 composing::rows(ui, &previews, find);
             };
+
             if read_only {
                 // Leave the scroll area and the current-cut cards interactive, but
                 // suppress actions from the rows, including an already-open link menu.
@@ -536,6 +572,7 @@ fn data_fingerprint(
     cache: &Cache,
     messages: &[&CommittedMessage],
     live: &[&LiveTool],
+    compactions: &[&LiveCompaction],
     older_row: (bool, bool),
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -554,8 +591,15 @@ fn data_fingerprint(
                 .hash(&mut hasher);
         }
     }
+    // A card that ends or takes a new text changes its height.
+    for card in compactions {
+        card.run.as_str().hash(&mut hasher);
+        card.operation.hash(&mut hasher);
+        card.phase.hash_shape(&mut hasher);
+    }
     for message in messages {
         message.run.as_str().hash(&mut hasher);
+
         message.index.get().hash(&mut hasher);
         shell_output::row_presence(cache, message).hash(&mut hasher);
         if let Some(presentation) = &message.presentation {
@@ -648,6 +692,14 @@ fn drawn(message: &CommittedMessage) -> bool {
     }
 }
 
+/// A card a run shows between its tool calls; it does not end the run's turn.
+fn is_run_card(message: &CommittedMessage) -> bool {
+    matches!(
+        message.role,
+        MessageRole::Artifacts | MessageRole::Compaction
+    )
+}
+
 fn is_aside(message: &CommittedMessage) -> bool {
     matches!(
         message.role,
@@ -702,9 +754,7 @@ fn items_with<'a>(
                 let mut group = items.len();
                 while group > 0 {
                     match &items[group - 1] {
-                        Item::Message(card)
-                            if card.role == MessageRole::Artifacts && card.run == message.run =>
-                        {
+                        Item::Message(card) if is_run_card(card) && card.run == message.run => {
                             group -= 1;
                         }
                         _ => break,
@@ -722,9 +772,8 @@ fn items_with<'a>(
                             Item::Tools { rows, folded } if rows[0].run == message.run => {
                                 *folded = true;
                             }
-                            Item::Message(card)
-                                if card.role == MessageRole::Artifacts
-                                    && card.run == message.run => {}
+                            Item::Message(card) if is_run_card(card) && card.run == message.run => {
+                            }
                             _ => break,
                         }
                     }
@@ -863,7 +912,15 @@ fn message_row(
             }
             // A tool call is always drawn as part of its group.
             MessageRole::Tool | MessageRole::TurnBoundary => {}
-            MessageRole::Compaction => compaction::divider(ui, message),
+            MessageRole::Compaction => {
+                let mut env = cards::Env {
+                    requested_bodies,
+                    cache,
+                    chips,
+                    effects,
+                };
+                compaction::card(ui, &mut env, message);
+            }
             MessageRole::Reminder => super::reminders::card(ui, message, effects),
             MessageRole::Artifacts => {
                 let mut env = cards::Env {
@@ -935,6 +992,9 @@ fn tool_group(
 
 #[cfg(test)]
 mod live_tests;
+
+#[cfg(test)]
+mod compaction_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1168,6 +1228,69 @@ mod tests {
             shapes(&[card("r", 0), committed("r", 1, "assistant", "x")]),
             []
         );
+    }
+
+    fn compaction_row(run: &str, index: u64, operation: &str) -> CommittedMessage {
+        let mut row = committed(run, index, "compaction", "summary");
+        row.compaction = Some(workbench_protocol::views::CompactionView {
+            origin: workbench_protocol::views::CompactionOrigin::Manual,
+            tokens_before: 100,
+            tokens_after: 10,
+            operation: Some(operation.into()),
+            context_window_tokens: 200_000,
+            threshold_percent: 80,
+            range_start: 1,
+            range_end: 4,
+            checkpoint_id: "ckpt".into(),
+            checkpoint_id_truncated: false,
+        });
+        row
+    }
+
+    // Given: a run's calls with a compaction between them, as the core saves them
+    // Then: the compaction is an item of its own that neither joins nor hides the calls, and the
+    //       reply folds the groups on both sides of it (or the one before it, when no call
+    //       follows); another run's reply folds none
+    #[test]
+    fn a_compaction_splits_the_calls_and_the_reply_folds_the_groups_around_it() {
+        let around = [
+            call("r", 0),
+            compaction_row("r", 1, "op"),
+            call("r", 2),
+            committed("r", 3, "assistant", "done"),
+        ];
+        assert_eq!(shapes(&around), [(1, true), (1, true)]);
+        let refs: Vec<_> = around.iter().collect();
+        let kinds: Vec<_> = items(&refs)
+            .iter()
+            .map(|item| match item {
+                Item::Tools { .. } => "calls".to_owned(),
+                Item::Message(m) | Item::Footer(m) => format!("{:?}", m.role),
+            })
+            .collect();
+        assert_eq!(kinds, ["calls", "Compaction", "calls", "Assistant"]);
+
+        let before_reply = [
+            call("r", 0),
+            compaction_row("r", 1, "op"),
+            committed("r", 2, "assistant", "done"),
+        ];
+        assert_eq!(shapes(&before_reply), [(1, true)]);
+        let refs: Vec<_> = before_reply.iter().collect();
+        assert!(
+            items(&refs)
+                .iter()
+                .any(|item| matches!(item, Item::Message(m) if m.role == MessageRole::Compaction)),
+            "the card stays in view after the fold"
+        );
+
+        let other = [
+            call("r", 0),
+            compaction_row("r", 1, "op"),
+            call("r", 2),
+            committed("s", 3, "assistant", "not r's reply"),
+        ];
+        assert_eq!(shapes(&other), [(1, false), (1, false)]);
     }
 
     // Given: reasoning, a notice and an error around and between a run's tool calls
@@ -1819,7 +1942,8 @@ mod tests {
             inline("out"),
         );
         let mut cache = Cache::default();
-        let fingerprint = |cache: &Cache| data_fingerprint(cache, &[&row], &[], (false, false));
+        let fingerprint =
+            |cache: &Cache| data_fingerprint(cache, &[&row], &[], &[], (false, false));
         let unread = fingerprint(&cache);
         cache.bodies.insert("in".into(), "code".into());
         let input_read = fingerprint(&cache);

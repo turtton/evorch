@@ -222,13 +222,13 @@ delay = 4                       # 分。省略 / "inherit" = 継承
 - **archive 済みの thread は対象外**。archive の判定は host の `sidebar.json`（family 継承と lane close を含む実効状態）で、SQLite の投影ではない。確認できない場合は予約しない。予約中に archive されたら予約を消し、unarchive しても同じ予約は再生しない。
 - 予約・時刻・取消状態は incarnation ローカルで永続化しない。core の終了・handoff・復旧で予約は失われ、再起動後に追い掛けて送ることはない（復旧後に新しく応答を終えて初めて予約する）。
 
-### GUI（workbench protocol 15）
+### GUI（workbench protocol 20）
 
 - **Features**（⚙ → Features）の「Idle compaction」カードで全体スイッチだけを切り替える（既定 Off）。Off の間は Model Settings に **Compaction** 節を出さない。保存は他の Features と同じ経路（writer lock・expected revision・strict 検証・atomic write）で `config.toml` の `[compaction.idle]` だけを編集し、実行中の core には保存と同時に反映する（再起動不要）。
 - **Model Settings → Compaction** は provider → モデルの木で、各行を Inherit / Custom（分入力は Custom のときだけ）/ Off から選び、Effective 列に実際に使われる分（または off）を出す。provider 種別の既定値は core が供給し GUI では計算しない。節が編集するのは閾値と変更した行だけで、他の設定・コメントは書き換えない。保存後に他の client が全体を無効化した場合、古い draft は保存しない。文言の「分」は最後のリクエストからの設定時間で、待機に入ってからの時間ではない。
 - **残り時間**: core が予約を確定した適格な待機中だけ、chatbox 下の状態行と Agents カードに `compact in 12m`（切り上げの分）を出す。値は 60 秒の最低待機を反映した発火予定で、core が予約・取消のときだけ `RunSummary.idle_compact_due_at` として送る（毎分のイベントはない）。thread 一覧には出さない。GUI の時刻は表示専用で、発火の判定には使わない。
-- **区切り線**: 手動と idle の compact が **成功**したときだけ、会話内に `Context compacted · 182K → 24K tokens` の線を出す。idle は月アイコンと `Context compacted while idle (55 min) · …` で、分は発火に使った有効 delay の設定値（実測の待機時間ではない）。通常の自動 compact、失敗、入力による中断には出さない。要約本文は線に渡さない。
-- protocol 版を 14 → 15 に上げたため、**core と GUI の cold 再起動が必要**（片方だけの更新は handshake で拒否される）。
+- **Compaction カード**: compact は作業を始めた操作ごとに会話内へ 1 枚のカードで出す（キーは run と operation。guard・閾値・cut で作業前に却下されたものは出さない）。作業中は `Compacting context…`・スピナー・経過時間（この窓が最初に受け取った時点からの GUI 時計。進捗率は出さない）。モデル要約は `Summarizing context…` と書き途中の本文（retry で前の本文は捨てる）。成功は確定行が `Context compacted` に置き換わり、理由（自動・手動・agent・モデル切替・idle）と前後の token 数を出し、閉じた `Details` に範囲・閾値・窓・checkpoint・要約（plain text。公式 compaction は固定説明のみ）を持つ。idle は月アイコンと `while idle (55 min)` で、分は発火に使った有効 delay の設定値（実測の待機時間ではない）。失敗・中断は `Context compaction did not complete` を会話末尾の live 要素として出すだけで履歴には残らず、その run の次の assistant 確定行か次の別の compaction 開始で消える（user の確定行や別 run の行では消えない）。
+- protocol 版を 19 → 20 に上げたため（compaction のライブ状態と確定行の拡張）、**core と GUI の cold 再起動が必要**（片方だけの更新は handshake で拒否される）。
 
 ## storage.thread_index（`ThreadIndexConfig`）
 

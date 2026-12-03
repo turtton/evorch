@@ -24,6 +24,25 @@
     },
     "type": "approvals"
   },
+  "conversation/compaction_changed": {
+    "payload": {
+      "payload": {
+        "operation": "compaction-7",
+        "run": "run-1",
+        "state": {
+          "payload": {
+            "mode": "model_summary",
+            "preview": "The goal is",
+            "preview_truncated": true
+          },
+          "type": "running"
+        },
+        "thread": "thr-1"
+      },
+      "type": "compaction_changed"
+    },
+    "type": "conversation"
+  },
   "conversation/composing_changed": {
     "payload": {
       "payload": {

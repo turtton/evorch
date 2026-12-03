@@ -122,8 +122,16 @@ while collapsed; denied or declined reviews use WARNING_FG and a shield-warning 
 Reviews without a card (legacy history) render standalone. Coordination tools name
 their agents (`Delegate worker-w1 (worker)`, `Message → reviewer-r1 · preview`).
 Agent messages read `→ name (role): text`; unknown runs show a shortened ID.
-Compaction shows one `Context compacted` line; range, threshold, window,
-checkpoint and summary sit in a closed `details` section with a custom header.
+Compaction is one tool-style card per operation, keyed by run and operation, and only
+for work that actually began. While it works the card shows `Compacting context…` with
+a spinner and the time counted from the first word this window had of it (no
+progress figure); a model-written summary reads `Summarizing context…` and shows the
+text written so far. When it succeeds the committed row takes over as `Context
+compacted` with the reason and token sizes; a `Details` section, closed until
+pressed, holds range, threshold, window, checkpoint and the summary (plain text).
+A failed or cut-short operation shows `Context compaction did not complete` after
+the committed rows and nowhere else; it is not history, and the run's next reply or
+next compaction removes it.
 The composer panel is sized from measured parts every frame. The input grows
 with wrapped rows up to COMPOSER_MAX_HEIGHT before expanded goal/procedure
 details, which shrink to a scroll viewport of at least ROW_DENSE; one
