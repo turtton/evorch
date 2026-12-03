@@ -393,18 +393,22 @@ async fn issue_submission_preview_is_bound_to_local_scope_and_exact_send_bytes()
         second.body
     );
     assert_ne!(preview.body, second.body);
-    w.auth_ok();
+    w.fake
+        .results
+        .lock()
+        .unwrap()
+        .push_back(ProcessResult::Completed(b"private auth status\n".to_vec()));
     w.create_response("https://github.com/turtton/evorch/issues/42");
     w.confirm("a", "draft-a", &preview.digest, Some(actor_b.clone()))
         .unwrap();
     w.event("draft-a").await;
-    assert!(matches!(
+    assert_eq!(
         w.status("a", "draft-a", Some(actor_b.clone())).unwrap(),
         SubmissionState::Sent {
             issue_number: 42,
-            ..
+            issue_url: "https://github.com/turtton/evorch/issues/42".into(),
         }
-    ));
+    );
     assert_eq!(
         w.confirm("b", "draft-b", &second.digest, Some(actor_b.clone()))
             .unwrap()
@@ -417,7 +421,10 @@ async fn issue_submission_preview_is_bound_to_local_scope_and_exact_send_bytes()
     );
     let seen = w.fake.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].args, ["auth", "status", "--hostname", "github.com"]);
+    assert_eq!(
+        seen[0].args,
+        ["auth", "status", "--active", "--hostname", "github.com"]
+    );
     assert!(seen[0].input.is_none());
     assert_eq!(
         seen[1].args,
@@ -571,9 +578,22 @@ async fn issue_submission_preflight_failure_and_ambiguous_create_are_not_replaye
     w.report("a", "candidate", "unauthenticated", Some(actor.clone()))
         .unwrap();
     w.event("unauthenticated").await;
-    assert!(
-        matches!(w.status("a", "unauthenticated", Some(actor.clone())).unwrap(), SubmissionState::NeedsAttention { message } if message.contains("gh auth login --hostname github.com"))
-    );
+    let SubmissionState::NeedsAttention { message } = w
+        .status("a", "unauthenticated", Some(actor.clone()))
+        .unwrap()
+    else {
+        panic!("invalid active account must stop submission");
+    };
+    assert!(message.contains("gh auth login --hostname github.com"));
+    {
+        let seen = w.fake.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "invalid auth must not fall back or create");
+        assert_eq!(
+            seen[1].args,
+            ["auth", "status", "--active", "--hostname", "github.com"]
+        );
+        assert!(seen[1].input.is_none());
+    }
     w.auth_ok();
     w.create_response("https://github.com/unexpected/destination/issues/1");
     w.report("a", "candidate", "bad-receipt", Some(actor.clone()))
