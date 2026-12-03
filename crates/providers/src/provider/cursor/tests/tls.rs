@@ -222,7 +222,7 @@ async fn serve_h2<F: Future<Output = Close> + Send>(
         result = &mut run => match result {
             Close::Cut => {},
             Close::Flush => { let _ = poll_fn(|cx| conn.poll_closed(cx)).await; }
-            Close::FlushThenReset(mut send) => {
+            Close::FlushThenReset(mut send, reason) => {
                 assert!(buffered);
                 // send_reset drops unsent frames in h2. Flush the small fixture
                 // response into the in-memory socket, then queue the reset
@@ -231,7 +231,7 @@ async fn serve_h2<F: Future<Output = Close> + Send>(
                     assert!(conn.poll_closed(cx).is_pending());
                     Poll::Ready(())
                 }).await;
-                send.send_reset(h2::Reason::NO_ERROR);
+                send.send_reset(reason);
                 let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
             }
         },
@@ -245,7 +245,7 @@ async fn serve_h2<F: Future<Output = Close> + Send>(
 pub(super) enum Close {
     Flush,
     Cut,
-    FlushThenReset(h2::SendStream<Bytes>),
+    FlushThenReset(h2::SendStream<Bytes>, h2::Reason),
 }
 
 pub(super) struct Incoming {

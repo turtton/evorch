@@ -348,27 +348,72 @@ async fn h2_disconnect_after_post_and_reset_after_delta_only_affect_next_run() {
     }
 }
 
-#[tokio::test]
-async fn h2_no_error_reset_after_successful_trailers_keeps_h2_available() {
-    let calls = Arc::new(H1Calls::default());
-    let server = LoopbackTls::buffered_h2(
-        {
-            let calls = calls.clone();
-            move |socket| h1(socket, calls.clone(), 200)
-        },
-        |incoming| async move {
+#[derive(Clone, Copy)]
+enum ResetResponseEnd {
+    Trailers(&'static str),
+    LastData,
+    EmptyData,
+    NoHttpEnd,
+    NoConnectEnd,
+}
+
+async fn reset_peer(
+    calls: Arc<H1Calls>,
+    response_end: ResetResponseEnd,
+    reason: h2::Reason,
+) -> LoopbackTls {
+    LoopbackTls::buffered_h2(
+        move |socket| h1(socket, calls.clone(), 200),
+        move |incoming| async move {
             let (mut send, frames) = open_headers(incoming).await;
             let mut ending = wire::frame(&end().0);
-            ending.extend_from_slice(CONNECT_END);
-            send_data(&mut send, &ending).await;
-            let mut trailers = HeaderMap::new();
-            trailers.insert("grpc-status", "0".parse().unwrap());
-            send.send_trailers(trailers).unwrap();
+            if !matches!(response_end, ResetResponseEnd::NoConnectEnd) {
+                ending.extend_from_slice(CONNECT_END);
+            }
+            if matches!(response_end, ResetResponseEnd::LastData) {
+                send.send_data(Bytes::from(ending), true).unwrap();
+            } else {
+                send_data(&mut send, &ending).await;
+                match response_end {
+                    ResetResponseEnd::Trailers(status) => {
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", status.parse().unwrap());
+                        send.send_trailers(trailers).unwrap();
+                    }
+                    ResetResponseEnd::EmptyData => send.send_data(Bytes::new(), true).unwrap(),
+                    _ => {}
+                }
+            }
             assert!(!frames.recv.is_end_stream(), "request is still open");
-            Close::FlushThenReset(send)
+            Close::FlushThenReset(send, reason)
         },
     )
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn h2_no_error_reset_after_successful_trailers_keeps_h2_available() {
+    assert_completed_reset(ResetResponseEnd::Trailers("0")).await;
+}
+
+#[tokio::test]
+async fn h2_no_error_reset_after_last_data_with_end_stream_keeps_h2_available() {
+    assert_completed_reset(ResetResponseEnd::LastData).await;
+}
+
+#[tokio::test]
+async fn h2_no_error_reset_after_empty_data_with_end_stream_keeps_h2_available() {
+    assert_completed_reset(ResetResponseEnd::EmptyData).await;
+}
+
+#[tokio::test]
+async fn h2_no_error_reset_after_connect_end_without_http_end_keeps_h2_available() {
+    assert_completed_reset(ResetResponseEnd::NoHttpEnd).await;
+}
+
+async fn assert_completed_reset(response_end: ResetResponseEnd) {
+    let calls = Arc::new(H1Calls::default());
+    let server = reset_peer(calls.clone(), response_end, h2::Reason::NO_ERROR).await;
     let bus = Arc::new(EventBus::new(32));
     let mut events = bus.subscribe();
     let client = server.client(Some(bus), None);
@@ -387,23 +432,18 @@ async fn h2_no_error_reset_after_successful_trailers_keeps_h2_available() {
 }
 
 #[tokio::test]
-async fn h2_no_error_reset_without_http_end_stream_still_fails() {
+async fn h2_no_error_reset_before_connect_end_fails_and_cools_down() {
+    assert_failed_reset(ResetResponseEnd::NoConnectEnd, h2::Reason::NO_ERROR).await;
+}
+
+#[tokio::test]
+async fn h2_internal_error_reset_after_connect_end_fails_and_cools_down() {
+    assert_failed_reset(ResetResponseEnd::NoHttpEnd, h2::Reason::INTERNAL_ERROR).await;
+}
+
+async fn assert_failed_reset(response_end: ResetResponseEnd, reason: h2::Reason) {
     let calls = Arc::new(H1Calls::default());
-    let server = LoopbackTls::buffered_h2(
-        {
-            let calls = calls.clone();
-            move |socket| h1(socket, calls.clone(), 200)
-        },
-        |incoming| async move {
-            let (mut send, _frames) = open_headers(incoming).await;
-            let mut ending = wire::frame(&end().0);
-            ending.extend_from_slice(CONNECT_END);
-            send_data(&mut send, &ending).await;
-            // A Connect end alone is not a completed HTTP response.
-            Close::FlushThenReset(send)
-        },
-    )
-    .await;
+    let server = reset_peer(calls.clone(), response_end, reason).await;
     let bus = Arc::new(EventBus::new(32));
     let mut events = bus.subscribe();
     let client = server.client(Some(bus), None);
@@ -425,6 +465,32 @@ async fn h2_no_error_reset_without_http_end_stream_still_fails() {
     );
     assert_eq!(server.counts(), (1, 1));
     assert_eq!(calls.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn h2_no_error_reset_does_not_mask_error_trailers_or_latch() {
+    let calls = Arc::new(H1Calls::default());
+    let server = reset_peer(
+        calls.clone(),
+        ResetResponseEnd::Trailers("13"),
+        h2::Reason::NO_ERROR,
+    )
+    .await;
+    let bus = Arc::new(EventBus::new(32));
+    let mut events = bus.subscribe();
+    let client = server.client(Some(bus), None);
+    for _ in 0..2 {
+        assert!(matches!(
+            client.send(&ProviderAuth::new(""), &request()).await,
+            Err(ProviderError::InvalidSse { .. })
+        ));
+        assert_eq!(
+            assert_attempt(&mut events, false).transport_path,
+            CursorTransportPath::H2Run
+        );
+    }
+    assert_eq!(server.counts(), (2, 2));
+    assert_eq!(calls.runs.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

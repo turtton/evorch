@@ -277,6 +277,12 @@ pub(super) struct Body {
 
 impl Body {
     pub(super) async fn next(&mut self) -> Result<Option<Bytes>, ProviderError> {
+        self.read_data()
+            .await
+            .map_err(|error| self.target.fail(error))
+    }
+
+    async fn read_data(&mut self) -> Result<Option<Bytes>, H2Failure> {
         // A heartbeat can interrupt this future but cannot reset its read budget.
         let deadline = *self
             .deadline
@@ -284,17 +290,13 @@ impl Body {
         loop {
             let bytes = tokio::time::timeout_at(deadline, self.recv.data())
                 .await
-                .map_err(|_| self.target.fail(H2Failure::ReadTimeout))?
-                .transpose()
-                .map_err(|error| self.target.fail(error.into()))?;
+                .map_err(|_| H2Failure::ReadTimeout)?
+                .transpose()?;
             if let Some(bytes) = &bytes {
                 if bytes.is_empty() {
                     continue;
                 }
-                self.recv
-                    .flow_control()
-                    .release_capacity(bytes.len())
-                    .map_err(|error| self.target.fail(error.into()))?;
+                self.recv.flow_control().release_capacity(bytes.len())?;
             }
             self.deadline = None;
             return Ok(bytes);
@@ -315,12 +317,7 @@ impl Body {
             .as_ref()
             .expect("send half lives through drain")
             .with_stream(|stream| stream.send_data(Bytes::new(), true));
-        if self.next().await?.is_some() {
-            return Err(protocol_error("Cursor data after Connect end frame"));
-        }
-        let peer_reset = tokio::time::timeout(READ_TIMEOUT, self.check_response_end(end))
-            .await
-            .map_err(|_| self.target.fail(H2Failure::ReadTimeout))??;
+        let peer_reset = self.check_response_end(end).await?;
         // h2 does not expose InactiveStreamId. The empty write (with no prior
         // local END_STREAM) can only ignore its user error if the receiver
         // independently confirmed the remote reset after a complete response.
@@ -342,26 +339,36 @@ impl Body {
     }
 
     async fn check_response_end(&mut self, end: ResponseEnd) -> Result<bool, ProviderError> {
-        match self.recv.trailers().await {
-            Ok(Some(trailers)) => {
-                check_status(&trailers).map_err(|error| self.target.fail(error))?
+        let after_end =
+            || H2Failure::Application(protocol_error("Cursor data after Connect end frame"));
+        let tail = async {
+            if self.read_data().await?.is_some() {
+                return Err(after_end());
             }
-            Ok(None) => {}
-            // data() already returned EOF. Queued trailers would have been
-            // returned ahead of a reset, so this is a trailers-free response
-            // whose END_STREAM was observed just before the reset.
-            Err(error) if end == ResponseEnd::Connect && remote_no_error(&error) => {
-                return Ok(true);
+            tokio::time::timeout(READ_TIMEOUT, async {
+                // h2 exposes queued trailers before a reset, so check their status
+                // before observing the terminal stream state again.
+                if let Some(trailers) = self.recv.trailers().await? {
+                    check_status(&trailers)?;
+                }
+                if self.recv.data().await.transpose()?.is_some() {
+                    return Err(after_end());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| H2Failure::ReadTimeout)?
+        };
+        match tail.await {
+            Ok(()) => Ok(false),
+            // h2 loses the HTTP END_STREAM state when it processes a reset.
+            // A successful Connect end frame is the completion boundary.
+            Err(H2Failure::Stream(error))
+                if end == ResponseEnd::Connect && remote_no_error(&error) =>
+            {
+                Ok(true)
             }
-            Err(error) => return Err(self.target.fail(error.into())),
-        }
-        // h2 returns queued trailers before reporting a reset. Now that the
-        // response is validated, distinguish that reset from a lost response.
-        match self.recv.data().await {
-            None => Ok(false),
-            Some(Err(error)) if end == ResponseEnd::Connect && remote_no_error(&error) => Ok(true),
-            Some(Err(error)) => Err(self.target.fail(error.into())),
-            Some(Ok(_)) => Err(protocol_error("Cursor data after Connect end frame")),
+            Err(error) => Err(self.target.fail(error)),
         }
     }
 }
