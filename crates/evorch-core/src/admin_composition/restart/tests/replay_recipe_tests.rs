@@ -8,7 +8,7 @@ use super::{
     target,
 };
 use crate::restart::{RestartPhase, tests::restart_model};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 use workbench_protocol::{envelope::ReplyResult, namespaces::lifecycle::restart::*};
 
 fn sample() -> String {
@@ -19,7 +19,36 @@ fn sample() -> String {
 }
 
 #[derive(Default)]
-struct Model(restart_model::Model);
+struct Model(restart_model::Model, OnceLock<storage::StorageConfig>);
+
+fn seed_legacy_provider_input(config: &storage::StorageConfig, run: &str) {
+    let conn = rusqlite::Connection::open(&config.db_path).expect("legacy DB writer");
+    let legacy = serde_json::json!({"role":"assistant","content":[{
+        "type":"tool_use", "id":"legacy-inventory", "name":"list_agents",
+        "input":{"fixture":sample()}
+    }]});
+    let rows = conn
+        .execute(
+            "UPDATE resume_intents SET payload=json_insert(payload,
+             '$.provider_input.request.messages[#]', json(?1))
+         WHERE run_id=?2 AND json_type(payload, '$.provider_input.request.messages')='array'",
+            rusqlite::params![legacy.to_string(), run],
+        )
+        .expect("legacy provider input seeded");
+    assert_eq!(
+        rows, 1,
+        "first round must checkpoint before the second model call"
+    );
+    let row = storage::Database::open(config)
+        .unwrap()
+        .resume_intent(run)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !storage::resume_intent::validate_replay(&row).unwrap(),
+        "legacy input is dirty before the next live write"
+    );
+}
 #[async_trait::async_trait]
 impl runtime::AgentModel for Model {
     fn selected_model(&self, role: runtime::Role, task: Option<&str>) -> String {
@@ -51,9 +80,13 @@ impl runtime::AgentModel for Model {
             response.message.content = vec![providers::ContentBlock::ToolUse {
                 id: "harmless-inventory".into(),
                 name: "list_agents".into(),
-                input: serde_json::json!({"fixture": sample()}),
+                input: serde_json::json!({}),
             }];
             response.finish_reason = providers::FinishReason::ToolUse;
+        } else if role == runtime::Role::Orchestrator && self.0.0.load(Ordering::SeqCst) == 2 {
+            // The safe first tool round is durable. Seed the old exact input while
+            // this response is still in flight; storage rechecks it on the next ACK.
+            seed_legacy_provider_input(self.1.get().unwrap(), &invocation.run_id);
         }
         Ok(response)
     }
@@ -181,6 +214,7 @@ async fn public_restart_with_revoked_root(with_goal: bool) {
     );
     let model = Arc::new(Model::default());
     let mut core = ComposedCore::with_model(model.clone()).await;
+    assert!(model.1.set(core.host.storage_config().clone()).is_ok());
     target(&core).await;
     assert!(
         matches!(compose(&core), Publication::Published),
