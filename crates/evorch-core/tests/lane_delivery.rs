@@ -1176,15 +1176,23 @@ async fn a_message_to_a_closed_lane_tells_every_client_the_close_is_gone() {
 }
 
 impl Core {
-    /// One attempt of the destination that is expected to fail. A flight the runtime's own
-    /// trigger holds answers `Busy`, which is not an attempt: it is repeated until ours runs.
+    /// Waits until no delivery attempt is in flight. A pause refuses every new one (it answers
+    /// `Busy` before taking a destination flight, so it is no attempt), and `drained` returns
+    /// once the permits of the attempts already running are released.
+    async fn quiesce_deliveries(&self) {
+        let gate = self.boot.runtime.producer_gate();
+        let pause = gate.pause();
+        gate.drained().await;
+        assert!(gate.resume(pause));
+    }
+
+    /// One attempt of the destination, driven by the test after `quiesce_deliveries`, that is
+    /// expected to fail. Nothing else can hold the flight then, so `Busy` is a failure of the
+    /// test and is never retried.
     async fn drive_failing(&self, thread: &str) {
-        loop {
-            match self.boot.runtime.drive_lane_deliveries(thread).await {
-                Ok(LaneDeliveryOutcome::Busy) => tokio::task::yield_now().await,
-                Ok(outcome) => panic!("the attempt was expected to fail, not end in {outcome:?}"),
-                Err(_) => return,
-            }
+        match self.boot.runtime.drive_lane_deliveries(thread).await {
+            Err(_) => {}
+            Ok(outcome) => panic!("the attempt was expected to fail, not end in {outcome:?}"),
         }
     }
 
@@ -1256,6 +1264,9 @@ async fn a_destination_whose_claims_keep_failing_is_stalled_for_every_client_unt
     );
     core.phase(&[lane.root_run_id], AgentRunPhase::Waiting)
         .await;
+    // The runtime's own triggers (the report's commit) may have tried and failed already; the
+    // three attempts below are the test's own, with none of them in flight.
+    core.quiesce_deliveries().await;
     for _ in 0..3 {
         core.drive_failing(LEAD).await;
     }
@@ -1275,11 +1286,26 @@ async fn a_destination_whose_claims_keep_failing_is_stalled_for_every_client_unt
             .iter()
             .any(|summary| summary.id.as_str() == lane.thread_id)
     );
+    // A client of the lead's thread alone starts with the flag in its own snapshot too.
+    let started = core.client_of(LEAD).subscription.started.clone();
+    assert!(
+        core.read_subscription_cut(&started)
+            .iter()
+            .any(|item| matches!(
+                item,
+                workbench_protocol::events::SnapshotItem::Thread(summary)
+                    if summary.id.as_str() == LEAD && summary.lane_delivery_scan_stalled
+            ))
+    );
     assert!(!core.saw(lead, REPORT), "nothing reached the lead's model");
 
     // The claim works again: the report is delivered and the stall ends everywhere.
     core.sql("DROP TRIGGER fail_lead_claim");
-    core.boot.runtime.schedule_lane_deliveries(LEAD);
+    core.quiesce_deliveries().await;
+    assert!(matches!(
+        core.boot.runtime.drive_lane_deliveries(LEAD).await.unwrap(),
+        LaneDeliveryOutcome::Delivered { notifications } if notifications >= 1
+    ));
     watcher.thread_stalled(LEAD, false).await;
     assert!(!core.boot.runtime.lane_delivery_scan_stalled(LEAD));
     assert!(
