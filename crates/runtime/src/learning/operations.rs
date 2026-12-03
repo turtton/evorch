@@ -19,8 +19,9 @@ use super::{
 use crate::{AgentRuntime, RunConfig, RunId};
 
 /// Prefix of the evidence reference of a lesson read with `inspect_lesson_snapshot`:
-/// `lesson:<id>@<revision>`. A subtraction must cite each lesson it consumes this way, so a
-/// verdict is bound to the exact revision the reviewer read.
+/// `lesson:n<index>@<revision>`. A subtraction must cite each lesson it consumes this way, so a
+/// verdict is bound to the exact revision the reviewer read. The index, not the lesson id, is
+/// cited: a production id is longer than the 128 bytes an evidence reference may have.
 const LESSON_REF_PREFIX: &str = "lesson:";
 const MAX_SNAPSHOT_LESSONS: usize = 40;
 const MAX_SNAPSHOT_BYTES: usize = 48 * 1024;
@@ -64,11 +65,19 @@ pub(crate) struct SnapshotLesson {
     pub scope: LessonScope,
     pub favorite: bool,
     pub content: String,
+    /// The short handle of this lesson in the job's snapshot, `n<index>`.
+    #[serde(default)]
+    pub handle: String,
 }
 
 impl SnapshotLesson {
     fn reference(&self) -> String {
-        format!("{LESSON_REF_PREFIX}{}@{}", self.id, self.revision)
+        let name = if self.handle.is_empty() {
+            &self.id
+        } else {
+            &self.handle
+        };
+        format!("{LESSON_REF_PREFIX}{name}@{}", self.revision)
     }
 }
 
@@ -318,6 +327,7 @@ impl AgentRuntime {
                         scope: entry.lesson.scope,
                         favorite: entry.favorite,
                         content: entry.lesson.content,
+                        handle: String::new(),
                     })
                 })
                 .collect::<Result<Vec<_>, storage::StorageError>>()
@@ -338,6 +348,11 @@ impl AgentRuntime {
             .take_while(|lesson| {
                 bytes += lesson.content.len();
                 bytes <= MAX_SNAPSHOT_BYTES
+            })
+            .enumerate()
+            .map(|(index, lesson)| SnapshotLesson {
+                handle: format!("n{index}"),
+                ..lesson
             })
             .collect();
         (!kept.is_empty()).then(|| SubtractionScope {
@@ -411,7 +426,7 @@ pub(crate) fn extractor_instructions(scope: &SubtractionScope) -> String {
         "Besides adding lessons, you may change the lessons already in use when this conversation's evidence shows one is wrong, duplicated or contradicted."
     };
     format!(
-        "{source} Read them with inspect_lesson_snapshot; each has an exact reference (lesson:<id>@<revision>) that must appear in evidence_refs of every candidate that consumes it. Submit stack_lesson_candidate with operation retire (one source, no content), replace (one source and the full new body) or merge (2-4 sources and one body that keeps every condition of each). Put why in reason, never in content: the body states only what a reader should do now. Do not write lines that record what was removed or replaced, and do not retire a lesson only because it is old or unused. A favorite lesson cannot be changed. Never move a lesson between scopes. When the evidence does not clearly support a change, submit nothing."
+        "{source} Read them with inspect_lesson_snapshot; each has an exact reference (lesson:n<index>@<revision>) that must appear in evidence_refs of every candidate that consumes it. Submit stack_lesson_candidate with operation retire (one source, no content), replace (one source and the full new body) or merge (2-4 sources and one body that keeps every condition of each). Put why in reason, never in content: the body states only what a reader should do now. Do not write lines that record what was removed or replaced, and do not retire a lesson only because it is old or unused. A favorite lesson cannot be changed. Never move a lesson between scopes. When the evidence does not clearly support a change, submit nothing."
     )
 }
 

@@ -12,6 +12,7 @@ fn lesson(id: &str, scope: LessonScope, favorite: bool) -> SnapshotLesson {
         scope,
         favorite,
         content: format!("guidance of {id}"),
+        handle: String::new(),
     }
 }
 
@@ -633,4 +634,87 @@ fn additions_come_first_and_each_change_names_its_own_replacement() {
     assert_eq!(merge.replacement.as_ref().unwrap().id, "proj:task:op2");
     assert_eq!(merge.sources.len(), 2);
     assert!(operation("proj", "task", adds[0], 1).is_none());
+}
+
+// Given: promoted lessons whose ids have the length a Boundary job's published lessons really
+//        have (longer than the 128 bytes one evidence reference may take)
+// When: the next job reads them from the captured snapshot and merges them
+// Then: the references it reads fit the limit and the merge is accepted with the real ids
+#[tokio::test]
+async fn lessons_with_production_length_ids_are_cited_by_a_short_reference() {
+    let fixture = Fixture::new();
+    let ids: Vec<String> = (0..2)
+        .map(|slot| {
+            format!(
+                "project:boundary-learning:run-01m8z2j480q5nr5xsh23yk71eq:{}:op{slot}",
+                "0123456789abcdef".repeat(4)
+            )
+        })
+        .collect();
+    for id in &ids {
+        assert!(format!("lesson:{id}@3").len() > 128, "the id must be long");
+        let lesson = storage::memory::Lesson {
+            id: id.clone(),
+            project: "project".into(),
+            task_id: "seed".into(),
+            content: format!("guidance of {id}"),
+            evidence: "[\"seed#1\"]".into(),
+            scope: LessonScope::Project,
+        };
+        let writer = fixture.storage.handle();
+        writer.append_lesson(&lesson).unwrap();
+        writer.validate_lesson(id, &lesson.evidence).unwrap();
+        writer.promote_lesson(id).unwrap();
+    }
+    let captured = fixture
+        .runtime
+        .capture_subtraction_scope("project", false)
+        .expect("promoted lessons give a snapshot");
+    let (caller, config) = (RunId::new(62), extract_config());
+    seed(
+        &fixture,
+        caller,
+        boundary_snapshot(&fixture, Some(captured)),
+    );
+    fixture
+        .runtime
+        .inspect_learning_source(caller, &config, inspect(Some("run-2")))
+        .unwrap();
+    let page = fixture
+        .runtime
+        .inspect_lesson_snapshot(
+            caller,
+            &config,
+            InspectLessonsArgs {
+                offset: 0,
+                limit: 4,
+            },
+        )
+        .unwrap();
+    let mut refs = vec!["run-2@1:m1:b0".to_owned()];
+    refs.extend(
+        page["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|lesson| lesson["reference"].as_str().unwrap().to_owned()),
+    );
+    assert_eq!(refs.len(), 3);
+    assert!(refs.iter().all(|reference| reference.len() <= 128));
+
+    let source_ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    fixture
+        .runtime
+        .stack_lesson_candidate(
+            caller,
+            &config,
+            change(
+                LessonChange::Merge,
+                &source_ids,
+                "Keep both conditions",
+                Some(LessonScope::Project),
+                refs,
+            ),
+        )
+        .expect("the merge cites the short references and names the real ids");
 }
