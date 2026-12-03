@@ -28,7 +28,7 @@
     ],
     "model": "mock-model",
     "parallel_tool_calls": true,
-    "prompt_cache_key": "4e01ba74-4cba-51be-a5f4-70756f005e6a",
+    "prompt_cache_key": "2bb6fa21-f042-5d01-a5dd-cf72d4c538ae",
     "reasoning": {
       "effort": "medium",
       "summary": "auto"
@@ -1872,7 +1872,7 @@
     ],
     "model": "mock-model",
     "parallel_tool_calls": true,
-    "prompt_cache_key": "4e01ba74-4cba-51be-a5f4-70756f005e6a",
+    "prompt_cache_key": "2bb6fa21-f042-5d01-a5dd-cf72d4c538ae",
     "reasoning": {
       "effort": "medium",
       "summary": "auto"
