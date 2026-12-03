@@ -29,7 +29,8 @@ use std::{
 
 use mock::Mock;
 use providers::provider::claude_agent_sdk::{
-    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool, ToolContent,
+    BridgeBundle, BridgeConfig, BridgeError, BridgeFrame, BridgeSession, CatalogTool,
+    LoopbackUpstream, ToolContent,
 };
 use sandbox::{
     ChildKind, SpawnLedger,
@@ -97,16 +98,15 @@ async fn rig_with(
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, &mock.ca_pem).unwrap();
     let ledger = SpawnLedger::new();
-    let mut config = BridgeConfig::new(
+    let mut config = BridgeConfig::offline(
         bundle(),
         dir.path().join("session"),
         "claude-sonnet-4-6".to_owned(),
         "Offline test.".to_owned(),
         catalog(),
+        ledger.clone(),
+        LoopbackUpstream::new(mock.addr, ca).unwrap(),
     );
-    config.connector = to_mock(mock.addr);
-    config.extra_trusted_ca = Some(ca);
-    config.ledger = Some(ledger.clone());
     mutate(&mut config);
     match BridgeSession::start(config).await {
         Ok(session) => Ok(Rig {
@@ -637,6 +637,44 @@ async fn a_missing_bubblewrap_refuses_to_start_and_spawns_nothing() {
         ledger.child_stats().registered,
         0,
         "no process of any kind was started"
+    );
+}
+
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream() {
+    let mock = Mock::start().await;
+    let dir = private_dir();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &mock.ca_pem).unwrap();
+    let ledger = SpawnLedger::new();
+    // A Unix socket path longer than sun_path: the relay socket cannot be created.
+    let work_dir = dir.path().join("s".repeat(120));
+    let config = BridgeConfig::offline(
+        bundle(),
+        work_dir.clone(),
+        "claude-sonnet-4-6".to_owned(),
+        "Offline test.".to_owned(),
+        catalog(),
+        ledger.clone(),
+        LoopbackUpstream::new(mock.addr, ca).unwrap(),
+    );
+    let Err(error) = BridgeSession::start(config).await else {
+        panic!("start must fail when the relay cannot be created");
+    };
+    assert!(matches!(error, BridgeError::Spawn(_)), "{error}");
+    assert_eq!(
+        ledger.child_stats().registered,
+        0,
+        "neither the probe nor the bridge was registered"
+    );
+    assert!(
+        mock.requests().is_empty() && mock.other_paths().is_empty(),
+        "nothing reached the upstream"
+    );
+    assert!(
+        !work_dir.join("relay/e.sock").exists(),
+        "no relay socket was left behind"
     );
 }
 

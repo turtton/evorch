@@ -113,9 +113,12 @@ sh sidecars/claude-agent-sdk/offline-gate.sh "$TMPDIR/mcp-hold-gate/pkgs" \
 
 ## 再現
 
+process guard の helper bundle（`EVORCH_PROCESS_GUARD_BUNDLE`）が必要で、無いと launcher は起動を拒否する。`.agents/skills/sandbox-build/scripts/with-dev-env.sh` 経由で cargo を実行すると自動で用意される。
+
 ```sh
 nix build .#claude-agent-sdk-bridge --out-link $TMPDIR/bridge
 EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
+  .agents/skills/sandbox-build/scripts/with-dev-env.sh \
   cargo nextest run -p providers --test claude_agent_sdk_bridge --run-ignored only --no-capture
 ```
 
@@ -143,3 +146,11 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 ## 未検証（1B 以降）
 
 実認証面（K9）、transcript 副本の回収時点（run 終端・thread 削除）、runtime/routing 側の拒否・取消・承認待ちとの接続、Linux 以外（`flake.nix` の package は `x86_64-linux` のみ）、CI での bundle の nix build と `--ignored` 試験の実行。
+
+## レビュー指摘（ラウンド 1）後の launcher の制約
+
+- **上流は明示した loopback mock のみ。** `BridgeConfig::offline` は `LoopbackUpstream`（loopback アドレスと mock の CA ファイルが必須）と core 所有の `SpawnLedger` を必須引数に取る。公式宛先・実ネットワーク connector を選ぶ経路は launcher にない（中継の `global_only_connector` は `crates/sandbox` に残るが launcher からは使われない）。loopback 以外のアドレスは `LoopbackUpstream::new` が拒否する（`only_a_loopback_upstream_is_accepted`）。
+- **ledger 必須。** bwrap の probe と bridge の両方が同じ ledger に登録される。
+- **Ready 受理前の実効 catalog 照合。** 接続済みの `evorch` がちょうど 1 個で、その tools が host の catalog と一致しなければ `CatalogMismatch` で起動失敗（空・未接続・名前違い・不足・過剰・重複・外部 server・host catalog 空を `an_empty_unconnected_or_unexpected_effective_catalog_is_refused` で検査、正常系は E2E の全試験）。
+- **中継を作れないときの起動失敗。** `an_unavailable_relay_refuses_to_start_and_nothing_reaches_the_upstream`: 中継 socket のパスが `sun_path` を超える work_dir で起動すると `Spawn` エラー、ledger の登録 0、mock への到達 0、socket は残らない。
+- 再測定（同 head の別実行）では入力待ちの RSS が ready 後 約 317 MiB、1 ターン後 約 330 MiB で、上の測定（約 266–298 MiB）より大きい。ホスト負荷・実行順で揺れるため、範囲として約 266–331 MiB と読む。

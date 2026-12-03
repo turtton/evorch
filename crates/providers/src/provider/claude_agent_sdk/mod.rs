@@ -12,6 +12,6 @@ pub use protocol::{
     PROTOCOL_VERSION, ProtocolError, ToolContent,
 };
 pub use session::{
-    BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS, ReadyInfo,
-    StartupTimings,
+    BridgeConfig, BridgeError, BridgeIdentity, BridgeSession, DEFAULT_MCP_TIMEOUT_MS,
+    LoopbackUpstream, ReadyInfo, StartupTimings,
 };

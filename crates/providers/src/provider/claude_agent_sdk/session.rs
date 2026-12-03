@@ -9,6 +9,7 @@
 
 use std::{
     collections::BTreeSet,
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -16,7 +17,7 @@ use std::{
 
 use sandbox::{
     ChildKind, SpawnLedger,
-    egress::{Connector, EgressPolicy, EgressRelay, global_only_connector},
+    egress::{Connector, EgressPolicy, EgressRelay},
     inference::{
         InferenceSandbox, SANDBOX_CONFIG_DIR, SANDBOX_HOME, SANDBOX_RELAY_SOCKET, SANDBOX_TMP,
         SANDBOX_WORK,
@@ -54,6 +55,12 @@ pub enum BridgeError {
     Protocol(#[from] ProtocolError),
     #[error("bridge did not become ready: {0}")]
     Startup(String),
+    #[error("the effective MCP catalog is not the expected one: {0}")]
+    CatalogMismatch(String),
+    #[error("the upstream {0} is not a loopback address; only an offline loopback mock is allowed")]
+    UpstreamNotLoopback(SocketAddr),
+    #[error("the upstream CA file {0} is missing")]
+    UpstreamCaMissing(PathBuf),
     #[error("bridge reported {code}: {message}")]
     Fatal { code: String, message: String },
     #[error("bridge pipe ended; stderr tail: {stderr_tail}")]
@@ -62,6 +69,35 @@ pub enum BridgeError {
     UnknownCall(String),
     #[error("timed out waiting for the bridge")]
     Timeout,
+}
+
+/// The one upstream the launcher may reach before authentication and the
+/// provider terms are approved (ADR 0048, K9): a loopback TLS server standing in
+/// for `api.anthropic.com`. There is no constructor for the real service.
+#[derive(Debug, Clone)]
+pub struct LoopbackUpstream {
+    addr: SocketAddr,
+    ca_file: PathBuf,
+}
+
+impl LoopbackUpstream {
+    /// # Errors
+    /// `addr` is not a loopback address, or `ca_file` (the PEM the Claude Code
+    /// child must trust for the mock's certificate) does not exist.
+    pub fn new(addr: SocketAddr, ca_file: PathBuf) -> Result<Self, BridgeError> {
+        if !addr.ip().is_loopback() {
+            return Err(BridgeError::UpstreamNotLoopback(addr));
+        }
+        if !ca_file.is_absolute() || !ca_file.is_file() {
+            return Err(BridgeError::UpstreamCaMissing(ca_file));
+        }
+        Ok(Self { addr, ca_file })
+    }
+
+    fn connector(&self) -> Connector {
+        let addr = self.addr;
+        Arc::new(move |_, _| Box::pin(async move { tokio::net::TcpStream::connect(addr).await }))
+    }
 }
 
 #[derive(Clone)]
@@ -74,12 +110,11 @@ pub struct BridgeConfig {
     pub system_prompt: String,
     pub catalog: Vec<CatalogTool>,
     pub mcp_timeout_ms: u64,
-    pub egress: EgressPolicy,
-    pub connector: Connector,
-    /// A CA file the Claude Code child trusts in addition to its own roots.
-    /// Offline tests only: it lets a loopback TLS mock stand in for the upstream.
-    pub extra_trusted_ca: Option<PathBuf>,
-    pub ledger: Option<SpawnLedger>,
+    /// Where the child's only permitted destination, `api.anthropic.com:443`,
+    /// is really connected.
+    pub upstream: LoopbackUpstream,
+    /// The core-owned ledger: the sandbox probe and the bridge are both registered in it.
+    pub ledger: SpawnLedger,
     /// An explicit bubblewrap executable. `None` locates one the usual way; either
     /// way a bubblewrap that cannot unshare the namespaces refuses the launch.
     pub bwrap_program: Option<PathBuf>,
@@ -87,14 +122,16 @@ pub struct BridgeConfig {
 }
 
 impl BridgeConfig {
-    /// Product defaults: the official inference endpoint through the
-    /// global-address-only connector, the CLI's own MCP timeout, no extra trust.
-    pub fn new(
+    /// An offline launch: loopback mock upstream, the CLI's own MCP timeout. A
+    /// ledger is required, so there is no start that the core cannot account for.
+    pub fn offline(
         bundle: BridgeBundle,
         work_dir: PathBuf,
         model: String,
         system_prompt: String,
         catalog: Vec<CatalogTool>,
+        ledger: SpawnLedger,
+        upstream: LoopbackUpstream,
     ) -> Self {
         Self {
             bundle,
@@ -103,10 +140,8 @@ impl BridgeConfig {
             system_prompt,
             catalog,
             mcp_timeout_ms: DEFAULT_MCP_TIMEOUT_MS,
-            egress: EgressPolicy::anthropic_inference(),
-            connector: global_only_connector(),
-            extra_trusted_ca: None,
-            ledger: None,
+            upstream,
+            ledger,
             bwrap_program: None,
             startup_timeout: Duration::from_secs(60),
         }
@@ -179,13 +214,14 @@ impl BridgeSession {
         }
         let relay = EgressRelay::start(
             relay_dir.join("e.sock"),
-            config.egress.clone(),
-            config.connector.clone(),
+            EgressPolicy::anthropic_inference(),
+            config.upstream.connector(),
         )
         .map_err(BridgeError::Spawn)?;
 
         let bundle = config.bundle.clone();
         let detect_ledger = config.ledger.clone();
+        let spawn_ledger = config.ledger.clone();
         let bwrap_program = config.bwrap_program.clone();
         let (runtime_ro, loader, cfg_dir, socket) = (
             bundle.ro_paths().to_vec(),
@@ -200,14 +236,14 @@ impl BridgeSession {
                 Some(loader),
                 cfg_dir,
                 socket,
-                detect_ledger.as_ref(),
+                Some(&detect_ledger),
             ),
             None => InferenceSandbox::detect(
                 runtime_ro,
                 Some(loader),
                 cfg_dir,
                 socket,
-                detect_ledger.as_ref(),
+                Some(&detect_ledger),
             ),
         })
         .await
@@ -215,7 +251,8 @@ impl BridgeSession {
 
         // The dummy credential stands in until the authentication surface is approved.
         // No HOME or passwd entry exists in the namespace, and Node needs a home directory.
-        let mut env = vec![
+        let env = vec![
+            ("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()),
             ("HOME".to_owned(), SANDBOX_HOME.to_owned()),
             ("TMPDIR".to_owned(), SANDBOX_TMP.to_owned()),
             ("LANG".to_owned(), "C.UTF-8".to_owned()),
@@ -224,10 +261,10 @@ impl BridgeSession {
                 "offline-dummy".to_owned(),
             ),
         ];
-        if let Some(ca) = &config.extra_trusted_ca {
-            sandbox = sandbox.with_ro_file(ca.clone(), PathBuf::from(SANDBOX_CA_FILE))?;
-            env.push(("NODE_EXTRA_CA_CERTS".to_owned(), SANDBOX_CA_FILE.to_owned()));
-        }
+        sandbox = sandbox.with_ro_file(
+            config.upstream.ca_file.clone(),
+            PathBuf::from(SANDBOX_CA_FILE),
+        )?;
         let mut command = sandbox.command(
             bundle.node(),
             &[bundle.entry().to_string_lossy().into_owned()],
@@ -238,7 +275,7 @@ impl BridgeSession {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut child = OwnedChild::spawn_blocking(
-            config.ledger.clone(),
+            Some(spawn_ledger),
             ChildKind::ClaudeAgentSdk,
             Some("claude-agent-sdk".to_owned()),
             command,
@@ -385,6 +422,7 @@ impl BridgeSession {
                 mcp_servers,
                 ..
             } => {
+                verify_effective_catalog(&config.catalog, &mcp_servers)?;
                 self.ready = ReadyInfo {
                     cli_pid,
                     mcp_timeout_ms,
@@ -548,6 +586,33 @@ fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
+/// Refuses a `ready` whose effective MCP servers are not exactly one connected
+/// `evorch` serving exactly the catalog the host presented.
+fn verify_effective_catalog(
+    catalog: &[CatalogTool],
+    servers: &[McpServerStatus],
+) -> Result<(), BridgeError> {
+    let mismatch = |detail: String| Err(BridgeError::CatalogMismatch(detail));
+    let [server] = servers else {
+        return mismatch(format!("{} MCP servers, expected exactly 1", servers.len()));
+    };
+    if server.name != "evorch" {
+        return mismatch(format!("unexpected MCP server {:?}", server.name));
+    }
+    if server.status != "connected" {
+        return mismatch(format!("evorch is {:?}, not connected", server.status));
+    }
+    let expected: BTreeSet<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
+    let offered: BTreeSet<&str> = server.tools.iter().map(String::as_str).collect();
+    if expected.is_empty() || expected != offered || offered.len() != server.tools.len() {
+        return mismatch(format!(
+            "evorch serves {:?}, the host presented {:?}",
+            server.tools, expected
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +620,108 @@ mod tests {
     #[test]
     fn the_mcp_timeout_default_is_the_clis_own_value_written_out() {
         assert_eq!(DEFAULT_MCP_TIMEOUT_MS, 100_000_000);
+    }
+
+    fn tool(name: &str) -> CatalogTool {
+        CatalogTool {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn server(name: &str, status: &str, tools: &[&str]) -> McpServerStatus {
+        McpServerStatus {
+            name: name.to_owned(),
+            status: status.to_owned(),
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_ready_with_the_expected_single_connected_server_is_accepted() {
+        let catalog = [tool("read_file"), tool("write_file")];
+        let servers = [server("evorch", "connected", &["write_file", "read_file"])];
+        assert!(verify_effective_catalog(&catalog, &servers).is_ok());
+    }
+
+    #[test]
+    fn an_empty_unconnected_or_unexpected_effective_catalog_is_refused() {
+        let catalog = [tool("read_file"), tool("write_file")];
+        let refused = |servers: &[McpServerStatus]| {
+            matches!(
+                verify_effective_catalog(&catalog, servers),
+                Err(BridgeError::CatalogMismatch(_))
+            )
+        };
+        assert!(refused(&[]), "no server");
+        assert!(refused(&[server("evorch", "connected", &[])]), "no tool");
+        assert!(refused(&[server(
+            "evorch",
+            "pending",
+            &["read_file", "write_file"]
+        )]));
+        assert!(refused(&[server(
+            "evorch",
+            "failed",
+            &["read_file", "write_file"]
+        )]));
+        assert!(refused(&[server(
+            "other",
+            "connected",
+            &["read_file", "write_file"]
+        )]));
+        assert!(
+            refused(&[server("evorch", "connected", &["read_file"])]),
+            "missing tool"
+        );
+        assert!(
+            refused(&[server(
+                "evorch",
+                "connected",
+                &["read_file", "write_file", "shell"]
+            )]),
+            "extra tool"
+        );
+        assert!(
+            refused(&[server("evorch", "connected", &["read_file", "read_file"])]),
+            "duplicate instead of the second tool"
+        );
+        assert!(
+            refused(&[
+                server("evorch", "connected", &["read_file", "write_file"]),
+                server("extra", "connected", &["x"]),
+            ]),
+            "an external server besides evorch"
+        );
+        assert!(
+            matches!(
+                verify_effective_catalog(&[], &[server("evorch", "connected", &[])]),
+                Err(BridgeError::CatalogMismatch(_))
+            ),
+            "an empty host catalog is not a valid session either"
+        );
+    }
+
+    #[test]
+    fn only_a_loopback_upstream_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, "pem").unwrap();
+        assert!(LoopbackUpstream::new("127.0.0.1:1".parse().unwrap(), ca.clone()).is_ok());
+        assert!(LoopbackUpstream::new("[::1]:1".parse().unwrap(), ca.clone()).is_ok());
+        for remote in ["160.79.104.10:443", "10.0.0.1:443", "0.0.0.0:443"] {
+            assert!(
+                matches!(
+                    LoopbackUpstream::new(remote.parse().unwrap(), ca.clone()),
+                    Err(BridgeError::UpstreamNotLoopback(_))
+                ),
+                "{remote}"
+            );
+        }
+        assert!(matches!(
+            LoopbackUpstream::new("127.0.0.1:1".parse().unwrap(), dir.path().join("none.pem")),
+            Err(BridgeError::UpstreamCaMissing(_))
+        ));
     }
 }
