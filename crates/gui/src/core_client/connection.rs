@@ -616,10 +616,15 @@ pub async fn serve(
                 Ok(Opened {
                     stream,
                     capabilities,
-                    cache,
+                    mut cache,
                     delivered,
                     ..
                 }) => {
+                    // Once per projection, read with the projection and before it is shown: a client
+                    // that connects after the update learns where unanswered questions of an earlier
+                    // version are stuck. A request made after the session is open could meet the
+                    // core's goodbye on the wire and close the connection under it.
+                    cache.legacy_questions = Some(read_legacy_questions(&client).await);
                     let late = install(
                         &shared,
                         &ctx,
@@ -642,10 +647,6 @@ pub async fn serve(
                         }
                         None => {}
                     }
-                    // Once per projection, here and not on a draw: a client that connects after the
-                    // update learns where unanswered questions of an earlier version are stuck.
-                    let legacy = read_legacy_questions(&client).await;
-                    update(&shared, &ctx, |s| s.cache.legacy_questions = Some(legacy));
                     session_at = Some(std::time::Instant::now());
                     auto.allow_start();
                     episode.recovered(std::time::Instant::now());
