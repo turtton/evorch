@@ -116,6 +116,15 @@ pub(super) fn digest_of(anchor: &Path, relative: &Path) -> io::Result<Option<Str
     Ok(read_regular(&dir, name)?.map(|seen| content_hash(&seen.bytes)))
 }
 
+/// The text of the file `relative` of `anchor`, or `None` when it is not a readable UTF-8
+/// regular file.
+pub(super) fn read_text(anchor: &Path, relative: &Path) -> io::Result<Option<String>> {
+    let Some((dir, name)) = open_parent(anchor, relative)? else {
+        return Ok(None);
+    };
+    Ok(read_regular(&dir, name)?.and_then(|seen| String::from_utf8(seen.bytes).ok()))
+}
+
 /// The points of a write a test uses to act in the windows between its steps.
 #[derive(Default)]
 pub(super) struct Hooks<'a> {

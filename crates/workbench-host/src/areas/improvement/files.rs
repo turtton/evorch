@@ -17,7 +17,7 @@ use runtime::learning::FileSelection;
 use runtime::learning_manual::{ManualReviewOutcome, ManualReviewRequest, ManualSkip};
 use storage::file_proposals::{
     ApplyResult, FileKind as StoredKind, FileProposal, FileProposalKind, FileProposalState,
-    FileScope as StoredScope, Refusal, Write, Written,
+    FileScope as StoredScope, Refusal, Write, Written, content_hash,
 };
 use workbench_protocol::{
     errors::{ErrorCode, WorkbenchError},
@@ -160,7 +160,8 @@ impl InstructionReview {
             .file_proposal(&slug, get.proposal.as_str())
             .map_err(storage_error)?
             .ok_or_else(|| error(ErrorCode::NotFound, "unknown proposal"))?;
-        let (hunks, truncated) = diff(&proposal);
+        let current = self.current_text(root, &proposal);
+        let (hunks, truncated) = diff(&proposal, current.as_deref());
         Ok(FileProposalDetail {
             summary: summary(&proposal),
             reason: cut(&proposal.reason, 1024).0,
@@ -207,7 +208,7 @@ impl InstructionReview {
             .map_err(storage_error)?
             && proposal.kind == FileProposalKind::FileEdit
             && proposal.state == FileProposalState::Pending
-            && diff(&proposal).1
+            && diff(&proposal, None).1
         {
             return Err(error(
                 ErrorCode::LimitExceeded,
@@ -314,6 +315,23 @@ impl InstructionReview {
                 )
             }
         }
+    }
+
+    /// The text of the file a proposal is about, only while it is still the one the proposal
+    /// was made from: the lines around a change are shown from it.
+    fn current_text(&self, root: &Path, proposal: &FileProposal) -> Option<String> {
+        let found = self
+            .runtime
+            .review_targets(root)
+            .into_iter()
+            .find(|candidate| {
+                candidate.target.scope == proposal.target.scope
+                    && candidate.target.key == proposal.target.key
+                    && candidate.target.path == proposal.target.path
+            })?;
+        let relative = found.path.strip_prefix(&found.anchor).ok()?;
+        let text = apply::read_text(&found.anchor, relative).ok().flatten()?;
+        (content_hash(text.as_bytes()) == proposal.base_hash).then_some(text)
     }
 
     /// What the file's bytes say about an apply whose end was not recorded: the result if they
@@ -486,14 +504,30 @@ fn cut(text: &str, max: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
-/// What each edit removes and adds, whole. The flag is true when a limit of the wire cut
-/// something: such a proposal is never confirmed, because a person did not see all of it.
-fn diff(proposal: &FileProposal) -> (Vec<DiffHunk>, bool) {
+/// The lines kept on each side of a change, so a person sees where it stands.
+const CONTEXT_LINES: usize = 2;
+/// What the context of every hunk may add to the lines of the changes.
+const CONTEXT_RESERVE: usize = MAX_HUNKS * CONTEXT_LINES * 2;
+
+/// What each edit removes and adds, whole, with the lines around it and the heading above it
+/// when `file` is the file the proposal was made from. The flag is true when a limit of the
+/// wire cut something: such a proposal is never confirmed, because a person did not see all
+/// of it.
+fn diff(proposal: &FileProposal, file: Option<&str>) -> (Vec<DiffHunk>, bool) {
     let mut truncated = proposal.edits.len() > MAX_HUNKS;
     let mut total = 0;
     let mut hunks = Vec::new();
     for edit in proposal.edits.iter().take(MAX_HUNKS) {
+        let place = file.and_then(|file| place_of(file, edit.start, edit.end));
         let mut lines = Vec::new();
+        if let Some(place) = &place {
+            for line in &place.before {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    text: cut(line, MAX_LINE_BYTES).0,
+                });
+            }
+        }
         for (kind, text) in [
             (DiffLineKind::Removed, edit.original.as_str()),
             (DiffLineKind::Added, edit.text.as_str()),
@@ -502,7 +536,7 @@ fn diff(proposal: &FileProposal) -> (Vec<DiffHunk>, bool) {
                 continue;
             }
             for line in text.lines() {
-                if total >= MAX_DIFF_LINES {
+                if total >= MAX_DIFF_LINES - CONTEXT_RESERVE {
                     truncated = true;
                     break;
                 }
@@ -512,9 +546,76 @@ fn diff(proposal: &FileProposal) -> (Vec<DiffHunk>, bool) {
                 lines.push(DiffLine { kind, text: line });
             }
         }
-        hunks.push(DiffHunk { lines });
+        if let Some(place) = &place {
+            for line in &place.after {
+                lines.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    text: cut(line, MAX_LINE_BYTES).0,
+                });
+            }
+        }
+        hunks.push(DiffHunk {
+            start_line: place.as_ref().map(|place| place.line),
+            heading: place.and_then(|place| place.heading),
+            lines,
+        });
     }
     (hunks, truncated)
+}
+
+/// Where the bytes `start..end` of a file stand.
+struct Place {
+    /// 1-based line of `start`.
+    line: u32,
+    heading: Option<String>,
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+fn place_of(file: &str, start: usize, end: usize) -> Option<Place> {
+    let (head, tail) = (file.get(..start)?, file.get(end..)?);
+    let line = u32::try_from(head.matches('\n').count() + 1).ok()?;
+    // The heading is the last `#` line above the change outside a code fence.
+    let (mut heading, mut fenced) = (None, false);
+    for text in head.lines() {
+        if text.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && text.starts_with('#') {
+            heading = Some(text.trim_end().to_owned());
+        }
+    }
+    // Only whole lines count: a change inside a line shows that line's start as context.
+    let upper: Vec<&str> = head.lines().collect();
+    let upper = if head.ends_with('\n') || head.is_empty() {
+        &upper[..]
+    } else {
+        &upper[..upper.len().saturating_sub(1)]
+    };
+    let upper: Vec<&&str> = upper
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let before = upper[upper.len().saturating_sub(CONTEXT_LINES)..]
+        .iter()
+        .map(|line| (**line).to_owned())
+        .collect();
+    let lower = if end > 0 && !file[..end].ends_with('\n') {
+        tail.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        tail
+    };
+    let after = lower
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(CONTEXT_LINES)
+        .map(str::to_owned)
+        .collect();
+    Some(Place {
+        line,
+        heading,
+        before,
+        after,
+    })
 }
 
 #[cfg(test)]

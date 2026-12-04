@@ -14,7 +14,7 @@ use workbench_protocol::{
     namespaces::improvement::{
         ImprovementCommand, ImprovementQuery, ImprovementReply, ImprovementResult,
         files::{
-            DecideFileProposal, DiffLineKind, FileDecision, FileProposalDetail,
+            DecideFileProposal, DiffHunk, DiffLineKind, FileDecision, FileProposalDetail,
             FileProposalSummary, FileScope, GetFileProposal, ListFileProposals, ListReviewTargets,
             ProposalKind, ProposalState, ReviewFileRef, ReviewSkip, ReviewStart, ReviewTargetList,
             StartInstructionReview,
@@ -270,8 +270,10 @@ impl ImprovementFeature {
             ui.label(muted(&detail.review_rationale));
         }
         for hunk in &detail.hunks {
+            ui.label(muted(&hunk_place(hunk)));
             for line in &hunk.lines {
                 let (mark, color) = match line.kind {
+                    DiffLineKind::Context => ("  ", ui.visuals().weak_text_color()),
                     DiffLineKind::Removed => ("- ", ui.visuals().error_fg_color),
                     DiffLineKind::Added => ("+ ", ui.visuals().hyperlink_color),
                 };
@@ -487,6 +489,16 @@ impl ImprovementFeature {
             }
             _ => {}
         }
+    }
+}
+
+/// Where a change stands in its file, so the same sentence under two headings can be told
+/// apart.
+pub(super) fn hunk_place(hunk: &DiffHunk) -> String {
+    match (hunk.start_line, hunk.heading.as_deref()) {
+        (Some(line), Some(heading)) => format!("line {line}, under {heading}"),
+        (Some(line), None) => format!("line {line}, before any heading"),
+        (None, _) => "position unknown: the file is no longer the one reviewed".to_owned(),
     }
 }
 

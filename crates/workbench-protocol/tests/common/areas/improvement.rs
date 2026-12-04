@@ -161,7 +161,7 @@ pub fn samples() -> AreaSamples {
             reply(
                 "file_proposal",
                 json!({"summary": file_summary(), "reason": "Two paragraphs state the same rule.", "review_rationale": "Both say run fmt before commit.", "location": "AGENTS.md",
-                       "hunks": [{"lines": [{"kind": "removed", "text": "Run fmt."}, {"kind": "added", "text": "Run fmt before committing."}]}]}),
+                       "hunks": [{"start_line": 9, "heading": "# Release", "lines": [{"kind": "context", "text": "Install hooks."}, {"kind": "removed", "text": "Run fmt."}, {"kind": "added", "text": "Run fmt before committing."}, {"kind": "context", "text": "Tag it."}]}]}),
             ),
             reply(
                 "review_targets",

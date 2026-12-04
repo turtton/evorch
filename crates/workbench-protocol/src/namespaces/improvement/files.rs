@@ -194,6 +194,8 @@ pub struct FileProposalList {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
+    /// A line of the file next to the change, shown as it is and not changed.
+    Context,
     Removed,
     Added,
 }
@@ -205,10 +207,19 @@ pub struct DiffLine {
     pub text: String,
 }
 
-/// One edit: the lines that go away, then the lines that take their place.
+/// One edit in its place: the lines of the file before it, the lines that go away, the lines
+/// that take their place, and the lines of the file after it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffHunk {
+    /// The line of the file the first removed or added line stands at (1-based). Absent when
+    /// the file is no longer the one the proposal was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    /// The nearest heading above the change, so the same sentence under two headings can be
+    /// told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
     pub lines: Vec<DiffLine>,
 }
 
@@ -244,6 +255,9 @@ impl FileProposalDetail {
         check_count("hunks", self.hunks.len(), MAX_HUNKS)?;
         let mut lines = 0;
         for hunk in &self.hunks {
+            if let Some(heading) = &hunk.heading {
+                check_line("heading", heading, MAX_LINE_BYTES, true)?;
+            }
             lines += hunk.lines.len();
             for line in &hunk.lines {
                 check_bytes("line", &line.text, MAX_LINE_BYTES, true)?;

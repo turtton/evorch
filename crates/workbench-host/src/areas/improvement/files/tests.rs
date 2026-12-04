@@ -83,6 +83,17 @@ impl World {
             original: "Run the formatter.".into(),
             text: "Run the formatter before committing.".into(),
         }];
+        self.seed_edits(id, kind, base, state, edits)
+    }
+
+    fn seed_edits(
+        &self,
+        id: &str,
+        kind: &str,
+        base: &str,
+        state: &str,
+        edits: Vec<FileEditRange>,
+    ) -> FileProposalId {
         let after = (kind == "file_edit").then(|| content_hash(AFTER.as_bytes()));
         let connection = rusqlite::Connection::open(&self.database).unwrap();
         connection
@@ -371,6 +382,68 @@ async fn the_diff_shows_what_goes_and_what_comes_whole() {
         [
             (DiffLineKind::Removed, "Run the formatter."),
             (DiffLineKind::Added, "Run the formatter before committing."),
+            (DiffLineKind::Context, "Ask before pushing."),
         ]
+    );
+}
+
+#[tokio::test]
+async fn the_same_sentence_under_two_headings_is_told_apart_by_place_and_context() {
+    let world = World::new();
+    let file = "# Setup\n\nRun the formatter.\n\nInstall the hooks.\n\n# Release\n\nRun the formatter.\n\nTag it.\n";
+    std::fs::write(world.path(), file).unwrap();
+    // The edit is the second copy, under "Release".
+    let start = file.rfind("Run the formatter.").unwrap();
+    let id = world.seed_edits(
+        "fp-2",
+        "file_edit",
+        &content_hash(file.as_bytes()),
+        "pending",
+        vec![FileEditRange {
+            start,
+            end: start + "Run the formatter.".len(),
+            original: "Run the formatter.".into(),
+            text: "Run the formatter before committing.".into(),
+        }],
+    );
+    let get = |id: &FileProposalId| {
+        world
+            .review
+            .get(
+                &world.root,
+                &GetFileProposal {
+                    project: ProjectId::new("p").unwrap(),
+                    proposal: id.clone(),
+                },
+            )
+            .unwrap()
+    };
+    let hunk = &get(&id).hunks[0];
+    assert_eq!(hunk.start_line, Some(9), "the line of the second copy");
+    assert_eq!(hunk.heading.as_deref(), Some("# Release"));
+    let lines: Vec<_> = hunk
+        .lines
+        .iter()
+        .map(|line| (line.kind, line.text.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (DiffLineKind::Context, "Install the hooks."),
+            (DiffLineKind::Context, "# Release"),
+            (DiffLineKind::Removed, "Run the formatter."),
+            (DiffLineKind::Added, "Run the formatter before committing."),
+            (DiffLineKind::Context, "Tag it."),
+        ],
+        "the lines around it are the ones under Release, not Setup"
+    );
+    // Once the file is no longer the one reviewed, nothing claims to know the place.
+    std::fs::write(world.path(), format!("{file}Another rule.\n")).unwrap();
+    let hunk = &get(&id).hunks[0];
+    assert_eq!((hunk.start_line, hunk.heading.as_deref()), (None, None));
+    assert!(
+        hunk.lines
+            .iter()
+            .all(|line| line.kind != DiffLineKind::Context)
     );
 }

@@ -2,6 +2,7 @@
 //! observation cannot be applied, and an apply names only the proposal and the digest shown.
 use super::files::{APPLY, CLOSE, CONFIRM, SECTION, START};
 use super::*;
+use crate::core_client::features::improvement::files::hunk_place;
 use crate::core_client::features::{
     FeatureAction, FeatureRequest,
     execution::tests::{answer, asked, command_of, screen},
@@ -43,6 +44,8 @@ fn detail(summary: FileProposalSummary, truncated: bool) -> FileProposalDetail {
         review_rationale: "Checked both.".into(),
         location: "AGENTS.md".into(),
         hunks: vec![DiffHunk {
+            start_line: Some(9),
+            heading: Some("# Release".into()),
             lines: vec![
                 DiffLine {
                     kind: DiffLineKind::Removed,
@@ -253,4 +256,19 @@ fn a_change_too_large_to_show_whole_cannot_be_applied() {
     );
     assert!(screen.query_by_label(APPLY).is_none());
     screen.get_by_label(super::files::TOO_LARGE);
+}
+
+#[test]
+fn a_change_is_shown_with_its_line_and_the_heading_it_stands_under() {
+    let mut hunk = detail(
+        proposal("fp-1", ProposalKind::FileEdit, ProposalState::Pending),
+        false,
+    )
+    .hunks
+    .remove(0);
+    assert_eq!(hunk_place(&hunk), "line 9, under # Release");
+    hunk.heading = None;
+    assert_eq!(hunk_place(&hunk), "line 9, before any heading");
+    hunk.start_line = None;
+    assert!(hunk_place(&hunk).starts_with("position unknown"));
 }

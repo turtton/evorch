@@ -286,7 +286,12 @@
       "payload": {
         "hunks": [
           {
+            "heading": "# Release",
             "lines": [
+              {
+                "kind": "context",
+                "text": "Install hooks."
+              },
               {
                 "kind": "removed",
                 "text": "Run fmt."
@@ -294,8 +299,13 @@
               {
                 "kind": "added",
                 "text": "Run fmt before committing."
+              },
+              {
+                "kind": "context",
+                "text": "Tag it."
               }
-            ]
+            ],
+            "start_line": 9
           }
         ],
         "location": "AGENTS.md",
