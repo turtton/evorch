@@ -173,7 +173,8 @@ pub enum UsageRange {
 
 /// What a set of requests used. Costs are the ones recorded with the requests,
 /// in millionths of a US dollar; tokens of a request without a recorded price
-/// are counted in `unpriced_tokens` and never priced here.
+/// are counted in `unpriced_tokens` and never priced here (see
+/// [`CurrentCost`] for the same requests at today's prices).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageTotals {
@@ -188,6 +189,49 @@ pub struct UsageTotals {
     pub unpriced_tokens: u64,
     /// Requests whose provider reported no usage; their token counts are zero.
     pub unreported_requests: u64,
+    /// Sum of the first-token times (ms) of the requests that observed one, and how many
+    /// did: the average is `ttft_sum_ms / ttft_count`, and no observation is no average.
+    /// A roll-up carries the same pair, so the two parts add up exactly.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ttft_sum_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ttft_count: u64,
+    /// The same requests priced at today's prices. Only a read that prices them (the
+    /// usage summary) fills it; every other read leaves it out, never as zeros.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<CurrentCost>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// What the requests of a [`UsageTotals`] cost at the prices in force when the read began,
+/// in millionths of a US dollar. Each request is priced as the recorder prices it (its
+/// own size selects the tier, its service tier the speed). A request that has no price is
+/// unknown, not free; one with prices for only some of its token kinds adds the known part,
+/// so the cost is a lower bound.
+///
+/// A roll-up keeps no request sizes or service tiers, so its days are priced at the
+/// standard base prices per token kind. That part is an approximation, and
+/// `approx_cost_micro_usd` says how much of the cost is one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentCost {
+    /// The known cost, approximate part included.
+    pub cost_micro_usd: u64,
+    /// The part of `cost_micro_usd` that comes from rolled-up days.
+    pub approx_cost_micro_usd: u64,
+    /// Requests priced from rolled-up days (the approximate ones).
+    pub approx_requests: u64,
+    /// Tokens of reported requests that have no price at all.
+    pub unpriced_tokens: u64,
+    /// Requests whose price covers only some of their token kinds.
+    pub partial_requests: u64,
+    /// Requests that have a known price for at least one of their token kinds (a rolled-up
+    /// day counts all its requests). Without one, `cost_micro_usd` is unknown rather than
+    /// zero; with one, `unpriced_tokens` / `partial_requests` make it a lower bound.
+    pub priced_requests: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

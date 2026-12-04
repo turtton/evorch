@@ -944,6 +944,7 @@ impl BootstrappedHost {
             artifacts: artifacts.clone(),
             spawn_ledger: spawn_ledger.clone(),
             restart_gate,
+            usage_pricing: pricing.clone(),
         })?;
         let discord = crate::discord::install(
             &runtime,

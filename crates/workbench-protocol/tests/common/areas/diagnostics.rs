@@ -21,6 +21,17 @@ fn totals() -> Value {
            "recorded_cost_micro_usd": 12500, "unpriced_tokens": 0, "unreported_requests": 0})
 }
 
+/// A usage summary's totals: first-token sums and the cost at current prices.
+fn priced_totals() -> Value {
+    let mut value = totals();
+    value["ttft_sum_ms"] = json!(2400);
+    value["ttft_count"] = json!(2);
+    value["current"] = json!({"cost_micro_usd": 14000, "approx_cost_micro_usd": 3000,
+        "approx_requests": 1, "unpriced_tokens": 0, "partial_requests": 0,
+        "priced_requests": 3});
+    value
+}
+
 fn query(operation: &str, payload: Value) -> Query {
     de(json!({"type": "diagnostics", "payload": {"type": operation, "payload": payload}}))
 }
@@ -91,9 +102,9 @@ pub fn samples() -> AreaSamples {
                 "usage",
                 json!({"operation": view(json!({"type": "ready"})), "data": {
                     "range": "last7_days", "from_day": "2026-01-01", "to_day": "2026-01-07",
-                    "totals": totals(),
-                    "days": [{"day": "2026-01-07", "totals": totals()}], "days_omitted": 0,
-                    "models": [{"provider": "openai", "model": "gpt", "totals": totals()}],
+                    "totals": priced_totals(),
+                    "days": [{"day": "2026-01-07", "totals": priced_totals()}], "days_omitted": 0,
+                    "models": [{"provider": "openai", "model": "gpt", "totals": priced_totals()}],
                     "models_omitted": 0}}),
             ),
             reply(

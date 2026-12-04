@@ -17,7 +17,7 @@ use crate::core_client::tool_activity::Clock;
 use crate::panes::usage_widgets::{SortColumn, segment};
 use crate::theme::text::{h3, muted};
 use read::{Phase, Read};
-use usage::{BreakdownControls, Group, UsageData};
+use usage::{BreakdownControls, CostBasis, Group, UsageData};
 use workbench_protocol::{
     errors::ErrorCode,
     events::UiEvent,
@@ -106,6 +106,7 @@ pub struct DiagnosticsFeature {
     pending: BTreeMap<u64, Pending>,
     view: View,
     range: UsageRange,
+    basis: CostBasis,
     distribution: Group,
     group: Group,
     show_models: bool,
@@ -151,6 +152,7 @@ impl Default for DiagnosticsFeature {
             pending: BTreeMap::new(),
             view: View::default(),
             range: UsageRange::Last7Days,
+            basis: CostBasis::default(),
             distribution: Group::Model,
             group: Group::Day,
             show_models: false,
@@ -531,6 +533,15 @@ impl DiagnosticsFeature {
                         data.summary.from_day, data.summary.to_day
                     )));
                 }
+                ui.label(muted("Cost basis"));
+                for basis in CostBasis::ALL {
+                    if segment(ui, self.basis == basis, basis.label()) {
+                        self.basis = basis;
+                        if let Some(data) = &mut self.usage {
+                            data.set_basis(basis);
+                        }
+                    }
+                }
             }
             let refresh = self.view == View::Context && ui.button("Refresh").clicked();
             if waiting {
@@ -865,7 +876,7 @@ impl Feature for DiagnosticsFeature {
                     self.usage_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
-                    self.usage = Some(UsageData::new(summary));
+                    self.usage = Some(UsageData::new(summary, self.basis));
                 }
             }
             (Pending::Today { generation }, DiagnosticsReply::Usage(outcome)) => {
