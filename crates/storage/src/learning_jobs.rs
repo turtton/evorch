@@ -564,6 +564,30 @@ impl Database {
         Ok(jobs)
     }
 
+    /// The `limit` most recently admitted jobs in any state, newest first. A row that cannot
+    /// be decoded is left out and reported, so one bad record never hides the others.
+    pub fn learning_jobs_recent(&self, limit: usize) -> Result<Vec<LearningJob>, StorageError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM learning_jobs
+             ORDER BY admitted_at_ns DESC, task_id DESC LIMIT ?1"
+        ))?;
+        let mut rows = statement.query([i64::try_from(limit).unwrap_or(i64::MAX)])?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            match job_row(row).map_err(StorageError::from).and_then(|job| job) {
+                Ok(job) => jobs.push(job),
+                Err(e) if e.is_data_decode_error() => {
+                    tracing::warn!(
+                        task_id = ?row.get::<_, String>(0).ok(),
+                        "corrupt learning job left out of a listing"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(jobs)
+    }
+
     /// Component-isolated scan for cold cleanup. Bad rows retain their original
     /// state/evidence and emit a diagnostic; database failures remain fatal.
     pub fn learning_jobs_isolated(

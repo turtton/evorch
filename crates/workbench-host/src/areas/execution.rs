@@ -691,8 +691,14 @@ fn learning_stages(
         .collect())
 }
 
-/// Tells the thread of every learning job whose stage changed since the last call. A job
-/// that left the open states is read once more for its final stage.
+/// How many of the newest jobs are read besides the open ones. A job admitted and ended
+/// between two notifications is still among them, so its end is reported although it was
+/// never seen open; one that has fallen out of them is corrected by the next query.
+const RECENT_LEARNING_JOBS: usize = 64;
+
+/// Tells the thread of every learning job whose stage changed since the last call, whether
+/// or not the job was ever seen open. A job that left the open states is read once more for
+/// its final stage.
 fn publish_learning_changes(
     runtime: &AgentRuntime,
     source: &ProjectionSource,
@@ -700,8 +706,13 @@ fn publish_learning_changes(
 ) {
     use storage::learning_jobs::LearningJobState as State;
     let open = match runtime.with_storage_reader(|db| {
-        let open =
+        let mut open =
             db.learning_jobs_listed(&[State::Pending, State::Started, State::Interrupted])?;
+        for job in db.learning_jobs_recent(RECENT_LEARNING_JOBS)? {
+            if !open.iter().any(|known| known.task_id == job.task_id) {
+                open.push(job);
+            }
+        }
         let mut ended = Vec::new();
         for task in seen.keys() {
             if !open.iter().any(|job| &job.task_id == task) {
@@ -719,7 +730,12 @@ fn publish_learning_changes(
     };
     let mut threads = BTreeSet::new();
     let mut now = BTreeMap::new();
-    for job in open.0.iter().chain(&open.1) {
+    for (job, listed) in open
+        .0
+        .iter()
+        .map(|job| (job, true))
+        .chain(open.1.iter().map(|job| (job, false)))
+    {
         let stage = learning_stage(job);
         let current = (job.source_run_id.clone(), stage);
         if seen.get(&job.task_id) != Some(&current)
@@ -727,7 +743,9 @@ fn publish_learning_changes(
         {
             threads.insert(thread);
         }
-        if !matches!(stage, LearningStage::Done | LearningStage::Failed) {
+        // A listed job is remembered in its end state too, so that it is told only once; a job
+        // read just for its end has been told and is dropped.
+        if listed || !matches!(stage, LearningStage::Done | LearningStage::Failed) {
             now.insert(job.task_id.clone(), current);
         }
     }
@@ -745,5 +763,181 @@ fn publish_learning_changes(
         if let Err(error) = source.publish(UiEvent::Execution(event)) {
             tracing::warn!(?error.code, "learning invalidation was not published");
         }
+    }
+}
+
+#[cfg(test)]
+mod learning_invalidation_tests {
+    use super::*;
+    use crate::projection::Projection;
+    use crate::subscriptions::Subscription;
+    use runtime::{AgentInvocationContext, AgentModel, Role, RunConfig, RuntimeError};
+    use std::sync::Arc;
+    use storage::learning_jobs::{LearningAttemptChange, LearningEndReason};
+    use workbench_protocol::events::{Subscribe, SubscriptionScope};
+
+    #[derive(Default)]
+    struct HeldModel {
+        reached: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentModel for HeldModel {
+        async fn complete(
+            &self,
+            _: &AgentInvocationContext,
+            _: Role,
+            _: &[providers::Message],
+            _: &[providers::ToolSpec],
+        ) -> Result<providers::ChatResponse, RuntimeError> {
+            self.reached.notify_one();
+            std::future::pending().await
+        }
+
+        fn selected_model(&self, _: Role, _: Option<&str>) -> String {
+            "unused".into()
+        }
+    }
+
+    /// Reads what the subscription announced up to a sentinel published after the call under
+    /// test, and returns how often `thread` was announced before it. Everything the call
+    /// publishes precedes the sentinel, so no waiting on a clock is involved.
+    async fn announced(
+        events: &mut Subscription,
+        source: &ProjectionSource,
+        thread: &str,
+    ) -> usize {
+        let sentinel = ThreadId::new("sentinel").unwrap();
+        source
+            .publish(UiEvent::Execution(ExecutionEvent::ThreadExecutionChanged {
+                thread: sentinel.clone(),
+                goal: None,
+            }))
+            .unwrap();
+        let mut count = 0;
+        loop {
+            let envelope = events.recv().await.expect("the subscription stays open");
+            if let UiEvent::Execution(ExecutionEvent::ThreadExecutionChanged {
+                thread: t, ..
+            }) = envelope.event
+            {
+                if t == sentinel {
+                    return count;
+                }
+                if t.as_str() == thread {
+                    count += 1;
+                }
+            }
+        }
+    }
+
+    /// A job that is admitted and ended before the host looks again was never seen open.
+    /// Its source thread is still announced, once, so the view is queried again.
+    #[tokio::test]
+    async fn a_job_that_was_never_seen_open_still_announces_its_source_thread() {
+        let dir = test_socket_dir::SplitDir::new();
+        let config = storage::StorageConfig {
+            db_path: dir.path().join("host.db"),
+            ..Default::default()
+        };
+        let storage = storage::Storage::open(config.clone()).unwrap();
+        let bus = Arc::new(event_bus::EventBus::new(256));
+        let model = Arc::new(HeldModel::default());
+        let runtime = AgentRuntime::new(
+            bus.clone(),
+            Arc::new(tools::ToolExecutor::new(bus)),
+            model.clone(),
+        )
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap())
+        .with_learning(runtime::memory_queue::LearningSettings {
+            writer: storage.handle(),
+            storage: config.clone(),
+            project: "test".into(),
+            quick: runtime::ModelPreference {
+                profile: "quick".into(),
+                model: None,
+                reasoning_effort: None,
+                daybreak: Default::default(),
+                speed: Default::default(),
+            },
+        });
+        let root = runtime
+            .delegate_chat(
+                "mine",
+                Role::Worker,
+                "work".into(),
+                RunConfig {
+                    conversation: true,
+                    interactive: true,
+                    keep_alive: true,
+                    project_root: Some(dir.path().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .to_string();
+        model.reached.notified().await;
+        storage
+            .handle()
+            .upsert_threads_host(&[storage::threads::ThreadUpsert {
+                thread_id: "mine".into(),
+                project_id: Some("project-1".into()),
+                project_root: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            }])
+            .unwrap();
+        let projection = Projection::new(
+            runtime.clone(),
+            &tokio::runtime::Handle::current(),
+            Default::default(),
+        );
+        let source = projection.source("execution").unwrap();
+        let mut events = projection
+            .subscribe_with_snapshot(&Subscribe {
+                scope: SubscriptionScope::All,
+                after: None,
+            })
+            .unwrap();
+
+        // Admission and the end are both stored before the host reads: no open state is seen.
+        let queue = runtime.learning_job_queue().unwrap();
+        let task = "boundary-learning:mine:1";
+        queue
+            .admit(runtime::learning_jobs::AdmitRequest {
+                task_id: task.into(),
+                roots: vec![root.clone()],
+                goal: false,
+                boundary: true,
+                daily_limit: 20,
+                project: "test".into(),
+                source_run_id: root.clone(),
+                prompt: "prompt".into(),
+                evidence_json: "{}".into(),
+                progress: Vec::new(),
+            })
+            .unwrap();
+        let permit = runtime.producer_gate().try_enter().unwrap();
+        let key = queue.start_attempt(task, &permit).unwrap().unwrap();
+        queue
+            .change(
+                &key,
+                LearningAttemptChange::Fail(LearningEndReason::PipelineFailed),
+            )
+            .unwrap();
+
+        let mut seen = BTreeMap::new();
+        publish_learning_changes(&runtime, &source, &mut seen);
+        assert_eq!(
+            announced(&mut events, &source, "mine").await,
+            1,
+            "a job that ended unseen announces its source thread"
+        );
+
+        publish_learning_changes(&runtime, &source, &mut seen);
+        assert_eq!(
+            announced(&mut events, &source, "mine").await,
+            0,
+            "an ended job is announced once, not on every later change"
+        );
     }
 }
