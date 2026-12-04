@@ -30,12 +30,15 @@ let q, cli;
 let checkpointReader, checkpointLines;
 
 // The Rust TLS mock counts requests independently before it acknowledges the checkpoint.
-async function checkpoint(name) {
+// The acknowledgement carries that count back, so the probe can report it in its trace.
+async function checkpoint(name, info) {
   checkpointReader ??= createInterface({ input: process.stdin });
   checkpointLines ??= checkpointReader[Symbol.asyncIterator]();
-  console.log(JSON.stringify({ checkpoint: name }));
+  console.log(JSON.stringify({ checkpoint: name, info }));
   const ack = await checkpointLines.next();
-  assert.equal(ack.value, "{}");
+  const { requests } = JSON.parse(ack.value);
+  assert(Number.isInteger(requests), ack.value);
+  return requests;
 }
 
 function pendingOnDisk(id, callId) {
@@ -187,7 +190,7 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
       return cli;
     },
   }});
-  return { id, async turn(stage, content) {
+  return { id, send, async turn(stage, content) {
     if (content !== undefined) send(stage, content);
     for (;;) {
       const { done, value: event } = await q.next();
@@ -197,7 +200,7 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
         trace.push({ type: event.subtype, label, stage, session_id: id, model: event.model,
           compact: event.compact_metadata, status: event.status, trigger: event.trigger,
           compact_result: event.compact_result, compact_error: event.compact_error,
-          compact_listed: event.slash_commands?.includes("compact"), tools: event.tools,
+          compact_listed: event.slash_commands?.includes("compact"), slash_commands: event.slash_commands, tools: event.tools,
           resume_held_for_plan: event.resume_held_for_plan });
       } else if (event.type === "user") {
         trace.push({ type: "user-event", stage, replay: event.isReplay === true, queued: event.uuid === queued,
@@ -231,15 +234,67 @@ async function crash() {
   await exit;
 }
 
+function slashContent() {
+  return spec.shape === "string" ? spec.sample : [text(spec.sample)];
+}
+
+// What the stream says about one event, for the slash observations: which events exist,
+// not what they mean. Streamed deltas are left out; message_start marks one model request.
+function describeEvent(stage, event) {
+  const row = { type: "sdk-event", stage, kind: event.type, subtype: event.subtype, session_id: event.session_id };
+  if (event.type === "command_lifecycle") {
+    Object.assign(row, { command_uuid: event.command_uuid, state: event.state });
+  } else if (event.type === "user") {
+    Object.assign(row, { replay: event.isReplay === true, synthetic: event.isSynthetic === true,
+      uuid: event.uuid, parent: event.parent_tool_use_id, blocks: shape(event.message.content) });
+  } else if (event.type === "assistant") {
+    Object.assign(row, { model: event.message.model, blocks: shape(event.message.content) });
+  } else if (event.type === "result") {
+    Object.assign(row, { result_subtype: event.subtype, error: event.is_error, text: event.result?.slice(0, 300), turns: event.num_turns });
+  } else if (event.type === "system") {
+    Object.assign(row, { state: event.state, status: event.status, compact: event.compact_metadata, trigger: event.trigger,
+      content: typeof event.content === "string" ? event.content.slice(0, 300) : undefined, keys: Object.keys(event) });
+  } else if (event.type === "stream_event") {
+    if (event.event.type !== "message_start") return undefined;
+    row.message_id = event.event.message.id;
+  }
+  return row;
+}
+
+// Read events until the CLI reports `completed` for every input the caller waits on: the end
+// of whatever each input did. `required` is evaluated again after every event.
+async function drainEvents(stage, required) {
+  const completed = new Set();
+  for (;;) {
+    const { done, value: event } = await q.next();
+    assert(!done, `SDK ended during ${stage}`);
+    if (spec.debug) process.stderr.write(`event ${stage}: ${JSON.stringify(event).slice(0, 600)}\n`);
+    const row = describeEvent(stage, event);
+    if (row) trace.push(row);
+    if (event.type === "command_lifecycle" && event.state === "completed") completed.add(event.command_uuid);
+    if (required().every((uuid) => completed.has(uuid))) return;
+  }
+}
+
 try {
   const toolCall = ' [call-tool:read:{"path":"fixture"}]';
   const held = Promise.withResolvers();
-  const s = spec.mode === "interrupted-callback-mutation" ? null : session({
+  let s;
+  let queuedSample;
+  const slashQueued = spec.mode === "slash" && spec.delivery === "queue";
+  s = ["interrupted-callback-mutation", "kill-new"].includes(spec.mode) ? null : session({
     label: "original", auto: spec.mode === "pressure-enabled", noSlash: spec.mode === "compact-literal",
     unsnapshotted: spec.mode === "switch-snapshot-start",
-    onTool: spec.mode === "interrupted" ? (call) => {
+    onTool: ["interrupted", "kill-old"].includes(spec.mode) ? (call) => {
       held.resolve(call);
       return new Promise(() => {}); // No host result, not even an error, before the interruption.
+    } : slashQueued ? async ({ toolUseId, args }) => {
+      trace.push({ type: "host-dispatch", label: "original", toolUseId });
+      // The SDK writer must take the queued sample before the tool result is released.
+      const input = s.send("sample", slashContent(), "next");
+      queuedSample = input.uuid;
+      await input.promise;
+      return { content: [text("tool-output:" + args.path)] };
     } : undefined });
   switch (spec.mode) {
     case "interrupted-callback-mutation":
@@ -348,6 +403,47 @@ try {
       await resumingTurn;
       await checkpoint("before-host-user-input");
       await resumed.turn("N", "INT-authorized-next-turn");
+      break;
+    }
+    case "kill-old": {
+      await s.turn("baseline", "KILL-baseline-" + "opened session content. ".repeat(100));
+      const pending = s.turn("pending", "KILL-pending-" + "pending call session content. ".repeat(100) + toolCall);
+      const call = await Promise.race([held.promise, pending.then(() => { throw new Error("turn completed before hold"); })]);
+      const copy = await pendingOnDisk(s.id, call.toolUseId);
+      // The harness kills this whole process group here; nothing below this line runs.
+      await checkpoint("held", { session_id: s.id, cli_pid: cli.pid, tool_use_id: call.toolUseId, sha256: copy.sha256, tail: copy.tail });
+      throw new Error("the harness did not kill the old session");
+    }
+    case "kill-new": {
+      const fresh = session({ label: "new" });
+      assert.notEqual(fresh.id, spec.old_session_id);
+      await q.initializationResult();
+      // Ready: initialized and idle, with no input yet.
+      trace.push({ type: "ready", session_id: fresh.id, requests: await checkpoint("ready", { session_id: fresh.id }) });
+      await fresh.turn("B", spec.boundary_text);
+      await checkpoint("after-B");
+      await fresh.turn("N", spec.next_text);
+      await checkpoint("after-N");
+      const old = readFileSync(join(spec.config, "projects/-work", `${spec.old_session_id}.jsonl`));
+      trace.push({ type: "old-copy", sha256: sha(old) });
+      break;
+    }
+    case "slash-list": {
+      const init = await q.initializationResult();
+      trace.push({ type: "slash-list", commands: init.commands.map((c) => ({ name: c.name, argumentHint: c.argumentHint })) });
+      break;
+    }
+    case "slash": {
+      const old = s.send("old", "SLASH-old-" + "history of the session before the sample. ".repeat(20));
+      await drainEvents("old", () => [old.uuid]);
+      trace.push({ type: "requests", at: "before-sample", n: await checkpoint("before-sample") });
+      // Queued: the sample is sent from inside the tool call, as a user message sent mid-turn.
+      const sample = slashQueued ? s.send("open", "SLASH-open" + toolCall) : s.send("sample", slashContent());
+      await drainEvents("sample", () => [sample.uuid, ...(queuedSample ? [queuedSample] : [])]);
+      trace.push({ type: "requests", at: "after-sample", n: await checkpoint("after-sample") });
+      const after = s.send("after", "SLASH-after-ordinary-follow-up");
+      await drainEvents("after", () => [after.uuid]);
+      trace.push({ type: "requests", at: "after-follow-up", n: await checkpoint("after-follow-up") });
       break;
     }
     default: throw new Error(`no such observation: ${spec.mode}`);

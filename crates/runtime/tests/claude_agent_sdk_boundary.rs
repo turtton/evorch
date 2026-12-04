@@ -5,6 +5,10 @@
 mod boundary;
 #[path = "claude_agent_sdk_support/boundary_host.rs"]
 mod boundary_host;
+#[path = "claude_agent_sdk_support/boundary_slash.rs"]
+mod boundary_slash;
+#[path = "claude_agent_sdk_support/boundary_swap.rs"]
+mod boundary_swap;
 mod claude_agent_sdk_support;
 use claude_agent_sdk_support::*;
 
@@ -623,4 +627,484 @@ async fn model_control_keeps_history_but_not_the_required_member_prompt() {
     assert_prompt(&o.wire[6], boundary::NEW_PROMPT);
     assert!(!wire_text(&o.wire[6]).contains("SWITCH-opening-"));
     assert!(o.wire[6].tool_results.is_empty());
+}
+
+/// 0d: the boundary the product will need, observed with the real pin and no product code.
+/// A pending call's whole session is killed and reclaimed, a new ID becomes Ready, and the
+/// host's own text B (goal, summary, the result the call never delivered) and then N are sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_pending_session_is_reclaimed_before_a_new_id_serves_b_and_n() {
+    let swap = boundary_swap::observe_swap().await;
+    let held = swap.old.checkpoint("held");
+    let old_call = held.info["tool_use_id"].as_str().unwrap();
+    assert_eq!(old_call, "toolu_mock2a");
+    assert_eq!(
+        held.info["tail"],
+        json!([{"type":"tool_use","id":old_call,"name":"mcp__evorch__read","input":{"path":"fixture"}}]),
+        "the pending call is the persisted tail of the old copy"
+    );
+    // Old side: the call was pending (baseline + the request that issued it), then killed.
+    assert_eq!(held.requests, 2);
+    assert_eq!(swap.requests_after_kill, 2, "no inference after the kill");
+    assert_eq!(
+        swap.requests_after_tree_gone, 2,
+        "no inference while the old tree was dying"
+    );
+    assert!(
+        swap.old_processes_at_kill > 0,
+        "positive control for the scan"
+    );
+    assert_eq!(
+        swap.old_processes_after_kill, 0,
+        "no process naming the old session left"
+    );
+    // The scan above only sees command lines that name the session. The whole tree taken
+    // before the kill (by parent links and process group, command lines not consulted) must
+    // be gone before anything of the new session starts: `observe_swap` waits for that, and
+    // nothing of it is back after the new session ran. Who was still dying at the first look
+    // after `Harness::run` returned is recorded, not required to be empty.
+    let old_session = held.info["session_id"].as_str().unwrap();
+    let exe = |p: &boundary::Proc| {
+        p.cmdline
+            .as_deref()
+            .and_then(|c| c.split_whitespace().next())
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or("(cmdline unreadable)")
+            .to_owned()
+    };
+    let nameless: Vec<_> = swap
+        .old_tree
+        .iter()
+        .filter(|p| p.cmdline.is_some() && !p.names(old_session))
+        .collect();
+    assert!(
+        swap.old_tree.len() >= 3 && !nameless.is_empty(),
+        "the tree must reach members that never name the session: {:?}",
+        swap.old_tree.iter().map(exe).collect::<Vec<_>>()
+    );
+    assert_eq!(swap.old_tree_running_at_end, 0);
+    eprintln!(
+        "0d old tree before the kill: {:?} ({} never name the session); still running at the first look after the harness returned: {:?}; after the wait: 0",
+        swap.old_tree.iter().map(exe).collect::<Vec<_>>(),
+        nameless.len(),
+        swap.old_tree_running_after_kill
+            .iter()
+            .map(exe)
+            .collect::<Vec<_>>()
+    );
+    let stats = swap.old.child_stats;
+    assert_eq!((stats.unconfirmed, stats.reaped), (0, stats.registered));
+    assert!(stats.registered >= 1);
+    // New side: Ready under a new ID made no request; B is one request, N is one request.
+    let (ready, after_b, after_n) = (
+        swap.new.checkpoint("ready"),
+        swap.new.checkpoint("after-B"),
+        swap.new.checkpoint("after-N"),
+    );
+    assert!(
+        swap.new_processes_at_ready > 0,
+        "positive control for the scan"
+    );
+    assert_eq!(ready.requests, 2, "preparing the new session sends nothing");
+    assert_eq!(after_b.requests - ready.requests, 1, "B is one request");
+    assert_eq!(after_n.requests - after_b.requests, 1, "N is one request");
+    assert_eq!(swap.wire.len(), 4);
+    let new = boundary_swap::trace_of(&swap.new);
+    assert!(
+        events_of(new, "callback").is_empty(),
+        "the new side never called the host tool: nothing was redispatched"
+    );
+    assert!(events_of(new, "host-dispatch").is_empty());
+    let old_copy = events_of(new, "old-copy");
+    assert_eq!(old_copy.len(), 1);
+    assert_eq!(
+        old_copy[0]["sha256"], held.info["sha256"],
+        "the old copy is untouched"
+    );
+    let ready_session = &ready.info["session_id"];
+    assert_ne!(*ready_session, held.info["session_id"]);
+    for (stage, id) in [("B", "msg_mock_3"), ("N", "msg_mock_4")] {
+        let start = events_of(new, "message_start")
+            .into_iter()
+            .filter(|e| e["stage"] == stage)
+            .collect::<Vec<_>>();
+        assert_eq!(start.len(), 1, "{stage}");
+        assert_eq!(start[0]["id"], id);
+        let init = events_of(new, "init")
+            .into_iter()
+            .find(|e| e["stage"] == stage)
+            .unwrap();
+        assert_eq!(init["session_id"], *ready_session);
+    }
+    // B carries exactly the host's text: no tool_use, no tool_result, the old call only as text.
+    let (b, n) = (&swap.wire[2], &swap.wire[3]);
+    let b_host = continuity::host_messages(b);
+    let expected_b = json!({"role":"user","content":[{"type":"text","text":swap.boundary_text}]});
+    assert_eq!(b_host, std::slice::from_ref(&expected_b));
+    for needle in [
+        boundary_swap::GOAL,
+        boundary_swap::SUMMARY,
+        boundary_swap::ORIGINAL_RESULT,
+    ] {
+        assert!(swap.boundary_text.contains(needle));
+    }
+    assert!(b.tool_results.is_empty() && n.tool_results.is_empty());
+    for request in [b, n] {
+        assert!(
+            !request.body["messages"]
+                .to_string()
+                .contains("\"tool_use\""),
+            "an old call must not come back as a call"
+        );
+        assert_prompt(request, boundary::OLD_PROMPT);
+    }
+    // N reuses B: the history is a prefix, and the cache covers all of B's input.
+    assert_normal_prefix(b, n);
+    assert_eq!(
+        continuity::host_messages(n),
+        [
+            expected_b,
+            json!({"role":"assistant","content":[{"type":"text","text":"Mock reply to message 1"}]}),
+            json!({"role":"user","content":[{"type":"text","text":boundary_swap::NEXT}]}),
+        ]
+    );
+    eprintln!(
+        "0d boundary: held requests={}, after kill={}, ready={}, B+{}, N+{}, cached {} of {} bytes at N, \
+         old procs {}→{}, new procs at ready {}, reaped {}/{}",
+        held.requests,
+        swap.requests_after_kill,
+        ready.requests,
+        after_b.requests - ready.requests,
+        after_n.requests - after_b.requests,
+        n.cached_bytes,
+        b.prompt_bytes,
+        swap.old_processes_at_kill,
+        swap.old_processes_after_kill,
+        swap.new_processes_at_ready,
+        stats.reaped,
+        stats.registered
+    );
+}
+
+fn events_of<'a>(trace: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    trace.iter().filter(|e| e["type"] == kind).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_command_list_is_recorded_at_start_without_any_request() {
+    let list = boundary_slash::list().await;
+    let names: Vec<&str> = list["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    eprintln!("slash commands at start ({}): {names:?}", names.len());
+    for listed in ["compact", "clear", "init"] {
+        assert!(names.contains(&listed), "{listed} is a command of this pin");
+    }
+    for (_, sample) in boundary_slash::SAMPLES {
+        let first = sample.split_whitespace().next().unwrap_or_default();
+        let listed = first
+            .strip_prefix('/')
+            .is_some_and(|name| names.contains(&name));
+        assert_eq!(
+            listed,
+            ["/compact", "/clear", "/init"].contains(&first),
+            "{sample:?}"
+        );
+    }
+}
+
+async fn slash_cells(inputs: Vec<(String, String)>) -> Vec<boundary_slash::Cell> {
+    let work: Vec<_> = inputs
+        .into_iter()
+        .map(|(label, input)| {
+            tokio::spawn(async move {
+                let mut cells = Vec::new();
+                for shape in boundary_slash::SHAPES {
+                    for delivery in boundary_slash::DELIVERIES {
+                        cells.push(
+                            boundary_slash::observe_cell(&label, shape, delivery, &input).await,
+                        );
+                    }
+                }
+                cells
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    for w in work {
+        all.extend(w.await.unwrap());
+    }
+    all
+}
+
+/// What a sample became at the CLI, as the table in the PR states it.
+fn slash_class(cell: &boundary_slash::Cell) -> &'static str {
+    match cell.command.as_deref() {
+        Some("/compact") => "CLI command /compact: summarizes, replaces history",
+        Some("/clear") => "CLI command /clear: new session id, history gone",
+        Some("/init") => "CLI command /init: expands into a model prompt",
+        Some(other) => panic!("unexpected command {other}"),
+        None if cell.inside_tool_result => "ordinary data, inside the running turn",
+        None => "ordinary data, own turn",
+    }
+}
+
+fn assert_slash_cell(cell: &boundary_slash::Cell, mid_turn_data: bool) {
+    let queue = cell.delivery == "queue";
+    let what = format!("{cell:?}");
+    assert_eq!(cell.follow_requests, 1, "{what}");
+    match cell.command.as_deref() {
+        Some("/compact") => {
+            assert!(!cell.reached_model && cell.compact_boundary, "{what}");
+            assert_eq!(cell.local_output.len(), 1, "{what}");
+            assert!(cell.local_output[0].starts_with("Compacted"), "{what}");
+            assert_eq!(cell.sample_requests, if queue { 4 } else { 2 }, "{what}");
+            assert!(
+                cell.prompt.starts_with("CRITICAL: Respond with TEXT ONLY"),
+                "the CLI asks its own summary prompt, not the sample: {what}"
+            );
+            assert!(!cell.follow_keeps_old && cell.follow_has_summary, "{what}");
+            assert!(
+                cell.follow_has_local_output && cell.follow_has_command_record,
+                "{what}"
+            );
+            assert_eq!(cell.follow_messages, if queue { 3 } else { 1 }, "{what}");
+            assert_eq!(cell.session_ids, 1, "{what}");
+        }
+        Some("/clear") => {
+            assert!(!cell.reached_model && !cell.compact_boundary, "{what}");
+            assert!(cell.local_output.is_empty(), "{what}");
+            assert_eq!(cell.sample_requests, if queue { 2 } else { 0 }, "{what}");
+            assert_eq!(cell.follow_local_output.as_deref(), Some(""), "{what}");
+            assert!(!cell.follow_keeps_old && !cell.follow_has_summary, "{what}");
+            assert!(
+                cell.follow_has_local_output && cell.follow_has_command_record,
+                "{what}"
+            );
+            assert_eq!(cell.follow_messages, 1, "{what}");
+            assert_eq!(cell.session_ids, 2, "the CLI switches to a new session ID");
+        }
+        Some("/init") => {
+            assert!(!cell.reached_model && !cell.compact_boundary, "{what}");
+            assert!(cell.local_output.is_empty(), "{what}");
+            assert_eq!(cell.sample_requests, if queue { 3 } else { 1 }, "{what}");
+            assert!(
+                cell.prompt.contains("<command-name>/init</command-name>")
+                    && cell.prompt.contains("CLAUDE.md"),
+                "{what}"
+            );
+            assert!(cell.follow_keeps_old && !cell.follow_has_summary, "{what}");
+            assert!(
+                !cell.follow_has_local_output && cell.follow_has_command_record,
+                "{what}"
+            );
+            assert_eq!(cell.follow_messages, if queue { 9 } else { 5 }, "{what}");
+            assert_eq!(cell.session_ids, 1, "{what}");
+        }
+        Some(other) => panic!("unexpected command {other}: {what}"),
+        None => {
+            assert!(cell.reached_model && cell.exact, "{what}");
+            assert!(
+                !cell.compact_boundary && cell.local_output.is_empty(),
+                "{what}"
+            );
+            assert_eq!(cell.inside_tool_result, queue && mid_turn_data, "{what}");
+            let own_turn = queue && !mid_turn_data;
+            assert_eq!(
+                cell.sample_requests,
+                if own_turn {
+                    3
+                } else if queue {
+                    2
+                } else {
+                    1
+                },
+                "{what}"
+            );
+            assert!(cell.follow_keeps_old && !cell.follow_has_summary, "{what}");
+            assert!(
+                !cell.follow_has_local_output && !cell.follow_has_command_record,
+                "{what}"
+            );
+            assert_eq!(cell.session_ids, 1, "{what}");
+        }
+    }
+}
+
+/// 0d: every sample, as a string and as a public block, sent normally and as a queued
+/// (`priority: "next"`) message. Only text that starts with `/` followed by a listed command
+/// name runs the command; everything else is ordinary data, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_samples_split_into_cli_commands_and_ordinary_data() {
+    let inputs = boundary_slash::SAMPLES
+        .iter()
+        .map(|(label, input)| ((*label).to_owned(), (*input).to_owned()))
+        .collect();
+    let cells = slash_cells(inputs).await;
+    assert_eq!(cells.len(), boundary_slash::SAMPLES.len() * 4);
+    for cell in &cells {
+        eprintln!(
+            "slash {:<16} {:<6} {:<6} -> {} | model requests {} | follow-up carries: old turn {}, summary {}, command record {}, local output {}, messages {} | stdout {:?} | asked {:?}",
+            cell.sample,
+            cell.shape,
+            cell.delivery,
+            slash_class(cell),
+            cell.sample_requests,
+            cell.follow_keeps_old,
+            cell.follow_has_summary,
+            cell.follow_has_command_record,
+            cell.follow_has_local_output,
+            cell.follow_messages,
+            cell.follow_local_output,
+            cell.prompt
+        );
+        assert_slash_cell(cell, cell.sample == "mid-sentence");
+        let expected_command = match cell.sample.as_str() {
+            "compact" | "compact-args" => Some("/compact"),
+            "clear" => Some("/clear"),
+            "init" => Some("/init"),
+            _ => None,
+        };
+        assert_eq!(cell.command.as_deref(), expected_command, "{cell:?}");
+    }
+}
+
+/// 0d: for each form the CLI ran as a command, the same text inside the smallest quoting
+/// frame ("the user sent this exact text between the markers") reaches the model as data,
+/// byte for byte, and runs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_command_samples_reach_the_model_as_ordinary_data() {
+    let commands = ["compact", "compact-args", "clear", "init"];
+    let inputs = boundary_slash::SAMPLES
+        .iter()
+        .filter(|(label, _)| commands.contains(label))
+        .map(|(label, input)| ((*label).to_owned(), boundary_slash::quoted(input)))
+        .collect();
+    let cells = slash_cells(inputs).await;
+    assert_eq!(cells.len(), commands.len() * 4);
+    for cell in &cells {
+        eprintln!(
+            "quoted {:<14} {:<6} {:<6} -> {} | model requests {}",
+            cell.sample,
+            cell.shape,
+            cell.delivery,
+            slash_class(cell),
+            cell.sample_requests
+        );
+        assert_slash_cell(cell, true);
+        assert_eq!(cell.command, None, "{cell:?}");
+    }
+}
+
+/// A leader shell with one descendant that never names the marker, and the only write end of
+/// the pipe the descendant waits on. Dropping it (also while unwinding) closes that end and
+/// reaps the leader through its own `Child` handle; no process is ever signalled by number.
+struct EofFixture {
+    leader: Option<std::process::Child>,
+    gate: Option<std::io::PipeWriter>,
+}
+
+impl EofFixture {
+    /// Spawn the leader (a process group of its own, marker in its command line only). The
+    /// descendant is a second shell that, once it has exec'd, prints its own pid, then reads
+    /// the gate (the leader's stdin, passed on explicitly) until EOF. Returns the fixture,
+    /// the descendant's pid and the reader that carries its ready line.
+    fn start(marker: &str) -> (Self, u32, std::io::BufReader<std::process::ChildStdout>) {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let (gate_reader, gate) = std::io::pipe().unwrap();
+        let mut fixture = Self {
+            leader: None,
+            gate: Some(gate),
+        };
+        let mut leader = Command::new("sh")
+            .arg("-c")
+            // dash points a background command's stdin at /dev/null, so the pipe is kept on
+            // fd 3 before the command is backgrounded and handed over from there.
+            .arg(format!(
+                "exec 3<&0; sh -c \"$0\" <&3 3<&- & wait # {marker}"
+            ))
+            .arg("echo $$; read _")
+            .stdin(Stdio::from(gate_reader))
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut ready = std::io::BufReader::new(leader.stdout.take().unwrap());
+        fixture.leader = Some(leader);
+        let mut line = String::new();
+        ready.read_line(&mut line).unwrap();
+        let descendant = line.trim().parse().unwrap();
+        (fixture, descendant, ready)
+    }
+
+    fn leader_pid(&self) -> u32 {
+        self.leader.as_ref().unwrap().id()
+    }
+
+    /// End only the leader, through the handle that owns it, and reap it.
+    fn end_leader(&mut self) {
+        let mut leader = self.leader.take().unwrap();
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+    }
+
+    fn close_gate(&mut self) {
+        self.gate = None;
+    }
+}
+
+impl Drop for EofFixture {
+    fn drop(&mut self) {
+        self.gate = None;
+        if let Some(mut leader) = self.leader.take() {
+            let _ = leader.kill();
+            let _ = leader.wait();
+        }
+    }
+}
+
+/// Negative control for the process-tree check of the boundary observation: when the leader
+/// is ended but a descendant that never names the marker survives, the command-line scan is
+/// blind to it and the tree check reports it. The descendant ends only when the test closes
+/// the write end of the pipe it waits on.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_tree_check_reports_a_surviving_descendant_that_never_names_the_marker() {
+    static NEXT_MARKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let marker = format!(
+        "0d-marker-{}-{}",
+        std::process::id(),
+        NEXT_MARKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let (mut fixture, descendant, _ready) = EofFixture::start(&marker);
+    let tree = boundary::process_tree(fixture.leader_pid()).unwrap();
+    let leader = tree
+        .iter()
+        .find(|p| p.pid == fixture.leader_pid())
+        .unwrap()
+        .clone();
+    let sleeper = tree.iter().find(|p| p.pid == descendant).unwrap().clone();
+    assert!(leader.names(&marker));
+    assert!(sleeper.cmdline.is_some() && !sleeper.names(&marker));
+    assert_eq!(boundary::still_running(&tree).unwrap().len(), tree.len());
+
+    fixture.end_leader();
+    assert_eq!(
+        boundary::processes_naming(&marker),
+        0,
+        "the command-line scan sees nothing"
+    );
+    let survivors = boundary::still_running(&tree).unwrap();
+    assert!(
+        survivors.contains(&sleeper) && !survivors.contains(&leader),
+        "the tree check reports the surviving descendant: {survivors:?}"
+    );
+
+    fixture.close_gate();
+    boundary::wait_until_gone(&tree).await;
+    assert!(boundary::still_running(&tree).unwrap().is_empty());
 }
