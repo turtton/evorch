@@ -1,7 +1,7 @@
 # review-split: 観点別 Reviewer（最終レビュー）の分析と shadow 試行
 
 最終レビューの Reviewer を観点別に分担させる案の判定指標・費用・shadow 試行の記録。結果と推奨は [`report.md`](report.md)（試行結果は §9）。
-運用手順や preset は変更していない（分析のみ）。標本は shadow 試行が 8 PR と小さい。
+実運用の試行記録は [`trial-log.md`](trial-log.md) に追記する（運用規則は `AGENTS.md` の Current role boundary）。preset は変更していない。標本は shadow 試行が 8 PR と小さい。
 
 ## 構成
 
@@ -15,6 +15,7 @@
 | `data/shadow-summary.json` | `scripts/shadow_match.py` の出力（構成別の追加・失う must、PR 別の観点分割） |
 | `data/pr-cost-baseline.json` | PR ごとの Worker 費用・本番 final review 合計（過去の集計の転記）と、本番 R1 の区切り位置 |
 | `data/shadow-cost.json` | `scripts/cost_shadow.py` の出力（run ごとのトークン・費用・時間、(a)(b)(c)、K1、K2） |
+| `trial-log.md` | C1 PR の R1 に追加する観点 B Reviewer の費用・must の試行記録 |
 | `scripts/shadow_match.py` | 突合の集計（DB 不要） |
 | `scripts/cost_shadow.py` | 費用の集計（evorch の DB を読み取り専用で開く） |
 | `scripts/recovered/` | 再起動で失われた過去の集計スクリプト（会話記録から復元。後述） |

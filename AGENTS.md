@@ -53,3 +53,7 @@ Prompt cache preservation is a cost-sensitive correctness contract enforced in C
 - Category selection follows the effective `delegate` catalog; model assignments in config are provisional pending eval review (ADR 0046 §3).
 - **Advisor** (formerly Oracle) is an optional, read-only pre-decision consultant, not a mandatory stage; it runs nothing, and permission or user-intent questions go to the user, not Advisor (ADR 0035, ADR 0040, ADR 0046 §4).
 - The final independent Reviewer must use a separate context from any consulted Advisor; advice is not an acceptance verdict (ADR 0035, ADR 0046 §4).
+- **Trial — C1 PRs**: C1 means ≥1000 additions+deletions excluding generated files and at least 2 of 4 flags (public interface, persistence format, permissions/trust boundary, concurrency/async); see `evals/review-split/report.md` §2.1.
+- For C1 PRs, add one Reviewer for viewpoint B (correctness & tests), separate from the primary Reviewer, to final-review R1; send both results to the Worker and treat its `must`s like ordinary `must`s. R2 onward uses only the primary Reviewer.
+- For each C1 PR, append the added Reviewer's cost, total `must` count, and effective `must` count not overlapping the primary Reviewer's findings to `evals/review-split/trial-log.md`.
+- Reassess whether to continue or stop after 10 PRs are recorded; use K1/K2 as guides, not absolute conditions.
