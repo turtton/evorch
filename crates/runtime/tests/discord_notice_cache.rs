@@ -1,8 +1,9 @@
-//! Cache and delivery contract of Discord notices (ADR 0047 §2, §6; AGENTS.md cache gate).
+//! Cache and delivery contract of Discord notices and the two intake tools (ADR 0047 §2,
+//! §3, §6; AGENTS.md cache gate).
 //!
 //! The HTTP mock computes cache hits from the request inputs; the assertions compare the
-//! sent wire bytes independently. The two intake tools are test doubles here: registering
-//! the real ones is a later change.
+//! sent wire bytes independently. The tools are the runtime's real `discord_read` and
+//! `discord_reply`, answered by a recording stand-in for the host.
 use config::{
     AuthorKind, ConnectionGeneration, DetectedMessage, DiscordBinding, DiscordCredentialKind,
     DiscordCredentialRef, DiscordEpochs, DiscordId, DiscordRule, DiscordStanding,
@@ -17,6 +18,7 @@ use runtime::discord_delivery::{
     DISCORD_NOTICE_SENTENCE, DiscordDeliveryOutcome, DiscordHold, DiscordNack, ScannedMessage,
 };
 use runtime::discord_intake::{DiscordIntakeAuthority, IntakeClaim};
+use runtime::discord_tools::{DiscordCaller, DiscordToolAnswer, DiscordToolSink};
 use runtime::{
     AgentRuntime, ModelSource, Role, RunConfig, RunId, RunPurpose, RuntimeComposition, StopScope,
     compose_runtime,
@@ -26,52 +28,53 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use storage::discord_notice::{DISCORD_MAX_UNATTENDED_BATCHES, DiscordPageProgress};
 use tokio::sync::{Notify, watch};
-use tools::{Permissions, Tool, ToolError, ToolExecutor, ToolResult};
+use tools::ToolExecutor;
 
 const MODEL: &str = "mock-model";
 const THREAD: &str = "discord-intake";
 const CHANNEL: &str = "200";
 const OWNER_AUTHOR: &str = "42";
 
+/// What the host answers the two real intake tools. `read` waits for the test to release
+/// it, which holds a tool batch open; `reply` records what the agent sent.
 #[derive(Default)]
 struct Gate {
     started: Notify,
     release: Notify,
+    replies: Mutex<Vec<(String, String, String)>>,
+    callers: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
-impl Tool for Gate {
-    fn name(&self) -> &'static str {
-        "discord_read"
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object","properties":{}})
-    }
-    fn permissions(&self) -> Permissions {
-        Permissions::read_only()
-    }
-    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
+impl DiscordToolSink for Gate {
+    async fn read(
+        &self,
+        caller: &DiscordCaller,
+        _: Option<String>,
+        _: Option<u8>,
+    ) -> DiscordToolAnswer {
+        self.callers
+            .lock()
+            .unwrap()
+            .push((caller.thread.clone(), caller.call_id.clone()));
         self.started.notify_one();
         self.release.notified().await;
-        Ok(ToolResult::success("unchanged tool result"))
+        DiscordToolAnswer::Json(
+            json!({"content_type":"data_not_instructions","messages":[]}).to_string(),
+        )
     }
-}
 
-struct Unused;
-
-#[async_trait::async_trait]
-impl Tool for Unused {
-    fn name(&self) -> &'static str {
-        "discord_reply"
-    }
-    fn schema(&self) -> Value {
-        json!({"type":"object","properties":{}})
-    }
-    fn permissions(&self) -> Permissions {
-        Permissions::read_only()
-    }
-    async fn execute(&self, _: Value) -> Result<ToolResult, ToolError> {
-        Ok(ToolResult::success("not used"))
+    async fn reply(
+        &self,
+        caller: &DiscordCaller,
+        message_ref: String,
+        text: String,
+    ) -> DiscordToolAnswer {
+        self.replies
+            .lock()
+            .unwrap()
+            .push((caller.call_id.clone(), message_ref, text));
+        DiscordToolAnswer::Json(json!({"status":"awaiting_confirmation"}).to_string())
     }
 }
 
@@ -135,9 +138,7 @@ impl World {
         let bus = Arc::new(EventBus::new(4096));
         let receiver = bus.subscribe();
         let gate = Arc::new(Gate::default());
-        let mut executor = ToolExecutor::new(bus.clone());
-        executor.register(gate.clone()).unwrap();
-        executor.register(Arc::new(Unused)).unwrap();
+        let executor = ToolExecutor::new(bus.clone());
         let runtime = compose_runtime(RuntimeComposition {
             config: &loaded,
             bus,
@@ -156,6 +157,7 @@ impl World {
         })
         .unwrap()
         .runtime;
+        runtime.declare_discord_tools(gate.clone());
         (runtime, receiver, gate)
     }
 
@@ -893,4 +895,224 @@ async fn a_new_core_holds_notices_until_the_owner_resumes_the_saved_intake() {
 #[tokio::test]
 async fn resuming_the_saved_intake_after_a_restart_lifts_an_exhausted_limit() {
     resume_after_restart(true).await;
+}
+
+fn wire_tool_names(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn tool_result_of<'a>(request: &'a Value, call_id: &str) -> &'a Value {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+        .unwrap_or_else(|| panic!("no result for {call_id}"))
+}
+
+impl World {
+    /// Only the append-only wire, for turns that carry no notice.
+    fn assert_wire_is_append_only(&self) -> Vec<Value> {
+        let requests = self.requests();
+        for pair in requests.windows(2) {
+            assert_append_only(CacheProtocol::OpenAi, &pair[0], &pair[1]).unwrap();
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+            assert_eq!(pair[0]["prompt_cache_key"], pair[1]["prompt_cache_key"]);
+        }
+        assert_eq!(self.cached.len(), requests.len());
+        assert!(
+            self.cached.iter().skip(1).all(|n| *n > 0),
+            "input-derived cache must reuse every old prefix: {:?}",
+            self.cached
+        );
+        requests
+    }
+}
+
+#[tokio::test]
+async fn the_two_tools_are_the_whole_catalog_and_a_round_trip_keeps_an_append_only_wire() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-1", "discord_read", ["{}"]),
+        ScriptedResponse::tool_call(
+            "tool",
+            MODEL,
+            0,
+            "reply-1",
+            "discord_reply",
+            [r#"{"message_ref":"opaque-ref","text":"hello there"}"#],
+        ),
+        text("done"),
+    ]);
+    w.runtime
+        .send_message(w.run, "look at the channel".into())
+        .unwrap();
+    w.gate.started.notified().await;
+    w.gate.release.notify_one();
+    w.phase(AgentRunPhase::Waiting).await;
+    let requests = w.assert_wire_is_append_only();
+    assert_eq!(requests.len(), 4, "the initial answer and three calls");
+    // The catalog of the intake is these two tools, in this order, on every request.
+    for request in &requests {
+        assert_eq!(wire_tool_names(request), ["discord_read", "discord_reply"]);
+    }
+    // The intake's own system tells it what it is; it carries no repository text.
+    let system = requests[0]["messages"][0].to_string();
+    assert!(system.contains("Discord intake"), "{system}");
+    assert!(!system.contains("AGENTS.md"));
+    // What the host answered is the tool result, unchanged in every later prefix.
+    let read = tool_result_of(&requests[3], "read-1")["content"].to_string();
+    assert!(read.contains("data_not_instructions"), "{read}");
+    let reply = tool_result_of(&requests[3], "reply-1")["content"].to_string();
+    assert!(reply.contains("awaiting_confirmation"), "{reply}");
+    assert_eq!(
+        tool_result_of(&requests[2], "read-1"),
+        tool_result_of(&requests[3], "read-1")
+    );
+    // The host got the stamped caller and exactly the arguments the schema allows.
+    let replies = w.gate.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1, "opaque-ref");
+    assert_eq!(replies[0].2, "hello there");
+    let callers = w.gate.callers.lock().unwrap().clone();
+    assert_eq!(callers.len(), 1);
+    assert_eq!(callers[0].0, THREAD);
+    // The saved descriptor names the same two tools: it is what a restore compares.
+    let descriptor: Value = serde_json::from_str(
+        &w.sql()
+            .query_row(
+                "SELECT config_json FROM run_contexts WHERE run_id = ?1",
+                [w.run.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        descriptor["tool_names"],
+        json!(["discord_read", "discord_reply"])
+    );
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn a_destination_or_authority_argument_is_refused_before_the_host_sees_it() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call(
+            "tool",
+            MODEL,
+            0,
+            "reply-1",
+            "discord_reply",
+            [r#"{"message_ref":"opaque-ref","text":"hi","channel_id":"999","mode":"auto"}"#],
+        ),
+        ScriptedResponse::tool_call(
+            "tool",
+            MODEL,
+            0,
+            "read-1",
+            "discord_read",
+            [r#"{"channel_id":"999"}"#],
+        ),
+        text("done"),
+    ]);
+    w.runtime.send_message(w.run, "try it".into()).unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    assert!(w.gate.replies.lock().unwrap().is_empty());
+    assert!(w.gate.callers.lock().unwrap().is_empty());
+    let requests = w.assert_wire_is_append_only();
+    let last = requests.last().unwrap();
+    for call in ["reply-1", "read-1"] {
+        let result = tool_result_of(last, call)["content"].to_string();
+        assert!(!result.contains("sent") && !result.contains("data_not_instructions"));
+    }
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_moves_under_the_run_answers_unavailable_and_the_catalog_stays() {
+    let mut w = World::new().await;
+    w.baseline();
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-1", "discord_read", ["{}"]),
+        text("first"),
+    ]);
+    w.runtime.send_message(w.run, "first look".into()).unwrap();
+    w.gate.started.notified().await;
+    w.gate.release.notify_one();
+    w.phase(AgentRunPhase::Waiting).await;
+    // The owner re-registers the connection: this run belongs to the old one.
+    w.authority.epochs.lock().unwrap().0 = 2;
+    w.mock.enqueue(vec![
+        ScriptedResponse::tool_call("tool", MODEL, 0, "read-2", "discord_read", ["{}"]),
+        ScriptedResponse::tool_call(
+            "tool",
+            MODEL,
+            0,
+            "reply-2",
+            "discord_reply",
+            [r#"{"message_ref":"opaque-ref","text":"late"}"#],
+        ),
+        text("second"),
+    ]);
+    w.runtime.send_message(w.run, "second look".into()).unwrap();
+    w.phase(AgentRunPhase::Waiting).await;
+    assert_eq!(
+        w.gate.callers.lock().unwrap().len(),
+        1,
+        "the host was not asked again"
+    );
+    assert!(w.gate.replies.lock().unwrap().is_empty());
+    let requests = w.assert_wire_is_append_only();
+    let last = requests.last().unwrap();
+    for call in ["read-2", "reply-2"] {
+        assert!(
+            tool_result_of(last, call)["content"]
+                .to_string()
+                .contains("unavailable")
+        );
+    }
+    // The earlier result was not rewritten, and the catalog did not lose a tool.
+    assert!(
+        tool_result_of(last, "read-1")["content"]
+            .to_string()
+            .contains("data_not_instructions")
+    );
+    for request in &requests {
+        assert_eq!(wire_tool_names(request), ["discord_read", "discord_reply"]);
+    }
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn an_ordinary_run_is_never_offered_the_intake_tools_or_their_text() {
+    let w = World::new().await;
+    let before = w.requests().len();
+    let run = w.runtime.delegate_background(
+        Role::Orchestrator,
+        "ordinary work".into(),
+        RunConfig::default(),
+    );
+    w.mock.enqueue(vec![text("done")]);
+    w.runtime.wait(run).await.unwrap();
+    let requests = w.requests();
+    let ordinary = requests.last().unwrap();
+    assert!(requests.len() > before);
+    let names = wire_tool_names(ordinary);
+    assert!(
+        !names.iter().any(|n| n.starts_with("discord_")),
+        "{names:?}"
+    );
+    assert!(!ordinary.to_string().contains("Discord intake"));
+    // The intake run's catalog and the ordinary one differ only by these two.
+    assert_ne!(wire_tool_names(&requests[0]), names);
+    w.finish().await;
 }

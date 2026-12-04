@@ -205,6 +205,12 @@ define_meta_ops! {
     InspectArtifact => "inspect_artifact" => crate::artifacts::inspect_spec => |state, runtime, input| {
         crate::artifacts::inspect(state, runtime, input).await
     },
+    DiscordRead => "discord_read" => crate::discord_tools::read_spec => |state, runtime, input| {
+        crate::discord_tools::dispatch(state, runtime, crate::discord_intake::DISCORD_READ, input).await
+    },
+    DiscordReply => "discord_reply" => crate::discord_tools::reply_spec => |state, runtime, input| {
+        crate::discord_tools::dispatch(state, runtime, crate::discord_intake::DISCORD_REPLY, input).await
+    },
 }
 
 fn learning_result(result: Result<Value, String>) -> DispatchResult {

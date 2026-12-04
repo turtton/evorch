@@ -93,6 +93,27 @@ pub(crate) fn settle_orphans_tx(
     Ok(settled)
 }
 
+/// Every attempt of one bot in one channel that is still reserved, whichever core made it:
+/// the owner's re-enabling after a recording failure closes them as unknown (which stops the
+/// bot's replies, then lifted by the re-enabling itself). Other bindings are untouched.
+pub(crate) fn settle_open_tx(
+    conn: &Connection,
+    bot: &str,
+    channel: &str,
+    now: i64,
+) -> Result<usize, StorageError> {
+    let tx = immediate(conn)?;
+    let settled = tx.execute(
+        "UPDATE discord_reply_attempts SET state='unknown',settled_at=?3 WHERE state='reserved' AND bot_user_id=?1 AND channel_id=?2",
+        params![bot, channel, now],
+    )?;
+    if settled > 0 {
+        pause(&tx, bot, channel, DiscordReplyPause::OutcomeUnknown, now)?;
+    }
+    tx.commit()?;
+    Ok(settled)
+}
+
 /// Decide whether an attempt may be made and record it, in one transaction. The attempt
 /// exists before its POST starts, so a crash after that point still counts it.
 pub(crate) fn reserve(

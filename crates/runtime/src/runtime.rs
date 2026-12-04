@@ -285,6 +285,10 @@ pub(crate) struct Shared {
     /// Trust the host declared per canonical project root; undeclared roots keep the shared rules' trust.
     pub(crate) setup: OnceLock<(PathBuf, Arc<dyn crate::setup::SetupProposalSink>)>,
     pub(crate) discord_intake: OnceLock<Arc<dyn crate::discord_intake::DiscordIntakeAuthority>>,
+    /// Intake runs whose admission is being checked right now: their thread already names
+    /// them as its root, but they are neither registered nor saved yet.
+    pub(crate) discord_intake_admitting: Mutex<Vec<RunId>>,
+    pub(crate) discord_tools: OnceLock<Arc<dyn crate::discord_tools::DiscordToolSink>>,
     pub(crate) setup_guide: OnceLock<Arc<dyn crate::setup::SetupGuideSource>>,
     pub(crate) project_trust: Mutex<HashMap<PathBuf, crate::rules::ProjectTrust>>,
     /// Allowed directories per canonical project root; runs hold the same live list.
@@ -954,6 +958,8 @@ impl AgentRuntime {
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
                 discord_intake: OnceLock::new(),
+                discord_intake_admitting: Mutex::default(),
+                discord_tools: OnceLock::new(),
                 setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
@@ -1411,6 +1417,8 @@ impl AgentRuntime {
                 projects: Mutex::new(HashMap::new()),
                 setup: OnceLock::new(),
                 discord_intake: OnceLock::new(),
+                discord_intake_admitting: Mutex::default(),
+                discord_tools: OnceLock::new(),
                 setup_guide: OnceLock::new(),
                 project_trust: Mutex::new(HashMap::new()),
                 allowed_directories: Mutex::new(HashMap::new()),
@@ -1802,9 +1810,13 @@ impl AgentRuntime {
         } else {
             None
         };
-        if let Err(error) =
-            self.validate_discord_intake(parent, role, &config, intake_thread.as_deref())
-        {
+        if let Err(error) = self.validate_discord_intake_for(
+            run_id,
+            parent,
+            role,
+            &config,
+            intake_thread.as_deref(),
+        ) {
             self.fail_admission(run_id, parent, &config, error.clone());
             return Err(error);
         }
@@ -2132,7 +2144,7 @@ impl AgentRuntime {
             None
         };
         if self
-            .validate_discord_intake(parent, role, &config, intake_thread.as_deref())
+            .validate_discord_intake_for(run_id, parent, role, &config, intake_thread.as_deref())
             .is_err()
         {
             return None;

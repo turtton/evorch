@@ -303,7 +303,9 @@ impl ConfigStore {
         self.strict_check(text)?;
         self.guard_issue_submission(&current_text, text, &effective, verified)?;
         self.guard_discord(&current_text, text, &effective, verified)?;
+        let discord_before = crate::discord::host::effective_before(&self.dir);
         self.write(text, expected, restart)?;
+        crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         Ok(revision_of(text.as_bytes()))
     }
 
@@ -506,7 +508,9 @@ impl ConfigStore {
         if text != current_text {
             self.guard_issue_submission(&current_text, &text, &effective, verified)?;
             self.guard_discord(&current_text, &text, &effective, verified)?;
+            let discord_before = crate::discord::host::effective_before(&self.dir);
             self.write(&text, expected, restart)?;
+            crate::discord::host::owner_saved(&self.dir, discord_before.as_ref(), verified);
         }
         Ok(revision_of(text.as_bytes()))
     }
@@ -984,6 +988,7 @@ impl ConfigStore {
             return Err(remove(SaveError::RestartTargets));
         }
         std::fs::rename(&temporary, &path).map_err(|error| remove(io(error)))?;
+        crate::discord::host::observe_saved(&self.dir);
         // Best effort: the file is replaced already, so a directory that cannot be synced
         // does not fail the save.
         #[cfg(unix)]
