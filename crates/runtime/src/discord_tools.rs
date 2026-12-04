@@ -105,6 +105,15 @@ impl AgentRuntime {
         if let Some(entry) = crate::runtime::lock_runs(&self.shared.runs).get(&id) {
             return entry.config.purpose.discord_intake().is_some();
         }
+        if self
+            .shared
+            .discord_intake_admitting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&id)
+        {
+            return true;
+        }
         self.saved_discord_intake(id).unwrap_or(false)
     }
 

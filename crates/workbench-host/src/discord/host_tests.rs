@@ -107,8 +107,8 @@ impl Connector for Loopback {
 
 /// The channel as Discord serves it: `(id, author)` pairs, newest first on read.
 #[derive(Clone, Default)]
-struct Channel(
-    Arc<Mutex<Vec<(u64, String)>>>,
+pub(super) struct Channel(
+    pub(super) Arc<Mutex<Vec<(u64, String)>>>,
     /// Runs once, while the next history request is in flight.
     Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 );
@@ -185,13 +185,13 @@ impl Respond for Single {
     }
 }
 
-struct Rig {
-    dir: tempfile::TempDir,
-    server: MockServer,
-    channel: Channel,
-    storage: storage::Storage,
-    _runtime: AgentRuntime,
-    host: Arc<DiscordHost>,
+pub(super) struct Rig {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) server: MockServer,
+    pub(super) channel: Channel,
+    pub(super) storage: storage::Storage,
+    pub(super) runtime: AgentRuntime,
+    pub(super) host: Arc<DiscordHost>,
     connects: Arc<Mutex<usize>>,
     refuse: Arc<Mutex<bool>>,
     gone: Arc<Mutex<bool>>,
@@ -204,7 +204,7 @@ struct Rig {
 }
 
 impl Rig {
-    fn config_dir(&self) -> std::path::PathBuf {
+    pub(super) fn config_dir(&self) -> std::path::PathBuf {
         self.dir.path().join("user")
     }
 
@@ -212,7 +212,7 @@ impl Rig {
         self.dir.path().join("project").canonicalize().unwrap()
     }
 
-    fn write_config(&self, auto_reply: bool, enabled: bool) {
+    pub(super) fn write_config(&self, auto_reply: bool, enabled: bool) {
         let root = self.root();
         std::fs::write(
             self.config_dir().join("config.toml"),
@@ -249,6 +249,16 @@ visibility = "ignore"
     }
 
     async fn new(configured: bool, auto_reply: bool) -> Self {
+        Self::build(configured, auto_reply, None).await
+    }
+
+    /// A rig whose runtime is the production composition against a mock provider at `model`,
+    /// with the Discord host installed the way the bootstrap installs it.
+    pub(super) async fn with_model(auto_reply: bool, model: &str) -> Self {
+        Self::build(true, auto_reply, Some(model)).await
+    }
+
+    async fn build(configured: bool, auto_reply: bool, model: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("user")).unwrap();
         std::fs::create_dir_all(dir.path().join("project")).unwrap();
@@ -291,12 +301,15 @@ visibility = "ignore"
             ..Default::default()
         };
         let storage = storage::Storage::open(storage_config.clone()).unwrap();
-        let bus = Arc::new(EventBus::new(256));
-        let runtime = AgentRuntime::new(
-            bus.clone(),
-            Arc::new(tools::ToolExecutor::new(bus.clone())),
-            Arc::new(NoModel),
-        )
+        let bus = Arc::new(EventBus::new(4096));
+        let runtime = match model {
+            None => AgentRuntime::new(
+                bus.clone(),
+                Arc::new(tools::ToolExecutor::new(bus.clone())),
+                Arc::new(NoModel),
+            ),
+            Some(url) => super::host_cache_tests::composed(dir.path(), bus.clone(), url),
+        }
         .with_run_store(RunStore::open(&storage_config, storage.handle()).unwrap());
 
         let root = dir.path().join("project").canonicalize().unwrap();
@@ -344,29 +357,41 @@ visibility = "ignore"
         let refuse = Arc::new(Mutex::new(false));
         let gone = Arc::new(Mutex::new(false));
         let time = Arc::new(Time(AtomicI64::new(1_000_000)));
-        let host = DiscordHost::open(DiscordHostParts {
-            config_dir: dir.path().join("user"),
-            sidebar: dir.path().join("user").join("sidebar.json"),
-            runtime: runtime.downgrade(),
-            storage: storage.handle(),
-            registry: sandbox::approval::ApprovalRegistry::for_bus(&bus),
-            clock: time.clone(),
-            connector: Arc::new(Loopback {
-                origin: server.uri(),
-                refuse: refuse.clone(),
-                gone: gone.clone(),
-                connects: connects.clone(),
-            }),
-        })
-        .unwrap();
-        runtime.declare_discord_intake(super::host::authority_of(&host));
-        runtime.declare_discord_tools(host.clone());
+        let connector = Arc::new(Loopback {
+            origin: server.uri(),
+            refuse: refuse.clone(),
+            gone: gone.clone(),
+            connects: connects.clone(),
+        });
+        let host = if model.is_some() {
+            super::host::install(
+                &runtime,
+                &dir.path().join("user"),
+                storage.handle(),
+                connector,
+            )
+            .expect("the epoch ledger opens")
+        } else {
+            let host = DiscordHost::open(DiscordHostParts {
+                config_dir: dir.path().join("user"),
+                sidebar: dir.path().join("user").join("sidebar.json"),
+                runtime: runtime.downgrade(),
+                storage: storage.handle(),
+                registry: sandbox::approval::ApprovalRegistry::for_bus(&bus),
+                clock: time.clone(),
+                connector,
+            })
+            .unwrap();
+            runtime.declare_discord_intake(super::host::authority_of(&host));
+            runtime.declare_discord_tools(host.clone());
+            host
+        };
         let rig = Self {
             dir,
             server,
             channel,
             storage,
-            _runtime: runtime,
+            runtime,
             host,
             connects,
             refuse,
@@ -383,11 +408,11 @@ visibility = "ignore"
         rig
     }
 
-    async fn requests(&self) -> usize {
+    pub(super) async fn requests(&self) -> usize {
         self.server.received_requests().await.unwrap().len()
     }
 
-    async fn posts(&self) -> Vec<Value> {
+    pub(super) async fn posts(&self) -> Vec<Value> {
         self.server
             .received_requests()
             .await
@@ -398,7 +423,7 @@ visibility = "ignore"
             .collect()
     }
 
-    fn caller(&self) -> DiscordCaller {
+    pub(super) fn caller(&self) -> DiscordCaller {
         let live = self.host.live();
         let binding = live.first().expect("a binding that resolves");
         DiscordCaller {
@@ -414,7 +439,7 @@ visibility = "ignore"
         }
     }
 
-    fn count(&self, sql: &str) -> i64 {
+    pub(super) fn count(&self, sql: &str) -> i64 {
         rusqlite::Connection::open(self.dir.path().join("host.db"))
             .unwrap()
             .query_row(sql, [], |r| r.get(0))

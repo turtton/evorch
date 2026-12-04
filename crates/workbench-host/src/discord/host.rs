@@ -353,6 +353,16 @@ impl DiscordHost {
         })
     }
 
+    /// What becomes of the replies the owner approves, as the reply service of the named
+    /// connection tells it.
+    #[cfg(test)]
+    pub(super) fn approved_outcomes(
+        &self,
+        name: &str,
+    ) -> Option<tokio::sync::broadcast::Receiver<super::reply::ApprovedReplyOutcome>> {
+        Some(self.connection(name)?.reply.approved_outcomes())
+    }
+
     fn connection(&self, name: &str) -> Option<Arc<Connection>> {
         self.connections
             .lock()

@@ -76,6 +76,37 @@ impl AgentRuntime {
         let _ = self.shared.discord_intake.set(authority);
     }
 
+    /// [`Self::validate_discord_intake`] for the admission of `run`: while the authority is
+    /// asked, `run` counts as an intake run of its thread, which already names it as its
+    /// root. Only a run of the intake shape is let in, so nothing else is vouched for.
+    pub(crate) fn validate_discord_intake_for(
+        &self,
+        run: RunId,
+        parent: Option<RunId>,
+        role: Role,
+        config: &RunConfig,
+        thread: Option<&str>,
+    ) -> Result<(), crate::RuntimeError> {
+        let admitting =
+            config.purpose.discord_intake().is_some() && valid_config(config, role, parent);
+        if admitting {
+            self.shared
+                .discord_intake_admitting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(run);
+        }
+        let verdict = self.validate_discord_intake(parent, role, config, thread);
+        if admitting {
+            self.shared
+                .discord_intake_admitting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|pending| *pending != run);
+        }
+        verdict
+    }
+
     /// Whether `config` may be registered or restored with this purpose. Every other
     /// purpose passes; an intake purpose needs the declared authority and a valid shape.
     pub(crate) fn validate_discord_intake(
