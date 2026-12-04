@@ -176,6 +176,17 @@ pub trait LaneDeliveryHost: Send + Sync {
     fn now_ns(&self) -> i64 {
         crate::run_store::review_time_ns()
     }
+    /// The core host's own IANA zone name, read when a weekday reminder is registered
+    /// without one. `None` when the host cannot tell; the registration then uses UTC and
+    /// says so. The name is validated against the compiled zone database by the caller.
+    fn host_zone(&self) -> Option<String> {
+        system_host_zone()
+    }
+}
+
+/// The IANA zone name the operating system reports for this host, if it reports one.
+pub fn system_host_zone() -> Option<String> {
+    iana_time_zone::get_timezone().ok()
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneDeliveryOutcome {

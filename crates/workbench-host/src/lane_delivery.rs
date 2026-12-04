@@ -25,7 +25,11 @@ pub struct HostLaneDeliveryHost {
     memory_config: Option<storage::StorageConfig>,
     reminder_writer: Option<storage::StorageHandle>,
     sidebar_path: Option<PathBuf>,
+    host_zone: Option<HostZoneSource>,
 }
+
+/// Where the core host's own zone comes from when not the operating system.
+pub(crate) type HostZoneSource = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 impl HostLaneDeliveryHost {
     pub(crate) fn new(
@@ -34,6 +38,7 @@ impl HostLaneDeliveryHost {
         memory_config: Option<storage::StorageConfig>,
         reminder_writer: Option<storage::StorageHandle>,
         sidebar_path: Option<PathBuf>,
+        host_zone: Option<HostZoneSource>,
     ) -> Self {
         Self {
             runtime,
@@ -41,6 +46,7 @@ impl HostLaneDeliveryHost {
             memory_config,
             reminder_writer,
             sidebar_path,
+            host_zone,
         }
     }
     fn root_binding(
@@ -129,6 +135,13 @@ impl LaneDeliveryHost for HostLaneDeliveryHost {
 
     fn resolve_reminder(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
         self.renew_target(thread, true)
+    }
+
+    fn host_zone(&self) -> Option<String> {
+        match &self.host_zone {
+            Some(source) => source(),
+            None => runtime::lane_delivery::system_host_zone(),
+        }
     }
 }
 

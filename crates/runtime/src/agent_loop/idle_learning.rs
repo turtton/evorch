@@ -111,6 +111,7 @@ impl LoopState {
             && config.interactive
             && self.task.parent.is_none()
             && !config.learning_internal
+            && config.purpose.discord_intake().is_none()
             && self.benchmark.is_none())
         {
             return None;

@@ -451,7 +451,7 @@ pub(super) fn trigger(
                                     conversation::CancelReminder {
                                         project: project.clone(),
                                         thread: thread.clone(),
-                                        id: r.id.clone(),
+                                        id: r.management_id.clone(),
                                     },
                                 )));
                             }
@@ -544,7 +544,7 @@ pub(super) fn trigger(
                                         project: project.clone(),
                                         thread: thread.clone(),
                                         client_operation_id: operation,
-                                        due_at,
+                                        timing: conversation::ReminderTiming::Once { due_at },
                                         body: draft.body.clone(),
                                     },
                                 )));
@@ -635,6 +635,7 @@ mod tests {
     fn item() -> ReminderView {
         ReminderView {
             id: ReminderId::new("reminder-1").unwrap(),
+            management_id: ReminderId::new("reminder-1").unwrap(),
             body: "Review the results".into(),
             creator: ReminderCreator::Human,
             due_at: UnixMillis(1_808_000_000_000),
@@ -643,6 +644,7 @@ mod tests {
             held: Some(ReminderHold::Archived),
             failure: None,
             delivery: None,
+            repeat: None,
         }
     }
     fn page() -> ReminderPage {
@@ -653,6 +655,10 @@ mod tests {
                 held_count: 1,
                 held: Some(ReminderHold::Archived),
                 ..Default::default()
+            },
+            default_zone: ReminderDefaultZone {
+                name: "UTC".into(),
+                origin: ReminderZoneOrigin::Host,
             },
             reminders: Page {
                 items: vec![item()],
@@ -739,6 +745,7 @@ mod tests {
             compaction: None,
             reminder: Some(Box::new(ReminderDeliveryView {
                 id: item().id,
+                management_id: item().management_id,
                 creator: ReminderCreator::Human,
                 due_at: UnixMillis(1_808_000_000_000),
                 delivered_at: UnixMillis(1_808_000_003_000),
@@ -746,6 +753,7 @@ mod tests {
                 delay_reason: Some(ReminderDelayReason::Archived),
                 receiver_run: run,
                 wake: ReminderWake::Running,
+                occurrences: None,
             })),
         };
         let mut harness = Harness::builder()

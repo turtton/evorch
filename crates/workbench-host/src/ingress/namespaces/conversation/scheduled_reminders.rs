@@ -1,8 +1,15 @@
 //! Human scheduling operations, distinct from model tools.
 use super::*;
 use runtime::lane_delivery::LaneDeliveryHost;
-use storage::reminders::{NewReminder, Reminder, ReminderCreator, ReminderTime};
-use workbench_protocol::{envelope::Actor, ids::ProjectId};
+use storage::reminders::{
+    NewReminder, NewReminderSeries, Reminder, ReminderCreator, ReminderEnd, ReminderPattern,
+    ReminderTime,
+};
+use workbench_protocol::{
+    conversation::{ReminderEnd as WireEnd, ReminderTiming},
+    envelope::Actor,
+    ids::ProjectId,
+};
 
 impl CommandHost {
     pub(crate) fn schedule_human_reminder(
@@ -11,10 +18,11 @@ impl CommandHost {
         project: &ProjectId,
         thread: &ThreadId,
         operation: String,
-        due_at_ms: i64,
+        timing: ReminderTiming,
         body: String,
     ) -> Result<(Reminder, i64), WorkbenchError> {
         require_human(provenance)?;
+        let timing = store_timing(timing)?;
         let _restart = self.reminder_command_permit()?;
         self.project_root(project)?;
         let runtime = self.service.runtime();
@@ -43,30 +51,42 @@ impl CommandHost {
                 "reminders require an Orchestrator conversation",
             ));
         }
-        let due_at_ns = due_at_ms.checked_mul(1_000_000).ok_or_else(|| {
-            error(
-                ErrorCode::InvalidRequest,
-                "reminder deadline is out of range",
-            )
-        })?;
         let now = host.now_ns();
-        let result = self
-            .service
-            .reminder_writer()
-            .ok_or_else(unavailable)?
-            .create_reminder(
+        let writer = self.service.reminder_writer().ok_or_else(unavailable)?;
+        let result = match timing {
+            Timing::Once(time) => writer.create_reminder(
                 NewReminder {
                     project_id: observed.project_id,
                     thread_id: thread.to_owned(),
                     creator: ReminderCreator::Human,
                     creation_key: operation,
-                    time: ReminderTime::Absolute(due_at_ns),
+                    time,
                     body,
                 },
                 now,
                 observed.fence,
-            )
-            .map_err(storage_error);
+            ),
+            Timing::Repeat {
+                pattern,
+                timezone,
+                end,
+            } => writer.create_reminder_series(
+                NewReminderSeries {
+                    project_id: observed.project_id,
+                    thread_id: thread.to_owned(),
+                    creator: ReminderCreator::Human,
+                    creation_key: operation,
+                    body,
+                    pattern,
+                    timezone,
+                    host_zone: host.host_zone(),
+                    end,
+                },
+                now,
+                observed.fence,
+            ),
+        }
+        .map_err(storage_error);
         drop(observed.lease);
         let reminder = result?;
         self.reminder_changed(&reminder);
@@ -207,6 +227,7 @@ impl CommandHost {
         let snapshot_revision = crate::queries::revision(&(&summary, &items));
         Ok(ReminderPage {
             summary,
+            default_zone: view::default_zone(host.host_zone().as_deref()),
             reminders: Page {
                 items,
                 next_cursor,
@@ -214,6 +235,75 @@ impl CommandHost {
             },
         })
     }
+
+    /// One registration of this thread, read for re-registering. It changes nothing: the
+    /// original stays as it is until the person's own cancel and registration.
+    pub(super) fn reminder_template(
+        &self,
+        query: &workbench_protocol::conversation::GetReminderTemplate,
+    ) -> Result<workbench_protocol::conversation::ReminderTemplate, WorkbenchError> {
+        self.project_root(&query.project)?;
+        let runtime = self.service.runtime();
+        let sidebar = self.sidebar_archive_reader().ok_or_else(unavailable)?;
+        let thread = query.thread.as_str();
+        let not_found = || error(ErrorCode::NotFound, "reminder or conversation not found");
+        let (project, _) = runtime
+            .with_storage_reader(|db| Ok(sidebar.reminder_thread(db, thread)))
+            .map_err(storage_error)?
+            .flatten()
+            .ok_or_else(not_found)?;
+        if project != query.project.as_str() {
+            return Err(not_found());
+        }
+        let found = runtime
+            .with_storage_reader(|db| db.reminder_template(&project, thread, query.id.as_str()))
+            .map_err(storage_error)?
+            .ok_or_else(unavailable)?
+            .ok_or_else(not_found)?;
+        crate::queries::reminders::template(&found)
+    }
+}
+
+enum Timing {
+    Once(ReminderTime),
+    Repeat {
+        pattern: ReminderPattern,
+        timezone: Option<String>,
+        end: ReminderEnd,
+    },
+}
+
+/// The wire timing as the writer takes it. A rule that does not parse is an invalid
+/// request that names a correct example; milliseconds that overflow nanoseconds are
+/// out of range.
+fn store_timing(timing: ReminderTiming) -> Result<Timing, WorkbenchError> {
+    let nanos = |ms: u64, what: &str| {
+        i64::try_from(ms)
+            .ok()
+            .and_then(|ms| ms.checked_mul(1_000_000))
+            .ok_or_else(|| error(ErrorCode::InvalidRequest, what))
+    };
+    Ok(match timing {
+        ReminderTiming::Once { due_at } => Timing::Once(ReminderTime::Absolute(nanos(
+            due_at.get(),
+            "reminder deadline is out of range",
+        )?)),
+        ReminderTiming::Repeat {
+            rule,
+            timezone,
+            end,
+        } => Timing::Repeat {
+            pattern: ReminderPattern::parse(&rule)
+                .map_err(|reason| error(ErrorCode::InvalidRequest, &reason.to_string()))?,
+            timezone,
+            end: match end {
+                WireEnd::Count { count } => ReminderEnd::Count(count),
+                WireEnd::Until { until } => {
+                    ReminderEnd::UntilNs(nanos(until.get(), "reminder end time is out of range")?)
+                }
+            },
+        },
+    })
 }
 
 fn require_human(provenance: &Provenance) -> Result<(), WorkbenchError> {
@@ -280,6 +370,36 @@ fn storage_error(err: storage::StorageError) -> WorkbenchError {
         StorageError::ReminderRejected("invalid_id") => {
             error(ErrorCode::InvalidRequest, "invalid reminder operation ID")
         }
+        StorageError::ReminderRejected("schedule_no_occurrence") => error(
+            ErrorCode::InvalidRequest,
+            "no occurrence falls inside the requested range",
+        ),
+        StorageError::ReminderRejected("schedule_too_many_occurrences") => error(
+            ErrorCode::InvalidRequest,
+            "a recurring reminder has at most 30 scheduled occurrences",
+        ),
+        StorageError::ReminderRejected("schedule_beyond_horizon") => error(
+            ErrorCode::InvalidRequest,
+            "the last occurrence must be within 180 days from now",
+        ),
+        StorageError::ReminderRejected("invalid_zone") => error(
+            ErrorCode::InvalidRequest,
+            "the time zone is not an IANA zone name, for example Asia/Tokyo",
+        ),
+        StorageError::ReminderRejected("zone_not_applicable") => error(
+            ErrorCode::InvalidRequest,
+            "a time zone only applies to weekday rules, not to `every N` intervals",
+        ),
+        StorageError::ReminderRejected("schedule_overflow") => {
+            error(ErrorCode::InvalidRequest, "reminder time is out of range")
+        }
+        StorageError::ReminderRejected("invalid_schedule") => {
+            error(ErrorCode::InvalidRequest, "the recurring rule is not valid")
+        }
+        StorageError::ReminderRejected("invalid_recurrence") => error(
+            ErrorCode::Conflict,
+            storage::reminders::INVALID_REMINDER_DATA,
+        ),
         StorageError::ReminderRejected("archived") | StorageError::StaleMutation => {
             error(ErrorCode::Busy, "conversation state changed")
         }
@@ -326,8 +446,24 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn scheduled_reminder_ingress_refuses_agent_secret_and_effectively_archived_thread() {
+    struct Rig {
+        _storage: storage::Storage,
+        dir: tempfile::TempDir,
+        config: storage::StorageConfig,
+        store: workspace_state::SidebarStore,
+        doc: workspace_state::SidebarDocument,
+        host: CommandHost,
+        project: ProjectId,
+        /// A second project of the same host that owns no conversation of this rig yet.
+        other: ProjectId,
+        thread: ThreadId,
+        human: Provenance,
+        agent: Provenance,
+    }
+
+    /// A host over a real runtime and storage with one Orchestrator conversation `t` in
+    /// project `p`. `zone` is what the host reports as its own time zone.
+    async fn rig(zone: Option<&'static str>) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let config = storage::StorageConfig {
             db_path: dir.path().join("store.db"),
@@ -348,7 +484,13 @@ mod tests {
         let mut doc = workspace_state::SidebarDocument::default();
         let p = workspace_state::ProjectId::new("p");
         let t = workspace_state::ThreadId::new("t");
+        let other = ProjectId::new("q").unwrap();
+        let other_dir = dir.path().join("q");
+        std::fs::create_dir(&other_dir).unwrap();
         doc.sidebar.add_project(p.clone(), "p", dir.path()).unwrap();
+        doc.sidebar
+            .add_project(workspace_state::ProjectId::new("q"), "q", &other_dir)
+            .unwrap();
         doc.sidebar.create_thread(t.clone(), p, "t").unwrap();
         store.write(&store.lock().unwrap(), &doc).unwrap();
         writer
@@ -374,9 +516,11 @@ mod tests {
         );
         let mut projects = StaticProjects::default();
         projects.insert(&project, dir.path().into());
+        projects.insert(&other, other_dir);
         let mut service = CommandService::new(runtime, tokio::runtime::Handle::current())
             .with_reminder_writer(writer.clone())
-            .with_sidebar_path(store.path().to_path_buf());
+            .with_sidebar_path(store.path().to_path_buf())
+            .with_host_zone(move || zone.map(str::to_owned));
         service.bindings.chat_runs.insert("t".into(), root);
         service.publish_lane_bindings();
         let area = WorkspaceArea::with_store(store.clone(), None, vec![], None, |_| false);
@@ -386,33 +530,412 @@ mod tests {
                 workspace: area,
                 ..Default::default()
             });
-        let human = Provenance::human(Surface::Desktop, ClientId::new("fixture").unwrap());
-        let agent =
-            Provenance::agent(workbench_protocol::ids::RunId::new(root.to_string()).unwrap());
+        Rig {
+            _storage: storage,
+            human: Provenance::human(Surface::Desktop, ClientId::new("fixture").unwrap()),
+            agent: Provenance::agent(
+                workbench_protocol::ids::RunId::new(root.to_string()).unwrap(),
+            ),
+            dir,
+            config,
+            store,
+            doc,
+            host,
+            project,
+            other,
+            thread,
+        }
+    }
+
+    impl Rig {
+        fn schedule(
+            &self,
+            operation: &str,
+            timing: ReminderTiming,
+            body: &str,
+        ) -> Result<(Reminder, i64), WorkbenchError> {
+            self.host.schedule_human_reminder(
+                &self.human,
+                &self.project,
+                &self.thread,
+                operation.into(),
+                timing,
+                body.into(),
+            )
+        }
+
+        fn repeat(rule: &str, timezone: Option<&str>, count: u32) -> ReminderTiming {
+            ReminderTiming::Repeat {
+                rule: rule.into(),
+                timezone: timezone.map(str::to_owned),
+                end: WireEnd::Count { count },
+            }
+        }
+
+        fn list(
+            &self,
+            status: workbench_protocol::conversation::ReminderListStatus,
+        ) -> workbench_protocol::conversation::ReminderPage {
+            self.host
+                .list_reminders(&workbench_protocol::conversation::ListReminders {
+                    project: self.project.clone(),
+                    thread: self.thread.clone(),
+                    status,
+                    page: Default::default(),
+                })
+                .unwrap()
+        }
+
+        fn template(
+            &self,
+            id: &str,
+        ) -> Result<workbench_protocol::conversation::ReminderTemplate, WorkbenchError> {
+            self.host
+                .reminder_template(&workbench_protocol::conversation::GetReminderTemplate {
+                    project: self.project.clone(),
+                    thread: self.thread.clone(),
+                    id: workbench_protocol::ids::ReminderId::new(id).unwrap(),
+                })
+        }
+
+        fn sql(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.config.db_path).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_reminder_ingress_refuses_agent_secret_and_effectively_archived_thread() {
+        let mut r = rig(Some("UTC")).await;
         let secret = format!("key {}{}", "AKIA", "IOSFODNN7EXAMPLE");
-        let attempt = |author, body| {
-            host.schedule_human_reminder(author, &project, &thread, "op".into(), 0, body)
+        let once = ReminderTiming::Once {
+            due_at: workbench_protocol::wire::UnixMillis(0),
+        };
+        let attempt = |r: &Rig, author: &Provenance, body: &str| {
+            r.host
+                .schedule_human_reminder(
+                    author,
+                    &r.project,
+                    &r.thread,
+                    "op".into(),
+                    once.clone(),
+                    body.into(),
+                )
                 .unwrap_err()
         };
         assert_eq!(
-            attempt(&agent, secret.clone()).code,
+            attempt(&r, &r.agent, &secret).code,
             ErrorCode::PermissionDenied
         );
-        let rejected = attempt(&human, secret.clone());
+        let rejected = attempt(&r, &r.human, &secret);
         assert_eq!(rejected.code, ErrorCode::InvalidRequest);
         assert_eq!(rejected.message, "reminder contains a secret");
         assert!(!rejected.message.contains(&secret));
         // No SQLite archive projection: the sidebar wins immediately.
-        doc.sidebar.set_family_archived(&t, true, 1).unwrap();
-        store.write(&store.lock().unwrap(), &doc).unwrap();
-        let archived = attempt(&human, "normal".into());
+        let t = workspace_state::ThreadId::new("t");
+        r.doc.sidebar.set_family_archived(&t, true, 1).unwrap();
+        r.store.write(&r.store.lock().unwrap(), &r.doc).unwrap();
+        let archived = attempt(&r, &r.human, "normal");
         assert_eq!(archived.code, ErrorCode::Conflict);
-        let conn = rusqlite::Connection::open(config.db_path).unwrap();
+        let conn = r.sql();
         for table in ["reminders", "lane_notifications"] {
             let count: i64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
             assert_eq!(count, 0);
+        }
+        drop(r.dir);
+    }
+
+    #[tokio::test]
+    async fn a_person_registers_lists_and_cancels_a_series_in_the_core_hosts_zone() {
+        use workbench_protocol::conversation as wire;
+        let r = rig(Some("Asia/Tokyo")).await;
+        let (series, _) = r
+            .schedule(
+                "op-series",
+                Rig::repeat("0 9 * * 1-5", None, 5),
+                "weekday check",
+            )
+            .unwrap();
+        let Some(storage::reminders::ReminderSeries::Valid(row)) = &series.series else {
+            panic!("a readable series")
+        };
+        let zone = row.schedule.zone().unwrap();
+        assert_eq!(
+            (zone.name(), zone.origin),
+            ("Asia/Tokyo", storage::reminders::ZoneOrigin::Host)
+        );
+        assert_eq!(row.schedule.pattern().to_string(), "Mon-Fri 09:00");
+        // The same request again is the original registration.
+        let (again, _) = r
+            .schedule(
+                "op-series",
+                Rig::repeat("0 9 * * 1-5", None, 5),
+                "weekday check",
+            )
+            .unwrap();
+        assert_eq!(again.id, series.id);
+
+        let page = r.list(wire::ReminderListStatus::Active);
+        assert_eq!(
+            page.default_zone,
+            wire::ReminderDefaultZone {
+                name: "Asia/Tokyo".into(),
+                origin: wire::ReminderZoneOrigin::Host
+            }
+        );
+        let [item] = page.reminders.items.as_slice() else {
+            panic!("one open row")
+        };
+        assert_eq!(item.management_id.as_str(), series.id);
+        assert_eq!(
+            item.repeat,
+            Some(wire::ReminderRepeatView::Valid {
+                rule: "Mon-Fri 09:00".into(),
+                timezone: Some("Asia/Tokyo".into()),
+                zone_origin: Some(wire::ReminderZoneOrigin::Host),
+                end: wire::ReminderEnd::Count { count: 5 },
+                occurrence: 1,
+            })
+        );
+        assert_eq!(item.body, "weekday check");
+
+        let cancelled = r
+            .host
+            .cancel_human_reminder(&r.human, &r.project, &r.thread, series.id.clone())
+            .unwrap();
+        assert_eq!(
+            cancelled.state,
+            storage::reminders::ReminderState::Cancelled
+        );
+        assert!(
+            r.list(wire::ReminderListStatus::Active)
+                .reminders
+                .items
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_readable_host_zone_a_weekday_rule_uses_utc_and_the_list_says_so() {
+        use workbench_protocol::conversation as wire;
+        for zone in [None, Some("Not/AZone")] {
+            let r = rig(zone).await;
+            let expected = wire::ReminderDefaultZone {
+                name: "UTC".into(),
+                origin: wire::ReminderZoneOrigin::UtcFallback,
+            };
+            // Even with no reminder yet, the form's basis is already the fallback.
+            assert_eq!(
+                r.list(wire::ReminderListStatus::Active).default_zone,
+                expected
+            );
+            let (series, _) = r
+                .schedule("op", Rig::repeat("daily 09:00", None, 2), "x")
+                .unwrap();
+            let view = crate::queries::reminders::view(&series, None, "p").unwrap();
+            assert_eq!(
+                view.repeat,
+                Some(wire::ReminderRepeatView::Valid {
+                    rule: "daily 09:00".into(),
+                    timezone: Some("UTC".into()),
+                    zone_origin: Some(wire::ReminderZoneOrigin::UtcFallback),
+                    end: wire::ReminderEnd::Count { count: 2 },
+                    occurrence: 1,
+                })
+            );
+            // A zone the person names is never replaced by the fallback.
+            let invalid = r
+                .schedule("op2", Rig::repeat("daily 09:00", Some("Mars/Base"), 2), "x")
+                .unwrap_err();
+            assert_eq!(invalid.code, ErrorCode::InvalidRequest);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_rule_or_end_is_an_invalid_request_that_registers_nothing() {
+        let r = rig(Some("UTC")).await;
+        for (timing, hint) in [
+            (Rig::repeat("*/5 * * * *", None, 3), "0 9 * * 1-5"),
+            (Rig::repeat("every 30m", None, 3), "every 1h"),
+            (Rig::repeat("every 3h", Some("UTC"), 3), "weekday"),
+            (Rig::repeat("every 3h", None, 0), "occurrence"),
+            (Rig::repeat("every 3h", None, 31), "30"),
+            (Rig::repeat("every 7d", None, 30), "180"),
+        ] {
+            let error = r.schedule("op", timing, "x").unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            assert!(error.message.contains(hint), "{hint}: {}", error.message);
+        }
+        let overflow = r
+            .schedule(
+                "op",
+                ReminderTiming::Repeat {
+                    rule: "every 3h".into(),
+                    timezone: None,
+                    end: WireEnd::Until {
+                        until: workbench_protocol::wire::UnixMillis(u64::MAX),
+                    },
+                },
+                "x",
+            )
+            .unwrap_err();
+        assert_eq!(overflow.code, ErrorCode::InvalidRequest);
+        let count: i64 = r
+            .sql()
+            .query_row("SELECT COUNT(*) FROM reminders", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_row_is_listed_as_invalid_data_and_cannot_be_re_registered() {
+        use workbench_protocol::conversation as wire;
+        let r = rig(Some("UTC")).await;
+        let (good, _) = r
+            .schedule(
+                "once",
+                ReminderTiming::Once {
+                    due_at: workbench_protocol::wire::UnixMillis(
+                        u64::try_from(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis(),
+                        )
+                        .unwrap()
+                            + 3_600_000,
+                    ),
+                },
+                "fine",
+            )
+            .unwrap();
+        let (bad, _) = r
+            .schedule("series", Rig::repeat("every 3h", None, 3), "rule text")
+            .unwrap();
+        r.sql()
+            .execute(
+                "UPDATE reminders SET recurrence='not json' WHERE id=?1",
+                [&bad.id],
+            )
+            .unwrap();
+        let page = r.list(wire::ReminderListStatus::Active);
+        assert_eq!(
+            page.reminders.items.len(),
+            2,
+            "the row does not fail the page"
+        );
+        let invalid = page
+            .reminders
+            .items
+            .iter()
+            .find(|item| item.id.as_str() == bad.id)
+            .unwrap();
+        assert_eq!(invalid.body, "Invalid reminder data");
+        assert_eq!(invalid.repeat, Some(wire::ReminderRepeatView::Invalid));
+        let fine = page
+            .reminders
+            .items
+            .iter()
+            .find(|item| item.id.as_str() == good.id)
+            .unwrap();
+        assert_eq!(fine.body, "fine");
+        assert_eq!(fine.repeat, None);
+        let refused = r.template(&bad.id).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        assert_eq!(refused.message, "Invalid reminder data");
+        assert!(
+            r.template(&good.id).is_ok(),
+            "an ordinary row is unaffected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_template_is_read_only_and_stays_inside_the_threads_current_project() {
+        use workbench_protocol::conversation as wire;
+        let mut r = rig(Some("Asia/Tokyo")).await;
+        let (series, _) = r
+            .schedule(
+                "series",
+                Rig::repeat("Mon,Wed 09:00", None, 4),
+                "weekly note",
+            )
+            .unwrap();
+        let before: Vec<(String, i64)> = r
+            .sql()
+            .prepare("SELECT id,revision FROM reminders ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let template = r.template(&series.id).unwrap();
+        assert_eq!(template.id.as_str(), series.id);
+        assert!(template.active);
+        assert_eq!(template.creator, wire::ReminderCreator::Human);
+        assert_eq!(template.body, "weekly note");
+        assert_eq!(
+            template.timing,
+            ReminderTiming::Repeat {
+                rule: "Mon,Wed 09:00".into(),
+                timezone: Some("Asia/Tokyo".into()),
+                end: WireEnd::Count { count: 4 },
+            }
+        );
+        assert_eq!(template.zone_origin, Some(wire::ReminderZoneOrigin::Host));
+        let after: Vec<(String, i64)> = r
+            .sql()
+            .prepare("SELECT id,revision FROM reminders ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(after, before, "asking for a template changes nothing");
+
+        // Another thread, a later delivery row and an unknown id are not registrations here.
+        let elsewhere = r.host.reminder_template(&wire::GetReminderTemplate {
+            project: r.project.clone(),
+            thread: ThreadId::new("no-such-thread").unwrap(),
+            id: workbench_protocol::ids::ReminderId::new(&series.id).unwrap(),
+        });
+        assert_eq!(elsewhere.unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(
+            r.template("no-such-id").unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            r.template(&format!("{}-2", series.id)).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        // Both projects are served by this host. Project B does not get project A's
+        // registration through A's conversation, and a missing reminder is the same answer.
+        let ask = |r: &Rig, project: &ProjectId| {
+            r.host.reminder_template(&wire::GetReminderTemplate {
+                project: project.clone(),
+                thread: r.thread.clone(),
+                id: workbench_protocol::ids::ReminderId::new(&series.id).unwrap(),
+            })
+        };
+        assert!(ask(&r, &r.project).is_ok());
+        let from_other = ask(&r, &r.other).unwrap_err();
+        assert_eq!(from_other.code, ErrorCode::NotFound);
+        // A project this host does not serve is refused before anything is read.
+        assert!(ask(&r, &ProjectId::new("unserved").unwrap()).is_err());
+
+        // The conversation moves to project B in the sidebar while its reminder rows stay
+        // project A's. Neither the old project nor the current one is served the text or the
+        // rule.
+        r.doc.sidebar.threads[0].project_id = workspace_state::ProjectId::new("q");
+        r.store.write(&r.store.lock().unwrap(), &r.doc).unwrap();
+        for project in [&r.project, &r.other] {
+            let refused = ask(&r, project).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::NotFound, "{project:?}");
+            let shown = format!("{refused:?}");
+            assert!(
+                !shown.contains("weekly note") && !shown.contains("Mon,Wed"),
+                "{shown}"
+            );
         }
     }
 

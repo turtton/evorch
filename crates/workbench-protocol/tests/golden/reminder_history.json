@@ -18,8 +18,15 @@
               "delay_reason": "turn_boundary",
               "delivered_at": "1793799135200",
               "due_at": "1793799134000",
-              "id": "reminder-1",
+              "id": "reminder-1-3",
               "late_ms": 1200,
+              "management_id": "reminder-1",
+              "occurrences": {
+                "covered_count": 2,
+                "first_index": 3,
+                "last_due_at": "1793799194000",
+                "last_index": 4
+              },
               "receiver_run": "run-1",
               "wake": "running"
             },

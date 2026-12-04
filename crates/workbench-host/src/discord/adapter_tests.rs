@@ -127,7 +127,7 @@ pub(super) async fn mount_history(server: &MockServer, history: History) {
         .await;
 }
 
-async fn mount_json(server: &MockServer, route: &str, body: Value) {
+pub(super) async fn mount_json(server: &MockServer, route: &str, body: Value) {
     Mock::given(method("GET"))
         .and(path(format!("{API}{route}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
@@ -135,8 +135,8 @@ async fn mount_json(server: &MockServer, route: &str, body: Value) {
         .await;
 }
 
-const VIEW: u64 = 1 << 10;
-const HISTORY: u64 = 1 << 16;
+pub(super) const VIEW: u64 = 1 << 10;
+pub(super) const HISTORY: u64 = 1 << 16;
 const ADMINISTRATOR: u64 = 1 << 3;
 
 async fn mount_status(server: &MockServer, route: &str, status: u16, body: Value) {
@@ -174,7 +174,7 @@ async fn mount_access(server: &MockServer, everyone_bits: u64, overwrites: Value
     mount_guild_access(server, everyone_bits).await;
 }
 
-async fn mount_guild_access(server: &MockServer, everyone_bits: u64) {
+pub(super) async fn mount_guild_access(server: &MockServer, everyone_bits: u64) {
     mount_status(
         server,
         "/guilds/100",

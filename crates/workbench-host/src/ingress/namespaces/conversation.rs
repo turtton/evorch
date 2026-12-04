@@ -35,26 +35,26 @@ impl CommandHost {
         let result = match input {
             ConversationCommand::ScheduleReminder(input) => {
                 use crate::queries::reminders as view;
-                let due_at_ms = i64::try_from(input.due_at.get()).map_err(|_| {
-                    error(
-                        ErrorCode::InvalidRequest,
-                        "reminder deadline is out of range",
-                    )
-                })?;
                 let (r, now) = self.schedule_human_reminder(
                     provenance,
                     &input.project,
                     &input.thread,
                     input.client_operation_id,
-                    due_at_ms,
+                    input.timing,
                     input.body,
                 )?;
                 ConversationResult::ReminderScheduled {
-                    id: view::id(&r.id)?,
+                    id: view::management_id(&r)?,
                     state: view::state(r.state),
                     revision: workbench_protocol::wire::Revision(r.revision),
                     now: view::time(now),
                     due_at: view::time(r.due_at_ns),
+                    repeat: match &r.series {
+                        Some(storage::reminders::ReminderSeries::Valid(series)) => {
+                            Some(view::repeat(series))
+                        }
+                        _ => None,
+                    },
                 }
             }
             ConversationCommand::CancelReminder(input) => {
@@ -66,7 +66,7 @@ impl CommandHost {
                     input.id.to_string(),
                 )?;
                 ConversationResult::ReminderCancelled {
-                    id: view::id(&r.id)?,
+                    id: view::management_id(&r)?,
                     state: view::state(r.state),
                     revision: workbench_protocol::wire::Revision(r.revision),
                 }
@@ -258,6 +258,9 @@ impl CommandHost {
             },
             ConversationQuery::ListReminders(q) => {
                 ConversationReply::Reminders(self.list_reminders(q)?)
+            }
+            ConversationQuery::GetReminderTemplate(q) => {
+                ConversationReply::ReminderTemplate(self.reminder_template(q)?)
             }
             _ => return self.projection.query(query),
         };

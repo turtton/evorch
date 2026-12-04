@@ -438,8 +438,12 @@ impl DiscordAdapter {
     ///
     /// # Errors
     /// [`RestError::InvalidRequest`] when the HTTP client cannot be created.
-    pub fn connect(binding: &DiscordBinding, token: BotToken) -> Result<Self, RestError> {
-        Ok(Self::with_rest(binding, DiscordRest::new(token)?))
+    pub fn connect(
+        binding: &DiscordBinding,
+        token: BotToken,
+        guard: std::sync::Arc<dyn super::rest::CredentialGuard>,
+    ) -> Result<Self, RestError> {
+        Ok(Self::with_rest(binding, DiscordRest::new(token, guard)?))
     }
 
     /// An adapter against a mock Discord on the loopback interface. Test builds only.
@@ -455,7 +459,26 @@ impl DiscordAdapter {
     ) -> Result<Self, RestError> {
         Ok(Self::with_rest(
             binding,
-            DiscordRest::for_loopback_mock(origin, token, timeout)?,
+            DiscordRest::for_loopback_mock(origin, token, timeout, None)?,
+        ))
+    }
+
+    /// [`Self::connect_to_loopback_mock`] with the credential guard the production transport
+    /// always has. Test builds only.
+    ///
+    /// # Errors
+    /// [`RestError::InvalidRequest`] for any origin that is not `http://127.0.0.1:<port>`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connect_to_loopback_mock_guarded(
+        binding: &DiscordBinding,
+        token: BotToken,
+        origin: &str,
+        timeout: std::time::Duration,
+        guard: std::sync::Arc<dyn super::rest::CredentialGuard>,
+    ) -> Result<Self, RestError> {
+        Ok(Self::with_rest(
+            binding,
+            DiscordRest::for_loopback_mock(origin, token, timeout, Some(guard))?,
         ))
     }
 
@@ -980,6 +1003,19 @@ impl DiscordAdapter {
         epochs: &DiscordEpochs,
         reply: &ConfirmedReply,
     ) -> Result<PostOutcome, SendRefused> {
+        self.post_reply_gated(binding, epochs, reply, &|| true)
+            .await
+    }
+
+    /// [`Self::post_reply`] whose last authorization `gate` is asked after the credential check
+    /// and right before the request leaves; a refusal is an unsent [`PostOutcome::NotDelivered`].
+    pub async fn post_reply_gated(
+        &self,
+        binding: &DiscordBinding,
+        epochs: &DiscordEpochs,
+        reply: &ConfirmedReply,
+        gate: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<PostOutcome, SendRefused> {
         let payload = self.check_payload(binding, epochs, reply)?;
         let mut call = self.call(
             "POST /channels/{channel}/messages".into(),
@@ -989,7 +1025,7 @@ impl DiscordAdapter {
         );
         call.body = Some(payload);
         call.success_body_optional = true;
-        Ok(match self.rest.execute(call).await {
+        Ok(match self.rest.execute_gated(call, Some(gate)).await {
             Ok(bytes) => PostOutcome::Sent {
                 message: self.created_message(&bytes),
             },

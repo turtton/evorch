@@ -139,7 +139,14 @@ pub struct ReplyCall {
     pub call_id: String,
     pub message_ref: String,
     pub text: String,
+    /// Asked again right before the POST: whether the run that made the call is still the
+    /// current intake run of the connection (not stopped, not replaced). `None` is a call that
+    /// has no run to lose, which only a test makes.
+    pub live: Option<CallLive>,
 }
+
+/// Whether the caller of a reply is still allowed to send.
+pub type CallLive = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl std::fmt::Debug for ReplyCall {
     // The reference and the text are left out: neither belongs in a log line.
@@ -268,7 +275,9 @@ impl ReplyService {
             return ReplyStatus::Unavailable;
         }
         if binding.auto_reply {
-            inner.send(&reply, DiscordReplyMode::Auto, None).await
+            inner
+                .send(&reply, DiscordReplyMode::Auto, None, call.live.as_ref())
+                .await
         } else {
             inner.ask_owner(&call, &current, reply)
         }
@@ -284,6 +293,17 @@ impl ReplyService {
             return Err(ReplyError::NotTheOwner);
         }
         let current = self.inner.binding.current().ok_or(ReplyError::NoBinding)?;
+        // A recording failure left this core's own reservations open, and the sweep that
+        // settles reservations only looks at other cores. Whatever may have been posted
+        // while the ledger could not be written becomes unknown first, so its targets stay
+        // answered and the stop it implies is the one the owner then lifts.
+        if self.inner.faulted.load(Ordering::Acquire) {
+            self.inner.storage.settle_open_discord_replies(
+                current.binding.bot_user_id.to_string(),
+                current.binding.channel_id.to_string(),
+                self.inner.clock.now_ms(),
+            )?;
+        }
         let reenabled = self.inner.storage.reenable_discord_replies(
             current.binding.bot_user_id.to_string(),
             current.binding.channel_id.to_string(),
@@ -483,7 +503,7 @@ impl Inner {
             return ReplyStatus::Unavailable;
         }
         let status = self
-            .send(reply, DiscordReplyMode::Confirmed, Some(approval))
+            .send(reply, DiscordReplyMode::Confirmed, Some(approval), None)
             .await;
         tracing::info!(
             status = status.as_str(),
@@ -500,6 +520,7 @@ impl Inner {
         reply: &ConfirmedReply,
         mode: DiscordReplyMode,
         approval: Option<&ApprovalId>,
+        live: Option<&CallLive>,
     ) -> ReplyStatus {
         // The core stays up from here to the recorded result.
         let _lease = self.registry.retain();
@@ -509,15 +530,23 @@ impl Inner {
         let Some(current) = self.binding.current() else {
             return ReplyStatus::Unavailable;
         };
-        // The owner may have stopped the run, or the approval may have lapsed, while what it
-        // rested on was looked at again: the last look before the attempt is recorded.
-        if self.faulted.load(Ordering::Acquire)
-            || approval.is_some_and(|id| !self.registry.approval_still_live(id))
-        {
-            return ReplyStatus::Unavailable;
-        }
         let (binding, epochs) = (&current.binding, &current.epochs);
-        if !reply.is_current(binding, epochs)
+        // The owner may have stopped the run, changed the binding or let the approval lapse
+        // while what the reply rested on was looked at again: the last look before the
+        // attempt is recorded. The same look is taken again once it is.
+        let authorized = || {
+            !self.is_closing()
+                && !self.faulted.load(Ordering::Acquire)
+                && approval.is_none_or(|id| self.registry.approval_still_live(id))
+                && live.is_none_or(|live| live())
+                && self.binding.current().is_some_and(|now| {
+                    now.epochs == *epochs
+                        && reply.is_current(&now.binding, &now.epochs)
+                        && (mode != DiscordReplyMode::Auto || now.binding.auto_reply)
+                })
+        };
+        if !authorized()
+            || !reply.is_current(binding, epochs)
             || (mode == DiscordReplyMode::Auto && !binding.auto_reply)
             || self.adapter.check_reply(binding, epochs, reply).is_err()
         {
@@ -543,7 +572,28 @@ impl Inner {
             }
             Ok(DiscordReplyReserve::TargetTaken) | Err(_) => return ReplyStatus::Unavailable,
         };
-        let (result, status) = match self.adapter.post_reply(binding, epochs, reply).await {
+        // The reservation took time: the owner may have stopped the run or the approval may
+        // have lapsed since the last look. Nothing has left yet, so the attempt is closed as
+        // not delivered and the target is free again.
+        if !authorized() {
+            if self
+                .storage
+                .settle_discord_reply(
+                    attempt_id,
+                    DiscordReplyResult::NotDelivered,
+                    self.clock.now_ms(),
+                )
+                .is_err()
+            {
+                self.faulted.store(true, Ordering::Release);
+            }
+            return ReplyStatus::Unavailable;
+        }
+        let (result, status) = match self
+            .adapter
+            .post_reply_gated(binding, epochs, reply, &authorized)
+            .await
+        {
             Ok(PostOutcome::Sent { .. }) => (DiscordReplyResult::Sent, ReplyStatus::Sent),
             Ok(PostOutcome::NotDelivered(RestError::Unauthorized)) => (
                 DiscordReplyResult::NotDeliveredPaused(DiscordReplyPause::Unauthorized),

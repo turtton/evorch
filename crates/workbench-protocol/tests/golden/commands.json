@@ -166,9 +166,12 @@
       "payload": {
         "body": "Review the results",
         "client_operation_id": "operation-1",
-        "due_at": "1793799134000",
         "project": "proj-1",
-        "thread": "thr-1"
+        "thread": "thr-1",
+        "timing": {
+          "due_at": "1793799134000",
+          "kind": "once"
+        }
       },
       "type": "schedule_reminder"
     },

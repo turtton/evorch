@@ -1184,10 +1184,12 @@ pub(crate) async fn run_agent(
             && !benchmark_replay
             && !history_only
             && state.task.config.purpose.setup_binding().is_none()
+            && state.task.config.purpose.discord_intake().is_none()
         {
             update_workspace_system_message(&mut state.context, root);
         }
         if state.task.config.purpose.setup_binding().is_none()
+            && state.task.config.purpose.discord_intake().is_none()
             && let Some(scratch) = state.scratch.as_mut()
         {
             scratch.attach(&mut state.context, is_restored);
@@ -1306,6 +1308,7 @@ fn push_initial_system_message(
             prompt_len: task.prompt.len(),
             active_root: rules_session.and_then(|session| session.active_root.as_deref()),
             allowed_directories,
+            discord_intake: task.config.purpose.discord_intake().is_some(),
         },
         selected,
     )?;

@@ -1,0 +1,79 @@
+{
+  "timing_once": {
+    "due_at": "1793799134000",
+    "kind": "once"
+  },
+  "timing_repeat_count_default_zone": {
+    "end": {
+      "count": 10,
+      "kind": "count"
+    },
+    "kind": "repeat",
+    "rule": "0 9 * * 1-5"
+  },
+  "timing_repeat_until_zone": {
+    "end": {
+      "kind": "until",
+      "until": "1794000000000"
+    },
+    "kind": "repeat",
+    "rule": "every 3h",
+    "timezone": "Asia/Tokyo"
+  },
+  "view_interval": {
+    "body": "Review the results",
+    "creator": {
+      "kind": "human"
+    },
+    "due_at": "1793799134000",
+    "id": "reminder-1-2",
+    "management_id": "reminder-1",
+    "repeat": {
+      "end": {
+        "count": 6,
+        "kind": "count"
+      },
+      "occurrence": 2,
+      "rule": "every 3h",
+      "state": "valid"
+    },
+    "revision": "3",
+    "state": "scheduled"
+  },
+  "view_invalid_recurrence": {
+    "body": "Review the results",
+    "creator": {
+      "kind": "human"
+    },
+    "due_at": "1793799134000",
+    "id": "reminder-1-2",
+    "management_id": "reminder-1",
+    "repeat": {
+      "state": "invalid"
+    },
+    "revision": "3",
+    "state": "scheduled"
+  },
+  "view_weekday_utc_fallback": {
+    "body": "Review the results",
+    "creator": {
+      "kind": "human"
+    },
+    "due_at": "1793799134000",
+    "id": "reminder-1-2",
+    "management_id": "reminder-1",
+    "repeat": {
+      "end": {
+        "kind": "until",
+        "until": "1794000000000"
+      },
+      "occurrence": 2,
+      "rule": "Mon-Fri 09:00",
+      "state": "valid",
+      "timezone": "UTC",
+      "zone_origin": "utc_fallback"
+    },
+    "revision": "3",
+    "state": "scheduled"
+  }
+}

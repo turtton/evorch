@@ -64,6 +64,7 @@ pub const QUERY_OPERATIONS: &[&str] = &[
     "get_input_draft",
     "read_committed_history",
     "list_reminders",
+    "get_reminder_template",
 ];
 /// Wire names of the namespace's events.
 pub const EVENT_TYPES: &[&str] = &[
@@ -253,11 +254,16 @@ pub enum ConversationResult {
     AttachmentFinished(AttachmentRef),
     AttachmentDiscarded,
     ReminderScheduled {
+        /// The management id: the reminder's own, or the series' for a recurring one.
         id: ReminderId,
         state: ReminderState,
         revision: Revision,
         now: UnixMillis,
+        /// The first scheduled time.
         due_at: UnixMillis,
+        /// The normalized rule, resolved zone and its origin, and the end, for a series.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<ReminderRepeatView>,
     },
     ReminderCancelled {
         id: ReminderId,
@@ -281,6 +287,7 @@ pub enum ConversationQuery {
     GetInputDraft(GetInputDraft),
     ReadCommittedHistory(ReadCommittedHistory),
     ListReminders(ListReminders),
+    GetReminderTemplate(GetReminderTemplate),
 }
 
 impl ConversationQuery {
@@ -289,7 +296,7 @@ impl ConversationQuery {
             Self::GetSetupReview(_) | Self::GetSetupAvailability {} => Capability::SetupAssistant,
             Self::GetInputReceipts(_) | Self::GetInputDraft(_) => Capability::InputReceipts,
             Self::ReadCommittedHistory(_) => Capability::CommittedBodies,
-            Self::ListReminders(_) => Capability::Queries,
+            Self::ListReminders(_) | Self::GetReminderTemplate(_) => Capability::Queries,
         }
     }
 
@@ -297,7 +304,7 @@ impl ConversationQuery {
         match self {
             Self::GetSetupReview(_) | Self::GetSetupAvailability {} => Ok(()),
             Self::GetInputReceipts(q) => q.page.validate(),
-            Self::GetInputDraft(_) => Ok(()),
+            Self::GetInputDraft(_) | Self::GetReminderTemplate(_) => Ok(()),
             Self::ReadCommittedHistory(q) => q.page.validate(),
             Self::ListReminders(q) => q.page.validate(),
         }
@@ -318,6 +325,7 @@ pub enum ConversationReply {
     InputDraft(InputDraft),
     CommittedHistory(Page<CommittedMessage>),
     Reminders(ReminderPage),
+    ReminderTemplate(ReminderTemplate),
 }
 
 impl ConversationReply {
@@ -329,6 +337,7 @@ impl ConversationReply {
             Self::InputDraft(draft) => draft.validate(),
             Self::CommittedHistory(page) => page.validate_with(CommittedMessage::validate),
             Self::Reminders(page) => page.reminders.validate_with(ReminderView::validate),
+            Self::ReminderTemplate(template) => template.validate(),
         }
     }
 }

@@ -112,6 +112,7 @@ pub(crate) fn run() -> Result<(), BootstrapError> {
                 model,
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 &[runtime::artifacts::INSPECT_ARTIFACT],
+                Vec::new(),
             );
             let mut host = BootstrappedHost::open_for_core_with_test_seams(
                 BootstrapOptions {

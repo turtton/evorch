@@ -117,9 +117,37 @@
     },
     "type": "conversation"
   },
+  "conversation/reminder_template": {
+    "payload": {
+      "payload": {
+        "active": true,
+        "body": "Review the results",
+        "creator": {
+          "kind": "human"
+        },
+        "id": "reminder-1",
+        "timing": {
+          "end": {
+            "count": 10,
+            "kind": "count"
+          },
+          "kind": "repeat",
+          "rule": "Mon-Fri 09:00",
+          "timezone": "Asia/Tokyo"
+        },
+        "zone_origin": "host"
+      },
+      "type": "reminder_template"
+    },
+    "type": "conversation"
+  },
   "conversation/reminders": {
     "payload": {
       "payload": {
+        "default_zone": {
+          "name": "Asia/Tokyo",
+          "origin": "host"
+        },
         "reminders": {
           "items": [],
           "next_cursor": "cur-2",

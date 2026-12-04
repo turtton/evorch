@@ -88,6 +88,16 @@ impl Drop for Mock {
 
 impl Mock {
     pub async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    /// G0's bounded script. An extra inference is counted and gets a 400; it
+    /// does not get a reply that could drive another tool call.
+    pub async fn scripted(responses: Vec<Vec<Value>>) -> Self {
+        Self::start_with(Some(Arc::new(responses))).await
+    }
+
+    async fn start_with(script: Option<Arc<Vec<Vec<Value>>>>) -> Self {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["api.anthropic.com".into()]).unwrap();
         let ca_pem = cert.pem();
@@ -114,9 +124,11 @@ impl Mock {
             while let Ok((tcp, _)) = listener.accept().await {
                 let (acceptor, state, release) =
                     (acceptor.clone(), Arc::clone(&shared), Arc::clone(&released));
+                let script = script.clone();
                 tokio::spawn(async move {
                     if let Ok(tls) = acceptor.accept(tcp).await {
-                        let _ = serve(tls, &state, &release).await;
+                        let _ = serve(tls, &state, &release, script.as_deref().map(Vec::as_slice))
+                            .await;
                     }
                 });
             }
@@ -155,6 +167,7 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     mut stream: S,
     state: &Mutex<State>,
     release: &tokio::sync::watch::Sender<bool>,
+    script: Option<&[Vec<Value>]>,
 ) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -226,7 +239,19 @@ async fn serve<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let body: Value = serde_json::from_slice(&buffer[head_end..]).unwrap_or(Value::Null);
     let mut recorded = describe(&body);
     let prompt = prompt_bytes(&body);
-    let reply = plan_reply(&recorded);
+    let reply = if let Some(script) = script {
+        let Some(blocks) = script.get(ordinal - 1) else {
+            return respond_json(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected Messages request in G0"}}"#,
+            )
+            .await;
+        };
+        Reply::Blocks(blocks.clone())
+    } else {
+        plan_reply(&recorded)
+    };
     let (hold, rate_limited) = (
         recorded.last_user_text.contains("[hold]"),
         recorded.last_user_text.contains("[http-429]"),
@@ -389,6 +414,7 @@ fn prompt_bytes(body: &Value) -> Vec<u8> {
 enum Reply {
     Text(String),
     Tools(Vec<(String, Value)>),
+    Blocks(Vec<Value>),
 }
 
 fn plan_reply(request: &Recorded) -> Reply {
@@ -461,12 +487,54 @@ fn sse(body: &Value, ordinal: usize, reply: &Reply, usage: (u64, u64, u64)) -> S
                 );
             }
         }
+        Reply::Blocks(blocks) => {
+            for (index, block) in blocks.iter().enumerate() {
+                let mut start = block.clone();
+                let deltas = match block["type"].as_str().unwrap() {
+                    "text" => {
+                        start["text"] = json!("");
+                        vec![json!({"type":"text_delta","text":block["text"]})]
+                    }
+                    "thinking" => {
+                        start["thinking"] = json!("");
+                        start["signature"] = json!("");
+                        vec![
+                            json!({"type":"thinking_delta","thinking":block["thinking"]}),
+                            json!({"type":"signature_delta","signature":block["signature"]}),
+                        ]
+                    }
+                    "redacted_thinking" => vec![],
+                    "tool_use" => {
+                        start["input"] = json!({});
+                        vec![
+                            json!({"type":"input_json_delta","partial_json":block["input"].to_string()}),
+                        ]
+                    }
+                    kind => panic!("unsupported G0 SSE block: {kind}"),
+                };
+                send(
+                    "content_block_start",
+                    json!({"type":"content_block_start","index":index,"content_block":start}),
+                );
+                for delta in deltas {
+                    send(
+                        "content_block_delta",
+                        json!({"type":"content_block_delta","index":index,"delta":delta}),
+                    );
+                }
+                send(
+                    "content_block_stop",
+                    json!({"type":"content_block_stop","index":index}),
+                );
+            }
+        }
     }
-    let stop = if matches!(reply, Reply::Tools(_)) {
-        "tool_use"
-    } else {
-        "end_turn"
+    let has_tools = match reply {
+        Reply::Tools(_) => true,
+        Reply::Blocks(blocks) => blocks.iter().any(|b| b["type"] == "tool_use"),
+        Reply::Text(_) => false,
     };
+    let stop = if has_tools { "tool_use" } else { "end_turn" };
     send(
         "message_delta",
         json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":4}}),

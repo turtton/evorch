@@ -12,6 +12,9 @@ pub struct WithoutArtifactTool(
     pub Arc<dyn runtime::AgentModel>,
     pub Arc<std::sync::atomic::AtomicBool>,
     pub &'static [&'static str],
+    /// Definitions the previous build offered for tools that already existed then; while the
+    /// switch is on they replace the current ones of the same name.
+    pub Vec<providers::ToolSpec>,
 );
 
 /// Runs that were served the hidden catalog in this process.
@@ -42,7 +45,13 @@ impl WithoutArtifactTool {
         tools
             .iter()
             .filter(|tool| !(hidden && self.2.iter().any(|name| tool.name.ends_with(name))))
-            .cloned()
+            .map(|tool| {
+                self.3
+                    .iter()
+                    .find(|old| hidden && old.name == tool.name)
+                    .unwrap_or(tool)
+                    .clone()
+            })
             .collect()
     }
 }

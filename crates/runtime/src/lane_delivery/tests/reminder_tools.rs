@@ -16,6 +16,7 @@ struct ToolHost {
     writer: storage::StorageHandle,
     now: AtomicI64,
     archived: AtomicBool,
+    zone: Mutex<Option<String>>,
 }
 impl LaneDeliveryHost for ToolHost {
     fn resolve(&self, thread: &str) -> Result<LaneDeliveryTarget, LaneDeliveryNack> {
@@ -38,6 +39,9 @@ impl LaneDeliveryHost for ToolHost {
     fn now_ns(&self) -> i64 {
         self.now.load(Ordering::SeqCst)
     }
+    fn host_zone(&self) -> Option<String> {
+        self.zone.lock().unwrap().clone()
+    }
 }
 
 struct Run {
@@ -57,6 +61,7 @@ impl Run {
             writer: f.storage.handle(),
             now: AtomicI64::new(START),
             archived: AtomicBool::new(false),
+            zone: Mutex::new(Some("UTC".into())),
         });
         *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
         Self {
@@ -670,4 +675,344 @@ async fn a_null_time_is_still_an_omitted_one_and_an_uppercase_or_lowercase_t_is_
         .await;
     assert_eq!(second["due_at"], iso(START + 20 * MIN));
     assert_eq!(r.rows(), 2);
+}
+
+const HOUR: i64 = 60 * 60_000_000_000;
+
+impl Run {
+    fn zone(&self, zone: Option<&str>) {
+        *self.host.zone.lock().unwrap() = zone.map(str::to_owned);
+    }
+    fn human_series(&self, key: &str, rule: &str, count: u32) -> Reminder {
+        self.writer()
+            .create_reminder_series(
+                NewReminderSeries {
+                    project_id: "project".into(),
+                    thread_id: THREAD.into(),
+                    creator: ReminderCreator::Human,
+                    creation_key: key.into(),
+                    body: format!("human series {key}"),
+                    pattern: ReminderPattern::parse(rule).unwrap(),
+                    timezone: None,
+                    host_zone: Some("UTC".into()),
+                    end: ReminderEnd::Count(count),
+                },
+                self.now(),
+                self.writer().observe_reminder_archive().unwrap(),
+            )
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_agent_registers_lists_and_cancels_a_recurring_reminder_by_its_series_id() {
+    let mut r = Run::new().await;
+    r.zone(Some("Asia/Tokyo"));
+    // START is Thursday 09:16 in Tokyo, so the first weekday 09:00 is Friday.
+    let weekday = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "weekday check", "repeat": "Mon-Fri 09:00", "count": 3}),
+        )
+        .await;
+    assert_eq!(weekday["state"], "scheduled");
+    assert_eq!(weekday["due_at"], "1970-01-02T00:00:00Z");
+    assert_eq!(
+        weekday["repeat"],
+        json!({"rule": "Mon-Fri 09:00", "timezone": "Asia/Tokyo", "zone_origin": "host",
+               "end": {"count": 3}})
+    );
+    assert!(weekday.get("warning").is_none(), "{weekday}");
+    // Cron is the same rule once normalized; an explicit zone is kept as given.
+    let cron = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "cron", "repeat": "0 9 * * 1,3", "timezone": "America/New_York",
+                   "until": "1970-02-01T00:00:00Z"}),
+        )
+        .await;
+    assert_eq!(cron["due_at"], "1970-01-05T14:00:00Z");
+    assert_eq!(cron["repeat"]["rule"], "Mon,Wed 09:00");
+    assert_eq!(cron["repeat"]["zone_origin"], "explicit");
+    assert_eq!(
+        cron["repeat"]["end"],
+        json!({"until": "1970-02-01T00:00:00Z"})
+    );
+    assert_eq!(r.rows(), 2, "a series is one row at a time");
+
+    let list = r.ok(LIST, json!({})).await;
+    let items = list["reminders"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let entry = items.iter().find(|i| i["id"] == weekday["id"]).unwrap();
+    assert_eq!(entry["occurrence"], 1);
+    assert_eq!(entry["repeat"]["rule"], "Mon-Fri 09:00");
+    assert_eq!(entry["source"], "agent");
+
+    let cancelled = r.ok(CANCEL, json!({"reminder_id": weekday["id"]})).await;
+    assert_eq!(
+        cancelled,
+        json!({"id": weekday["id"], "state": "cancelled"})
+    );
+    assert_eq!(r.read(&weekday["id"]).state, ReminderState::Cancelled);
+    let again = r.ok(CANCEL, json!({"reminder_id": weekday["id"]})).await;
+    assert_eq!(again, cancelled, "a repeated cancel is the same answer");
+    let list = r.ok(LIST, json!({})).await;
+    assert_eq!(list["reminders"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_interval_rule_starts_one_interval_from_now_and_takes_no_zone() {
+    let mut r = Run::new().await;
+    let body = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "poll", "repeat": "every 3h", "count": 4}),
+        )
+        .await;
+    assert_eq!(body["due_at"], iso(START + 3 * HOUR));
+    assert_eq!(
+        body["repeat"],
+        json!({"rule": "every 3h", "timezone": null, "zone_origin": null,
+               "end": {"count": 4}})
+    );
+    // An occurrence exactly at `until` counts.
+    let exact = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "edge", "repeat": "every 2h", "until": iso(START + 2 * HOUR)}),
+        )
+        .await;
+    assert_eq!(exact["due_at"], iso(START + 2 * HOUR));
+    let zoned = r
+        .refused(
+            SCHEDULE,
+            json!({"body": "x", "repeat": "every 2h", "timezone": "UTC", "count": 2}),
+        )
+        .await;
+    assert_eq!(zoned["code"], "zone_not_applicable", "{zoned}");
+}
+
+#[tokio::test]
+async fn a_weekday_rule_without_a_zone_uses_the_host_zone_or_says_it_fell_back_to_utc() {
+    let mut r = Run::new().await;
+    let input = |body: &str| json!({"body": body, "repeat": "daily 09:00", "count": 2});
+    r.zone(Some("Asia/Tokyo"));
+    let host = r.ok(SCHEDULE, input("host")).await;
+    assert_eq!(host["repeat"]["timezone"], "Asia/Tokyo");
+    assert_eq!(host["repeat"]["zone_origin"], "host");
+    // The host's zone cannot be read, or is not in the zone database: UTC, and it says so.
+    for unknown in [None, Some("Not/AZone")] {
+        r.zone(unknown);
+        let body = r.ok(SCHEDULE, input(&format!("{unknown:?}"))).await;
+        assert_eq!(body["repeat"]["timezone"], "UTC", "{body}");
+        assert_eq!(body["repeat"]["zone_origin"], "utc_fallback", "{body}");
+        assert!(body["warning"].as_str().unwrap().contains("UTC"), "{body}");
+        r.ok(CANCEL, json!({"reminder_id": body["id"]})).await;
+    }
+    // An explicit zone that is not IANA never falls back.
+    let bad = r
+        .refused(
+            SCHEDULE,
+            json!({"body": "x", "repeat": "daily 09:00", "timezone": "Mars/Base", "count": 2}),
+        )
+        .await;
+    assert_eq!(bad["code"], "invalid_zone", "{bad}");
+}
+
+#[tokio::test]
+async fn a_resent_series_registration_keeps_its_original_zone_and_first_time() {
+    let mut r = Run::new().await;
+    r.zone(Some("Asia/Tokyo"));
+    let input = json!({"body": "once", "repeat": "Mon-Fri 09:00", "count": 3});
+    let (failed, first) = r.call_as("series-call", SCHEDULE, input.clone()).await;
+    assert!(!failed, "{first}");
+    // The host's zone and the clock have moved on; the retry is still the first answer.
+    r.zone(Some("Europe/London"));
+    r.host.now.store(START + 10 * MIN, Ordering::SeqCst);
+    let (failed, again) = r.call_as("series-call", SCHEDULE, input).await;
+    assert!(!failed, "{again}");
+    assert_eq!(again["id"], first["id"]);
+    assert_eq!(again["due_at"], first["due_at"]);
+    assert_eq!(again["repeat"], first["repeat"]);
+    assert_eq!(r.rows(), 1);
+    let (failed, other) = r
+        .call_as(
+            "series-call",
+            SCHEDULE,
+            json!({"body": "once", "repeat": "Mon-Fri 10:00", "count": 3}),
+        )
+        .await;
+    assert!(failed);
+    assert_eq!(other["code"], "operation_conflict");
+}
+
+#[tokio::test]
+async fn the_recurrence_arguments_are_refused_with_a_code_that_says_what_to_fix() {
+    let mut r = Run::new().await;
+    let cases = [
+        (
+            json!({"body": "x", "repeat": "every 3h"}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "repeat": "every 3h", "count": 2, "until": iso(START + 9 * HOUR)}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "after": "1h", "repeat": "every 3h", "count": 2}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "after": "1h", "count": 2}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "after": "1h", "timezone": "UTC"}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "due_at": iso(START + 9 * HOUR), "until": iso(START + 9 * HOUR)}),
+            "invalid_arguments",
+        ),
+        (
+            json!({"body": "x", "repeat": "*/5 * * * *", "count": 2}),
+            "invalid_repeat",
+        ),
+        (
+            json!({"body": "x", "repeat": "0 9 1 * *", "count": 2}),
+            "invalid_repeat",
+        ),
+        (
+            json!({"body": "x", "repeat": "@daily", "count": 2}),
+            "invalid_repeat",
+        ),
+        (
+            json!({"body": "x", "repeat": "every 30m", "count": 2}),
+            "invalid_repeat",
+        ),
+        (
+            json!({"body": "x", "repeat": "every 3 hours", "count": 2}),
+            "invalid_repeat",
+        ),
+        (
+            json!({"body": "x", "repeat": "Sat-Mon 09:00", "count": 2}),
+            "invalid_repeat",
+        ),
+        (
+            json!({"body": "x", "repeat": "every 7d", "count": 30}),
+            "beyond_horizon",
+        ),
+        (
+            json!({"body": "x", "repeat": "every 2h", "until": iso(START + HOUR)}),
+            "no_occurrence",
+        ),
+        (
+            json!({"body": "x", "repeat": "every 2h", "until": "next week"}),
+            "invalid_until",
+        ),
+    ];
+    for (input, code) in cases {
+        let body = r.refused(SCHEDULE, input.clone()).await;
+        assert_eq!(body["code"], code, "{input}: {body}");
+        assert_eq!(body["now"], iso(START));
+        if code == "invalid_repeat" {
+            assert!(
+                body["message"].as_str().unwrap().contains('`'),
+                "the refusal quotes a correct form: {body}"
+            );
+        }
+    }
+    // The schema bounds the free-text fields before the handler runs.
+    for input in [
+        json!({"body": "x", "repeat": "e".repeat(129), "count": 2}),
+        json!({"body": "x", "repeat": "every 3h", "count": 2, "timezone": "z".repeat(65)}),
+        json!({"body": "x", "repeat": "every 3h", "count": 0}),
+        json!({"body": "x", "repeat": "every 3h", "count": 31}),
+        json!({"body": "x", "repeat": "every 3h", "count": 18446744073709551615u64}),
+    ] {
+        r.refused(SCHEDULE, input).await;
+    }
+    assert_eq!(r.rows(), 0);
+    // 30 occurrences a day apart end inside the 180 days.
+    r.ok(
+        SCHEDULE,
+        json!({"body": "ok", "repeat": "every 1d", "count": 30}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_series_takes_one_slot_and_an_agent_may_hold_two() {
+    let mut r = Run::new().await;
+    for n in 0..2 {
+        r.ok(
+            SCHEDULE,
+            json!({"body": format!("s{n}"), "repeat": "every 3h", "count": 30}),
+        )
+        .await;
+    }
+    let third = r
+        .refused(
+            SCHEDULE,
+            json!({"body": "s3", "repeat": "every 3h", "count": 30}),
+        )
+        .await;
+    assert_eq!(third["code"], "agent_series_limit", "{third}");
+    // Two series and six one-time reminders fill the eight slots: a series is one each.
+    for n in 0..6 {
+        r.ok(SCHEDULE, json!({"body": format!("n{n}"), "after": "1h"}))
+            .await;
+    }
+    let full = r
+        .refused(SCHEDULE, json!({"body": "ninth", "after": "1h"}))
+        .await;
+    assert_eq!(full["code"], "active_limit", "{full}");
+    assert_eq!(r.rows(), 8);
+}
+
+#[tokio::test]
+async fn a_series_a_person_registered_is_listed_but_not_cancelled_by_an_agent() {
+    let mut r = Run::new().await;
+    let human = r.human_series("mine", "every 2h", 3);
+    let list = r.ok(LIST, json!({})).await;
+    let items = list["reminders"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], human.id);
+    assert_eq!(items[0]["source"], "user");
+    assert_eq!(items[0]["repeat"]["rule"], "every 2h");
+    let refused = r.refused(CANCEL, json!({"reminder_id": human.id})).await;
+    assert_eq!(refused["code"], "unknown_reminder", "{refused}");
+    assert_eq!(r.read(&json!(human.id)).state, ReminderState::Scheduled);
+}
+
+#[tokio::test]
+async fn a_row_whose_recurrence_does_not_read_is_listed_as_invalid_and_hides_the_others_nothing() {
+    let mut r = Run::new().await;
+    let good = r
+        .ok(SCHEDULE, json!({"body": "fine", "after": "10m"}))
+        .await;
+    let series = r
+        .ok(
+            SCHEDULE,
+            json!({"body": "secret rule text", "repeat": "every 3h", "count": 3}),
+        )
+        .await;
+    r.f.sql(&format!(
+        "UPDATE reminders SET recurrence='not json' WHERE id='{}'",
+        series["id"].as_str().unwrap()
+    ));
+    let list = r.ok(LIST, json!({})).await;
+    let items = list["reminders"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        2,
+        "one unreadable row does not fail the listing"
+    );
+    let bad = items.iter().find(|i| i["id"] == series["id"]).unwrap();
+    assert_eq!(bad["invalid"], true);
+    assert_eq!(bad["body_preview"], "Invalid reminder data");
+    assert!(bad.get("repeat").is_none(), "{bad}");
+    let fine = items.iter().find(|i| i["id"] == good["id"]).unwrap();
+    assert_eq!(fine["body_preview"], "fine");
+    assert!(fine.get("invalid").is_none());
 }

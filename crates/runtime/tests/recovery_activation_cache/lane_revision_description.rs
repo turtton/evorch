@@ -196,6 +196,7 @@ pub(super) enum Case {
     Revisions,
     ListClosed,
     ReminderTools,
+    ReminderRecurrence,
 }
 
 /// Send under the predecessor catalog, stop, resume the same database under the current
@@ -205,6 +206,7 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
         Case::Revisions => legacy_call(),
         Case::ListClosed => super::lane_list_closed_schema::legacy_call(),
         Case::ReminderTools => super::reminder_tools_schema::legacy_call(),
+        Case::ReminderRecurrence => super::reminder_recurrence_schema::legacy_call(),
     };
     let mut h = harness_with_wire(
         wire,
@@ -232,6 +234,7 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
         lane_revisions: matches!(case, Case::Revisions),
         lane_list_closed: matches!(case, Case::ListClosed),
         reminder_tools: matches!(case, Case::ReminderTools),
+        reminder_recurrence: matches!(case, Case::ReminderRecurrence),
         ..Default::default()
     });
     let (old, _model, mut receiver) = process_with_catalog(
@@ -263,6 +266,7 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
         Case::Revisions => old_tools(&successor),
         Case::ListClosed => super::lane_list_closed_schema::old_tools(&successor),
         Case::ReminderTools => super::reminder_tools_schema::old_tools(&successor),
+        Case::ReminderRecurrence => super::reminder_recurrence_schema::old_tools(&successor),
     });
     let (new, _model, mut receiver) =
         process_with_read(&h, &current, &db, &config, Arc::new(BulkRead));
@@ -299,6 +303,13 @@ pub(super) async fn non_handoff_restart(wire: Wire, case: Case) {
             &successor,
         ),
         Case::ReminderTools => super::reminder_tools_schema::assert_transition(
+            wire,
+            &requests,
+            3,
+            &old_catalog,
+            &successor,
+        ),
+        Case::ReminderRecurrence => super::reminder_recurrence_schema::assert_transition(
             wire,
             &requests,
             3,

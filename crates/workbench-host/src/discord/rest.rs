@@ -83,6 +83,14 @@ pub enum RestError {
     /// The request could not be built, or the client could not be created.
     #[error("the Discord request could not be built")]
     InvalidRequest,
+    /// The credential stored now is not the one this transport was made with (the entry is
+    /// gone, locked or replaced). Nothing was sent, and this transport never sends again.
+    #[error("the stored Discord credential is no longer the one this connection was made with")]
+    CredentialLost,
+    /// The caller's last authorization (Stop, expiry, a changed binding) refused the send, which
+    /// was the last thing asked before the request would have left. Nothing was sent.
+    #[error("the send was no longer authorized")]
+    NotAuthorized,
     /// Discord answers the history of a channel the bot may not read with an empty list,
     /// so an empty answer proves nothing. This says the bot lacks `VIEW_CHANNEL` or
     /// `READ_MESSAGE_HISTORY` there, or that the permission could not be confirmed. The
@@ -118,12 +126,24 @@ pub(crate) struct Call {
     pub success_body_optional: bool,
 }
 
+/// Says whether the credential stored now is the one a transport was made with. It reads the
+/// keyring afresh on every call and keeps nothing: no value, no earlier answer.
+#[async_trait::async_trait]
+pub trait CredentialGuard: Send + Sync + 'static {
+    async fn holds(&self) -> bool;
+}
+
 pub(crate) struct DiscordRest {
     client: reqwest::Client,
     base: String,
     token: BotToken,
     limits: Mutex<RateLimits>,
     unauthorized: AtomicBool,
+    /// The production transport cannot be made without a guard. Once a check fails the
+    /// transport stays failed: a later success (the entry came back) revives nothing, a new
+    /// connection verifies the bot and the channel again.
+    guard: Option<std::sync::Arc<dyn CredentialGuard>>,
+    credential_lost: AtomicBool,
 }
 
 impl fmt::Debug for DiscordRest {
@@ -136,12 +156,15 @@ impl fmt::Debug for DiscordRest {
 
 impl DiscordRest {
     /// The production transport: HTTPS to [`API_ORIGIN`] only.
-    pub(crate) fn new(token: BotToken) -> Result<Self, RestError> {
+    pub(crate) fn new(
+        token: BotToken,
+        guard: std::sync::Arc<dyn CredentialGuard>,
+    ) -> Result<Self, RestError> {
         let client = base_builder()
             .https_only(true)
             .build()
             .map_err(|_| RestError::InvalidRequest)?;
-        Ok(Self::with_client(client, API_ORIGIN, token))
+        Ok(Self::with_client(client, API_ORIGIN, token, Some(guard)))
     }
 
     /// A transport for a mock Discord on the loopback interface. Only test builds have
@@ -152,6 +175,7 @@ impl DiscordRest {
         origin: &str,
         token: BotToken,
         timeout: Duration,
+        guard: Option<std::sync::Arc<dyn CredentialGuard>>,
     ) -> Result<Self, RestError> {
         let is_loopback = origin
             .strip_prefix("http://127.0.0.1:")
@@ -164,16 +188,23 @@ impl DiscordRest {
             .timeout(timeout)
             .build()
             .map_err(|_| RestError::InvalidRequest)?;
-        Ok(Self::with_client(client, origin, token))
+        Ok(Self::with_client(client, origin, token, guard))
     }
 
-    fn with_client(client: reqwest::Client, origin: &str, token: BotToken) -> Self {
+    fn with_client(
+        client: reqwest::Client,
+        origin: &str,
+        token: BotToken,
+        guard: Option<std::sync::Arc<dyn CredentialGuard>>,
+    ) -> Self {
         Self {
             client,
             base: format!("{origin}{API_PREFIX}"),
             token,
             limits: Mutex::new(RateLimits::default()),
             unauthorized: AtomicBool::new(false),
+            guard,
+            credential_lost: AtomicBool::new(false),
         }
     }
 
@@ -183,8 +214,35 @@ impl DiscordRest {
 
     /// Send one call and return the body of a success.
     pub(crate) async fn execute(&self, call: Call) -> Result<Vec<u8>, RestError> {
+        self.execute_gated(call, None).await
+    }
+
+    /// [`Self::execute`] that also asks `gate` once more, synchronously, right before the
+    /// request leaves and after every wait this call makes (the keyring check included): a
+    /// `false` sends nothing. A caller that must not send after a Stop or a lapse puts its
+    /// last authorization here.
+    pub(crate) async fn execute_gated(
+        &self,
+        call: Call,
+        gate: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Vec<u8>, RestError> {
         if self.unauthorized.load(Ordering::Acquire) {
             return Err(RestError::Unauthorized);
+        }
+        // The credential of this very request: read from the keyring now and compared with the
+        // one this transport was made with. Every request passes here, the first call of
+        // `verify` and an approved reply included; nothing is cached.
+        if self.credential_lost.load(Ordering::Acquire) {
+            return Err(RestError::CredentialLost);
+        }
+        if let Some(guard) = &self.guard
+            && !guard.holds().await
+        {
+            self.credential_lost.store(true, Ordering::Release);
+            return Err(RestError::CredentialLost);
+        }
+        if self.credential_lost.load(Ordering::Acquire) {
+            return Err(RestError::CredentialLost);
         }
         if let Some(error) = self.limits().blocked(&call.route, Instant::now()) {
             return Err(error);
@@ -203,6 +261,9 @@ impl DiscordRest {
         if let Some(body) = &call.body {
             let bytes = serde_json::to_vec(body).map_err(|_| RestError::InvalidRequest)?;
             request = request.header(CONTENT_TYPE, "application/json").body(bytes);
+        }
+        if gate.is_some_and(|gate| !gate()) {
+            return Err(RestError::NotAuthorized);
         }
         let response = request
             .send()
@@ -628,6 +689,7 @@ mod tests {
             "http://127.0.0.1:1",
             BotToken::for_test("secret-token-value-1234"),
             Duration::from_secs(1),
+            None,
         )
         .unwrap();
         assert!(!format!("{transport:?}").contains("secret-token-value-1234"));
@@ -648,7 +710,8 @@ mod tests {
                 DiscordRest::for_loopback_mock(
                     origin,
                     BotToken::for_test("a.b.c"),
-                    Duration::from_secs(1)
+                    Duration::from_secs(1),
+                    None
                 )
                 .is_err(),
                 "{origin}"

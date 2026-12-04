@@ -108,10 +108,22 @@ async fn run_async(root: PathBuf) {
     .unwrap();
     let predecessor_catalog = std::env::var("EVORCH_EXEC_CACHE_OLD_CATALOG").unwrap();
     let reminder_tools = predecessor_catalog == "reminder-tools";
-    let old_catalog = predecessor_catalog == "1" || reminder_tools;
+    let reminder_recurrence = predecessor_catalog == "reminder-recurrence";
+    let old_catalog = predecessor_catalog == "1" || reminder_tools || reminder_recurrence;
     let before_setup_catalog = predecessor_catalog == "before-setup";
+    // The three tools as the single-time build offered them, recorded from origin/main 29e8ef9f.
+    let recorded: Vec<providers::ToolSpec> = if reminder_recurrence {
+        serde_json::from_str(include_str!(
+            "../../../runtime/tests/recovery_activation_cache/predecessor-reminder-tools.json"
+        ))
+        .unwrap()
+    } else {
+        Vec::new()
+    };
     let hidden: &'static [&'static str] = if reminder_tools {
         &["schedule_reminder", "list_reminders", "cancel_reminder"]
+    } else if reminder_recurrence {
+        &[]
     } else {
         &[runtime::artifacts::INSPECT_ARTIFACT]
     };
@@ -119,6 +131,7 @@ async fn run_async(root: PathBuf) {
         model,
         Arc::new(AtomicBool::new(old_catalog)),
         hidden,
+        recorded.clone(),
     ));
     let bootstrap = BootstrapOptions {
         config_dir: config_dir.clone(),
@@ -179,6 +192,11 @@ async fn run_async(root: PathBuf) {
             hidden
         };
         catalog.retain(|tool| !omitted.contains(&tool.name.as_str()));
+        for tool in &mut catalog {
+            if let Some(old) = recorded.iter().find(|old| old.name == tool.name) {
+                *tool = old.clone();
+            }
+        }
         host.runtime
             .set_restart_builtin_catalog_for_fixture(catalog)
             .unwrap();

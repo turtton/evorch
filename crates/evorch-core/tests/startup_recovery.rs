@@ -396,6 +396,7 @@ async fn open(
             model,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             &[runtime::artifacts::INSPECT_ARTIFACT],
+            Vec::new(),
         ))
     } else {
         model

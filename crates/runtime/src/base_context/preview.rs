@@ -193,6 +193,7 @@ impl AgentRuntime {
                 prompt_len: 0,
                 active_root: active_root.as_deref(),
                 allowed_directories: &allowed_directories,
+                discord_intake: config.purpose.discord_intake().is_some(),
             },
             selected.as_ref(),
         )
