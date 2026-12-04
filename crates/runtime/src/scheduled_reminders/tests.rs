@@ -135,7 +135,12 @@ fn schemas_carry_no_thread_creator_run_or_permission_and_reject_unknown_fields()
         .cloned()
         .collect();
     fields.sort();
-    assert_eq!(fields, ["after", "body", "due_at"]);
+    assert_eq!(
+        fields,
+        [
+            "after", "body", "count", "due_at", "repeat", "timezone", "until"
+        ]
+    );
     assert_eq!(schedule.input_schema["required"], json!(["body"]));
     assert_eq!(spec(LIST).input_schema["properties"], json!({}));
     assert_eq!(

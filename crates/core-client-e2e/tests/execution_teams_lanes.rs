@@ -2290,6 +2290,158 @@ async fn a_boundary_learning_stage_follows_its_job_from_extracting_to_done_witho
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scheduled_reminder_series_registers_lists_reads_back_and_cancels_over_the_wire() {
+    use workbench_protocol::{commands::CommandResult, conversation::*};
+    let w = start().await;
+    let thread = ThreadId::new(LEAD).unwrap();
+    let schedule = |operation: &str, rule: &str, timezone: Option<&str>, end: ReminderEnd| {
+        Command::Conversation(ConversationCommand::ScheduleReminder(ScheduleReminder {
+            project: w.project.clone(),
+            thread: thread.clone(),
+            client_operation_id: operation.into(),
+            timing: ReminderTiming::Repeat {
+                rule: rule.into(),
+                timezone: timezone.map(str::to_owned),
+                end,
+            },
+            body: "check the build".into(),
+        }))
+    };
+    let register = |name: &str, command| {
+        let ReplyPayload::Command(saved) = request(&w.backend, name, RequestBody::Command(command))
+        else {
+            panic!("command reply")
+        };
+        match saved.result.as_deref() {
+            Some(CommandResult::Conversation(ConversationResult::ReminderScheduled {
+                id,
+                repeat,
+                ..
+            })) => (id.clone(), repeat.clone()),
+            other => panic!("schedule result: {other:?}"),
+        }
+    };
+    let (every, every_repeat) = register(
+        "series-every",
+        schedule(
+            "op-every",
+            "every 3h",
+            None,
+            ReminderEnd::Count { count: 4 },
+        ),
+    );
+    assert_eq!(
+        every_repeat,
+        Some(ReminderRepeatView::Valid {
+            rule: "every 3h".into(),
+            timezone: None,
+            zone_origin: None,
+            end: ReminderEnd::Count { count: 4 },
+            occurrence: 1,
+        })
+    );
+    let (weekdays, weekday_repeat) = register(
+        "series-weekdays",
+        schedule(
+            "op-weekdays",
+            "0 9 * * 1-5",
+            Some("Asia/Tokyo"),
+            ReminderEnd::Count { count: 5 },
+        ),
+    );
+    let Some(ReminderRepeatView::Valid {
+        rule,
+        timezone,
+        zone_origin,
+        ..
+    }) = weekday_repeat
+    else {
+        panic!("a readable series")
+    };
+    assert_eq!(
+        (rule.as_str(), timezone.as_deref(), zone_origin),
+        (
+            "Mon-Fri 09:00",
+            Some("Asia/Tokyo"),
+            Some(ReminderZoneOrigin::Explicit)
+        )
+    );
+
+    let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::Reminders(active))) =
+        request(
+            &w.backend,
+            "series-list",
+            RequestBody::Query(Query::Conversation(ConversationQuery::ListReminders(
+                ListReminders {
+                    project: w.project.clone(),
+                    thread: thread.clone(),
+                    status: ReminderListStatus::Active,
+                    page: Default::default(),
+                },
+            ))),
+        )
+    else {
+        panic!("list reply")
+    };
+    assert_eq!(active.reminders.items.len(), 2);
+    assert!(active.reminders.items.iter().all(|item| {
+        item.repeat.is_some() && (item.management_id == every || item.management_id == weekdays)
+    }));
+    assert!(!active.default_zone.name.is_empty());
+
+    let ReplyPayload::Query(QueryReply::Conversation(ConversationReply::ReminderTemplate(
+        template,
+    ))) = request(
+        &w.backend,
+        "series-template",
+        RequestBody::Query(Query::Conversation(ConversationQuery::GetReminderTemplate(
+            GetReminderTemplate {
+                project: w.project.clone(),
+                thread: thread.clone(),
+                id: every.clone(),
+            },
+        ))),
+    )
+    else {
+        panic!("template reply")
+    };
+    assert!(template.active);
+    assert_eq!(template.creator, ReminderCreator::Human);
+    assert_eq!(template.body, "check the build");
+    assert_eq!(
+        template.timing,
+        ReminderTiming::Repeat {
+            rule: "every 3h".into(),
+            timezone: None,
+            end: ReminderEnd::Count { count: 4 },
+        }
+    );
+
+    let ReplyPayload::Command(cancelled) = request(
+        &w.backend,
+        "series-cancel",
+        RequestBody::Command(Command::Conversation(ConversationCommand::CancelReminder(
+            CancelReminder {
+                project: w.project.clone(),
+                thread: thread.clone(),
+                id: every.clone(),
+            },
+        ))),
+    ) else {
+        panic!("cancel reply")
+    };
+    assert!(matches!(
+        cancelled.result.as_deref(),
+        Some(CommandResult::Conversation(
+            ConversationResult::ReminderCancelled {
+                state: ReminderState::Cancelled,
+                ..
+            }
+        ))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scheduled_reminder_wire_and_desktop_history_deliver_once_across_reconnect() {
     use workbench_protocol::{
         commands::CommandResult, conversation::*, views::MessageRole, wire::UnixMillis,
@@ -2302,13 +2454,15 @@ async fn scheduled_reminder_wire_and_desktop_history_deliver_once_across_reconne
             thread: thread.clone(),
             client_operation_id: "test-schedule".into(),
             // Take the host's clock as the input to a future deadline. Nothing waits for its passage.
-            due_at: UnixMillis(
-                (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64)
-                    + 86_400_000,
-            ),
+            timing: ReminderTiming::Once {
+                due_at: UnixMillis(
+                    (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64)
+                        + 86_400_000,
+                ),
+            },
             body: body.into(),
         }))
     };

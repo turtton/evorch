@@ -967,23 +967,23 @@ fn cancelling_a_series_never_updates_a_row_outside_its_project_or_authority() {
         };
         let revision_before = revision(target);
 
-        if case != "row id" {
-            let result = h.cancel_reminder("project".into(), "t".into(), first.id.clone(), false);
-            assert_eq!(
-                result,
-                Err(StorageError::ReminderRejected("already_delivered"))
-            );
-            assert_eq!(row_of(&db, target), before);
-            assert_eq!(revision(target), revision_before);
-            assert_eq!(
-                db.count("SELECT COUNT(*) FROM lane_notifications WHERE state='obsolete'"),
-                0
-            );
-            assert_eq!(
-                db.count("SELECT COUNT(*) FROM lane_notifications WHERE state='pending' AND reminder_id IS NOT NULL"),
-                1
-            );
-        }
+        // The stray row of the "row id" case is not a candidate either: the cancel answers for
+        // the delivered first row and leaves it untouched.
+        let result = h.cancel_reminder("project".into(), "t".into(), first.id.clone(), false);
+        assert_eq!(
+            result,
+            Err(StorageError::ReminderRejected("already_delivered"))
+        );
+        assert_eq!(row_of(&db, target), before);
+        assert_eq!(revision(target), revision_before);
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM lane_notifications WHERE state='obsolete'"),
+            0
+        );
+        assert_eq!(
+            db.count("SELECT COUNT(*) FROM lane_notifications WHERE state='pending' AND reminder_id IS NOT NULL"),
+            1
+        );
         let listed = Database::open(&db.config)
             .unwrap()
             .reminder_page("project", "t", true, None, 50)
@@ -1054,7 +1054,12 @@ fn unreadable_series_data_fails_only_its_own_row_before_receipt() {
             .all(|r| matches!(r.series, Some(ReminderSeries::Invalid { .. })))
     );
     assert_eq!(listed[0].management_id(), "bad-rule");
-    assert_eq!(listed[1].management_id(), "ghost");
+    assert_eq!(
+        listed[1].management_id(),
+        "ghost-2",
+        "a stored series id is not trusted"
+    );
+    assert_eq!(listed[2].management_id(), "cross-2");
     assert!(listed[3].series.is_none());
     let tail = Database::open(&db.config)
         .unwrap()
@@ -1204,4 +1209,130 @@ fn a_reminder_pending_before_the_upgrade_is_delivered_once_unchanged() {
     );
     assert_eq!(db.count("SELECT COUNT(*) FROM reminders"), 1);
     assert_eq!(db.count("SELECT COUNT(*) FROM host_input_receipts WHERE prompt_id='harness-notice:reminder:'||?1".replace("?1", &format!("'{id}'")).as_str()), 1);
+}
+
+// Given: a one-time reminder, an open series, a series that has run out, and a series
+//        whose rule no longer reads
+// When: each is read as the template of a re-registration
+// Then: a registration of this project and thread gives its first row and whether anything
+//       of it is still undelivered; a delivery row of a series, another project or thread,
+//       a project the thread has left, and an unknown id give nothing; an unreadable series
+//       is refused as invalid_recurrence; and reading changes no row
+#[test]
+fn a_registration_is_read_for_re_registering_only_inside_its_own_project_and_thread() {
+    let db = Db::new();
+    let storage = db.open();
+    let h = storage.handle();
+    db.thread("t");
+    db.thread("u");
+    let once = add(
+        &h,
+        new("t", "once", REMINDER_MIN_DELAY_NS, "once body".into()),
+        0,
+    )
+    .unwrap();
+    let open = add_series(
+        &h,
+        series("t", "open", "every 1h", ReminderEnd::Count(3)),
+        0,
+    )
+    .unwrap();
+    let ended = add_series(
+        &h,
+        series("t", "ended", "every 1h", ReminderEnd::Count(1)),
+        0,
+    )
+    .unwrap();
+    let read = |project: &str, thread: &str, id: &str| {
+        Database::open(&db.config)
+            .unwrap()
+            .reminder_template(project, thread, id)
+    };
+    let revisions = |db: &Db| {
+        db.sql()
+            .prepare("SELECT id,revision FROM reminders ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+
+    let template = read("project", "t", &once.id).unwrap().unwrap();
+    assert!(template.active);
+    assert_eq!(template.first.body, "once body");
+    assert!(template.first.series.is_none());
+    let template = read("project", "t", &open.id).unwrap().unwrap();
+    assert!(template.active);
+    assert_eq!(
+        schedule_of(&template.first).pattern().to_string(),
+        "every 1h"
+    );
+    assert_eq!(template.first.body, "series body");
+
+    // Everything fires once: the one-time reminder is done, the ended series has no next
+    // row, and the open one has its second.
+    for _ in 0..3 {
+        deliver(&h, "t", HOUR + 500);
+    }
+    assert!(!read("project", "t", &once.id).unwrap().unwrap().active);
+    let second = format!("{}-2", open.id);
+    assert_eq!(row_of(&db, &second).0, "scheduled");
+    assert!(read("project", "t", &open.id).unwrap().unwrap().active);
+    assert!(!read("project", "t", &ended.id).unwrap().unwrap().active);
+    assert_eq!(
+        read("project", "t", &second).unwrap(),
+        None,
+        "a delivery row is not a registration"
+    );
+
+    assert_eq!(read("project", "u", &open.id).unwrap(), None);
+    assert_eq!(read("other", "t", &open.id).unwrap(), None);
+    assert_eq!(read("project", "t", "no-such-id").unwrap(), None);
+    let before = revisions(&db);
+    // The thread moved to another project: the old registrations are not served to it.
+    db.sql()
+        .execute("UPDATE reminders SET project_id='old'", [])
+        .unwrap();
+    for id in [&once.id, &open.id, &ended.id] {
+        assert_eq!(read("project", "t", id).unwrap(), None, "{id}");
+    }
+    db.sql()
+        .execute("UPDATE reminders SET project_id='project'", [])
+        .unwrap();
+    assert_eq!(revisions(&db), before, "reading changes nothing");
+
+    // A later delivery row whose own series data does not read refuses the template too,
+    // although the first row is fine.
+    deliver(&h, "t", 10 * HOUR);
+    let (state, covered, _, _) = row_of(&db, &second);
+    assert_eq!(state, "delivered");
+    assert!(read("project", "t", &open.id).is_ok());
+    db.sql()
+        .execute(
+            "UPDATE reminders SET covered_end_index='x' WHERE id=?1",
+            [&second],
+        )
+        .unwrap();
+    assert_eq!(
+        read("project", "t", &open.id),
+        Err(StorageError::ReminderRejected("invalid_recurrence"))
+    );
+    db.sql()
+        .execute(
+            "UPDATE reminders SET covered_end_index=?2 WHERE id=?1",
+            rusqlite::params![&second, covered],
+        )
+        .unwrap();
+    assert!(read("project", "t", &open.id).is_ok());
+    db.sql()
+        .execute(
+            "UPDATE reminders SET recurrence='garbage' WHERE id=?1",
+            [&open.id],
+        )
+        .unwrap();
+    assert_eq!(
+        read("project", "t", &open.id),
+        Err(StorageError::ReminderRejected("invalid_recurrence"))
+    );
 }

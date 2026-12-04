@@ -11,8 +11,9 @@ use workbench_protocol::handshake::*;
 use workbench_protocol::ids::*;
 use workbench_protocol::namespaces::conversation::{
     CancelReminder, CompactionLiveState, CompactionLiveView, CompactionPath, ComposingPreview,
-    ListReminders, PreparingTool, ReasoningPreview, ReminderListStatus, ReminderPage,
-    ScheduleReminder,
+    GetReminderTemplate, ListReminders, PreparingTool, ReasoningPreview, ReminderCreator,
+    ReminderDefaultZone, ReminderEnd, ReminderListStatus, ReminderPage, ReminderTemplate,
+    ReminderTiming, ReminderZoneOrigin, ScheduleReminder,
 };
 use workbench_protocol::namespaces::{
     ApprovalsCommand, ApprovalsEvent, ApprovalsQuery, ApprovalsReply, ConversationCommand,
@@ -174,7 +175,8 @@ pub fn commands() -> Vec<Command> {
         })),
         Command::Conversation(ConversationCommand::ScheduleReminder(ScheduleReminder {
             project: project(), thread: thread(), client_operation_id: "operation-1".into(),
-            due_at: UnixMillis(1_793_799_134_000), body: "Review the results".into(),
+            timing: ReminderTiming::Once { due_at: UnixMillis(1_793_799_134_000) },
+            body: "Review the results".into(),
         })),
         Command::Conversation(ConversationCommand::CancelReminder(CancelReminder {
             project: project(), thread: thread(), id: ReminderId::new("reminder-1").unwrap(),
@@ -367,6 +369,13 @@ pub fn queries() -> Vec<Query> {
             thread: thread(),
             status: ReminderListStatus::Active,
             page: page_req(),
+        },
+    )));
+    values.push(Query::Conversation(ConversationQuery::GetReminderTemplate(
+        GetReminderTemplate {
+            project: project(),
+            thread: thread(),
+            id: ReminderId::new("reminder-1").unwrap(),
         },
     )));
     values
@@ -750,7 +759,23 @@ pub fn query_replies() -> Vec<QueryReply> {
         QueryReply::Conversation(ConversationReply::InputReceipts(page(vec![receipt()]))),
         QueryReply::Conversation(ConversationReply::Reminders(ReminderPage {
             summary: Default::default(),
+            default_zone: ReminderDefaultZone {
+                name: "Asia/Tokyo".into(),
+                origin: ReminderZoneOrigin::Host,
+            },
             reminders: page(vec![]),
+        })),
+        QueryReply::Conversation(ConversationReply::ReminderTemplate(ReminderTemplate {
+            id: ReminderId::new("reminder-1").unwrap(),
+            active: true,
+            creator: ReminderCreator::Human,
+            body: "Review the results".into(),
+            timing: ReminderTiming::Repeat {
+                rule: "Mon-Fri 09:00".into(),
+                timezone: Some("Asia/Tokyo".into()),
+                end: ReminderEnd::Count { count: 10 },
+            },
+            zone_origin: Some(ReminderZoneOrigin::Host),
         })),
         QueryReply::Projection(ProjectionReply::CommandReceipt(CommandReceipt {
             request_id: request(3),

@@ -1,0 +1,54 @@
+[
+  {
+    "name": "schedule_reminder",
+    "description": "Leave a note for yourself in this conversation thread: when it falls due, the thread's current root agent receives it as a scheduled agent reminder. It is your own note, not a user instruction or a permission; when it arrives, resume work only within the original task scope and under the authority then in effect. Give exactly one of `after` (a delay such as 5m, 24h or 7d: a positive integer without sign or leading zero, then m, h or d; 1d is 24 hours) or `due_at` (an absolute RFC 3339 time with an offset, for example 2030-01-02T03:04:05+09:00). The time must be between 5 minutes and 180 days from now. The body must not be blank and may be at most 2,048 bytes of UTF-8; never put secrets in it. A thread may hold at most 8 undelivered reminders and a reminder you register counts against a limit of 8 per rolling 24 hours that cancelling does not refund. Delivery happens only while evorch is running, so a due reminder can arrive late, and it is never recurring. Returns {id, state, now, due_at} with UTC RFC 3339 times; errors from this tool also report `now`.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Delay from now: a positive integer without sign or leading zero, then m (minutes), h (hours) or d (days; 1d = 24 hours). Matches ^[1-9][0-9]*(m|h|d)$. Give this or due_at, not both.",
+          "type": "string"
+        },
+        "body": {
+          "description": "What to remember: a short, self-contained note. At most 2,048 bytes; no secrets.",
+          "type": "string"
+        },
+        "due_at": {
+          "description": "Absolute due time as RFC 3339 with an explicit offset or Z. Give this or after, not both.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "body"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_reminders",
+    "description": "List the undelivered reminders (scheduled or waiting to be delivered) of this conversation thread, at most 8: id, due time, source (agent or user), hold reason if any and a bounded preview of the body. Delivered, cancelled and failed reminders are not listed. Takes no arguments.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    }
+  },
+  {
+    "name": "cancel_reminder",
+    "description": "Cancel an undelivered reminder in this thread that an agent registered. A reminder the user registered, one in another thread, and one already delivered cannot be cancelled with this tool. Returns {id, state}.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "reminder_id": {
+          "description": "The id from schedule_reminder or list_reminders.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reminder_id"
+      ],
+      "type": "object"
+    }
+  }
+]

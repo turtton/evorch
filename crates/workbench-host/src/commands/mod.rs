@@ -96,6 +96,7 @@ pub struct CommandService {
     memory_config: Option<storage::StorageConfig>,
     reminder_writer: Option<storage::StorageHandle>,
     sidebar_path: Option<PathBuf>,
+    host_zone: Option<crate::lane_delivery::HostZoneSource>,
     recovering_roots: recovery::PendingRoots,
     runtime: AgentRuntime,
     shell_cwd: Option<PathBuf>,
@@ -131,6 +132,7 @@ impl CommandService {
             memory_config: None,
             reminder_writer: None,
             sidebar_path: None,
+            host_zone: None,
             runtime,
             recovering_roots: Default::default(),
             shell_cwd: None,
@@ -160,7 +162,18 @@ impl CommandService {
             self.memory_config.clone(),
             self.reminder_writer.clone(),
             self.sidebar_path.clone(),
+            self.host_zone.clone(),
         )
+    }
+
+    /// Replace the operating system as the source of the host's own zone.
+    #[cfg(test)]
+    pub(crate) fn with_host_zone(
+        mut self,
+        zone: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.host_zone = Some(Arc::new(zone));
+        self
     }
 
     // Share the single storage writer; reminder registration and archive fences

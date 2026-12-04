@@ -3,10 +3,13 @@
 
 use crate::lane_delivery::LaneDeliveryClaim;
 pub use reminder_schedule::{
-    Aggregate, End as ReminderEnd, Pattern as ReminderPattern, Schedule as ReminderSchedule,
-    ScheduleError,
+    Aggregate, End as ReminderEnd, Pattern as ReminderPattern, ResolvedZone,
+    Schedule as ReminderSchedule, ScheduleError, ZoneOrigin,
 };
 use serde::{Deserialize, Serialize};
+
+/// What a listing says in place of a row whose series data cannot be read.
+pub const INVALID_REMINDER_DATA: &str = "Invalid reminder data";
 
 pub const REMINDER_ACTIVE_LIMIT: u32 = 8;
 /// Recurring series an agent has open on one thread, across runs. Each takes one of the
@@ -80,6 +83,20 @@ sql_enum!(ReminderState {
     Scheduled => "scheduled", Pending => "pending", Delivered => "delivered",
     Cancelled => "cancelled", Failed => "failed",
 });
+impl ReminderState {
+    pub const fn is_undelivered(self) -> bool {
+        matches!(self, Self::Scheduled | Self::Pending)
+    }
+}
+
+/// What a person re-registers from: the registration's first row, which keeps the
+/// original text, registrant and rule, and whether anything of it is still undelivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReminderTemplate {
+    pub first: Reminder,
+    pub active: bool,
+}
+
 sql_enum!(ReminderDelay {
     StartupOverdue => "startup_overdue", Archived => "archived", Stopped => "stopped",
     TurnBoundary => "turn_boundary", Retry => "retry",
@@ -148,13 +165,12 @@ pub struct Reminder {
 
 impl Reminder {
     /// What a registration, a listing and a cancel call this reminder: the series id for a
-    /// recurring one, otherwise its own id. `id` is the delivery row.
+    /// readable recurring one, otherwise its own id. `id` is the delivery row. A row whose
+    /// series data does not read gets its own id only: the series id it stores cannot be
+    /// trusted to name a series of this thread, so it is never offered for cancelling.
     pub fn management_id(&self) -> &str {
         match &self.series {
             Some(ReminderSeries::Valid(row)) => &row.series_id,
-            Some(ReminderSeries::Invalid {
-                series_id: Some(id),
-            }) => id,
             _ => &self.id,
         }
     }
@@ -261,6 +277,21 @@ impl crate::Database {
         prompt_id: &str,
     ) -> Result<Option<Reminder>, crate::StorageError> {
         crate::repo::reminders::for_delivery_receipt(&self.conn, prompt_id)
+    }
+
+    /// The registration `id` names in `project`/`thread`, for re-registering; `None` when
+    /// there is none there. A series whose data does not read is `ReminderRejected`
+    /// (`invalid_recurrence`).
+    ///
+    /// # Errors
+    /// Returns an error if SQLite access fails or the series data is unreadable.
+    pub fn reminder_template(
+        &self,
+        project: &str,
+        thread: &str,
+        id: &str,
+    ) -> Result<Option<ReminderTemplate>, crate::StorageError> {
+        crate::repo::reminders::template(&self.conn, project, thread, id)
     }
 
     pub fn reminder_page(

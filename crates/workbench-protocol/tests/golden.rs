@@ -430,7 +430,8 @@ fn views_golden() {
             });
             row.role = MessageRole::Reminder;
             row.reminder = Some(Box::new(ReminderDeliveryView {
-                id: workbench_protocol::ids::ReminderId::new("reminder-1").unwrap(),
+                id: workbench_protocol::ids::ReminderId::new("reminder-1-3").unwrap(),
+                management_id: workbench_protocol::ids::ReminderId::new("reminder-1").unwrap(),
                 creator: ReminderCreator::Human,
                 due_at: UnixMillis(1_793_799_134_000),
                 delivered_at: UnixMillis(1_793_799_135_200),
@@ -438,6 +439,12 @@ fn views_golden() {
                 delay_reason: Some(ReminderDelayReason::TurnBoundary),
                 receiver_run: row.run.clone(),
                 wake: ReminderWake::Running,
+                occurrences: Some(ReminderOccurrences {
+                    first_index: 3,
+                    last_index: 4,
+                    covered_count: 2,
+                    last_due_at: UnixMillis(1_793_799_194_000),
+                }),
             }));
             row.validate().unwrap();
             workbench_protocol::queries::QueryReply::Conversation(
@@ -449,6 +456,7 @@ fn views_golden() {
             )
         })],
     );
+    check("reminder_recurrence", reminder_recurrence_samples());
     check(
         "branch_events",
         vec![
@@ -553,4 +561,77 @@ fn u64_values_are_decimal_strings_beyond_2_pow_53() {
         serde_json::from_value::<Revision>(Value::String("0".into())).unwrap(),
         Revision(0)
     );
+}
+
+/// The two timings and the recurrence a listed row can carry: each kind of end, a zone
+/// that came from the host or from the UTC fallback, and a row whose data does not read.
+fn reminder_recurrence_samples() -> Vec<(String, Value)> {
+    use workbench_protocol::{conversation::*, ids::ReminderId};
+    let view = |repeat| ReminderView {
+        id: ReminderId::new("reminder-1-2").unwrap(),
+        management_id: ReminderId::new("reminder-1").unwrap(),
+        body: "Review the results".into(),
+        creator: ReminderCreator::Human,
+        due_at: UnixMillis(1_793_799_134_000),
+        state: ReminderState::Scheduled,
+        revision: Revision(3),
+        held: None,
+        failure: None,
+        delivery: None,
+        repeat: Some(repeat),
+    };
+    let until = ReminderEnd::Until {
+        until: UnixMillis(1_794_000_000_000),
+    };
+    fn to(value: &impl Serialize) -> Value {
+        serde_json::to_value(value).unwrap()
+    }
+    vec![
+        (
+            "timing_once".into(),
+            to(&ReminderTiming::Once {
+                due_at: UnixMillis(1_793_799_134_000),
+            }),
+        ),
+        (
+            "timing_repeat_count_default_zone".into(),
+            to(&ReminderTiming::Repeat {
+                rule: "0 9 * * 1-5".into(),
+                timezone: None,
+                end: ReminderEnd::Count { count: 10 },
+            }),
+        ),
+        (
+            "timing_repeat_until_zone".into(),
+            to(&ReminderTiming::Repeat {
+                rule: "every 3h".into(),
+                timezone: Some("Asia/Tokyo".into()),
+                end: until,
+            }),
+        ),
+        (
+            "view_interval".into(),
+            to(&view(ReminderRepeatView::Valid {
+                rule: "every 3h".into(),
+                timezone: None,
+                zone_origin: None,
+                end: ReminderEnd::Count { count: 6 },
+                occurrence: 2,
+            })),
+        ),
+        (
+            "view_weekday_utc_fallback".into(),
+            to(&view(ReminderRepeatView::Valid {
+                rule: "Mon-Fri 09:00".into(),
+                timezone: Some("UTC".into()),
+                zone_origin: Some(ReminderZoneOrigin::UtcFallback),
+                end: until,
+                occurrence: 2,
+            })),
+        ),
+        (
+            "view_invalid_recurrence".into(),
+            to(&view(ReminderRepeatView::Invalid)),
+        ),
+    ]
 }
