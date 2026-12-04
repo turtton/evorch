@@ -1,0 +1,310 @@
+[
+  {
+    "name": "lane_open",
+    "description": "Open an independent Orchestrator lane from an agent-authored brief; does not transfer this lead's goal or ownership. Workspace declarations grant no permissions. Returns lane/thread/root IDs. Attached root questions go to the lead only when durable delivery is bound; otherwise questions go to the user. Use lane_list for reports; ready remains unverified. A leaf of this conversation's plan follows the lane's public state; without plan_task_id, a top-level leaf is created for it.",
+    "codex_nullable_closed_v1": true,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "brief": {
+          "additionalProperties": false,
+          "properties": {
+            "acceptance_criteria": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "constraints": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "deliverables": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "inputs": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "description",
+                      "thread",
+                      "message",
+                      "artifact"
+                    ]
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "value"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "objective": {
+              "type": "string"
+            },
+            "report_policy": {
+              "enum": [
+                "attached",
+                "summary",
+                "detached"
+              ]
+            },
+            "verification_requirements": {
+              "additionalProperties": false,
+              "properties": {
+                "pull_request": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "workspace": {
+              "additionalProperties": false,
+              "properties": {
+                "branch": {
+                  "type": "string"
+                },
+                "notes": {
+                  "type": "string"
+                },
+                "worktree": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "objective",
+            "inputs",
+            "deliverables",
+            "acceptance_criteria",
+            "constraints",
+            "report_policy"
+          ],
+          "type": "object"
+        },
+        "plan_task_id": {
+          "description": "A task ID from plan_read: an open leaf that nothing already follows. Omit to create one.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "brief"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lane_questions",
+    "description": "List unanswered lead-addressed questions from currently managed lanes, at most 20 entries/16 KiB. Independent of this run's user_answers and finish gate. Continue with next_cursor; stale_cursor requires a fresh listing. Each page rechecks management. Do not poll.",
+    "codex_nullable_closed_v1": true,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "maxLength": 2048,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lane_answer",
+    "description": "Resolve a current managed lane question using listed management/routing revisions. action.kind=answer answers as this lane lead (never real-user permission); route_to_user keeps the original question ID/requester. operation_id (1-256 bytes) identifies an identical retry. Saves atomically; stale_management, stale_routing, not_current_lead and already_answered reject competing operations. Answer delivery is durable and may remain pending for offline or stopped lanes.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "answer"
+                },
+                "text": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "text"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "route_to_user"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "management_revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "operation_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "question_id": {
+          "type": "string"
+        },
+        "routing_revision": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "question_id",
+        "management_revision",
+        "routing_revision",
+        "action",
+        "operation_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lane_forward_question",
+    "description": "Forward an unanswered direct child's question from this current attached lane root to its lead. Keeps the original ID, requester and inherited recipients; never grants user permission. Caller, lane, revisions and retry identity are runtime-owned. Use only when this lane cannot resolve the question. No new question or capacity slot is created.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "question_id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "ask_user",
+    "description": "Ask focused scope questions in one call. All are created together and answered separately. Each result identifies its responder: the user, your Orchestrator parent, or your bound lane lead. Answers clarify the task, not execution permissions. Continue independent work; answers arrive automatically. Finish requires observing every blocking answer. If capacity is blocked, none are created; do not retry automatically.",
+    "codex_nullable_closed_v1": true,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "questions": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "blocking": {
+                "default": true,
+                "type": "boolean"
+              },
+              "options": {
+                "items": {
+                  "description": "Nonblank; up to 256 UTF-8 bytes.",
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 3,
+                "type": "array"
+              },
+              "title": {
+                "description": "Nonblank; up to 2048 UTF-8 bytes.",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "type": "object"
+          },
+          "maxItems": 5,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "questions"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "user_answers",
+    "description": "Return the questions created by this run or explicitly inherited from its resumed conversation, with pending/answered/cancelled state and original requester provenance: every pending question and the 32 most recent answered or cancelled ones, oldest first. A cancelled question has cancelled:true and no answer; it was closed without an answer and will never be answered. This read does not consume answers. Answers are also injected automatically into the run, so use this for recovery or inspection rather than repeated polling. An unconfigured store returns an empty list; unknown arguments or durable storage read failures return an error.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    }
+  },
+  {
+    "name": "subagent_questions",
+    "description": "Read questions from one direct child run, including pending state and original requester: every pending question and the 32 most recent answered or cancelled ones, oldest first. A cancelled question has cancelled:true and no answer. Use after wait reports attention for that child. Listed questions count as reported, so a later wait does not return for them. Decide whether to answer from available context or ask the user on your own run. Only the direct Orchestrator parent may read these questions.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "description": "Runtime run ID exactly as reported, such as run-01k6z3x2q4w8e9r0t1y2u3i4o5.",
+          "pattern": "^run-([0-9]+|[0-9a-hjkmnp-tv-z]{26})$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "answer_subagent_question",
+    "description": "Answer one direct child's pending question. The answer reaches its next model turn, waking a Waiting child or continuing a completed child from saved history under your current run authority. Repeating the same answer does not start another continuation. If continuation is unavailable or the child was stopped, cancelled or failed, the answer remains saved and an error explains the recovery needed. Only the direct Orchestrator parent may answer; this never grants tool permissions. If user judgment is needed, ask_user on your own run first, then pass that answer here, quoting its question ID. The child receives your answer marked as a parent-agent answer, which is not user approval.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "question_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "question_id",
+        "answer"
+      ],
+      "type": "object"
+    }
+  }
+]

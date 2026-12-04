@@ -21,8 +21,8 @@ use workbench_protocol::namespaces::{
     ConversationEvent, ConversationQuery, ConversationReply, ExecutionCommand, ExecutionEvent,
     ExecutionQuery, ExecutionReply, LanesCommand, LanesQuery, LanesReply, LifecycleEvent,
     LifecycleQuery, LifecycleReply, ProjectionEvent, ProjectionQuery, ProjectionReply,
-    QuestionsCommand, QuestionsEvent, QuestionsQuery, QuestionsReply, WorkspaceEvent,
-    WorkspaceQuery, WorkspaceReply,
+    QuestionGroupContextQuery, QuestionsCommand, QuestionsEvent, QuestionsQuery, QuestionsReply,
+    WorkspaceEvent, WorkspaceQuery, WorkspaceReply,
 };
 use workbench_protocol::queries::*;
 use workbench_protocol::views::*;
@@ -205,12 +205,24 @@ pub fn commands() -> Vec<Command> {
             goal: GoalId::new("goal-1").unwrap(),
             paused: false,
         })),
-        Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-            thread: thread(),
-            question_id: QuestionId::new("q-1").unwrap(),
-            answer: "yes".into(),
-            question_revision: Revision(4),
-        })),
+        Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+            AnswerUserQuestionGroup {
+                thread: thread(),
+                group_id: QuestionGroupId::new("qgroup-1").unwrap(),
+                answers: vec![
+                    QuestionGroupAnswer {
+                        question_id: QuestionId::new("q-1").unwrap(),
+                        question_revision: Revision(4),
+                        answer: "yes".into(),
+                    },
+                    QuestionGroupAnswer {
+                        question_id: QuestionId::new("q-2").unwrap(),
+                        question_revision: Revision(4),
+                        answer: "no".into(),
+                    },
+                ],
+            },
+        )),
         Command::Approvals(ApprovalsCommand::DecideToolApproval(DecideToolApproval {
             approval_id: ApprovalId::new("ap-1").unwrap(),
             core_epoch: InstanceEpoch(7),
@@ -319,6 +331,12 @@ pub fn queries() -> Vec<Query> {
             page: page_req(),
         })),
         Query::Questions(QuestionsQuery::ListQuestions(pending())),
+        Query::Questions(QuestionsQuery::GetQuestionGroupContext(
+            QuestionGroupContextQuery {
+                thread: thread(),
+                group_id: QuestionGroupId::new("qgroup-1").unwrap(),
+            },
+        )),
         Query::Approvals(ApprovalsQuery::ListApprovals(pending())),
         Query::Conversation(ConversationQuery::GetInputReceipts(ThreadQuery {
             thread: thread(),
@@ -489,8 +507,17 @@ pub fn question(target: QuestionTarget) -> QuestionView {
         management_revision: Revision(2),
         routing_revision: Revision(1),
         blocking: true,
-        title: "Proceed?".into(),
+        group: QuestionGroupInfo {
+            id: QuestionGroupId::new("qgroup-1").unwrap(),
+            title: "Release plan".into(),
+            index: 0,
+            size: 2,
+        },
+        heading: "Proceed".into(),
+        body: "Proceed?".into(),
         options: vec!["yes".into(), "no".into()],
+        routed_by_lead: false,
+        lead_note: None,
         answer: Some(QuestionAnswer {
             text: "yes".into(),
             answered_by: Some(human()),
@@ -765,6 +792,17 @@ pub fn query_replies() -> Vec<QueryReply> {
         QueryReply::Questions(QuestionsReply::Questions(page(vec![question(
             QuestionTarget::User,
         )]))),
+        QueryReply::Questions(QuestionsReply::GroupContext(QuestionGroupContextView {
+            group: QuestionGroupId::new("qgroup-1").unwrap(),
+            reports: vec![QuestionContextReport {
+                lane_thread: thread(),
+                seq: Sequence(3),
+                placement: QuestionContextPlacement::Before,
+                explicit: true,
+                summary: "Two environments exist".into(),
+                created_at: UnixMillis(1_700_000_000_000),
+            }],
+        })),
         QueryReply::Approvals(ApprovalsReply::Approvals(page(vec![approval()]))),
         QueryReply::Conversation(ConversationReply::InputReceipts(page(vec![receipt()]))),
         QueryReply::Conversation(ConversationReply::Reminders(ReminderPage {

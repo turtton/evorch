@@ -346,7 +346,7 @@ async fn the_core_bootstrap_delivers_a_lane_report_and_a_lead_answer_by_restorin
         tool(
             "ask",
             "ask_user",
-            serde_json::json!({"questions":[{"title":"Which task scope?","blocking":false}]}),
+            serde_json::json!({"title":"Which task scope?","questions":[{"heading":"Scope","body":"Which task scope?","blocking":false}]}),
         ),
         "ask the managing lead",
     );
@@ -372,7 +372,7 @@ async fn the_core_bootstrap_delivers_a_lane_report_and_a_lead_answer_by_restorin
         if let Some(question) = core
             .questions
             .iter()
-            .find(|q| q.title == "Which task scope?")
+            .find(|q| q.body == "Which task scope?")
         {
             break question.clone();
         }
@@ -397,11 +397,11 @@ async fn the_core_bootstrap_delivers_a_lane_report_and_a_lead_answer_by_restorin
             "answer",
             "lane_answer",
             serde_json::json!({
-                "question_id": question.id,
+                "group_id": question.group_id,
                 "management_revision": question.management_revision.unwrap(),
                 "routing_revision": question.routing_revision,
                 "operation_id": "core-answer",
-                "action": {"kind": "answer", "text": ANSWER}
+                "action": {"kind": "answer", "answers": [{"question_id": question.id, "text": ANSWER}]}
             }),
         ),
         "answer the pending lane question",

@@ -27,7 +27,7 @@ fn result(h: &Harness, id: &str) -> Value {
                             .as_str()
                             .or_else(|| m["content"][0]["text"].as_str())
                             .unwrap();
-                        serde_json::from_str(body).unwrap()
+                        serde_json::from_str(body).unwrap_or_else(|e| panic!("{id}: {e}: {body}"))
                     })
                 })
             } else if r.path == Wire::Responses.path() || r.path == Wire::Codex.path() {

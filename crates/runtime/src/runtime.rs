@@ -66,7 +66,7 @@ use saved_children::RunRegistry;
 mod saved_compaction;
 mod wait_sources;
 pub use project::{ProjectModelResolver, ProjectSlugResolver};
-pub use questions::{AnswerOutcome, AnswerQuestionError, RunWait};
+pub use questions::{AnswerQuestionError, GroupAnswerOutcome, RunWait};
 #[cfg(test)]
 mod handoff_tests;
 mod restore_delivery;
@@ -4841,6 +4841,7 @@ fn augment_initial_prompt(
 #[cfg(test)]
 mod review_provenance_tests {
     use super::*;
+    use crate::escalation_review::support::SingleQuestion as _;
 
     struct HangingModel;
 
@@ -5303,7 +5304,7 @@ mod review_provenance_tests {
         assert_eq!(answers[0].target_run_id, root.to_string());
         let context = answers[0].in_reply_to.as_ref().expect("question context");
         assert_eq!(context.id, question.id);
-        assert_eq!(context.title, question.title);
+        assert_eq!(context.title, question.prompt_text());
         assert!(
             !requests
                 .iter()

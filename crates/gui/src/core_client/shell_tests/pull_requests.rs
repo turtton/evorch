@@ -475,7 +475,7 @@ fn a_suggestion_is_offered_on_the_card_of_the_call_that_made_it() {
         ];
         read
     };
-    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    let mut screen = screen(egui::vec2(1440.0, 1200.0));
     screen.settle_pull_requests_reading(&read, &|_| None);
     screen.harness.get_by_label("2 tool calls").click();
     screen.settle_pull_requests_reading(&read, &|_| None);

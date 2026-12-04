@@ -537,9 +537,9 @@ impl runtime::AgentModel for BatchQuestionModel {
         } else {
             (ContentBlock::ToolUse {
                 id: "ask-pair".into(), name: "ask_user".into(),
-                input: serde_json::json!({"questions":[
-                    {"title":"Which delivery format?","options":["Plain text", "Rich text"]},
-                    {"title":"Which test scope?","options":["Smoke tests", "Regression tests"]}
+                input: serde_json::json!({"title": "Decide the delivery format and the test scope", "questions":[
+                    {"heading":"Delivery format","body":"Which delivery format?","options":["Plain text", "Rich text"]},
+                    {"heading":"Test scope","body":"Which test scope?","options":["Smoke tests", "Regression tests"]}
                 ]}),
             }, FinishReason::ToolUse)
         };
@@ -560,24 +560,38 @@ impl runtime::AgentModel for BatchQuestionModel {
 }
 
 impl Desktop {
-    async fn answer_visible_question(&mut self, choice: &str) {
+    /// Presses the heading tab of `slot` (tabs are named `n/2 Heading`).
+    async fn open_slot(&mut self, label: &str) {
+        self.until(|d| d.shows_part(label)).await;
+        self.harness.get_by_label_contains(label).click_accesskit();
+        self.flush().await;
+    }
+
+    /// Picks `choice` for the question in front.
+    async fn pick(&mut self, choice: &str) {
         self.until(|d| d.shows_part(choice)).await;
-        // The dock may resize as the transcript arrives; address the widget,
-        // not the coordinates from the previous frame.
         self.harness.get_by_label(choice).click_accesskit();
         self.flush().await;
-        let submit = self.harness.get_by_label("Send answer");
-        assert!(!submit.accesskit_node().is_disabled());
-        submit.click_accesskit();
-        self.flush().await;
-        assert!(self.commands.iter().any(|command| matches!(command,
-            Command::Questions(QuestionsCommand::AnswerUserQuestion(answer)) if answer.answer == choice
-        )));
+    }
+
+    fn group_commands(&self) -> Vec<&workbench_protocol::commands::AnswerUserQuestionGroup> {
+        self.commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(group)) => Some(group),
+                _ => None,
+            })
+            .collect()
     }
 }
 
+// Given: one `ask_user` call of two questions on a production core, and a desktop
+// When: only the first question is answered (nothing can be sent), the core's state is read
+//       again, the second is answered, and the group is sent
+// Then: exactly one command carries both answers, the run was blocked until then, a second
+//       desktop sees nothing left to answer, and the model gets both answers together
 #[tokio::test(flavor = "multi_thread")]
-async fn one_ask_user_batch_can_be_answered_separately_across_a_desktop_reconnect() {
+async fn one_ask_user_group_is_answered_by_one_command_after_a_resync() {
     let (requests, mut model) = tokio::sync::mpsc::unbounded_channel();
     let core = Core::start(Arc::new(BatchQuestionModel(requests))).await;
     let mut desktop = core.desktop(None);
@@ -587,28 +601,25 @@ async fn one_ask_user_batch_can_be_answered_separately_across_a_desktop_reconnec
         .await;
 
     desktop
-        .until(|d| {
-            d.shows_part("Which delivery format?") && d.shows_part("1 more question(s) waiting")
-        })
+        .until(|d| d.shows_part("Which delivery format?") && d.shows_part("2/2 Test scope"))
         .await;
 
     let (first, second) = {
         let shared = desktop.shared.lock().unwrap();
-        let by_title = |title| {
+        let by_heading = |heading| {
             shared
                 .cache
                 .questions
                 .values()
-                .find(|question| question.title == title)
+                .find(|question| question.heading == heading)
                 .unwrap()
                 .clone()
         };
-        (
-            by_title("Which delivery format?"),
-            by_title("Which test scope?"),
-        )
+        (by_heading("Delivery format"), by_heading("Test scope"))
     };
     assert_ne!(first.id, second.id);
+    assert_eq!(first.group.id, second.group.id);
+    assert_eq!((first.group.index, second.group.index), (0, 1));
     assert!(first.sequence < second.sequence);
     assert_eq!(first.requester.run, second.requester.run);
     let run = first.requester.run.as_str().parse().unwrap();
@@ -616,7 +627,7 @@ async fn one_ask_user_batch_can_be_answered_separately_across_a_desktop_reconnec
     let runtime::RunWait::BlockedOnUser(questions) =
         runtime.wait_or_blocked_on_user(run).await.unwrap()
     else {
-        panic!("the run finished before either answer");
+        panic!("the run finished before the answers");
     };
     assert_eq!(
         questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
@@ -626,74 +637,71 @@ async fn one_ask_user_batch_can_be_answered_separately_across_a_desktop_reconnec
     let initial = model.recv().await.unwrap();
     let asked = model.recv().await.unwrap();
     assert_eq!(&asked[..initial.len()], &initial);
-    assert_eq!(
-        asked
-            .iter()
-            .flat_map(|message| &message.content)
-            .filter(|block| matches!(block,
-                providers::ContentBlock::ToolUse { name, .. } if name == "ask_user"
-            ))
-            .count(),
-        1
-    );
 
-    desktop.answer_visible_question("Plain text").await;
-    desktop
-        .until(|d| {
-            d.harness
-                .query_all_by_label("Regression tests")
-                .next()
-                .is_some()
-                && d.shared
-                    .lock()
-                    .unwrap()
-                    .cache
-                    .questions
-                    .get(first.id.as_str())
-                    .is_some_and(|q| q.answer.is_some())
-        })
-        .await;
-    let runtime::RunWait::BlockedOnUser(remaining) =
+    // One of two answers: Send stays refused and nothing leaves the window.
+    desktop.pick("Plain text").await;
+    assert!(
+        desktop
+            .harness
+            .get_by_label("Send answers")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(desktop.group_commands().is_empty());
+
+    // A resync of the same state keeps what was picked.
+    {
+        let mut shared = desktop.shared.lock().unwrap();
+        for question in [first.clone(), second.clone()] {
+            shared
+                .cache
+                .snapshot(workbench_protocol::events::SnapshotItem::Question(question));
+        }
+    }
+    desktop.flush().await;
+    let runtime::RunWait::BlockedOnUser(still) =
         runtime.wait_or_blocked_on_user(run).await.unwrap()
     else {
-        panic!("the second blocking question was released without its own answer");
+        panic!("the group was released by a partial answer");
     };
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].id, second.id.as_str());
+    assert_eq!(still.len(), 2);
 
-    desktop.actions.send(Action::Shutdown).await.unwrap();
+    desktop.open_slot("2/2 Test scope").await;
+    desktop.pick("Regression tests").await;
+    let submit = desktop.harness.get_by_label("Send answers");
+    assert!(!submit.accesskit_node().is_disabled());
+    submit.click_accesskit();
+    desktop.flush().await;
 
-    let mut again = core.desktop(Some((project, thread)));
-    again
-        .until(|d| {
-            d.harness
-                .query_all_by_label("Regression tests")
-                .next()
-                .is_some()
-        })
-        .await;
-    assert!(
-        again
-            .harness
-            .query_all_by_label("Plain text")
-            .next()
-            .is_none()
+    let sent = desktop.group_commands();
+    let [group] = sent[..] else {
+        panic!("one command expected, got {}", sent.len());
+    };
+    assert_eq!(group.group_id, first.group.id);
+    assert_eq!(
+        group
+            .answers
+            .iter()
+            .map(|a| (a.question_id.as_str(), a.answer.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (first.id.as_str(), "Plain text"),
+            (second.id.as_str(), "Regression tests"),
+        ]
     );
 
-    again.answer_visible_question("Regression tests").await;
-    again
+    desktop
         .until(|d| {
-            d.harness.query_all_by_label("Send answer").next().is_none()
-                && d.shared
-                    .lock()
-                    .unwrap()
+            let shared = d.shared.lock().unwrap();
+            [&first, &second].iter().all(|q| {
+                shared
                     .cache
                     .questions
-                    .get(second.id.as_str())
+                    .get(q.id.as_str())
                     .is_some_and(|q| q.answer.is_some())
+            })
         })
         .await;
-
     let answers = runtime.user_answers(run).unwrap();
     assert_eq!(
         answers
@@ -705,21 +713,33 @@ async fn one_ask_user_batch_can_be_answered_separately_across_a_desktop_reconnec
             (second.id.as_str(), Some("Regression tests")),
         ]
     );
-    let sent: Vec<_> = [&desktop, &again]
-        .iter()
-        .flat_map(|d| &d.commands)
-        .filter_map(|command| match command {
-            Command::Questions(QuestionsCommand::AnswerUserQuestion(answer)) => {
-                Some(&answer.question_id)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sent, [&first.id, &second.id]);
 
-    // The turn after the second reply has the two answer notices appended, not
-    // a replacement of the already-sent tool call and its result.
+    // Another window of the same core sees both answered and offers nothing.
+    desktop.actions.send(Action::Shutdown).await.unwrap();
+    let mut again = core.desktop(Some((project, thread)));
+    again
+        .until(|d| d.shows_part("Ask for decisions about formatting and tests"))
+        .await;
+    assert!(
+        again
+            .shared
+            .lock()
+            .unwrap()
+            .cache
+            .questions
+            .values()
+            .all(|q| q.answer.is_some()),
+        "nothing is left to answer"
+    );
+    assert!(
+        again
+            .harness
+            .query_all_by_label("Send answers")
+            .next()
+            .is_none()
+    );
 
+    // The turn after the answers has both appended, not a replacement of the sent prefix.
     loop {
         let next = model.recv().await.unwrap();
         assert_eq!(&next[..asked.len()], &asked);

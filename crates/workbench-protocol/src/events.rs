@@ -72,6 +72,7 @@ impl Subscribe {
 }
 
 /// One entity in an initial snapshot page.
+#[allow(clippy::large_enum_variant)] // a snapshot item is moved once, never stored in bulk
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum SnapshotItem {

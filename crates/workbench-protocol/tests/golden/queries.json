@@ -170,6 +170,16 @@
     },
     "type": "projection"
   },
+  "questions/get_question_group_context": {
+    "payload": {
+      "payload": {
+        "group_id": "qgroup-1",
+        "thread": "thr-1"
+      },
+      "type": "get_question_group_context"
+    },
+    "type": "questions"
+  },
   "questions/list_questions": {
     "payload": {
       "payload": {

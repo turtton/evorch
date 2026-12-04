@@ -1,7 +1,7 @@
 //! Routing projection/serde compatibility contracts, not prompt wording tests.
 use crate::{AnswerOrigin, UserQuestion, lane::*};
 fn legacy(child: bool) -> UserQuestion {
-    serde_json::from_value(serde_json::json!({"id":"q", "run_id":if child {"child"} else {"root"}, "root_run_id":"root", "root_name":"chat:Worker:t", "title":"scope", "options":[], "blocking":true, "answer":null})).unwrap()
+    serde_json::from_value(serde_json::json!({"id":"q", "run_id":if child {"child"} else {"root"}, "root_run_id":"root", "root_name":"chat:Worker:t", "group_id":"qgroup-g", "group_title":"scope", "group_index":0, "group_size":1, "created_at_ns":0, "heading":"scope", "body":"scope", "options":[], "blocking":true, "answer":null})).unwrap()
 }
 #[test]
 fn legacy_visibility_and_explicit_routing_are_independent_of_inheritance() {
@@ -30,20 +30,22 @@ fn unbound_adapter_is_fail_safe_for_every_policy() {
             QuestionResponder::User
         );
     }
-    assert!(matches!(
-        LaneDeliveryBinding::Bound.responder(LanePolicy::Attached, Some("lead")),
-        QuestionResponder::Lead { .. }
-    ));
-    for policy in [LanePolicy::Summary, LanePolicy::Detached] {
-        assert_eq!(
+    for policy in [LanePolicy::Attached, LanePolicy::Summary] {
+        assert!(matches!(
             LaneDeliveryBinding::Bound.responder(policy, Some("lead")),
+            QuestionResponder::Lead { .. }
+        ));
+    }
+    assert_eq!(
+        LaneDeliveryBinding::Bound.responder(LanePolicy::Detached, Some("lead")),
+        QuestionResponder::User
+    );
+    for policy in [LanePolicy::Attached, LanePolicy::Summary] {
+        assert_eq!(
+            LaneDeliveryBinding::Bound.responder(policy, None),
             QuestionResponder::User
         );
     }
-    assert_eq!(
-        LaneDeliveryBinding::Bound.responder(LanePolicy::Attached, None),
-        QuestionResponder::User
-    );
 }
 #[test]
 fn legacy_host_answers_load_but_lane_answers_are_not_human() {

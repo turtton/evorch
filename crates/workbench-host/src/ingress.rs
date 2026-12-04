@@ -706,12 +706,13 @@ impl CommandHost {
             )
         );
         let subject = match &command {
-            Command::Questions(QuestionsCommand::AnswerUserQuestion(q)) => self
+            Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(q)) => self
                 .service
                 .runtime()
-                .user_question(q.question_id.as_str())
+                .user_question_group(q.group_id.as_str())
                 .ok()
                 .flatten()
+                .and_then(|members| members.into_iter().next())
                 .map(|question| {
                     let thread = self
                         .service

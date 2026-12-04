@@ -430,13 +430,17 @@ async fn requests_that_break_rules_are_refused_before_they_are_sent() {
         client.command(approval).await,
         Err(ClientError::UnsupportedCapability(Capability::Approvals))
     );
-    let blank_answer =
-        Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
+    let blank_answer = Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+        AnswerUserQuestionGroup {
             thread: thread(),
-            question_id: QuestionId::new("q").unwrap(),
-            answer: String::new(),
-            question_revision: Revision(1),
-        }));
+            group_id: QuestionGroupId::new("g").unwrap(),
+            answers: vec![QuestionGroupAnswer {
+                question_id: QuestionId::new("q").unwrap(),
+                question_revision: Revision(1),
+                answer: String::new(),
+            }],
+        },
+    ));
     assert!(matches!(
         client.command(blank_answer).await,
         Err(ClientError::Invalid(_))

@@ -128,7 +128,7 @@ fn failed_evidence_insert_rolls_back_host_answer_route_and_return_together() {
         kind: "user_answer".into(),
         text: "human".into(),
         in_reply_to_question_id: Some(id.clone()),
-        in_reply_to_title: Some(before.title.clone()),
+        in_reply_to_title: Some(before.prompt_text()),
         reference_kind: None,
         reference_context: None,
         attachments: Vec::new(),

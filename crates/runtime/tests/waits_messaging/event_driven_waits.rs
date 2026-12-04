@@ -149,7 +149,7 @@ async fn a_reported_nonblocking_question_does_not_turn_waits_into_a_busy_loop() 
                 Ok(tool_response(
                     "ask",
                     "ask_user",
-                    json!({"questions":[{"title": "Prefer A or B? I'll keep going meanwhile.", "blocking": false}]}),
+                    json!({"title":"Prefer A or B? I'll keep going meanwhile.","questions":[{"heading":"Prefer A or B? I'll keep going meanwhile.","body":"Prefer A or B? I'll keep going meanwhile.", "blocking": false}]}),
                 )),
                 Ok(support::text_response(
                     "child done",

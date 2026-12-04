@@ -1,4 +1,5 @@
 use super::{fixture::Fixture, *};
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::{AgentRuntime, Role, RunConfig, StopScope};
 use event_bus::EventBus;
 #[path = "recovery_06c_tests.rs"]

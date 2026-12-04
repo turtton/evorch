@@ -5,12 +5,12 @@ use crate::lanes::LaneError;
 use event_bus::lane::{LaneNotificationKind, QuestionRouting};
 
 impl AgentRuntime {
-    pub(crate) fn forward_lane_question(
+    pub(crate) fn forward_lane_question_group(
         &self,
         caller: RunId,
-        question_id: &str,
+        group_id: &str,
         operation_id: &str,
-    ) -> Result<QuestionRouting, LaneError> {
+    ) -> Result<Vec<QuestionRouting>, LaneError> {
         let store = self.shared.run_store.get().ok_or_else(|| {
             LaneError::new("storage_unavailable", "question storage is not configured")
         })?;
@@ -48,11 +48,11 @@ impl AgentRuntime {
             .handle
             .lane_by_thread(&thread)?
             .ok_or_else(|| LaneError::new("not_attached", "lane record is unavailable"))?;
-        let route = store
+        let routes = store
             .handle
-            .forward_lane_question(storage::lane_control::ForwardLaneQuestion {
+            .forward_lane_question_group(storage::lane_control::ForwardLaneGroup {
                 caller_root: caller.to_string(),
-                question_id: question_id.into(),
+                group_id: group_id.into(),
                 expected_lane_generation: lane.generation,
                 expected_management_revision: lane.management_revision,
                 operation_id: operation_id.into(),
@@ -60,21 +60,25 @@ impl AgentRuntime {
             })
             .map_err(super::routing::question_error)?;
         // A historical receipt must not republish its old Lead projection after rerouting.
-        let question = store
-            .user_question(question_id)?
-            .ok_or_else(|| LaneError::new("unknown_question", "question disappeared"))?;
+        let questions = store
+            .user_question_group(group_id)?
+            .ok_or_else(|| LaneError::new("unknown_group", "question group disappeared"))?;
         drop(_completion);
-        self.cache_wait_question(&question);
-        self.shared
-            .bus
-            .emit(Event::new(ToolEvent::UserQuestionUpdated { question }));
+        for question in questions {
+            self.cache_wait_question(&question);
+            self.shared
+                .bus
+                .emit(Event::new(ToolEvent::UserQuestionUpdated { question }));
+        }
         self.shared
             .question_version
             .send_modify(|v| *v = v.wrapping_add(1));
-        if let event_bus::lane::QuestionResponder::Lead { thread_id } = &route.responder {
+        if let Some(event_bus::lane::QuestionResponder::Lead { thread_id }) =
+            routes.first().map(|route| &route.responder)
+        {
             self.schedule_lane_deliveries(thread_id);
         }
-        Ok(route)
+        Ok(routes)
     }
 
     /// After durable lane input acceptance, reconnect answers to the normal child
@@ -95,6 +99,9 @@ impl AgentRuntime {
         };
         let mut after = String::new();
         let mut retryable = None;
+        // A group's answers arrive together and continue each child once, however many
+        // of its answer notices are pending.
+        let mut resumed_groups = std::collections::HashSet::new();
         loop {
             let notices = store.handle.lane_inbox(thread.to_owned(), after.clone())?;
             if notices.is_empty() {
@@ -137,6 +144,9 @@ impl AgentRuntime {
                     continue;
                 };
                 if route.requester.thread_id != thread {
+                    continue;
+                }
+                if !resumed_groups.insert(question.group_id.clone()) {
                     continue;
                 }
                 let recipients = store.user_question_recipients(question_id)?;

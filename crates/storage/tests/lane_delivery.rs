@@ -2,6 +2,11 @@
 //! SQL connections below are fixture/fault injection only, never parallel writers.
 use event_bus::{AnswerOrigin, UserQuestion};
 use rusqlite::Connection;
+#[path = "support/single_question.rs"]
+mod single_question;
+use single_question::{
+    ForwardLaneQuestion, LaneQuestionAction, LaneQuestionMutation, SingleQuestion,
+};
 use storage::{
     Database, RunContextRecord, Storage, StorageConfig, StorageError, StorageHandle,
     lane_delivery::*, lanes::*, thread_index::*,
@@ -142,22 +147,34 @@ impl Fixture {
     }
 }
 fn question(n: u32, q: u32) -> UserQuestion {
-    UserQuestion {
-        id: format!("q-{n:03}-{q:03}"),
-        run_id: format!("run-{n}"),
-        root_run_id: format!("run-{n}"),
-        root_name: format!("chat:Orchestrator:thread-{n}"),
-        recipient_run_ids: vec![],
-        title: "choose scope".into(),
-        options: vec![],
-        blocking: true,
-        answer: None,
-        answer_origin: None,
-        responder: None,
-        routing_revision: 0,
-        management_revision: None,
-        cancelled: false,
-    }
+    UserQuestion::new_single(
+        &format!("{n:03}x{q:03}"),
+        &format!("run-{n}"),
+        &format!("run-{n}"),
+        &format!("chat:Orchestrator:thread-{n}"),
+        "choose scope",
+        vec![],
+        true,
+    )
+}
+/// One `ask_user` call of `count` questions, made by run `n`.
+fn group(n: u32, nonce: &str, count: u32) -> Vec<UserQuestion> {
+    UserQuestion::new_group(
+        nonce,
+        &format!("run-{n}"),
+        &format!("run-{n}"),
+        &format!("chat:Orchestrator:thread-{n}"),
+        "choose scope",
+        0,
+        (0..count)
+            .map(|i| event_bus::QuestionPrompt {
+                heading: format!("scope {i}"),
+                body: format!("choose scope {i}"),
+                options: vec![],
+                blocking: true,
+            })
+            .collect(),
+    )
 }
 fn report(status: LaneStatus) -> LaneReportInput {
     LaneReportInput {
@@ -290,12 +307,13 @@ fn question_route_and_outbox_roll_back_together() {
     f.lane(1, LanePolicy::Attached);
     // Fail after the first question is fully written, not at prevalidation.
     f.sql().execute_batch("CREATE TRIGGER fail_second_notice BEFORE INSERT ON lane_notifications WHEN (SELECT COUNT(*) FROM lane_notifications) = 1 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
-    let q = question(1, 0);
+    let batch = group(1, "rb", 2);
+    let q = batch[0].clone();
     let error = f
         .h()
         .create_lane_questions(
             "lane-1".into(),
-            vec![q.clone(), question(1, 1)],
+            batch,
             QuestionRequester {
                 run_id: q.run_id,
                 root_run_id: q.root_run_id,
@@ -324,24 +342,24 @@ fn concurrent_question_batches_do_not_split_or_exceed_the_inherited_quota() {
     f.h()
         .bind_user_questions("run-2", "run-1", &[inherited.id])
         .unwrap();
-    f.h()
-        .create_user_questions((0..29).map(|n| question(1, n)).collect())
-        .unwrap();
+    for n in 0..29 {
+        f.h().create_user_question(&question(1, n)).unwrap();
+    }
 
     let barrier = std::sync::Barrier::new(2);
-    let submit = |start| {
+    let submit = |nonce: &str| {
         let h = f.h();
         barrier.wait();
-        h.create_user_questions(vec![question(1, start + 1), question(1, start)])
+        h.create_user_questions(group(1, nonce, 2))
     };
     let (left, right) = std::thread::scope(|threads| {
-        let left = threads.spawn(|| submit(30));
-        let right = threads.spawn(|| submit(32));
+        let left = threads.spawn(|| submit("left"));
+        let right = threads.spawn(|| submit("right"));
         (left.join().unwrap(), right.join().unwrap())
     });
-    let start = match (left, right) {
-        (Ok(()), Err(StorageError::QuestionCapacity(QuestionCapacity::Requester))) => 30,
-        (Err(StorageError::QuestionCapacity(QuestionCapacity::Requester)), Ok(())) => 32,
+    let winner = match (left, right) {
+        (Ok(()), Err(StorageError::QuestionCapacity(QuestionCapacity::Requester))) => "left",
+        (Err(StorageError::QuestionCapacity(QuestionCapacity::Requester)), Ok(())) => "right",
         other => panic!("one full batch must win: {other:?}"),
     };
     let stored = Database::open(&f.config)
@@ -349,8 +367,8 @@ fn concurrent_question_batches_do_not_split_or_exceed_the_inherited_quota() {
         .user_questions_for_run("run-1")
         .unwrap();
     assert_eq!(stored.len(), 32);
-    assert_eq!(stored[30].id, question(1, start + 1).id);
-    assert_eq!(stored[31].id, question(1, start).id);
+    assert_eq!(stored[30].id, UserQuestion::id_for(winner, 0));
+    assert_eq!(stored[31].id, UserQuestion::id_for(winner, 1));
 }
 #[test]
 fn report_semantics_deduplicate_summary_and_sequence_but_not_revision_or_episode() {
@@ -941,7 +959,7 @@ fn capacity_boundaries_are_typed_and_diagnostic_is_bounded() {
         .h()
         .create_lane_questions(
             "lane-1".into(),
-            vec![question(1, 31), question(1, 32)],
+            group(1, "cap", 2),
             QuestionRequester {
                 run_id: "run-1".into(),
                 root_run_id: "run-1".into(),
@@ -1081,7 +1099,7 @@ fn an_escaped_question_over_page_budget_rolls_back_before_acceptance() {
     let f = Fixture::new();
     f.lane(1, LanePolicy::Attached);
     let mut q = question(1, 0);
-    q.title = "x".to_owned() + &"\u{0001}".repeat(2047);
+    q.group_title = "x".to_owned() + &"\u{0001}".repeat(2047);
     q.root_name = "x".to_owned() + &"\u{0001}".repeat(1023);
     q.options = vec!["x".to_owned() + &"\u{0001}".repeat(255); 3];
     let error = f

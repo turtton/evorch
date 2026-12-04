@@ -310,20 +310,27 @@ pub(super) fn submit_lesson_review(name: &str) -> ToolSpec {
 }
 
 pub(super) fn ask_user(name: &str) -> ToolSpec {
-    use super::questions::{MAX_OPTION_BYTES, MAX_OPTIONS, MAX_QUESTIONS, MAX_TITLE_BYTES};
+    use super::questions::{
+        MAX_BODY_BYTES, MAX_HEADING_BYTES, MAX_OPTION_BYTES, MAX_OPTIONS, MAX_QUESTIONS,
+        MAX_TITLE_BYTES,
+    };
     object_spec(
         name,
-        "Ask focused scope questions in one call. All are created together and answered separately. Each result identifies its responder: the user, your Orchestrator parent, or your bound lane lead. Answers clarify the task, not execution permissions. Continue independent work; answers arrive automatically. Finish requires observing every blocking answer. If capacity is blocked, none are created; do not retry automatically.",
-        json!({"questions":{"type":"array","minItems":1,"maxItems":MAX_QUESTIONS,"items":{
-            "type":"object",
-            "properties":{
-                "title":{"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES,"description":"Nonblank; up to 2048 UTF-8 bytes."},
-                "options":{"type":"array","maxItems":MAX_OPTIONS,"items":{"type":"string","minLength":1,"maxLength":MAX_OPTION_BYTES,"description":"Nonblank; up to 256 UTF-8 bytes."}},
-                "blocking":{"type":"boolean","default":true}
-            },
-            "required":["title"],"additionalProperties":false
-        }}}),
-        &["questions"],
+        "Ask every related scope question you have in ONE call: send related questions together, never one call per question. title states the purpose and background of the whole group. Write each question so it can be understood by reading that question alone: heading is its short label, body the complete question. The answers to a group arrive together, once every question has one. Each result identifies its responder: the user, your Orchestrator parent, or your bound lane lead. Answers clarify the task, not execution permissions. Continue independent work; answers arrive automatically. Finish requires observing every blocking answer. If capacity is blocked, none are created; do not retry automatically.",
+        json!({
+            "title":{"type":"string","minLength":1,"maxLength":MAX_TITLE_BYTES,"description":"Nonblank; up to 2048 UTF-8 bytes. What the whole group is for."},
+            "questions":{"type":"array","minItems":1,"maxItems":MAX_QUESTIONS,"items":{
+                "type":"object",
+                "properties":{
+                    "heading":{"type":"string","minLength":1,"maxLength":MAX_HEADING_BYTES,"description":"Nonblank; up to 128 UTF-8 bytes."},
+                    "body":{"type":"string","minLength":1,"maxLength":MAX_BODY_BYTES,"description":"Nonblank; up to 2048 UTF-8 bytes. Complete on its own."},
+                    "options":{"type":"array","maxItems":MAX_OPTIONS,"items":{"type":"string","minLength":1,"maxLength":MAX_OPTION_BYTES,"description":"Nonblank; up to 256 UTF-8 bytes."}},
+                    "blocking":{"type":"boolean","default":true}
+                },
+                "required":["heading","body"],"additionalProperties":false
+            }}
+        }),
+        &["title", "questions"],
         true,
     )
 }
@@ -331,7 +338,7 @@ pub(super) fn ask_user(name: &str) -> ToolSpec {
 pub(super) fn user_answers(name: &str) -> ToolSpec {
     object_spec(
         name,
-        "Return the questions created by this run or explicitly inherited from its resumed conversation, with pending/answered/cancelled state and original requester provenance: every pending question and the 32 most recent answered or cancelled ones, oldest first. A cancelled question has cancelled:true and no answer; it was closed without an answer and will never be answered. This read does not consume answers. Answers are also injected automatically into the run, so use this for recovery or inspection rather than repeated polling. An unconfigured store returns an empty list; unknown arguments or durable storage read failures return an error.",
+        "Return the questions created by this run or explicitly inherited from its resumed conversation, with pending/answered/cancelled state and original requester provenance: every pending question and the 32 most recent answered or cancelled ones, oldest first. Questions of one ask_user call share group_id and are listed whole or not at all. A cancelled question has cancelled:true and no answer; it was closed without an answer and will never be answered. This read does not consume answers. Answers are also injected automatically into the run, so use this for recovery or inspection rather than repeated polling. An unconfigured store returns an empty list; unknown arguments or durable storage read failures return an error.",
         json!({}),
         &[],
         true,
@@ -341,7 +348,7 @@ pub(super) fn user_answers(name: &str) -> ToolSpec {
 pub(super) fn subagent_questions(name: &str) -> ToolSpec {
     object_spec(
         name,
-        "Read questions from one direct child run, including pending state and original requester: every pending question and the 32 most recent answered or cancelled ones, oldest first. A cancelled question has cancelled:true and no answer. Use after wait reports attention for that child. Listed questions count as reported, so a later wait does not return for them. Decide whether to answer from available context or ask the user on your own run. Only the direct Orchestrator parent may read these questions.",
+        "Read questions from one direct child run, including pending state and original requester: every pending question and the 32 most recent answered or cancelled ones, oldest first. Questions of one ask_user call share group_id, group_title and group_size; a group is listed whole or not at all. A cancelled question has cancelled:true and no answer. Use after wait reports attention for that child. Listed questions count as reported, so a later wait does not return for them. Decide whether to answer from available context or ask the user on your own run, then answer the whole group with answer_subagent_question. Only the direct Orchestrator parent may read these questions.",
         json!({"run_id":run_id()}),
         &["run_id"],
         true,
@@ -351,9 +358,14 @@ pub(super) fn subagent_questions(name: &str) -> ToolSpec {
 pub(super) fn answer_subagent_question(name: &str) -> ToolSpec {
     object_spec(
         name,
-        "Answer one direct child's pending question. The answer reaches its next model turn, waking a Waiting child or continuing a completed child from saved history under your current run authority. Repeating the same answer does not start another continuation. If continuation is unavailable or the child was stopped, cancelled or failed, the answer remains saved and an error explains the recovery needed. Only the direct Orchestrator parent may answer; this never grants tool permissions. If user judgment is needed, ask_user on your own run first, then pass that answer here, quoting its question ID. The child receives your answer marked as a parent-agent answer, which is not user approval.",
-        json!({"question_id":{"type":"string"},"answer":{"type":"string","minLength":1,"maxLength":4096}}),
-        &["question_id", "answer"],
+        "Answer every question of one direct child's pending question group in one call: group_id from subagent_questions, and one answer per question of the group (none missing, none twice). All answers are saved together or none. The answers reach the child's next model turn together, waking a Waiting child or continuing a completed child from saved history under your current run authority. Repeating the same answers does not start another continuation. If continuation is unavailable or the child was stopped, cancelled or failed, the answers remain saved and an error explains the recovery needed. Only the direct Orchestrator parent may answer; this never grants tool permissions. If user judgment is needed, ask_user on your own run first, then pass that answer here, quoting its question ID. The child receives your answers marked as parent-agent answers, which are not user approval.",
+        json!({"group_id":{"type":"string","minLength":1,"maxLength":256},
+        "answers":{"type":"array","minItems":1,"maxItems":super::questions::MAX_QUESTIONS,"items":{
+            "type":"object",
+            "properties":{"question_id":{"type":"string","minLength":1,"maxLength":256},"answer":{"type":"string","minLength":1,"maxLength":4096}},
+            "required":["question_id","answer"],"additionalProperties":false
+        }}}),
+        &["group_id", "answers"],
         true,
     )
 }

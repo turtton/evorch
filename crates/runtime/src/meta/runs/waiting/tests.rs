@@ -1,3 +1,4 @@
+use crate::escalation_review::support::SingleQuestion as _;
 use std::sync::Arc;
 
 use agents::Role;
@@ -1185,7 +1186,7 @@ async fn recording_a_wait_snapshot_does_not_consume_a_later_saved_question() {
     assert!(!runtime.question_reported(&later.id));
     let messages = runtime.take_inbox(parent).unwrap();
     assert_eq!(messages.len(), 1);
-    assert!(messages[0].content.contains(&later.id));
+    assert!(messages[0].content.contains(&later.group_id));
     cleanup(&runtime).await;
 }
 

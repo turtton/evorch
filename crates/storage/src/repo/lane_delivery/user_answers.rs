@@ -93,11 +93,16 @@ fn resolve(
     };
     // Malformed or mismatching record data cannot authorize a disclosure. SQL
     // failures, in contrast, propagate so the batch is retried without receipts.
-    let (Ok(route), Ok((actor, _, before_routing, LaneQuestionAction::RouteToUser)), Ok(question)) = (
+    let (
+        Ok(route),
+        Ok((actor, _, before_routing, LaneQuestionAction::RouteToUser { .. })),
+        Ok(question),
+    ) = (
         parse::<QuestionRouting>(&route),
         parse::<(String, u64, u64, LaneQuestionAction)>(&operation),
         parse::<UserQuestion>(&question),
-    ) else {
+    )
+    else {
         return Ok(None);
     };
     if actor != destination

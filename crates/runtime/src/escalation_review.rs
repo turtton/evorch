@@ -292,7 +292,7 @@ impl ReviewRunContext {
             text: answer.into(),
             in_reply_to: Some(UserQuestionContext {
                 id: question.id.clone(),
-                title: question.title.clone(),
+                title: question.prompt_text(),
             }),
             reference_context: None,
             evidence: EvidenceRef {
@@ -1463,7 +1463,13 @@ mod tests {
             root_run_id: "run-81".into(),
             root_name: "Orchestrator".into(),
             recipient_run_ids: Vec::new(),
-            title: "May validation write temporary files?".into(),
+            group_id: "qgroup-test".into(),
+            group_title: "May validation write temporary files?".into(),
+            group_index: 0,
+            group_size: 1,
+            created_at_ns: 0,
+            heading: "Temporary files".into(),
+            body: "May validation write temporary files?".into(),
             options: vec![],
             blocking: true,
             answer: Some("Allow temporary test files".into()),
@@ -1490,7 +1496,7 @@ mod tests {
             serde_json::json!([
                 {"target_run_id":"run-81","text":"Implement the fix"},
                 {"target_run_id":"run-81","text":"Allow temporary test files",
-                 "in_reply_to":{"id":"question-1","title":"May validation write temporary files?"}}
+                 "in_reply_to":{"id":"question-1","title":"Temporary files: May validation write temporary files?"}}
             ])
         );
         assert_eq!(

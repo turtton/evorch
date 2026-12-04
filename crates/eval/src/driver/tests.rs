@@ -146,16 +146,22 @@ impl Desk for AnsweredJustBefore<'_> {
         self.runtime.is_answered(id)
     }
 
-    fn answer(&self, id: &str, text: &str) -> Result<AnswerOutcome, String> {
+    fn answer_group(
+        &self,
+        group_id: &str,
+        answers: &[(String, String)],
+    ) -> Result<GroupOutcome, String> {
         if !self
             .interrupted
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            self.runtime
-                .answer_user_question(id, self.other_answer)
-                .unwrap();
+            let others: Vec<_> = answers
+                .iter()
+                .map(|(id, _)| (id.clone(), self.other_answer.to_owned()))
+                .collect();
+            answer_group_of(self.runtime, group_id, &others);
         }
-        self.runtime.answer(id, text)
+        self.runtime.answer_group(group_id, answers)
     }
 }
 
@@ -296,7 +302,7 @@ async fn questions_from_the_root_are_answered_by_the_simulated_user() {
         [
             tool(
                 "ask_user",
-                serde_json::json!({"questions":[{"title": "Which file?"}]}),
+                serde_json::json!({"title": "Which file?", "questions":[{"heading": "File", "body": "Which file?"}]}),
             ),
             text("asked"),
         ],
@@ -310,14 +316,17 @@ async fn questions_from_the_root_are_answered_by_the_simulated_user() {
     // Then: the simulator saw the question and its answer reached the agent.
     assert_eq!(outcome.status, Status::Completed, "{}", outcome.reason);
     let payloads = harness.simulator_payloads();
-    assert_eq!(payloads[0]["pending_question"]["title"], "Which file?");
+    assert_eq!(
+        payloads[0]["pending_question"]["title"],
+        "File: Which file?"
+    );
     assert!(outcome.conversation.iter().any(|entry| matches!(
         entry,
-        Entry::Question { title, .. } if title == "Which file?"
+        Entry::Question { title, .. } if title == "File: Which file?"
     )));
     assert!(outcome.conversation.iter().any(|entry| matches!(
         entry,
-        Entry::Answer { title, text, .. } if title == "Which file?" && text == "lib.rs"
+        Entry::Answer { title, text, .. } if title == "File: Which file?" && text == "lib.rs"
     )));
     assert_eq!(outcome.user_turns, 2);
     assert!(payloads[1]["pending_question"].is_null(), "{payloads:?}");
@@ -340,7 +349,7 @@ async fn a_question_answered_while_the_user_decides_is_not_answered_again() {
         [
             tool(
                 "ask_user",
-                serde_json::json!({"questions":[{"title": "Which file?"}]}),
+                serde_json::json!({"title": "Which file?", "questions":[{"heading": "File", "body": "Which file?"}]}),
             ),
             text("asked"),
         ],
@@ -362,7 +371,7 @@ async fn a_question_answered_while_the_user_decides_is_not_answered_again() {
         };
         let payload: serde_json::Value = serde_json::from_str(text).unwrap();
         let id = payload["pending_question"]["id"].as_str().unwrap();
-        harness.runtime.answer_user_question(id, "main.rs").unwrap();
+        answer_by_id(&harness.runtime, id, "main.rs");
         release.notify_one();
     };
 
@@ -539,7 +548,13 @@ fn user_visible_questions_are_tracked_until_answered() {
         root_run_id: "root".into(),
         root_name: "chat:Worker:thread-1".into(),
         recipient_run_ids: Vec::new(),
-        title: "Which file?".into(),
+        group_id: "qgroup-1".into(),
+        group_title: "Which file?".into(),
+        group_index: 0,
+        group_size: 1,
+        created_at_ns: 1,
+        heading: "File".into(),
+        body: "Which file?".into(),
         options: vec!["a".into()],
         blocking: true,
         answer: None,
@@ -682,7 +697,13 @@ fn root_question(id: &str, answer: Option<&str>) -> UserQuestion {
         root_run_id: "root".into(),
         root_name: "chat:Worker:thread-1".into(),
         recipient_run_ids: Vec::new(),
-        title: "Which file?".into(),
+        group_id: format!("qgroup-{id}"),
+        group_title: "Which file?".into(),
+        group_index: 0,
+        group_size: 1,
+        created_at_ns: 1,
+        heading: "File".into(),
+        body: "Which file?".into(),
         options: Vec::new(),
         blocking: true,
         answer: answer.map(Into::into),
@@ -757,7 +778,7 @@ async fn a_question_answered_after_the_last_check_is_dropped_not_failed() {
             [
                 tool(
                     "ask_user",
-                    serde_json::json!({"questions":[{"title": "Which file?"}]}),
+                    serde_json::json!({"title": "Which file?", "questions":[{"heading": "File", "body": "Which file?"}]}),
                 ),
                 text("asked"),
             ],
@@ -804,7 +825,7 @@ async fn a_recorded_answer_in_the_original_conversation_is_replayed_by_one_simul
         [
             tool(
                 "ask_user",
-                serde_json::json!({"questions":[{"title": "Which file?"}]}),
+                serde_json::json!({"title": "Which file?", "questions":[{"heading": "File", "body": "Which file?"}]}),
             ),
             text("asked"),
         ],
@@ -833,7 +854,10 @@ async fn a_recorded_answer_in_the_original_conversation_is_replayed_by_one_simul
         payloads[0]["original_user_messages"][1],
         serde_json::json!({"kind": "answer", "text": "lib.rs", "question": "Which file?"})
     );
-    assert_eq!(payloads[0]["pending_question"]["title"], "Which file?");
+    assert_eq!(
+        payloads[0]["pending_question"]["title"],
+        "File: Which file?"
+    );
     assert!(payloads[1]["pending_question"].is_null(), "{payloads:?}");
     let answers: Vec<_> = outcome
         .conversation
@@ -847,4 +871,29 @@ async fn a_recorded_answer_in_the_original_conversation_is_replayed_by_one_simul
         .filter(|text| text.contains("[user-answer id="))
         .count();
     assert_eq!(delivered, 1);
+}
+
+/// Answers the given questions of one group as the host would, all at once.
+fn answer_group_of(runtime: &AgentRuntime, group_id: &str, answers: &[(String, String)]) {
+    let items: Vec<storage::GroupAnswerItem> = answers
+        .iter()
+        .map(|(id, text)| storage::GroupAnswerItem {
+            question_id: id.clone(),
+            answer: text.clone(),
+            expected_routing_revision: None,
+        })
+        .collect();
+    runtime
+        .answer_user_question_group_from_host(group_id, &items)
+        .unwrap();
+}
+
+/// Answers a group of one question by its question ID.
+pub(super) fn answer_by_id(runtime: &AgentRuntime, id: &str, text: &str) {
+    let question = runtime.user_question(id).unwrap().unwrap();
+    answer_group_of(
+        runtime,
+        &question.group_id,
+        &[(id.to_owned(), text.to_owned())],
+    );
 }

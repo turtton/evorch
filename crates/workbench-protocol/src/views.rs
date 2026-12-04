@@ -9,11 +9,14 @@
 use crate::commands::ForkSeed;
 use crate::envelope::Provenance;
 use crate::ids::{
-    ApprovalId, BodyId, PageCursor, ProjectId, QuestionId, RunId, SubmissionId, ThreadId,
+    ApprovalId, BodyId, PageCursor, ProjectId, QuestionGroupId, QuestionId, RunId, SubmissionId,
+    ThreadId,
 };
 use crate::limits::{
-    MAX_INLINE_MESSAGE_BYTES, MAX_NAME_BYTES, MAX_OPTION_BYTES, MAX_OPTIONS, MAX_PAGE_SIZE,
-    MAX_QUESTION_TITLE_BYTES, MAX_TEXT_BYTES, MAX_TITLE_BYTES, MIN_BODY_CHUNK_BYTES,
+    MAX_INLINE_MESSAGE_BYTES, MAX_LEAD_NOTE_BYTES, MAX_NAME_BYTES, MAX_OPTION_BYTES, MAX_OPTIONS,
+    MAX_PAGE_SIZE, MAX_QUESTION_BODY_BYTES, MAX_QUESTION_CONTEXT_REPORTS, MAX_QUESTION_GROUP_SIZE,
+    MAX_QUESTION_HEADING_BYTES, MAX_QUESTION_TITLE_BYTES, MAX_TEXT_BYTES, MAX_TITLE_BYTES,
+    MIN_BODY_CHUNK_BYTES,
 };
 use crate::namespaces::artifacts::ArtifactPresentationView;
 use crate::namespaces::conversation::{ReminderDeliveryView, ThreadReminderSummary};
@@ -244,6 +247,32 @@ impl QuestionAnswer {
     }
 }
 
+/// The `ask_user` call a question belongs to. The questions of one group are created,
+/// routed and answered together; `index` is the position inside the group (0-based).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionGroupInfo {
+    pub id: QuestionGroupId,
+    /// Why the questions are asked: the purpose and background of the whole group.
+    pub title: String,
+    pub index: u32,
+    pub size: u32,
+}
+
+impl QuestionGroupInfo {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_bytes("group.title", &self.title, MAX_QUESTION_TITLE_BYTES, true)?;
+        check_count("group.size", self.size as usize, MAX_QUESTION_GROUP_SIZE)?;
+        if self.size == 0 || self.index >= self.size {
+            return Err(ValidationError::Inconsistent {
+                field: "group.index",
+                reason: "the index is inside the group",
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionView {
@@ -255,15 +284,25 @@ pub struct QuestionView {
     pub routing_revision: Revision,
     /// A blocking question holds its run until answered.
     pub blocking: bool,
-    pub title: String,
+    pub group: QuestionGroupInfo,
+    /// A short label for this question inside its group.
+    pub heading: String,
+    /// The question itself; readable on its own.
+    pub body: String,
     pub options: Vec<String>,
+    /// A lead moved this group to the user with `route_to_user` (shown as "via lead").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub routed_by_lead: bool,
+    /// The lead's note left with that route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<QuestionAnswer>,
     /// Closed without an answer (offline maintenance). Terminal and never combined with
     /// `answer`: it is not an answer, an approval or a pending request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
-    /// The revision `AnswerUserQuestion` must quote.
+    /// The revision `AnswerUserQuestionGroup` must quote for this question.
     pub revision: Revision,
     /// Creation order in the core: a question created later has a larger value, across
     /// every run and thread. It is an ordering key only (neither an ID nor a count) and is
@@ -281,7 +320,12 @@ impl QuestionView {
 
     pub fn validate(&self) -> Result<(), ValidationError> {
         // Agent-authored text: bounded, not restricted to a character set.
-        check_bytes("title", &self.title, MAX_QUESTION_TITLE_BYTES, true)?;
+        self.group.validate()?;
+        check_bytes("heading", &self.heading, MAX_QUESTION_HEADING_BYTES, false)?;
+        check_bytes("body", &self.body, MAX_QUESTION_BODY_BYTES, false)?;
+        if let Some(note) = &self.lead_note {
+            check_bytes("lead_note", note, MAX_LEAD_NOTE_BYTES, false)?;
+        }
         check_count("options", self.options.len(), MAX_OPTIONS)?;
         self.options
             .iter()
@@ -297,6 +341,47 @@ impl QuestionView {
             }
         }
         Ok(())
+    }
+}
+
+/// Where a lane report stands against a question group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionContextPlacement {
+    /// Reported before the questions were asked.
+    Before,
+    /// Reported after the questions were asked.
+    After,
+}
+
+/// One lane report that helps answer a question group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionContextReport {
+    pub lane_thread: ThreadId,
+    pub seq: Sequence,
+    pub placement: QuestionContextPlacement,
+    /// The report names one of the group's questions in its `question_refs`.
+    pub explicit: bool,
+    pub summary: String,
+    pub created_at: UnixMillis,
+}
+
+/// The reports around a question group, bounded. Read-only: a group without reports is
+/// answered like any other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionGroupContextView {
+    pub group: QuestionGroupId,
+    pub reports: Vec<QuestionContextReport>,
+}
+
+impl QuestionGroupContextView {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_count("reports", self.reports.len(), MAX_QUESTION_CONTEXT_REPORTS)?;
+        self.reports
+            .iter()
+            .try_for_each(|r| check_bytes("summary", &r.summary, MAX_TITLE_BYTES, true))
     }
 }
 

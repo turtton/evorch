@@ -5,30 +5,25 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
-use workbench_protocol::namespaces::QuestionsCommand;
 
 use async_trait::async_trait;
-use common::{cli, host_with_project, offline_question, runtime_with_store, web};
+use common::{
+    answer_directly, answer_group_command, answer_host_command, cli, host_with_project,
+    offline_question, runtime_with_store, web,
+};
 use event_bus::EventBus;
 use providers::{ChatResponse, Message, ToolSpec};
 use runtime::{AgentInvocationContext, AgentModel, AgentRuntime, Role, RuntimeError};
 use tokio::sync::Notify;
 use tools::ToolExecutor;
-use workbench_host::commands::{HostCommand, HostEvent, RejectKind};
+use workbench_host::commands::{HostEvent, RejectKind};
 use workbench_host::provenance::local_desktop;
-use workbench_protocol::commands::{AnswerUserQuestion, Command, CommandDisposition};
+use workbench_protocol::commands::{Command, CommandDisposition};
 use workbench_protocol::envelope::Provenance;
 use workbench_protocol::errors::ErrorCode;
-use workbench_protocol::ids::{QuestionId, ThreadId};
-use workbench_protocol::wire::Revision;
 
 fn answer(question: &event_bus::UserQuestion, text: &str) -> Command {
-    Command::Questions(QuestionsCommand::AnswerUserQuestion(AnswerUserQuestion {
-        thread: ThreadId::new("thread-1").unwrap(),
-        question_id: QuestionId::new(question.id.clone()).unwrap(),
-        answer: text.into(),
-        question_revision: Revision(0),
-    }))
+    answer_group_command("thread-1", question, text)
 }
 
 fn cancel(host: &workbench_host::CommandHost, rt: &tokio::runtime::Runtime) {
@@ -70,14 +65,7 @@ fn a_desktop_answer_is_remembered_and_a_later_web_repeat_does_not_replace_it() {
     let mut host = host_with_project(&rt, runtime, dir.path());
     let desktop = local_desktop();
 
-    let events = host.submit_local(
-        HostCommand::AnswerUserQuestion {
-            thread_id: "thread-1".into(),
-            question_id: question.id.clone(),
-            answer: "JSON".into(),
-        },
-        &desktop,
-    );
+    let events = host.submit_local(answer_host_command("thread-1", &question, "JSON"), &desktop);
     host.handle_command(answer(&question, "JSON"), web())
         .unwrap();
 
@@ -98,7 +86,7 @@ fn an_answer_stored_before_this_host_saw_it_is_credited_to_nobody() {
     let dir = tempfile::tempdir().unwrap();
     let (runtime, storage) = runtime_with_store(dir.path());
     let question = offline_question(&rt, dir.path(), &storage);
-    runtime.answer_user_question(&question.id, "JSON").unwrap();
+    answer_directly(&runtime, &question, "JSON").unwrap();
     let mut host = host_with_project(&rt, runtime, dir.path());
 
     let repeat = host
@@ -155,11 +143,7 @@ fn resumed_request(provenance: &Provenance, through_desktop_door: bool) -> Strin
     let mut host = host_with_project(&rt, runtime, dir.path());
     if through_desktop_door {
         let events = host.submit_local(
-            HostCommand::AnswerUserQuestion {
-                thread_id: "thread-1".into(),
-                question_id: question.id.clone(),
-                answer: "JSON".into(),
-            },
+            answer_host_command("thread-1", &question, "JSON"),
             provenance,
         );
         assert!(

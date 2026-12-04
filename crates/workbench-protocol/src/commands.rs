@@ -7,7 +7,9 @@
 //! host-only inputs such as an `automatic` continuation flag or a provenance.
 
 use crate::handshake::Capability;
-use crate::ids::{ApprovalId, GoalId, ProjectId, QuestionId, RunId, SubmissionId, ThreadId};
+use crate::ids::{
+    ApprovalId, GoalId, ProjectId, QuestionGroupId, QuestionId, RunId, SubmissionId, ThreadId,
+};
 use crate::limits::{
     MAX_CONSTRAINT_BYTES, MAX_CONSTRAINTS, MAX_NAME_BYTES, MAX_OBJECTIVE_BYTES,
     MAX_REFERENCE_BYTES, MAX_REFERENCES, MAX_SKILLS, MAX_TEXT_BYTES,
@@ -218,15 +220,24 @@ pub struct SetGoalChecksPaused {
     pub paused: bool,
 }
 
-/// Answer a question an agent asked.
+/// The answer to one question of a group, with the revision the user saw.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AnswerUserQuestion {
-    pub thread: ThreadId,
+pub struct QuestionGroupAnswer {
     pub question_id: QuestionId,
-    pub answer: String,
     /// The question revision the user saw; a changed question is refused as stale.
     pub question_revision: Revision,
+    pub answer: String,
+}
+
+/// Answer every question of one `ask_user` group at once. A group of one question uses the
+/// same command. The answers must name every member exactly once: the core saves all or none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerUserQuestionGroup {
+    pub thread: ThreadId,
+    pub group_id: QuestionGroupId,
+    pub answers: Vec<QuestionGroupAnswer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -59,6 +59,8 @@ pub enum Action {
     History(ThreadId, Option<(RunId, RunGeneration)>, bool),
     Body(BodyId),
     ApprovalInput(workbench_protocol::views::ApprovalView),
+    /// The lane reports around a question group the person is shown (read-only).
+    QuestionContext(ThreadId, workbench_protocol::ids::QuestionGroupId),
     Upload {
         project: ProjectId,
         thread: ThreadId,
@@ -807,6 +809,14 @@ pub async fn serve(
                                         other => { update(&shared, &ctx, |s| s.status = format!("Could not read the approval input: {}", failure_reason(&other))); break; }
                                     }
                                 }
+                            }
+                            Action::QuestionContext(thread, group) => {
+                                let query = workbench_protocol::namespaces::QuestionsQuery::GetQuestionGroupContext(workbench_protocol::namespaces::QuestionGroupContextQuery { thread, group_id: group.clone() });
+                                let found = match client.query(Query::Questions(query)).await {
+                                    Ok(QueryReply::Questions(workbench_protocol::namespaces::QuestionsReply::GroupContext(context))) if context.group == group => super::cache::QuestionContext::Loaded(Box::new(context)),
+                                    other => super::cache::QuestionContext::Failed(failure_reason(&other)),
+                                };
+                                update(&shared, &ctx, |s| { s.cache.question_contexts.insert(group.to_string(), found); });
                             }
                             Action::Upload { project, thread, file } => {
                                 update(&shared, &ctx, |s| {

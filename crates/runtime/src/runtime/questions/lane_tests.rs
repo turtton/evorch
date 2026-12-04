@@ -1,5 +1,7 @@
-use super::routing::LaneAnswerRequest;
+use super::single_tests::{SingleLaneAnswer, SingleLaneQuestion};
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
+use crate::escalation_review::support::SingleStorageQuestion as _;
 #[path = "forwarding_tests.rs"]
 mod forwarding_tests;
 use crate::{Role, RunConfig, RunStore};
@@ -129,14 +131,20 @@ impl Fixture {
         self.runtime.wait(run).await.unwrap();
     }
 }
+fn created_group(outcome: LaneQuestionCreated<Vec<UserQuestion>>) -> UserQuestion {
+    match outcome {
+        LaneQuestionCreated::Created(mut questions) => questions.remove(0),
+        other => panic!("{other:?}"),
+    }
+}
 fn created(outcome: LaneQuestionCreated) -> UserQuestion {
     match outcome {
         LaneQuestionCreated::Created(q) => *q,
         other => panic!("{other:?}"),
     }
 }
-fn request(question: &UserQuestion, op: &str, answer: Option<&str>) -> LaneAnswerRequest {
-    LaneAnswerRequest {
+fn request(question: &UserQuestion, op: &str, answer: Option<&str>) -> SingleLaneAnswer {
+    SingleLaneAnswer {
         question_id: question.id.clone(),
         management_revision: question.management_revision.unwrap(),
         routing_revision: question.routing_revision,
@@ -175,7 +183,7 @@ async fn lane_question_routing_is_fail_safe_and_does_not_route_children() {
         );
         assert_eq!(
             matches!(bound.responder, Some(QuestionResponder::Lead { .. })),
-            policy == LanePolicy::Attached
+            policy != LanePolicy::Detached
         );
         let child = f
             .runtime
@@ -558,13 +566,33 @@ async fn lane_lead_answer_is_injected_once_across_explicit_restore() {
     f.stop(lead).await;
 }
 
+/// Asks `question` as one group of one, bound to its lane.
+fn ask_boundary(
+    f: &Fixture,
+    root: RunId,
+    question: UserQuestion,
+    blocking: bool,
+) -> Result<LaneQuestionCreated<Vec<UserQuestion>>, String> {
+    f.runtime.request_questions_with_binding(
+        root,
+        question.group_title,
+        vec![QuestionPrompt {
+            heading: question.heading,
+            body: question.body,
+            options: question.options,
+            blocking,
+        }],
+        LaneDeliveryBinding::Bound,
+    )
+}
+
 fn escaped_question_at_page_bytes(mut question: UserQuestion, bytes: usize) -> UserQuestion {
     question.responder = Some(QuestionResponder::Lead {
         thread_id: "lead".into(),
     });
     question.management_revision = Some(1);
     question.routing_revision = 1;
-    question.title = format!("Q{}", "x".repeat(2047));
+    question.body = format!("Q{}", "x".repeat(2047));
     question.options = vec![format!("A{}", "x".repeat(255)); 3];
     let base = serde_json::to_vec(&(Vec::<UserQuestion>::new(), &question))
         .unwrap()
@@ -576,12 +604,12 @@ fn escaped_question_at_page_bytes(mut question: UserQuestion, bytes: usize) -> U
     assert!(controls + quotes <= fields.len());
     fields[..controls].fill('\0');
     fields[controls..controls + quotes].fill('"');
-    question.title = format!("Q{}", fields[..2047].iter().collect::<String>());
+    question.body = format!("Q{}", fields[..2047].iter().collect::<String>());
     question.options = fields[2047..]
         .chunks(255)
         .map(|chars| format!("A{}", chars.iter().collect::<String>()))
         .collect();
-    assert_eq!(question.title.len(), 2048);
+    assert_eq!(question.body.len(), 2048);
     assert!(question.options.iter().all(|s| s.len() == 256));
     assert_eq!(
         serde_json::to_vec(&(Vec::<UserQuestion>::new(), &question))
@@ -603,17 +631,7 @@ async fn escaped_questions_stay_listable_through_inheritance_and_reject_oversize
         .unwrap();
     let page_budget = storage::lane_delivery::LANE_DELIVERY_PAGE_BYTES - 1024;
     let boundary = escaped_question_at_page_bytes(template.clone(), page_budget);
-    let accepted = created(
-        f.runtime
-            .request_question_with_binding(
-                lane.root_run_id,
-                boundary.title,
-                boundary.options,
-                false,
-                LaneDeliveryBinding::Bound,
-            )
-            .unwrap(),
-    );
+    let accepted = created_group(ask_boundary(&f, lane.root_run_id, boundary, false).unwrap());
     assert_eq!(
         serde_json::to_vec(&(Vec::<UserQuestion>::new(), &accepted))
             .unwrap()
@@ -654,28 +672,13 @@ async fn escaped_questions_stay_listable_through_inheritance_and_reject_oversize
         continued_page.questions, page.questions,
         "lead projections must not grow with continuation inheritance"
     );
-    let excess = escaped_question_at_page_bytes(template, page_budget + 1);
-    let error = f
-        .runtime
-        .request_question_with_binding(
-            lane.root_run_id,
-            excess.title,
-            excess.options,
-            false,
-            LaneDeliveryBinding::Bound,
-        )
-        .unwrap_err();
+    let excess = escaped_question_at_page_bytes(template.clone(), page_budget + 1);
+    let error = ask_boundary(&f, lane.root_run_id, excess, false).unwrap_err();
     assert!(error.contains("question_exceeds_page_bytes"));
-    let error = f
-        .runtime
-        .request_question_with_binding(
-            lane.root_run_id,
-            format!("Q{}", "\0".repeat(2047)),
-            vec![format!("A{}", "\0".repeat(255)); 3],
-            true,
-            LaneDeliveryBinding::Bound,
-        )
-        .unwrap_err();
+    let mut worst = template.clone();
+    worst.body = format!("Q{}", "\0".repeat(2047));
+    worst.options = vec![format!("A{}", "\0".repeat(255)); 3];
+    let error = ask_boundary(&f, lane.root_run_id, worst, true).unwrap_err();
     assert!(error.contains("question_exceeds_page_bytes"));
     assert_eq!(
         f.runtime.user_answers(lane.root_run_id).unwrap().len(),

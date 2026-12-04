@@ -1,6 +1,7 @@
 //! Accepted lead replies outlive the lead; delivery and child continuation use
 //! the real driver, receipts and runtime restore path, not copied SQL predicates.
 use super::*;
+use crate::runtime::questions::single_tests::{SingleLaneAnswer, SingleLaneQuestion};
 use storage::lane_management::{LaneManagementAction, LaneManagementActor, LaneManagementRequest};
 
 #[tokio::test]
@@ -50,7 +51,7 @@ async fn scenario() {
     f.runtime
         .resolve_lane_question(
             lead,
-            LaneAnswerRequest {
+            SingleLaneAnswer {
                 question_id: q.id.clone(),
                 management_revision: 1,
                 routing_revision: 1,

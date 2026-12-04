@@ -305,7 +305,9 @@ fn populated(attention: bool) -> Shared {
             "requester": {"run": "run-1", "thread": "thr-1", "root_run": "run-1"},
             "target": {"type": "user"},
             "management_revision": "1", "routing_revision": "1", "blocking": true,
-            "title": "不正な `next` は /home と / のどちらへ戻しますか。",
+            "group": {"id": "qgroup-1", "title": "ログイン後の戻り先", "index": 0, "size": 1},
+            "heading": "戻り先",
+            "body": "不正な `next` は /home と / のどちらへ戻しますか。",
             "options": ["/home", "/"],
             "revision": "2",
             "sequence": "1",
@@ -581,6 +583,7 @@ fn action_name(action: &Action) -> String {
         }
         Action::Body(_) => "body".into(),
         Action::ApprovalInput(_) => "approval input".into(),
+        Action::QuestionContext(..) => "question context".into(),
         Action::Upload { .. } => "upload".into(),
         Action::Feature(action) => {
             format!("{:?} request", action.feature)

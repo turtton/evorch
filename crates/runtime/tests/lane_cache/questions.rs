@@ -2,6 +2,7 @@
 //! Runtime host binding selects the responder; actual ask_user/tool delivery
 //! must extend the lead provider prefix without rewriting earlier tool results.
 use super::*;
+use crate::support::SingleQuestion as _;
 use event_bus::lane::QuestionResponder;
 use event_bus::{AnswerOrigin, UserQuestion};
 
@@ -52,24 +53,28 @@ async fn bound_question_pair(
         lane,
         "ask the managing lead",
         vec![
+            // Two separate asks: a group is decided as a whole, so the lead answers one
+            // and routes the other.
             call(
-                "bound-pair",
+                "bound-agent",
                 "ask_user",
-                json!({"questions":[
-                    {"title":"question-cache-agent","blocking":false},
-                    {"title":"question-cache-human","blocking":false}
-                ]}),
+                json!({"title":"question-cache-agent","questions":[{"heading":"question-cache-agent","body":"question-cache-agent","blocking":false}]}),
+            ),
+            call(
+                "bound-human",
+                "ask_user",
+                json!({"title":"question-cache-human","questions":[{"heading":"question-cache-human","body":"question-cache-human","blocking":false}]}),
             ),
             text_response("asked bound"),
         ],
         events,
     )
     .await;
-    let response = result(h, "bound-pair");
-    let results = response["questions"].as_array().unwrap();
-    assert_eq!(results.len(), 2);
+    let responses = [result(h, "bound-agent"), result(h, "bound-human")];
     let questions = std::array::from_fn(|i| {
-        let entry = &results[i];
+        let results = responses[i]["questions"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        let entry = &results[0];
         assert_eq!(entry["status"], "pending");
         assert_eq!(entry["blocking"], false);
         assert!(entry["delivery"].as_str().unwrap().contains("lane lead"));
@@ -86,12 +91,12 @@ async fn bound_question_pair(
         );
         question
     });
-    assert_eq!(questions[0].title, "question-cache-agent");
-    assert_eq!(questions[1].title, "question-cache-human");
+    assert_eq!(questions[0].heading, "question-cache-agent");
+    assert_eq!(questions[1].heading, "question-cache-human");
     questions
 }
 fn answer_input(q: &UserQuestion, operation: &str, action: Value) -> Value {
-    json!({"question_id":q.id,"management_revision":q.management_revision.unwrap(),
+    json!({"group_id":q.group_id,"management_revision":q.management_revision.unwrap(),
         "routing_revision":q.routing_revision,"operation_id":operation,"action":action})
 }
 #[tokio::test]
@@ -147,7 +152,7 @@ async fn rerouted_answer_wire_prefix(wire: Wire) {
             call(
                 "unbound",
                 "ask_user",
-                json!({"questions":[{"title":"unbound?","blocking":false}]}),
+                json!({"title":"unbound?","questions":[{"heading":"unbound?","body":"unbound?","blocking":false}]}),
             ),
             text_response("asked"),
         ],
@@ -214,7 +219,7 @@ async fn rerouted_answer_wire_prefix(wire: Wire) {
                 answer_input(
                     &answered,
                     "agent-op",
-                    json!({"kind":"answer","text":"agent scope"}),
+                    json!({"kind":"answer","answers":[{"question_id":answered.id,"text":"agent scope"}]}),
                 ),
             ),
             text_response("answered"),
@@ -243,7 +248,7 @@ async fn rerouted_answer_wire_prefix(wire: Wire) {
         &mut events,
     )
     .await;
-    assert_eq!(result(&h, "route")["question"]["id"], routed.id);
+    assert_eq!(result(&h, "route")["questions"][0]["id"], routed.id);
     const MARKER: &str = "full-user-answer-tail";
     let start = " \t\"\\\n日本語\n";
     let end = format!("{MARKER}\t ");
@@ -482,7 +487,7 @@ async fn ask_user_capacity_returns_a_bounded_success_without_retry() {
             call(
                 "capacity",
                 "ask_user",
-                json!({"questions":[{"title":"fits alone?"},{"title":"excess?"}]}),
+                json!({"title":"fits alone?","questions":[{"heading":"fits alone?","body":"fits alone?"},{"heading":"excess?","body":"excess?"}]}),
             ),
             text_response("capacity understood, no retry"),
         ],

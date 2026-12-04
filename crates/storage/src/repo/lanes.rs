@@ -1390,6 +1390,82 @@ fn evict_snapshots(tx: &Transaction<'_>, lead_thread_id: &str) -> Result<(), Sto
     Ok(())
 }
 
+/// How many reports on each side of a question group, and that name one of its questions,
+/// the context read keeps.
+const GROUP_CONTEXT_SIDE: i64 = 3;
+
+/// The reports of the lane a question group came from that help answer it: the latest
+/// before it was asked, the first after, and those whose `question_refs` name one of its
+/// questions. `None` when the group is unknown or not a lane's. Bounded, read-only.
+pub(crate) fn group_context(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<crate::lanes::QuestionGroupReports>, StorageError> {
+    let Some(members) = crate::repo::user_questions::group_members(conn, group_id)? else {
+        return Ok(None);
+    };
+    let asked_at = members[0].created_at_ns;
+    let ids = serde_json::to_string(&members.iter().map(|q| q.id.as_str()).collect::<Vec<_>>())
+        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    let lane: Option<(String, String)> = conn
+        .query_row(
+            "SELECT l.lane_id, l.thread_id FROM lane_question_routes r \
+             JOIN lanes l ON l.lane_id = r.lane_id WHERE r.question_id = ?1",
+            [&members[0].id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((lane_id, lane_thread_id)) = lane else {
+        return Ok(None);
+    };
+    let mut rows: std::collections::BTreeMap<u64, crate::lanes::QuestionContextRow> =
+        std::collections::BTreeMap::new();
+    let mut collect = |sql: String, params: &[&dyn rusqlite::ToSql]| -> Result<(), StorageError> {
+        let mut statement = conn.prepare(&sql)?;
+        for report in statement.query_map(params, report_from_row)? {
+            let report = report?;
+            let explicit = report
+                .question_refs
+                .iter()
+                .any(|r| members.iter().any(|q| &q.id == r));
+            rows.entry(report.report_seq)
+                .and_modify(|row| row.explicit |= explicit)
+                .or_insert(crate::lanes::QuestionContextRow {
+                    after: report.created_at_ns > asked_at,
+                    explicit,
+                    report,
+                });
+        }
+        Ok(())
+    };
+    collect(
+        format!(
+            "SELECT {REPORT_COLUMNS} FROM lane_reports WHERE lane_id = ?1 AND created_at_ns <= ?2 \
+             ORDER BY report_seq DESC LIMIT ?3"
+        ),
+        &[&lane_id, &asked_at, &GROUP_CONTEXT_SIDE],
+    )?;
+    collect(
+        format!(
+            "SELECT {REPORT_COLUMNS} FROM lane_reports WHERE lane_id = ?1 AND created_at_ns > ?2 \
+             ORDER BY report_seq ASC LIMIT ?3"
+        ),
+        &[&lane_id, &asked_at, &GROUP_CONTEXT_SIDE],
+    )?;
+    collect(
+        format!(
+            "SELECT {REPORT_COLUMNS} FROM lane_reports r WHERE lane_id = ?1 AND EXISTS (\
+             SELECT 1 FROM json_each(r.question_refs_json) a JOIN json_each(?2) b ON a.value = b.value) \
+             ORDER BY report_seq DESC LIMIT ?3"
+        ),
+        &[&lane_id, &ids, &(GROUP_CONTEXT_SIDE * 2)],
+    )?;
+    Ok(Some(crate::lanes::QuestionGroupReports {
+        lane_thread_id,
+        reports: rows.into_values().collect(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

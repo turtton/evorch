@@ -5,6 +5,7 @@
 //! leaf is awaited through the plan change events the runtime publishes after commit.
 use super::super::link::DelegatePlanRequest;
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::escalation_review::support::{
     ScriptedModel, text_response, tool_response, tool_responses,
 };

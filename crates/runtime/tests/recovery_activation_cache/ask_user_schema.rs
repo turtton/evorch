@@ -1,23 +1,78 @@
-//! The predecessor fixture is the ask_user ToolSpec from b0742d8d.
+//! The predecessor fixture holds the eight ToolSpecs the question-group change rewrote
+//! (ask_user, the subagent and lane answer/forward/listing tools, lane_open), exactly as
+//! `origin/main` 29e8ef9f returned them (see predecessor-question-group-tools.md).
 use super::*;
 use providers::ToolSpec;
 
-const CALL_ID: &str = "legacy-single-question";
-const LEGACY_ARGS: &str = r#"{"blocking":false,"options":["A","B"],"title":"Which scope?"}"#;
+const CALL_ID: &str = "legacy-batch-question";
+/// The arguments the predecessor catalog taught the model: a title on every question.
+const LEGACY_ARGS: &str =
+    r#"{"questions":[{"blocking":false,"options":["A","B"],"title":"Which scope?"}]}"#;
+
+/// The tools whose spec the change rewrote, in the catalog's order.
+pub(super) const CHANGED: [&str; 8] = [
+    "lane_open",
+    "lane_questions",
+    "lane_answer",
+    "lane_forward_question",
+    "ask_user",
+    "user_answers",
+    "subagent_questions",
+    "answer_subagent_question",
+];
+
+/// For the tests of older predecessors: the tools the question-group change rewrote are
+/// replaced in `expected` by the successor's, since only `assert_transition` here tells them
+/// from the build that change followed.
+pub(super) fn take_rewritten(expected: &mut [ToolSpec], successor: &[ToolSpec]) {
+    for tool in expected
+        .iter_mut()
+        .filter(|t| CHANGED.contains(&t.name.as_str()))
+    {
+        *tool = successor
+            .iter()
+            .find(|s| s.name == tool.name)
+            .unwrap()
+            .clone();
+    }
+}
+
+/// The same for the tools as sent: each rewritten tool of `expected` becomes the one `sent` has.
+pub(super) fn take_rewritten_wire(expected: &mut Value, sent: &Value) {
+    let name = |tool: &Value| {
+        tool["name"]
+            .as_str()
+            .or_else(|| tool["function"]["name"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for tool in expected.as_array_mut().unwrap() {
+        if CHANGED.contains(&name(tool).as_str()) {
+            *tool = sent
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| name(s) == name(tool))
+                .unwrap()
+                .clone();
+        }
+    }
+}
 
 pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
-    let old: ToolSpec = serde_json::from_str(include_str!(
-        "../../fixtures/predecessor-ask-user-tool.json"
-    ))
-    .unwrap();
+    let old: Vec<ToolSpec> =
+        serde_json::from_str(include_str!("predecessor-question-group-tools.json")).unwrap();
+    assert_eq!(
+        old.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        CHANGED
+    );
     successor
         .iter()
         .map(|tool| {
-            if tool.name == old.name {
-                old.clone()
-            } else {
-                tool.clone()
-            }
+            old.iter()
+                .find(|o| o.name == tool.name)
+                .unwrap_or(tool)
+                .clone()
         })
         .collect()
 }
@@ -47,13 +102,43 @@ pub(super) fn assert_transition(
     assert_eq!(old, super::nullable_oracle::predecessor(old_tools(new)));
     // Only the expectation carries the mark the current build gives these tools.
     let old = &super::nullable_oracle::expected_all(old);
-    assert!(new.iter().any(|tool| tool.name == "ask_user"));
+    // The catalog under test is the effective one of a lane lead or of a lane root: it
+    // carries every rewritten tool of that role, so none escapes the check.
+    let lane_root = new.iter().any(|tool| tool.name == "lane_forward_question");
+    let own: &[&str] = if lane_root {
+        &["lane_forward_question"]
+    } else {
+        &["lane_open", "lane_questions", "lane_answer"]
+    };
+    for name in own.iter().copied().chain([
+        "ask_user",
+        "user_answers",
+        "subagent_questions",
+        "answer_subagent_question",
+    ]) {
+        assert!(
+            new.iter().any(|tool| tool.name == name),
+            "{name} is not in the catalog"
+        );
+    }
     for (old, new) in old.iter().zip(new) {
         assert_eq!(old.name, new.name, "tool order");
-        if old.name == "ask_user" {
-            assert_ne!(old.description, new.description);
-            assert_ne!(old.input_schema, new.input_schema);
+        if CHANGED.contains(&old.name.as_str()) {
+            assert_ne!(old.description, new.description, "{}", old.name);
             assert_eq!(old.description_overridden, new.description_overridden);
+            // The input of these four changed shape; the others only got new words.
+            let reshaped = [
+                "ask_user",
+                "answer_subagent_question",
+                "lane_answer",
+                "lane_forward_question",
+            ];
+            assert_eq!(
+                old.input_schema != new.input_schema,
+                reshaped.contains(&old.name.as_str()),
+                "{}",
+                old.name
+            );
         } else {
             assert_eq!(old, new);
         }
@@ -122,6 +207,18 @@ pub(super) fn assert_transition(
 async fn planned_ask_user_boundary_and_unchanged_build_reuse() {
     for wire in [Wire::ChatCompletions, Wire::Responses, Wire::Codex] {
         recover_case(false, true, true, false, wire, SchemaCase::AskUser).await;
+        recover_case(false, true, true, false, wire, SchemaCase::AskUserLaneRoot).await;
+        for different_build in [false, true] {
+            recover_case(
+                false,
+                true,
+                different_build,
+                false,
+                wire,
+                SchemaCase::AskUserLaneRootUnchanged,
+            )
+            .await;
+        }
         for different_build in [false, true] {
             recover_case(
                 false,
@@ -138,10 +235,14 @@ async fn planned_ask_user_boundary_and_unchanged_build_reuse() {
 
 #[tokio::test]
 async fn non_handoff_ask_user_catalog_restart_keeps_history_and_reuses_prefix() {
-    for (wire, changed) in [Wire::ChatCompletions, Wire::Responses, Wire::Codex]
+    for (wire, changed, lane_root) in [Wire::ChatCompletions, Wire::Responses, Wire::Codex]
         .into_iter()
-        .flat_map(|wire| [(wire, true), (wire, false)])
+        .flat_map(|wire| {
+            [(true, false), (false, false), (true, true), (false, true)]
+                .map(|(changed, lane_root)| (wire, changed, lane_root))
+        })
     {
+        let lane_scope = lane_root.then_some(event_bus::LaneScope::Lane);
         let mut h = harness_with_wire(
             wire,
             vec![
@@ -184,6 +285,7 @@ async fn non_handoff_ask_user_catalog_restart_keeps_history_and_reuses_prefix() 
                 RunConfig {
                     interactive: true,
                     keep_alive: true,
+                    lane_scope,
                     ..Default::default()
                 },
             )
@@ -200,6 +302,7 @@ async fn non_handoff_ask_user_catalog_restart_keeps_history_and_reuses_prefix() 
             RunConfig {
                 interactive: true,
                 keep_alive: true,
+                lane_scope,
                 ..Default::default()
             },
         )

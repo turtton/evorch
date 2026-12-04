@@ -211,17 +211,27 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
     let (boundary, next) = (&requests[0], &requests[1]);
     // The tool schema is the only thing the boundary changes: expected from the previous
     // build's own request, by the independent oracle.
-    assert_eq!(
-        boundary["tools"],
-        super::nullable_oracle::sent_now_all(last["tools"].clone())
-    );
+    let mut expected_tools = super::nullable_oracle::sent_now_all(last["tools"].clone());
+    // Rewritten later by the question-group change, proven by `ask_user_schema`.
+    super::ask_user_schema::take_rewritten_wire(&mut expected_tools, &boundary["tools"]);
+    assert_eq!(boundary["tools"], expected_tools);
     assert_ne!(boundary["tools"], last["tools"]);
     let names = |tools: &Value| {
         tools
             .as_array()
             .unwrap()
             .iter()
-            .map(|t| (t["name"].clone(), t["description"].clone()))
+            .map(|t| {
+                let rewritten = t["name"]
+                    .as_str()
+                    .is_some_and(|n| super::ask_user_schema::CHANGED.contains(&n));
+                let description = if rewritten {
+                    Value::Null
+                } else {
+                    t["description"].clone()
+                };
+                (t["name"].clone(), description)
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&boundary["tools"]), names(&last["tools"]));
@@ -304,6 +314,13 @@ async fn a_planned_handoff_reads_the_run_the_previous_build_saved() {
     let mut changed = 0;
     for (old, new) in evidence.old.effective.iter().zip(&evidence.new.effective) {
         assert_eq!(old["name"], new["name"]);
+        // Rewritten after this record by the question-group change (see `ask_user_schema`).
+        if old["name"]
+            .as_str()
+            .is_some_and(|n| super::ask_user_schema::CHANGED.contains(&n))
+        {
+            continue;
+        }
         assert_eq!(old["description"], new["description"]);
         assert_eq!(
             new["input_schema"],

@@ -39,13 +39,15 @@ impl StorageHandle {
             )
         })
     }
-    /// CAS answer/route mutation; publish the returned projection as UserQuestionUpdated after commit. Runtime authenticates lead and holds its ownership mutation guard.
-    pub fn mutate_lane_question(
+    /// CAS answer/route mutation of a whole group in one transaction; publish the returned
+    /// projections as UserQuestionUpdated after commit. Runtime authenticates lead and holds
+    /// its ownership mutation guard.
+    pub fn mutate_lane_question_group(
         &self,
-        request: LaneQuestionMutation,
-    ) -> Result<event_bus::UserQuestion, StorageError> {
+        request: LaneGroupMutation,
+    ) -> Result<Vec<event_bus::UserQuestion>, StorageError> {
         self.lane_job(true, move |conn| {
-            crate::repo::lane_delivery::mutate_question(conn, request)
+            crate::repo::lane_delivery::mutate_group(conn, request)
         })
     }
     /// Canonical responder routing, separate from continuation links. None means legacy routing.

@@ -207,7 +207,14 @@ async fn unanswered_questions_retain_only_while_a_recipient_is_live() {
             "the question stays answerable from storage"
         );
         host.runtime
-            .answer_user_question(&question.id, "answer")
+            .answer_user_question_group_from_host(
+                &question.group_id,
+                &[storage::GroupAnswerItem {
+                    question_id: question.id.clone(),
+                    answer: "answer".into(),
+                    expected_routing_revision: None,
+                }],
+            )
             .unwrap();
         assert!(!host.busy());
         host.shutdown().await.unwrap();
@@ -266,7 +273,7 @@ async fn a_run_blocked_on_its_own_question_retains_until_answered() {
         providers::ContentBlock::ToolUse {
             id: "blocking-question".into(),
             name: "ask_user".into(),
-            input: serde_json::json!({"questions":[{"title": "Which scope?", "blocking": true}]}),
+            input: serde_json::json!({"title": "Which scope?", "questions":[{"heading": "Which scope?", "body": "Which scope?", "blocking": true}]}),
         },
     );
     let responder = tokio::spawn({
@@ -285,7 +292,14 @@ async fn a_run_blocked_on_its_own_question_retains_until_answered() {
     };
     assert!(host.busy(), "a live run still waits for the answer");
     host.runtime
-        .answer_user_question(&pending[0].id, "all of it")
+        .answer_user_question_group_from_host(
+            &pending[0].group_id,
+            &[storage::GroupAnswerItem {
+                question_id: pending[0].id.clone(),
+                answer: "all of it".into(),
+                expected_routing_revision: None,
+            }],
+        )
         .unwrap();
     assert_eq!(host.runtime.wait(run).await.unwrap(), AgentRunPhase::Done);
     responder.abort();

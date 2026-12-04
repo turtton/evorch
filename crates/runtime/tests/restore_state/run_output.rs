@@ -207,7 +207,7 @@ async fn observe_waiting_child(question: Option<bool>) {
         child.push(Ok(tool_response(
             "ask",
             "ask_user",
-            json!({"questions":[{"title":"Which scope?", "blocking":blocking}]}),
+            json!({"title":"Which scope?","questions":[{"heading":"Which scope?","body":"Which scope?", "blocking":blocking}]}),
         )));
     }
     child.push(Ok(text_response("Waiting for input", FinishReason::Stop)));

@@ -1,16 +1,17 @@
 //! Questions namespace: answering and listing questions agents asked.
 use crate::{
-    commands::AnswerUserQuestion,
+    commands::AnswerUserQuestionGroup,
     handshake::{Capability, WireLimits},
-    limits::MAX_TEXT_BYTES,
+    ids::{QuestionGroupId, ThreadId},
+    limits::{MAX_QUESTION_ANSWER_BYTES, MAX_QUESTION_GROUP_SIZE},
     queries::PendingQuery,
-    validation::{ValidationError, check_text},
-    views::{Page, QuestionView},
+    validation::{ValidationError, check_count, check_text},
+    views::{Page, QuestionGroupContextView, QuestionView},
 };
 use serde::{Deserialize, Serialize};
 
-pub const COMMAND_OPERATIONS: &[&str] = &["answer_user_question"];
-pub const QUERY_OPERATIONS: &[&str] = &["list_questions"];
+pub const COMMAND_OPERATIONS: &[&str] = &["answer_user_question_group"];
+pub const QUERY_OPERATIONS: &[&str] = &["list_questions", "get_question_group_context"];
 pub const EVENT_TYPES: &[&str] = &["question_changed"];
 /// Tagged choices inside a command's payload that classification names (none).
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
@@ -23,7 +24,7 @@ pub const NESTED_COMMANDS: &[super::NestedOperation] = &[];
     deny_unknown_fields
 )]
 pub enum QuestionsCommand {
-    AnswerUserQuestion(AnswerUserQuestion),
+    AnswerUserQuestionGroup(AnswerUserQuestionGroup),
 }
 
 impl QuestionsCommand {
@@ -33,12 +34,28 @@ impl QuestionsCommand {
 
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
-            Self::AnswerUserQuestion(c) => check_text("answer", &c.answer, MAX_TEXT_BYTES, false),
+            Self::AnswerUserQuestionGroup(c) => {
+                if c.answers.is_empty() {
+                    return Err(ValidationError::Empty { field: "answers" });
+                }
+                check_count("answers", c.answers.len(), MAX_QUESTION_GROUP_SIZE)?;
+                c.answers.iter().try_for_each(|a| {
+                    check_text("answer", &a.answer, MAX_QUESTION_ANSWER_BYTES, false)
+                })
+            }
         }
     }
 }
 
 no_results!(QuestionsResult);
+
+/// The reports around one question group, for the user who answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionGroupContextQuery {
+    pub thread: ThreadId,
+    pub group_id: QuestionGroupId,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -49,6 +66,7 @@ no_results!(QuestionsResult);
 )]
 pub enum QuestionsQuery {
     ListQuestions(PendingQuery),
+    GetQuestionGroupContext(QuestionGroupContextQuery),
 }
 
 impl QuestionsQuery {
@@ -59,6 +77,7 @@ impl QuestionsQuery {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::ListQuestions(q) => q.page.validate(),
+            Self::GetQuestionGroupContext(_) => Ok(()),
         }
     }
 }
@@ -72,12 +91,14 @@ impl QuestionsQuery {
 )]
 pub enum QuestionsReply {
     Questions(Page<QuestionView>),
+    GroupContext(QuestionGroupContextView),
 }
 
 impl QuestionsReply {
     pub fn validate(&self, _limits: &WireLimits) -> Result<(), ValidationError> {
         match self {
             Self::Questions(page) => page.validate_with(QuestionView::validate),
+            Self::GroupContext(context) => context.validate(),
         }
     }
 }

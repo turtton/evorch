@@ -59,6 +59,7 @@ mod usage_missing_cache;
 mod wait_wakeup_cache;
 #[path = "web_tools_cache/mod.rs"]
 mod web_tools_cache;
+use crate::support::SingleQuestion as _;
 use std::sync::Arc;
 
 use config::{Config, LoadOptions};
@@ -1386,7 +1387,7 @@ async fn inherited_question_answer_preserves_each_runs_wire_prefix_after_escalat
             call(
                 "ask",
                 "ask_user",
-                json!({"questions":[{"title":"Required scope"}]}),
+                json!({"title":"Required scope","questions":[{"heading":"Required scope","body":"Required scope"}]}),
             ),
             call(
                 "handoff",
@@ -1495,7 +1496,7 @@ async fn answering_a_completed_child_preserves_its_wire_prefix() {
                 0,
                 "child-question",
                 "ask_user",
-                [json!({"questions":[{"title":"Which scope?", "blocking":false}]}).to_string()],
+                [json!({"title":"Which scope?","questions":[{"heading":"Which scope?","body":"Which scope?", "blocking":false}]}).to_string()],
             ),
             text_response("Completed the independent investigation"),
             read_response(0),

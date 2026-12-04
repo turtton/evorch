@@ -98,6 +98,10 @@ wire_id!(
     QuestionId
 );
 wire_id!(
+    /// One `ask_user` call: the questions it created, answered together.
+    QuestionGroupId
+);
+wire_id!(
     /// A message body stored apart from its message.
     BodyId
 );

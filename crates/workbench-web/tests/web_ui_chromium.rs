@@ -1,12 +1,12 @@
 //! Browser end-to-end test of the embedded web workbench (ADR 0045 P6).
 //!
 //! A scripted backend shaped like the host serves one project with two
-//! threads, a long committed history, questions (one routed to a lead) and a
+//! threads, a long committed history, questions and a
 //! tool approval. Like the host it answers a subscription with one cut-short
 //! snapshot page, uses opaque revisions that can go down and forgets a list
 //! cursor. Headless Chromium then drives the real front end through the real
 //! adapter: list (snapshot completed by queries, expired cursor) -> thread
-//! (history paging, Markdown, a long body, read-only lead question) -> send
+//! (history paging, Markdown, a long body) -> send
 //! (IME guard, receipts) -> answer -> deny (approving needs the full input,
 //! which the protocol does not carry yet) -> core restart prompt.
 //! The JavaScript unit tests (tests/web/unit.mjs) run in the same browser.
@@ -54,7 +54,6 @@ use workbench_web::{
 const JS: &str = "text/javascript; charset=utf-8";
 const HISTORY_LEN: usize = 230;
 const QUESTION_TITLE: &str = "本番 DB のマイグレーションも実行してよいですか？";
-const LANE_QUESTION_TITLE: &str = "テストのタイムアウト値はいくつにしますか？";
 const FREE_QUESTION_TITLE: &str = "回帰テストの対象ブラウザを教えてください。";
 const SENT_TEXT: &str = "修正案 A で進めてください。テストも追加して。";
 const UNKNOWN_TEXT: &str = "結果が分からない送信";
@@ -219,23 +218,17 @@ impl World {
                     "requester": {"run": "run-root", "thread": "thr-1", "root_run": "run-root"},
                     "target": {"type": "user"},
                     "management_revision": "1", "routing_revision": "1",
-                    "blocking": true, "title": QUESTION_TITLE, "options": ["はい", "いいえ"],
+                    "blocking": true, "group": {"id": "g-1", "title": QUESTION_TITLE, "index": 0, "size": 1},
+                    "heading": "対象", "body": QUESTION_TITLE, "options": ["はい", "いいえ"],
                     "revision": "9000", "sequence": "1", "raised_by": agent("run-root"),
-                }),
-                json!({
-                    "id": "q-2",
-                    "requester": {"run": "run-l1", "thread": "thr-2", "root_run": "run-l1"},
-                    "target": {"type": "lead", "payload": {"lead_thread": "thr-1", "lead_run": "run-root"}},
-                    "management_revision": "1", "routing_revision": "1",
-                    "blocking": false, "title": LANE_QUESTION_TITLE, "options": [],
-                    "revision": "1", "sequence": "2", "raised_by": agent("run-l1"),
                 }),
                 json!({
                     "id": "q-3",
                     "requester": {"run": "run-l1", "thread": "thr-2", "root_run": "run-l1"},
                     "target": {"type": "user"},
                     "management_revision": "1", "routing_revision": "1",
-                    "blocking": true, "title": FREE_QUESTION_TITLE, "options": [],
+                    "blocking": true, "group": {"id": "g-3", "title": FREE_QUESTION_TITLE, "index": 0, "size": 1},
+                    "heading": "ブラウザ", "body": FREE_QUESTION_TITLE, "options": [],
                     "revision": "31337", "sequence": "3", "raised_by": agent("run-l1"),
                 }),
             ],
@@ -582,23 +575,36 @@ impl UiBackend {
                 reply["payload"]["payload"]["submission_id"] = p["submission_id"].clone();
                 reply
             }
-            "answer_user_question" => {
-                let id = p["question_id"].as_str().unwrap().to_owned();
+            "answer_user_question_group" => {
                 let answered_by = serde_json::to_value(provenance).unwrap();
-                let question = World::find(&mut world.questions, &id).unwrap();
-                if question["revision"] != p["question_revision"] {
+                let answers = p["answers"].as_array().unwrap().clone();
+                let stale = answers.iter().any(|a| {
+                    let id = a["question_id"].as_str().unwrap();
+                    World::find(&mut world.questions, id)
+                        .is_none_or(|q| q["revision"] != a["question_revision"])
+                });
+                let resolved = answers.iter().any(|a| {
+                    let id = a["question_id"].as_str().unwrap();
+                    World::find(&mut world.questions, id).is_some_and(|q| !q["answer"].is_null())
+                });
+                if stale {
                     refused("stale_revision", "after_resync")
-                } else if !question["answer"].is_null() {
+                } else if resolved {
                     refused("already_resolved", "never")
                 } else {
-                    question["answer"] = json!({"text": p["answer"], "answered_by": answered_by});
-                    // Revisions are content hashes in the host: the new one
-                    // may well be smaller, as here.
-                    question["revision"] = json!("12");
-                    let question = question.clone();
-                    world.publish(
-                        json!({"type": "question_changed", "payload": {"question": question}}),
-                    );
+                    for a in &answers {
+                        let id = a["question_id"].as_str().unwrap();
+                        let question = World::find(&mut world.questions, id).unwrap();
+                        question["answer"] =
+                            json!({"text": a["answer"], "answered_by": answered_by});
+                        // Revisions are content hashes in the host: the new one
+                        // may well be smaller, as here.
+                        question["revision"] = json!("12");
+                        let question = question.clone();
+                        world.publish(
+                            json!({"type": "question_changed", "payload": {"question": question}}),
+                        );
+                    }
                     accepted()
                 }
             }
@@ -1121,8 +1127,7 @@ impl Driver {
                 && document.querySelector("#inbox-badge").textContent === "4"
                 && document.querySelector(".runs-details summary")?.textContent === "実行中の run (2)"
                 && document.querySelector(".thread .card.question")?.textContent.includes({QUESTION_TITLE:?})
-                && document.querySelector(".thread .card.approval")
-                && document.querySelector(".thread .card.lead-routed")?.textContent.includes({LANE_QUESTION_TITLE:?})"##
+                && document.querySelector(".thread .card.approval")"##
         )).await;
     }
 
@@ -1289,7 +1294,7 @@ async fn web_workbench_main_flows_in_chromium() {
         .await;
     assert_eq!(
         badges, "質問 1承認 1",
-        "the lead-routed question is not counted"
+        "a question that waits on a lead is not sent to the browser at all"
     );
     let lane = ui
         .wait(r##"() => document.querySelector('a.row[href="#/t/thr-2"] .row-badges')?.textContent || false"##)
@@ -1358,26 +1363,12 @@ async fn web_workbench_main_flows_in_chromium() {
         r##"() => document.querySelector(".thread .card.question")?.textContent.includes({QUESTION_TITLE:?})"##
     ))
     .await;
-    let routed = ui
-        .eval(
-            r##"(() => {
-                const card = document.querySelector(".thread .card.lead-routed");
-                return card && {
-                    text: card.textContent,
-                    inputs: card.querySelectorAll("textarea, button").length,
-                };
-            })()"##,
-        )
-        .await;
-    assert!(
-        routed["text"]
-            .as_str()
-            .unwrap()
-            .contains(LANE_QUESTION_TITLE)
-            && routed["text"].as_str().unwrap().contains("Lead が対応中"),
-        "{routed}"
+    assert_eq!(
+        ui.eval(r##"document.querySelector(".thread .card.lead-routed") === null"##)
+            .await,
+        true,
+        "a question that waits on a lead is not shown"
     );
-    assert_eq!(routed["inputs"], 0, "a lead-routed question is read-only");
     ui.screenshot("04-thread-top").await;
     eprintln!("step: replay after a reconnect");
     // A reconnect resumes after the last cursor; the core replays messages
@@ -1864,33 +1855,22 @@ async fn web_workbench_main_flows_in_chromium() {
 
     // ---- answer the thread's question with an option ----
     eprintln!("step: answer the thread's question with an option");
-    ui.click(r##"button[aria-label="「はい」と回答"]"##).await;
-    let answer = backend.command("answer_user_question").await;
+    ui.click(r##"button[aria-label="「はい」を入力"]"##).await;
+    ui.click(".thread .card.question .answer-row button.primary")
+        .await;
+    let answer = backend.command("answer_user_question_group").await;
     assert_eq!(
         answer["payload"],
-        json!({"thread": "thr-1", "question_id": "q-1", "answer": "はい", "question_revision": "9000"})
+        json!({"thread": "thr-1", "group_id": "g-1", "answers": [{"question_id": "q-1", "question_revision": "9000", "answer": "はい"}]})
     );
     ui.wait(r##"() => !document.querySelector(".thread .card.question")"##)
         .await;
 
-    // ---- inbox: the approval, a free-text question, the lead's question ----
-    eprintln!("step: inbox: the approval, a free-text question, the lead's question");
+    // ---- inbox: the approval and a free-text question ----
+    eprintln!("step: inbox: the approval and a free-text question");
     ui.go("#/inbox").await;
     ui.wait(r##"() => document.querySelector(".card.approval") && document.querySelector(".cards .card.question")"##)
         .await;
-    let lead = ui
-        .eval(
-            r##"(() => {
-                const section = document.querySelector(".lead-section");
-                return { hidden: section.hidden, count: section.querySelector("summary").textContent,
-                         answerable: section.querySelectorAll("textarea, .card button").length };
-            })()"##,
-        )
-        .await;
-    assert_eq!(
-        lead,
-        json!({"hidden": false, "count": "Lead が対応中の質問 (1)", "answerable": 0})
-    );
     ui.screenshot("05-inbox").await;
     // ---- approval: the full input must be read before approving ----
     eprintln!("step: approval: the full input must be read before approving");
@@ -2059,12 +2039,12 @@ async fn web_workbench_main_flows_in_chromium() {
         .unwrap()
         .commands
         .iter()
-        .filter(|c| c["type"] == "answer_user_question")
+        .filter(|c| c["type"] == "answer_user_question_group")
         .map(|c| c["payload"].clone())
         .collect();
     assert_eq!(
         answers[1],
-        json!({"thread": "thr-2", "question_id": "q-3", "answer": "Chromium と Firefox", "question_revision": "31337"})
+        json!({"thread": "thr-2", "group_id": "g-3", "answers": [{"question_id": "q-3", "question_revision": "31337", "answer": "Chromium と Firefox"}]})
     );
     assert_eq!(
         ui.wait(r##"() => document.querySelector("#inbox-badge").hidden"##)

@@ -141,6 +141,9 @@ pub(super) fn assert_transition(
         .find(|tool| tool.name == "delegate")
         .unwrap();
     delegate.input_schema = team_removal::without_retired_task(&delegate.input_schema);
+    // The question-group rewrite came after this predecessor; it is proven against its own
+    // predecessor by `ask_user_schema`, so here those tools are taken as the successor has them.
+    super::ask_user_schema::take_rewritten(&mut expected_new, new);
     assert_eq!(
         expected_new, new,
         "only the Codex mark and retired property differ"
@@ -173,13 +176,20 @@ pub(super) fn assert_transition(
         sorted(new)
     );
     let mut changed = Vec::new();
+    // The question-group change rewrote these after this predecessor; `ask_user_schema` proves
+    // them against their own predecessor, so neither their words nor their schema count here.
+    let rewritten = |name: &str| super::ask_user_schema::CHANGED.contains(&name);
     for (before, after) in old_defs.iter().zip(&new_defs) {
+        if rewritten(&before.0) {
+            continue;
+        }
         assert_eq!(before.1, after.1, "{} description", before.0);
         if before.2 != after.2 {
             changed.push(before.0.as_str());
         }
     }
     let mut expected_changed: Vec<&str> = marked.clone();
+    expected_changed.retain(|name| !rewritten(name));
     // A custom tool has no `parameters`; it is never marked and never changes.
     changed.sort_unstable();
     expected_changed.sort_unstable();
@@ -192,7 +202,7 @@ pub(super) fn assert_transition(
             "{name} still leaves optional properties out of required: {missing:?}"
         );
     }
-    for (name, _, parameters) in &old_defs {
+    for (name, _, parameters) in old_defs.iter().filter(|d| !rewritten(&d.0)) {
         let mut missing = Vec::new();
         unrequired(parameters, "", &mut missing);
         assert_eq!(

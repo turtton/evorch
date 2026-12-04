@@ -5,14 +5,14 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ForwardArgs {
-    question_id: String,
+    group_id: String,
 }
 
 pub(super) fn forward_spec(name: &str) -> providers::ToolSpec {
     providers::ToolSpec { description_overridden: false, codex_nullable_closed_v1: false,
         name: name.into(),
-        description: "Forward an unanswered direct child's question from this current attached lane root to its lead. Keeps the original ID, requester and inherited recipients; never grants user permission. Caller, lane, revisions and retry identity are runtime-owned. Use only when this lane cannot resolve the question. No new question or capacity slot is created.".into(),
-        input_schema: serde_json::json!({"type":"object","properties":{"question_id":{"type":"string","minLength":1,"maxLength":256}},"required":["question_id"],"additionalProperties":false}),
+        description: "Forward a direct child's unanswered question group from this current lane root to its lead, all questions of the group at once. Keeps the original IDs, requester and inherited recipients; never grants user permission. Caller, lane, revisions and retry identity are runtime-owned. Use only when this lane cannot resolve the group. No new question or capacity slot is created.".into(),
+        input_schema: serde_json::json!({"type":"object","properties":{"group_id":{"type":"string","minLength":1,"maxLength":256}},"required":["group_id"],"additionalProperties":false}),
     }
 }
 pub(super) fn forward(
@@ -30,10 +30,11 @@ pub(super) fn forward(
                 .to_string(),
         );
     };
-    match runtime.forward_lane_question(state.caller_run_id(), &args.question_id, operation_id) {
-        Ok(route) => serialize(
-            &serde_json::json!({"question_id":route.question_id,"responder":route.responder,"routing_revision":route.routing_revision}),
-        ),
+    match runtime.forward_lane_question_group(state.caller_run_id(), &args.group_id, operation_id) {
+        Ok(routes) => serialize(&serde_json::json!({
+            "group_id":args.group_id,
+            "questions":routes.iter().map(|route| serde_json::json!({"question_id":route.question_id,"responder":route.responder,"routing_revision":route.routing_revision})).collect::<Vec<_>>()
+        })),
         Err(e) => error(serde_json::json!({"code":e.code,"message":e.message}).to_string()),
     }
 }
@@ -47,17 +48,27 @@ pub(super) struct SubagentQuestionsArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AnswerSubagentQuestionArgs {
+    group_id: String,
+    answers: Vec<GroupAnswerArg>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GroupAnswerArg {
     question_id: String,
     answer: String,
 }
 pub(super) const MAX_QUESTIONS: usize = 5;
 pub(super) const MAX_TITLE_BYTES: usize = 2048;
+pub(super) const MAX_HEADING_BYTES: usize = 128;
+pub(super) const MAX_BODY_BYTES: usize = 2048;
 pub(super) const MAX_OPTIONS: usize = 3;
 pub(super) const MAX_OPTION_BYTES: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AskArgs {
+    title: String,
     questions: Vec<crate::runtime::questions::QuestionPrompt>,
 }
 
@@ -66,11 +77,21 @@ fn parse_batch(input: serde_json::Value) -> Result<AskArgs, String> {
     if !(1..=MAX_QUESTIONS).contains(&args.questions.len()) {
         return Err(format!("questions must contain 1..={MAX_QUESTIONS} items"));
     }
+    if args.title.trim().is_empty() || args.title.len() > MAX_TITLE_BYTES {
+        return Err(format!(
+            "title must be nonblank and at most {MAX_TITLE_BYTES} UTF-8 bytes"
+        ));
+    }
     for (i, question) in args.questions.iter().enumerate() {
         let index = i + 1;
-        if question.title.trim().is_empty() || question.title.len() > MAX_TITLE_BYTES {
+        if question.heading.trim().is_empty() || question.heading.len() > MAX_HEADING_BYTES {
             return Err(format!(
-                "question {index}: title must be nonblank and at most {MAX_TITLE_BYTES} UTF-8 bytes"
+                "question {index}: heading must be nonblank and at most {MAX_HEADING_BYTES} UTF-8 bytes"
+            ));
+        }
+        if question.body.trim().is_empty() || question.body.len() > MAX_BODY_BYTES {
+            return Err(format!(
+                "question {index}: body must be nonblank and at most {MAX_BODY_BYTES} UTF-8 bytes"
             ));
         }
         if question.options.len() > MAX_OPTIONS
@@ -96,7 +117,7 @@ pub(super) fn ask_user(
         Ok(a) => a,
         Err(e) => return error(e),
     };
-    match runtime.request_user_questions(state.caller_run_id(), args.questions) {
+    match runtime.request_user_questions(state.caller_run_id(), args.title, args.questions) {
         Ok(storage::lane_delivery::LaneQuestionCreated::Created(questions)) => {
             let results: Vec<_> = questions.iter().map(|q| {
                 let delivery = if matches!(
@@ -111,7 +132,7 @@ pub(super) fn ask_user(
                 };
                 serde_json::json!({"question_id":q.id,"status":"pending","blocking":q.blocking,"delivery":delivery})
             }).collect();
-            serialize(&serde_json::json!({"questions":results}))
+            serialize(&serde_json::json!({"group_id":questions[0].group_id,"questions":results}))
         }
         Ok(storage::lane_delivery::LaneQuestionCreated::CapacityBlocked(diagnostic)) => {
             serialize(&serde_json::json!({
@@ -144,18 +165,27 @@ pub(super) fn user_answers(
 /// bounded.
 const TERMINAL_LISTING_LIMIT: usize = 32;
 
+/// Drops the oldest terminal groups beyond the limit. A group is listed whole or not
+/// at all, so a half group is never shown as a complete one.
 fn listing_window(questions: Vec<event_bus::UserQuestion>) -> Vec<event_bus::UserQuestion> {
-    let terminal = questions.iter().filter(|q| q.is_terminal()).count();
+    let groups = event_bus::QuestionGroups::assemble(questions).complete;
+    let is_terminal = |group: &Vec<event_bus::UserQuestion>| group.iter().all(|q| q.is_terminal());
+    let terminal: usize = groups
+        .iter()
+        .filter(|group| is_terminal(group))
+        .map(Vec::len)
+        .sum();
     let mut skip = terminal.saturating_sub(TERMINAL_LISTING_LIMIT);
-    questions
+    groups
         .into_iter()
-        .filter(|question| {
-            if question.is_terminal() && skip > 0 {
-                skip -= 1;
+        .filter(|group| {
+            if skip > 0 && is_terminal(group) {
+                skip = skip.saturating_sub(group.len());
                 return false;
             }
             true
         })
+        .flatten()
         .collect()
 }
 
@@ -198,11 +228,16 @@ pub(super) async fn answer_subagent_question(
         Ok(args) => args,
         Err(e) => return error(e),
     };
+    let answers = args
+        .answers
+        .into_iter()
+        .map(|item| (item.question_id, item.answer))
+        .collect::<Vec<_>>();
     match runtime
-        .answer_subagent_question(state.caller_run_id(), &args.question_id, &args.answer)
+        .answer_subagent_question_group(state.caller_run_id(), &args.group_id, &answers)
         .await
     {
-        Ok(question) => serialize(&question),
+        Ok(questions) => serialize(&questions),
         Err(e) => error(e),
     }
 }
@@ -212,48 +247,115 @@ mod batch_tests {
     use super::*;
     use serde_json::json;
 
+    fn question(extra: serde_json::Value) -> serde_json::Value {
+        let mut base = json!({"heading":"Env","body":"Which environment?"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        base
+    }
+
     #[test]
     fn accepts_five_questions_at_the_byte_limits_and_defaults_to_blocking() {
         let title = "界".repeat(682) + "ab";
+        let heading = "界".repeat(42) + "ab";
+        let body = "界".repeat(682) + "ab";
         let option = "界".repeat(85) + "a";
-        let args = parse_batch(json!({"questions": [
-            {"title": title, "options": [option, "B", "C"]},
-            {"title": "2", "options": []},
-            {"title": "3", "blocking": false},
-            {"title": "4"},
-            {"title": "5"}
+        let args = parse_batch(json!({"title": title, "questions": [
+            {"heading": heading, "body": body, "options": [option, "B", "C"]},
+            question(json!({"options": []})),
+            question(json!({"blocking": false})),
+            question(json!({})),
+            question(json!({}))
         ]}))
         .unwrap();
+        assert_eq!(args.title.len(), 2048);
         assert_eq!(args.questions.len(), 5);
-        assert_eq!(args.questions[0].title.len(), 2048);
+        assert_eq!(args.questions[0].heading.len(), 128);
+        assert_eq!(args.questions[0].body.len(), 2048);
         assert_eq!(args.questions[0].options[0].len(), 256);
         assert!(args.questions[0].blocking);
         assert!(!args.questions[2].blocking);
     }
 
     #[test]
-    fn rejects_old_form_invalid_counts_and_invalid_fields_in_any_question() {
+    fn rejects_old_forms_invalid_counts_and_invalid_fields_in_any_question() {
         for input in [
             json!({"title":"Old form","options":[],"blocking":false}),
-            json!({"questions":[]}),
-            json!({"questions": vec![json!({"title":"Q"}); 6]}),
-            json!({"questions":[{"title":"Q"}],"extra":true}),
+            json!({"questions":[{"title":"Q"}]}),
+            json!({"title":"T","questions":[{"title":"Old per-question title"}]}),
+            json!({"title":"T","questions":[]}),
+            json!({"title":"T","questions": vec![question(json!({})); 6]}),
+            json!({"title":"T","questions":[question(json!({}))],"extra":true}),
+            json!({"questions":[question(json!({}))]}),
         ] {
             assert!(parse_batch(input.clone()).is_err(), "accepted {input}");
         }
+        for bad_title in [json!(" \u{3000}"), json!("界".repeat(683))] {
+            assert!(
+                parse_batch(json!({"title":bad_title,"questions":[question(json!({}))]})).is_err()
+            );
+        }
         for invalid in [
-            json!({"title":" \u{3000}"}),
-            json!({"title":"界".repeat(683)}),
-            json!({"title":"Q","options":["界".repeat(86)]}),
-            json!({"title":"Q","options":["A", "B", "C", "D"]}),
-            json!({"title":"Q","options":[" \t"]}),
-            json!({"title":"Q","extra":true}),
-            json!({"title":"Q","blocking":""}),
+            json!({"heading":" \u{3000}"}),
+            json!({"heading":"界".repeat(43)}),
+            json!({"body":" "}),
+            json!({"body":"界".repeat(683)}),
+            json!({"options":["界".repeat(86)]}),
+            json!({"options":["A", "B", "C", "D"]}),
+            json!({"options":[" \t"]}),
+            json!({"extra":true}),
+            json!({"blocking":""}),
         ] {
             assert!(
-                parse_batch(json!({"questions":[{"title":"valid"}, invalid]})).is_err(),
+                parse_batch(json!({"title":"T","questions":[question(json!({})), question(invalid.clone())]})).is_err(),
                 "accepted {invalid}"
             );
         }
+        let mut missing_body = question(json!({}));
+        missing_body.as_object_mut().unwrap().remove("body");
+        assert!(parse_batch(json!({"title":"T","questions":[missing_body]})).is_err());
+    }
+
+    fn group(nonce: &str, size: usize) -> Vec<event_bus::UserQuestion> {
+        event_bus::UserQuestion::new_group(
+            nonce,
+            "run-1",
+            "run-1",
+            "chat:Worker:t",
+            "title",
+            1,
+            (0..size)
+                .map(|i| event_bus::QuestionPrompt {
+                    heading: format!("h{i}"),
+                    body: format!("b{i}"),
+                    options: vec![],
+                    blocking: true,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn terminal_listing_drops_whole_oldest_groups_and_keeps_pending_ones() {
+        let mut questions = Vec::new();
+        for n in 0..8 {
+            let mut answered = group(&format!("done{n}"), 5);
+            for q in &mut answered {
+                q.answer = Some("a".into());
+            }
+            questions.extend(answered);
+        }
+        questions.extend(group("open", 2));
+        let listed = listing_window(questions);
+        // 40 terminal questions exceed 32: whole oldest groups go until at most 32 stay.
+        assert_eq!(listed.len(), 30 + 2);
+        let dropped = ["qgroup-done0", "qgroup-done1"];
+        assert!(
+            listed
+                .iter()
+                .all(|q| !dropped.contains(&q.group_id.as_str()))
+        );
+        assert!(listed.iter().any(|q| q.group_id == "qgroup-open"));
     }
 }

@@ -1333,7 +1333,7 @@ fn asks_a_question() -> Vec<ScriptedResponse> {
         "ask",
         MODEL,
         "ask_user",
-        json!({"questions":[{"title":"Which format?","options":["JSON","YAML"],"blocking":true}]}),
+        json!({"title":"Which format?","questions":[{"heading":"Format","body":"Which format?","options":["JSON","YAML"],"blocking":true}]}),
     )]
 }
 

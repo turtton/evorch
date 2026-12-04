@@ -3,7 +3,7 @@ use crate::{AgentRuntime, RunId, lanes::LaneError};
 use event_bus::lane::LaneDeliveryBinding;
 use event_bus::{AnswerOrigin, Event, ToolEvent, UserQuestion};
 use storage::lane_delivery::{
-    LaneQuestionAction, LaneQuestionCursor, LaneQuestionMutation, LaneQuestionPage,
+    LaneGroupAction, LaneGroupMutation, LaneQuestionCursor, LaneQuestionPage,
 };
 
 /// PR C connects these hooks to its installed durable delivery host. Until then
@@ -35,13 +35,20 @@ impl LaneQuestionBindingSource for AgentRuntime {
     }
 }
 
+/// The lead's decision on one whole group.
 pub(crate) struct LaneAnswerRequest {
-    pub question_id: String,
+    pub group_id: String,
     pub management_revision: u64,
     pub routing_revision: u64,
     pub operation_id: String,
-    /// None routes the original question to the user; Some answers as an agent.
-    pub answer: Option<String>,
+    pub decision: LaneDecision,
+}
+
+pub(crate) enum LaneDecision {
+    /// Answers as the lead, one text per question of the group.
+    Answer(Vec<(String, String)>),
+    /// Hands the original group to the user, with an optional note for them.
+    RouteToUser { note: Option<String> },
 }
 
 impl AgentRuntime {
@@ -106,11 +113,11 @@ impl AgentRuntime {
     /// Authenticate once, validate the current root binding before the storage
     /// CAS, then publish the committed projection. Never impersonate a parent or
     /// write trusted-user evidence. Offline continuation belongs to the outbox.
-    pub(crate) fn resolve_lane_question(
+    pub(crate) fn resolve_lane_question_group(
         &self,
         caller: RunId,
         request: LaneAnswerRequest,
-    ) -> Result<UserQuestion, LaneError> {
+    ) -> Result<Vec<UserQuestion>, LaneError> {
         let store = self.shared.run_store.get().ok_or_else(|| {
             LaneError::new("storage_unavailable", "question storage is not configured")
         })?;
@@ -120,26 +127,30 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (thread, _config) = self.current_question_lead(caller)?;
+        let group = store
+            .user_question_group(&request.group_id)?
+            .ok_or_else(|| LaneError::new("unknown_group", "no such question group"))?;
         let route = store
             .handle
-            .lane_question_routing(request.question_id.clone())?
+            .lane_question_routing(group[0].id.clone())?
             .ok_or_else(|| LaneError::new("missing_routing", "question has no lane routing"))?;
         let destination = route.requester.thread_id;
-        let action = match request.answer {
-            Some(text) => LaneQuestionAction::Answer {
-                text,
+        let action = match request.decision {
+            LaneDecision::Answer(answers) => LaneGroupAction::Answer {
+                answers,
                 origin: AnswerOrigin::LaneLead {
                     run_id: caller.to_string(),
                     thread_id: thread.clone(),
                 },
             },
-            None => LaneQuestionAction::RouteToUser,
+            LaneDecision::RouteToUser { note } => LaneGroupAction::RouteToUser { note },
         };
-        let question = store
+        let answered = matches!(action, LaneGroupAction::Answer { .. });
+        let questions = store
             .handle
-            .mutate_lane_question(LaneQuestionMutation {
+            .mutate_lane_question_group(LaneGroupMutation {
                 lane_id: route.lane_id,
-                question_id: request.question_id,
+                group_id: request.group_id,
                 lead_thread_id: thread,
                 expected_management_revision: request.management_revision,
                 expected_routing_revision: request.routing_revision,
@@ -149,20 +160,22 @@ impl AgentRuntime {
             })
             .map_err(question_error)?;
         drop(_completion);
-        self.cache_wait_question(&question);
-        self.shared
-            .bus
-            .emit(Event::new(ToolEvent::UserQuestionUpdated {
-                question: question.clone(),
-            }));
+        for question in &questions {
+            self.cache_wait_question(question);
+            self.shared
+                .bus
+                .emit(Event::new(ToolEvent::UserQuestionUpdated {
+                    question: question.clone(),
+                }));
+        }
         self.shared
             .question_version
             .send_modify(|v| *v = v.wrapping_add(1));
         // Live recipients observe question_version; C restores non-live recipients.
-        if question.answer.is_some() {
+        if answered {
             LaneQuestionBindingSource::schedule_lane_question_delivery(self, &destination);
         }
-        Ok(question)
+        Ok(questions)
     }
 }
 
@@ -179,6 +192,7 @@ pub(super) fn question_error(error: storage::StorageError) -> LaneError {
             kind: "management", ..
         } => "stale_management",
         StorageError::LaneDeliveryConflict(code) => code,
+        StorageError::Serialization(_) => "invalid_input",
         _ => "storage_error",
     };
     LaneError::new(code, error.to_string())

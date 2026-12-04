@@ -4,6 +4,7 @@
 use super::link::{THREAD, World, delegate, done, plan_add};
 use super::*;
 use crate::conversation_plan::reminder::{self, EMPTY_PLAN_REMINDER, STALLED_PLAN_REMINDER};
+use crate::escalation_review::support::SingleQuestion as _;
 use crate::escalation_review::support::tool_response;
 use event_bus::{EventKind, PlanTaskStatus};
 use storage::conversation_plan::{PLAN_MAX_BYTES, PLAN_MAX_NODES, PlanLeafFollow, PlanOpenLeaf};

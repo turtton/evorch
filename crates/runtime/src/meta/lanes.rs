@@ -1,6 +1,8 @@
 //! Model-facing lane operations. Delivery hooks fail safe until PR C is connected.
 use super::{DispatchResult, error, parse, serialize};
-use crate::runtime::questions::routing::{LaneAnswerRequest, LaneQuestionBindingSource};
+use crate::runtime::questions::routing::{
+    LaneAnswerRequest, LaneDecision, LaneQuestionBindingSource,
+};
 use crate::{AgentRuntime, agent_loop::LoopState, lanes::LaneError};
 use event_bus::lane::ArtifactRevision;
 use event_bus::{Event, LaneBrief, LanePolicy, LaneReportInput, LaneReportProducer, LaneStatus};
@@ -398,7 +400,7 @@ pub(crate) struct QuestionsArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AnswerArgs {
-    question_id: String,
+    group_id: String,
     management_revision: u64,
     routing_revision: u64,
     action: AnswerAction,
@@ -407,8 +409,20 @@ pub(crate) struct AnswerArgs {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum AnswerAction {
-    Answer { text: String },
-    RouteToUser,
+    Answer {
+        answers: Vec<LeadAnswer>,
+    },
+    RouteToUser {
+        #[serde(default)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeadAnswer {
+    question_id: String,
+    text: String,
 }
 
 pub(super) fn questions(state: &LoopState, runtime: &AgentRuntime, input: Value) -> DispatchResult {
@@ -430,8 +444,10 @@ pub(super) fn questions(state: &LoopState, runtime: &AgentRuntime, input: Value)
         None => None,
     };
     match runtime.list_lane_questions(state.caller_run_id(), cursor) {
-        Ok(page) => serialize(&json!({"questions":page.questions,"has_more":page.has_more,
-            "next_cursor":page.next_cursor.map(|c| serde_json::to_string(&c).expect("serializable cursor"))})),
+        Ok(page) => serialize(
+            &json!({"questions":page.questions,"unreadable_pending":page.unreadable_pending,"has_more":page.has_more,
+            "next_cursor":page.next_cursor.map(|c| serde_json::to_string(&c).expect("serializable cursor"))}),
+        ),
         Err(e) => failure(e),
     }
 }
@@ -440,22 +456,28 @@ pub(super) fn answer(state: &LoopState, runtime: &AgentRuntime, input: Value) ->
         Ok(a) => a,
         Err(e) => return error(e),
     };
-    let answer = match args.action {
-        AnswerAction::Answer { text } => Some(text),
-        AnswerAction::RouteToUser => None,
+    let answered = matches!(args.action, AnswerAction::Answer { .. });
+    let decision = match args.action {
+        AnswerAction::Answer { answers } => LaneDecision::Answer(
+            answers
+                .into_iter()
+                .map(|item| (item.question_id, item.text))
+                .collect(),
+        ),
+        AnswerAction::RouteToUser { note } => LaneDecision::RouteToUser { note },
     };
-    match runtime.resolve_lane_question(
+    match runtime.resolve_lane_question_group(
         state.caller_run_id(),
         LaneAnswerRequest {
-            question_id: args.question_id,
+            group_id: args.group_id,
             management_revision: args.management_revision,
             routing_revision: args.routing_revision,
             operation_id: args.operation_id,
-            answer,
+            decision,
         },
     ) {
-        Ok(question) => serialize(
-            &json!({"status":if question.answer.is_some() { "answer_saved" } else { "routed_to_user" }, "question":question,
+        Ok(questions) => serialize(
+            &json!({"status":if answered { "answer_saved" } else { "routed_to_user" }, "questions":questions,
             "delivery":"Saved durably. Live recipients observe answers at a turn boundary; offline continuation is queued, not guaranteed to be running."}),
         ),
         Err(e) => failure(e),
@@ -491,7 +513,7 @@ pub(super) fn brief_schema() -> Value {
 pub(super) fn open_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "Open an independent Orchestrator lane from an agent-authored brief; does not transfer this lead's goal or ownership. Workspace declarations grant no permissions. Returns lane/thread/root IDs. Attached root questions go to the lead only when durable delivery is bound; otherwise questions go to the user. Use lane_list for reports; ready remains unverified. A leaf of this conversation's plan follows the lane's public state; without plan_task_id, a top-level leaf is created for it.",
+        "Open an independent Orchestrator lane from an agent-authored brief; does not transfer this lead's goal or ownership. Workspace declarations grant no permissions. Returns lane/thread/root IDs. Attached and summary lane root questions go to the lead only when durable delivery is bound; otherwise questions go to the user. Use lane_list for reports; ready remains unverified. A leaf of this conversation's plan follows the lane's public state; without plan_task_id, a top-level leaf is created for it.",
         json!({"brief":brief_schema(),"plan_task_id":{"type":"string","description":"A task ID from plan_read: an open leaf that nothing already follows. Omit to create one."}}),
         &["brief"],
     )
@@ -516,7 +538,7 @@ pub(super) fn report_spec(name: &str) -> providers::ToolSpec {
 pub(super) fn questions_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "List unanswered lead-addressed questions from currently managed lanes, at most 20 entries/16 KiB. Independent of this run's user_answers and finish gate. Continue with next_cursor; stale_cursor requires a fresh listing. Each page rechecks management. Do not poll.",
+        "List unanswered lead-addressed questions from currently managed lanes, at most 20 entries/16 KiB. Each entry carries group_id, group_title, group_index and group_size of its ask_user call: decide a group as a whole with lane_answer, though a large group may continue on the next page. unreadable_pending (first page only) lists lanes whose pending questions were stored before groups and can no longer be read or answered; ask those lanes to ask again. Independent of this run's user_answers and finish gate. Continue with next_cursor; stale_cursor requires a fresh listing. Each page rechecks management. Do not poll.",
         json!({"cursor":{"type":"string","maxLength":2048}}),
         &[],
     )
@@ -524,13 +546,13 @@ pub(super) fn questions_spec(name: &str) -> providers::ToolSpec {
 pub(super) fn answer_spec(name: &str) -> providers::ToolSpec {
     object(
         name,
-        "Resolve a current managed lane question using listed management/routing revisions. action.kind=answer answers as this lane lead (never real-user permission); route_to_user keeps the original question ID/requester. operation_id (1-256 bytes) identifies an identical retry. Saves atomically; stale_management, stale_routing, not_current_lead and already_answered reject competing operations. Answer delivery is durable and may remain pending for offline or stopped lanes.",
-        json!({"question_id":{"type":"string"},"management_revision":{"type":"integer","minimum":0},"routing_revision":{"type":"integer","minimum":0},
+        "Resolve a current managed lane question group using listed management/routing revisions. group_id names the ask_user call; every question of the group is decided together. action.kind=answer answers every question as this lane lead (one text per question, none missing, none twice; never real-user permission); route_to_user hands the whole group to the user, keeping the original IDs/requester, with an optional note (1-2048 bytes) the user reads with the questions. operation_id (1-256 bytes) identifies an identical retry. Saves atomically, all questions or none; stale_management, stale_routing, not_current_lead and already_answered reject competing operations. Answer delivery is durable and may remain pending for offline or stopped lanes.",
+        json!({"group_id":{"type":"string","minLength":1,"maxLength":256},"management_revision":{"type":"integer","minimum":0},"routing_revision":{"type":"integer","minimum":0},
             "operation_id":{"type":"string","minLength":1,"maxLength":256},
-            "action":{"oneOf":[{"type":"object","properties":{"kind":{"const":"answer"},"text":{"type":"string","minLength":1,"maxLength":4096}},"required":["kind","text"],"additionalProperties":false},
-                {"type":"object","properties":{"kind":{"const":"route_to_user"}},"required":["kind"],"additionalProperties":false}]}}),
+            "action":{"oneOf":[{"type":"object","properties":{"kind":{"const":"answer"},"answers":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"object","properties":{"question_id":{"type":"string","minLength":1,"maxLength":256},"text":{"type":"string","minLength":1,"maxLength":4096}},"required":["question_id","text"],"additionalProperties":false}}},"required":["kind","answers"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"route_to_user"},"note":{"type":"string","minLength":1,"maxLength":2048}},"required":["kind"],"additionalProperties":false}]}}),
         &[
-            "question_id",
+            "group_id",
             "management_revision",
             "routing_revision",
             "action",

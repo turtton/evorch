@@ -291,7 +291,16 @@ pub fn answered_question(answer: String) -> QuestionView {
         management_revision: Revision(1),
         routing_revision: Revision(1),
         blocking: true,
-        title: "Proceed?".into(),
+        group: QuestionGroupInfo {
+            id: QuestionGroupId::new("qgroup-1").unwrap(),
+            title: "Release".into(),
+            index: 0,
+            size: 1,
+        },
+        heading: "Proceed".into(),
+        body: "Proceed?".into(),
+        routed_by_lead: false,
+        lead_note: None,
         options: vec![],
         answer: Some(QuestionAnswer {
             text: answer,

@@ -1004,7 +1004,8 @@ fn question_of(
         "requester": {"run": run, "thread": "t1", "root_run": "root"},
         "target": target,
         "management_revision": "1", "routing_revision": "1", "blocking": true,
-        "title": id, "options": [], "revision": "1", "sequence": "1",
+        "group": {"id": format!("qgroup-{id}"), "title": id, "index": 0, "size": 1},
+        "heading": id, "body": id, "options": [], "revision": "1", "sequence": "1",
         "raised_by": {"actor": "agent", "agent_run_id": run, "surface": "none"},
     });
     match state {

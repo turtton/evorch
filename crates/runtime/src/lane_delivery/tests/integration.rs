@@ -1,9 +1,10 @@
 //! Cross-lane scale and lifecycle regression using the real execution/storage paths.
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
 #[path = "accepted_answer_retention.rs"]
 mod accepted_answer_retention;
 mod legacy_checkpoint;
-use crate::runtime::questions::routing::LaneAnswerRequest;
+use crate::runtime::questions::single_tests::{SingleLaneAnswer, SingleLaneQuestion};
 use event_bus::lane::{LaneAttentionFilter, LaneAttentionItem, LaneAttentionKind};
 
 tokio::task_local! { pub(crate) static MANUAL_SOURCES: (); }
@@ -222,7 +223,7 @@ async fn run_scale() {
         f.runtime
             .resolve_lane_question(
                 lead,
-                LaneAnswerRequest {
+                SingleLaneAnswer {
                     question_id: q.id.clone(),
                     management_revision: q.management_revision.unwrap(),
                     routing_revision: q.routing_revision,

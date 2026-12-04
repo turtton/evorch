@@ -51,6 +51,6 @@ async fn saving_a_delegated_question_notifies_parent_without_user_input() {
         "saving a delegated question must notify its parent"
     );
     assert_eq!(messages[0].kind, AgentMessageKind::Steering);
-    assert!(messages[0].content.contains(&question.id));
+    assert!(messages[0].content.contains(&question.group_id));
     runtime.cancel_subtree(parent).unwrap();
 }

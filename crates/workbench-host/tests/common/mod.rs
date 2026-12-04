@@ -228,3 +228,59 @@ pub fn differing_messages(
         ),
     ]
 }
+
+/// The protocol command that answers the whole group of a question asked on its own.
+pub fn answer_group_command(
+    thread: &str,
+    question: &event_bus::UserQuestion,
+    text: &str,
+) -> workbench_protocol::commands::Command {
+    use workbench_protocol::commands::{AnswerUserQuestionGroup, Command, QuestionGroupAnswer};
+    use workbench_protocol::ids::{QuestionGroupId, QuestionId};
+    use workbench_protocol::namespaces::QuestionsCommand;
+    use workbench_protocol::wire::Revision;
+    Command::Questions(QuestionsCommand::AnswerUserQuestionGroup(
+        AnswerUserQuestionGroup {
+            thread: ThreadId::new(thread).unwrap(),
+            group_id: QuestionGroupId::new(question.group_id.clone()).unwrap(),
+            answers: vec![QuestionGroupAnswer {
+                question_id: QuestionId::new(question.id.clone()).unwrap(),
+                question_revision: Revision(0),
+                answer: text.into(),
+            }],
+        },
+    ))
+}
+
+/// The same answer as a host command.
+pub fn answer_host_command(
+    thread: &str,
+    question: &event_bus::UserQuestion,
+    text: &str,
+) -> workbench_host::commands::HostCommand {
+    workbench_host::commands::HostCommand::AnswerUserQuestionGroup {
+        thread_id: thread.into(),
+        group_id: question.group_id.clone(),
+        answers: vec![workbench_host::commands::GroupAnswerInput {
+            question_id: question.id.clone(),
+            answer: text.into(),
+            expected_routing_revision: None,
+        }],
+    }
+}
+
+/// Answers a question asked on its own straight on the runtime, as the host.
+pub fn answer_directly(
+    runtime: &AgentRuntime,
+    question: &event_bus::UserQuestion,
+    text: &str,
+) -> Result<runtime::GroupAnswerOutcome, runtime::AnswerQuestionError> {
+    runtime.answer_user_question_group_from_host(
+        &question.group_id,
+        &[storage::GroupAnswerItem {
+            question_id: question.id.clone(),
+            answer: text.into(),
+            expected_routing_revision: None,
+        }],
+    )
+}

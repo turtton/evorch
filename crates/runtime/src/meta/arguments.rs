@@ -335,14 +335,14 @@ mod tests {
 
     #[test]
     fn empty_values_of_another_type_are_left_for_validation_to_reject() {
-        let ask = json!({"questions":[{"title":"t","blocking":""}]});
+        let ask = json!({"title":"g","questions":[{"heading":"h","body":"b","blocking":""}]});
         let ask_out = normalized("ask_user", ask.clone());
         assert_eq!(ask_out, ask);
         let validator = jsonschema::validator_for(&tool_spec("ask_user").input_schema).unwrap();
         assert!(!validator.is_valid(&ask_out));
         assert!(validator.is_valid(&normalized(
             "ask_user",
-            json!({"questions":[{"title":"t","options":[]}]})
+            json!({"title":"g","questions":[{"heading":"h","body":"b","options":[]}]})
         )));
 
         let mut brief = json!({
@@ -405,10 +405,10 @@ mod tests {
             "output_attachments": [{"run_id": "run-1", "output_ref": null}]
         });
         assert_eq!(normalized("delegate", attachments.clone()), attachments);
-        let ask = json!({"questions": [{"title": "t", "options": null, "blocking": null}]});
+        let ask = json!({"title": "g", "questions": [{"heading": "h", "body": "b", "options": null, "blocking": null}]});
         assert_eq!(
             normalized("ask_user", ask),
-            json!({"questions": [{"title": "t"}]})
+            json!({"title": "g", "questions": [{"heading": "h", "body": "b"}]})
         );
         let once = normalized("delegate", delegate);
         assert_eq!(normalized("delegate", once.clone()), once);

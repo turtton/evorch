@@ -1,5 +1,8 @@
 //! B/C integration: real model tool calls, durable storage and both root wakes.
 use super::*;
+use crate::escalation_review::support::SingleQuestion as _;
+use crate::escalation_review::support::SingleStorageQuestion as _;
+use crate::runtime::questions::single_tests::{SingleLaneAnswer, SingleLaneQuestion};
 use event_bus::{AnswerOrigin, lane::QuestionResponder};
 struct Hosts {
     targets: HashMap<String, LaneDeliveryTarget>,
@@ -34,7 +37,7 @@ async fn unavailable_forwarded_answer_is_receipted_with_other_input_and_not_repl
 }
 
 async fn unavailable_answer_receipt_repair() {
-    use storage::lane_delivery::{LaneQuestionAction, LaneQuestionMutation};
+    use storage::lane_delivery::{LaneGroupAction, LaneGroupMutation};
 
     let mut f = Fixture::new();
     let (lead, host) = f.lead().await;
@@ -43,16 +46,16 @@ async fn unavailable_answer_receipt_repair() {
     f.finish(lead).await;
     let h = f.storage.handle();
 
-    let id = format!("question-{}-0", lane.lane_id);
+    let id = Fixture::question_id(&lane, 0);
     f.question(&lane, 0);
-    h.mutate_lane_question(LaneQuestionMutation {
+    h.mutate_lane_question_group(LaneGroupMutation {
         lane_id: lane.lane_id.clone(),
-        question_id: id.clone(),
+        group_id: Fixture::question_group(&lane, 0),
         lead_thread_id: "delivery-lead".into(),
         expected_management_revision: 1,
         expected_routing_revision: 1,
         operation_id: "route-before-delete".into(),
-        action: LaneQuestionAction::RouteToUser,
+        action: LaneGroupAction::RouteToUser { note: None },
         at_ns: 100,
     })
     .unwrap();
@@ -238,7 +241,7 @@ async fn bound_question_wakes_lead_and_agent_answer_wakes_lane_without_user_perm
         ContentBlock::ToolUse {
             id: "ask-bound".into(),
             name: "ask_user".into(),
-            input: serde_json::json!({"questions":[{"title":"Which task scope?","blocking":false}]}),
+            input: serde_json::json!({"title":"Which task scope?","questions":[{"heading":"Which task scope?","body":"Which task scope?","blocking":false}]}),
         },
     );
     f.runtime
@@ -274,9 +277,9 @@ async fn bound_question_wakes_lead_and_agent_answer_wakes_lane_without_user_perm
             id: "answer-bound".into(),
             name: "lane_answer".into(),
             input: serde_json::json!({
-                "question_id":question.id,"management_revision":question.management_revision.unwrap(),
+                "group_id":question.group_id,"management_revision":question.management_revision.unwrap(),
                 "routing_revision":question.routing_revision,"operation_id":"roundtrip-answer",
-                "action":{"kind":"answer","text":"agent task-scope decision"}
+                "action":{"kind":"answer","answers":[{"question_id":question.id,"text":"agent task-scope decision"}]}
             }),
         },
     );
@@ -439,7 +442,7 @@ async fn answered_forwarded_child(
         .runtime
         .resolve_lane_question(
             lead,
-            crate::runtime::questions::routing::LaneAnswerRequest {
+            SingleLaneAnswer {
                 question_id: q.id.clone(),
                 management_revision: q.management_revision.unwrap(),
                 routing_revision: q.routing_revision,
@@ -466,26 +469,16 @@ async fn answered_forwarded_child(
 #[tokio::test]
 async fn answer_read_failure_after_receipt_keeps_ack_pending_and_retries_child_continuation() {
     let mut f = Fixture::new();
-    let (lane, lead, child, q, answered) = answered_forwarded_child(&mut f, "retry-child").await;
+    let (lane, lead, child, _q, answered) = answered_forwarded_child(&mut f, "retry-child").await;
     let conn = rusqlite::Connection::open(&f.config.db_path).unwrap();
-    let payload: String = conn
-        .query_row(
-            "SELECT payload FROM lane_question_routes WHERE question_id=?1",
-            [&q.id],
-            |r| r.get(0),
-        )
-        .unwrap();
     let path = f.config.db_path.clone();
-    let id = q.id.clone();
     let inject: Box<dyn FnOnce()> = Box::new(move || {
-        // A real decoding failure in the routing read, strictly after durable
-        // input acceptance. Nothing in the saved provider history is altered.
+        // A real storage failure in the question read (not a damaged row, which is
+        // skipped), strictly after durable input acceptance. Nothing in the saved
+        // provider history is altered.
         rusqlite::Connection::open(path)
             .unwrap()
-            .execute(
-                "UPDATE lane_question_routes SET payload='unreadable' WHERE question_id=?1",
-                [id],
-            )
+            .execute_batch("ALTER TABLE user_question_links RENAME TO user_question_links_off")
             .unwrap();
     });
     let outcome = AFTER_RECEIPT
@@ -507,11 +500,8 @@ async fn answer_read_failure_after_receipt_keeps_ack_pending_and_retries_child_c
             .unwrap()
             .contains(&lane.thread_id)
     );
-    conn.execute(
-        "UPDATE lane_question_routes SET payload=?2 WHERE question_id=?1",
-        rusqlite::params![q.id, payload],
-    )
-    .unwrap();
+    conn.execute_batch("ALTER TABLE user_question_links_off RENAME TO user_question_links")
+        .unwrap();
     f.runtime
         .drive_lane_deliveries(&lane.thread_id)
         .await
@@ -631,7 +621,7 @@ async fn user_answer_reference() {
     let (lead, host) = f.lead().await;
     let lane = f.lane(lead, "user-answered").await;
     f.question(&lane, 0);
-    let question_id = format!("question-{}-0", lane.lane_id);
+    let question_id = Fixture::question_id(&lane, 0);
     let queued = f
         .storage
         .handle()
@@ -641,14 +631,14 @@ async fn user_answer_reference() {
         .remove(0);
     f.storage
         .handle()
-        .mutate_lane_question(storage::lane_delivery::LaneQuestionMutation {
+        .mutate_lane_question_group(storage::lane_delivery::LaneGroupMutation {
             lane_id: lane.lane_id.clone(),
-            question_id: question_id.clone(),
+            group_id: Fixture::question_group(&lane, 0),
             lead_thread_id: "delivery-lead".into(),
             expected_management_revision: queued.management_revision.unwrap(),
             expected_routing_revision: queued.routing_revision,
             operation_id: "to-user".into(),
-            action: storage::lane_delivery::LaneQuestionAction::RouteToUser,
+            action: storage::lane_delivery::LaneGroupAction::RouteToUser { note: None },
             at_ns: 100,
         })
         .unwrap();

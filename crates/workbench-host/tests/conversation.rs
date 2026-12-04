@@ -87,10 +87,14 @@ fn thread_scoped_controls_preserve_the_shared_tombstone_fence() {
         HostCommand::ResumeLaneDeliveries {
             thread_id: "thread-1".into(),
         },
-        HostCommand::AnswerUserQuestion {
+        HostCommand::AnswerUserQuestionGroup {
             thread_id: "thread-1".into(),
-            question_id: "missing".into(),
-            answer: "must not be recorded".into(),
+            group_id: "qgroup-missing".into(),
+            answers: vec![workbench_host::commands::GroupAnswerInput {
+                question_id: "question-missing-0".into(),
+                answer: "must not be recorded".into(),
+                expected_routing_revision: None,
+            }],
         },
     ] {
         assert!(matches!(

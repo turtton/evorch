@@ -9,6 +9,7 @@ pub fn create_batch(conn: &Connection, questions: &[UserQuestion]) -> Result<(),
     let requester = questions
         .first()
         .ok_or_else(|| invalid("empty question batch"))?;
+    validate_group(questions)?;
     let payloads = questions
         .iter()
         .map(|question| {
@@ -28,6 +29,41 @@ pub fn create_batch(conn: &Connection, questions: &[UserQuestion]) -> Result<(),
     Ok(())
 }
 
+/// The questions of one creation call are exactly one group: one ID, title, size and
+/// creation time, slots `0..n` in order, and IDs derived from the group's nonce so the
+/// members stay resolvable by primary key.
+pub(super) fn validate_group(questions: &[UserQuestion]) -> Result<(), StorageError> {
+    let first = questions
+        .first()
+        .ok_or_else(|| invalid("empty question batch"))?;
+    let nonce = first
+        .group_id
+        .strip_prefix("qgroup-")
+        .filter(|_| UserQuestion::group_id_prefix(&first.group_id).is_some())
+        .ok_or_else(|| invalid("invalid question group ID"))?;
+    if questions.len() > 5
+        || first.group_size as usize != questions.len()
+        || first.group_title.trim().is_empty()
+        || first.group_title.len() > 2048
+    {
+        return Err(invalid(
+            "a question group has 1..5 questions and a title of 1..2048 bytes",
+        ));
+    }
+    for (slot, question) in questions.iter().enumerate() {
+        if question.group_id != first.group_id
+            || question.group_title != first.group_title
+            || question.group_size != first.group_size
+            || question.created_at_ns != first.created_at_ns
+            || question.group_index as usize != slot
+            || question.id != UserQuestion::id_for(nonce, slot as u32)
+        {
+            return Err(invalid("question group members disagree about the group"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(question: &UserQuestion) -> Result<String, StorageError> {
     if question.id.is_empty()
         || question.id.len() > 128
@@ -36,8 +72,10 @@ pub(super) fn prepare(question: &UserQuestion) -> Result<String, StorageError> {
         || question.root_run_id.is_empty()
         || question.root_run_id.len() > 64
         || question.root_name.len() > 1024
-        || question.title.trim().is_empty()
-        || question.title.len() > 2048
+        || question.heading.trim().is_empty()
+        || question.heading.len() > 128
+        || question.body.trim().is_empty()
+        || question.body.len() > 2048
         || question.options.len() > 3
         || question
             .options
@@ -48,7 +86,7 @@ pub(super) fn prepare(question: &UserQuestion) -> Result<String, StorageError> {
         || question.cancelled
     {
         return Err(invalid(
-            "invalid question: title 1..2048 bytes, at most 3 options of 1..256 bytes",
+            "invalid question: heading 1..128 and body 1..2048 bytes, at most 3 options of 1..256 bytes",
         ));
     }
     let payload = serde_json::to_string(question).map_err(|e| invalid(&e.to_string()))?;
@@ -92,13 +130,19 @@ pub(super) fn requester_question_count(
     run_id: &str,
 ) -> Result<u64, StorageError> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM user_questions q WHERE q.answered=0 AND q.cancelled=0 \
+        &format!("SELECT count(*) FROM user_questions q WHERE q.answered=0 AND q.cancelled=0 \
+         AND {NEW_FORMAT_Q} \
          AND (q.run_id=?1 OR EXISTS (SELECT 1 FROM user_question_links l WHERE l.question_id=q.id AND l.run_id=?1)) \
          AND ((q.run_id NOT IN (SELECT run_id FROM run_tombstones) AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones)) \
-              OR EXISTS (SELECT 1 FROM user_question_links l2 WHERE l2.question_id=q.id AND l2.run_id != q.run_id AND l2.run_id NOT IN (SELECT run_id FROM run_tombstones)))",
+              OR EXISTS (SELECT 1 FROM user_question_links l2 WHERE l2.question_id=q.id AND l2.run_id != q.run_id AND l2.run_id NOT IN (SELECT run_id FROM run_tombstones)))"),
         [run_id], |row| row.get(0),
     )?)
 }
+
+/// A stored question written with groups. A record from before them has no group ID
+/// and cannot be decoded; it is isolated, never counted as a pending question.
+pub(crate) const NEW_FORMAT_Q: &str =
+    "(CASE WHEN json_valid(q.payload) THEN json_extract(q.payload,'$.group_id') END) IS NOT NULL";
 
 pub fn get(conn: &Connection, id: &str) -> Result<Option<UserQuestion>, StorageError> {
     let json: Option<String> = conn
@@ -108,49 +152,88 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<UserQuestion>, StorageE
             |row| row.get(0),
         )
         .optional()?;
-    json.map(|s| hydrate(conn, &s)).transpose()
+    // A record from before groups reads as absent: nothing can act on it.
+    Skipped::default()
+        .row(json.map(|s| hydrate(conn, &s)).transpose())
+        .map(Option::flatten)
 }
 
-/// What a caller needs when the question already has an answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnswerMode {
-    /// Repeating the stored answer succeeds; a different one is rejected.
-    Idempotent,
-    /// Succeeds only for the answer that is stored by this call. Any earlier answer,
-    /// even an identical one, fails with [`StorageError::QuestionAlreadyAnswered`],
-    /// so the caller knows it was not the one who answered.
-    FirstOnly,
+/// One member's answer in a group submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupAnswerItem {
+    pub question_id: String,
+    pub answer: String,
+    /// The routing revision the submitter saw. Only a pending group is compared.
+    pub expected_routing_revision: Option<u64>,
 }
 
-pub fn answer(
-    conn: &Connection,
-    id: &str,
-    answer: &str,
-    origin: &AnswerOrigin,
-    mode: AnswerMode,
-) -> Result<(), StorageError> {
-    if conn.is_autocommit() {
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        answer_checked(&tx, id, answer, origin, mode)?;
-        tx.commit()?;
-        return Ok(());
-    }
-    answer_checked(conn, id, answer, origin, mode)
+/// What a group answer did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupAnswered {
+    /// This call stored every answer.
+    Saved(Vec<UserQuestion>),
+    /// Every member already held exactly these answers from the same answerer. Nothing
+    /// was stored, no evidence, notice or wake follows.
+    Repeated(Vec<UserQuestion>),
 }
-fn answer_checked(
+
+impl GroupAnswered {
+    pub fn questions(&self) -> &[UserQuestion] {
+        match self {
+            Self::Saved(questions) | Self::Repeated(questions) => questions,
+        }
+    }
+}
+
+/// The members of `group_id` in slot order, `None` when no question carries it.
+///
+/// The members are the primary-key range every ID of the group shares, confirmed by
+/// the stored group ID. A group that is not provably whole (a member missing or
+/// unreadable, a repeated slot, members that disagree about the group) is an error:
+/// nothing may be done to part of a group.
+pub(crate) fn group_members(
+    conn: &Connection,
+    group_id: &str,
+) -> Result<Option<Vec<UserQuestion>>, StorageError> {
+    let Some(prefix) = UserQuestion::group_id_prefix(group_id) else {
+        return Ok(None);
+    };
+    // `-` is followed by `.`: the upper bound of the prefix range.
+    let upper = format!("{}.", &prefix[..prefix.len() - 1]);
+    let mut statement = conn.prepare_cached(
+        "SELECT payload FROM user_questions WHERE id >= ?1 AND id < ?2 AND ((run_id NOT IN (SELECT run_id FROM run_tombstones) AND root_run_id NOT IN (SELECT run_id FROM run_tombstones)) OR EXISTS (SELECT 1 FROM user_question_links l WHERE l.question_id=user_questions.id AND l.run_id != user_questions.run_id AND l.run_id NOT IN (SELECT run_id FROM run_tombstones))) ORDER BY id",
+    )?;
+    let payloads = statement
+        .query_map(params![prefix, upper], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut members = Vec::with_capacity(payloads.len());
+    for payload in payloads {
+        let question = hydrate(conn, &payload)?;
+        if question.group_id == group_id {
+            members.push(question);
+        }
+    }
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let mut groups = event_bus::QuestionGroups::assemble(members);
+    match (
+        groups.complete.pop(),
+        groups.complete.is_empty(),
+        groups.incomplete.is_empty(),
+    ) {
+        (Some(whole), true, true) => Ok(Some(whole)),
+        _ => Err(invalid("question group is incomplete")),
+    }
+}
+
+/// The responder check of the canonical route; a question with no route has no
+/// restriction beyond the caller's own checks.
+fn check_responder(
     conn: &Connection,
     id: &str,
-    answer: &str,
     origin: &AnswerOrigin,
-    mode: AnswerMode,
-) -> Result<(), StorageError> {
-    // A cancelled question is terminal and nobody answered it. Say so before any
-    // routing or answer comparison, so no retry can read it as an answer.
-    if get(conn, id)?.is_some_and(|stored| stored.cancelled) {
-        return Err(StorageError::QuestionCancelled);
-    }
-    // Canonical routing, not a cached projection or inherited recipient link.
+) -> Result<Option<String>, StorageError> {
     let canonical: Option<String> = conn
         .query_row(
             "SELECT payload FROM lane_question_routes WHERE question_id=?1",
@@ -169,7 +252,7 @@ fn answer_checked(
                 AnswerOrigin::LaneLead { thread_id: by, .. },
             ) if thread_id == by => {
                 crate::repo::lanes::get(conn, &route.lane_id)?.is_some_and(|l| {
-                    l.policy == event_bus::LanePolicy::Attached
+                    l.policy.is_managed()
                         && l.lead_thread_id.as_deref() == Some(by)
                         && l.management_revision == route.management_revision
                 })
@@ -182,29 +265,165 @@ fn answer_checked(
             ));
         }
     }
+    Ok(canonical)
+}
+
+fn check_answer_text(answer: &str) -> Result<(), StorageError> {
     if answer.trim().is_empty() || answer.len() > MAX_ANSWER_BYTES {
         return Err(invalid("answer must be 1..4096 bytes"));
+    }
+    SecretGuard::from_env().check_text("user_question", "answer", answer)
+}
+
+fn same_answerer(stored: Option<&AnswerOrigin>, given: &AnswerOrigin) -> bool {
+    match (stored, given) {
+        // An answer stored before origins were recorded was a person's.
+        (Some(AnswerOrigin::Host { .. }) | None, AnswerOrigin::Host { .. }) => true,
+        (
+            Some(AnswerOrigin::ParentAgent {
+                answered_by_run_id: a,
+            }),
+            AnswerOrigin::ParentAgent {
+                answered_by_run_id: b,
+            },
+        ) => a == b,
+        (
+            Some(AnswerOrigin::LaneLead { thread_id: a, .. }),
+            AnswerOrigin::LaneLead { thread_id: b, .. },
+        ) => a == b,
+        _ => false,
+    }
+}
+
+/// Answers every member of one group, or none.
+///
+/// Everything is decided on the canonical rows inside one `BEGIN IMMEDIATE`: the
+/// submitted IDs must be exactly the group's members (in any order, none twice), every
+/// member must be answerable by `origin`, each text must be valid and the routing
+/// revisions must still be the ones the submitter saw. A failure anywhere leaves the
+/// database as it was. A group that already holds exactly these answers from the same
+/// answerer is a [`GroupAnswered::Repeated`] success; any other answer is refused.
+pub fn answer_group(
+    conn: &Connection,
+    group_id: &str,
+    items: &[GroupAnswerItem],
+    origin: &AnswerOrigin,
+) -> Result<GroupAnswered, StorageError> {
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = answer_group_checked(&tx, group_id, items, origin)?;
+        tx.commit()?;
+        return Ok(outcome);
+    }
+    answer_group_checked(conn, group_id, items, origin)
+}
+
+pub(crate) fn answer_group_checked(
+    conn: &Connection,
+    group_id: &str,
+    items: &[GroupAnswerItem],
+    origin: &AnswerOrigin,
+) -> Result<GroupAnswered, StorageError> {
+    let members =
+        group_members(conn, group_id)?.ok_or_else(|| invalid("unknown question group"))?;
+    if members.iter().any(|member| member.cancelled) {
+        return Err(StorageError::QuestionCancelled);
+    }
+    let by_id = items
+        .iter()
+        .map(|item| (item.question_id.as_str(), item))
+        .collect::<std::collections::HashMap<_, _>>();
+    if by_id.len() != items.len()
+        || items.len() != members.len()
+        || members.iter().any(|m| !by_id.contains_key(m.id.as_str()))
+    {
+        return Err(invalid(
+            "answers must name every question of the group exactly once",
+        ));
+    }
+    let mut canonical = Vec::with_capacity(members.len());
+    for member in &members {
+        canonical.push(check_responder(conn, &member.id, origin)?);
     }
     if matches!(origin, AnswerOrigin::ParentAgent { answered_by_run_id }
         if answered_by_run_id.is_empty() || answered_by_run_id.len() > 64)
     {
         return Err(invalid("answering run ID must be 1..64 bytes"));
     }
-    SecretGuard::from_env().check_text("user_question", "answer", answer)?;
-    let mut question = get(conn, id)?.ok_or_else(|| invalid("unknown question"))?;
-    if let Some(previous) = &question.answer {
-        if mode == AnswerMode::FirstOnly {
-            return Err(StorageError::QuestionAlreadyAnswered);
-        }
-        return if previous == answer {
-            Ok(())
+    for item in items {
+        check_answer_text(&item.answer)?;
+    }
+    let answered = members
+        .iter()
+        .filter(|member| member.answer.is_some())
+        .count();
+    if answered == members.len() {
+        let identical = members.iter().all(|member| {
+            member.answer.as_deref() == Some(by_id[member.id.as_str()].answer.as_str())
+                && same_answerer(member.answer_origin.as_ref(), origin)
+        });
+        return if identical {
+            Ok(GroupAnswered::Repeated(members))
         } else {
-            Err(invalid("question already answered"))
+            Err(StorageError::QuestionAlreadyAnswered)
         };
     }
-    // User-rerouted lane questions retain the same return path. This shares the
-    // answer/evidence transaction, so neither a rejected answer nor a crash can
-    // leave a committed answer without its durable lane notification.
+    if answered != 0 {
+        return Err(invalid("question group is partly answered"));
+    }
+    for member in &members {
+        if let Some(expected) = by_id[member.id.as_str()].expected_routing_revision
+            && member.routing_revision != expected
+        {
+            return Err(StorageError::StaleRevision {
+                kind: "routing",
+                expected,
+                current: member.routing_revision,
+            });
+        }
+    }
+    let mut saved = Vec::with_capacity(members.len());
+    for (mut member, canonical) in members.into_iter().zip(canonical) {
+        let text = &by_id[member.id.as_str()].answer;
+        store_answer(conn, &mut member, text, origin, canonical)?;
+        saved.push(member);
+    }
+    Ok(GroupAnswered::Saved(saved))
+}
+
+/// One member answered by itself inside the caller's transaction, for a caller that
+/// makes the group decision (the lane lead's `lane_answer`) and has already proved the
+/// submitted members are the group. First answer wins: an answered member is refused.
+pub(crate) fn answer_member(
+    conn: &Connection,
+    question: &mut UserQuestion,
+    answer: &str,
+    origin: &AnswerOrigin,
+) -> Result<(), StorageError> {
+    if question.cancelled {
+        return Err(StorageError::QuestionCancelled);
+    }
+    let canonical = check_responder(conn, &question.id, origin)?;
+    check_answer_text(answer)?;
+    if question.answer.is_some() {
+        return Err(StorageError::QuestionAlreadyAnswered);
+    }
+    store_answer(conn, question, answer, origin, canonical)
+}
+
+/// Writes one member's answer inside the caller's transaction. A person's answer to a
+/// question the lead handed to the user keeps the same return path: the route and its
+/// durable notices are written in this same transaction, so neither a rejected answer
+/// nor a crash can leave a committed answer without its lane notification.
+pub(crate) fn store_answer(
+    conn: &Connection,
+    question: &mut UserQuestion,
+    answer: &str,
+    origin: &AnswerOrigin,
+    canonical: Option<String>,
+) -> Result<(), StorageError> {
+    let id = question.id.clone();
     if matches!(origin, AnswerOrigin::Host { .. })
         && let Some(canonical) = canonical
     {
@@ -231,7 +450,7 @@ fn answer_checked(
                 source_thread_id: route.requester.thread_id.clone(),
                 destination_thread_id: route.requester.thread_id,
                 kind: event_bus::lane::LaneNotificationKind::Answer {
-                    question_id: id.into(),
+                    question_id: id.clone(),
                     routing_revision: route.routing_revision,
                 },
                 report_seq: None,
@@ -241,21 +460,18 @@ fn answer_checked(
     }
     question.answer = Some(answer.into());
     question.answer_origin = Some(origin.clone());
-    let payload = serde_json::to_string(&question).map_err(|e| invalid(&e.to_string()))?;
-    // Plan A's fence is on the answer itself, not each recipient. Never persist
-    // evidence for a losing answer, even if the caller read a stale pending row.
+    let payload = serde_json::to_string(question).map_err(|e| invalid(&e.to_string()))?;
+    // The checked UPDATE is the first-answer-wins fence on the answer itself, not on
+    // each recipient.
     let updated = conn.execute(
         "UPDATE user_questions SET payload=?2,answered=1 WHERE id=?1 AND answered=0 AND cancelled=0",
         params![id, payload],
     )?;
     if updated != 1 {
-        if get(conn, id)?.is_some_and(|stored| stored.cancelled) {
+        if get(conn, &id)?.is_some_and(|stored| stored.cancelled) {
             return Err(StorageError::QuestionCancelled);
         }
-        if mode == AnswerMode::FirstOnly {
-            return Err(StorageError::QuestionAlreadyAnswered);
-        }
-        return Err(invalid("question answer changed during checked update"));
+        return Err(StorageError::QuestionAlreadyAnswered);
     }
     Ok(())
 }
@@ -280,18 +496,10 @@ pub fn for_run_ordered(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Vec<(u64, UserQuestion)>, StorageError> {
-    let mut statement = conn.prepare_cached(FOR_RUN_SQL)?;
-    let rows = statement.query_map([run_id], |row| {
-        Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
-    })?;
-    rows.map(|row| {
-        let (order, payload) = row?;
-        Ok((order, hydrate(conn, &payload)?))
-    })
-    .collect()
+    Ok(for_run_ordered_lenient(conn, run_id)?.value)
 }
 
-/// [`for_run_ordered`] that leaves out, and counts, a question that does not decode: its
+/// [`for_run_ordered`] that also counts a question that does not decode: its
 /// row, its payload, its stored route or its recipient links. A failure of the statements
 /// that read the route and links that is not a decode failure still fails the read.
 pub(crate) fn for_run_ordered_lenient(
@@ -415,7 +623,14 @@ pub fn pending(conn: &Connection) -> Result<Vec<UserQuestion>, StorageError> {
 fn list(conn: &Connection, sql: &str, arg: &str) -> Result<Vec<UserQuestion>, StorageError> {
     let mut statement = conn.prepare_cached(sql)?;
     let rows = statement.query_map([arg], |row| row.get::<_, String>(0))?;
-    rows.map(|s| hydrate(conn, &s?)).collect()
+    let mut skipped = Skipped::default();
+    let mut questions = Vec::new();
+    for payload in rows {
+        if let Some(question) = skipped.row(hydrate(conn, &payload?))? {
+            questions.push(question);
+        }
+    }
+    Ok(questions)
 }
 
 fn hydrate(conn: &Connection, payload: &str) -> Result<UserQuestion, StorageError> {
@@ -444,6 +659,91 @@ fn hydrate(conn: &Connection, payload: &str) -> Result<UserQuestion, StorageErro
         .collect::<Result<Vec<_>, _>>()?;
     Ok(question)
 }
+
+/// Questions stored before groups existed, as far as they can be told without reading
+/// their payload: only the `answered` and `cancelled` columns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacyQuestionCounts {
+    /// Unanswered when the format changed. Nobody can answer them any more, so the
+    /// agent has to ask again.
+    pub pending: u32,
+    /// Answered or cancelled. A readable-history loss only; nothing waits on them.
+    pub unreadable_history: u32,
+}
+
+/// Where unreadable pending questions are stuck: the conversation, and the lane when
+/// the question belonged to one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyPendingQuestions {
+    pub thread_id: Option<String>,
+    pub lane_id: Option<String>,
+    pub count: u32,
+}
+
+pub fn legacy_counts_for_run(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<LegacyQuestionCounts, StorageError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT q.answered, q.cancelled FROM user_questions q \
+         WHERE NOT ({NEW_FORMAT_Q}) \
+         AND (q.run_id=?1 OR EXISTS (SELECT 1 FROM user_question_links l WHERE l.question_id=q.id AND l.run_id=?1)) \
+         AND q.run_id NOT IN (SELECT run_id FROM run_tombstones) \
+         AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones)"
+    ))?;
+    let mut counts = LegacyQuestionCounts::default();
+    for row in statement.query_map([run_id], |row| {
+        Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?))
+    })? {
+        let (answered, cancelled) = row?;
+        if answered || cancelled {
+            counts.unreadable_history += 1;
+        } else {
+            counts.pending += 1;
+        }
+    }
+    Ok(counts)
+}
+
+/// Unreadable pending questions of every conversation and lane, grouped by where they
+/// are stuck. Terminal legacy rows are not listed: no one has to act on them.
+pub fn legacy_pending(conn: &Connection) -> Result<Vec<LegacyPendingQuestions>, StorageError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT q.root_name, r.requester_thread_id, r.lane_id FROM user_questions q \
+         LEFT JOIN lane_question_routes r ON r.question_id=q.id \
+         WHERE q.answered=0 AND q.cancelled=0 AND NOT ({NEW_FORMAT_Q}) \
+         AND q.run_id NOT IN (SELECT run_id FROM run_tombstones) \
+         AND q.root_run_id NOT IN (SELECT run_id FROM run_tombstones)"
+    ))?;
+    let mut grouped: std::collections::BTreeMap<(Option<String>, Option<String>), u32> =
+        std::collections::BTreeMap::new();
+    for row in statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })? {
+        let (root_name, route_thread, lane_id) = row?;
+        let thread = route_thread.or_else(|| {
+            ["Worker", "Orchestrator"].into_iter().find_map(|role| {
+                root_name
+                    .strip_prefix(&format!("chat:{role}:"))
+                    .map(str::to_owned)
+            })
+        });
+        *grouped.entry((thread, lane_id)).or_default() += 1;
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|((thread_id, lane_id), count)| LegacyPendingQuestions {
+            thread_id,
+            lane_id,
+            count,
+        })
+        .collect())
+}
+
 fn invalid(message: &str) -> StorageError {
     StorageError::Serialization(message.into())
 }

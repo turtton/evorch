@@ -266,7 +266,7 @@ async fn host_reroute_race_is_storage_ordered_and_preserves_provenance() {
     f.stop(lead).await;
 }
 #[tokio::test]
-async fn forwarding_rejects_non_lane_summary_foreign_requester_and_answered_question() {
+async fn forwarding_rejects_non_lane_foreign_requester_and_answered_question_but_allows_summary() {
     let mut f = Fixture::new();
     let lead = f.lead("lead").await;
     let lane = f.lane(lead, "attached", LanePolicy::Attached).await;
@@ -289,13 +289,10 @@ async fn forwarding_rejects_non_lane_summary_foreign_requester_and_answered_ques
     );
     let run = child(&f, summary.root_run_id).await;
     let q = question(&f, run);
-    assert_eq!(
-        f.runtime
-            .forward_lane_question(summary.root_run_id, &q.id, "x")
-            .unwrap_err()
-            .code,
-        "not_attached"
-    );
+    // Summary is lead-managed like Attached: its root forwards a child's question too.
+    f.runtime
+        .forward_lane_question(summary.root_run_id, &q.id, "x")
+        .unwrap();
     let run = child(&f, lane.root_run_id).await;
     let q = question(&f, run);
     f.runtime.answer_user_question(&q.id, "early").unwrap();
