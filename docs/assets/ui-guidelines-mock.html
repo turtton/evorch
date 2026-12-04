@@ -1,0 +1,991 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>evorch UI ガイドライン — 現状実装の見本</title>
+<link rel="icon" href="data:,">
+<!--
+  evorch の現状実装の見た目を再現した見本。新デザインの提案ではない。
+  外部リソース・JS なし。テーマ切替は radio + CSS :has() による CSS 変数差し替え。
+  値の出所:
+    ネイティブ GUI: crates/gui/src/theme/{tokens.rs,style.rs,widgets.rs,dock.rs},
+                    crates/gui/src/panes/{phase_indicator.rs,sidebar_widgets.rs,notification_widgets.rs,diff.rs,
+                    pull_request_widgets.rs,transcript_widgets.rs,conversation_plan.rs,markdown_render/table.rs}
+    Web UI:        crates/workbench-web/assets/{app.css,index.html,js/views.js,js/format.js,js/cards.js}
+    composer:      crates/gui/src/core_client/conversation/composer.rs
+-->
+<style>
+/* ================= ページ（見本の外枠。evorch のトークンではない） ================= */
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: #202020;
+  color: #e8e8e8;
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Noto Sans JP", sans-serif;
+}
+.page { max-width: 1120px; margin: 0 auto; padding: 16px 16px 48px; }
+.page > header h1 { font-size: 20px; margin: 4px 0; }
+.page > header p { margin: 4px 0; color: #b5b5b5; font-size: 13px; }
+.switcher {
+  position: sticky; top: 0; z-index: 50;
+  display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center;
+  padding: 8px 12px; margin: 12px 0;
+  background: #2b2b2b; border: 1px solid #444; border-radius: 8px;
+}
+.switcher fieldset { border: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.switcher legend { float: left; margin-right: 8px; font-weight: 600; font-size: 13px; }
+.switcher label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; font-size: 13px; min-height: 28px; }
+.switcher input:focus-visible { outline: 2px solid #8ab4ff; outline-offset: 2px; }
+.platform { border-radius: 10px; padding: 16px; margin: 20px 0 32px; }
+.platform > h2 { margin: 0 0 4px; font-size: 18px; }
+.platform > .lead { margin: 0 0 12px; font-size: 12px; opacity: .8; }
+.sec { margin: 20px 0 0; }
+.sec > h3 { margin: 0 0 8px; font-size: 15px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.sec > h3 small { font-weight: 400; font-size: 11px; opacity: .7; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.specimen { display: flex; flex-direction: column; gap: 6px; }
+.row-flex { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+/* トークン注記 */
+.tok { display: block; font: 10.5px/1.4 ui-monospace, Menlo, Consolas, monospace; opacity: .72; white-space: normal; }
+.tok b { font-weight: 600; }
+.note { font-size: 11px; opacity: .75; margin: 4px 0 0; }
+.guess { outline: 1px dashed currentColor; outline-offset: 3px; }
+.guess-tag { font: 10px/1 ui-monospace, monospace; padding: 2px 4px; border: 1px dashed currentColor; border-radius: 3px; opacity: .8; margin-left: 4px; }
+.cap { display: block; font-size: 11px; opacity: .8; margin-bottom: 2px; }
+
+/* ================= ネイティブ GUI (egui) — tokens.rs Palette ================= */
+.native {
+  /* Graphite（既定） tokens.rs Palette::graphite */
+  --CANVAS:#0a0a0a; --SURFACE:#111111; --SURFACE_RAISED:#141414; --OVERLAY:#191919; --SIDEBAR:#000000;
+  --TEXT:#f5f5f5; --TEXT_MUTED:#818181; --BORDER:#191919; --INPUT:#1e1e1e;
+  --ACCENT:#346bf1; --ACCENT_FG:#ffffff;
+  --HOVER_ROW:#131313; --ACTIVE_ROW:#1a1b1b; --SELECTED_ROW:#111111;
+  --ERROR:#fb414a; --ERROR_FG:#ff6467; --ERROR_SURFACE:#301214;
+  --WARNING:#fe9a00; --WARNING_FG:#ffb900; --WARNING_SURFACE:#312108;
+  --SUCCESS:#34d399; --INFO:#60a5fa; --RUNNING:#22d3ee; --WAITING:#60a5fa;
+  --QUESTION_FG:#f472b6; --QUESTION_SURFACE:#2b1320;
+  --UNREAD_FG:#60a5fa; --UNREAD_SURFACE:#121f35;
+  --EXTERNAL_WORKING_FG:#a78bfa; --EXTERNAL_WORKING_SURFACE:#1f1635;
+  --MERGED_FG:#a371f7;
+  /* style.rs visuals_for: テキスト選択 */
+  --SEL_BG: var(--ACCENT); --SEL_STROKE: var(--ACCENT_FG);
+  /* diff.rs blend() で算出した混色（SURFACE に 10%、gutter は行背景に 8%） */
+  --DIFF_ADD:#15241f; --DIFF_ADD_GUTTER:#173229;
+  --DIFF_DEL:#29191a; --DIFF_DEL_GUTTER:#3a1f20;
+  --DIFF_CTX_GUTTER:#1a1a1a;
+
+  background: var(--CANVAS);
+  color: var(--TEXT);
+  font-family: "Inter", "InterVariable", system-ui, "Noto Sans CJK JP", "Noto Sans JP", sans-serif;
+  font-size: 14px; /* FONT_BODY */
+  line-height: 1.35;
+  border: 1px solid #333;
+}
+/* HighContrast: Graphite と同じ Palette。選択表示のみ異なる */
+body:has(#n-hc:checked) .native { --SEL_BG: var(--WARNING_FG); --SEL_STROKE: var(--ACCENT); }
+/* TokyoNight tokens.rs Palette::tokyo_night */
+body:has(#n-tokyo:checked) .native {
+  --CANVAS:#1a1b26; --SURFACE:#1f2335; --SURFACE_RAISED:#292e42; --OVERLAY:#323850; --SIDEBAR:#16161e;
+  --TEXT:#c0caf5; --TEXT_MUTED:#737aa2; --BORDER:#292e42; --INPUT:#16161e;
+  --ACCENT:#7aa2f7; --ACCENT_FG:#1a1b26;
+  --HOVER_ROW:#1f2335; --ACTIVE_ROW:#283457; --SELECTED_ROW:#283457;
+  --ERROR:#db4b4b; --ERROR_FG:#f7768e; --ERROR_SURFACE:#37222c;
+  --WARNING:#ff9e64; --WARNING_FG:#ffc777; --WARNING_SURFACE:#3c2f2f;
+  --SUCCESS:#9ece6a; --INFO:#2ac3de; --RUNNING:#7dcfff; --WAITING:#2ac3de;
+  --QUESTION_FG:#ff8ac7; --QUESTION_SURFACE:#3a2537;
+  --UNREAD_FG:#7aa2f7; --UNREAD_SURFACE:#252e48;
+  --EXTERNAL_WORKING_FG:#bb9af7; --EXTERNAL_WORKING_SURFACE:#302c4b;
+  --MERGED_FG:#bb9af7;
+  --SEL_BG: var(--SELECTED_ROW); --SEL_STROKE: var(--ACCENT);
+  --DIFF_ADD:#2c343a; --DIFF_ADD_GUTTER:#35403e;
+  --DIFF_DEL:#352b3e; --DIFF_DEL_GUTTER:#453144;
+  --DIFF_CTX_GUTTER:#262a3e;
+}
+/* テーマ別 hex 表示切替 */
+.native .only-t { display: none; }
+body:has(#n-tokyo:checked) .native .only-g { display: none; }
+body:has(#n-tokyo:checked) .native .only-t { display: inline; }
+.native .only-hc { display: none; }
+body:has(#n-hc:checked) .native .only-hc { display: inline; }
+body:has(#n-hc:checked) .native .not-hc { display: none; }
+
+.native .mono { font-family: "Hack", ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+.native .muted { color: var(--TEXT_MUTED); }
+.native .small { font-size: 12px; }
+.native .h1 { font-size: 20px; } .native .h2 { font-size: 18px; } .native .h3 { font-size: 16px; } .native .h4 { font-size: 14px; font-weight: 600; }
+
+/* swatch */
+.sw-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); }
+.sw { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.sw i { flex: none; width: 32px; height: 32px; border-radius: 6px; border: 1px solid rgba(128,128,128,.45); }
+.sw span { display: flex; flex-direction: column; min-width: 0; font: 11px/1.35 ui-monospace, Menlo, Consolas, monospace; }
+.sw span b { font-weight: 600; overflow-wrap: anywhere; }
+
+/* egui ボタン (widgets.inactive / hovered / active) */
+.n-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-width: 40px; min-height: 24px; padding: 4px 8px; /* button_padding (8,4), interact_size (40,24) */
+  border: 1px solid var(--BORDER); border-radius: 6px; /* R_SM */
+  background: var(--SURFACE_RAISED); color: var(--TEXT);
+  font: inherit; cursor: pointer;
+}
+.n-btn.is-hover, .n-btn:hover { background: var(--HOVER_ROW); }
+.n-btn.is-active, .n-btn:active { background: var(--ACTIVE_ROW); border-color: var(--ACCENT); }
+.n-btn.primary { background: var(--ACCENT); color: var(--ACCENT_FG); border-color: transparent; font-weight: 500; }
+.n-btn.ghost { background: transparent; border-color: transparent; }
+.n-btn.ghost:hover, .n-btn.ghost.is-hover { background: var(--HOVER_ROW); border-color: var(--BORDER); }
+.n-btn.stop { background: var(--ERROR_SURFACE); color: var(--ERROR_FG); }
+.n-btn:disabled { opacity: .5; cursor: not-allowed; } /* egui Visuals::disabled_alpha 0.5 */
+.n-btn.icon { min-width: 24px; width: 24px; height: 24px; padding: 0; justify-content: center; font-size: 16px; }
+.n-btn:focus-visible { outline: 1px solid var(--ACCENT); outline-offset: 1px; }
+
+/* 入力 */
+.n-input {
+  width: 280px; max-width: 100%; min-height: 24px; padding: 4px 6px;
+  background: var(--INPUT); color: var(--TEXT);
+  border: 1px solid var(--BORDER); border-radius: 6px; font: inherit;
+}
+.n-input.is-focus { border-color: var(--SEL_STROKE); }
+.n-input:focus { outline: none; border-color: var(--SEL_STROKE); }
+/* composer.rs: 外枠は surface_frame(SURFACE_RAISED)・R_2XL 20・余白 (12, 8)。入力ビューポートは手で伸ばさず、
+   折り返した内容に合わせて自動で伸びる（下限 COMPOSER_MIN_HEIGHT − 2×SP_2 = 32、上限 COMPOSER_MAX_HEIGHT 180、超えたら内部スクロール）。 */
+.n-composer-frame { width: 100%; background: var(--SURFACE_RAISED); border: 1px solid var(--BORDER); border-radius: 20px; padding: 8px 12px; }
+.n-composer { display: block; width: 100%; box-sizing: border-box; resize: none; margin: 0; padding: 4px 12px; background: var(--INPUT); color: var(--TEXT); border: 0; border-radius: 0; font: inherit; line-height: 1.4; }
+.n-composer.is-empty { height: 32px; overflow: hidden; color: var(--TEXT_MUTED); }
+/* 空欄時の見本は 1 行のヒント文が列幅で切れないよう、グリッドの行全体を使う */
+.grid > .specimen:has(.n-composer.is-empty) { grid-column: 1 / -1; }
+.n-composer.is-long { height: 180px; overflow-y: auto; }
+.n-selection { background: var(--SEL_BG); outline: 1px solid var(--SEL_STROKE); color: var(--TEXT); }
+/* HighContrast は選択背景が WARNING_FG。文字色はテーマ既定 TEXT（tests で既知の問題としてコメントあり） */
+
+/* compact_row (ROW_DENSE 28, padding x SP_2, R_SM) */
+.n-rows { display: flex; flex-direction: column; gap: 2px; }
+.n-row {
+  position: relative; display: flex; align-items: center; gap: 8px;
+  height: 28px; padding: 0 8px; border-radius: 6px; color: var(--TEXT);
+  background: transparent; transition: background-color .12s; /* HOVER_FADE */
+}
+.n-row:hover, .n-row.is-hover { background: var(--HOVER_ROW); }
+.n-row.is-active { background: var(--ACTIVE_ROW); }
+.n-row .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* RowTone: surface + 3px stripe, title color fg */
+.n-row.tone { background: var(--tone-s); color: var(--tone-f); }
+.n-row.tone::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; border-radius: 6px; background: var(--tone-f); }
+.n-row.tone.is-selected { outline: 1px solid var(--ACCENT); outline-offset: -1px; }
+.tone-q { --tone-f: var(--QUESTION_FG); --tone-s: var(--QUESTION_SURFACE); }
+.tone-a { --tone-f: var(--WARNING_FG); --tone-s: var(--WARNING_SURFACE); }
+.tone-u { --tone-f: var(--UNREAD_FG); --tone-s: var(--UNREAD_SURFACE); }
+.tone-x { --tone-f: var(--EXTERNAL_WORKING_FG); --tone-s: var(--EXTERNAL_WORKING_SURFACE); }
+.caret { width: 16px; text-align: center; color: var(--TEXT_MUTED); flex: none; }
+
+/* dot / halo (DOT_SIZE 10) */
+.dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
+.halo { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 20%, transparent); }
+.spinner { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid transparent; border-top-color: var(--RUNNING); border-right-color: var(--RUNNING); }
+
+/* badge (R_PILL, margin 6x0, FONT_BADGE 11) */
+.n-badge { display: inline-flex; align-items: center; padding: 0 6px; border-radius: 999px; font-size: 11px; font-weight: 500; line-height: 16px; color: var(--f); background: var(--b); white-space: nowrap; }
+/* phase indicator (R_SM 外枠 STATUS_STROKE 1, margin SP_1 x 0) */
+.phase { display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; border: 1px solid var(--c); border-radius: 6px; font-size: 11px; line-height: 16px; color: var(--c); white-space: nowrap; }
+.phase.filled { background: var(--c); color: var(--CANVAS); }
+.phase svg, .pill svg, .glyph svg { width: 11px; height: 11px; flex: none; }
+/* notification status_pill */
+.pill { display: inline-flex; align-items: center; padding: 0 4px; border: 1px solid var(--c); border-radius: 6px; font-size: 11px; line-height: 16px; color: var(--c); }
+.pill.unread { background: var(--c); color: var(--CANVAS); }
+.glyph { display: inline-flex; align-items: center; gap: 4px; color: var(--c); }
+
+/* frames */
+.surface-frame { background: var(--SURFACE); padding: 12px; border-radius: 8px; border: 1px solid var(--BORDER); }
+.soft-frame { background: var(--SURFACE_RAISED); padding: 8px 12px; border-radius: 10px; }
+.window { background: var(--OVERLAY); border: 1px solid var(--BORDER); border-radius: 10px; padding: 8px; box-shadow: 0 2px 8px rgb(0 0 0 / .627); }
+.blocker { background: var(--ERROR_SURFACE); border: 1px solid var(--ERROR_FG); border-radius: 8px; padding: 4px; color: var(--TEXT); }
+.blocker b { color: var(--ERROR_FG); }
+.warn-frame { background: var(--WARNING_SURFACE); padding: 8px 12px; border-radius: 10px; }
+
+/* dock tabs (TAB_HEIGHT 24, TAB_GAP 2, bar 28, R_SM) */
+.tabbar { display: flex; gap: 2px; align-items: center; min-height: 28px; padding: 2px 4px; background: var(--CANVAS); border-bottom: 1px solid var(--BORDER); overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.tab { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 24px; max-width: 144px; padding: 0 8px; border-radius: 6px; color: var(--TEXT_MUTED); background: var(--CANVAS); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+.tab.active { background: var(--SURFACE_RAISED); color: var(--TEXT); }
+.tab.focused { background: var(--ACTIVE_ROW); color: var(--TEXT); }
+.tab.hover { background: var(--HOVER_ROW); color: var(--TEXT); }
+.tab.kb { outline: 1px solid var(--ACCENT); outline-offset: -1px; }
+.tab .x { color: var(--TEXT_MUTED); font-size: 12px; }
+
+/* dock layout */
+.dock { display: grid; grid-template-columns: 24% 1px 1fr 1px 26%; height: 380px; background: var(--CANVAS); border: 1px solid var(--BORDER); border-radius: 4px; overflow: hidden; }
+.dock .sep { background: var(--BORDER); }
+.dock .sep.drag { background: var(--ACCENT); }
+.leaf { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.leaf-body { flex: 1; padding: 8px; overflow: hidden; background: var(--CANVAS); display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.vstack { display: grid; min-height: 0; }
+.hsep { height: 1px; background: var(--BORDER); }
+
+/* code / markdown */
+.n-code { background: var(--SURFACE_RAISED); border-radius: 6px; padding: 8px; margin: 0; font-family: "Hack", ui-monospace, Menlo, Consolas, monospace; font-size: 12px; overflow-x: auto; white-space: pre; }
+.n-md a { color: var(--ACCENT); }
+.n-md code { font-family: "Hack", ui-monospace, monospace; font-size: 12px; background: var(--SURFACE_RAISED); padding: 0 3px; border-radius: 4px; }
+.n-table { border-collapse: collapse; font-size: 14px; }
+.n-table td, .n-table th { border: 1px solid var(--BORDER); padding: 2px 8px; text-align: left; font-weight: 400; }
+.n-table tr:nth-child(1) { background: var(--SURFACE_RAISED); }
+.n-table tr:nth-child(odd):not(:first-child) { background: var(--SURFACE); }
+
+/* diff */
+.diff { font-family: "Hack", ui-monospace, Menlo, Consolas, monospace; font-size: 12px; border: 1px solid var(--BORDER); border-radius: 4px; overflow: hidden; }
+.dl { display: flex; min-height: 24px; align-items: stretch; background: var(--SURFACE); }
+.dl .g { flex: none; width: 112px; padding-right: 4px; text-align: right; white-space: pre; color: var(--TEXT_MUTED); background: var(--DIFF_CTX_GUTTER); line-height: 24px; }
+.dl .c { padding-left: 8px; white-space: pre; line-height: 24px; overflow: hidden; }
+.dl.add { background: var(--DIFF_ADD); } .dl.add .g { background: var(--DIFF_ADD_GUTTER); color: var(--SUCCESS); }
+.dl.del { background: var(--DIFF_DEL); } .dl.del .g { background: var(--DIFF_DEL_GUTTER); color: var(--ERROR_FG); }
+.dl.hunk { background: var(--SURFACE_RAISED); } .dl.hunk .g { background: transparent; }
+.dl.hunk .c { color: var(--TEXT_MUTED); }
+
+/* fixed palettes */
+.strip { display: flex; flex-wrap: wrap; gap: 2px; }
+.strip i { width: 22px; height: 22px; border-radius: 2px; display: inline-block; }
+
+/* ================= Web UI — app.css :root ================= */
+.web {
+  --bg:#f6f7f9; --surface:#ffffff; --surface-2:#eef0f4; --text:#1b1e24; --muted:#59606d; --border:#d5d9e0;
+  --accent:#2f5bd3; --accent-text:#ffffff; --accent-soft:#e3eafc;
+  --danger:#b42318; --danger-soft:#fdecea; --warn:#8a5a00; --warn-soft:#fff4d6;
+  --ok:#1d7a3e; --info:#155e94; --info-soft:#e1effa; --code-bg:#f0f2f5; --user-bubble:#e3eafc; --focus:#1f6feb;
+  --radius:12px; --tap:44px;
+  --font: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK JP", monospace;
+  color-scheme: light;
+  background: var(--bg); color: var(--text);
+  font-family: var(--font); font-size: 16px; line-height: 1.6;
+  border: 1px solid #555;
+}
+body:has(#w-dark:checked) .web {
+  --bg:#16181d; --surface:#1f2229; --surface-2:#2a2e37; --text:#e7e9ee; --muted:#a3aab6; --border:#3a3f4b;
+  --accent:#7aa2ff; --accent-text:#0d1424; --accent-soft:#24304d;
+  --danger:#ff8a80; --danger-soft:#3d2222; --warn:#f5c451; --warn-soft:#3b3220;
+  --ok:#6fd391; --info:#8cc8ff; --info-soft:#1d3346; --code-bg:#262a33; --user-bubble:#24304d; --focus:#8ab4ff;
+  color-scheme: dark;
+}
+.web .only-d { display: none; }
+body:has(#w-dark:checked) .web .only-l { display: none; }
+body:has(#w-dark:checked) .web .only-d { display: inline; }
+.web .tok { font-size: 10.5px; line-height: 1.4; }
+.web .sec > h3 { font-size: 15px; }
+.web :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.web a { color: var(--accent); }
+
+/* topbar */
+.w-topbar { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.w-title { flex: 1; min-width: 0; margin: 0; font-size: 1.05rem; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.icon-button { display: inline-flex; align-items: center; justify-content: center; min-width: var(--tap); min-height: var(--tap); padding: 0; border: none; border-radius: 10px; background: transparent; color: var(--text); font-size: 1.8rem; line-height: 1; cursor: pointer; }
+.icon-button:hover { background: var(--surface-2); }
+.conn { display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; color: var(--muted); white-space: nowrap; }
+.conn-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); }
+.conn[data-state="live"] .conn-dot { background: var(--ok); }
+.conn[data-state="stopped"] .conn-dot { background: var(--danger); }
+.inbox-link { display: inline-flex; align-items: center; gap: 6px; min-height: var(--tap); padding: 0 12px; border-radius: 999px; border: 1px solid var(--border); color: var(--text); font-size: 0.9rem; text-decoration: none; white-space: nowrap; }
+.web a.inbox-link { color: var(--text); }
+.inbox-link.active { background: var(--accent-soft); border-color: var(--accent); }
+.banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 16px; background: var(--warn-soft); color: var(--text); border-bottom: 1px solid var(--border); }
+.banner-text { flex: 1 1 14em; }
+.w-frame { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg); }
+
+/* buttons */
+.button { display: inline-flex; align-items: center; justify-content: center; min-height: var(--tap); padding: 8px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); font: inherit; font-size: 0.95rem; line-height: 1.3; cursor: pointer; transition: background-color .12s ease; }
+.button:hover:not(:disabled), .button.is-hover { background: var(--surface-2); }
+.button:disabled { opacity: .5; cursor: not-allowed; }
+.button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+.button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+.button.danger { color: var(--danger); border-color: var(--danger); }
+.button.danger.armed, .button.primary.armed { background: var(--danger); border-color: var(--danger); color: #fff; }
+.card-label { margin: 0; font-size: 0.8rem; color: var(--muted); }
+.button.small { font-size: 0.85rem; padding: 6px 12px; }
+.button.link { border: none; background: transparent; color: var(--accent); padding: 6px 4px; text-decoration: underline; }
+.button.link:hover { background: transparent; }
+
+/* inputs */
+.w-input { flex: 1; min-width: 0; width: 100%; min-height: var(--tap); padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text); font: inherit; font-size: 16px; line-height: 1.5; resize: vertical; }
+/* 縦並びの見本枠の中では入力欄を縦に伸ばさない（.composer-row 内の横方向 flex: 1 は維持） */
+.specimen > .w-input { flex: none; }
+.composer { position: relative; padding: 8px 12px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius) var(--radius) 0 0; }
+.composer-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 0.8rem; color: var(--muted); }
+.composer-role { min-height: var(--tap); padding: 0 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-size: 0.8rem; }
+.composer-row { display: flex; gap: 8px; align-items: flex-end; }
+.new-messages { position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%); border-radius: 999px; background: var(--accent); border-color: var(--accent); color: var(--accent-text); box-shadow: 0 2px 8px rgb(0 0 0 / 0.2); white-space: nowrap; }
+
+/* rows */
+.rows { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.row-item + .row-item { border-top: 1px solid var(--border); }
+.w-row { display: flex; align-items: center; gap: 10px; min-height: 60px; padding: 10px 14px; color: var(--text); text-decoration: none; transition: background-color .12s ease; }
+.web a.w-row { color: var(--text); }
+.w-row:hover, .w-row.is-hover { background: var(--surface-2); }
+.row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.row-title { font-weight: 600; }
+.row-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 0.82rem; }
+.row-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: 45%; }
+.chevron { color: var(--muted); font-size: 1.4rem; line-height: 1; }
+.attention-summary { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 10px 14px; border-radius: var(--radius); background: var(--warn-soft); border: 1px solid var(--border); color: var(--text); text-decoration: none; }
+.web a.attention-summary { color: var(--text); }
+.attention-summary span:not(.chevron) { flex: 1; font-size: 0.9rem; }
+.section-title { margin: 8px 4px 0; font-size: 0.95rem; font-weight: 650; color: var(--muted); }
+
+/* chips & badges */
+.chip, .badge { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; line-height: 1.6; white-space: nowrap; background: var(--surface-2); color: var(--text); }
+.chip.muted { color: var(--muted); font-weight: 500; }
+.chip.warn, .badge.question { background: var(--warn-soft); color: var(--warn); }
+.chip.info { background: var(--info-soft); color: var(--info); }
+.badge.approval, .chip.tool { background: var(--danger-soft); color: var(--danger); }
+.count-badge { background: var(--danger); color: #fff; min-width: 1.6em; justify-content: center; }
+.chip.state-running { background: var(--info-soft); color: var(--info); }
+.chip.state-waiting_for_user, .chip.state-waiting_for_approval { background: var(--warn-soft); color: var(--warn); }
+.chip.state-failed { background: var(--danger-soft); color: var(--danger); }
+
+/* cards */
+.card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--border); border-left: 4px solid var(--warn); border-radius: var(--radius); background: var(--surface); }
+.card.approval { border-left-color: var(--danger); }
+.card.lead-routed { border-left-color: var(--info); background: var(--surface-2); }
+.card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.card-title { margin: 0; font-weight: 550; }
+.card-hint { margin: 0; font-size: 0.85rem; color: var(--muted); }
+.options { display: flex; flex-wrap: wrap; gap: 8px; }
+.approval-summary { margin: 0; padding: 10px; border-radius: 8px; background: var(--code-bg); font-family: var(--mono); font-size: 0.85rem; white-space: pre-wrap; }
+.approval-summary.folded { max-height: 9.5em; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent); mask-image: linear-gradient(to bottom, #000 70%, transparent); }
+.decide-row { display: flex; justify-content: flex-end; gap: 8px; }
+.decide-row .button { flex: 1 1 0; max-width: 14em; }
+.partial-note { margin: 0; padding: 10px 14px; border-radius: var(--radius); background: var(--info-soft); color: var(--info); font-size: 0.9rem; }
+
+/* messages & markdown */
+.messages { display: flex; flex-direction: column; gap: 10px; }
+.msg { max-width: 100%; padding: 10px 12px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); }
+.msg-user { align-self: flex-end; max-width: 92%; background: var(--user-bubble); border-color: transparent; }
+.msg-tool { background: transparent; border-style: dashed; padding: 4px 12px; }
+.msg-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 2px; font-size: 0.75rem; color: var(--muted); }
+.msg-role { font-weight: 650; }
+.msg-run { font-family: var(--mono); }
+.msg-body > :first-child { margin-top: 0; } .msg-body > :last-child { margin-bottom: 0; }
+.msg-body p { margin: 0.4em 0; }
+.msg-body pre { margin: 0.5em 0; padding: 10px; border-radius: 8px; background: var(--code-bg); overflow-x: auto; font-family: var(--mono); font-size: 0.85rem; line-height: 1.45; white-space: pre; }
+.msg-body code { font-family: var(--mono); font-size: 0.88em; background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px; }
+.msg-body pre code { background: none; padding: 0; font-size: inherit; }
+.msg-body blockquote { margin: 0.5em 0; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
+.msg-body ul { margin: 0.4em 0; padding-left: 1.4em; }
+.md-h { margin: 0.6em 0 0.3em; line-height: 1.35; }
+.md-h1 { font-size: 1.25rem; } .md-h2 { font-size: 1.12rem; } .md-h3 { font-size: 1rem; }
+.tool-output summary { min-height: var(--tap); display: flex; align-items: center; cursor: pointer; font-size: 0.85rem; color: var(--muted); }
+
+/* toast（実装は position: fixed。見本では枠内に静的配置） */
+.toast { display: inline-block; max-width: calc(100% - 32px); padding: 10px 16px; border-radius: 999px; background: var(--text); color: var(--bg); font-size: 0.9rem; }
+
+/* app.css: max-width 520px では接続ラベルを視覚的に隠す */
+@media (max-width: 520px) {
+  .conn-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (max-width: 640px) {
+  .dock { grid-template-columns: 1fr; grid-template-rows: auto; height: auto; }
+  .dock .sep { height: 1px; }
+  .grid { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<!-- 位相グリフ（phase_glyph.rs の形を簡略化した inline SVG） -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="g-moon" viewBox="0 0 12 12"><path d="M8.5 9.5A4.5 4.5 0 0 1 4 2a4.5 4.5 0 1 0 6 6 4.4 4.4 0 0 1-1.5 1.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+  <symbol id="g-bubble" viewBox="0 0 12 12"><path d="M2 2.5h8v5.5H5.5L3 10V8H2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+  <symbol id="g-shield" viewBox="0 0 12 12"><path d="M6 1.5l4 1.5v3c0 2.5-1.8 4-4 4.8C3.8 10 2 8.5 2 6V3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+  <symbol id="g-check" viewBox="0 0 12 12"><path d="M2.5 6.3l2.3 2.3L9.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="g-square" viewBox="0 0 12 12"><rect x="2.5" y="2.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+  <symbol id="g-triangle" viewBox="0 0 12 12"><path d="M6 1.8l4.5 8.2h-9z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+  <symbol id="g-x" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+  <symbol id="g-circle" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+  <symbol id="g-merge" viewBox="0 0 12 12"><circle cx="3" cy="2.5" r="1.4" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="3" cy="9.5" r="1.4" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="9" cy="6.5" r="1.4" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3 4v4M3 4c0 2.5 2 2.5 4.6 2.5" fill="none" stroke="currentColor" stroke-width="1.2"/></symbol>
+  <symbol id="g-prohibit" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3.2 8.8l5.6-5.6" stroke="currentColor" stroke-width="1.4"/></symbol>
+</svg>
+
+<div class="page">
+<header>
+  <h1>evorch UI ガイドライン — 現状実装の見本</h1>
+  <p>ネイティブ GUI（egui, <code>crates/gui</code>）と Web workbench（<code>crates/workbench-web/assets</code>）の<strong>現在の見た目</strong>を HTML/CSS で再現した見本。新しいデザインの提案ではない。</p>
+  <p>各部品の下の <code style="font-size:11px">等幅の小さい注記</code> が使用トークン。<span class="guess-tag">推測</span> 付きの部品は実装から値を確認しきれず近似で描いた箇所。フォント（Inter / Hack / Phosphor）は同梱できないため system フォントと簡略 SVG で代替している。</p>
+</header>
+
+<div class="switcher" role="group" aria-label="テーマ切替">
+  <fieldset>
+    <legend>ネイティブ GUI</legend>
+    <label><input type="radio" name="native-theme" id="n-graphite" checked> Graphite（既定）</label>
+    <label><input type="radio" name="native-theme" id="n-hc"> HighContrast</label>
+    <label><input type="radio" name="native-theme" id="n-tokyo"> TokyoNight</label>
+  </fieldset>
+  <fieldset>
+    <legend>Web UI</legend>
+    <label><input type="radio" name="web-theme" id="w-light" checked> light</label>
+    <label><input type="radio" name="web-theme" id="w-dark"> dark（prefers-color-scheme: dark）</label>
+  </fieldset>
+</div>
+
+<!-- ============================================================= -->
+<!-- ネイティブ GUI                                                 -->
+<!-- ============================================================= -->
+<section class="platform native" aria-labelledby="native-h">
+  <h2 id="native-h">ネイティブ GUI（egui）— <span class="only-g"><span class="not-hc">Graphite</span><span class="only-hc">HighContrast</span></span><span class="only-t">TokyoNight</span></h2>
+  <p class="lead">theme/tokens.rs <code>Palette</code>・theme/style.rs <code>visuals_for</code>。HighContrast は Graphite と同じ Palette で、テキスト選択色（背景 WARNING_FG / 線 ACCENT）だけが異なる。すべて暗色 Visuals。</p>
+
+  <div class="sec">
+    <h3>カラートークン <small>tokens.rs Palette（表示中テーマの hex）</small></h3>
+    <div class="sw-grid">
+      <div class="sw"><i style="background:var(--CANVAS)"></i><span><b>CANVAS</b><span class="only-g">#0a0a0a</span><span class="only-t">#1a1b26</span></span></div>
+      <div class="sw"><i style="background:var(--SURFACE)"></i><span><b>SURFACE</b><span class="only-g">#111111</span><span class="only-t">#1f2335</span></span></div>
+      <div class="sw"><i style="background:var(--SURFACE_RAISED)"></i><span><b>SURFACE_RAISED</b><span class="only-g">#141414</span><span class="only-t">#292e42</span></span></div>
+      <div class="sw"><i style="background:var(--OVERLAY)"></i><span><b>OVERLAY</b><span class="only-g">#191919</span><span class="only-t">#323850</span></span></div>
+      <div class="sw"><i style="background:var(--SIDEBAR)"></i><span><b>SIDEBAR</b><span class="only-g">#000000</span><span class="only-t">#16161e</span></span></div>
+      <div class="sw"><i style="background:var(--TEXT)"></i><span><b>TEXT</b><span class="only-g">#f5f5f5</span><span class="only-t">#c0caf5</span></span></div>
+      <div class="sw"><i style="background:var(--TEXT_MUTED)"></i><span><b>TEXT_MUTED</b><span class="only-g">#818181</span><span class="only-t">#737aa2</span></span></div>
+      <div class="sw"><i style="background:var(--BORDER)"></i><span><b>BORDER</b><span class="only-g">#191919</span><span class="only-t">#292e42</span></span></div>
+      <div class="sw"><i style="background:var(--INPUT)"></i><span><b>INPUT</b><span class="only-g">#1e1e1e</span><span class="only-t">#16161e</span></span></div>
+      <div class="sw"><i style="background:var(--ACCENT)"></i><span><b>ACCENT</b><span class="only-g">#346bf1</span><span class="only-t">#7aa2f7</span></span></div>
+      <div class="sw"><i style="background:var(--ACCENT_FG)"></i><span><b>ACCENT_FG</b><span class="only-g">#ffffff</span><span class="only-t">#1a1b26</span></span></div>
+      <div class="sw"><i style="background:var(--HOVER_ROW)"></i><span><b>HOVER_ROW</b><span class="only-g">#131313</span><span class="only-t">#1f2335</span></span></div>
+      <div class="sw"><i style="background:var(--ACTIVE_ROW)"></i><span><b>ACTIVE_ROW</b><span class="only-g">#1a1b1b</span><span class="only-t">#283457</span></span></div>
+      <div class="sw"><i style="background:var(--SELECTED_ROW)"></i><span><b>SELECTED_ROW</b><span class="only-g">#111111</span><span class="only-t">#283457</span></span></div>
+      <div class="sw"><i style="background:var(--ERROR)"></i><span><b>ERROR</b><span class="only-g">#fb414a</span><span class="only-t">#db4b4b</span></span></div>
+      <div class="sw"><i style="background:var(--ERROR_FG)"></i><span><b>ERROR_FG</b><span class="only-g">#ff6467</span><span class="only-t">#f7768e</span></span></div>
+      <div class="sw"><i style="background:var(--ERROR_SURFACE)"></i><span><b>ERROR_SURFACE</b><span class="only-g">#301214</span><span class="only-t">#37222c</span></span></div>
+      <div class="sw"><i style="background:var(--WARNING)"></i><span><b>WARNING</b><span class="only-g">#fe9a00</span><span class="only-t">#ff9e64</span></span></div>
+      <div class="sw"><i style="background:var(--WARNING_FG)"></i><span><b>WARNING_FG</b><span class="only-g">#ffb900</span><span class="only-t">#ffc777</span></span></div>
+      <div class="sw"><i style="background:var(--WARNING_SURFACE)"></i><span><b>WARNING_SURFACE</b><span class="only-g">#312108</span><span class="only-t">#3c2f2f</span></span></div>
+      <div class="sw"><i style="background:var(--SUCCESS)"></i><span><b>SUCCESS</b><span class="only-g">#34d399</span><span class="only-t">#9ece6a</span></span></div>
+      <div class="sw"><i style="background:var(--INFO)"></i><span><b>INFO</b><span class="only-g">#60a5fa</span><span class="only-t">#2ac3de</span></span></div>
+      <div class="sw"><i style="background:var(--RUNNING)"></i><span><b>RUNNING</b><span class="only-g">#22d3ee</span><span class="only-t">#7dcfff</span></span></div>
+      <div class="sw"><i style="background:var(--WAITING)"></i><span><b>WAITING</b><span class="only-g">#60a5fa</span><span class="only-t">#2ac3de</span></span></div>
+      <div class="sw"><i style="background:var(--QUESTION_FG)"></i><span><b>QUESTION_FG</b><span class="only-g">#f472b6</span><span class="only-t">#ff8ac7</span></span></div>
+      <div class="sw"><i style="background:var(--QUESTION_SURFACE)"></i><span><b>QUESTION_SURFACE</b><span class="only-g">#2b1320</span><span class="only-t">#3a2537</span></span></div>
+      <div class="sw"><i style="background:var(--UNREAD_FG)"></i><span><b>UNREAD_FG</b><span class="only-g">#60a5fa</span><span class="only-t">#7aa2f7</span></span></div>
+      <div class="sw"><i style="background:var(--UNREAD_SURFACE)"></i><span><b>UNREAD_SURFACE</b><span class="only-g">#121f35</span><span class="only-t">#252e48</span></span></div>
+      <div class="sw"><i style="background:var(--EXTERNAL_WORKING_FG)"></i><span><b>EXTERNAL_WORKING_FG</b><span class="only-g">#a78bfa</span><span class="only-t">#bb9af7</span></span></div>
+      <div class="sw"><i style="background:var(--EXTERNAL_WORKING_SURFACE)"></i><span><b>EXTERNAL_WORKING_SURFACE</b><span class="only-g">#1f1635</span><span class="only-t">#302c4b</span></span></div>
+      <div class="sw"><i style="background:var(--MERGED_FG)"></i><span><b>MERGED_FG</b><span class="only-g">#a371f7</span><span class="only-t">#bb9af7</span></span></div>
+    </div>
+    <p class="note">寸法トークン: SP_1–4 = 4/8/12/16、ROW_DENSE 28・ROW_COMPACT 36、DOT_SIZE 10、TAB_HEIGHT 24・TAB_GAP 2・TAB_MAX_WIDTH 144、TOPBAR 52、R_SM/MD/LG/XL/2XL = 6/8/10/14/20・R_PILL、STATUS_STROKE 1、HOVER_FADE 0.12s。</p>
+  </div>
+
+  <div class="sec">
+    <h3>文字 <small>tokens.rs FONT_* / fonts.rs（Inter・Hack は同梱フォント。見本では system フォントで代替）</small></h3>
+    <div class="surface-frame" style="display:flex;flex-direction:column;gap:4px">
+      <span class="h1">Heading / H1 20</span>
+      <span class="h2">H2 18</span>
+      <span class="h3">H3 16</span>
+      <span class="h4">H4 14</span>
+      <span>Body / Button 14 — 本文テキスト</span>
+      <span class="small muted">Small 12 — TEXT_MUTED の補助文字</span>
+      <span class="mono">Monospace 12 — run-01m8zvq3…</span>
+      <span style="font-size:11px">Badge 11</span>
+      <span class="tok"><b>FONT_H1..H4</b> 20/18/16/14 · <b>FONT_BODY</b> 14 · <b>FONT_SMALL</b> 12 · <b>FONT_MONO</b> 12 · <b>FONT_BADGE</b> 11 · <b>FONT_ICON</b> 16</span>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>ボタン <small>style.rs widgets / widgets.rs primary_button・ghost・icon_button / transcript_widgets.rs Stop</small></h3>
+    <div class="grid">
+      <div class="specimen">
+        <div class="row-flex">
+          <button class="n-btn" type="button">通常</button>
+          <button class="n-btn is-hover" type="button">hover</button>
+          <button class="n-btn is-active" type="button">active</button>
+        </div>
+        <span class="tok"><b>SURFACE_RAISED</b> → hover <b>HOVER_ROW</b> → active <b>ACTIVE_ROW</b> + 線 <b>ACCENT</b>。線 1 <b>BORDER</b>、文字 <b>TEXT</b>、角丸 R_SM 6、padding (8,4)、最小 40×24</span>
+      </div>
+      <div class="specimen">
+        <div class="row-flex">
+          <button class="n-btn primary" type="button">主要 (primary)</button>
+          <button class="n-btn ghost" type="button">ghost</button>
+          <button class="n-btn ghost is-hover" type="button">ghost hover</button>
+        </div>
+        <span class="tok">primary: 背景 <b>ACCENT</b>・文字 <b>ACCENT_FG</b>・線なし・R_SM。ghost: 非操作時は枠なし、hover で通常 widget の hover 塗り</span>
+      </div>
+      <div class="specimen">
+        <div class="row-flex">
+          <button class="n-btn stop" type="button">Stop</button>
+          <button class="n-btn" type="button" disabled>無効</button>
+          <button class="n-btn primary" type="button" disabled>無効 primary</button>
+        </div>
+        <span class="tok">危険（実行停止）: 文字 <b>ERROR_FG</b>・背景 <b>ERROR_SURFACE</b>。専用の danger ボタン helper は無く、この Stop が該当例。無効: egui <b>disabled_alpha 0.5</b></span>
+      </div>
+      <div class="specimen">
+        <div class="row-flex">
+          <button class="n-btn ghost icon" type="button" aria-label="Copy ID" title="Copy ID">⧉</button>
+          <button class="n-btn ghost icon is-hover" type="button" aria-label="Pin" title="Pin">⌖</button>
+          <span class="small muted">icon-only（ROW_DENSE − SP_1 = 24 角）</span>
+        </div>
+        <span class="tok">ghost + FONT_ICON 16、アクセシブル名と tooltip を付与。グリフは Phosphor（見本では代替文字）</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>入力欄 <small>style.rs text_edit_bg_color / text_edit_width</small></h3>
+    <div class="grid">
+      <div class="specimen">
+        <input class="n-input" type="text" value="通常の入力" aria-label="通常の入力">
+        <input class="n-input is-focus" type="text" value="フォーカス中" aria-label="フォーカス中の入力">
+        <span class="tok">背景 <b>INPUT</b>、幅 280、線 1 <b>BORDER</b>、R_SM 6。フォーカス時の線は egui 既定で selection.stroke（Graphite <b>ACCENT_FG</b>／他 <b>ACCENT</b>）<span class="guess-tag">推測</span></span>
+      </div>
+      <div class="specimen">
+        <div class="n-composer-frame"><textarea class="n-composer is-empty" rows="1" wrap="off" readonly aria-label="コンポーザー（空欄時）">Message, /command or @file  (Shift+Enter: newline)</textarea></div>
+        <span class="tok">空欄時（静的見本）: 入力ビューポート 32（COMPOSER_MIN_HEIGHT 48 − 2×SP_2）。外枠 <b>SURFACE_RAISED</b>・R_2XL 20・余白 (12, 8)・線 1 <b>BORDER</b>、入力背景 <b>INPUT</b>。ヒント文は実装の hint_text</span>
+      </div>
+      <div class="specimen">
+        <div class="n-composer-frame"><textarea class="n-composer is-long" readonly aria-label="コンポーザー（長文時）">長い下書きの例。折り返した内容に合わせて入力欄は自動で伸びる。
+2 行目。
+3 行目。
+4 行目。
+5 行目。
+6 行目。
+7 行目。
+8 行目。
+9 行目。
+10 行目。
+上限 180 を超えた分は入力欄の内部でスクロールする。</textarea></div>
+        <span class="tok">長文時（静的見本）: 入力ビューポートは内容に追従し、上限 180（COMPOSER_MAX_HEIGHT）で止まり内部スクロール。手でのリサイズはない</span>
+      </div>
+      <div class="specimen">
+        <p style="margin:0">本文中の <span class="n-selection">選択されたテキスト</span> の表示</p>
+        <span class="tok">選択背景: Graphite <b>ACCENT</b>／HighContrast <b>WARNING_FG</b>／TokyoNight <b>SELECTED_ROW</b>。選択線 1: Graphite <b>ACCENT_FG</b>／他 <b>ACCENT</b>。HighContrast の選択文字コントラストはテスト内コメントで既知の問題とされている</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>リスト行（sidebar の project / thread 行） <small>widgets.rs compact_row・compact_row_with / sidebar_widgets.rs RowAttention</small></h3>
+    <div class="grid">
+      <div class="specimen">
+        <div class="n-rows" style="background:var(--CANVAS)">
+          <div class="n-row"><span class="caret">›</span><span class="dot" style="--c:var(--TEXT_MUTED)"></span><span class="title">通常</span></div>
+          <div class="n-row is-hover"><span class="caret">›</span><span class="spinner"></span><span class="title">hover</span></div>
+          <div class="n-row is-active"><span class="caret">⌄</span><span class="dot" style="--c:var(--SUCCESS)"></span><span class="title">selected（選択中）</span></div>
+        </div>
+        <span class="tok">高さ ROW_DENSE 28、padding x SP_2 8、R_SM 6。通常 透明 → hover <b>HOVER_ROW</b>、選択 <b>ACTIVE_ROW</b>（HOVER_FADE 0.12s）。インデント 16/階層</span>
+      </div>
+      <div class="specimen">
+        <div class="n-rows" style="background:var(--CANVAS)">
+          <div class="n-row tone tone-q"><span class="caret"></span><span class="title">Question — 未回答の質問</span></div>
+          <div class="n-row tone tone-a"><span class="caret"></span><span class="title">Approval — 承認待ち</span></div>
+          <div class="n-row tone tone-u"><span class="caret"></span><span class="title">Unread — 未読レポート</span></div>
+          <div class="n-row tone tone-x"><span class="caret"></span><span class="title">External working — 別プロセスで作業中</span></div>
+          <div class="n-row tone tone-u is-selected"><span class="caret"></span><span class="title">Unread + selected</span></div>
+        </div>
+        <span class="tok">面/左ストライプ 3/タイトル色: Question <b>QUESTION_SURFACE/QUESTION_FG</b> · Approval <b>WARNING_SURFACE/WARNING_FG</b> · Unread <b>UNREAD_SURFACE/UNREAD_FG</b> · External <b>EXTERNAL_WORKING_SURFACE/EXTERNAL_WORKING_FG</b>。選択時は色を保ち 1px <b>ACCENT</b> 枠。優先度 Question &gt; Approval &gt; Unread &gt; External</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>状態表示 <small>phase_indicator.rs / tokens.rs phase_color・phase_label / widgets.rs status_dot・halo_dot</small></h3>
+    <div class="grid">
+      <div class="specimen">
+        <div class="row-flex">
+          <span class="spinner" title="Running"></span><span class="small">Running（spinner）</span>
+          <span class="n-badge" style="--f:var(--TEXT_MUTED);--b:var(--SURFACE_RAISED)">Pending</span>
+          <span class="phase" style="--c:var(--WAITING)">Waiting for input</span>
+          <span class="phase" style="--c:var(--TEXT_MUTED)"><svg><use href="#g-moon"/></svg>Idle</span>
+        </div>
+        <div class="row-flex">
+          <span class="phase filled" style="--c:var(--WARNING_FG)"><svg><use href="#g-bubble"/></svg>Needs you</span>
+          <span class="phase filled" style="--c:var(--WARNING_FG)"><svg><use href="#g-shield"/></svg>Needs you</span>
+          <span class="phase" style="--c:var(--SUCCESS)"><svg><use href="#g-check"/></svg>Done</span>
+          <span class="phase" style="--c:var(--ERROR_FG)"><svg><use href="#g-triangle"/></svg>Failed</span>
+          <span class="phase filled" style="--c:var(--ERROR_FG)"><svg><use href="#g-triangle"/></svg>Failed（未読）</span>
+          <span class="phase" style="--c:var(--WARNING_FG)"><svg><use href="#g-square"/></svg>Stopped</span>
+        </div>
+        <span class="tok">Running <b>RUNNING</b> · Pending バッジ <b>TEXT_MUTED</b> on <b>SURFACE_RAISED</b> · Waiting <b>WAITING</b> · Idle <b>TEXT_MUTED</b> · Question/Approval <b>WARNING_FG</b>（常に塗り、文字 <b>CANVAS</b>）· Done <b>SUCCESS</b> · Failed <b>ERROR_FG</b> · Stopped <b>WARNING_FG</b>。外枠 STATUS_STROKE 1・R_SM 6・FONT_BADGE 11。Waiting/Failed は未読で塗り、Idle/Done/Stopped は常に外枠。グリフ形状は簡略化</span>
+      </div>
+      <div class="specimen">
+        <div class="row-flex">
+          <span class="dot" style="--c:var(--TEXT_MUTED)"></span>
+          <span class="dot" style="--c:var(--WAITING)"></span>
+          <span class="dot" style="--c:var(--SUCCESS)"></span>
+          <span class="dot" style="--c:var(--ERROR_FG)"></span>
+          <span style="width:16px;display:inline-flex;justify-content:center"><span class="halo" style="--c:var(--RUNNING)"></span></span>
+          <span class="small muted">status_dot / halo_dot（active）</span>
+        </div>
+        <span class="tok">DOT_SIZE 10。halo は半径 +3、色 gamma_multiply(0.2) の静的表示</span>
+        <div class="row-flex" style="margin-top:8px">
+          <span class="n-badge" style="--f:var(--WARNING_FG);--b:var(--WARNING_SURFACE)">warning chip</span>
+          <span class="n-badge" style="--f:var(--ERROR_FG);--b:var(--ERROR_SURFACE)">error chip</span>
+          <span class="n-badge" style="--f:var(--TEXT_MUTED);--b:var(--SURFACE)">muted chip</span>
+        </div>
+        <span class="tok">widgets.rs badge（R_PILL、padding 6×0、FONT_BADGE 11）。settings/rows.rs chip: <b>WARNING_FG/WARNING_SURFACE</b>、<b>ERROR_FG/ERROR_SURFACE</b>、<b>TEXT_MUTED/SURFACE</b></span>
+      </div>
+      <div class="specimen">
+        <div class="row-flex">
+          <span class="glyph" style="--c:var(--SUCCESS)"><svg><use href="#g-check"/></svg>Passing</span>
+          <span class="glyph" style="--c:var(--ERROR_FG)"><svg><use href="#g-x"/></svg>Failing</span>
+          <span class="glyph" style="--c:var(--RUNNING)"><svg><use href="#g-circle"/></svg>Pending</span>
+          <span class="glyph" style="--c:var(--MERGED_FG)"><svg><use href="#g-merge"/></svg>Merged</span>
+          <span class="glyph" style="--c:var(--TEXT_MUTED)"><svg><use href="#g-prohibit"/></svg>Closed</span>
+        </div>
+        <span class="tok">PR 状態（pull_request_widgets.rs glyph_style）: <b>SUCCESS</b> / <b>ERROR_FG</b> / <b>RUNNING</b> / <b>MERGED_FG</b> / <b>TEXT_MUTED</b>。色だけに頼らずアイコンと語を併記</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>通知行 <small>notification_widgets.rs status_pill・notification_row（ネイティブにトースト部品は確認できず）</small></h3>
+    <div class="surface-frame" style="display:flex;flex-direction:column;gap:6px">
+      <div class="row-flex"><span class="pill unread" style="--c:var(--WARNING_FG)">Approval</span><span class="muted">Unread</span><strong>Approval requested: shell</strong></div>
+      <div class="row-flex"><span class="pill" style="--c:var(--WARNING_FG)">Approval</span><span class="muted">Read</span><span class="muted">Approval requested: shell</span></div>
+      <span class="tok">未読: 塗り = 種別色（例 <b>WARNING_FG</b>）、文字 <b>CANVAS</b>、要約 strong <b>TEXT</b>。既読: 外枠のみ、要約 <b>TEXT_MUTED</b>。R_SM 6、STATUS_STROKE 1、FONT_BADGE 11</span>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>フレーム／カード <small>widgets.rs surface_frame・soft_frame / style.rs window / conversation_plan.rs blocker</small></h3>
+    <div class="grid">
+      <div class="specimen">
+        <div class="surface-frame">surface_frame<br><span class="small muted">余白 12、角丸 8、線 1</span></div>
+        <span class="tok">fill は呼び出し側指定（例 <b>SURFACE</b>）、線 <b>BORDER</b>、R_MD 8、SP_3</span>
+      </div>
+      <div class="specimen">
+        <div class="soft-frame">soft_frame<br><span class="small muted">余白 12×8、角丸 10、線なし</span></div>
+        <span class="tok">fill 指定（例 <b>SURFACE_RAISED</b>）、R_LG 10</span>
+        <div class="warn-frame small">警告 callout（soft_frame + <b>WARNING_SURFACE</b>）</div>
+      </div>
+      <div class="specimen">
+        <div class="window"><strong>Window / Popup</strong><br><span class="small muted">モーダル等のウィンドウ面</span></div>
+        <span class="tok"><b>OVERLAY</b>、線 1 <b>BORDER</b>、R_LG 10、影 (0,2) blur 8 黒 α160。menu 角丸 8</span>
+      </div>
+      <div class="specimen">
+        <div class="blocker small"><b>⊘ Blocker</b> — 依存 PR がマージされていない</div>
+        <span class="tok">plan の blocker: 背景 <b>ERROR_SURFACE</b>、線 1 <b>ERROR_FG</b>、R_MD 8、余白 SP_1 4</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>タブ（dock） <small>theme/dock.rs dock_style</small></h3>
+    <div class="specimen">
+      <div class="tabbar" role="tablist" aria-label="タブ見本">
+        <span class="tab focused" role="tab" aria-selected="true">Conversation <span class="x">×</span></span>
+        <span class="tab" role="tab">Execution</span>
+        <span class="tab hover" role="tab">Shell Jobs</span>
+        <span class="tab kb" role="tab">Working Note</span>
+      </div>
+      <div class="tabbar" role="tablist" aria-label="非フォーカスの leaf">
+        <span class="tab active" role="tab" aria-selected="true">Projects</span>
+        <span class="tab" role="tab">Notifications</span>
+      </div>
+      <span class="tok">バー高 28（TAB_HEIGHT 24 + 2×TAB_GAP）、背景 <b>CANVAS</b>、下線 <b>BORDER</b>。focused leaf の選択タブ <b>ACTIVE_ROW</b>、他 leaf の選択タブ <b>SURFACE_RAISED</b>、非選択 <b>CANVAS</b>＋文字 <b>TEXT_MUTED</b>、hover <b>HOVER_ROW</b>、キーボードフォーカス枠 <b>ACCENT</b>。R_SM 6、最大幅 144、閉じる <b>TEXT_MUTED</b></span>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>サイドバー＋ペインの既定レイアウト <small>core_client/shell.rs default_dock / dock.rs（比率は簡略）</small></h3>
+    <div class="dock" aria-label="dock レイアウト見本">
+      <div class="vstack" style="grid-template-rows:65% 1px 1fr">
+        <div class="leaf">
+          <div class="tabbar"><span class="tab active">Projects</span></div>
+          <div class="leaf-body">
+            <div class="n-row is-hover" style="padding-left:8px"><span class="caret">⌄</span><span class="title"><strong>evorch</strong></span></div>
+            <div class="n-row tone tone-q" style="margin-left:16px"><span class="title">UI ガイドライン</span></div>
+            <div class="n-row is-active" style="margin-left:16px"><span class="spinner"></span><span class="title">mock 作成</span></div>
+            <div class="n-row tone tone-x" style="margin-left:16px"><span class="title">外部作業</span></div>
+            <div class="n-row" style="margin-left:16px"><span class="dot" style="--c:var(--TEXT_MUTED)"></span><span class="title">待機中スレッド</span></div>
+          </div>
+        </div>
+        <div class="hsep"></div>
+        <div class="leaf">
+          <div class="tabbar"><span class="tab active">Notifications</span><span class="tab">Diff</span></div>
+          <div class="leaf-body"><div class="row-flex small"><span class="pill unread" style="--c:var(--WARNING_FG)">Question</span><span class="muted">Unread</span></div></div>
+        </div>
+      </div>
+      <div class="sep"></div>
+      <div class="vstack" style="grid-template-rows:1fr 1px auto">
+        <div class="leaf">
+          <div class="tabbar"><span class="tab focused">Conversation</span></div>
+          <div class="leaf-body">
+            <div class="row-flex"><span class="phase filled" style="--c:var(--WARNING_FG)"><svg><use href="#g-bubble"/></svg>Needs you</span><span class="small muted">Worker · run-01m8…</span></div>
+            <div class="soft-frame small">エージェントの応答本文。<code class="mono" style="background:var(--SURFACE);padding:0 3px;border-radius:4px">cargo test</code> を実行しました。</div>
+            <div class="n-composer-frame" style="margin-top:auto"><textarea class="n-composer is-empty" rows="1" wrap="off" readonly aria-label="メッセージ入力">Message, /command or @file</textarea></div>
+          </div>
+        </div>
+        <div class="hsep"></div>
+        <div class="leaf">
+          <div class="tabbar"><span class="tab active">Terminal</span></div>
+        </div>
+      </div>
+      <div class="sep drag" title="drag 中の separator"></div>
+      <div class="vstack" style="grid-template-rows:50% 1px 1fr">
+        <div class="leaf">
+          <div class="tabbar"><span class="tab active">Execution</span><span class="tab">Shell Jobs</span></div>
+          <div class="leaf-body small"><div class="row-flex"><span class="halo" style="--c:var(--RUNNING)"></span>Running</div></div>
+        </div>
+        <div class="hsep"></div>
+        <div class="leaf">
+          <div class="tabbar"><span class="tab active">Pull Requests</span></div>
+          <div class="leaf-body small"><span class="glyph" style="--c:var(--MERGED_FG)"><svg><use href="#g-merge"/></svg>Merged #1234</span></div>
+        </div>
+      </div>
+    </div>
+    <span class="tok">サイドバー比 0.24（最小も 0.24）、左上下 0.65、右上下 0.5。Terminal は既定で折りたたみ（タブバーだけ見える。上の中央列）。展開したときの Conversation/Terminal の比は 0.7（TERMINAL_FRACTION）。ペイン本体 <b>CANVAS</b>・余白 SP_2。separator 1px <b>BORDER</b> → hover <b>TEXT_MUTED</b> → drag <b>ACCENT</b>（右の区切りは drag 状態）。<b>SIDEBAR</b> トークンは定義されているが、描画で使う箇所はテスト以外に見当たらない</span>
+  </div>
+
+  <div class="sec">
+    <h3>コードブロック／Markdown <small>style.rs code_bg_color / markdown_render.rs / markdown_render/table.rs</small></h3>
+    <div class="grid">
+      <div class="specimen n-md">
+        <span class="h3">見出し H3</span>
+        <p style="margin:4px 0">本文と <code>inline code</code>、<a href="#native-h">リンク</a>。</p>
+        <pre class="n-code">fn main() {
+    println!("hello");
+}</pre>
+        <span class="tok">コード面 <b>SURFACE_RAISED</b>、等幅 12（Hack）、リンク <b>ACCENT</b>。シンタックス色はハイライタ依存で省略 <span class="guess-tag">推測</span></span>
+      </div>
+      <div class="specimen">
+        <table class="n-table">
+          <tr><th>列 A</th><th>列 B</th></tr>
+          <tr><td>1</td><td>odd 行: 塗りなし</td></tr>
+          <tr><td>2</td><td>even 行: SURFACE</td></tr>
+          <tr><td>3</td><td>塗りなし</td></tr>
+        </table>
+        <span class="tok">表: ヘッダ行 <b>SURFACE_RAISED</b>、偶数 index 行 <b>SURFACE</b>、罫線 <b>BORDER</b>（セル余白は推測）</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>Diff 行 <small>panes/diff.rs code_cell・blend（unified 表示）</small></h3>
+    <div class="diff">
+      <div class="dl hunk"><span class="g"></span><span class="c">@@ -10,4 +10,4 @@ fn visuals_for</span></div>
+      <div class="dl"><span class="g">   10    10  </span><span class="c">    let p = preset.palette();</span></div>
+      <div class="dl del"><span class="g">   11       −</span><span class="c">    visuals.panel_fill = p.SURFACE;</span></div>
+      <div class="dl add"><span class="g">         11 +</span><span class="c">    visuals.panel_fill = p.CANVAS;</span></div>
+      <div class="dl"><span class="g">   12    12  </span><span class="c">    visuals.window_fill = p.OVERLAY;</span></div>
+    </div>
+    <span class="tok">行背景: 文脈 <b>SURFACE</b>、追加 SURFACE+<b>SUCCESS</b> 10%（<span class="only-g">#15241f</span><span class="only-t">#2c343a</span>）、削除 SURFACE+<b>ERROR_FG</b> 10%（<span class="only-g">#29191a</span><span class="only-t">#352b3e</span>）、hunk <b>SURFACE_RAISED</b>。gutter は行背景に記号色 8%、記号/行番号色 <b>SUCCESS</b>/<b>ERROR_FG</b>/<b>TEXT_MUTED</b>。gutter 幅 unified 112・split 64、等幅 12、行高 24</span>
+  </div>
+
+  <div class="sec">
+    <h3>テーマ外の固定パレット <small>terminal/colors.rs ANSI・panes/usage_widgets.rs・shell_jobs.rs（テーマ切替で変わらない）</small></h3>
+    <div class="grid">
+      <div class="specimen">
+        <div class="strip" aria-label="ANSI 0-15">
+          <i style="background:#15161e"></i><i style="background:#f7768e"></i><i style="background:#9ece6a"></i><i style="background:#e0af68"></i><i style="background:#7aa2f7"></i><i style="background:#bb9af7"></i><i style="background:#7dcfff"></i><i style="background:#a9b1d6"></i>
+          <i style="background:#414868"></i><i style="background:#ff899d"></i><i style="background:#b9f27c"></i><i style="background:#ff9e64"></i><i style="background:#8db6ff"></i><i style="background:#c7a9ff"></i><i style="background:#a4daff"></i><i style="background:#c0caf5"></i>
+        </div>
+        <span class="tok">Terminal ANSI 0–15（既定前景 <b>TEXT</b>、背景 <b>INPUT</b>）</span>
+      </div>
+      <div class="specimen">
+        <div class="strip" aria-label="Usage SERIES">
+          <i style="background:#3987e5"></i><i style="background:#d95926"></i><i style="background:#199e70"></i><i style="background:#c98500"></i><i style="background:#d55181"></i><i style="background:#008300"></i><i style="background:#9085e9"></i><i style="background:#e66767"></i>
+        </div>
+        <div class="strip" aria-label="Usage SEQUENTIAL">
+          <i style="background:#104281"></i><i style="background:#1c5cab"></i><i style="background:#2a78d6"></i><i style="background:#5598e7"></i><i style="background:#86b6ef"></i><i style="background:#b7d3f6"></i>
+        </div>
+        <span class="tok">Usage SERIES 8 色 / SEQUENTIAL 6 段（凡例 swatch 10×10・角丸 2）</span>
+      </div>
+      <div class="specimen">
+        <div class="row-flex"><span class="dot" style="--c:#50b464"></span><span style="color:#50b464">Shell job success</span></div>
+        <span class="tok">shell_jobs.rs Tone::Success 固定 #50b464（共通 <b>SUCCESS</b> とは別値）</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================= -->
+<!-- Web UI                                                         -->
+<!-- ============================================================= -->
+<section class="platform web" aria-labelledby="web-h">
+  <h2 id="web-h">Web workbench — <span class="only-l">light</span><span class="only-d">dark</span></h2>
+  <p class="lead">crates/workbench-web/assets/app.css <code>:root</code>（dark は prefers-color-scheme: dark で上書き）。モバイル縦画面優先、広い画面では最大幅 760px の 1 列。サイドバー・タブ・diff 表示は Web 側に確認できず、描かない。</p>
+
+  <div class="sec">
+    <h3>カラートークン <small>app.css :root（表示中テーマの hex）</small></h3>
+    <div class="sw-grid">
+      <div class="sw"><i style="background:var(--bg)"></i><span><b>--bg</b><span class="only-l">#f6f7f9</span><span class="only-d">#16181d</span></span></div>
+      <div class="sw"><i style="background:var(--surface)"></i><span><b>--surface</b><span class="only-l">#ffffff</span><span class="only-d">#1f2229</span></span></div>
+      <div class="sw"><i style="background:var(--surface-2)"></i><span><b>--surface-2</b><span class="only-l">#eef0f4</span><span class="only-d">#2a2e37</span></span></div>
+      <div class="sw"><i style="background:var(--text)"></i><span><b>--text</b><span class="only-l">#1b1e24</span><span class="only-d">#e7e9ee</span></span></div>
+      <div class="sw"><i style="background:var(--muted)"></i><span><b>--muted</b><span class="only-l">#59606d</span><span class="only-d">#a3aab6</span></span></div>
+      <div class="sw"><i style="background:var(--border)"></i><span><b>--border</b><span class="only-l">#d5d9e0</span><span class="only-d">#3a3f4b</span></span></div>
+      <div class="sw"><i style="background:var(--accent)"></i><span><b>--accent</b><span class="only-l">#2f5bd3</span><span class="only-d">#7aa2ff</span></span></div>
+      <div class="sw"><i style="background:var(--accent-text)"></i><span><b>--accent-text</b><span class="only-l">#ffffff</span><span class="only-d">#0d1424</span></span></div>
+      <div class="sw"><i style="background:var(--accent-soft)"></i><span><b>--accent-soft</b><span class="only-l">#e3eafc</span><span class="only-d">#24304d</span></span></div>
+      <div class="sw"><i style="background:var(--danger)"></i><span><b>--danger</b><span class="only-l">#b42318</span><span class="only-d">#ff8a80</span></span></div>
+      <div class="sw"><i style="background:var(--danger-soft)"></i><span><b>--danger-soft</b><span class="only-l">#fdecea</span><span class="only-d">#3d2222</span></span></div>
+      <div class="sw"><i style="background:var(--warn)"></i><span><b>--warn</b><span class="only-l">#8a5a00</span><span class="only-d">#f5c451</span></span></div>
+      <div class="sw"><i style="background:var(--warn-soft)"></i><span><b>--warn-soft</b><span class="only-l">#fff4d6</span><span class="only-d">#3b3220</span></span></div>
+      <div class="sw"><i style="background:var(--ok)"></i><span><b>--ok</b><span class="only-l">#1d7a3e</span><span class="only-d">#6fd391</span></span></div>
+      <div class="sw"><i style="background:var(--info)"></i><span><b>--info</b><span class="only-l">#155e94</span><span class="only-d">#8cc8ff</span></span></div>
+      <div class="sw"><i style="background:var(--info-soft)"></i><span><b>--info-soft</b><span class="only-l">#e1effa</span><span class="only-d">#1d3346</span></span></div>
+      <div class="sw"><i style="background:var(--code-bg)"></i><span><b>--code-bg</b><span class="only-l">#f0f2f5</span><span class="only-d">#262a33</span></span></div>
+      <div class="sw"><i style="background:var(--user-bubble)"></i><span><b>--user-bubble</b><span class="only-l">#e3eafc</span><span class="only-d">#24304d</span></span></div>
+      <div class="sw"><i style="background:var(--focus)"></i><span><b>--focus</b><span class="only-l">#1f6feb</span><span class="only-d">#8ab4ff</span></span></div>
+      <div class="sw"><i style="background:#fff"></i><span><b>#fff（直書き）</b>armed・件数バッジ文字</span></div>
+    </div>
+    <p class="note">非色トークン: --radius 12px、--tap 44px（最小タップ高）、--font（system-ui ほか）、--mono。本文 16px / line-height 1.6、フォーカス枠 3px --focus（offset 2px）。</p>
+  </div>
+
+  <div class="sec">
+    <h3>トップバー・バナー <small>index.html .chrome / app.css .topbar・.conn・.inbox-link・.banner</small></h3>
+    <div class="w-frame">
+      <header class="w-topbar">
+        <button class="icon-button" type="button" aria-label="戻る"><span aria-hidden="true">‹</span></button>
+        <h4 class="w-title">evorch</h4>
+        <span class="conn" data-state="live" role="status"><span class="conn-dot" aria-hidden="true"></span><span class="conn-label">接続済み</span></span>
+        <a class="inbox-link" href="#web-h" aria-label="要対応"><span aria-hidden="true">要対応</span><span class="badge count-badge">3</span></a>
+      </header>
+      <div class="banner" role="alert"><span class="banner-text">接続が切れました。再接続を待っています。</span><button class="button small" type="button">再試行</button></div>
+      <header class="w-topbar">
+        <h4 class="w-title">要対応</h4>
+        <span class="conn" data-state="connecting"><span class="conn-dot"></span><span class="conn-label">接続中…</span></span>
+        <span class="conn" data-state="stopped"><span class="conn-dot"></span><span class="conn-label">切断</span></span>
+        <a class="inbox-link active" href="#web-h"><span>要対応</span></a>
+      </header>
+    </div>
+    <span class="tok">topbar: <b>--surface</b>・下線 1 <b>--border</b>、padding 6/12、タイトル 1.05rem/650。戻る: icon-button 44 角・角丸 10・hover <b>--surface-2</b>。接続ドット 10px: 既定 <b>--warn</b>、live <b>--ok</b>、waiting/stopped <b>--danger</b>、ラベル <b>--muted</b>（≤520px で視覚的に隠す）。inbox-link: pill・線 <b>--border</b>、active で <b>--accent-soft</b>＋線 <b>--accent</b>。banner: <b>--warn-soft</b>。接続ラベルは app.js CONNECTION_LABELS（接続中…／接続済み／再接続待ち／切断）。banner 文言は要約</span>
+  </div>
+
+  <div class="sec">
+    <h3>ボタン <small>app.css .button</small></h3>
+    <div class="row-flex">
+      <button class="button" type="button">通常</button>
+      <button class="button is-hover" type="button">hover</button>
+      <button class="button primary" type="button">主要</button>
+      <button class="button danger" type="button">危険</button>
+      <button class="button danger armed" type="button">危険（armed）</button>
+      <button class="button" type="button" disabled>無効</button>
+      <button class="button small" type="button">small</button>
+      <button class="button link" type="button">link</button>
+    </div>
+    <span class="tok">通常 <b>--surface</b>・線 1 <b>--border</b>・文字 <b>--text</b>、hover <b>--surface-2</b>。主要 <b>--accent</b>/<b>--accent-text</b>・600（hover brightness 1.08）。危険 文字/線 <b>--danger</b>、armed は <b>--danger</b> 塗り＋#fff。無効 opacity 0.5。高さ ≥ --tap 44、padding 8/16、角丸 10、0.95rem。link: 文字 <b>--accent</b>・下線</span>
+  </div>
+
+  <div class="sec">
+    <h3>入力欄・コンポーザー <small>app.css .answer-input / .composer（≥900px の枠付き表示）</small></h3>
+    <div class="grid">
+      <div class="specimen">
+        <input class="w-input" type="text" value="回答を入力" aria-label="回答">
+        <span class="tok">背景 <b>--bg</b>、線 1 <b>--border</b>、角丸 10、16px（iOS ズーム回避）、高さ ≥ 44</span>
+      </div>
+      <div class="specimen" style="padding-top:44px">
+        <div class="composer">
+          <button class="button new-messages" type="button">新しいメッセージがあります</button>
+          <div class="composer-meta"><span>送信先</span><select class="composer-role" aria-label="送信先"><option>Orchestrator</option></select></div>
+          <div class="composer-row"><textarea class="w-input" rows="1" aria-label="メッセージ">メッセージ</textarea><button class="button primary" type="button" style="min-width:72px">送信</button></div>
+        </div>
+        <span class="tok">composer: <b>--surface</b>、上線 <b>--border</b>、上角丸 --radius。入力は内容に合わせて自動で伸び（js/views.js）、最大 40vh（.composer-input）。新着ボタン: pill <b>--accent</b>/<b>--accent-text</b>、影 0 2px 8px rgb(0 0 0/.2)。meta 文字 <b>--muted</b>、送信先 select は 44 高・角丸 8</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>リスト行・要対応サマリー <small>app.css .rows・.row・.attention-summary / views.js</small></h3>
+    <a class="attention-summary" href="#web-h"><strong>要対応</strong><span>未回答の質問 2 件・承認待ち 1 件</span><span class="chevron" aria-hidden="true">›</span></a>
+    <h4 class="section-title">プロジェクト</h4>
+    <ul class="rows" aria-label="行見本">
+      <li class="row-item"><a class="w-row" href="#web-h"><span class="row-main"><span class="row-title">通常の行</span><span class="row-sub"><span class="chip state-running">実行中</span><span>3 分前</span></span></span><span class="row-badges"><span class="badge question">質問 2</span></span><span class="chevron" aria-hidden="true">›</span></a></li>
+      <li class="row-item"><a class="w-row is-hover" href="#web-h"><span class="row-main"><span class="row-title">hover の行</span><span class="row-sub"><span class="chip">待機中</span></span></span><span class="row-badges"><span class="badge approval">承認 1</span></span><span class="chevron" aria-hidden="true">›</span></a></li>
+    </ul>
+    <span class="tok">一覧: <b>--surface</b>・線 <b>--border</b>・角丸 --radius 12、行間 1px <b>--border</b>。行: 最小高 60、padding 10/14、hover <b>--surface-2</b>（0.12s）、sub/chevron <b>--muted</b>。サマリー: <b>--warn-soft</b>・線 <b>--border</b>・最小高 52。Web に active/selected 行の表現は確認できず、描かない</span>
+  </div>
+
+  <div class="sec">
+    <h3>チップ・バッジ <small>app.css .chip・.badge / format.js THREAD_STATE</small></h3>
+    <div class="row-flex">
+      <span class="chip">待機中</span>
+      <span class="chip state-running">実行中</span>
+      <span class="chip state-waiting_for_user">回答待ち</span>
+      <span class="chip state-waiting_for_approval">承認待ち</span>
+      <span class="chip state-failed">失敗</span>
+    </div>
+    <div class="row-flex" style="margin-top:6px">
+      <span class="badge question">質問 2</span>
+      <span class="badge approval">承認 1</span>
+      <span class="badge count-badge">3</span>
+      <span class="chip info">info</span>
+      <span class="chip warn">warn</span>
+      <span class="chip tool">tool</span>
+      <span class="chip muted">muted</span>
+    </div>
+    <span class="tok">pill（999px）、0.75rem/600、padding 1/8。既定 <b>--surface-2</b>/<b>--text</b>。running・info <b>--info-soft</b>/<b>--info</b>。回答待ち・承認待ち・warn・質問 <b>--warn-soft</b>/<b>--warn</b>。失敗・承認・tool <b>--danger-soft</b>/<b>--danger</b>。件数 <b>--danger</b>/#fff。muted 文字 <b>--muted</b></span>
+  </div>
+
+  <div class="sec">
+    <h3>カード <small>app.css .card（質問・承認・lead 経由）</small></h3>
+    <div class="grid">
+      <div class="card">
+        <div class="card-head"><span class="chip">質問</span><span class="chip warn">実行を停止中</span><a class="card-thread" href="#web-h">UI ガイドライン</a></div>
+        <p class="card-title">対象テーマはどれにしますか？</p>
+        <div class="options"><button class="button option" type="button">両方</button><button class="button option" type="button">GUI のみ</button></div>
+        <p class="card-hint">選択肢以外は下の欄に入力</p>
+        <span class="tok">質問カード（cards.js questionCard）: 見出しの「質問」は無着色の <b>.chip</b>（--surface-2/--text）、ブロッキング時だけ <b>.chip.warn</b>「実行を停止中」。カード: <b>--surface</b>・線 <b>--border</b>・左 4px <b>--warn</b>・--radius・padding 12/14。<code>.badge.question</code>（warn 色）は一覧行の件数表示で使い、カード見出しでは使わない</span>
+      </div>
+      <div class="card approval">
+        <div class="card-head"><span class="chip">承認待ち</span><span class="chip tool">shell</span><span class="chip muted">run 01m8zv</span><a class="card-thread" href="#web-h">UI ガイドライン</a></div>
+        <p class="card-label">実行内容（要約。全体は 2.3 KB）</p>
+        <pre class="approval-summary folded">shell: cargo test -p evorch-gui
+cwd: /home/…/evorch
+timeout: 600s
+sandbox: isolated
+env: CARGO_TARGET_DIR=…
+args: --no-fail-fast
+…</pre>
+        <button class="button link" type="button" aria-expanded="false" style="align-self:flex-start">すべて表示</button>
+        <button class="button small" type="button" style="align-self:flex-start">全文を読み込む（2.3 KB）</button>
+        <p class="card-hint" role="note">要約は一部だけです。全文を読み込んで確認すると承認できます（拒否はいつでもできます）。</p>
+        <div class="decide-row"><button class="button danger" type="button">拒否</button><button class="button primary" type="button" disabled>承認</button></div>
+        <span class="tok">承認カード・折り畳み／要約のみの状態（静的見本）: 全文を表示するまで <b>承認</b> は無効（disabled・opacity .5）、<b>拒否</b> はいつでも押せる。左 4px <b>--danger</b>。見出しの「承認待ち」は無着色 <b>.chip</b>、ツール名は <b>.chip.tool</b>（<b>--danger-soft</b>/<b>--danger</b>）、run は <b>.chip.muted</b>。件数用の <code>.badge.approval</code> とは別物。概要 <b>--code-bg</b>・等幅 0.85rem・折り畳み時マスク（app.css は max-height 9.5em）</span>
+      </div>
+      <div class="card approval">
+        <div class="card-head"><span class="chip">承認待ち</span><span class="chip tool">shell</span><span class="chip muted">run 01m8zv</span></div>
+        <p class="card-label">実行内容</p>
+        <pre class="approval-summary">shell: cargo test -p evorch-gui
+cwd: /home/…/evorch
+timeout: 600s</pre>
+        <div class="decide-row"><button class="button danger" type="button">拒否</button><button class="button primary armed" type="button">もう一度押して承認</button></div>
+        <span class="tok">承認カード・全文表示後（静的見本）: 全文が見えて承認が有効になる。最初の押下で <b>armed</b>（背景 <b>--danger</b>・前景 <code>#fff</code>、文言「もう一度押して承認」）に変わり、4 秒以内にもう一度押すと送信する（cards.js confirmButton）</span>
+      </div>
+      <div class="card lead-routed">
+        <div class="card-head"><span class="chip info">Lead が対応中</span><span class="chip warn">実行を停止中</span><a class="card-thread" href="#web-h">UI ガイドライン</a></div>
+        <p class="card-title">Lead が対応中の質問</p>
+        <p class="card-hint">Lead が回答するか、ユーザーへの回答に切り替えるまで待っています。</p>
+        <span class="tok">lead-routed（cards.js leadRoutedCard）: 左 4px <b>--info</b>、背景 <b>--surface-2</b>。見出しは <b>.chip.info</b>「Lead が対応中」＋ブロッキング時 <b>.chip.warn</b>。読み取り専用で操作なし</span>
+      </div>
+      <div class="specimen">
+        <p class="partial-note">一部のみ表示しています（読み込み中）</p>
+        <span class="tok">partial-note: <b>--info-soft</b>/<b>--info</b>、--radius</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h3>メッセージ・Markdown・コード <small>app.css .msg・.msg-body / markdown.js</small></h3>
+    <div class="messages">
+      <div class="msg msg-user"><div class="msg-head"><span class="msg-role">あなた</span></div><div class="msg-body"><p>見本 mock を作ってください。</p></div></div>
+      <div class="msg">
+        <div class="msg-head"><span class="msg-role">エージェント</span><span class="msg-run">Worker 01m8zv</span></div>
+        <div class="msg-body">
+          <h3 class="md-h md-h2">結果</h3>
+          <p><code>app.css</code> の値を使いました。</p>
+          <ul><li>トークン表</li><li>見本 mock</li></ul>
+          <blockquote>現状の明文化であり新デザインではない。</blockquote>
+          <pre><code>cargo test -p evorch-gui
+test result: ok. 412 passed</code></pre>
+        </div>
+      </div>
+      <div class="msg msg-tool"><details class="tool-output"><summary>ツール: shell</summary><div class="msg-body"><pre>exit_code: 0</pre></div></details></div>
+    </div>
+    <span class="tok">通常 <b>--surface</b>・線 <b>--border</b>・--radius。ユーザー: 右寄せ・最大 92%・<b>--user-bubble</b>・線なし。ツール: 透明・破線。head 0.75rem <b>--muted</b>。コード <b>--code-bg</b>（pre 角丸 8・0.85rem/1.45、inline 角丸 4）、引用 左 3px <b>--border</b>＋<b>--muted</b>、見出し H1 1.25 / H2 1.12 / H3+ 1rem。役割名は format.js MESSAGE_ROLE。run 表記（shortId）と tool summary 文言は近似</span>
+  </div>
+
+  <div class="sec">
+    <h3>トースト <small>app.css .toast（実装は画面上部中央に fixed。見本は静的配置）</small></h3>
+    <div style="padding:8px 0"><span class="toast" role="status">送信しました</span></div>
+    <span class="tok">pill（999px）、背景 <b>--text</b>・文字 <b>--bg</b>（反転）、padding 10/16、0.9rem、z-index 20</span>
+  </div>
+</section>
+
+<footer class="note" style="opacity:.7">
+  出所: crates/gui/src/theme/*.rs, crates/gui/src/panes/*.rs, crates/workbench-web/assets/app.css・index.html・js/views.js・js/format.js。<span class="guess-tag">推測</span> は実装値を確認しきれず近似した箇所。
+</footer>
+</div>
+</body>
+</html>

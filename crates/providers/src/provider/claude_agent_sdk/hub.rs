@@ -9,35 +9,69 @@
 //! finished. If the request is abandoned (the run was cancelled) the session is
 //! dropped with the request, which kills the Claude Code process group: a session
 //! that was cut in the middle of an inference is never reused.
+//!
+//! What outlives a session is the run's directory (`runs/<name>/`: the transcript
+//! copy and the binding, see [`super::store`]). Dropping a session kills its
+//! processes and keeps that directory, so a run that was only stopped for a restart
+//! can be resumed. Only the end of the run ([`release_run`]) and the deletion of its
+//! thread remove it, and both go through [`release_run`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError, RwLock},
 };
 
 use sandbox::SpawnLedger;
 
-use super::session::BridgeSession;
+use super::{
+    session::BridgeSession,
+    store::{RunDir, SdkPosition, Versions},
+};
 
 /// What the core owns on behalf of every session: the ledger that accounts for each
-/// child, and this process's directory for the SDK's transcript copies.
+/// child, this process's directory for per-session scratch (the relay socket), and
+/// the directory of the runs' persistent copies.
 #[derive(Clone)]
 pub(super) struct HostServices {
     pub ledger: SpawnLedger,
     pub work_root: PathBuf,
+    runs_root: PathBuf,
+}
+
+impl HostServices {
+    /// A short name keeps the relay's socket path inside the 108-byte limit.
+    pub(super) fn run_name(run_id: &str) -> String {
+        super::convert::digest(&[run_id])[..12].to_owned()
+    }
+
+    pub(super) fn run_dir(&self, run_id: &str) -> RunDir {
+        RunDir(self.runs_root.join(Self::run_name(run_id)))
+    }
+
+    pub(super) fn scratch_dir(&self, run_id: &str) -> PathBuf {
+        self.work_root.join(Self::run_name(run_id))
+    }
 }
 
 static HOST: RwLock<Option<HostServices>> = RwLock::new(None);
 static SESSIONS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 static RETIRING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Runs whose end was published while a session or request of theirs was still
+/// alive: whoever drops that session removes the run's persistent directory too.
+static ENDED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
 /// on its own task, a moment after the run ended.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Installs the core's ledger and a transcript directory of its own under `base`
+fn ended() -> MutexGuard<'static, Option<HashSet<String>>> {
+    ENDED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Installs the core's ledger, a scratch directory of its own under `base`
 /// (`base/<pid>`, so a core that overlaps this one in a planned handoff keeps its
-/// copies), after removing what dead processes left there. Returns how many stale
+/// own), and the persistent directory of the runs' copies (`base/runs`, which no
+/// core sweeps). Removes what dead processes left in scratch. Returns how many stale
 /// directories were removed.
 ///
 /// # Errors
@@ -47,36 +81,25 @@ pub fn install_host_services(ledger: SpawnLedger, base: &Path) -> std::io::Resul
     *HOST.write().unwrap_or_else(PoisonError::into_inner) = Some(HostServices {
         ledger,
         work_root: base.join(std::process::id().to_string()),
+        runs_root: base.join("runs"),
     });
     swept
+}
+
+/// Where `run_id`'s SDK transcript copy and binding live, once the core has installed its
+/// services. Nothing is created there until the run's first session starts; the path is
+/// what a deletion or a terminal end has to leave empty.
+pub fn run_copy_dir(run_id: &str) -> Option<PathBuf> {
+    host_services().map(|host| host.run_dir(run_id).0)
 }
 
 pub(super) fn host_services() -> Option<HostServices> {
     HOST.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// A session directory. Removing it is what ends the transcript copy.
+/// A session's scratch directory (the relay socket). Removing it is cheap and loses
+/// nothing: the transcript copy is in the run's own directory.
 pub(super) struct WorkDir(pub PathBuf);
-
-impl WorkDir {
-    /// Removes the directory, trying again a few times: a socket or file that the
-    /// just-stopped session's helpers were still tearing down can make one attempt
-    /// fail with "directory not empty". Only the last failure is reported.
-    async fn remove(&self) {
-        let mut last = None;
-        for _ in 0..10 {
-            match std::fs::remove_dir_all(&self.0) {
-                Ok(()) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(error) => last = Some(error),
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        if let Some(error) = last {
-            tracing::warn!(path = %self.0.display(), %error, "could not remove a Claude Agent SDK session directory");
-        }
-    }
-}
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
@@ -88,51 +111,123 @@ impl Drop for WorkDir {
     }
 }
 
-/// The agreement between one run and its session. Dropping it, however that comes
-/// about (the run ended, the request was abandoned, a step failed), kills the process
-/// group and only then removes the transcript copy, on a task that
-/// [`wait_retired`] can wait for.
-pub(super) struct RunSession {
-    bridge: Option<BridgeSession>,
-    work: Option<WorkDir>,
+/// Removes `path`, trying again a few times: a socket or file that a just-stopped
+/// session's helpers were still tearing down can make one attempt fail with
+/// "directory not empty". Only the last failure is reported.
+async fn remove_with_retries(path: &Path) {
+    let mut last = None;
+    for _ in 0..10 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => last = Some(error),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if let Some(error) = last {
+        tracing::warn!(path = %path.display(), %error, "could not remove a Claude Agent SDK session directory");
+    }
+}
+
+/// Everything about a live session that its binding records.
+pub(super) struct Identity {
+    pub run_id: String,
     pub profile: String,
+    pub account: String,
+    pub session_id: String,
+    pub versions: Versions,
     pub model: String,
     pub system_digest: String,
     pub catalog_digest: String,
     pub generation: super::client::Generation,
+}
+
+/// The agreement between one run and its session. Dropping it, however that comes
+/// about (the run ended, the request was abandoned, a step failed), kills the process
+/// group and only then removes the scratch directory, on a task that
+/// [`wait_retired`] can wait for. The run's own directory stays unless the run ended.
+pub(super) struct RunSession {
+    bridge: Option<BridgeSession>,
+    work: Option<WorkDir>,
+    pub run_dir: RunDir,
+    pub identity: Identity,
     /// Shapes of the host messages the session already holds, in order.
     pub history: Vec<String>,
+    /// Content digests of the same messages: what the binding's fingerprint covers.
+    pub contents: Vec<String>,
     /// Call IDs of the last assistant batch, until the host answers them.
     pub pending: Vec<String>,
     pub turns: u64,
+    /// The SDK's own position, confirmed at the end of the last turn (see `Binding::sdk`).
+    pub sdk: Option<SdkPosition>,
+    /// The response ending the last step, until its position is confirmed.
+    pub confirmed: Option<(String, Vec<String>)>,
 }
 
 impl RunSession {
     pub(super) fn new(
         bridge: BridgeSession,
         work: WorkDir,
-        profile: String,
-        model: String,
-        system_digest: String,
-        catalog_digest: String,
-        generation: super::client::Generation,
+        run_dir: RunDir,
+        identity: Identity,
     ) -> Self {
         Self {
             bridge: Some(bridge),
             work: Some(work),
-            profile,
-            model,
-            system_digest,
-            catalog_digest,
-            generation,
+            run_dir,
+            identity,
             history: Vec::new(),
+            contents: Vec::new(),
             pending: Vec::new(),
             turns: 0,
+            sdk: None,
+            confirmed: None,
         }
     }
 
     pub(super) fn bridge(&mut self) -> &mut BridgeSession {
         self.bridge.as_mut().expect("a live session has its bridge")
+    }
+
+    /// The binding of the position both sides have just confirmed.
+    pub(super) fn binding(&self, holder: u32) -> super::store::Binding {
+        use super::store::{BINDING_FORMAT, Binding, HostPosition, fingerprint};
+        let identity = &self.identity;
+        Binding {
+            format: BINDING_FORMAT,
+            run_id: identity.run_id.clone(),
+            profile: identity.profile.clone(),
+            account: identity.account.clone(),
+            session_id: identity.session_id.clone(),
+            versions: identity.versions.clone(),
+            model: identity.model.clone(),
+            system_digest: identity.system_digest.clone(),
+            catalog_digest: identity.catalog_digest.clone(),
+            max_output_tokens: identity.generation.max_output_tokens,
+            effort: identity.generation.effort.clone(),
+            host: HostPosition {
+                messages: self.contents.len(),
+                fingerprint: fingerprint(&self.contents),
+            },
+            sdk: self.sdk.clone(),
+            pending: self.pending.clone(),
+            turns: self.turns,
+            holder,
+        }
+    }
+
+    /// Stops the session's processes for good but keeps the run's copy, recording that
+    /// no core owns it any more: a planned stop of the whole core.
+    async fn suspend(mut self) {
+        let binding = self.binding(0);
+        if let Some(bridge) = self.bridge.take()
+            && let Err(error) = bridge.shutdown().await
+        {
+            tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
+        }
+        if let Err(error) = self.run_dir.write(&binding) {
+            tracing::warn!(%error, run = %binding.run_id, "the Claude Agent SDK session record could not be released");
+        }
     }
 }
 
@@ -141,14 +236,21 @@ impl Drop for RunSession {
         let (Some(mut bridge), work) = (self.bridge.take(), self.work.take()) else {
             return;
         };
+        let purge = ended()
+            .as_mut()
+            .is_some_and(|set| set.remove(&self.identity.run_id))
+            .then(|| self.run_dir.clone());
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let task = handle.spawn(async move {
                     if let Err(error) = bridge.kill().await {
                         tracing::warn!(%error, "the Claude Agent SDK bridge could not be confirmed stopped");
                     }
-                    if let Some(work) = work {
-                        work.remove().await;
+                    if let Some(work) = &work {
+                        remove_with_retries(&work.0).await;
+                    }
+                    if let Some(run_dir) = purge {
+                        remove_with_retries(&run_dir.0).await;
                     }
                 });
                 let mut retiring = RETIRING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -158,6 +260,11 @@ impl Drop for RunSession {
             Err(_) => {
                 drop(bridge);
                 drop(work);
+                if let Some(run_dir) = purge
+                    && let Err(error) = run_dir.remove()
+                {
+                    tracing::warn!(%error, "could not remove a Claude Agent SDK run directory");
+                }
             }
         }
     }
@@ -239,15 +346,69 @@ impl Drop for Reservation {
             {
                 slots.remove(&self.run_id);
             }
+            drop(guard);
+            // The run ended while this request had no session left to carry that out.
+            if ended().as_mut().is_some_and(|set| set.remove(&self.run_id)) {
+                remove_run_dir(&self.run_id);
+            }
         }
     }
 }
 
-/// The run reached a terminal state: end its session, its Claude Code process
-/// group and its transcript copy. Safe for a run that never used the SDK.
+fn remove_run_dir(run_id: &str) {
+    if let Some(host) = host_services()
+        && let Err(error) = host.run_dir(run_id).remove()
+    {
+        tracing::warn!(%error, run = run_id, "could not remove a Claude Agent SDK run directory");
+    }
+}
+
+/// The run ended (a terminal phase) or its thread was deleted: end its session and
+/// Claude Code process group, and remove its transcript copy and binding. Safe for a
+/// run that never used the SDK. For a run that only stopped for a restart, nothing
+/// calls this: its copy stays so that it can be resumed.
 pub fn release_run(run_id: &str) {
+    // Marked before the slot is taken, so that a request that finishes in between and
+    // finds no slot retires its session with the copy.
+    ended()
+        .get_or_insert_with(HashSet::new)
+        .insert(run_id.to_owned());
     let slot = table().as_mut().and_then(|slots| slots.remove(run_id));
-    drop(slot);
+    if slot.is_some() {
+        // The session's own drop removes the copy once its processes are confirmed gone.
+        drop(slot);
+    } else {
+        if let Some(set) = ended().as_mut() {
+            set.remove(run_id);
+        }
+        remove_run_dir(run_id);
+    }
+}
+
+/// A planned stop of the whole core: every idle session's processes end gracefully,
+/// every run's copy and binding stay, and the bindings record that this core no
+/// longer owns them. A session in the middle of a step is left to its request.
+pub async fn suspend_all() {
+    let idle: Vec<RunSession> = {
+        let mut guard = table();
+        let Some(slots) = guard.as_mut() else {
+            return;
+        };
+        let ids: Vec<String> = slots
+            .iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Idle(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| match slots.remove(&id) {
+                Some(Slot::Idle(session)) => Some(*session),
+                _ => None,
+            })
+            .collect()
+    };
+    for session in idle {
+        session.suspend().await;
+    }
 }
 
 /// Waits until every session ended by [`release_run`] is confirmed stopped and its
@@ -295,10 +456,13 @@ fn sweep_stale_sessions(base: &Path) -> std::io::Result<usize> {
     let mut first_error = None;
     for entry in entries {
         let path = entry?.path();
-        let alive = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name != own && Path::new("/proc").join(name).exists());
+        let name = path.file_name().and_then(|name| name.to_str());
+        // Only per-process scratch directories are named by a pid; `runs` holds the
+        // persistent copies of runs that may still be resumed.
+        if !name.is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let alive = name.is_some_and(|name| name != own && Path::new("/proc").join(name).exists());
         if alive {
             continue;
         }
@@ -333,7 +497,10 @@ mod tests {
         for dir in [&dead, &alive, &own] {
             std::fs::create_dir_all(dir.join("session")).unwrap();
         }
+        let runs = base.path().join("runs").join("a-run");
+        std::fs::create_dir_all(&runs).unwrap();
         assert_eq!(sweep_stale_sessions(base.path()).unwrap(), 2);
+        assert!(runs.exists(), "the persistent copies of runs are not swept");
         assert!(!dead.exists(), "a dead process's copy is garbage");
         assert!(
             !own.exists(),

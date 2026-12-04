@@ -1,5 +1,9 @@
 # GUI layout notes: dock lists
 
+This file holds the detail on list height and paging. The overall UI rules (colour, spacing,
+type, panes, components) are in [`ui-design-guidelines.md`](ui-design-guidelines.md), whose
+"ペインとレイアウト" chapter points here instead of repeating this.
+
 Short notes on how the dock's list tabs (Config file, Artifacts, Self improvement drafts,
 Memory, Lanes, Usage / Context, Evaluations, Execution, Pull requests) use height and load
 pages. The code is in `crates/gui/src/core_client/features/layout.rs`.

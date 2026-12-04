@@ -18,7 +18,7 @@ use crate::format::compact_count as compact_tokens;
 use crate::model::local_day::LocalDay;
 use crate::model::telemetry::pricing::PARTIAL_COST_HINT;
 use crate::panes::usage_widgets::{
-    CELL_LAYERS, SERIES, Tile, UsageCells, section, segment, stacked_bars, tiles,
+    BarHover, CELL_LAYERS, SERIES, Tile, UsageCells, section, segment, stacked_bars, tiles,
 };
 use crate::theme::text::muted;
 
@@ -257,19 +257,24 @@ fn request_bars(ui: &mut Ui, minutes: &[UsageCells], window: usize) {
         .enumerate()
         .map(|(index, cells)| Bar::new(index as f64, cells.requests as f64).width(0.7))
         .collect();
-    let chart = BarChart::new("Requests", bars).color(SERIES[0]);
-    minute_plot("usage-live-requests", window)
+    let hover = BarHover::default();
+    let chart = hover.chart(BarChart::new("Requests", bars).color(SERIES[0]), |bar| {
+        format!("{:.0}", bar.value)
+    });
+    let plot = minute_plot("usage-live-requests", window)
         .include_y(1.0)
         .y_axis_formatter(|mark, _| format!("{:.0}", mark.value))
         .show(ui, |plot| plot.bar_chart(chart));
+    hover.paint(ui, &plot.transform);
 }
 
 fn token_bars(ui: &mut Ui, minutes: &[UsageCells], window: usize) {
     let window_len = window as i64;
-    let charts = stacked_bars(minutes, &CELL_LAYERS, move |index| {
+    let hover = BarHover::default();
+    let charts = stacked_bars(minutes, &CELL_LAYERS, &hover, move |index| {
         format!("-{}m", window_len - index)
     });
-    minute_plot("usage-live-tokens", window)
+    let plot = minute_plot("usage-live-tokens", window)
         .legend(Legend::default())
         .y_axis_formatter(|mark, _| compact_tokens(mark.value.max(0.0) as u64))
         .show(ui, |plot| {
@@ -277,6 +282,7 @@ fn token_bars(ui: &mut Ui, minutes: &[UsageCells], window: usize) {
                 plot.bar_chart(chart);
             }
         });
+    hover.paint(ui, &plot.transform);
 }
 
 /// Scale only a matching Codex window. Below 1% the ratio is not meaningful,

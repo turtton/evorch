@@ -59,10 +59,11 @@ impl ObservationFeature {
 
     pub(super) fn apply(&mut self, click: Click) {
         match click {
-            Click::View(target) => self.choose(target),
+            Click::View(target) => self.choose(target, false),
             Click::RetryList => self.relist = true,
             Click::RetryObservation => {
                 self.hold = None;
+                self.reset_cross();
                 self.relist = true;
             }
         }
@@ -93,7 +94,11 @@ impl ObservationFeature {
                         self.run_label(ui, scope, selected, false, &mut click);
                     }
                     for stopped in &self.stopped {
-                        if !scopes.iter().any(|s| s.run == stopped.scope.run) {
+                        let here = self
+                            .lead
+                            .as_ref()
+                            .is_none_or(|lead| *lead == stopped.scope.thread);
+                        if here && !scopes.iter().any(|s| s.run == stopped.scope.run) {
                             self.run_label(ui, &stopped.scope, selected, true, &mut click);
                         }
                     }

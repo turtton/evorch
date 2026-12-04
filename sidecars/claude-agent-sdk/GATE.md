@@ -181,3 +181,14 @@ EVORCH_CLAUDE_AGENT_SDK_BUNDLE=$(readlink -f $TMPDIR/bridge) \
 - **effort（先回りの 1 件）。** CLI は effort をすべてのモデルで request に載せるわけではない。budgeted thinking のモデル（Haiku 4.5、Sonnet 4/4.5、Opus 4、Sonnet 3.7）は option を無視し、`claude-opus-4-0`/`claude-opus-4-1` は CLI が認識せず頼んでいない adaptive な effort を載せる。許可は `limits.rs` の `EFFORT_MODELS`（17 モデルの正確な ID）と、native が対応する水準 ∩ SDK の option（`low|medium|high|xhigh|max`。`none` は option がない）の組だけ。E2E `an_effort_is_allowed_exactly_where_the_cli_carries_it` は許可した全モデル・全水準の組（50 超）で request の `output_config.effort` が頼んだ値になることを確かめ、許可しない組（Haiku 4.5・Sonnet 4/4.5・Opus 4/4.1・Sonnet 3.7 の effort、`xhigh` を持たないモデルの `xhigh`、`none`、未知の水準）は送信前に拒否され mock に到達しないことを確かめる。**機能差：** native が対応する effort のうち、上の組以外（budgeted thinking のモデルなど）は SDK backend では使えない。
 - **追加入力の次ターンまでの照合（must 3）。** `input_that_rides_a_tool_result_stays_in_the_prefix_of_the_next_normal_turn`（`claude_agent_sdk_cache`）：承認待ちの tool 呼び出しに 2 件の追加入力（改行・非 ASCII・`<` を含む）を溜めて「次のターンに届ける」→承認→通常入力、の 3 request を実 SDK で通す。確認する 4 点を別々に照合する：（1）追加入力は SDK の user-input の外枠（reminder の `The user sent a new message while you were working:` から `Address the message above ...` まで）の中に host の文字列のまま（2 件は `\n\n` で連結）ちょうど 1 回あり、tool 結果の本文（`contents of a.txt`）・call ID（`toolu_mock1a`）とは別の part で、独立した user message ではない；（2）結果の本文と ID は外枠と別に取り出せる；（3）次の通常ターンの request でも、同じ位置に同じバイト列で残る（prefix 一致、追加入力を含めて）；（4）入力由来 mock の cache 判定が 2→3 件目でも許容差内。正規化は外枠だけを外して中身を host の入力として残し、落とした reminder に host の文字列が含まれていれば失敗にする。負例：書換・削除・重複・位置移動と、落とされる reminder への host 文字列の混入、の 5 種を検出する。
 - **thread 削除（任意）。** 引き続き対応しない（上記のとおり retention の実経路は workbench host の永続化 bridge を要する）。
+
+---
+
+# PR 1B-b1：binding の永続化・resume・回収（offline、dummy 認証）
+
+- **protocol 3。** `start` に `session_id`（host が決める UUID）と `resume` を足した。新規は `sessionId`、復元は SDK の `resume` に渡す。`session_init` の ID が host の記録と違えば step を失敗にする。旧 bundle は handshake で `start` の前に拒否される（互換層なし）。
+- **配置。** 副本（SDK transcript）は `<base>/runs/<digest>/config/`、binding は同じ directory の `binding.json`。relay socket だけは従来どおり core の pid 配下（`<base>/<pid>/`）に置く。起動時の掃除は pid 名の directory だけを対象にし、`runs/` は触らない。
+- **binding の中身。** run・profile・非秘密の account 識別子（offline は `offline-dummy`）・SDK session ID・版（protocol／SDK／Claude Code／Node）・model／instructions／catalog の digest・生成設定・host の確定位置（message 数＋ shape の fingerprint）・SDK の確定位置（assistant message の数と最後の ID）・未回答 call・所有 core の pid。各 step の確定後に atomic に書き換える。
+- **resume の条件。** 所有 core・profile・account・版・設定・未回答 call なし・host 履歴との一致・transcript との一致のすべてが成立したときだけ resume する。どれかが外れた run は理由と回復手段つきのエラーで終わり、他の run には影響しない。この PR では seed しない（副本の欠落・版差・未回答 call は明示エラー。構造化 seed は 1B-b2）。
+- **回収。** 再開予定の停止（`suspend_all`、core の停止）は副本を残す。run の終端と thread の削除（`release_run`）は子孫と副本を 0 にする。
+- **起動時の版照合。** core は bundle を開くとき、その Claude Code が生成設定表（`limits.rs`）の対象版であることを確かめる。handshake でも bridge が報告した版を同じ表の版と照合する。

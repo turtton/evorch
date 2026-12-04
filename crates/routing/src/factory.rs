@@ -306,6 +306,7 @@ fn build_agent_sdk(
     {
         let settings = providers::provider::claude_agent_sdk::SdkSettings {
             profile: profile.name.clone(),
+            account_id: providers::provider::claude_agent_sdk::OFFLINE_ACCOUNT_ID.to_owned(),
             models: profile.models.clone(),
             bundle_dir: offline_mock.bundle.clone(),
             upstream_addr: offline_mock.address,

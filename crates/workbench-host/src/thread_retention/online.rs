@@ -284,6 +284,11 @@ impl AutoArchiveCoordinator {
         {
             Ok(OnlineOutcome::Confirmed(family)) => {
                 report.confirmed = family.threads.len();
+                // The thread is gone for good: nothing of its runs may stay behind, so the
+                // SDK sessions and copies of those runs end here, outside the writer's seal.
+                for run in &family.runs {
+                    providers::provider::release_agent_sdk_run(run);
+                }
                 self.snapshot(host, None, now, report); // Later snapshots repair failures.
             }
             Ok(OnlineOutcome::Hold(h)) => self.online_hold(&seed, h, report),

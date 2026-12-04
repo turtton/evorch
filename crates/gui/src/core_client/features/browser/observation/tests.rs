@@ -128,6 +128,9 @@ struct Core {
     refuse_subscribe: Option<FeatureError>,
     /// The run list is answered with a refusal.
     fail_list: bool,
+    /// The run list answers with the scopes of the thread it was asked about only (the
+    /// default answers every scope, whichever thread).
+    by_thread: bool,
     /// The run list is not answered until the test says so.
     defer_lists: bool,
     /// The state a subscription is answered with instead of being registered.
@@ -206,6 +209,16 @@ impl Core {
         let reply = match query {
             Query::Browser(BrowserQuery::ListAgentRuns { .. }) if self.fail_list => {
                 return FeatureReply::Query(Err(FeatureError::new("list refused")));
+            }
+            Query::Browser(BrowserQuery::ListAgentRuns { thread, .. }) if self.by_thread => {
+                ObservationReply::Runs {
+                    scopes: self
+                        .scopes
+                        .iter()
+                        .filter(|s| s.thread == *thread)
+                        .cloned()
+                        .collect(),
+                }
             }
             Query::Browser(BrowserQuery::ListAgentRuns { .. }) => ObservationReply::Runs {
                 scopes: self.scopes.clone(),
@@ -1642,3 +1655,4 @@ fn no_note_tells_the_person_to_refresh() {
 }
 
 mod band;
+mod cross;
