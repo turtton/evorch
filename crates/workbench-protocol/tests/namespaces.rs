@@ -457,7 +457,11 @@ fn nested_lane_management_is_classified_like_every_other_operation() {
 // a version 13 client is refused here as well.
 // Version 21 added the scope `all_with_system_stats`, which a version 20 core cannot parse, so a
 // version 21 client refuses to talk to it at the handshake instead of at its first subscribe.
+<<<<<<< HEAD
 // Version 22 added the run wait kind `provider_capacity`, which a version 21 client cannot decode.
+=======
+// Version 22 replaced the question answer command, which a version 21 core cannot parse.
+>>>>>>> 6c84d47f (chore(protocol): follow main's protocol version 21 with version 22 for the question groups)
 #[test]
 fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
     assert_eq!(ProtocolVersion::CURRENT, ProtocolVersion(22));
