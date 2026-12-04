@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use storage::learning_jobs::{LessonOperation, LessonOperationKind, LessonSourceRef};
 use storage::memory::{Lesson, LessonScope};
 
+use storage::file_proposals::FileProposalDraft;
+
+use super::files::{self, FILE_REF_PREFIX, FileScopeSnapshot};
 use super::{
     InspectLessonsArgs, LessonCandidate, LessonReview, MAX_CONTENT_BYTES, MAX_RATIONALE_BYTES,
     StackCandidateArgs, bound_output, bounded_text, purpose,
@@ -38,6 +41,10 @@ pub enum LessonChange {
     Retire,
     Replace,
     Merge,
+    /// Paragraph-level edits to one instruction file, applied only after a person confirms.
+    FileEdit,
+    /// An observation about one instruction file; nothing to apply.
+    Advisory,
 }
 
 impl LessonChange {
@@ -47,7 +54,13 @@ impl LessonChange {
             Self::Retire => Some(LessonOperationKind::Retire),
             Self::Replace => Some(LessonOperationKind::Replace),
             Self::Merge => Some(LessonOperationKind::Merge),
+            Self::FileEdit => Some(LessonOperationKind::FileEdit),
+            Self::Advisory => Some(LessonOperationKind::Advisory),
         }
+    }
+
+    fn is_file(self) -> bool {
+        matches!(self, Self::FileEdit | Self::Advisory)
     }
 }
 
@@ -90,21 +103,29 @@ impl SnapshotLesson {
 /// handle can never be stored as if it were an id.
 pub(crate) fn stored_refs(
     subtraction: Option<&SubtractionScope>,
+    files: Option<&FileScopeSnapshot>,
     references: &[String],
 ) -> Result<Vec<String>, String> {
-    let Some(scope) = subtraction else {
-        return Ok(references.to_vec());
-    };
     references
         .iter()
         .map(|reference| {
+            if reference.starts_with(FILE_REF_PREFIX) {
+                return files
+                    .and_then(|files| files.stored_ref(reference))
+                    .ok_or_else(|| {
+                        format!("{reference} is not a reference returned by inspect_file_snapshot")
+                    });
+            }
             if !reference.starts_with(LESSON_REF_PREFIX) {
                 return Ok(reference.clone());
             }
-            scope
-                .lessons
-                .iter()
-                .find(|lesson| &lesson.reference() == reference)
+            subtraction
+                .and_then(|scope| {
+                    scope
+                        .lessons
+                        .iter()
+                        .find(|lesson| &lesson.reference() == reference)
+                })
                 .map(|lesson| format!("{LESSON_REF_PREFIX}{}@{}", lesson.id, lesson.revision))
                 .ok_or_else(|| {
                     format!("{reference} is not a reference returned by inspect_lesson_snapshot")
@@ -118,25 +139,32 @@ pub(super) struct ValidatedChange {
     pub content: String,
     pub scope: LessonScope,
     pub sources: Vec<LessonSourceRef>,
+    pub file: Option<FileProposalDraft>,
 }
 
 pub(super) fn validate_candidate(
     subtraction: Option<&SubtractionScope>,
+    files: Option<&FileScopeSnapshot>,
     staged: &[LessonCandidate],
     args: &StackCandidateArgs,
 ) -> Result<ValidatedChange, String> {
-    let manual = subtraction.is_some_and(|scope| scope.manual);
-    stored_refs(subtraction, &args.evidence_refs)?;
+    let manual = subtraction.is_some_and(|scope| scope.manual) || files.is_some_and(|f| f.manual);
+    let stored = stored_refs(subtraction, files, &args.evidence_refs)?;
     if manual
-        && args
-            .evidence_refs
-            .iter()
-            .any(|reference| !reference.starts_with(LESSON_REF_PREFIX))
+        && args.evidence_refs.iter().any(|reference| {
+            !reference.starts_with(LESSON_REF_PREFIX) && !reference.starts_with(FILE_REF_PREFIX)
+        })
     {
         return Err(
-            "a manual review has no conversation to cite; cite lessons read with inspect_lesson_snapshot"
+            "a manual review has no conversation to cite; cite lessons read with inspect_lesson_snapshot or files read with inspect_file_snapshot"
                 .into(),
         );
+    }
+    if args.operation.is_file() {
+        return validate_file_candidate(files, staged, args, stored);
+    }
+    if !args.target.as_deref().unwrap_or_default().is_empty() || !args.edits.is_empty() {
+        return Err("target and edits belong to file_edit and advisory only".into());
     }
     if args.operation == LessonChange::Add {
         if manual {
@@ -153,6 +181,7 @@ pub(super) fn validate_candidate(
             content: args.content.clone(),
             scope,
             sources: Vec::new(),
+            file: None,
         });
     }
     let scope = subtraction
@@ -235,7 +264,75 @@ pub(super) fn validate_candidate(
         content,
         scope: lesson_scope,
         sources,
+        file: None,
     })
+}
+
+/// A candidate that edits or observes one instruction file. The agent names a file by handle
+/// and paragraphs by index; the draft it becomes holds byte ranges of the bytes the snapshot
+/// read, so nothing it says can point outside that file.
+fn validate_file_candidate(
+    files: Option<&FileScopeSnapshot>,
+    staged: &[LessonCandidate],
+    args: &StackCandidateArgs,
+    stored: Vec<String>,
+) -> Result<ValidatedChange, String> {
+    let files =
+        files.ok_or("only a boundary or manual learning job can change instruction files")?;
+    bounded_text(&args.reason, MAX_RATIONALE_BYTES, "reason")?;
+    if !args.content.is_empty() || !args.source_ids.is_empty() {
+        return Err(
+            "a file change carries no content or source lessons; use edits and reason".into(),
+        );
+    }
+    let handle = args
+        .target
+        .as_deref()
+        .ok_or("target is required: a file handle")?;
+    let file = files
+        .file(handle)
+        .ok_or_else(|| format!("{handle} is not a file of this job's snapshot"))?;
+    if !args.evidence_refs.contains(&file.reference()) {
+        return Err(format!(
+            "evidence_refs must include {} for the file it changes",
+            file.reference()
+        ));
+    }
+    if staged.iter().any(|candidate| {
+        candidate
+            .file
+            .as_ref()
+            .is_some_and(|draft| draft.target == file.target)
+    }) {
+        return Err(format!("{handle} already has a candidate in this job"));
+    }
+    let validated = if args.operation == LessonChange::Advisory {
+        if !args.edits.is_empty() {
+            return Err("an advisory carries no edits".into());
+        }
+        files::validate_advisory(file, stored)
+    } else {
+        files::validate_edit(file, &args.edits, stored)?
+    };
+    if args
+        .scope
+        .is_some_and(|given| given != lesson_scope_of(validated.scope))
+    {
+        return Err("scope must match the file; a change never moves a file between scopes".into());
+    }
+    Ok(ValidatedChange {
+        content: String::new(),
+        scope: lesson_scope_of(validated.scope),
+        sources: Vec::new(),
+        file: Some(validated.draft),
+    })
+}
+
+fn lesson_scope_of(scope: storage::file_proposals::FileScope) -> LessonScope {
+    match scope {
+        storage::file_proposals::FileScope::Project => LessonScope::Project,
+        storage::file_proposals::FileScope::User => LessonScope::User,
+    }
 }
 
 /// The first line of a new lesson body that only records history ("削除済み: …",
@@ -327,7 +424,11 @@ pub(crate) fn operation(
     evidence: &[String],
 ) -> Option<LessonOperation> {
     let kind = candidate.change.operation_kind()?;
-    let replacement = (kind != LessonOperationKind::Retire).then(|| Lesson {
+    let replacement = (!matches!(
+        kind,
+        LessonOperationKind::Retire | LessonOperationKind::FileEdit | LessonOperationKind::Advisory
+    ))
+    .then(|| Lesson {
         id: format!("{project}:{task_id}:op{slot}"),
         project: project.into(),
         task_id: task_id.into(),
@@ -340,6 +441,7 @@ pub(crate) fn operation(
         sources: candidate.sources.clone(),
         replacement,
         reason: candidate.reason.clone(),
+        file: candidate.file.clone(),
     })
 }
 

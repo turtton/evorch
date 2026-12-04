@@ -56,6 +56,7 @@ fn change(
         scope,
         source_ids: sources.iter().map(|id| (*id).into()).collect(),
         reason: "the lessons say the same thing".into(),
+        ..Default::default()
     }
 }
 
@@ -142,6 +143,63 @@ async fn done_and_goal_jobs_cannot_submit_retire_replace_or_merge() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn done_and_goal_jobs_cannot_submit_file_edits_or_advisories() {
+    use super::files::ParagraphEdit;
+    let fixture = Fixture::new();
+    let (caller, config) = (RunId::new(61), extract_config());
+    // A Done or goal job freezes conversation evidence only: no lessons and no files.
+    seed(&fixture, caller, boundary_snapshot(&fixture, None));
+    fixture
+        .runtime
+        .inspect_learning_source(caller, &config, inspect(Some("run-2")))
+        .unwrap();
+    for (operation, edits) in [
+        (
+            LessonChange::FileEdit,
+            vec![ParagraphEdit {
+                start: 0,
+                end: 1,
+                text: String::new(),
+            }],
+        ),
+        (LessonChange::Advisory, Vec::new()),
+    ] {
+        let error = fixture
+            .runtime
+            .stack_lesson_candidate(
+                caller,
+                &config,
+                StackCandidateArgs {
+                    operation,
+                    evidence_refs: refs_with(&[]),
+                    target: Some("f0".into()),
+                    edits,
+                    reason: "the paragraph repeats another".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("only a boundary or manual learning job can change instruction files"),
+            "{operation:?}: {error}"
+        );
+    }
+    // Nothing was staged: the same job still adds a lesson.
+    fixture
+        .runtime
+        .stack_lesson_candidate(
+            caller,
+            &config,
+            StackCandidateArgs {
+                content: "Verify child outcomes".into(),
+                evidence_refs: refs_with(&[]),
+                scope: Some(LessonScope::Project),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
 #[tokio::test]
 async fn a_change_must_cite_the_exact_unfavored_unconsumed_lessons_it_consumes() {
     let fixture = Fixture::new();
@@ -504,6 +562,7 @@ async fn a_manual_review_has_no_conversation_to_cite_or_to_learn_from() {
     let manual = scope(true, vec![lesson("a", LessonScope::Project, false)]);
     let error = super::operations::validate_candidate(
         Some(&manual),
+        None,
         &[],
         &change(LessonChange::Retire, &["a"], "", project, refs_with(&["a"])),
     )
@@ -571,7 +630,7 @@ fn a_replacement_body_is_checked_but_the_reason_is_free_to_explain() {
             vec![reference("a")],
         )
     };
-    let check = |args| super::operations::validate_candidate(Some(&lessons()), &[], &args);
+    let check = |args| super::operations::validate_candidate(Some(&lessons()), None, &[], &args);
     assert!(check(args("削除済み: 旧手順", "古い手順の墓標")).is_err());
     assert!(
         check(args(
@@ -609,6 +668,7 @@ fn additions_come_first_and_each_change_names_its_own_replacement() {
             })
             .collect(),
         reason: "why".into(),
+        file: None,
     };
     let candidates = vec![
         candidate("c1", LessonChange::Retire, &["a"]),
@@ -659,6 +719,7 @@ fn a_stored_reference_names_the_lesson_by_id_and_a_stray_handle_is_refused() {
     assert_eq!(
         stored_refs(
             Some(&lessons),
+            None,
             &refs(&["run-1@6:m4:b0", "lesson:n1@3", "lesson:n0@3"])
         )
         .unwrap(),
@@ -668,9 +729,9 @@ fn a_stored_reference_names_the_lesson_by_id_and_a_stray_handle_is_refused() {
             "lesson:project:long-id@3"
         ]
     );
-    assert!(stored_refs(Some(&lessons), &refs(&["lesson:n2@3"])).is_err());
-    assert!(stored_refs(Some(&lessons), &refs(&["lesson:n0@9"])).is_err());
-    assert!(stored_refs(Some(&lessons), &refs(&["lesson:project:long-id@3"])).is_err());
+    assert!(stored_refs(Some(&lessons), None, &refs(&["lesson:n2@3"])).is_err());
+    assert!(stored_refs(Some(&lessons), None, &refs(&["lesson:n0@9"])).is_err());
+    assert!(stored_refs(Some(&lessons), None, &refs(&["lesson:project:long-id@3"])).is_err());
     let args = change(
         LessonChange::Add,
         &[],
@@ -678,7 +739,7 @@ fn a_stored_reference_names_the_lesson_by_id_and_a_stray_handle_is_refused() {
         Some(LessonScope::Project),
         refs(&["lesson:n5@3"]),
     );
-    assert!(super::operations::validate_candidate(Some(&lessons), &[], &args).is_err());
+    assert!(super::operations::validate_candidate(Some(&lessons), None, &[], &args).is_err());
 }
 
 // Given: promoted lessons whose ids have the length a Boundary job's published lessons really

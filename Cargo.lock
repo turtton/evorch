@@ -6035,6 +6035,7 @@ dependencies = [
  "mock-openai",
  "model",
  "providers",
+ "pulldown-cmark",
  "rcgen",
  "recorder",
  "regex",

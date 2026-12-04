@@ -19,6 +19,7 @@ mod cleanup;
 mod conversation_plan;
 mod discord_notices;
 mod discord_replies;
+mod file_proposals;
 mod index;
 mod lane_control;
 mod lane_delivery;
@@ -136,6 +137,11 @@ enum Command {
     LearningJob(
         crate::learning_jobs::Write,
         ReplyTx<crate::learning_jobs::Written>,
+    ),
+    FileProposal(
+        crate::file_proposals::Write,
+        i64,
+        ReplyTx<crate::file_proposals::Written>,
     ),
     SaveThreadStartState(crate::thread_start::ThreadStartState, ReplyTx<bool>),
     SaveEvalSample(crate::eval_sample::EvalSample, ReplyTx),

@@ -35,6 +35,9 @@ pub struct LessonCandidate {
     /// Why the change is right. Audit text: it is never lesson content.
     #[serde(default)]
     pub reason: String,
+    /// The proposal a `file_edit` or `advisory` candidate becomes, as the host computed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<storage::file_proposals::FileProposalDraft>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,12 +71,14 @@ struct Extraction {
     snapshot: Arc<SourceSnapshot>,
     source_inspected: bool,
     inspected: BTreeSet<String>,
+    pages: files::FilePages,
     candidates: Vec<LessonCandidate>,
 }
 
 #[derive(Default)]
 struct ReviewStaging {
     inspected: BTreeSet<String>,
+    pages: files::FilePages,
     listed: BTreeSet<String>,
     submissions: BTreeMap<String, LessonReview>,
 }
@@ -92,6 +97,9 @@ pub(crate) struct SourceSnapshot {
     /// it can only add lessons.
     #[serde(default)]
     pub(crate) subtraction: Option<operations::SubtractionScope>,
+    /// The instruction files a boundary or manual job may propose edits to.
+    #[serde(default)]
+    pub(crate) files: Option<files::FileScopeSnapshot>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,7 +137,7 @@ fn default_source_limit() -> usize {
     MAX_SOURCE_PAGE
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StackCandidateArgs {
     #[serde(default)]
@@ -145,6 +153,12 @@ pub(crate) struct StackCandidateArgs {
     pub source_ids: Vec<String>,
     #[serde(default)]
     pub reason: String,
+    /// The handle of the file a `file_edit` or `advisory` is about.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// The paragraph edits of a `file_edit`.
+    #[serde(default)]
+    pub edits: Vec<files::ParagraphEdit>,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +326,7 @@ impl AgentRuntime {
                     snapshot,
                     source_inspected: false,
                     inspected: BTreeSet::new(),
+                    pages: files::FilePages::default(),
                     candidates: Vec::new(),
                 },
             );
@@ -370,6 +385,7 @@ impl AgentRuntime {
                 snapshot,
                 source_inspected: false,
                 inspected: BTreeSet::new(),
+                pages: files::FilePages::default(),
                 candidates: Vec::new(),
             });
         Ok(Arc::clone(&entry.snapshot))
@@ -437,6 +453,7 @@ impl AgentRuntime {
         }
         let change = operations::validate_candidate(
             entry.snapshot.subtraction.as_ref(),
+            entry.snapshot.files.as_ref(),
             &entry.candidates,
             &args,
         )?;
@@ -447,6 +464,7 @@ impl AgentRuntime {
                 && candidate.change == args.operation
                 && candidate.sources == change.sources
                 && candidate.reason == args.reason
+                && candidate.file == change.file
         }) {
             return Ok(json!({"candidate_id":existing.id,"status":"staged"}));
         }
@@ -462,6 +480,7 @@ impl AgentRuntime {
             change: args.operation,
             sources: change.sources,
             reason: args.reason,
+            file: change.file,
         });
         Ok(json!({"candidate_id":id,"status":"staged"}))
     }
@@ -603,6 +622,7 @@ impl SourceSnapshot {
             runs: BTreeMap::new(),
             omitted_runs: 0,
             subtraction: None,
+            files: None,
         }
     }
 
@@ -681,6 +701,7 @@ impl SourceSnapshot {
             runs,
             omitted_runs: window.omitted_runs,
             subtraction: None,
+            files: None,
         })
     }
 
@@ -816,7 +837,57 @@ fn bound_output(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The largest `end <= max` that lies on a character boundary of `text`.
+fn floor_boundary(text: &str, max: usize) -> usize {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+impl AgentRuntime {
+    /// Notes that `pages` of `file` were read by `caller`; the file's reference counts as
+    /// inspected once every paragraph has been.
+    fn record_file_pages(
+        &self,
+        caller: RunId,
+        config: &RunConfig,
+        file: &files::SnapshotFile,
+        pages: std::ops::Range<usize>,
+        total: usize,
+    ) -> Result<(), String> {
+        let (_, extraction, review) = purpose(caller, config)?;
+        let mut staging = self
+            .shared
+            .lesson_staging
+            .lock()
+            .map_err(|error| error.to_string())?;
+        let (pages_read, inspected) = if review {
+            let entry = staging.reviews.entry(caller).or_default();
+            (&mut entry.pages, &mut entry.inspected)
+        } else {
+            let entry = staging
+                .extractions
+                .get_mut(&extraction)
+                .ok_or("extraction stage is unavailable")?;
+            entry.source_inspected = true;
+            (&mut entry.pages, &mut entry.inspected)
+        };
+        if pages_read.record(&file.handle, pages, total) {
+            inspected.insert(file.reference());
+        }
+        Ok(())
+    }
+}
+
+mod files;
 mod operations;
+pub(crate) use files::{
+    FileScopeSnapshot, extractor_instructions as file_extractor_instructions,
+    reviewer_instructions as file_reviewer_instructions,
+};
+pub use files::{FileSelection, ReviewTarget};
 pub(crate) use operations::{
     SubtractionScope, extractor_instructions, operation, ordered, reviewer_instructions,
     stored_refs,

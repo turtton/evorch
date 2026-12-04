@@ -159,6 +159,10 @@ wire_id!(
     ImprovementCandidateId
 );
 wire_id!(
+    /// A reviewed proposal about one instruction file (`fp-` and 32 hex digits).
+    FileProposalId
+);
+wire_id!(
     /// A group of evaluation members that is judged together.
     EvaluationGroupId
 );

@@ -29,6 +29,8 @@ use super::{
         ReadOps, SlugOf, Snapshot, bounded, digest_of, first_line, page_of, runtime_slug,
     },
 };
+mod files;
+
 use crate::bootstrap::BootstrapError;
 use crate::bootstrap::restart::HostCommandPermit;
 use crate::queries::{Pager, error, storage_error};
@@ -88,6 +90,7 @@ pub struct ImprovementArea {
     draft_dir: Option<PathBuf>,
     publish_gate: Option<PublishGate>,
     issue_submission: Option<crate::issue_submission::IssueSubmission>,
+    files: Option<files::InstructionReview>,
 }
 
 #[derive(Clone)]
@@ -134,6 +137,7 @@ impl ImprovementArea {
         let source = handles
             .source("improvement")
             .map_err(|e| BootstrapError::from(e.message))?;
+        let event_source = source.clone();
         let mut area = Self::from_parts(
             handles.tasks.clone(),
             source,
@@ -150,6 +154,35 @@ impl ImprovementArea {
             crate::issue_submission::IssueSubmission::new(handles)
                 .map_err(|error| BootstrapError::from(error.message))?,
         );
+        let review = files::InstructionReview::new(
+            handles.runtime.clone(),
+            handles.storage.clone(),
+            handles.database.clone(),
+            runtime_slug(handles.runtime.clone()),
+            handles.config.self_improvement.enabled,
+        );
+        review.recover();
+        area.files = Some(review);
+        let mut learning = handles.runtime.subscribe_learning_changes();
+        handles
+            .tasks
+            .spawn("improvement-file-proposals", move |mut stop| async move {
+                loop {
+                    tokio::select! {
+                        () = stop.stopped() => break,
+                        changed = learning.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let _ = event_source.publish(UiEvent::Improvement(
+                                ImprovementEvent::FileProposalsChanged {},
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| BootstrapError::from(error.to_string()))?;
         Ok(area)
     }
 
@@ -185,6 +218,7 @@ impl ImprovementArea {
             draft_dir: None,
             publish_gate: None,
             issue_submission: None,
+            files: None,
         }
     }
 
@@ -223,6 +257,15 @@ impl ImprovementArea {
     pub fn with_publish_gate(mut self, gate: PublishGate) -> Self {
         self.publish_gate = Some(gate);
         self
+    }
+
+    pub(crate) fn instruction_review(&self) -> Result<&files::InstructionReview, WorkbenchError> {
+        self.files.as_ref().ok_or_else(|| {
+            error(
+                ErrorCode::UnsupportedCapability,
+                "instruction review is not available in this host",
+            )
+        })
     }
 
     pub(crate) fn issue_submission(&self) -> Option<&crate::issue_submission::IssueSubmission> {

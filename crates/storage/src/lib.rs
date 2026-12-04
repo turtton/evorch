@@ -66,6 +66,7 @@ pub mod durable_tasks;
 pub mod entity;
 pub mod error;
 pub mod eval_sample;
+pub mod file_proposals;
 pub mod handoffs;
 mod harness_notice_history;
 pub mod history;

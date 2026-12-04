@@ -12,9 +12,9 @@ use storage::{Database, Storage, StorageConfig, StorageError};
 use tempfile::TempDir;
 use undo_v35::{undo_v35, undo_v36, undo_v38, undo_v42};
 
-const LATEST_SCHEMA: u32 = 105;
+const LATEST_SCHEMA: u32 = 106;
 
-const EXPECTED_TABLES: [&str; 146] = [
+const EXPECTED_TABLES: [&str; 147] = [
     "discord_scan_state",
     "discord_notices",
     "discord_reply_attempts",
@@ -111,6 +111,7 @@ const EXPECTED_TABLES: [&str; 146] = [
     "usage_daily",
     "improvement_candidates",
     "improvement_intake",
+    "improvement_file_proposals",
     "improvement_observations",
     "user_questions",
     "user_question_links",
@@ -163,7 +164,7 @@ const EXPECTED_TABLES: [&str; 146] = [
     "conversation_plan_links",
 ];
 
-const EXPECTED_INDICES: [&str; 137] = [
+const EXPECTED_INDICES: [&str; 139] = [
     "discord_reply_target_taken",
     "discord_reply_budget",
     "discord_notices_pending",
@@ -275,6 +276,8 @@ const EXPECTED_INDICES: [&str; 137] = [
     "idx_usage_requests_run",
     "idx_improvement_intake_dedup",
     "idx_improvement_intake_daily",
+    "idx_improvement_file_proposals_project",
+    "idx_improvement_file_proposals_target",
     "idx_improvement_candidates_dedup",
     "idx_improvement_candidates_status",
     "user_questions_run",
@@ -1390,6 +1393,7 @@ fn v42_adds_the_favorite_flag_without_moving_any_lesson() {
     connection
         .execute_batch(concat!(
             concat!(
+                include_str!("../../undo/undo_v106.sql"),
                 include_str!("../../undo/undo_v105.sql"),
                 include_str!("../../undo/undo_v104.sql"),
                 include_str!("../../undo/undo_v103.sql"),
@@ -1559,6 +1563,7 @@ fn removing_team_ledger_preserves_run_task_and_shared_memory_data() {
     };
     let conn = Connection::open(&previous).unwrap();
     conn.execute_batch(concat!(
+        include_str!("../../undo/undo_v106.sql"),
         include_str!("../../undo/undo_v105.sql"),
         include_str!("../../undo/undo_v104.sql"),
         include_str!("../../undo/undo_v103.sql"),
