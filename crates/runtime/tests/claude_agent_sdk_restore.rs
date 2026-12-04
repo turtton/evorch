@@ -144,6 +144,54 @@ async fn a_restarted_chat_resumes_from_its_own_copy_and_the_next_turn_reuses_the
     assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
 
+// Given: a chat whose binding was written under the previous frame protocol (the core
+// and the bundle have both been updated since)
+// When: the run continues after a restart
+// Then: it resumes the same SDK session from its own copy (no refusal, nothing re-run, the
+// SDK's transcript carries the earlier turns), and the binding it saves names the current
+// protocol.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_of_the_previous_frame_protocol_resumes_the_same_session() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let run = rig.chat("sdk-protocol", &opening("PPPP-3333"));
+    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
+    let session_before =
+        binding_of(&rig.copy_of(run).expect("a copy exists"))["session_id"].clone();
+    sdk::suspend_all().await;
+    rig.settle().await;
+    let copy = rig.copy_of(run).expect("a planned stop keeps the copy");
+    assert_eq!(
+        binding_of(&copy)["versions"]["protocol"],
+        sdk::PROTOCOL_VERSION
+    );
+    rewrite_binding(&copy, |binding| {
+        binding["versions"]["protocol"] = Value::from(sdk::PROTOCOL_VERSION - 1);
+    });
+
+    turn(&rig, &mut events, run, "after the update").await;
+    let sent = rig.mock.requests();
+    assert_eq!(sent.len(), 2);
+    let body = sent[1].body["messages"].to_string();
+    assert!(
+        body.contains("PPPP-3333") && body.contains("after the update"),
+        "the SDK's own transcript carried the earlier turn"
+    );
+    let after = binding_of(&copy);
+    assert_eq!(after["session_id"], session_before, "the same SDK session");
+    assert_eq!(
+        after["versions"]["protocol"],
+        sdk::PROTOCOL_VERSION,
+        "the saved record now names the current protocol"
+    );
+    assert_eq!(rig.executed.count(), 0, "nothing was run again");
+
+    stop(&rig, &mut events, run).await;
+    rig.settle().await;
+    assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
 // Given: a chat whose core stopped for a restart (its copy is on disk, no process)
 // When: the run ends (it is stopped)
 // Then: the copy is removed with it, though no session was alive to remove it.

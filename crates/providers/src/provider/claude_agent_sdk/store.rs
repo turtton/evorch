@@ -23,8 +23,11 @@ use super::protocol::PROTOCOL_VERSION;
 pub(super) const BINDING_FORMAT: u32 = 1;
 const BINDING_FILE: &str = "binding.json";
 
-/// Who wrote the session: a resume under any other version could change what the
-/// SDK reads back, so it is refused.
+/// Who wrote the session: a resume under any other SDK, Claude Code or Node version could
+/// change what the SDK reads back, so it is refused. `protocol` is the frame format
+/// between the core and its bridge: it says nothing about the transcript copy, so a
+/// record written under another protocol still resumes (the bridge that is started is
+/// held to the current one at its handshake), and the next save records the current one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Versions {
     pub protocol: u32,
@@ -34,6 +37,11 @@ pub(super) struct Versions {
 }
 
 impl Versions {
+    /// The versions that decide what a transcript copy holds, without the frame protocol.
+    fn same_transcript_writer(&self, other: &Self) -> bool {
+        (&self.sdk, &self.claude_code, &self.node) == (&other.sdk, &other.claude_code, &other.node)
+    }
+
     pub(super) fn of(bundle: &super::bundle::BridgeBundle) -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
@@ -181,7 +189,7 @@ impl Binding {
                 RECOVER_VERSION,
             ));
         }
-        if self.versions != *now.versions {
+        if !self.versions.same_transcript_writer(now.versions) {
             return Err(refuse(
                 format!(
                     "The session of {run} was written by {:?}, this build runs {:?}.",
@@ -616,9 +624,44 @@ mod tests {
             ..versions()
         };
         assert!(reason(b.check_owner(&now(&newer, &alive))).contains("written by"));
+        for other in [
+            Versions {
+                sdk: "9".into(),
+                ..versions()
+            },
+            Versions {
+                node: "9".into(),
+                ..versions()
+            },
+            // A different protocol does not excuse a different writer.
+            Versions {
+                protocol: PROTOCOL_VERSION - 1,
+                claude_code: "9".into(),
+                ..versions()
+            },
+        ] {
+            assert!(reason(b.check_owner(&now(&other, &alive))).contains("written by"));
+        }
         let mut other = now(&v, &alive);
         other.model = "n";
         assert!(reason(b.check_owner(&other)).contains("differ"));
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_frame_protocol_still_resumes() {
+        let alive = |_: u32| false;
+        let mut b = binding();
+        b.versions.protocol = PROTOCOL_VERSION - 1;
+        let v = versions();
+        assert_eq!(b.check_owner(&now(&v, &alive)), Ok(()));
+        assert_eq!(b.check_host(&shapes(4)), Ok(()));
+        assert_eq!(
+            b.check_transcript(&Transcript::Found(b.sdk.clone().unwrap())),
+            Ok(())
+        );
+        // Every other check still holds for such a record.
+        b.pending = vec!["toolu_1".into()];
+        assert!(reason(b.check_owner(&now(&v, &alive))).contains("unanswered"));
     }
 
     #[test]
