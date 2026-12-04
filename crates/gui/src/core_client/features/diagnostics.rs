@@ -26,12 +26,13 @@ use workbench_protocol::{
     namespaces::diagnostics::{
         ContextMessage, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage,
         GetRunContext, GetRunUsage, GetUsageSummary, LiveUsage, RunContextOverview, RunUsage,
-        SystemStats, ThreadUsage, UsageFacets, UsageFilter, UsageRange, UsageTotals,
+        SystemStats, ThreadUsage, UsageFilter, UsageRange, UsageTotals,
     },
     operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
 };
 
+mod choices;
 mod context;
 mod filter;
 mod live;
@@ -96,6 +97,7 @@ enum Pending {
     Thread { generation: u64 },
     Run(GetRunUsage),
     Live { generation: u64 },
+    Choices { generation: u64 },
     Context { generation: u64, append: bool },
 }
 
@@ -109,8 +111,10 @@ pub struct DiagnosticsFeature {
     range: UsageRange,
     /// What the Overview, the Breakdown and the Live view count; kept while the tab is switched.
     filter: UsageFilter,
-    /// What the filter can be set to, from the latest summary (whatever its filter was).
-    facets: UsageFacets,
+    /// What the filter can be set to in the period: one set, whatever the filter is.
+    choices: choices::Choices,
+    /// The period the live usage in `live` was asked for.
+    live_range: UsageRange,
     basis: CostBasis,
     distribution: Group,
     group: Group,
@@ -158,7 +162,8 @@ impl Default for DiagnosticsFeature {
             view: View::default(),
             range: UsageRange::Last7Days,
             filter: UsageFilter::default(),
-            facets: UsageFacets::default(),
+            choices: choices::Choices::default(),
+            live_range: UsageRange::Last7Days,
             basis: CostBasis::default(),
             distribution: Group::Model,
             group: Group::Day,
@@ -448,6 +453,24 @@ impl DiagnosticsFeature {
         self.usage_request = Some(request);
     }
 
+    /// The choices of the filter for the period, asked once when no view has read them: the
+    /// view drawn is the Live view, which reads no summary. Nothing else asks for them.
+    fn keep_choices(&mut self, ctx: &mut FeatureContext<'_>) {
+        let request = self
+            .choices
+            .due(self.range)
+            .or_else(|| self.choices.ask_again());
+        if let Some(request) = request {
+            let tag = self.tag(Pending::Choices {
+                generation: self.choices.generation(),
+            });
+            ctx.query(
+                tag,
+                Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(request)),
+            );
+        }
+    }
+
     fn ask_usage_again(&mut self, ctx: &mut FeatureContext<'_>) {
         if let Some(request) = self.usage_request.clone() {
             let tag = self.tag(Pending::Usage {
@@ -535,6 +558,7 @@ impl DiagnosticsFeature {
                         }
                     });
                 if self.range != before {
+                    self.choices.range_changed(self.range);
                     self.counting_changed();
                 }
                 if let Some(data) = &self.usage {
@@ -583,11 +607,19 @@ impl DiagnosticsFeature {
         if filter::bar(
             ui,
             &mut self.filter,
-            &self.facets,
+            self.choices.facets(),
             ctx.cache(),
             selected.as_ref(),
         ) {
             self.counting_changed();
+        }
+        if let Some(text) = self.choices.failure().map(str::to_owned) {
+            ui.horizontal(|ui| {
+                ui.label(muted(format!("Filter choices could not be read: {text}")));
+                if ui.small_button("Retry").clicked() {
+                    self.choices.retry();
+                }
+            });
         }
         // The counts belong to the period of the summary, which the Live windows do not
         // follow, so only the Overview and the Breakdown say how many requests were left out.
@@ -660,6 +692,7 @@ impl DiagnosticsFeature {
                     live::Counting {
                         basis: self.basis,
                         filtered: !self.filter.is_empty(),
+                        range: self.live_range,
                     },
                 );
             });
@@ -844,7 +877,7 @@ impl Feature for DiagnosticsFeature {
         self.today_next = None;
         self.usage_read.forget();
         self.usage = None;
-        self.facets = UsageFacets::default();
+        self.choices.reset();
         self.usage_due = true;
         self.usage_next = None;
         self.thread_usage.forget();
@@ -871,6 +904,7 @@ impl Feature for DiagnosticsFeature {
                 self.thread_usage.read().event(view);
                 self.run_usage.event(view);
                 self.live_read.event(view);
+                self.choices.read().event(view);
             }
             DiagnosticsEvent::UsageChanged { change } => {
                 // The live usage changes with every request; the selected thread's only
@@ -928,6 +962,9 @@ impl Feature for DiagnosticsFeature {
                     Pending::Live { generation } => {
                         self.live_read.fail(generation, error.message);
                     }
+                    Pending::Choices { generation } => {
+                        self.choices.refused(generation, error.message);
+                    }
                     Pending::Context { generation, .. } => {
                         self.context_read.fail(generation, error.message);
                     }
@@ -941,9 +978,17 @@ impl Feature for DiagnosticsFeature {
                     self.usage_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
-                    self.facets = summary.facets.clone();
+                    self.choices
+                        .adopt(summary.range, &summary.to_day, &summary.facets);
                     self.usage = Some(UsageData::new(summary, self.basis));
                 }
+            }
+            (Pending::Choices { generation }, DiagnosticsReply::Usage(outcome)) => {
+                let summary = outcome
+                    .data
+                    .map(|summary| (summary.range, summary.to_day, summary.facets));
+                self.choices
+                    .answered(generation, &outcome.operation, summary);
             }
             (Pending::Today { generation }, DiagnosticsReply::Usage(outcome)) => {
                 if let Some(summary) =
@@ -966,6 +1011,11 @@ impl Feature for DiagnosticsFeature {
                     self.live_read
                         .accept(generation, &outcome.operation, outcome.data)
                 {
+                    self.choices.observe_day(&live.local_day);
+                    self.live_range = self
+                        .live_request
+                        .as_ref()
+                        .map_or(self.range, |request| request.range);
                     self.live = Some(live);
                 }
             }
@@ -1025,15 +1075,9 @@ impl Feature for DiagnosticsFeature {
         self.filter_bar(ui, ctx);
         if self.view == View::Live {
             let now = Instant::now();
-            // The choices of the filter come with the summary of the period, which the view
-            // shown reads for itself: nothing reads it while another view is drawn.
-            self.keep_usage(ctx, now);
+            self.keep_choices(ctx);
             self.keep_live(ctx, now);
-            let wake = [self.live_refresh_in(now), self.usage_refresh_in(now)]
-                .into_iter()
-                .flatten()
-                .min();
-            if let Some(wait) = wake {
+            if let Some(wait) = self.live_refresh_in(now) {
                 ui.ctx().request_repaint_after(wait);
             }
             self.live_body(ui);

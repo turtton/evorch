@@ -472,6 +472,15 @@ fn keep_live_at(feature: &mut DiagnosticsFeature, now: Instant) -> Vec<FeatureAc
     frame.actions
 }
 
+/// What `asked` returned that is a question of the live usage: the Live view also asks once for
+/// the choices of the filter when no other view has read them.
+fn live_reads(actions: Vec<FeatureAction>) -> Vec<FeatureAction> {
+    actions
+        .into_iter()
+        .filter(|action| live_query(action).is_some())
+        .collect()
+}
+
 fn live_screen() -> Harness<'static, Screen> {
     let mut screen = screen(Box::<DiagnosticsFeature>::default(), None);
     // Nothing but today's cost is asked while the Live view is not drawn.
@@ -568,7 +577,7 @@ fn a_busy_run_does_not_set_the_pace_of_the_live_reads() {
 #[test]
 fn the_live_view_draws_the_recent_pace_and_forecasts_without_a_refresh_button() {
     let mut screen = live_screen();
-    let actions = asked(&mut screen);
+    let actions = live_reads(asked(&mut screen));
     let [action] = actions.as_slice() else {
         panic!("one live read was expected, got {}", actions.len());
     };
@@ -606,7 +615,7 @@ fn the_live_view_draws_the_recent_pace_and_forecasts_without_a_refresh_button() 
 #[test]
 fn the_live_view_marks_lower_bounds_where_the_ledger_lacks_a_price() {
     let mut screen = live_screen();
-    let actions = asked(&mut screen);
+    let actions = live_reads(asked(&mut screen));
     let get = live_query(&actions[0]).unwrap().clone();
     let mut live = live_fixture();
     live.minutes[LIVE_USAGE_MINUTES - 1].unpriced_tokens = 7;
@@ -702,7 +711,7 @@ fn the_live_view_shows_provider_quota_without_codex_or_ledger_history() {
     let mut screen = screen(Box::new(feature), None);
     asked(&mut screen);
     screen.get_by_label("Live").click();
-    let actions = asked(&mut screen);
+    let actions = live_reads(asked(&mut screen));
     let get = live_query(&actions[0]).unwrap().clone();
     answer(
         &mut screen,

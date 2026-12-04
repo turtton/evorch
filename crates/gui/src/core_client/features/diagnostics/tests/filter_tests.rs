@@ -4,7 +4,9 @@
 use super::*;
 use workbench_protocol::{
     ids::ProjectId,
-    namespaces::diagnostics::{CurrentCost, GetLiveUsage, LiveUsage, UsageFacets, UsageModelRef},
+    namespaces::diagnostics::{
+        CurrentCost, GetLiveUsage, LiveUsage, UsageChange, UsageFacets, UsageModelRef,
+    },
 };
 
 fn facets() -> UsageFacets {
@@ -331,24 +333,19 @@ fn a_filter_change_asks_the_live_usage_at_once_and_drops_the_old_answer() {
     let opened = asked(&mut screen);
     let first = live_asks(&opened);
     assert_eq!(first.len(), 1, "{opened:?}");
+    assert!(
+        summaries(&opened)
+            .iter()
+            .all(|get| get.range == UsageRange::Today),
+        "the Overview handed its choices over; only the footer's read of today is asked: {opened:?}"
+    );
     assert!(first[0].1.filter.is_empty());
 
     pick_model(&mut screen, "openai / gpt");
     let changed = asked(&mut screen);
-    // The choices of the filter come with the summary, which the drawn view reads for itself.
-    let summaries: Vec<_> = changed
-        .iter()
-        .filter(|action| {
-            matches!(
-                query_of(action),
-                Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(_))
-            )
-        })
-        .collect();
-    assert_eq!(summaries.len(), 1, "{changed:?}");
-    assert_eq!(
-        summary_of(summaries[0]).filter.model.as_deref(),
-        Some("gpt")
+    assert!(
+        summaries(&changed).is_empty(),
+        "the choices are held for the period and a filter is no reason to read them: {changed:?}"
     );
     let second = live_asks(&changed);
     assert_eq!(second.len(), 1, "{changed:?}");
@@ -451,11 +448,11 @@ fn busy_live(get: &GetLiveUsage) -> FeatureReply {
     for minute in &per_minute {
         usage::add(&mut today, minute);
     }
-    let day_start_ms = 1_770_681_600_000;
+    let day_start_ms = 1_792_454_400_000;
     let live = LiveUsage {
         as_of_ms: day_start_ms + 15 * 3_600_000,
         minutes: per_minute,
-        local_day: "2026-02-10".into(),
+        local_day: "2026-10-20".into(),
         day_start_ms,
         day_end_ms: day_start_ms + 24 * 3_600_000,
         month: share_of(&today, 1_200),
@@ -652,39 +649,248 @@ fn a_reconnect_in_the_live_view_brings_the_filter_choices_back() {
     screen.get_by_role_and_label(Role::Button, "Remove filter Model: anthropic / opus");
 }
 
-// Given: a summary asked in the Live view under one filter / When: the filter changes twice
-//        and the first answer arrives last
-// Then: it is dropped: neither its figures nor its choices replace the newer ones
-#[test]
-fn a_late_summary_of_an_earlier_filter_is_dropped_in_the_live_view() {
-    let mut screen = with_facets();
-    button(&mut screen, "Live");
-    asked(&mut screen);
-    pick_model(&mut screen, "anthropic / opus");
-    let first = asked(&mut screen);
-    let opus = first
+/// The summaries asked in `actions` for the tab (not the footer's read of today).
+fn summaries(actions: &[FeatureAction]) -> Vec<GetUsageSummary> {
+    actions
         .iter()
-        .find_map(|action| match query_of(action) {
-            Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(get)) => {
-                Some((action.tag, get.clone()))
+        .filter_map(|action| match query_of(action) {
+            Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(get))
+                if get.range != UsageRange::Today =>
+            {
+                Some(get.clone())
             }
             _ => None,
         })
-        .expect("the summary under the first filter");
-    button(&mut screen, "Remove filter Model: anthropic / opus");
+        .collect()
+}
+
+fn choices_roles(screen: &mut Harness<'_, Screen>) -> Vec<String> {
+    screen
+        .state_mut()
+        .feature
+        .as_diagnostics()
+        .unwrap()
+        .choices
+        .facets()
+        .roles
+        .clone()
+}
+
+// Given: the choices of a period handed over by the Overview
+// When: the Live view is opened, redrawn, filtered, switched to the other cost basis and
+//       told that usage changed
+// Then: no summary is read for them, whatever the reason; only the Live usage is asked
+#[test]
+fn the_live_view_reads_no_summary_while_the_choices_of_the_period_are_held() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
+    let opened = asked(&mut screen);
+    assert!(summaries(&opened).is_empty(), "{opened:?}");
+    let (tag, live) = live_asks(&opened).pop().expect("Live asks");
+    answer(&mut screen, tag, live_reply(&live, 3));
+    steps(&mut screen);
+
+    pick_model(&mut screen, "anthropic / opus");
+    button(&mut screen, "Current price");
+    screen
+        .state_mut()
+        .feature
+        .event(&UiEvent::Diagnostics(DiagnosticsEvent::UsageChanged {
+            change: UsageChange {
+                all_runs: true,
+                runs: Vec::new(),
+            },
+        }));
+    steps(&mut screen);
+    let now = asked(&mut screen);
+    assert!(summaries(&now).is_empty(), "{now:?}");
+    assert!(!live_asks(&now).is_empty(), "the Live usage is asked again");
+    assert_eq!(choices_roles(&mut screen), ["reviewer", "worker"]);
+}
+
+// Given: the choices of the last 7 days / When: the period is changed in the Live view
+// Then: the choices of another period are not offered; they are asked once, without any
+//       filter, while the Live usage shows at once; they are held after the answer, and the
+//       way back to the first period asks them once more
+#[test]
+fn the_choices_follow_the_period_and_are_asked_once_for_each() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
     asked(&mut screen);
 
-    let mut late = summary_reply(&opus.1, 99, 0);
+    pick(&mut screen, 0, "Last 30 days");
+    let now = asked(&mut screen);
+    let ours = summaries(&now);
+    assert_eq!(ours.len(), 1, "{now:?}");
+    assert_eq!(ours[0].range, UsageRange::Last30Days);
+    assert!(
+        ours[0].filter.is_empty(),
+        "the choices do not depend on a filter"
+    );
+    assert!(
+        choices_roles(&mut screen).is_empty(),
+        "no other period\'s choices"
+    );
+    let (live_tag, live) = live_asks(&now).pop().expect("Live asks at once");
+    answer(&mut screen, live_tag, live_reply(&live, 5));
+    screen.get_by_label("Burn rate");
+    assert!(
+        !choices_roles(&mut screen).is_empty() || summaries(&asked(&mut screen)).is_empty(),
+        "the Live usage did not wait for the choices"
+    );
+
+    let tag = now
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(_))
+            )
+        })
+        .expect("the choices are asked")
+        .tag;
+    answer(&mut screen, tag, summary_reply(&ours[0], 4, 0));
+    steps(&mut screen);
+    assert_eq!(choices_roles(&mut screen), ["reviewer", "worker"]);
+    assert!(
+        summaries(&asked(&mut screen)).is_empty(),
+        "held: not asked again"
+    );
+
+    pick(&mut screen, 0, "Last 7 days");
+    let back = summaries(&asked(&mut screen));
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].range, UsageRange::Last7Days);
+}
+
+// Given: the Live view opened before any summary was answered, and an answer for the
+//        choices that arrives after the Overview's summary did
+// Then: the choices of the Overview are the ones held and the late answer replaces nothing
+#[test]
+fn a_late_answer_for_the_choices_never_replaces_the_choices_held() {
+    let mut screen = screen(Box::<DiagnosticsFeature>::default(), Some("t1"));
+    let first = asked(&mut screen);
+    let overview = summary_of(&first[1]).clone();
+    let overview_tag = first[1].tag;
+    button(&mut screen, "Live");
+    let now = asked(&mut screen);
+    let ours = summaries(&now);
+    assert_eq!(ours.len(), 1, "the choices are asked once: {now:?}");
+    let choices_tag = now
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(_))
+            )
+        })
+        .unwrap()
+        .tag;
+    steps(&mut screen);
+    assert!(
+        summaries(&asked(&mut screen)).is_empty(),
+        "not once per frame"
+    );
+
+    answer(&mut screen, overview_tag, summary_reply(&overview, 4, 0));
+    let mut late = summary_reply(&ours[0], 99, 0);
     if let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(outcome)))) =
         &mut late
     {
         outcome.data.as_mut().unwrap().facets.roles = vec!["late-role".into()];
     }
-    answer(&mut screen, opus.0, late);
-    let feature = screen.state_mut().feature.as_diagnostics().unwrap();
-    assert!(feature.usage.is_none(), "no figures of the old filter");
+    answer(&mut screen, choices_tag, late);
+    assert_eq!(choices_roles(&mut screen), ["reviewer", "worker"]);
+}
+
+// Given: a summary of the Overview still on its way / When: the filter changes in the Live view
+//        and the old answer arrives
+// Then: neither its figures nor its choices are adopted
+#[test]
+fn a_late_summary_of_an_earlier_filter_is_not_adopted() {
+    let mut screen = with_facets();
+    pick_model(&mut screen, "anthropic / opus");
+    let first = asked(&mut screen);
+    let opus = summaries(&first)
+        .pop()
+        .expect("the summary under the first filter");
+    let tag = first.last().unwrap().tag;
+    button(&mut screen, "Live");
+    asked(&mut screen);
+    button(&mut screen, "Remove filter Model: anthropic / opus");
+    asked(&mut screen);
+
+    let mut late = summary_reply(&opus, 99, 0);
+    if let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::Usage(outcome)))) =
+        &mut late
+    {
+        outcome.data.as_mut().unwrap().facets.roles = vec!["late-role".into()];
+    }
+    answer(&mut screen, tag, late);
     assert!(
-        !feature.facets.roles.contains(&"late-role".to_owned()),
-        "no choices of the old filter either"
+        screen
+            .state_mut()
+            .feature
+            .as_diagnostics()
+            .unwrap()
+            .usage
+            .is_none()
     );
+    assert_eq!(choices_roles(&mut screen), ["reviewer", "worker"]);
+}
+
+// Given: the Live view whose choices are held for one local day / When: a Live answer names
+//        the next day
+// Then: the choices are asked once more, for the period of the new day
+#[test]
+fn the_choices_are_asked_again_when_the_ledgers_day_changes() {
+    let mut screen = with_facets();
+    button(&mut screen, "Live");
+    let opened = asked(&mut screen);
+    let (tag, live) = live_asks(&opened).pop().expect("Live asks");
+    let mut next_day = live_reply(&live, 1);
+    if let FeatureReply::Query(Ok(QueryReply::Diagnostics(DiagnosticsReply::LiveUsage(outcome)))) =
+        &mut next_day
+    {
+        outcome.data.as_mut().unwrap().local_day = "2026-10-21".into();
+    }
+    answer(&mut screen, tag, next_day);
+    steps(&mut screen);
+    let now = asked(&mut screen);
+    assert_eq!(summaries(&now).len(), 1, "{now:?}");
+    steps(&mut screen);
+    assert!(summaries(&asked(&mut screen)).is_empty());
+}
+
+// Given: the choices could not be read / When: the failure is shown and Retry is pressed
+// Then: they are asked again once, not on every frame before
+#[test]
+fn a_failed_read_of_the_choices_is_shown_and_asked_again_only_on_retry() {
+    let mut screen = screen(Box::<DiagnosticsFeature>::default(), Some("t1"));
+    asked(&mut screen);
+    button(&mut screen, "Live");
+    let now = asked(&mut screen);
+    let tag = now
+        .iter()
+        .find(|action| {
+            matches!(
+                query_of(action),
+                Query::Diagnostics(DiagnosticsQuery::GetUsageSummary(get)) if get.range != UsageRange::Today
+            )
+        })
+        .expect("the choices are asked")
+        .tag;
+    screen.state_mut().feature.reply(
+        tag,
+        FeatureReply::Query(Err(FeatureError::new("no storage"))),
+    );
+    steps(&mut screen);
+    screen.get_by_label_contains("Filter choices could not be read");
+    steps(&mut screen);
+    assert!(
+        summaries(&asked(&mut screen)).is_empty(),
+        "not on every frame"
+    );
+    button(&mut screen, "Retry");
+    assert_eq!(summaries(&asked(&mut screen)).len(), 1);
 }
