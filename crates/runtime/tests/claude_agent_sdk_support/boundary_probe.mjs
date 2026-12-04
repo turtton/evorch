@@ -67,6 +67,45 @@ function pendingOnDisk(id, callId) {
   });
 }
 
+function toolServer(label, dispatch) {
+  let callbacks = 0;
+  const catalog = [{ name: "read", description: spec.tool_description, input_schema: spec.tool_schema }];
+  return createEvorchServer({ catalog, async onCall({ toolUseId, name, input: args }) {
+    // Even when MCP converts the rejection to a JSON-RPC error, Rust must see the attempt.
+    trace.push({ type: "callback", label, toolUseId, name, args });
+    assert.equal(++callbacks, 1, "unexpected MCP callback");
+    return dispatch({ toolUseId, name, args });
+  }});
+}
+
+async function replayAfterNewCallback() {
+  // Inject only MCP requests, not a second inference or a fabricated SDK observation.
+  const originalId = "toolu_mock2a";
+  const newId = "toolu_mock3a";
+  for (const [label, ids] of [["original", [originalId]], ["resumed", [newId, originalId]]]) {
+    let dispatched = 0;
+    const server = toolServer(label, () => {
+      dispatched++;
+      return { content: [] };
+    });
+    let reply;
+    const transport = { send: (response) => reply(response) };
+    await server.connect(transport);
+    for (const [id, toolUseId] of ids.entries()) {
+      const response = Promise.withResolvers();
+      reply = response.resolve;
+      transport.onmessage({ jsonrpc: "2.0", id, method: "tools/call", params: {
+        name: "read", arguments: { path: "fixture" }, _meta: { "claudecode/toolUseId": toolUseId },
+      } });
+      const result = await response.promise;
+      if (id === 0) assert.deepEqual(result.result, { content: [] });
+      else assert.equal(result.error?.code, -32603);
+    }
+    assert.equal(dispatched, 1);
+    await server.close();
+  }
+}
+
 function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume, auto = false, noSlash = false,
     unsnapshotted = false, interrupted = false, onTool }) {
   const id = resume ?? randomUUID();
@@ -88,12 +127,8 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
     wake?.();
     return { uuid, promise };
   }
-  let callbacks = 0;
   let queued;
-  const catalog = [{ name: "read", description: spec.tool_description, input_schema: spec.tool_schema }];
-  const server = createEvorchServer({ catalog, async onCall({ toolUseId, name, input: args }) {
-    assert.equal(++callbacks, 1, "unexpected MCP callback");
-    trace.push({ type: "callback", label, toolUseId, name, args });
+  const server = toolServer(label, async ({ toolUseId, name, args }) => {
     if (onTool) return onTool({ toolUseId, name, args });
     trace.push({ type: "host-dispatch", label, toolUseId });
     if (spec.mode === "queue-image") {
@@ -106,7 +141,7 @@ function session({ label, model = spec.sonnet, prompt = spec.old_prompt, resume,
     if (spec.mode === "tool-image") content.push({ type: "image", mimeType: "image/png", data: spec.png });
     trace.push({ type: "tool-reply", toolUseId, path: args.path });
     return { content };
-  }});
+  });
   const connect = server.connect.bind(server);
   server.connect = (transport) => {
     const send = transport.send.bind(transport);
@@ -199,13 +234,17 @@ async function crash() {
 try {
   const toolCall = ' [call-tool:read:{"path":"fixture"}]';
   const held = Promise.withResolvers();
-  const s = session({ label: "original", auto: spec.mode === "pressure-enabled", noSlash: spec.mode === "compact-literal",
+  const s = spec.mode === "interrupted-callback-mutation" ? null : session({
+    label: "original", auto: spec.mode === "pressure-enabled", noSlash: spec.mode === "compact-literal",
     unsnapshotted: spec.mode === "switch-snapshot-start",
     onTool: spec.mode === "interrupted" ? (call) => {
       held.resolve(call);
       return new Promise(() => {}); // No host result, not even an error, before the interruption.
     } : undefined });
   switch (spec.mode) {
+    case "interrupted-callback-mutation":
+      await replayAfterNewCallback();
+      break;
     case "ordinary-image":
       await s.turn("image-only", [image(spec.png)]);
       await s.turn("ordered", [text("ORD-left"), image(spec.png), text("ORD-right")]);

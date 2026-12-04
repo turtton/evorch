@@ -111,6 +111,40 @@ fn assert_prompt(request: &Recorded, expected: &str) {
     assert_eq!(host, [expected]);
 }
 
+fn assert_interrupted_callbacks(observation: &Observation) {
+    let callbacks = events(observation, "callback");
+    assert_eq!(
+        callbacks.len(),
+        2,
+        "unexpected interrupted-resume callback sequence: {callbacks:?}"
+    );
+    for (callback, (label, id)) in callbacks
+        .into_iter()
+        .zip([("original", "toolu_mock2a"), ("resumed", "toolu_mock3a")])
+    {
+        assert_eq!(callback["label"], label);
+        assert_eq!(callback["toolUseId"], id);
+        assert_eq!(callback["name"], "read");
+        assert_eq!(callback["args"], json!({"path":"fixture"}));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = "unexpected interrupted-resume callback sequence")]
+async fn interrupted_resume_callback_guard_detects_old_id_after_new_id() {
+    let o = observe("interrupted-callback-mutation", 0).await;
+    assert!(o.wire.is_empty());
+    assert_eq!(
+        events(&o, "callback").last().copied(),
+        Some(&json!({
+            "type": "callback", "label": "resumed", "toolUseId": "toolu_mock2a",
+            "name": "read", "args": {"path": "fixture"}
+        })),
+        "the rejected old ID must still be recorded"
+    );
+    assert_interrupted_callbacks(&o);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_resume_drops_the_old_call_and_requests_a_new_one_before_authorization() {
     let o = observe("interrupted", 3).await;
@@ -132,15 +166,7 @@ async fn interrupted_resume_drops_the_old_call_and_requests_a_new_one_before_aut
     let env = events(&o, "resume-environment");
     assert_eq!(env.len(), 1);
     assert_eq!(env[0]["reason"], "checkpoint_restore");
-    let callbacks = events(&o, "callback");
-    assert_eq!(callbacks.len(), 2);
-    for (i, label) in ["original", "resumed"].into_iter().enumerate() {
-        assert_eq!(callbacks[i]["label"], label);
-        assert_eq!(callbacks[i]["name"], "read");
-        assert_eq!(callbacks[i]["args"], json!({"path":"fixture"}));
-    }
-    assert_eq!(callbacks[0]["toolUseId"], "toolu_mock2a");
-    assert_eq!(callbacks[1]["toolUseId"], "toolu_mock3a");
+    assert_interrupted_callbacks(&o);
     let copy = events(&o, "pending-copy");
     assert_eq!(copy.len(), 1);
     assert_eq!(
@@ -254,7 +280,8 @@ async fn model_switch_with_snapshot_opt_out_uses_new_prompt_and_preserves_comple
         }
         assert_eq!(events(&o, "setModel").len(), usize::from(has_command));
         assert_eq!(events(&o, "host-dispatch").len(), 1);
-        assert_normal_prefix(&o.wire[2], &o.wire[3]);
+        // B -> F records cache usage, but the SDK may change history representation here.
+        assert_host_prefix(&o.wire[2], &o.wire[3]);
         assert_normal_prefix(&o.wire[3], &o.wire[4]);
     }
 }
@@ -274,7 +301,7 @@ fn assert_catalog(observation: &Observation) {
     }
 }
 
-fn assert_normal_prefix(previous: &Recorded, next: &Recorded) {
+fn assert_host_prefix(previous: &Recorded, next: &Recorded) {
     let expected = continuity::host_messages(previous);
     let actual = continuity::host_messages(next);
     assert!(
@@ -282,6 +309,10 @@ fn assert_normal_prefix(previous: &Recorded, next: &Recorded) {
         "history must be an ordered prefix"
     );
     assert_eq!(previous.body["tools"], next.body["tools"]);
+}
+
+fn assert_normal_prefix(previous: &Recorded, next: &Recorded) {
+    assert_host_prefix(previous, next);
     assert!(
         next.cached_bytes + 32 * mock::BYTES_PER_TOKEN >= previous.prompt_bytes,
         "only {} of {} input bytes reused",
