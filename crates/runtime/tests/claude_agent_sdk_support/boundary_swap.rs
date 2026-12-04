@@ -1,7 +1,9 @@
 //! Kill the whole old SDK session while a tool call is pending, prepare a new one under a
 //! new ID, and send the host's boundary input B and then N. Raw SDK observation of what the
 //! pin does at such a boundary; no product code builds, sends or records it.
-use super::boundary::{Checkpoint, Harness, Proc, Ran, processes_naming, still_running};
+use super::boundary::{
+    Checkpoint, Harness, Proc, Ran, processes_naming, still_running, wait_until_gone,
+};
 use super::claude_agent_sdk_support::mock::Recorded;
 use serde_json::{Value, json};
 
@@ -26,11 +28,13 @@ pub struct Swap {
     pub wire: Vec<Recorded>,
     pub boundary_text: String,
     pub requests_after_kill: usize,
+    pub requests_after_tree_gone: usize,
     pub old_processes_at_kill: usize,
     pub old_processes_after_kill: usize,
     pub new_processes_at_ready: usize,
-    /// The old probe's process tree before the kill; those of it still running the moment
-    /// `kill_and_wait` returned; and those still running after the new session finished.
+    /// The old probe's process tree before the kill; those of it still running at the first
+    /// look after `Harness::run` returned (the leader was waited for, stderr was read to its
+    /// end, the ledger reaped); and those still running after the new session finished.
     pub old_tree: Vec<Proc>,
     pub old_tree_running_after_kill: Vec<Proc>,
     pub old_tree_running_at_end: usize,
@@ -50,14 +54,13 @@ pub async fn observe_swap() -> Swap {
     let held = old.checkpoint("held").clone();
     let old_session = session(&held);
     let requests_after_kill = harness.mock.requests().len();
-    // `kill_and_wait` waits for the leader; the rest of the tree may still be dying (bwrap's
-    // `--die-with-parent`). Record who, then wait until the whole tree is gone, before the new
-    // session is started.
-    let old_tree_running_after_kill = still_running(&old.tree_at_kill);
-    while !still_running(&old.tree_at_kill).is_empty() {
-        // Not children of this process, so nothing signals their exit; nextest bounds a hang.
-        std::thread::yield_now();
-    }
+    // `Harness::run` waited for the leader; the rest of the tree may still be dying (bwrap's
+    // `--die-with-parent`). Record who is left at the first look, then wait until the whole
+    // tree is gone, before the new session is started.
+    let old_tree_running_after_kill = still_running(&old.tree_at_kill)
+        .unwrap_or_else(|e| panic!("old process tree unobservable: {e}"));
+    wait_until_gone(&old.tree_at_kill).await;
+    let requests_after_tree_gone = harness.mock.requests().len();
     let old_processes_after_kill = processes_naming(&old_session);
     let boundary_text = boundary_text(held.info["tool_use_id"].as_str().unwrap());
     let new = harness
@@ -82,8 +85,11 @@ pub async fn observe_swap() -> Swap {
         wire: harness.mock.requests(),
         boundary_text,
         requests_after_kill,
+        requests_after_tree_gone,
         old_processes_after_kill,
-        old_tree_running_at_end: still_running(&old_tree).len(),
+        old_tree_running_at_end: still_running(&old_tree)
+            .unwrap_or_else(|e| panic!("old process tree unobservable: {e}"))
+            .len(),
         old_tree,
         old_tree_running_after_kill,
     }

@@ -646,6 +646,10 @@ async fn killed_pending_session_is_reclaimed_before_a_new_id_serves_b_and_n() {
     // Old side: the call was pending (baseline + the request that issued it), then killed.
     assert_eq!(held.requests, 2);
     assert_eq!(swap.requests_after_kill, 2, "no inference after the kill");
+    assert_eq!(
+        swap.requests_after_tree_gone, 2,
+        "no inference while the old tree was dying"
+    );
     assert!(
         swap.old_processes_at_kill > 0,
         "positive control for the scan"
@@ -657,21 +661,21 @@ async fn killed_pending_session_is_reclaimed_before_a_new_id_serves_b_and_n() {
     // The scan above only sees command lines that name the session. The whole tree taken
     // before the kill (by parent links and process group, command lines not consulted) must
     // be gone before anything of the new session starts: `observe_swap` waits for that, and
-    // nothing of it is back after the new session ran. Who was still dying the moment
-    // `kill_and_wait` returned is recorded, not required to be empty.
+    // nothing of it is back after the new session ran. Who was still dying at the first look
+    // after `Harness::run` returned is recorded, not required to be empty.
     let old_session = held.info["session_id"].as_str().unwrap();
     let exe = |p: &boundary::Proc| {
         p.cmdline
-            .split_whitespace()
-            .next()
+            .as_deref()
+            .and_then(|c| c.split_whitespace().next())
             .and_then(|path| path.rsplit('/').next())
-            .unwrap_or_default()
+            .unwrap_or("(cmdline unreadable)")
             .to_owned()
     };
     let nameless: Vec<_> = swap
         .old_tree
         .iter()
-        .filter(|p| !p.cmdline.contains(old_session))
+        .filter(|p| p.cmdline.is_some() && !p.names(old_session))
         .collect();
     assert!(
         swap.old_tree.len() >= 3 && !nameless.is_empty(),
@@ -680,7 +684,7 @@ async fn killed_pending_session_is_reclaimed_before_a_new_id_serves_b_and_n() {
     );
     assert_eq!(swap.old_tree_running_at_end, 0);
     eprintln!(
-        "0d old tree before the kill: {:?} ({} never name the session); still running the moment kill_and_wait returned: {:?}; after the wait: 0",
+        "0d old tree before the kill: {:?} ({} never name the session); still running at the first look after the harness returned: {:?}; after the wait: 0",
         swap.old_tree.iter().map(exe).collect::<Vec<_>>(),
         nameless.len(),
         swap.old_tree_running_after_kill
@@ -995,54 +999,108 @@ async fn quoted_command_samples_reach_the_model_as_ordinary_data() {
     }
 }
 
-/// Negative control for the process-tree check of the boundary observation: when the leader
-/// is killed but a descendant that never names the session survives, the command-line scan
-/// is blind to it and the tree check reports it.
-#[test]
-fn process_tree_check_reports_a_surviving_descendant_that_never_names_the_session() {
-    use std::io::BufRead;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let marker = "0d0d0d0d-0d0d-4d0d-8d0d-0d0d0d0d0d0d";
-    let mut leader = Command::new("sh")
-        .args(["-c", &format!("sleep 600 & echo $!; wait # {marker}")])
-        .stdout(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    std::io::BufReader::new(leader.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let descendant: u32 = line.trim().parse().unwrap();
-    // The shell forks before it execs `sleep`; until then the child still carries the shell's
-    // command line. Nothing signals the exec, so yield until the command line changes.
-    while std::fs::read(format!("/proc/{descendant}/cmdline"))
-        .is_ok_and(|c| String::from_utf8_lossy(&c).contains(marker))
-    {
-        std::thread::yield_now();
+/// A leader shell with one descendant that never names the marker, and the only write end of
+/// the pipe the descendant waits on. Dropping it (also while unwinding) closes that end and
+/// reaps the leader through its own `Child` handle; no process is ever signalled by number.
+struct EofFixture {
+    leader: Option<std::process::Child>,
+    gate: Option<std::io::PipeWriter>,
+}
+
+impl EofFixture {
+    /// Spawn the leader (a process group of its own, marker in its command line only). The
+    /// descendant is a second shell that, once it has exec'd, prints its own pid, then reads
+    /// the gate (the leader's stdin, passed on explicitly) until EOF. Returns the fixture,
+    /// the descendant's pid and the reader that carries its ready line.
+    fn start(marker: &str) -> (Self, u32, std::io::BufReader<std::process::ChildStdout>) {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let (gate_reader, gate) = std::io::pipe().unwrap();
+        let mut fixture = Self {
+            leader: None,
+            gate: Some(gate),
+        };
+        let mut leader = Command::new("sh")
+            .arg("-c")
+            .arg(format!("sh -c \"$0\" <&0 & wait # {marker}"))
+            .arg("echo $$; read _")
+            .stdin(Stdio::from(gate_reader))
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut ready = std::io::BufReader::new(leader.stdout.take().unwrap());
+        fixture.leader = Some(leader);
+        let mut line = String::new();
+        ready.read_line(&mut line).unwrap();
+        let descendant = line.trim().parse().unwrap();
+        (fixture, descendant, ready)
     }
-    let tree = boundary::process_tree(leader.id());
-    assert!(tree.iter().any(|p| p.pid == leader.id()));
-    let sleeper = tree.iter().find(|p| p.pid == descendant).unwrap();
-    assert!(!sleeper.cmdline.contains(marker));
-    assert_eq!(boundary::still_running(&tree).len(), tree.len());
-    leader.kill().unwrap();
-    leader.wait().unwrap();
+
+    fn leader_pid(&self) -> u32 {
+        self.leader.as_ref().unwrap().id()
+    }
+
+    /// End only the leader, through the handle that owns it, and reap it.
+    fn end_leader(&mut self) {
+        let mut leader = self.leader.take().unwrap();
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+    }
+
+    fn close_gate(&mut self) {
+        self.gate = None;
+    }
+}
+
+impl Drop for EofFixture {
+    fn drop(&mut self) {
+        self.gate = None;
+        if let Some(mut leader) = self.leader.take() {
+            let _ = leader.kill();
+            let _ = leader.wait();
+        }
+    }
+}
+
+/// Negative control for the process-tree check of the boundary observation: when the leader
+/// is ended but a descendant that never names the marker survives, the command-line scan is
+/// blind to it and the tree check reports it. The descendant ends only when the test closes
+/// the write end of the pipe it waits on.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_tree_check_reports_a_surviving_descendant_that_never_names_the_marker() {
+    static NEXT_MARKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let marker = format!(
+        "0d-marker-{}-{}",
+        std::process::id(),
+        NEXT_MARKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let (mut fixture, descendant, _ready) = EofFixture::start(&marker);
+    let tree = boundary::process_tree(fixture.leader_pid()).unwrap();
+    let leader = tree
+        .iter()
+        .find(|p| p.pid == fixture.leader_pid())
+        .unwrap()
+        .clone();
+    let sleeper = tree.iter().find(|p| p.pid == descendant).unwrap().clone();
+    assert!(leader.names(&marker));
+    assert!(sleeper.cmdline.is_some() && !sleeper.names(&marker));
+    assert_eq!(boundary::still_running(&tree).unwrap().len(), tree.len());
+
+    fixture.end_leader();
     assert_eq!(
-        boundary::processes_naming(marker),
+        boundary::processes_naming(&marker),
         0,
-        "the command-line scan no longer sees anything"
+        "the command-line scan sees nothing"
     );
-    let survivors = boundary::still_running(&tree);
-    let survived = survivors.iter().any(|p| p.pid == descendant);
-    Command::new("sh")
-        .args(["-c", &format!("kill -9 {descendant}")])
-        .status()
-        .unwrap();
+    let survivors = boundary::still_running(&tree).unwrap();
     assert!(
-        survived,
-        "the tree check must report the surviving descendant"
+        survivors.contains(&sleeper) && !survivors.contains(&leader),
+        "the tree check reports the surviving descendant: {survivors:?}"
     );
-    assert!(survivors.iter().all(|p| p.pid != leader.id()));
+
+    fixture.close_gate();
+    boundary::wait_until_gone(&tree).await;
+    assert!(boundary::still_running(&tree).unwrap().is_empty());
 }
