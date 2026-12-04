@@ -24,7 +24,7 @@ use workbench_protocol::{
         diagnostics::RunUsage,
         execution::{CacheMissNoticeView, RunDetail, RunLifecycle, RunSource},
     },
-    views::{QuestionTarget, RunContextUsage},
+    views::{QuestionTarget, RunContextUsage, RunPhase, RunWaitingKind},
 };
 
 const DRILL_HINT: &str = "Show this run's subagents";
@@ -163,6 +163,8 @@ pub(super) fn is_stoppable(run: &RunDetail) -> bool {
 pub(super) struct Shown {
     pub phase: ThreadRunPhase,
     pub questions: usize,
+    /// A running run whose model request waits for a free slot of its provider.
+    pub provider_slot: bool,
 }
 
 /// A live run is shown as the core's projection holds it now, which also carries an approval
@@ -190,12 +192,20 @@ pub(super) fn shown(run: &RunDetail, cache: &Cache) -> Shown {
     } else {
         0
     };
-    Shown { phase, questions }
+    let provider_slot = summary.phase == RunPhase::Running
+        && summary.waiting_kind == Some(RunWaitingKind::ProviderCapacity);
+    Shown {
+        phase,
+        questions,
+        provider_slot,
+    }
 }
 
 pub(super) fn status_text(run: &RunDetail, shown: Shown) -> String {
     let mut status = if run.lifecycle == RunLifecycle::Recovering {
         "Waiting for recovery".to_owned()
+    } else if shown.provider_slot {
+        "Waiting for provider slot".to_owned()
     } else {
         phase_label(shown.phase).to_owned()
     };
