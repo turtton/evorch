@@ -26,7 +26,7 @@ use workbench_protocol::{
     namespaces::diagnostics::{
         ContextMessage, DiagnosticsEvent, DiagnosticsQuery, DiagnosticsReply, GetLiveUsage,
         GetRunContext, GetRunUsage, GetUsageSummary, LiveUsage, RunContextOverview, RunUsage,
-        ThreadUsage, UsageRange, UsageTotals,
+        SystemStats, ThreadUsage, UsageRange, UsageTotals,
     },
     operation::OperationState,
     queries::{PageRequest, Query, QueryReply},
@@ -100,6 +100,8 @@ enum Pending {
 
 pub struct DiagnosticsFeature {
     pub quotas: quota::Quotas,
+    /// The core machine's latest reading, the one the footer shows; replaced by each event.
+    system_stats: Option<SystemStats>,
     next_tag: u64,
     pending: BTreeMap<u64, Pending>,
     view: View,
@@ -144,6 +146,7 @@ impl Default for DiagnosticsFeature {
     fn default() -> Self {
         Self {
             quotas: quota::Quotas::default(),
+            system_stats: None,
             next_tag: 0,
             pending: BTreeMap::new(),
             view: View::default(),
@@ -193,6 +196,11 @@ fn range_label(range: UsageRange) -> &'static str {
 }
 
 impl DiagnosticsFeature {
+    /// The core machine's latest reading; `None` before the first one of this connection.
+    pub fn system_stats(&self) -> Option<&SystemStats> {
+        self.system_stats.as_ref()
+    }
+
     pub fn today_cost(&self) -> Option<String> {
         self.today
             .as_ref()
@@ -754,6 +762,7 @@ impl Feature for DiagnosticsFeature {
 
     fn reset(&mut self) {
         self.quotas = quota::Quotas::default();
+        self.system_stats = None;
         self.pending.clear();
         self.today_read.forget();
         self.today = None;
@@ -795,7 +804,12 @@ impl Feature for DiagnosticsFeature {
                 self.run_usage.notice(change);
             }
             DiagnosticsEvent::ProviderQuotasChanged {} => self.live_due = true,
+            DiagnosticsEvent::SystemStatsChanged { stats } => self.system_stats = Some(*stats),
         }
+    }
+
+    fn disconnected(&mut self) {
+        self.system_stats = None;
     }
 
     fn reply(&mut self, tag: u64, reply: FeatureReply) {

@@ -1,50 +1,12 @@
-//! CPU, memory and storage bars at the right end of the footer, drawn like the quota bars.
+//! CPU, memory and disk bars at the right end of the footer, drawn like the quota bars. The
+//! readings are the core's: they arrive as `SystemStats` and nothing here measures the machine.
 
 pub mod stats;
 
-use std::path::PathBuf;
-
 use crate::panes::quota_footer::remaining_fill;
 use crate::theme::text::muted;
-use stats::{SystemSampler, SystemSnapshot, Usage, format_bytes};
-
-/// Starts the system sampler on the first footer frame and keeps its latest reading.
-#[derive(Default)]
-pub struct SystemFooter {
-    /// The directory holding the database; its filesystem is the one reported.
-    storage_directory: Option<PathBuf>,
-    sampler: Option<SystemSampler>,
-    started: bool,
-    #[cfg(test)]
-    reading: Option<SystemSnapshot>,
-}
-
-impl SystemFooter {
-    #[cfg(test)]
-    pub fn with_reading(reading: SystemSnapshot) -> Self {
-        Self {
-            started: true,
-            reading: Some(reading),
-            ..Default::default()
-        }
-    }
-
-    pub fn latest(&mut self, ctx: &egui::Context) -> Option<&SystemSnapshot> {
-        #[cfg(test)]
-        if self.reading.is_some() {
-            return self.reading.as_ref();
-        }
-        if !self.started {
-            self.started = true;
-            let ctx = ctx.clone();
-            // One coalesced repaint per reading; nothing repaints while no reading arrives.
-            self.sampler = SystemSampler::start(self.storage_directory.clone(), move || {
-                crate::repaint::coalesced(&ctx);
-            });
-        }
-        self.sampler.as_mut()?.latest()
-    }
-}
+use stats::{Usage, cpu_ratio, format_bytes};
+use workbench_protocol::namespaces::diagnostics::SystemStats;
 
 pub fn usage_label(today_cost: Option<String>) -> String {
     today_cost.map_or_else(|| "Usage".to_owned(), |cost| format!("{cost} today"))
@@ -69,45 +31,45 @@ fn usage_line(usage: Usage) -> String {
     )
 }
 
-/// The label, fill share and tooltip lines of each bar.
-fn bars(snapshot: &SystemSnapshot) -> Vec<(&'static str, f64, Vec<String>)> {
-    let mut bars = vec![
-        (
+/// The label, fill share and tooltip lines of each bar the reading has. A part the core could not
+/// read has no bar: it is not drawn as an empty one.
+fn bars(stats: &SystemStats) -> Vec<(&'static str, f64, Vec<String>)> {
+    let mut bars = Vec::new();
+    if let Some(points) = stats.cpu_basis_points {
+        let ratio = cpu_ratio(points);
+        bars.push((
             "CPU",
-            snapshot.cpu_ratio(),
+            ratio,
             vec![
                 "CPU · load averaged over all cores".to_owned(),
-                format!("{:.0}% in use", percent(snapshot.cpu_ratio())),
+                format!("{:.0}% in use", percent(ratio)),
             ],
-        ),
-        (
+        ));
+    }
+    if let Some(memory) = stats.memory.map(Usage::from) {
+        bars.push((
             "Mem",
-            snapshot.memory.ratio(),
-            vec![
-                "Memory · system-wide".to_owned(),
-                usage_line(snapshot.memory),
-            ],
-        ),
-    ];
-    if let Some(storage) = &snapshot.storage {
+            memory.ratio(),
+            vec!["Memory · system-wide".to_owned(), usage_line(memory)],
+        ));
+    }
+    if let Some(storage) = stats.disk.map(Usage::from) {
         bars.push((
             "Disk",
-            storage.usage.ratio(),
+            storage.ratio(),
             vec![
-                "Storage · filesystem holding the evorch data directory".to_owned(),
-                format!("Data directory: {}", storage.directory.display()),
-                format!("Mounted at: {}", storage.mount.display()),
-                usage_line(storage.usage),
+                "Storage · filesystem holding the core's data directory".to_owned(),
+                usage_line(storage),
             ],
         ));
     }
     bars
 }
 
-fn show_bars(ui: &mut egui::Ui, snapshot: &SystemSnapshot) {
+fn show_bars(ui: &mut egui::Ui, stats: &SystemStats) {
     // The row is laid out right to left, so the last bar is added first, and each
     // bar before its label, which reads as "label: bar" in the order of `bars`.
-    for (label, ratio, details) in bars(snapshot).into_iter().rev() {
+    for (label, ratio, details) in bars(stats).into_iter().rev() {
         let tooltip = |ui: &mut egui::Ui| {
             for line in &details {
                 ui.label(line);
@@ -127,18 +89,18 @@ fn show_bars(ui: &mut egui::Ui, snapshot: &SystemSnapshot) {
     }
 }
 
-/// Lays out one footer row: `left` fills the row and `snapshot`'s bars sit at its right end.
+/// Lays out one footer row: `left` fills the row and the bars of `stats` sit at its right end.
 /// The layout is the same with or without a reading, and `left` has an explicit id, so the
 /// widget ids in `left` (an open menu, say) survive the first reading arriving.
 pub fn with_right_stats(
     ui: &mut egui::Ui,
-    snapshot: Option<&SystemSnapshot>,
+    stats: Option<&SystemStats>,
     left: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(snapshot) = snapshot {
-                show_bars(ui, snapshot);
+            if let Some(stats) = stats {
+                show_bars(ui, stats);
             }
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -155,58 +117,83 @@ mod tests {
     use super::*;
     use crate::theme::tokens::palette;
     use egui_kittest::kittest::Queryable as _;
-    use stats::StorageUsage;
-    use std::path::PathBuf;
+    use workbench_protocol::namespaces::diagnostics::ByteUsage;
 
-    fn snapshot(storage: bool) -> SystemSnapshot {
-        SystemSnapshot {
-            cpu_percent: 25.0,
-            memory: Usage {
-                used: 1 << 30,
-                total: 4 << 30,
-            },
-            storage: storage.then(|| StorageUsage {
-                directory: PathBuf::from("/data/evorch"),
-                mount: PathBuf::from("/data"),
-                usage: Usage {
-                    used: 90,
-                    total: 100,
-                },
+    fn snapshot(storage: bool) -> SystemStats {
+        SystemStats {
+            cpu_basis_points: Some(2500),
+            memory: Some(ByteUsage {
+                used_bytes: 1 << 30,
+                total_bytes: 4 << 30,
+            }),
+            disk: storage.then_some(ByteUsage {
+                used_bytes: 90,
+                total_bytes: 100,
             }),
         }
     }
 
-    // Given: readings with and without a known data directory
-    // When: the bars are built / Then: storage appears only with a directory, and its tooltip names what it measures
+    // Given: readings with and without a disk part
+    // When: the bars are built / Then: a missing part has no bar, and the disk tooltip names the core's file system and its usage only
     #[test]
-    fn storage_bar_names_its_target_and_needs_a_directory() {
-        let labels = |snapshot| {
-            bars(&snapshot)
+    fn a_missing_part_has_no_bar_and_the_disk_tooltip_names_the_core_file_system() {
+        let labels = |stats: SystemStats| {
+            bars(&stats)
                 .into_iter()
                 .map(|(label, ..)| label)
                 .collect::<Vec<_>>()
         };
         assert_eq!(labels(snapshot(false)), ["CPU", "Mem"]);
         assert_eq!(labels(snapshot(true)), ["CPU", "Mem", "Disk"]);
+        let no_cpu = SystemStats {
+            cpu_basis_points: None,
+            ..snapshot(true)
+        };
+        assert_eq!(labels(no_cpu), ["Mem", "Disk"]);
+        let nothing = SystemStats {
+            cpu_basis_points: None,
+            memory: None,
+            disk: None,
+        };
+        assert!(bars(&nothing).is_empty());
 
         let all = bars(&snapshot(true));
         let (_, ratio, details) = &all[2];
         assert!((ratio - 0.9).abs() < 1e-9);
-        let text = details.join("\n");
-        for needle in [
-            "evorch data directory",
-            "/data/evorch",
-            "Mounted at: /data",
-            "90 B of 100 B used (90%)",
-        ] {
-            assert!(text.contains(needle), "{needle} in {text}");
-        }
+        assert_eq!(
+            details,
+            &[
+                "Storage · filesystem holding the core's data directory".to_owned(),
+                "90 B of 100 B used (90%)".to_owned(),
+            ],
+            "no path or mount is shown"
+        );
         assert!(
             all[1]
                 .2
                 .join("\n")
                 .contains("1.0 GiB of 4.0 GiB used (25%)")
         );
+    }
+
+    // Given: a measured zero and a missing part
+    // When: the bars are built / Then: only the measured zero is drawn, as an empty bar
+    #[test]
+    fn a_measured_zero_is_a_bar_and_a_missing_part_is_not() {
+        let stats = SystemStats {
+            cpu_basis_points: Some(0),
+            memory: None,
+            disk: Some(ByteUsage {
+                used_bytes: 0,
+                total_bytes: 10,
+            }),
+        };
+        let drawn = bars(&stats);
+        assert_eq!(
+            drawn.iter().map(|(label, ..)| *label).collect::<Vec<_>>(),
+            ["CPU", "Disk"]
+        );
+        assert!(drawn.iter().all(|(_, ratio, _)| ratio.abs() < f64::EPSILON));
     }
 
     // Given: a footer row with the three bars

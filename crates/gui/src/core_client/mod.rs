@@ -392,7 +392,6 @@ pub fn run(config_dir: PathBuf, title: String) -> Result<(), String> {
                     .with_local_panes(local)
                     .with_keymap(core_keymap(&keybinds))
                     .with_ui_settings(ui_settings_path, theme_preset)
-                    .with_system_stats()
                     .with_state_store(persistence::ClientStateStore::in_config_dir(&config_dir)),
                 _runtime: runtime,
                 task,
@@ -463,7 +462,6 @@ pub struct CoreClientScreen {
     pending_run_tab_prune: bool,
     theme: theme::ThemePicker,
     thread_search: thread_search::ThreadSearch,
-    stats: Option<crate::panes::system_footer::SystemFooter>,
 }
 
 impl CoreClientScreen {
@@ -498,7 +496,6 @@ impl CoreClientScreen {
             pending_run_tab_prune: false,
             theme: theme::ThemePicker::default(),
             thread_search: thread_search::ThreadSearch::default(),
-            stats: None,
         }
     }
 
@@ -510,13 +507,6 @@ impl CoreClientScreen {
         preset: crate::theme::style::ThemePreset,
     ) -> Self {
         self.theme = theme::ThemePicker::new(Some(path), preset);
-        self
-    }
-
-    /// The footer's CPU and memory bars, read by a sampler thread started on the first frame.
-    #[must_use]
-    pub fn with_system_stats(mut self) -> Self {
-        self.stats = Some(crate::panes::system_footer::SystemFooter::default());
         self
     }
 
@@ -1282,11 +1272,7 @@ impl CoreClientScreen {
         if let Some(wait) = diagnostics.and_then(|diagnostics| diagnostics.today_refresh_in(now)) {
             ui.ctx().request_repaint_after(wait);
         }
-        let stats = self
-            .stats
-            .as_mut()
-            .and_then(|stats| stats.latest(ui.ctx()))
-            .cloned();
+        let stats = diagnostics.and_then(|diagnostics| diagnostics.system_stats());
         egui::Panel::bottom("core-footer")
             .resizable(false)
             .frame(egui::Frame::NONE.inner_margin(egui::vec2(6.0, 3.0)))
@@ -1295,7 +1281,7 @@ impl CoreClientScreen {
                     ui,
                     shell::FooterState {
                         quotas,
-                        stats: stats.as_ref(),
+                        stats,
                         today_cost,
                         status: &shared.status,
                         status_detail: shared.status_detail.as_deref(),

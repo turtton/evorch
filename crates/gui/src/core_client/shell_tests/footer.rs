@@ -2,20 +2,18 @@
 //! the theme picker under ⚙, and the status line in English.
 use super::*;
 use crate::core_client::features::diagnostics::DiagnosticsFeature;
-use crate::panes::system_footer::{
-    SystemFooter,
-    stats::{SystemSnapshot, Usage},
-};
 use crate::panes::theme_widgets::NO_SETTINGS_PATH;
 use crate::theme::style::{ThemePreset, style_for};
 use egui_kittest::kittest::NodeT;
 use std::time::Duration;
 use workbench_protocol::{
+    events::UiEvent,
     ids::OperationId,
     namespaces::diagnostics::{
-        ContextMessage, ContextMessageRole, ContextSegment, DiagnosticsQuery, DiagnosticsReply,
-        GetRunContext, ReadOutcome, RunContext, RunContextOverview, UsageDay, UsageModel,
-        UsageRange, UsageSummary, UsageTotals,
+        ByteUsage, ContextMessage, ContextMessageRole, ContextSegment, DiagnosticsEvent,
+        DiagnosticsQuery, DiagnosticsReply, GetRunContext, ReadOutcome, RunContext,
+        RunContextOverview, SystemStats, UsageDay, UsageModel, UsageRange, UsageSummary,
+        UsageTotals,
     },
     operation::{OperationState, OperationView},
 };
@@ -299,38 +297,155 @@ fn a_lost_connection_hides_the_cost_of_today() {
     screen.harness.get_by_label("Usage");
 }
 
-// Given: a connected window with a machine reading and the cost of today
+fn stats_event(stats: SystemStats) -> UiEvent {
+    UiEvent::Diagnostics(DiagnosticsEvent::SystemStatsChanged { stats })
+}
+
+fn gib(n: u64) -> u64 {
+    n << 30
+}
+
+fn machine() -> SystemStats {
+    SystemStats {
+        cpu_basis_points: Some(3700),
+        memory: Some(ByteUsage {
+            used_bytes: gib(6),
+            total_bytes: gib(16),
+        }),
+        disk: Some(ByteUsage {
+            used_bytes: gib(120),
+            total_bytes: gib(500),
+        }),
+    }
+}
+
+// Given: a connected window that received the core's reading as a protocol event, and the cost of today
 // When: the footer is drawn
-// Then: CPU and Mem bars sit right of the status line, without Disk, and the usage button shows the cost
+// Then: CPU, Mem and Disk sit right of the status line in that order, the usage button shows the cost,
+//       and the bars carry the core's numbers (the picture is the protocol fixture drawn, not a live core)
 #[test]
 fn the_footer_shows_the_machine_bars_beside_the_cost_of_today() {
     let mut screen = screen(egui::vec2(1440.0, 900.0));
-    screen.harness.state_mut().stats = Some(SystemFooter::with_reading(SystemSnapshot {
-        cpu_percent: 37.0,
-        memory: Usage {
-            used: 6 << 30,
-            total: 16 << 30,
-        },
-        storage: None,
-    }));
     let (tag, operation) = todays_summary(screen.settle());
-    screen.shared.lock().unwrap().features.reply(
-        FeatureId::Diagnostics,
-        tag,
-        today(operation, 2_340_000),
-    );
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared
+            .features
+            .reply(FeatureId::Diagnostics, tag, today(operation, 2_340_000));
+        shared.features.event(&stats_event(machine()));
+    }
     screen.harness.run_steps(2);
 
     let harness = &screen.harness;
     harness.get_by_label("$2.34 today");
     let status = harness.get_by_label("Connected").rect();
-    for bar in ["CPU", "Mem"] {
+    let mut lefts = Vec::new();
+    for bar in ["CPU", "Mem", "Disk"] {
         let rect = harness.get_by_label(bar).rect();
         assert!(rect.left() > status.right(), "{bar} at {rect:?}");
         assert!(rect.top() > 850.0, "{bar} at {rect:?}");
+        lefts.push(rect.left());
     }
-    assert!(harness.query_by_label("Disk").is_none());
+    assert!(lefts.windows(2).all(|pair| pair[0] < pair[1]), "{lefts:?}");
+    let shared = screen.shared.lock().unwrap();
+    assert_eq!(
+        shared.features.diagnostics().unwrap().system_stats(),
+        Some(&machine()),
+        "the footer draws the core's reading, not a local one"
+    );
+    drop(shared);
     screen.capture("footer");
+}
+
+// Given: no reading yet, then one without a disk, then a whole one
+// When: each is delivered as an event / Then: nothing is drawn before the first, a part the core
+//       could not read has no bar, and a newer reading replaces the older
+#[test]
+fn bars_appear_with_the_first_reading_and_a_missing_part_leaves_only_its_own_bar_out() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    for bar in ["CPU", "Mem", "Disk"] {
+        assert!(screen.harness.query_by_label(bar).is_none(), "{bar} early");
+    }
+    let without_disk = SystemStats {
+        disk: None,
+        ..machine()
+    };
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&stats_event(without_disk));
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("CPU");
+    screen.harness.get_by_label("Mem");
+    assert!(screen.harness.query_by_label("Disk").is_none());
+
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&stats_event(machine()));
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("Disk");
+}
+
+// Given: bars on screen / When: the connection is lost, and again after a new snapshot
+// Then: the bars are gone at once and stay gone until the next reading of the new connection
+#[test]
+fn a_lost_connection_and_a_new_snapshot_clear_the_machine_bars() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&stats_event(machine()));
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("CPU");
+
+    screen.shared.lock().unwrap().disconnect();
+    screen.harness.run_steps(2);
+    assert!(screen.harness.query_by_label("CPU").is_none());
+
+    {
+        let mut shared = screen.shared.lock().unwrap();
+        shared.connected = true;
+        shared.features.event(&stats_event(machine()));
+        shared.features.begin_session(&[], Vec::new());
+    }
+    screen.harness.run_steps(2);
+    assert!(
+        screen.harness.query_by_label("CPU").is_none(),
+        "a new snapshot forgets the old reading"
+    );
+    let mut shared = screen.shared.lock().unwrap();
+    shared
+        .features
+        .begin_session(&[stats_event(machine())], Vec::new());
+    drop(shared);
+    screen.harness.run_steps(2);
+    screen.harness.get_by_label("CPU");
+}
+
+// Given: a reading arrives / When: it is delivered / Then: it asks the core for nothing
+#[test]
+fn a_reading_changes_nothing_but_the_bars() {
+    let mut screen = screen(egui::vec2(1440.0, 900.0));
+    screen.settle();
+    screen
+        .shared
+        .lock()
+        .unwrap()
+        .features
+        .event(&stats_event(machine()));
+    assert!(
+        screen.settle().is_empty(),
+        "no usage, quota or conversation read follows a reading"
+    );
 }
 
 fn is_japanese(c: char) -> bool {

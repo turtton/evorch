@@ -1124,7 +1124,7 @@ async fn open_session(
     progress: &reread::Progress,
 ) -> Result<Opened, OpenFailed> {
     let subscribe = client.subscribe(Subscribe {
-        scope: SubscriptionScope::All,
+        scope: SubscriptionScope::AllWithSystemStats,
         after: None,
     });
     tokio::pin!(subscribe);

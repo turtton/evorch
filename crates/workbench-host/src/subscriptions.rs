@@ -36,6 +36,10 @@ pub(crate) struct Queue {
     changed: Notify,
 }
 impl Queue {
+    /// Whether the subscription can still receive: it has not ended.
+    pub(crate) fn is_open(&self) -> bool {
+        !self.pending.lock().unwrap().ended
+    }
     fn new() -> Self {
         Self {
             pending: Mutex::default(),

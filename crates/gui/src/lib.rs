@@ -14,7 +14,6 @@ mod mcp_settings;
 pub mod model;
 mod panes;
 mod pty;
-mod repaint;
 mod restore_metrics;
 mod terminal;
 /// The check verdict the pull request bar computes, for the test that compares it with the

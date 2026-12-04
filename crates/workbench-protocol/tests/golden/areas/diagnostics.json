@@ -522,6 +522,25 @@
     },
     "type": "diagnostics"
   },
+  "ui_event/diagnostics/system_stats_changed": {
+    "payload": {
+      "payload": {
+        "stats": {
+          "cpu_basis_points": 3750,
+          "disk": {
+            "total_bytes": "512110190592",
+            "used_bytes": "0"
+          },
+          "memory": {
+            "total_bytes": "17179869184",
+            "used_bytes": "9007199254740993"
+          }
+        }
+      },
+      "type": "system_stats_changed"
+    },
+    "type": "diagnostics"
+  },
   "ui_event/diagnostics/usage_changed": {
     "payload": {
       "payload": {

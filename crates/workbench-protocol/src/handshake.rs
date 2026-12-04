@@ -45,9 +45,11 @@ impl ProtocolVersion {
     /// their delivery history rows. Version 20 adds the live compaction card
     /// (`ConversationEvent::CompactionChanged`, `SnapshotItem::Compaction`) and widens the compaction row
     /// (`MessageRole::Compaction`) to every reason, with the summary as its content and the operation, window,
-    /// range and checkpoint in `CompactionView`. Earlier versions are not spoken at all, so a
+    /// range and checkpoint in `CompactionView`. Version 21 adds the subscription scope
+    /// `all_with_system_stats` and `DiagnosticsEvent::SystemStatsChanged` (the core machine's CPU,
+    /// memory and data-directory disk usage). Earlier versions are not spoken at all, so a
     /// mismatched core and client fail the handshake instead of the first decode.
-    pub const CURRENT: Self = Self(20);
+    pub const CURRENT: Self = Self(21);
 }
 
 /// A feature a core may offer. Definitions only: the presence of a variant

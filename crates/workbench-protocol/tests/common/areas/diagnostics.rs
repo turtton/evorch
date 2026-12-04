@@ -68,6 +68,11 @@ pub fn samples() -> AreaSamples {
             "type": "diagnostics_operation_changed", "payload": {"view": view(json!({"type": "ready"}))}}})),
             de::<UiEvent>(json!({"type": "diagnostics", "payload": {
                 "type": "usage_changed", "payload": {"change": {"runs": ["run-1", "run-2"], "all_runs": false}}}})),
+            de::<UiEvent>(json!({"type": "diagnostics", "payload": {
+                "type": "system_stats_changed", "payload": {"stats": {
+                    "cpu_basis_points": 3750,
+                    "memory": {"used_bytes": "9007199254740993", "total_bytes": "17179869184"},
+                    "disk": {"used_bytes": "0", "total_bytes": "512110190592"}}}}})),
         ],
         query_replies: vec![
             reply(

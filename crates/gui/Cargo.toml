@@ -33,8 +33,6 @@ portable-pty = { workspace = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# CPU / memory / disk readings for the footer; the other components stay off.
-sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 thiserror = { workspace = true }
 toml = { workspace = true }
 # The Config file editor colours TOML from the error-recovering lexer and event parser that
