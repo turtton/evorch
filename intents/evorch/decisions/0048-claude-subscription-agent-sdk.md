@@ -91,3 +91,21 @@ native 継続は厳密な wire 制御に有利だが、互換 fingerprint と tr
 ADR は **Proposed のまま**とする。上記は後日の決定として main に追記し、当初の plan-review や 1A が live 利用を承認していたかのようには書き換えない。
 
 - **SDK restart 時の catalog 差分（暫定）:** 実 CLI（Claude Code 2.1.329）は resume 時に transcript 保存済みの catalog を優先するため、PR 1B-b1 では catalog が変わった restart を推論送信前に run 単位で拒否する。これは `AGENTS.md` の non-handoff restart 規定（do not refuse）からの暫定例外であり、1B-b2（構造化 seed による継続）の merge で解消する。それまでは既定切替および段階2の実アカウント利用を行わない（ユーザー回答 `question-4d1ec203471ff284cae5f5f3fb5731e9`）。
+
+### SDK host-summary boundaries（2026-12-05）
+
+本人決定 `question-f51c42a268a52ac658aa27d961ed2286` と lead 承認 `question-4baf1da0a1583404eea75cdf624a2a58` に基づく。
+
+- **構造化 seed は製品化しない。** 公開入力には任意の確定 assistant 履歴を投入する方式がなく、ToolResult 終端の合成では余分な発言が生じた。host は SDK 内部 transcript、署名、opaque block を作らない。
+- **真正な副本を優先する。** 正常な別 build の catalog 変更は R（同 ID resume 時だけ `snapshot:false` と現 catalog）。完了ターン間の同一 SDK profile/account の実 member 切替は P1（同 ID、起動時の新 model と凍結 prompt）。`setModel`・fork・catalog 差だけを理由とした履歴置換を代替にしない。
+- **限定した要約継続。** §3 の列挙条件でのみ host cut・構造的 checkpoint・新 SDK ID を使う。sealed wait は wake と元結果確定後、完了済み batch は wake なし。restart と catalog 変更が重なる場合は両方の根拠を検証して一境界にまとめる。履歴の正本、権限、完了結果の所有者は変わらない。0d は停止順、0e は旧方式の反復限界の offline 根拠である。
+- **K12：既定化前に本人に示す機能差。**
+  1. binding のない既存履歴（fork、非 SDK member からの初流入等）は継続しない。
+  2. 別 profile 等が作った未証明の tail を伴う再流入は継続しない。
+  3. 未 seal の異常停止で call の成否不明な run は止まる。host に全結果が確定済みの U3 と異なり、native の outcome-unknown 継続と同等ではない。
+  4. SDK 要約は設定によらず構造的抽出のみ。目的・最新指示・結果の対応は残すが、過去の直近原文 tail をモデルにそのまま残さない。原文は host に残る。
+  5. **必須行だけで上限超過、投影全体が対象 window に入らない、正本と照合不能、secret 検査失敗**で要約を作れない場合、compaction なら不成立のまま旧確定点から続き、restart 系なら当該 run が止まる。既存の hard-window 制限を緩める意味ではない。
+  6. **B の送信開始後に結果不明になった run は止まる。** 出力・tool 呼出しなしと確定した拒否とは区別する。
+  7. **SDK binding を持つ保存会話は保存状態のままでは圧縮できない。** 履歴を変えずに理由を表示し、続行後のターン境界で圧縮する。
+
+方針追記と「b1 の暫定逸脱を解消した」という実績記載は別にする。後者は必要な全製品経路の独立最終レビュー後だけ。文書は `main`、コードは worktree PR。b2 merge は実認証、live 測定、既定切替、native 撤去の許可ではない。
