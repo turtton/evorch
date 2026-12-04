@@ -270,6 +270,9 @@ pub struct ProviderView {
     /// Whether the provider's kind has a quota to show (Codex, Claude
     /// subscription, Cursor, Kimi, OpenCode Go, Neuralwatt).
     pub quota_supported: bool,
+    /// The cap on inference requests this provider has in flight at once; `None` is unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<u32>,
 }
 
 /// Most provider templates a snapshot lists.
@@ -430,7 +433,8 @@ pub struct ModelInput {
 /// keeps its other settings (preset, prices, effort levels, edit tool); only
 /// what the input names (`enabled`, `kind`, `context_override`) follows it.
 /// `show_quota` is written in the same save: `None` writes nothing, which is
-/// the default of the provider's kind.
+/// the default of the provider's kind. `max_concurrent_requests` is written in the same save too:
+/// `None` removes the key (no limit); `Some(0)` is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderInput {
@@ -446,6 +450,8 @@ pub enum ProviderInput {
         default_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_quota: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
     /// The Anthropic Messages API with an API key (the `Claude API` entry, not
     /// the Claude subscription): an environment variable or keychain entry as
@@ -457,6 +463,8 @@ pub enum ProviderInput {
         models: Vec<ModelInput>,
         excluded_models: Vec<String>,
         default_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
     /// OpenAI Codex (ChatGPT subscription); the keychain account holds the login.
     Codex {
@@ -467,6 +475,8 @@ pub enum ProviderInput {
         default_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_quota: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
     /// Claude or Cursor subscription; the keychain account holds the login.
     Subscription {
@@ -479,6 +489,8 @@ pub enum ProviderInput {
         default_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_quota: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent_requests: Option<u32>,
     },
 }
 
@@ -509,7 +521,35 @@ impl ProviderInput {
         }
     }
 
+    /// The cap on in-flight inference requests the input writes; `None` is unlimited.
+    pub const fn max_concurrent_requests(&self) -> Option<u32> {
+        match self {
+            Self::OpenaiCompatible {
+                max_concurrent_requests,
+                ..
+            }
+            | Self::Anthropic {
+                max_concurrent_requests,
+                ..
+            }
+            | Self::Codex {
+                max_concurrent_requests,
+                ..
+            }
+            | Self::Subscription {
+                max_concurrent_requests,
+                ..
+            } => *max_concurrent_requests,
+        }
+    }
+
     fn validate(&self) -> Result<(), ValidationError> {
+        if self.max_concurrent_requests() == Some(0) {
+            return Err(invalid(
+                "max_concurrent_requests",
+                "must be a positive whole number",
+            ));
+        }
         let (name, base_url, models, excluded, default_model) = match self {
             Self::OpenaiCompatible {
                 name,
@@ -527,6 +567,7 @@ impl ProviderInput {
                 models,
                 excluded_models,
                 default_model,
+                ..
             } => {
                 credential.validate()?;
                 (
@@ -1070,6 +1111,7 @@ mod tests {
                 excluded_models: vec![],
                 default_model: "m".into(),
                 show_quota: None,
+                max_concurrent_requests: None,
             },
             ProviderInput::Anthropic {
                 name: "a".into(),
@@ -1081,6 +1123,7 @@ mod tests {
                 models: vec![],
                 excluded_models: vec![],
                 default_model: "m".into(),
+                max_concurrent_requests: None,
             },
             ProviderInput::Codex {
                 name: "c".into(),
@@ -1089,6 +1132,7 @@ mod tests {
                 models: vec![],
                 default_model: String::new(),
                 show_quota: None,
+                max_concurrent_requests: None,
             },
             ProviderInput::Subscription {
                 name: "s".into(),
@@ -1099,6 +1143,7 @@ mod tests {
                 excluded_models: vec![],
                 default_model: "m".into(),
                 show_quota: None,
+                max_concurrent_requests: None,
             },
         ] {
             let wire = serde_json::to_value(&input).unwrap();
@@ -1185,6 +1230,7 @@ mod tests {
                     models: vec![],
                     excluded_models: vec![],
                     default_model: "claude-sonnet-4-6".into(),
+                    max_concurrent_requests: None,
                 },
             }))
         };
@@ -1200,5 +1246,28 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_request_limit_must_be_positive() {
+        let save = |limit| {
+            SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                operation_id: OperationId::new("op").unwrap(),
+                expected_revision: SettingsRevision::from_bytes(&[0; 32]),
+                original_name: None,
+                provider: ProviderInput::Codex {
+                    name: "c".into(),
+                    account: "codex".into(),
+                    base_url: "https://x.test".into(),
+                    models: vec![],
+                    default_model: String::new(),
+                    show_quota: None,
+                    max_concurrent_requests: limit,
+                },
+            }))
+        };
+        assert!(save(None).validate().is_ok());
+        assert!(save(Some(1)).validate().is_ok());
+        assert!(save(Some(0)).validate().is_err());
     }
 }

@@ -633,12 +633,19 @@ impl SettingsFeature {
             self.fetch_panel(ui, Some(&mut form), &|_| false, busy);
         }
         ui.add_enabled_ui(!busy, |ui| form.draw_models(ui));
+        ui.add_space(SP_2);
+        ui.label(section("REQUESTS"));
+        ui.add_enabled_ui(!busy, |ui| form.draw_request_limit(ui));
         if form.kind.quota_supported() {
             ui.add_space(SP_2);
             ui.label(section("USAGE DISPLAY"));
             ui.add_enabled_ui(!busy, |ui| form.draw_quota(ui));
         }
-        if let Some(error) = &form.error {
+        if let Some(error) = form
+            .error
+            .as_ref()
+            .filter(|_| !form.error_is_request_limit())
+        {
             crate::theme::widgets::reason_label(ui, palette().ERROR_FG, error);
         }
         self.form = Some(form);

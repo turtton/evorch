@@ -700,6 +700,11 @@ impl ConfigStore {
         unchanged: config::UnchangedKeys,
     ) -> Result<(), ConfigError> {
         let context = config::LayeredSaveContext::new(options);
+        let context = context.with_max_concurrent_requests(
+            input
+                .max_concurrent_requests()
+                .and_then(std::num::NonZeroU32::new),
+        );
         let context = match input {
             ProviderInput::OpenaiCompatible { show_quota, .. }
             | ProviderInput::Codex { show_quota, .. }
@@ -724,6 +729,7 @@ impl ConfigStore {
                 models,
                 excluded_models,
                 default_model,
+                ..
             } => context.save_anthropic_provider_edit(
                 path,
                 &OpenAiCompatibleProviderInput {
@@ -1366,6 +1372,9 @@ fn provider_view((name, profile): (&String, &ProviderProfileConfig)) -> Provider
         default_model: profile.default_model.clone(),
         show_quota: profile.show_quota_enabled(),
         quota_supported: profile.quota_supported(),
+        max_concurrent_requests: profile
+            .max_concurrent_requests
+            .map(std::num::NonZeroU32::get),
     }
 }
 
@@ -1482,6 +1491,7 @@ mod tests {
                 excluded_models: vec!["hidden".into()],
                 default_model: model.into(),
                 show_quota: Some(false),
+                max_concurrent_requests: None,
             };
 
             store
@@ -1994,6 +2004,7 @@ mod tests {
             excluded_models: vec![],
             default_model: "m".into(),
             show_quota: None,
+            max_concurrent_requests: None,
         }
     }
 

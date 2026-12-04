@@ -10,6 +10,7 @@ fn anthropic(name: &str, base_url: &str, credential: CredentialRef, ids: &[&str]
         models: ids.iter().map(|id| model(id, true)).collect(),
         excluded_models: vec![],
         default_model: ids[0].into(),
+        max_concurrent_requests: None,
     }
 }
 
@@ -648,6 +649,10 @@ async fn a_claude_api_profile_another_layer_defines_is_not_saved_from_the_screen
         ),
         (
             "[providers.work]\ndefault_model = 'claude-sonnet-4-6'\n",
+            "claude-sonnet-4-6",
+        ),
+        (
+            "[providers.work]\nmax_concurrent_requests = 2\n",
             "claude-sonnet-4-6",
         ),
         (

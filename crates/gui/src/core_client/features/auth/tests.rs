@@ -148,6 +148,7 @@ fn provider(name: &str, kind: ProviderKind, credential: CredentialRef) -> Provid
         default_model: "m".into(),
         show_quota: false,
         quota_supported: false,
+        max_concurrent_requests: None,
     }
 }
 

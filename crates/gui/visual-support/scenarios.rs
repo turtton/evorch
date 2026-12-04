@@ -451,6 +451,7 @@ fn provider(
         default_model: models[0].into(),
         show_quota: quota,
         quota_supported: quota,
+        max_concurrent_requests: None,
     }
 }
 

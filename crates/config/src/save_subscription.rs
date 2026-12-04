@@ -29,7 +29,7 @@ pub fn save_subscription_provider_edit(
         input,
         original_name,
         crate::save_context::SaveScope::Standalone,
-        crate::save::ShowQuotaEdit::Keep,
+        crate::save::ProfileKeyEdits::default(),
     )
 }
 
@@ -48,7 +48,7 @@ pub fn save_subscription_provider_edit_with_options(
         input,
         original_name,
         crate::save_context::SaveScope::Layered(options),
-        crate::save::ShowQuotaEdit::Keep,
+        crate::save::ProfileKeyEdits::default(),
     )
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn save_subscription_provider_edit_inner(
     input: &SubscriptionProviderInput,
     original_name: Option<&str>,
     scope: crate::save_context::SaveScope<'_>,
-    quota: crate::save::ShowQuotaEdit,
+    edits: crate::save::ProfileKeyEdits,
 ) -> Result<(), ConfigError> {
     if !matches!(
         input.provider_type,
@@ -85,6 +85,6 @@ pub(crate) fn save_subscription_provider_edit_inner(
         &validated,
         original_name,
         scope,
-        quota,
+        edits,
     )
 }

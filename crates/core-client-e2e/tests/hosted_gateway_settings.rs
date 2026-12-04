@@ -247,6 +247,7 @@ async fn saved_gateways_reach_the_picker_with_their_kind_and_keep_the_quota_swit
                         excluded_models: vec![],
                         default_model: default.into(),
                         show_quota: Some(false),
+                        max_concurrent_requests: None,
                     },
                 },
             )))),

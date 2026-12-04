@@ -330,8 +330,11 @@ max_concurrent_requests = 2
 ```
 
 The value is a positive integer; `0`, negative numbers, fractions and strings
-are configuration errors. It is edited in the TOML file only; the settings
-window keeps a value written by hand when it saves the profile.
+are configuration errors. In the settings window, Providers has a **Max
+concurrent requests** field on the edit form of every provider kind: it accepts
+a positive whole number, refuses anything else before saving, and an empty
+field removes the key (no limit). Like any other change to a profile it applies
+at the next configuration reload.
 
 - **What counts.** The key is the profile name, not the provider type, account
   or model: every project, role, run and model of the running core that uses

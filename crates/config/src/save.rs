@@ -146,7 +146,7 @@ pub fn save_openai_compatible_provider_edit(
         input,
         original_name,
         SaveScope::Standalone,
-        ShowQuotaEdit::Keep,
+        ProfileKeyEdits::default(),
     )
 }
 
@@ -165,7 +165,7 @@ pub fn save_openai_compatible_provider_edit_with_options(
         input,
         original_name,
         SaveScope::Layered(options),
-        ShowQuotaEdit::Keep,
+        ProfileKeyEdits::default(),
     )
 }
 
@@ -188,14 +188,14 @@ pub(crate) fn save_openai_compatible_provider_edit_inner(
     input: &OpenAiCompatibleProviderInput,
     original_name: Option<&str>,
     scope: SaveScope<'_>,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
 ) -> Result<(), ConfigError> {
     save_provider_edit_keeping(
         path,
         input,
         original_name,
         scope,
-        quota,
+        edits,
         UnchangedKeys::default(),
     )
 }
@@ -205,7 +205,7 @@ pub(crate) fn save_provider_edit_keeping(
     input: &OpenAiCompatibleProviderInput,
     original_name: Option<&str>,
     scope: SaveScope<'_>,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
     unchanged: UnchangedKeys,
 ) -> Result<(), ConfigError> {
     validate_openai_compatible_provider_input(input)?;
@@ -223,7 +223,7 @@ pub(crate) fn save_provider_edit_keeping(
     // replaced as before, so nothing is carried over from a profile of another type.
     if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
         && let Some(original) = original_name
-        && update_anthropic_profile_in_place(&mut doc, input, original, quota, unchanged)?
+        && update_anthropic_profile_in_place(&mut doc, input, original, edits, unchanged)?
     {
         remove_original_profile(&mut doc, original_name, &input.name);
         return write_provider_edit(
@@ -258,7 +258,7 @@ pub(crate) fn save_provider_edit_keeping(
         );
     }
     profile.insert("default_model", value(input.default_model.as_str()));
-    insert_profile(&mut doc, &input.name, original_name, profile, quota)?;
+    insert_profile(&mut doc, &input.name, original_name, profile, edits)?;
     remove_original_profile(&mut doc, original_name, &input.name);
     write_provider_edit(
         path,
@@ -342,12 +342,12 @@ fn included_files_defining(scope: SaveScope<'_>, text: &str, name: &str) -> Vec<
 /// Only the keys the input owns are written (`base_url`, the credential reference, `models`,
 /// `excluded_models`, `default_model`); the type spelling, `api_protocol`, `edit_tool`,
 /// `backend`, unknown keys and their comments stay. `show_quota` is touched only for an
-/// explicit [`ShowQuotaEdit::Set`].
+/// explicit [`ShowQuotaEdit::Set`]; `max_concurrent_requests` likewise for [`MaxConcurrentEdit::Set`].
 fn update_anthropic_profile_in_place(
     doc: &mut DocumentMut,
     input: &OpenAiCompatibleProviderInput,
     original: &str,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
     unchanged: UnchangedKeys,
 ) -> Result<bool, ConfigError> {
     let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) else {
@@ -371,7 +371,7 @@ fn update_anthropic_profile_in_place(
             .get_mut(original)
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
-        update_anthropic_table(table, input, quota, unchanged)?;
+        update_anthropic_table(table, input, edits, unchanged)?;
         return Ok(true);
     }
     if providers.contains_key(name) {
@@ -386,7 +386,7 @@ fn update_anthropic_profile_in_place(
     let table = item
         .as_table_like_mut()
         .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
-    update_anthropic_table(table, input, quota, unchanged)?;
+    update_anthropic_table(table, input, edits, unchanged)?;
     providers.insert(name, item);
     Ok(true)
 }
@@ -394,7 +394,7 @@ fn update_anthropic_profile_in_place(
 fn update_anthropic_table(
     table: &mut dyn toml_edit::TableLike,
     input: &OpenAiCompatibleProviderInput,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
     unchanged: UnchangedKeys,
 ) -> Result<(), ConfigError> {
     let base_url = input.base_url.trim();
@@ -433,12 +433,7 @@ fn update_anthropic_table(
     {
         set_item(table, "default_model", value(input.default_model.as_str()));
     }
-    if let ShowQuotaEdit::Set(quota) = quota {
-        table.remove("show_quota");
-        if let Some(quota) = quota {
-            table.insert("show_quota", value(quota));
-        }
-    }
+    edits.apply(table);
     Ok(())
 }
 
@@ -783,6 +778,47 @@ pub enum ShowQuotaEdit {
     Set(Option<bool>),
 }
 
+/// 保存時の `max_concurrent_requests` の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaxConcurrentEdit {
+    /// 置き換え前の値 (または未指定) を引き継ぐ。
+    #[default]
+    Keep,
+    /// この値にする。`None` は無制限に戻す (キーを書かない)。
+    Set(Option<std::num::NonZeroU32>),
+}
+
+/// 保存入力に現れない手書きキーのうち、同じ保存で書き換えるものの指定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProfileKeyEdits {
+    pub show_quota: ShowQuotaEdit,
+    pub max_concurrent_requests: MaxConcurrentEdit,
+}
+
+impl ProfileKeyEdits {
+    /// 何も書き換えない指定 (`Default` と同じ。`const` で使う)。
+    pub const KEEP: Self = Self {
+        show_quota: ShowQuotaEdit::Keep,
+        max_concurrent_requests: MaxConcurrentEdit::Keep,
+    };
+
+    /// 指定のあるキーだけを `table` に書く (`None` はキーを消す)。
+    fn apply(self, table: &mut dyn toml_edit::TableLike) {
+        if let ShowQuotaEdit::Set(quota) = self.show_quota {
+            table.remove("show_quota");
+            if let Some(quota) = quota {
+                table.insert("show_quota", value(quota));
+            }
+        }
+        if let MaxConcurrentEdit::Set(limit) = self.max_concurrent_requests {
+            table.remove("max_concurrent_requests");
+            if let Some(limit) = limit {
+                table.insert("max_concurrent_requests", value(i64::from(limit.get())));
+            }
+        }
+    }
+}
+
 /// `name` のプロファイルを `profile` で置き換える。
 ///
 /// 置き換え前のプロファイル (`original_name`、なければ `name`) にある
@@ -792,7 +828,7 @@ pub(crate) fn insert_profile(
     name: &str,
     original_name: Option<&str>,
     mut profile: Table,
-    quota: ShowQuotaEdit,
+    edits: ProfileKeyEdits,
 ) -> Result<(), ConfigError> {
     if let Some(previous) = doc
         .get("providers")
@@ -806,12 +842,7 @@ pub(crate) fn insert_profile(
             }
         }
     }
-    if let ShowQuotaEdit::Set(quota) = quota {
-        profile.remove("show_quota");
-        if let Some(quota) = quota {
-            profile.insert("show_quota", value(quota));
-        }
-    }
+    edits.apply(&mut profile);
     let providers = doc.entry("providers").or_insert_with(|| {
         let mut table = Table::new();
         table.set_implicit(true);

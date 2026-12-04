@@ -756,3 +756,153 @@ fn profiles_without_a_limit_never_write_the_key() {
             .contains("max_concurrent_requests")
     );
 }
+
+fn limit_of(dir: &Path, name: &str) -> Option<u32> {
+    load(dir).providers[name]
+        .max_concurrent_requests
+        .map(std::num::NonZeroU32::get)
+}
+
+fn layered_options(dir: &Path) -> LoadOptions {
+    LoadOptions {
+        user_config_dir: Some(dir.join(".agents/evorch")),
+        read_env: false,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn max_concurrent_requests_is_kept_by_a_plain_save_and_set_or_removed_by_the_context() {
+    // Given: a profile that has a hand-written limit
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "[providers.local]",
+            "[providers.local]\nmax_concurrent_requests = 2",
+        ),
+    )
+    .unwrap();
+    assert_eq!(limit_of(tmp.path(), "local"), Some(2));
+    // When: a plain save replaces the profile
+    save_openai_compatible_provider(&path, &input()).unwrap();
+    // Then: the hand-written value survives
+    assert_eq!(limit_of(tmp.path(), "local"), Some(2));
+    // When: the context sets it
+    let options = layered_options(tmp.path());
+    config::LayeredSaveContext::new(&options)
+        .with_max_concurrent_requests(std::num::NonZeroU32::new(7))
+        .save_openai_compatible_provider_edit(&path, &input(), None)
+        .unwrap();
+    assert_eq!(limit_of(tmp.path(), "local"), Some(7));
+    // And setting it leaves the other hand-written key alone
+    config::LayeredSaveContext::new(&options)
+        .with_show_quota(Some(true))
+        .with_max_concurrent_requests(std::num::NonZeroU32::new(7))
+        .save_openai_compatible_provider_edit(&path, &input(), None)
+        .unwrap();
+    assert_eq!(quota_of(tmp.path(), "local"), Some(true));
+    assert_eq!(limit_of(tmp.path(), "local"), Some(7));
+    // And None removes the key: no limit
+    config::LayeredSaveContext::new(&options)
+        .with_max_concurrent_requests(None)
+        .save_openai_compatible_provider_edit(&path, &input(), None)
+        .unwrap();
+    assert_eq!(limit_of(tmp.path(), "local"), None);
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("max_concurrent_requests")
+    );
+}
+
+#[test]
+fn max_concurrent_requests_is_set_by_every_kind_of_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".agents/evorch/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let options = layered_options(tmp.path());
+    let context = config::LayeredSaveContext::new(&options)
+        .with_max_concurrent_requests(std::num::NonZeroU32::new(3));
+    let none = config::LayeredSaveContext::new(&options).with_max_concurrent_requests(None);
+
+    // An Anthropic API profile that is edited in place keeps the rest of its table.
+    let initial = "version = 3\n\
+[providers.work]\n\
+type = \"anthropic\"\n\
+api_key_env = \"WORK_ANTHROPIC_KEY\"\n\
+base_url = \"https://api.anthropic.com/v1\"\n\
+models = [\"claude-sonnet-4-6\"]\n\
+default_model = \"claude-sonnet-4-6\"\n";
+    std::fs::write(&path, initial).unwrap();
+    let mut anthropic = claude_api_input("work");
+    anthropic.credential = config::ProviderCredentialInput::Env {
+        var: "WORK_ANTHROPIC_KEY".into(),
+    };
+    anthropic.excluded_models = vec![];
+    anthropic.base_url = "https://api.anthropic.com/v1".into();
+    let unchanged = config::UnchangedKeys {
+        base_url: true,
+        credential: true,
+        models: true,
+        excluded_models: false,
+        default_model: true,
+    };
+    context
+        .save_anthropic_provider_edit(&path, &anthropic, Some("work"), unchanged)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{initial}max_concurrent_requests = 3\n")
+    );
+    assert_eq!(limit_of(tmp.path(), "work"), Some(3));
+    none.save_anthropic_provider_edit(&path, &anthropic, Some("work"), unchanged)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+    // A new Anthropic API profile, a Codex profile and a subscription profile.
+    context
+        .save_anthropic_provider_edit(
+            &path,
+            &claude_api_input("fresh"),
+            None,
+            config::UnchangedKeys::default(),
+        )
+        .unwrap();
+    context
+        .save_codex_provider_edit(
+            &path,
+            &config::CodexProviderInput {
+                name: "codex".into(),
+                account: "codex".into(),
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                models: vec![ModelEntryConfig::enabled("gpt-5-codex")],
+                default_model: "gpt-5-codex".into(),
+            },
+            None,
+            config::CodexModelIntent::ExplicitModels,
+        )
+        .unwrap();
+    context
+        .save_subscription_provider_edit(
+            &path,
+            &config::SubscriptionProviderInput {
+                name: "cursor".into(),
+                provider_type: ProviderTypeConfig::Cursor,
+                account: "cursor".into(),
+                base_url: "https://api2.cursor.sh".into(),
+                models: vec![ModelEntryConfig::enabled("auto")],
+                excluded_models: vec![],
+                default_model: "auto".into(),
+            },
+            None,
+        )
+        .unwrap();
+    for name in ["fresh", "codex", "cursor"] {
+        assert_eq!(limit_of(tmp.path(), name), Some(3), "{name}");
+    }
+}

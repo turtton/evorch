@@ -101,6 +101,7 @@ pub(super) fn provider(name: &str) -> ProviderView {
         default_model: "m".into(),
         show_quota: false,
         quota_supported: false,
+        max_concurrent_requests: None,
     }
 }
 
