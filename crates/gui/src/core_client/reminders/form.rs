@@ -44,6 +44,13 @@ pub struct PreviewInput {
 }
 
 #[derive(Clone)]
+struct OriginalUntil {
+    at: UnixMillis,
+    text: String,
+    clock: Clock,
+}
+
+#[derive(Clone)]
 struct Draft {
     /// The re-registration this draft was filled from.
     applied: Option<String>,
@@ -55,6 +62,9 @@ struct Draft {
     end: EndKind,
     count: String,
     until: String,
+    /// The end of the registration this draft came from, to the millisecond. It stands for
+    /// the typed text for as long as neither the text nor the clock it is read in changes.
+    original_until: Option<OriginalUntil>,
     notice: Option<&'static str>,
     last_input: Option<PreviewInput>,
     changed_at: f64,
@@ -73,6 +83,7 @@ impl Default for Draft {
             end: EndKind::Count,
             count: DEFAULT_COUNT.into(),
             until: String::new(),
+            original_until: None,
             notice: None,
             last_input: None,
             changed_at: 0.0,
@@ -90,7 +101,7 @@ enum Problem {
 
 /// Where the times of an `until` are read: a weekday rule runs in a zone, an interval has
 /// none and follows this computer's clock.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Clock {
     Local,
     Zone(Tz),
@@ -177,9 +188,13 @@ impl Draft {
                     ReminderEnd::Until { until } => {
                         draft.end = EndKind::Until;
                         if until.get() > now_ms {
-                            draft.until = clock(rule, &draft.zone, default)
-                                .input(*until)
-                                .unwrap_or_default();
+                            let clock = clock(rule, &draft.zone, default);
+                            draft.until = clock.input(*until).unwrap_or_default();
+                            draft.original_until = Some(OriginalUntil {
+                                at: *until,
+                                text: draft.until.clone(),
+                                clock,
+                            });
                         } else {
                             draft.notice =
                                 Some("The original end time has passed. Choose a new one.");
@@ -238,9 +253,15 @@ impl Draft {
                         "Enter the last time, as YYYY-MM-DD HH:MM.",
                     ));
                 }
-                let until = clock(rule, &self.zone, default)
-                    .parse(&self.until)
-                    .map_err(|e| Problem::Invalid(e.into()))?;
+                let clock = clock(rule, &self.zone, default);
+                let until = match &self.original_until {
+                    Some(original) if original.text == self.until && original.clock == clock => {
+                        original.at
+                    }
+                    _ => clock
+                        .parse(&self.until)
+                        .map_err(|e| Problem::Invalid(e.into()))?,
+                };
                 if i64::try_from(until.get()).unwrap_or(i64::MAX) <= now.timestamp_millis() {
                     return Err(Problem::Invalid("Choose a later end time".into()));
                 }
@@ -751,5 +772,41 @@ mod tests {
             now,
         );
         assert!(once.mode == Mode::Once && once.when.is_empty() && once.notice.is_some());
+    }
+
+    #[test]
+    fn an_end_that_was_not_edited_is_registered_again_to_the_millisecond() {
+        let now = at("2030-01-15 14:20");
+        let exact =
+            UnixMillis(u64::try_from(at("2030-03-04 18:30").timestamp_millis()).unwrap() + 45_000);
+        let template = conversation::ReminderTemplate {
+            id: workbench_protocol::ids::ReminderId::new("series-1").unwrap(),
+            active: true,
+            creator: conversation::ReminderCreator::Human,
+            body: "Check CI".into(),
+            timing: ReminderTiming::Repeat {
+                rule: "every 3h".into(),
+                timezone: None,
+                end: ReminderEnd::Until { until: exact },
+            },
+            zone_origin: None,
+        };
+        let mut draft = Draft::from_template(&template, &default_zone(), now);
+        assert_eq!(draft.until, "2030-03-04 18:30", "shown to the minute");
+        assert_eq!(input(&draft, now).end, ReminderEnd::Until { until: exact });
+        // Typing the same text again is not an edit; a different one is.
+        draft.until = "2030-03-04 18:31".into();
+        let ReminderEnd::Until { until } = input(&draft, now).end else {
+            panic!("an until end")
+        };
+        assert_eq!(until.get() % 60_000, 0);
+        assert_ne!(until, exact);
+        // The same text read in another clock is another time.
+        draft.until = "2030-03-04 18:30".into();
+        draft.rule = "Mon-Fri 09:00".into();
+        let ReminderEnd::Until { until } = input(&draft, now).end else {
+            panic!("an until end")
+        };
+        assert_eq!(until.get() % 60_000, 0);
     }
 }

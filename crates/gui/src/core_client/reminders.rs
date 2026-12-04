@@ -14,6 +14,7 @@ use workbench_protocol::{
     commands::Command,
     conversation::{
         self, ConversationCommand, ConversationQuery, ConversationReply, ConversationResult,
+        ReminderSchedulePreview, ReminderTiming,
     },
     ids::{PageCursor, ProjectId, ThreadId},
     queries::{PageRequest, Query, QueryReply},
@@ -52,6 +53,15 @@ pub(super) struct Model {
     /// The rule the form last asked about, not yet sent; the newest wins.
     preview_request: Option<form::PreviewInput>,
     preview_pending: Option<(u64, form::PreviewInput)>,
+    /// A registration over an original, waiting for the core to read the rule again: the
+    /// preview on screen may be older than the time the rule needs to be in the future.
+    verifying: Option<(conversation::CancelReminder, conversation::ScheduleReminder)>,
+    verify_pending: Option<(
+        u64,
+        conversation::CancelReminder,
+        conversation::ScheduleReminder,
+        form::PreviewInput,
+    )>,
     /// What the core said of an input. A form shows it only for the input it asked about.
     preview: Option<(
         form::PreviewInput,
@@ -184,8 +194,13 @@ impl Model {
                 self.outbox = Some((ConversationCommand::CancelReminder(r), None));
             }
             Intent::Replace(cancel, schedule) if !busy => {
-                self.chain = Some(schedule);
-                self.outbox = Some((ConversationCommand::CancelReminder(cancel), None));
+                if matches!(schedule.timing, ReminderTiming::Repeat { .. }) {
+                    // Nothing is cancelled until the core has read the rule again.
+                    self.verifying = Some((cancel, schedule));
+                } else {
+                    self.chain = Some(schedule);
+                    self.outbox = Some((ConversationCommand::CancelReminder(cancel), None));
+                }
             }
             Intent::Reregister { id, .. } if !busy && self.template_pending.is_none() => {
                 if self.active.as_ref().is_some_and(|a| a.summary.can_schedule) {
@@ -215,7 +230,11 @@ impl Model {
     }
 
     fn busy(&self) -> bool {
-        self.mutation.is_some() || self.outbox.is_some() || self.chain.is_some()
+        self.mutation.is_some()
+            || self.outbox.is_some()
+            || self.chain.is_some()
+            || self.verifying.is_some()
+            || self.verify_pending.is_some()
     }
 
     /// What the core said of this input, if it has said it.
@@ -317,6 +336,20 @@ impl Model {
                 )),
             );
         }
+        if let Some(input) = self.take_verification(tag) {
+            ctx.query(
+                *tag,
+                Query::Conversation(ConversationQuery::PreviewReminderSchedule(
+                    conversation::PreviewReminderSchedule {
+                        project: project.clone(),
+                        thread: thread.clone(),
+                        rule: input.rule,
+                        timezone: input.timezone,
+                        end: input.end,
+                    },
+                )),
+            );
+        }
         if self.pending.is_some() {
             return;
         }
@@ -351,12 +384,37 @@ impl Model {
         );
     }
 
+    /// What the core is to read again before an original is cancelled for a new repeat.
+    fn take_verification(&mut self, tag: &mut u64) -> Option<form::PreviewInput> {
+        if self.verify_pending.is_some() {
+            return None;
+        }
+        let (cancel, schedule) = self.verifying.take()?;
+        let ReminderTiming::Repeat {
+            rule,
+            timezone,
+            end,
+        } = schedule.timing.clone()
+        else {
+            return None;
+        };
+        let input = form::PreviewInput {
+            rule,
+            timezone,
+            end,
+        };
+        *tag += 1;
+        self.verify_pending = Some((*tag, cancel, schedule, input.clone()));
+        Some(input)
+    }
+
     pub(super) fn owns(&self, tag: u64) -> bool {
         self.pending.as_ref().is_some_and(|p| p.0 == tag)
             || self.mutation.as_ref().is_some_and(|p| p.0 == tag)
             || self.hover_pending.as_ref().is_some_and(|p| p.0 == tag)
             || self.template_pending.as_ref().is_some_and(|p| p.0 == tag)
             || self.preview_pending.as_ref().is_some_and(|p| p.0 == tag)
+            || self.verify_pending.as_ref().is_some_and(|p| p.0 == tag)
     }
 
     pub(super) fn reply(&mut self, tag: u64, reply: FeatureReply) {
@@ -422,16 +480,22 @@ impl Model {
                     self.open_token = Some(uuid::Uuid::new_v4().to_string());
                 }
             }
+        } else if self.verify_pending.as_ref().is_some_and(|p| p.0 == tag) {
+            let (_, cancel, schedule, input) = self.verify_pending.take().unwrap();
+            let reading = read_preview(reply);
+            match &reading {
+                Ok(ReminderSchedulePreview::Valid { .. }) => {
+                    self.chain = Some(schedule);
+                    self.outbox = Some((ConversationCommand::CancelReminder(cancel), None));
+                }
+                Ok(ReminderSchedulePreview::Invalid { message, .. }) | Err(message) => {
+                    self.error = Some(format!("Nothing was cancelled: {message}"));
+                }
+            }
+            self.preview = Some((input, reading));
         } else if self.preview_pending.as_ref().is_some_and(|p| p.0 == tag) {
             let (_, input) = self.preview_pending.take().unwrap();
-            let reading = match reply {
-                FeatureReply::Query(Ok(QueryReply::Conversation(
-                    ConversationReply::ReminderSchedulePreview(preview),
-                ))) => Ok(preview),
-                FeatureReply::Query(Err(error)) => Err(error.message),
-                _ => Err("Could not read the rule".into()),
-            };
-            self.preview = Some((input, reading));
+            self.preview = Some((input, read_preview(reply)));
         } else if self.mutation.as_ref().is_some_and(|p| p.0 == tag) {
             let (_, operation) = self.mutation.take().unwrap();
             let confirmed = matches!(
@@ -495,6 +559,16 @@ impl Model {
                 self.error = Some(failure);
             }
         }
+    }
+}
+
+fn read_preview(reply: FeatureReply) -> Result<conversation::ReminderSchedulePreview, String> {
+    match reply {
+        FeatureReply::Query(Ok(QueryReply::Conversation(
+            ConversationReply::ReminderSchedulePreview(preview),
+        ))) => Ok(preview),
+        FeatureReply::Query(Err(error)) => Err(error.message),
+        _ => Err("Could not read the rule".into()),
     }
 }
 
@@ -589,6 +663,11 @@ pub(super) fn trigger(
             ui.data_mut(|d| d.insert_temp(seen, token.clone()));
         }
     }
+    // A popup taller than the room around the button would be clipped, and what is clipped
+    // cannot be reached: the list and the form scroll inside the room there is.
+    let screen = ui.ctx().content_rect();
+    let room = (response.rect.top() - screen.top()).max(screen.bottom() - response.rect.bottom());
+    let budget = (room - 190.0).clamp(160.0, 900.0);
     egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -627,55 +706,66 @@ pub(super) fn trigger(
                 Some(active)
             };
             egui::ScrollArea::vertical()
-                .max_height(280.0)
+                .id_salt("reminders-popup")
+                .max_height(budget)
+                // An area's content may not grow past the size it had; the scroll area asks for
+                // its room and shrinks to its content from there.
+                .min_scrolled_height(budget)
                 .show(ui, |ui| {
-                    let Some(page) = page else {
-                        ui.label("Reading reminder history…");
+                    let list_room = (budget * 0.45).min(280.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("reminders-list")
+                        .max_height(list_room)
+                        .min_scrolled_height(list_room)
+                        .show(ui, |ui| {
+                            let Some(page) = page else {
+                                ui.label("Reading reminder history…");
+                                return;
+                            };
+                            if page.reminders.items.is_empty() {
+                                ui.label("No reminders");
+                            }
+                            for r in &page.reminders.items {
+                                row(
+                                    ui,
+                                    model,
+                                    r,
+                                    summary.can_schedule,
+                                    (project, thread),
+                                    effects,
+                                );
+                                ui.separator();
+                            }
+                            if model.want_history
+                                && let Some(cursor) = &page.reminders.next_cursor
+                                && ui
+                                    .add_enabled(
+                                        model.pending.is_none(),
+                                        egui::Button::new("Read earlier reminders"),
+                                    )
+                                    .clicked()
+                            {
+                                effects.push(Effect::Reminder(Intent::NextHistory(
+                                    (project.clone(), thread.clone()),
+                                    cursor.clone(),
+                                )));
+                            }
+                        });
+                    if !summary.can_schedule {
                         return;
-                    };
-                    if page.reminders.items.is_empty() {
-                        ui.label("No reminders");
                     }
-                    for r in &page.reminders.items {
-                        row(
-                            ui,
+                    let target = (project.clone(), thread.clone());
+                    form::show(
+                        ui,
+                        &form::Form {
                             model,
-                            r,
-                            summary.can_schedule,
-                            (project, thread),
-                            effects,
-                        );
-                        ui.separator();
-                    }
-                    if model.want_history
-                        && let Some(cursor) = &page.reminders.next_cursor
-                        && ui
-                            .add_enabled(
-                                model.pending.is_none(),
-                                egui::Button::new("Read earlier reminders"),
-                            )
-                            .clicked()
-                    {
-                        effects.push(Effect::Reminder(Intent::NextHistory(
-                            (project.clone(), thread.clone()),
-                            cursor.clone(),
-                        )));
-                    }
+                            target: &target,
+                            active_count: summary.active_count,
+                            default_zone: &active.default_zone,
+                        },
+                        effects,
+                    );
                 });
-            if !summary.can_schedule {
-                return;
-            }
-            let target = (project.clone(), thread.clone());
-            form::show(
-                ui,
-                &form::Form {
-                    model,
-                    target: &target,
-                    active_count: summary.active_count,
-                    default_zone: &active.default_zone,
-                },
-                effects,
-            );
         });
 }
 
@@ -1548,6 +1638,168 @@ mod tests {
         assert!(asked_at - first_frame.get().unwrap() >= form::DEBOUNCE_SECS);
     }
 
+    fn preview_reply(preview: ReminderSchedulePreview) -> FeatureReply {
+        FeatureReply::Query(Ok(QueryReply::Conversation(
+            ConversationReply::ReminderSchedulePreview(preview),
+        )))
+    }
+
+    #[test]
+    fn an_original_is_not_cancelled_when_the_core_no_longer_accepts_the_rule() {
+        let (project, thread) = target("thread-a");
+        let mut model = Model {
+            target: Some((project.clone(), thread.clone())),
+            active: Some(schedulable_page()),
+            prefill: Some(Prefill {
+                token: "t".into(),
+                template: template(true),
+                original_cancelled: false,
+            }),
+            // Read when the form was filled in: the rule had an occurrence before its end.
+            preview: Some((template_input(), Ok(valid_preview()))),
+            ..Default::default()
+        };
+        let input = template_input();
+        let replace = |model: &mut Model| {
+            model.enqueue(Intent::Replace(
+                CancelReminder {
+                    project: project.clone(),
+                    thread: thread.clone(),
+                    id: ReminderId::new("series-1").unwrap(),
+                },
+                ScheduleReminder {
+                    project: project.clone(),
+                    thread: thread.clone(),
+                    client_operation_id: "op-new".into(),
+                    timing: ReminderTiming::Repeat {
+                        rule: input.rule.clone(),
+                        timezone: input.timezone.clone(),
+                        end: input.end,
+                    },
+                    body: "Check CI".into(),
+                },
+            ));
+        };
+        // The click sends nothing but a new reading of the rule.
+        replace(&mut model);
+        assert!(model.outbox.is_none() && model.busy());
+        let mut tag = 10;
+        assert_eq!(model.take_verification(&mut tag).as_ref(), Some(&input));
+        assert!(model.owns(11));
+        // The core's clock has since passed the last occurrence: nothing is cancelled, and
+        // the form shows the refusal in place of the stale reading.
+        model.reply(
+            11,
+            preview_reply(ReminderSchedulePreview::Invalid {
+                code: "schedule_no_occurrence".into(),
+                message: "no occurrence falls inside the requested range".into(),
+            }),
+        );
+        assert!(model.outbox.is_none() && model.chain.is_none() && !model.busy());
+        assert!(
+            model
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("Nothing was cancelled")
+        );
+        assert!(matches!(
+            model.preview_for(&input),
+            Some(Ok(ReminderSchedulePreview::Invalid { .. }))
+        ));
+        // A rule the core still accepts goes on to the cancel, then the registration.
+        model.error = None;
+        replace(&mut model);
+        assert!(model.take_verification(&mut tag).is_some());
+        model.reply(12, preview_reply(valid_preview()));
+        assert!(matches!(
+            &model.outbox,
+            Some((ConversationCommand::CancelReminder(cancel), None)) if cancel.id.as_str() == "series-1"
+        ));
+        assert!(model.chain.is_some());
+    }
+
+    #[test]
+    fn the_popup_stays_inside_a_window_of_the_minimum_height() {
+        let (project, thread) = target("thread-a");
+        let item = |n: u32| {
+            let mut view = item();
+            view.id = ReminderId::new(format!("reminder-{n}")).unwrap();
+            view.management_id = view.id.clone();
+            view.held = None;
+            view.state = ReminderState::Scheduled;
+            view
+        };
+        let mut page = schedulable_page();
+        page.reminders.items = (1..=8).map(item).collect();
+        page.summary.active_count = 8;
+        let model = Model {
+            target: Some((project.clone(), thread.clone())),
+            active: Some(page),
+            prefill: Some(Prefill {
+                token: "t".into(),
+                template: template(true),
+                original_cancelled: false,
+            }),
+            open_token: Some("open".into()),
+            preview: Some((template_input(), Ok(valid_preview()))),
+            ..Default::default()
+        };
+        for at_bottom in [false, true] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(520.0, 600.0))
+                .build_ui(|ui| {
+                    let layout = if at_bottom {
+                        egui::Layout::bottom_up(egui::Align::Min)
+                    } else {
+                        egui::Layout::top_down(egui::Align::Min)
+                    };
+                    ui.with_layout(layout, |ui| {
+                        trigger(ui, &model, &project, &thread, &mut Vec::new());
+                    });
+                });
+            harness.run_steps(5);
+            let popup = harness.ctx.memory(|memory| {
+                memory
+                    .layer_ids()
+                    .filter(|layer| layer.order == egui::Order::Foreground)
+                    .filter_map(|layer| memory.area_rect(layer.id))
+                    .reduce(|a, b| a.union(b))
+            });
+            let popup = popup.expect("the popup is open");
+            assert!(
+                popup.top() >= -0.5 && popup.bottom() <= 600.5,
+                "bottom={at_bottom}: {popup:?}"
+            );
+            // What does not fit is reached by scrolling the popup.
+            let inside = |harness: &Harness<'_, ()>| {
+                let button = harness.get_by_label("Cancel original and schedule").rect();
+                button.top() >= popup.top() && button.bottom() <= popup.bottom()
+            };
+            assert!(
+                popup.height() < 600.0,
+                "the popup is smaller than the window"
+            );
+            for _ in 0..30 {
+                if inside(&harness) {
+                    break;
+                }
+                harness.hover_at(popup.center());
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -120.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                harness.run_steps(2);
+            }
+            assert!(
+                inside(&harness),
+                "bottom={at_bottom}: the submit button is reachable"
+            );
+        }
+    }
+
     fn recurring(
         id: &str,
         body: &str,
@@ -1680,6 +1932,14 @@ mod tests {
             page.reminders.items = vec![delivered, cancelled];
             page
         };
+        use chrono::TimeZone as _;
+        // 09:00 in Tokyo on a day of April 2027, a Monday being the 19th.
+        let tokyo = |day: u32| {
+            let at = chrono_tz::Asia::Tokyo
+                .with_ymd_and_hms(2027, 4, day, 9, 0, 0)
+                .unwrap();
+            UnixMillis(u64::try_from(at.timestamp_millis()).unwrap())
+        };
         let weekdays_input = form::PreviewInput {
             rule: "Mon-Fri 09:00".into(),
             timezone: None,
@@ -1699,11 +1959,23 @@ mod tests {
             ("graphite", ThemePreset::Graphite),
             ("tokyo-night", ThemePreset::TokyoNight),
         ] {
+            let size = std::cell::Cell::new((980.0_f32, false));
             let shoot = |name: &str, model: &Model, setup: &dyn Fn(&mut Harness<'_, ()>)| {
                 let mut effects = Vec::new();
+                let (height, at_bottom) = size.get();
                 let mut harness = Harness::builder()
-                    .with_size(egui::vec2(520.0, 980.0))
-                    .build_ui(|ui| trigger(ui, model, &project, &thread, &mut effects));
+                    .with_size(egui::vec2(520.0, height))
+                    .build_ui(|ui| {
+                        // The composer's button is at the bottom of the window.
+                        let layout = if at_bottom {
+                            egui::Layout::bottom_up(egui::Align::Min)
+                        } else {
+                            egui::Layout::top_down(egui::Align::Min)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            trigger(ui, model, &project, &thread, &mut effects);
+                        });
+                    });
                 install_preset(&harness.ctx, preset);
                 harness.get_by_label("Reminders").click();
                 harness.run_steps(3);
@@ -1731,12 +2003,8 @@ mod tests {
                     timezone: Some("Asia/Tokyo".into()),
                     zone_origin: Some(ReminderZoneOrigin::Host),
                     occurrences: 10,
-                    upcoming: vec![
-                        UnixMillis(1_808_010_800_000),
-                        UnixMillis(1_808_097_200_000),
-                        UnixMillis(1_808_183_600_000),
-                    ],
-                    last: UnixMillis(1_808_900_000_000),
+                    upcoming: vec![tokyo(19), tokyo(20), tokyo(21)],
+                    last: tokyo(30),
                     now: UnixMillis(1_808_000_000_000),
                 }),
             ));
@@ -1770,8 +2038,36 @@ mod tests {
                 template: template(true),
                 original_cancelled: false,
             });
-            model.preview = Some((template_input(), Ok(valid_preview())));
+            model.preview = Some((
+                template_input(),
+                Ok(ReminderSchedulePreview::Valid {
+                    rule: "Mon-Fri 09:00".into(),
+                    timezone: Some("Asia/Tokyo".into()),
+                    zone_origin: Some(ReminderZoneOrigin::Host),
+                    occurrences: 6,
+                    upcoming: vec![tokyo(19), tokyo(20), tokyo(21)],
+                    last: tokyo(26),
+                    now: UnixMillis(1_808_000_000_000),
+                }),
+            ));
             shoot("form-reregister", &model, &|_| {});
+            // The window at its minimum height, the popup above the composer's button, at
+            // the top of its scroll and at the end of it
+            size.set((600.0, true));
+            shoot("form-reregister-h600", &model, &|_| {});
+            shoot("form-reregister-h600-scrolled", &model, &|harness| {
+                for _ in 0..30 {
+                    harness.hover_at(egui::pos2(250.0, 300.0));
+                    harness.event(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -200.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    harness.run_steps(2);
+                }
+            });
+            size.set((980.0, false));
         }
         // The card in the conversation
         for (theme, preset) in [
