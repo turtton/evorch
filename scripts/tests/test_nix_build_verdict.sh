@@ -133,13 +133,17 @@ step_require "release check selects the shipped binaries" nix-scope-check "$chec
 step_require "nix-check cache is saved on main only" nix-scope-check "Swatinem/rust-cache" "save-if: \${{ github.ref == 'refs/heads/main' }}"
 step_require "nix-check cache is restored where the check runs" nix-scope-check "Swatinem/rust-cache" "if: steps.scope.outputs.full == 'false' || github.ref == 'refs/heads/main'"
 
-same_repo_pr="if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+pr_cache_push="if: github.event_name == 'pull_request' && env.ATTIC_PUSH_CACHE != ''"
 for what in "CLI:result-deps" "CEF:result-cef-deps"; do
   step="Cache PR ${what%%:*} dependencies in attic"
   link=${what##*:}
-  step_require "early PR push of $link only for same-repo PRs" nix-full-default "$step" "$same_repo_pr"
+  step_require "early PR push of $link only where setup-attic chose a PR cache" nix-full-default "$step" "$pr_cache_push"
   step_require "early PR push of $link keeps one short attempt" nix-full-default "$step" "ATTIC_PUSH_ATTEMPTS=1 ATTIC_PUSH_TIMEOUT=290s scripts/push-attic.sh ./$link"
   step_require "early PR push of $link continues on failure" nix-full-default "$step" "::warning::"
+done
+for job in nix-full-default nix-full-core; do
+  step_require "$job chooses its attic cache in setup-attic.sh" "$job" "Setup attic client" "run: scripts/setup-attic.sh"
+  step_require "$job passes the PR cache token to setup-attic.sh" "$job" "Setup attic client" "ATTIC_PR_TOKEN: \${{ secrets.ATTIC_PR_TOKEN }}"
 done
 main_upload="if: success() && github.ref == 'refs/heads/main'"
 step_require "default uploads on success on main only" nix-full-default "Push to attic" "$main_upload"
