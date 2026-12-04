@@ -115,7 +115,18 @@ fn child(id: &str, thread: &str, parent: &str, name: &str, phase: &str) -> serde
 /// The children the scripted core lists: thr-1's own subagent, and two of Alpha's root.
 fn children_of(thread: &str, parent: &str) -> Vec<serde_json::Value> {
     match (thread, parent) {
-        ("thr-1", "run-1") => vec![child("run-1-a", "thr-1", "run-1", "agent a", "running")],
+        ("thr-1", "run-1") => {
+            let mut local = child("run-1-a", "thr-1", "run-1", "agent a", "running");
+            local["child_count"] = json!(1);
+            vec![local]
+        }
+        ("thr-1", "run-1-a") => vec![child(
+            "run-1-aa",
+            "thr-1",
+            "run-1-a",
+            "agent a child",
+            "done",
+        )],
         ("thr-ag-a", "lr-a") => vec![
             child("lc-a", "thr-ag-a", "lr-a", "lane worker", "running"),
             child("lc-ax", "thr-ag-a", "lr-a", "lane worker done", "done"),
@@ -853,4 +864,32 @@ fn the_panes_of_every_lane_are_saved_in_a_tall_window() {
     screen.settle_agents(&LANES);
     assert!(screen.has_pane("Lane Gamma") && !screen.has_pane("agent a"));
     screen.capture("lanes-1440x1300");
+}
+
+// Given: All, with the lead's own subagent holding a subagent of its own, and lanes
+// When: This thread is chosen, the subagent's Subagents (1) is pressed (the list goes one level
+//       down), and then All is chosen without going back up
+// Then: the list stays one level down and shows the lanes' rows again, and the band and the
+//       panes show the lanes as they did on All
+#[test]
+fn the_lanes_are_listed_on_all_while_the_local_list_is_drilled_into() {
+    let mut screen = scope_screen(vec2(1440.0, 2400.0));
+    screen.settle_agents(&LANES);
+    screen.pick_scope("This thread");
+    screen.settle_agents(&LANES);
+    screen.harness.get_by_label("Subagents (1)").click();
+    screen.settle_agents(&LANES);
+    assert!(screen.count("agent a child") > 0, "the list went down");
+    assert!(!screen.has_row("Lane Alpha"));
+
+    screen.pick_scope("All");
+    screen.settle_agents(&LANES);
+    assert!(screen.count("agent a child") > 0, "the list stays down");
+    for title in ["Lane Alpha", "Lane Beta", "Lane Gamma", "Lane Echo"] {
+        assert!(screen.has_row(title), "{title} is a row while drilled");
+    }
+    assert!(!screen.has_row("Lane Delta") && !screen.has_row("Lane Foreign"));
+    assert!(screen.has_pane("Lane Alpha") && screen.has_pane("Lane Gamma"));
+    assert!(!screen.has_pane("Lane Beta"));
+    screen.harness.get_by_label(&band_label(1, 1));
 }

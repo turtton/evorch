@@ -203,7 +203,7 @@ fn mode_buttons(ui: &mut Ui, name: &str, shown: PaneMode, choices: Choices) -> O
         let response = if enabled {
             response
         } else {
-            response.on_hover_text(mode_disabled_hint(mode, choices))
+            response.on_disabled_hover_text(mode_disabled_hint(mode, choices))
         };
         if response.clicked() && !selected {
             picked = Some(mode);
@@ -241,7 +241,7 @@ fn mode_menu(
                 let item = if enabled {
                     item
                 } else {
-                    item.on_hover_text(mode_disabled_hint(mode, choices))
+                    item.on_disabled_hover_text(mode_disabled_hint(mode, choices))
                 };
                 if item.clicked() && mode != shown {
                     picked = Some(mode);

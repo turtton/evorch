@@ -736,7 +736,7 @@ impl ExecutionFeature {
         let runs = &self.runs[..shown];
         let mut tail_action = TailAction::None;
         let mut lane_action = None;
-        let show_lanes = view.lanes && self.path.is_empty();
+        let show_lanes = view.lanes;
         list_area(
             ui,
             "execution-runs",
