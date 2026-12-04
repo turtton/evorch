@@ -314,6 +314,62 @@ the Codex-compatible `apply_patch` tool instead of `edit` and `write`. The
 `edit_tool` key of a profile or model entry changes this for any provider; see
 [apply_patch](apply-patch.md).
 
+## Limiting concurrent requests
+
+`max_concurrent_requests` on a profile limits how many inference requests the
+profile has in flight at once. Leaving it out means no limit, which is the
+behaviour without the key.
+
+```toml
+[providers.openai]
+type = "openai"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-5"]
+default_model = "gpt-5"
+max_concurrent_requests = 2
+```
+
+The value is a positive integer; `0`, negative numbers, fractions and strings
+are configuration errors. It is edited in the TOML file only; the settings
+window keeps a value written by hand when it saves the profile.
+
+- **What counts.** The key is the profile name, not the provider type, account
+  or model: every project, role, run and model of the running core that uses
+  the profile shares one limit, and two profiles never share one even when they
+  point at the same endpoint or credential. One slot is one call from the host
+  to the profile's model: a chat turn, a structured-output call and its resend,
+  a summary or compaction, `/btw`, an idle summary, a review request, a hosted
+  web search and an image generation. A slot is held until the response or the
+  failure, and for a stream until it ends, fails or is dropped. Quota reads,
+  token refreshes, model lists and local tools do not use a slot, and a run that
+  waits for a tool, a question or a child holds none. With a limit of `1`, a
+  `/btw` question therefore waits for the turn that is running, and a review
+  with a deadline counts the wait against it.
+- **Where it applies.** The limit is shared inside one core, that is, one user
+  configuration directory. It does not reach evaluation runs the core starts,
+  offline benchmarks, another configuration directory or process, or anything
+  outside evorch that uses the same account. A changed limit applies when the
+  core starts and when a reload succeeds; a lowered limit never cuts a request
+  that is already running, it only holds new ones back until the count is under
+  it.
+- **A request that waits.** It is sent as soon as a slot is free. There is no
+  order guarantee between waiters, no wait timeout and no priority. Waiting is
+  not a failure: it records no `RequestFailed`, starts no cooldown, and does not
+  trigger a fallback, a model switch or a re-summary. The run card shows
+  *Waiting for provider slot* while the run's own model request waits. Nothing
+  about the wait is persisted: after a restart no slot is held and no wait is
+  shown.
+- **Choosing a member for a new run.** Only the first request of a new, unpinned
+  run (no explicit model, no restored pin) looks at capacity: the member the
+  route would pick is taken if its profile has a free slot, and only when it is
+  full are the later members of the chain tried in order, skipping those that
+  cannot serve the request. When every eligible member is full the run is
+  pinned to the first eligible one and waits there; it does not move when
+  another member frees up. After that first request a run stays on its member
+  however busy it is, and a request only moves to another member through the
+  usual fallback after a real failure. Runs created by final review keep the
+  member review chose.
+
 ## Failures and cooldowns
 
 Each failed request records its failure kind and a short error detail in the
