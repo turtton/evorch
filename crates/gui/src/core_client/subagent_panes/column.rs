@@ -25,7 +25,9 @@ use super::shell_mode::{self, Jobs};
 use super::tail;
 use crate::core_client::cache::Cache;
 use crate::core_client::conversation::{self, ConversationPane, RunBody};
-use crate::core_client::features::browser::observation::{Availability, ObservationFeature};
+use crate::core_client::features::browser::observation::{
+    Availability, LanePage, ObservationFeature,
+};
 use crate::core_client::features::pull_requests::PullRequestChips;
 use crate::core_client::shell::Effect;
 use crate::panes::phase_indicator::phase_indicator_with_ack;
@@ -33,6 +35,7 @@ use crate::panes::transcript_widgets::model_line;
 use crate::theme::icons;
 use crate::theme::text::{medium, muted};
 use crate::theme::tokens::{SP_1, SP_2, ThreadRunPhase, palette};
+use crate::theme::widgets::reason_label;
 
 /// What a pane's heading says of its run.
 #[derive(Debug, Clone, Copy)]
@@ -115,8 +118,6 @@ pub fn heading(
 struct Choices {
     browser: bool,
     shell: bool,
-    /// Why the Browser cannot be chosen, when it is the reason of the run and not of its page.
-    browser_note: &'static str,
 }
 
 /// The heading of a stacked pane, on one row: its title, a mark when it belongs to a lane
@@ -178,9 +179,8 @@ fn mode_enabled(mode: PaneMode, choices: Choices) -> bool {
     }
 }
 
-fn mode_disabled_hint(mode: PaneMode, choices: Choices) -> &'static str {
+fn mode_disabled_hint(mode: PaneMode) -> &'static str {
     match mode {
-        PaneMode::Browser if !choices.browser_note.is_empty() => choices.browser_note,
         PaneMode::Browser => "This run has no browser page",
         _ => "This run has no shell job",
     }
@@ -203,7 +203,7 @@ fn mode_buttons(ui: &mut Ui, name: &str, shown: PaneMode, choices: Choices) -> O
         let response = if enabled {
             response
         } else {
-            response.on_disabled_hover_text(mode_disabled_hint(mode, choices))
+            response.on_disabled_hover_text(mode_disabled_hint(mode))
         };
         if response.clicked() && !selected {
             picked = Some(mode);
@@ -241,7 +241,7 @@ fn mode_menu(
                 let item = if enabled {
                     item
                 } else {
-                    item.on_disabled_hover_text(mode_disabled_hint(mode, choices))
+                    item.on_disabled_hover_text(mode_disabled_hint(mode))
                 };
                 if item.clicked() && mode != shown {
                     picked = Some(mode);
@@ -325,10 +325,14 @@ fn pane(ui: &mut Ui, rect: Rect, entry: &Entry, column: &mut Column<'_, '_>, met
     let narrow = layout::two_row_heading(rect.width());
     let info = (column.info)(entry);
     let name = info.name.unwrap_or_else(|| run.as_str()).to_owned();
-    // The page of a run of a lane thread is read through the lane thread: the one watch of
-    // the browser follows the thread the tab is on, so these panes offer no page.
+    // The page of a run of a lane thread is read through that thread, once the person chooses
+    // it: nothing is known before, and no lane is listed on a period for it.
     let availability = if entry.external {
-        Availability::Unavailable
+        if column.observation.is_some() {
+            Availability::Available
+        } else {
+            Availability::Unknown
+        }
     } else {
         column
             .observation
@@ -366,11 +370,6 @@ fn pane(ui: &mut Ui, rect: Rect, entry: &Entry, column: &mut Column<'_, '_>, met
             let choices = Choices {
                 browser: availability == Availability::Available,
                 shell: has_jobs,
-                browser_note: if entry.external {
-                    "This run's browser page is available in its lane thread"
-                } else {
-                    ""
-                },
             };
             let picked = ui
                 .scope_builder(UiBuilder::new().max_rect(head), |ui| {
@@ -445,22 +444,79 @@ fn browser(
         return;
     }
     column.outcome.watching.push(run.clone());
+    let target = column.project.map(|project| ObservationTarget {
+        project: project.clone(),
+        thread: entry.thread.clone(),
+        run: run.clone(),
+    });
+    let lane = if entry.external {
+        observation.band_lane_page(run)
+    } else {
+        LanePage::Unasked
+    };
+    let region_name = format!("Browser page of {name}");
+    match lane {
+        LanePage::Checking => {
+            region(ui, rect, "page", &region_name, |ui| {
+                ui.add(Label::new(muted("Looking for this run's page…")).selectable(false));
+            });
+            return;
+        }
+        LanePage::Absent | LanePage::Failed(_) => {
+            let (reason, failed) = match lane {
+                LanePage::Failed(message) => (message, true),
+                _ => ("This run has no browser page open.", false),
+            };
+            let (retry, back) = region(ui, rect, "page", &region_name, |ui| {
+                lane_reason(ui, name, reason, failed)
+            });
+            if back {
+                column.modes.set(run, PaneMode::Transcript);
+            } else if retry && let Some(target) = target {
+                column.outcome.chosen = Some(target);
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        LanePage::Unasked | LanePage::Present => {}
+    }
     let page = Page {
         name,
         availability,
         view: observation.band_view(run),
     };
-    let observe = region(ui, rect, "page", &format!("Browser page of {name}"), |ui| {
+    let observe = region(ui, rect, "page", &region_name, |ui| {
         browser_mode::draw(ui, &page)
     });
-    if observe && let Some(project) = column.project {
-        column.outcome.chosen = Some(ObservationTarget {
-            project: project.clone(),
-            thread: entry.thread.clone(),
-            run: run.clone(),
-        });
+    if observe && let Some(target) = target {
+        column.outcome.chosen = Some(target);
         ui.ctx().request_repaint();
     }
+}
+
+/// Why a lane run's page is not shown: the core found none, or could not say. The way back
+/// to the transcript is always offered, and a failure may be tried again. Returns
+/// (try again, back to the transcript).
+fn lane_reason(ui: &mut Ui, name: &str, reason: &str, failed: bool) -> (bool, bool) {
+    let (mut retry, mut back) = (false, false);
+    if failed {
+        reason_label(ui, palette().ERROR_FG, reason);
+    } else {
+        ui.add(Label::new(muted(reason)).selectable(false));
+    }
+    ui.horizontal(|ui| {
+        if failed {
+            let response = ui.button("Retry");
+            let label = format!("Retry the browser page of {name}");
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label.clone()));
+            retry = response.clicked();
+        }
+        let response = ui.button("Back to Transcript");
+        let label = format!("Back to the transcript of {name}");
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label.clone()));
+        back = response.clicked();
+    });
+    (retry, back)
 }
 
 /// The shell jobs of `run`, as chosen in its pane.

@@ -13,7 +13,7 @@ use std::{collections::BTreeSet, time::Duration};
 use egui::TextureHandle;
 use workbench_protocol::{ids::RunId, namespaces::browser::observation::ObservationTarget};
 
-use super::{FeatureContext, ObservationFeature, Runs};
+use super::{Cross, FeatureContext, ObservationFeature, Runs};
 
 /// What was asked for since the last `maintain`.
 #[derive(Default)]
@@ -42,6 +42,21 @@ pub enum Availability {
     Available,
 }
 
+/// What a pane knows of the page of a run of a lane thread, which is read only once the
+/// person chose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanePage<'a> {
+    /// Not chosen, or to be read again: the person may choose it.
+    Unasked,
+    /// The core is being asked whether the run has a page.
+    Checking,
+    Present,
+    /// The core answered: the run has no page.
+    Absent,
+    /// The core could not say.
+    Failed(&'a str),
+}
+
 /// What a pane shows of a run's page.
 pub struct PaneView<'a> {
     pub texture: Option<&'a TextureHandle>,
@@ -60,6 +75,7 @@ impl ObservationFeature {
     /// its period, and a frame already bound is taken in. Nothing is subscribed by this.
     pub fn band_begin(&mut self, ctx: &mut FeatureContext<'_>, egui_ctx: &egui::Context) {
         self.band.discover = true;
+        self.lead = ctx.selection().thread.clone();
         self.ingest(ctx, egui_ctx);
         if let Some(wait) = self.relist_in(self.clock.now()) {
             egui_ctx.request_repaint_after(wait);
@@ -71,9 +87,29 @@ impl ObservationFeature {
         self.band.watch.extend(runs);
     }
 
-    /// The person chose to watch this run, from a pane.
+    /// The person chose to watch this run, from a pane. A run of another thread than the tab's
+    /// (a lane's) is watched where it is: the selection stays, and the one watch moves to it.
     pub fn band_observe(&mut self, target: ObservationTarget) {
-        self.choose(target);
+        let cross = self
+            .lead
+            .as_ref()
+            .is_some_and(|lead| *lead != target.thread);
+        self.choose(target, cross);
+    }
+
+    /// What is known of the page of `run`, a run of another thread than the tab's that a
+    /// pane may show, apart from the live watch of it.
+    pub fn band_lane_page(&self, run: &RunId) -> LanePage<'_> {
+        if !self.target_cross || !self.band_is_target(run) {
+            return LanePage::Unasked;
+        }
+        match &self.cross {
+            Cross::Unknown => LanePage::Unasked,
+            Cross::Loading => LanePage::Checking,
+            Cross::Found(_) => LanePage::Present,
+            Cross::Absent => LanePage::Absent,
+            Cross::Failed(message) => LanePage::Failed(message),
+        }
     }
 
     pub fn band_availability(&self, run: &RunId) -> Availability {
