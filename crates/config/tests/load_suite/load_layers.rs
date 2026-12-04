@@ -54,7 +54,7 @@ fn dropins_override_main_file_lexicographic() {
     let user = tmp.path().join("user");
     write_file(
         &user.join("config.toml"),
-        "[metrics]\nenabled = false\nretention_days = 7\n",
+        "include = [\"config.d/*.toml\"]\n[metrics]\nenabled = false\nretention_days = 7\n",
     );
     write_file(
         &user.join("config.d/00-base.toml"),
@@ -99,12 +99,8 @@ fn project_layer_only_selects_role_profile() {
     );
     write_file(
         &project.join(".agents/evorch/config.toml"),
-        "role_profile = \"slow\"\n[permissions]\npreset = \"strict\"\n\
+        "role_profile = \"fast\"\n[panel]\nlayout = \"compact\"\n[permissions]\npreset = \"strict\"\n\
          [agents.worker]\nmodels = [{ route = \"project-model\" }]\n",
-    );
-    write_file(
-        &project.join(".agents/evorch/config.d/20-select.toml"),
-        "role_profile = \"fast\"\n[panel]\nlayout = \"compact\"\n",
     );
     let options = LoadOptions {
         project_dir: Some(project.clone()),
@@ -235,6 +231,7 @@ fn cli_overrides_env() {
     let config = Config::load(&LoadOptions {
         project_dir: None,
         user_config_dir: Some(project.join(".agents/evorch")),
+        include_base_dir: None,
         cli_overrides: Some(cli_overrides),
         file_overrides: BTreeMap::new(),
         read_env: true,
@@ -358,7 +355,7 @@ fn v1_file_with_partial_metrics_keeps_user_values() {
     let project = tmp.path().join("project");
     write_file(
         &project.join(".agents/evorch/config.toml"),
-        "version = 1\n\n[metrics]\nenabled = false\n",
+        "version = 1\ninclude = [\"config.d/*.toml\"]\n\n[metrics]\nenabled = false\n",
     );
 
     let config = Config::load(&LoadOptions {
@@ -383,7 +380,7 @@ fn mixed_version_layers_each_migrated_before_merge() {
     let user = tmp.path().join("user");
     write_file(
         &user.join("config.toml"),
-        "version = 1\n\n[metrics]\nenabled = false\n",
+        "version = 1\ninclude = [\"config.d/*.toml\"]\n\n[metrics]\nenabled = false\n",
     );
     write_file(
         &user.join("config.d/10-current.toml"),

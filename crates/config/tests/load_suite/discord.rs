@@ -88,7 +88,7 @@ fn a_user_binding_loads_strictly_and_survives_a_serialization_round_trip() {
 
 #[test]
 fn drop_ins_add_bindings_without_restating_the_others() {
-    let dir = user_dir(BINDING);
+    let dir = user_dir(&format!("include = [\"config.d/*.toml\"]\n{BINDING}"));
     std::fs::create_dir(dir.path().join("config.d")).unwrap();
     std::fs::write(
         dir.path().join("config.d/other.toml"),

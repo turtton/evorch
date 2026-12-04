@@ -117,7 +117,7 @@ fn run_js_switch_is_refused_where_it_would_not_apply() {
     let project_path = config::project_main_config_path(&root.path().join("project"));
     put(&project_path, "version = 3\n");
     let user_path = root.path().join("user/config.toml");
-    put(&user_path, "version = 3\n");
+    put(&user_path, "version = 3\ninclude = [\"config.d/*.toml\"]\n");
     put(
         &root.path().join("user/config.d/tools.toml"),
         "[tools.run_js]\nenabled = false\n",
@@ -517,7 +517,7 @@ fn run_js_scopes_that_are_invalid_or_overridden_are_refused_without_writing() {
     // Given: a user file and a drop-in that pins different scopes.
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("user/config.toml");
-    put(&path, "version = 3\n");
+    put(&path, "version = 3\ninclude = [\"config.d/*.toml\"]\n");
     put(
         &root.path().join("user/config.d/tools.toml"),
         "[tools.run_js]\nscopes = [\"advisor\"]\n",

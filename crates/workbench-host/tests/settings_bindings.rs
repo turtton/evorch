@@ -52,6 +52,8 @@ preset = "careful"
 generation = { max_tokens = 4000 }
 "#;
 
+const INCLUDE_ALL: &str = "include = [\"config.d/*.toml\"]\n";
+
 fn op(id: &str) -> OperationId {
     OperationId::new(id).unwrap()
 }
@@ -220,7 +222,7 @@ async fn deleting_a_route_that_explicit_chains_name_is_refused() {
 //       not written into the file
 #[tokio::test(flavor = "multi_thread")]
 async fn a_role_edit_is_saved_under_a_drop_in_override_without_baking_it_in() {
-    let mut f = Fixture::new(TWO_ROUTES);
+    let mut f = Fixture::new(&format!("{INCLUDE_ALL}{TWO_ROUTES}"));
     f.drop_in(
         "10-explorer.toml",
         "[agents.explorer]\nmodels = [{ route = \"slow\" }]\n",
@@ -242,7 +244,7 @@ async fn a_role_edit_is_saved_under_a_drop_in_override_without_baking_it_in() {
 //       reference, and neither the file nor the drop-in changed
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rename_that_leaves_a_drop_in_reference_dangling_is_refused() {
-    let mut f = Fixture::new(TWO_ROUTES);
+    let mut f = Fixture::new(&format!("{INCLUDE_ALL}{TWO_ROUTES}"));
     f.drop_in(
         "10-reviewer.toml",
         "[agents.reviewer]\nmodels = [{ route = \"spare\" }]\n",
@@ -917,7 +919,7 @@ async fn role_profiles_are_created_edited_and_deleted() {
 // as an unknown route with the file and the drop-in untouched
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drop_in_override_neither_blocks_nor_is_baked_into_a_typed_save() {
-    let mut f = Fixture::new(TWO_ROUTES);
+    let mut f = Fixture::new(&format!("{INCLUDE_ALL}{TWO_ROUTES}"));
     f.drop_in(
         "10-explorer.toml",
         "[agents.explorer]\nmodels = [{ route = \"slow\" }]\n",

@@ -268,7 +268,7 @@ const CREDENTIAL_LIKE_KEYS: &[&str] = &[
     "private_key",
     "bearer_token",
 ];
-const CREDENTIAL_MESSAGE: &str = "plaintext credential value must not be stored in config (ADR 0014); use the credential reference instead: credential = { type = \"keyring\", service = \"evorch\", account = \"...\" } or credential = { type = \"env\", var = \"...\" }";
+pub(crate) const CREDENTIAL_MESSAGE: &str = "plaintext credential value must not be stored in config (ADR 0014); use the credential reference instead: credential = { type = \"keyring\", service = \"evorch\", account = \"...\" } or credential = { type = \"env\", var = \"...\" }";
 
 /// 廃止済みのセクションが残っていれば、削除が必要なことを示して拒否する。
 ///

@@ -1,0 +1,114 @@
+# Cases for the `include` list of the user main file, shared by the core loader
+# (`config` load_suite) and the window's own reader of `[panel.keybinds]`
+# (`gui` ui_settings). Each case lays `files` out in a fresh configuration directory
+# (`{dir}` is replaced by that directory) and reads the `[panel.keybinds]` the files
+# produce: `expect` is that table, `error = true` is a load that fails.
+
+[[case]]
+name = "a later entry wins"
+error = false
+expect = { x = "a" }
+[case.files]
+"config.toml" = '''
+include = ["b.toml", "a.toml"]
+[panel.keybinds]
+x = "main"
+'''
+"a.toml" = "[panel.keybinds]\nx = \"a\"\n"
+"b.toml" = "[panel.keybinds]\nx = \"b\"\n"
+
+[[case]]
+name = "a pattern is read in path order"
+error = false
+expect = { x = "20" }
+[case.files]
+"config.toml" = 'include = ["g/*.toml"]'
+"g/20.toml" = "[panel.keybinds]\nx = \"20\"\n"
+"g/10.toml" = "[panel.keybinds]\nx = \"10\"\n"
+
+[[case]]
+name = "a file named twice is read once, at its first position"
+error = false
+expect = { x = "b" }
+[case.files]
+"config.toml" = 'include = ["a.toml", "b.toml", "a.toml", "*.toml"]'
+"a.toml" = "[panel.keybinds]\nx = \"a\"\n"
+"b.toml" = "[panel.keybinds]\nx = \"b\"\n"
+
+[[case]]
+name = "a missing direct file and an empty pattern are skipped"
+error = false
+expect = { x = "a" }
+[case.files]
+"config.toml" = 'include = ["gone.toml", "none/*.toml", "a.toml"]'
+"a.toml" = "[panel.keybinds]\nx = \"a\"\n"
+
+[[case]]
+name = "a config.d that is not named is not read"
+error = false
+expect = { x = "main" }
+[case.files]
+"config.toml" = "[panel.keybinds]\nx = \"main\"\n"
+"config.d/10-keys.toml" = "[panel.keybinds]\nx = \"dropin\"\n"
+
+[[case]]
+name = "naming config.d reads it"
+error = false
+expect = { x = "dropin" }
+[case.files]
+"config.toml" = "include = [\"config.d/*.toml\"]\n[panel.keybinds]\nx = \"main\"\n"
+"config.d/10-keys.toml" = "[panel.keybinds]\nx = \"dropin\"\n"
+
+[[case]]
+name = "an absolute path is read"
+error = false
+expect = { x = "abs" }
+[case.files]
+"config.toml" = 'include = ["{dir}/abs/a.toml"]'
+"abs/a.toml" = "[panel.keybinds]\nx = \"abs\"\n"
+
+[[case]]
+name = "a pattern that matches the main file does not read it twice"
+error = false
+expect = { x = "a" }
+[case.files]
+"config.toml" = "include = [\"*.toml\"]\n[panel.keybinds]\nx = \"main\"\n"
+"a.toml" = "[panel.keybinds]\nx = \"a\"\n"
+
+[[case]]
+name = "an included file cannot include"
+error = true
+[case.files]
+"config.toml" = 'include = ["a.toml"]'
+"a.toml" = "include = []\n"
+
+[[case]]
+name = "the main file cannot be named"
+error = true
+[case.files]
+"config.toml" = 'include = ["config.toml"]'
+
+[[case]]
+name = "a recursive pattern is not supported"
+error = true
+[case.files]
+"config.toml" = 'include = ["a/**/b.toml"]'
+
+[[case]]
+name = "a pattern in the directory part is not supported"
+error = true
+[case.files]
+"config.toml" = 'include = ["*/a.toml"]'
+
+[[case]]
+name = "the list must be a list of strings"
+error = true
+[case.files]
+"config.toml" = 'include = "a.toml"'
+
+[[case]]
+name = "an included file that is not TOML is an error"
+error = true
+[case.files]
+"config.toml" = 'include = ["a.toml"]'
+"a.toml" = "[invalid TOML"

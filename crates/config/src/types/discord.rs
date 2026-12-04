@@ -1,7 +1,7 @@
 //! Trusted user settings for the project Discord intake (ADR 0047 §1, §4, §5).
 //!
 //! Everything here is user configuration only: the loader reads it from the user's
-//! main file and drop-ins and ignores the project, environment and CLI layers.
+//! main file and included files and ignores the project, environment and CLI layers.
 //! A binding is *data*; whether it is currently usable is a host decision that also
 //! needs the registered project, the stored intake thread and the keyring.
 
@@ -181,7 +181,7 @@ pub struct DiscordBinding {
 }
 
 /// Project Discord bindings, by a short name the owner chooses. Maps merge by key,
-/// so a drop-in can add a binding without restating the others.
+/// so an included file can add a binding without restating the others.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiscordConfig {

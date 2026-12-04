@@ -413,6 +413,10 @@ fn provider_kind_edits_reject_incompatible_chains_and_mixed_routes_without_writi
                     let document = if layered {
                         let mut main = toml::Value::try_from(&config).unwrap();
                         let mut dropin = toml::Table::new();
+                        main.as_table_mut().unwrap().insert(
+                            "include".into(),
+                            toml::Value::Array(vec!["config.d/*.toml".into()]),
+                        );
                         for section in ["agents", "routing", "role_profiles"] {
                             if let Some(value) = main.as_table_mut().unwrap().remove(section) {
                                 dropin.insert(section.into(), value);

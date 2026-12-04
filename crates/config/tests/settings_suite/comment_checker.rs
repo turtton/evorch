@@ -24,7 +24,7 @@ fn checker_execution_settings_are_user_only_in_both_load_paths() {
     let mut opts = options(root.path());
     put(
         &root.path().join("user/config.toml"),
-        "[comment_checker]\nbinary = '/trusted/main'\n",
+        "include = [\"config.d/*.toml\"]\n[comment_checker]\nbinary = '/trusted/main'\n",
     );
     put(
         &root.path().join("user/config.d/20-checker.toml"),

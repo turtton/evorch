@@ -43,7 +43,7 @@ fn every_layered_save_and_preview_accepts_split_config_and_rejects_inactive_kind
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("config.toml");
             let document = format!(
-                "{CHAIN}{}\n[providers.unused]\ntype='openai-codex'\nmodels=['chat']\ndefault_model='chat'\n",
+                "include = [\"config.d/*.toml\"]\n{CHAIN}{}\n[providers.unused]\ntype='openai-codex'\nmodels=['chat']\ndefault_model='chat'\n",
                 if invalid { INVALID } else { "" }
             );
             std::fs::write(&path, &document).unwrap();
@@ -152,7 +152,7 @@ fn every_layered_save_and_preview_accepts_split_config_and_rejects_inactive_kind
                 assert!(
                     error
                         .to_string()
-                        .contains("role_profiles.night.agents.worker.models"),
+                        .contains("role_profiles.<name>.agents.worker.models"),
                     "{operation}: {error}"
                 );
                 assert_eq!(

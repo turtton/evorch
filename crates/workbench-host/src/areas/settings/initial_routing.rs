@@ -87,7 +87,7 @@ impl Draft {
                         before: chain.clone(),
                         after: chain,
                         reason: if explicit && !source_matches {
-                            "Existing explicit chain from effective layers (config.d)"
+                            "Existing explicit chain from effective layers (included files)"
                         } else if explicit {
                             "Existing explicit chain in config.toml"
                         } else {
@@ -268,7 +268,7 @@ fn chain_view(
         {
             "config.toml"
         } else {
-            "effective layers (config.d)"
+            "effective layers (included files)"
         };
         let effort = entry.reasoning_effort.as_deref().unwrap_or("default");
         let preset = entry.preset.as_deref().unwrap_or("default");

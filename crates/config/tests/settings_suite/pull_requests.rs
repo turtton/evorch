@@ -56,7 +56,7 @@ fn a_project_layer_cannot_enable_tracking_but_a_user_layer_can() {
 
     put(
         &root.path().join("user/config.toml"),
-        "[pull_requests]\nenabled = true\n",
+        "include = [\"config.d/*.toml\"]\n[pull_requests]\nenabled = true\n",
     );
     put(
         &root.path().join("user/config.d/20-pr.toml"),

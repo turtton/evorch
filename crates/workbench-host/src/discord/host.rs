@@ -410,7 +410,7 @@ impl DiscordHost {
     /// is never answered again.
     pub fn owner_saved(&self, before: &DiscordConfig) {
         // The transition is judged between the effective configurations, not the text of the
-        // file that was written: a drop-in that still wins leaves a save without effect. Without
+        // file that was written: an included file that still wins leaves a save without effect. Without
         // an observed new configuration nothing is lifted.
         let Some(after) = self.observed() else {
             return;

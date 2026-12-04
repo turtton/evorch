@@ -1,5 +1,8 @@
 use config::{Config, LoadOptions};
 
+/// Names the legacy drop-in directory explicitly: it is not read otherwise.
+const INCLUDE: &str = "include = [\"config.d/*.toml\"]\n";
+
 // The legacy per-file migration intentionally retains its existing cross-layer
 // precedence. An unrelated route named `advisor` must not change that behavior.
 #[test]
@@ -44,7 +47,11 @@ fn assert_explicit_chain_precedence(role: &str) {
                             "[{scope}routing.routes]\n{route} = [{{ profile = 'p'{effort_field} }}]\n"
                         );
                         if separate_layers {
-                            std::fs::write(directory.path().join("config.toml"), main).unwrap();
+                            std::fs::write(
+                                directory.path().join("config.toml"),
+                                format!("{INCLUDE}{main}"),
+                            )
+                            .unwrap();
                             std::fs::create_dir(directory.path().join("config.d")).unwrap();
                             std::fs::write(
                                 directory.path().join("config.d/10-route.toml"),
@@ -156,7 +163,7 @@ fn deferred_advisor_effort_uses_the_winning_route_layer() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
             directory.path().join("config.toml"),
-            "[routing.routes]\nadvisor = [{ profile = 'p', reasoning_effort = 'high' }]\n",
+            "include = [\"config.d/*.toml\"]\n[routing.routes]\nadvisor = [{ profile = 'p', reasoning_effort = 'high' }]\n",
         )
         .unwrap();
         std::fs::create_dir(directory.path().join("config.d")).unwrap();
@@ -194,7 +201,7 @@ fn mixed_implicit_routes_follow_layer_precedence() {
             std::fs::write(
                 directory.path().join("config.toml"),
                 format!(
-                    "[{scope}routing.routes]\n{lower} = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
+                    "{INCLUDE}[{scope}routing.routes]\n{lower} = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
                 ),
             )
             .unwrap();
@@ -239,7 +246,7 @@ fn legacy_route_without_effort_does_not_generate_an_upper_chain() {
             std::fs::write(
                 directory.path().join("config.toml"),
                 format!(
-                    "[{scope}routing.routes]\n{lower} = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
+                    "{INCLUDE}[{scope}routing.routes]\n{lower} = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
                 ),
             )
             .unwrap();
@@ -278,7 +285,7 @@ fn new_implicit_route_without_effort_replaces_legacy_implicit_chain() {
         std::fs::write(
             directory.path().join("config.toml"),
             format!(
-                "[{scope}routing.routes]\noracle = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
+                "{INCLUDE}[{scope}routing.routes]\noracle = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
             ),
         )
         .unwrap();
@@ -315,7 +322,7 @@ fn explicit_chain_replacing_implicit_chain_does_not_inherit_its_provenance() {
                 std::fs::write(
                     directory.path().join("config.toml"),
                     format!(
-                        "[{scope}routing.routes]\noracle = [{{ profile = 'p', reasoning_effort = 'low' }}]\ncustom = [{{ profile = 'p' }}]\n"
+                        "{INCLUDE}[{scope}routing.routes]\noracle = [{{ profile = 'p', reasoning_effort = 'low' }}]\ncustom = [{{ profile = 'p' }}]\n"
                     ),
                 )
                 .unwrap();
@@ -365,7 +372,7 @@ fn standalone_save_materializes_legacy_implicit_chain() {
         std::fs::write(
             &path,
             format!(
-                "version = 2\n[{scope}routing.routes]\noracle = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
+                "version = 2\n{INCLUDE}[{scope}routing.routes]\noracle = [{{ profile = 'p', reasoning_effort = 'low' }}]\n"
             ),
         )
         .unwrap();

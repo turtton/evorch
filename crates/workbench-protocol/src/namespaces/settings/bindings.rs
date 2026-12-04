@@ -5,7 +5,7 @@
 //!   `[routing]` / `[agents]`): its routes, the role bindings, and what a screen needs to
 //!   offer choices (provider names, models with their kind, what a route can be used for,
 //!   the effort levels a route accepts). It is read from the file alone (the built-in layer
-//!   and `config.toml`): drop-ins and the environment are not part of it, and the core
+//!   and `config.toml`): included files and the environment are not part of it, and the core
 //!   checks every save in its layered configuration.
 //! * A command changes **one item** of one profile: a route, a role with its categories, or a
 //!   whole profile (create, delete). Every command quotes the revision the view was read at

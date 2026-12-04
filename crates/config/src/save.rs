@@ -268,8 +268,8 @@ pub(crate) fn save_provider_edit_keeping(
     )
 }
 
-/// Refuses to save over a profile that a layer other than this file also defines (a `config.d`
-/// drop-in, or an environment or command-line override). What the form holds is the merged
+/// Refuses to save over a profile that a layer other than this file also defines (an included
+/// file, or an environment or command-line override). What the form holds is the merged
 /// value of those layers; writing it into this file would copy another layer's values here,
 /// replace what this file says, or (for a rename) leave the other definition behind. Whether
 /// another layer defines it is decided on the merge of the layers with this file's table
@@ -292,11 +292,11 @@ fn refuse_when_defined_in_another_layer(
     if !scope.defines_provider(path, &without.to_string(), original)? {
         return Ok(());
     }
-    let drop_ins = drop_ins_defining(path, original);
-    let places = if drop_ins.is_empty() {
+    let included = included_files_defining(scope, &without.to_string(), original);
+    let places = if included.is_empty() {
         "another configuration layer (an environment or command-line override)".to_owned()
     } else {
-        format!("the config.d drop-in {}", drop_ins.join(", "))
+        format!("the included file {}", included.join(", "))
     };
     Err(invalid_field(
         &format!("providers.{original}"),
@@ -310,17 +310,17 @@ fn refuse_when_defined_in_another_layer(
     ))
 }
 
-/// The `config.d` files next to `path` that have a `[providers.<name>]` table.
-fn drop_ins_defining(path: &Path, name: &str) -> Vec<String> {
-    let Some(dir) = path.parent().map(|dir| dir.join("config.d")) else {
+/// The files the main file `text` includes that have a `[providers.<name>]` table (names only).
+fn included_files_defining(scope: SaveScope<'_>, text: &str, name: &str) -> Vec<String> {
+    let SaveScope::Layered(options) = scope else {
         return Vec::new();
     };
-    let mut found: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|file| file.extension().is_some_and(|ext| ext == "toml"))
+    let Ok(report) = crate::load::inspect_includes(options, Some(text)) else {
+        return Vec::new();
+    };
+    report
+        .files
+        .iter()
         .filter(|file| {
             std::fs::read_to_string(file)
                 .ok()
@@ -333,9 +333,7 @@ fn drop_ins_defining(path: &Path, name: &str) -> Vec<String> {
                 })
         })
         .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()))
-        .collect();
-    found.sort();
-    found
+        .collect()
 }
 
 /// Updates the Anthropic API profile `original` of `doc` to `input` in place. Returns `false`,
@@ -707,9 +705,11 @@ pub(crate) fn parse_document(text: &str, origin: &str) -> Result<DocumentMut, Co
 /// 移行で値が変わる `agents` / `routing` と各ロールプロファイルの同名セクションだけを
 /// 移行後の値から書き直し、それ以外の表現 (コメントを含む) は保持する。
 fn upgrade_v2_document(doc: &mut DocumentMut) -> Result<(), ConfigError> {
-    let original = toml::from_str::<toml::value::Table>(&doc.to_string())
-        .map(toml::Value::Table)
+    let mut table = toml::from_str::<toml::value::Table>(&doc.to_string())
         .map_err(|error| ConfigError::Migration(format!("failed to parse config: {error}")))?;
+    // A loader instruction, not part of the configuration being migrated.
+    table.remove(crate::include::KEY);
+    let original = toml::Value::Table(table);
     let migrated = crate::migrate::run(original.clone())?;
     let config: Config = migrated.clone().try_into().map_err(|error| {
         ConfigError::Migration(format!("failed to deserialize migrated config: {error}"))
@@ -831,7 +831,7 @@ pub(crate) fn write_document(path: &Path, doc: &DocumentMut) -> Result<(), Confi
 /// Check the final document in its effective configuration before opening any file.
 /// Writes a document from which provider `removed` was renamed or deleted, unless the
 /// effective configuration still holds an idle-compaction override for it. This layer's
-/// override was moved or dropped already; one that another layer (a drop-in, say) defines
+/// override was moved or dropped already; one that another layer (an included file, say) defines
 /// would silently attach to whichever profile takes the name next, so it is refused, naming
 /// the key to remove.
 pub(crate) fn write_provider_edit(
@@ -992,7 +992,11 @@ fn check_file_structure(text: &str) -> Result<(), ConfigError> {
     let table = toml::from_str::<toml::value::Table>(text).map_err(|error| {
         ConfigError::Migration(format!("failed to parse config before saving: {error}"))
     })?;
-    let checked = crate::migrate::run(toml::Value::Table(table))?;
+    // The include list is an instruction to the loader: only its shape is checked here, and no
+    // file it names is opened.
+    let mut value = toml::Value::Table(table);
+    crate::include::take_directive(&mut value)?;
+    let checked = crate::migrate::run(value)?;
     crate::strict::validate_strict(&checked)?;
     let config: Config = checked.try_into().map_err(|error| {
         ConfigError::Migration(format!(
@@ -1043,7 +1047,7 @@ fn normalized_string_models(input: &[String]) -> Vec<&str> {
 
 /// The models the configuration `text` itself lists for provider `name`, read as TOML and
 /// nothing else: no other setting is validated, so a file that is valid only together with
-/// its drop-ins still answers. `None` when the file has no such provider.
+/// its included files still answers. `None` when the file has no such provider.
 ///
 /// # Errors
 /// The text is not TOML, or the provider's `models` is not a list of model entries.

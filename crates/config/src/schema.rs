@@ -9,7 +9,23 @@ use crate::types::Config;
 /// `schemars` が生成するスキーマは常に JSON 直列化可能であるため、直列化失敗は
 /// 到達不能として扱う。
 pub fn json_schema() -> String {
-    serde_json::to_string_pretty(&schemars::schema_for!(Config))
+    let mut schema = schemars::schema_for!(Config);
+    // `include` belongs to the file, not to the effective configuration: it is only here.
+    if let Some(properties) = schema
+        .ensure_object()
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        properties.insert(
+            "include".to_owned(),
+            serde_json::json!({
+                "description": "Further user files merged after this one, in list order (a later file wins). Only the user config.toml may have it; an included file may not. A relative path is relative to this file's directory; an absolute path and a leading ~/ are accepted. Only the file name may be a pattern (* and ?). Files not listed here, including a config.d directory, are not read.",
+                "type": "array",
+                "items": { "type": "string" }
+            }),
+        );
+    }
+    serde_json::to_string_pretty(&schema)
         .expect("schemars が生成した Config schema は JSON として直列化可能")
 }
 

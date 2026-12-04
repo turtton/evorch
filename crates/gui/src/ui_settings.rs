@@ -2,7 +2,7 @@
 //! preset and the keybinds. The GUI reads it on start and writes only the theme preset
 //! back (`core_client::theme`), keeping every other key of the file as it is.
 //!
-//! The keybinds of `config.toml`'s `[panel.keybinds]`, its `config.d/*.toml` drop-ins and
+//! The keybinds of `config.toml`'s `[panel.keybinds]`, those of the files its `include` list names, and
 //! the `EVORCH_PANEL__KEYBINDS__<ACTION>` environment variables are laid over those of
 //! `ui.toml` by [`configured_panel_keybinds`], in that order (the environment last); they
 //! are read here as plain TOML, so the GUI needs no configuration type of the core.
@@ -251,10 +251,13 @@ fn config_dir_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PanelKeybindError {
-    #[error("unknown panel key action: {0}")]
-    Action(String),
-    #[error("invalid panel key chord: {0}")]
-    Chord(String),
+    /// A key of `[panel.keybinds]` is no action. The key is not shown: it comes from a file that
+    /// may be an included one, and what it holds is not the window's to repeat.
+    #[error("a panel.keybinds key names no known action")]
+    Action,
+    /// The chord of a known action does not read. The chord itself is not shown.
+    #[error("the chord given for the panel key action {0:?} is not valid")]
+    Chord(KeyAction),
 }
 
 /// `base` with the `[panel.keybinds]` chords laid over it.
@@ -267,13 +270,12 @@ pub fn panel_keybinds(
 ) -> Result<KeybindSettings, PanelKeybindError> {
     let mut settings = base.clone();
     for (name, value) in panel {
-        let action =
-            KeyAction::from_name(name).ok_or_else(|| PanelKeybindError::Action(name.clone()))?;
+        let action = KeyAction::from_name(name).ok_or(PanelKeybindError::Action)?;
         let chord: KeyChord = value
             .parse()
-            .map_err(|_| PanelKeybindError::Chord(value.clone()))?;
+            .map_err(|_| PanelKeybindError::Chord(action))?;
         if egui::Key::from_name(&chord.key).is_none() {
-            return Err(PanelKeybindError::Chord(value.clone()));
+            return Err(PanelKeybindError::Chord(action));
         }
         settings.bindings.insert(action, chord);
     }
@@ -311,41 +313,177 @@ fn env_keybinds(
     Ok(keybinds)
 }
 
-/// `[panel.keybinds]` of the main file, then of `config.d/*.toml` in name order, then of
+/// The files of the `include` list in the root of `main`, in the order the core merges them.
+/// The same rules as the core's loader (relative to `config_dir`, `~/`, a pattern only in the
+/// last component, each real file once, a missing direct file skipped), kept here because the
+/// GUI has no configuration type; the fixture of both is `config/tests/fixtures/include_parity.toml`.
+fn include_paths(config_dir: &Path, main: &toml::Table) -> Result<Vec<PathBuf>, String> {
+    use std::collections::BTreeSet;
+    let Some(list) = main.get("include") else {
+        return Ok(Vec::new());
+    };
+    let entries = list
+        .as_array()
+        .ok_or("include must be a list of file paths")?;
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut seen = BTreeSet::from([real(&config_dir.join("config.toml"))]);
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .as_str()
+            .filter(|entry| !entry.trim().is_empty())
+            .ok_or("include entries must be non-empty strings")?;
+        if entry.ends_with('/') || entry.contains("**") || entry.contains(['[', '{']) {
+            return Err(format!("unsupported include entry: {entry}"));
+        }
+        let path = if let Some(rest) = entry.strip_prefix("~/") {
+            let home = std::env::var_os("HOME").ok_or("include uses ~/ but HOME is not set")?;
+            PathBuf::from(home).join(rest)
+        } else if entry.starts_with('~') {
+            return Err(format!("unsupported include entry: {entry}"));
+        } else if Path::new(entry).is_absolute() {
+            PathBuf::from(entry)
+        } else {
+            config_dir.join(entry)
+        };
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("include entry must name a file: {entry}"))?
+            .to_owned();
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        if directory
+            .to_str()
+            .is_some_and(|dir| dir.contains(['*', '?']))
+        {
+            return Err(format!("unsupported include entry: {entry}"));
+        }
+        let direct = !name.contains(['*', '?']);
+        let candidates = if direct {
+            if real(&path) == real(&config_dir.join("config.toml")) {
+                return Err("include refers to the main file itself".into());
+            }
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => vec![path],
+                Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            }
+        } else {
+            let entries = match std::fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("{}: {error}", directory.display())),
+            };
+            let mut found: Vec<(String, PathBuf)> = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let file = entry.file_name().to_string_lossy().into_owned();
+                    (glob_matches(&name, &file) && entry.path().is_file())
+                        .then(|| (file, entry.path()))
+                })
+                .collect();
+            found.sort();
+            found.into_iter().map(|(_, path)| path).collect()
+        };
+        for candidate in candidates {
+            if seen.insert(real(&candidate)) {
+                files.push(candidate);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// `*` matches any run of characters (also none), `?` exactly one.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    let mut backtrack: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                backtrack = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == '?' || c == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => match backtrack {
+                Some((star, matched)) => {
+                    backtrack = Some((star, matched + 1));
+                    p = star + 1;
+                    n = matched + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// The 1-based line and column of byte offset `offset` of `text`. A parse failure is reported
+/// by position alone: the parser's own text quotes the offending line.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |row| row.chars().count())
+        + 1;
+    (line, column)
+}
+
+/// `[panel.keybinds]` of the main file, then of the files its `include` list names, then of
 /// `env`, a later layer winning per action. A file that does not read is an error:
 /// nothing is applied.
 fn panel_table(
     config_dir: &Path,
     env: impl IntoIterator<Item = (String, String)>,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut paths = vec![config_dir.join("config.toml")];
-    match std::fs::read_dir(config_dir.join("config.d")) {
-        Ok(entries) => {
-            let mut dropins: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.is_file()
-                        && path
-                            .extension()
-                            .is_some_and(|extension| extension == "toml")
-                })
-                .collect();
-            dropins.sort();
-            paths.extend(dropins);
+    let main = config_dir.join("config.toml");
+    let read = |path: &Path| -> Result<Option<toml::Table>, String> {
+        match std::fs::read_to_string(path) {
+            Ok(document) => toml::from_str(&document).map(Some).map_err(|error| {
+                let (line, column) = error
+                    .span()
+                    .map_or((1, 1), |span| line_and_column(&document, span.start));
+                format!(
+                    "{}: invalid TOML at line {line}, column {column}",
+                    path.display()
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{}: {error}", path.display())),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
+    };
+    let mut layers = Vec::new();
+    let main_table = read(&main)?;
+    let included = match &main_table {
+        Some(table) => include_paths(config_dir, table)?,
+        None => Vec::new(),
+    };
+    layers.extend(main_table.map(|table| (main.clone(), table)));
+    for path in included {
+        if let Some(table) = read(&path)? {
+            if table.contains_key("include") {
+                return Err(format!(
+                    "{}: an included file cannot have an include list",
+                    path.display()
+                ));
+            }
+            layers.push((path, table));
+        }
     }
     let mut keybinds = BTreeMap::new();
-    for path in paths {
-        let document = match std::fs::read_to_string(&path) {
-            Ok(document) => document,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        };
-        let table: toml::Table =
-            toml::from_str(&document).map_err(|error| format!("{}: {error}", path.display()))?;
+    for (path, table) in layers {
         let Some(layer) = table
             .get("panel")
             .and_then(toml::Value::as_table)
@@ -356,7 +494,7 @@ fn panel_table(
         };
         for (name, value) in layer {
             let value = value.as_str().ok_or_else(|| {
-                format!("{}: panel.keybinds.{name} must be a string", path.display())
+                format!("{}: a panel.keybinds value is not a string", path.display())
             })?;
             keybinds.insert(name.clone(), value.to_owned());
         }
@@ -471,11 +609,11 @@ mod tests {
     }
 
     #[test]
-    fn panel_keybinds_of_the_main_file_and_dropins_override_ui_toml() {
+    fn panel_keybinds_of_the_main_file_and_included_files_override_ui_toml() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
-            "[panel.keybinds]\nsave_layout = 'Alt+S'\nreset_layout = 'Alt+R'\n",
+            "include = [\"config.d/*.toml\"]\n[panel.keybinds]\nsave_layout = 'Alt+S'\nreset_layout = 'Alt+R'\n",
         )
         .unwrap();
         std::fs::create_dir(dir.path().join("config.d")).unwrap();
@@ -518,6 +656,48 @@ mod tests {
         assert_eq!(configured_panel_keybinds_with(&base, dir.path(), []), base);
     }
 
+    #[test]
+    fn a_binding_that_does_not_resolve_is_reported_without_its_text() {
+        const DUMMY: &str = "dummy-secret-value-42";
+        let base = KeybindSettings::default();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "include = [\"inc.toml\"]\n").unwrap();
+        for (included, shown) in [
+            (
+                format!("[panel.keybinds]\nsave_layout = \"{DUMMY}\"\n"),
+                "SaveLayout",
+            ),
+            (
+                format!("[panel.keybinds]\nsave_layout = \"Alt+`{DUMMY}`\"\n"),
+                "SaveLayout",
+            ),
+            (
+                format!("[panel.keybinds]\n{DUMMY} = \"Alt+S\"\n"),
+                "no known action",
+            ),
+            (
+                format!("[panel.keybinds]\nsave_layout = 7\n{DUMMY} = 1\n"),
+                "not a string",
+            ),
+        ] {
+            std::fs::write(dir.path().join("inc.toml"), &included).unwrap();
+            let table = panel_table(dir.path(), []);
+            let error = match table {
+                Ok(panel) => panel_keybinds(&base, &panel)
+                    .expect_err("the binding must not resolve")
+                    .to_string(),
+                Err(error) => error,
+            };
+            assert!(!error.contains(DUMMY), "{error}");
+            assert!(error.contains(shown), "{error}");
+            assert_eq!(
+                configured_panel_keybinds_with(&base, dir.path(), []),
+                base,
+                "{error}"
+            );
+        }
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
             .iter()
@@ -530,7 +710,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
-            "[panel.keybinds]\nsave_layout = 'Alt+S'\nreset_layout = 'Alt+R'\n",
+            "include = [\"config.d/*.toml\"]\n[panel.keybinds]\nsave_layout = 'Alt+S'\nreset_layout = 'Alt+R'\n",
         )
         .unwrap();
         std::fs::create_dir(dir.path().join("config.d")).unwrap();
@@ -550,7 +730,11 @@ mod tests {
             ]),
         );
         let chord = |action: KeyAction| settings.bindings[&action].to_string();
-        assert_eq!(chord(KeyAction::ResetLayout), "Alt+T", "env beats drop-in");
+        assert_eq!(
+            chord(KeyAction::ResetLayout),
+            "Alt+T",
+            "env beats the included file"
+        );
         assert_eq!(chord(KeyAction::FocusTerminalPane), "Alt+Y", "quoted value");
         assert_eq!(
             chord(KeyAction::SaveLayout),
@@ -611,8 +795,31 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_included_file_is_reported_by_place_and_never_by_text() {
+        const DUMMY: &str = "dummy-secret-value-42";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "include = [\"inc.toml\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("inc.toml"),
+            format!("token = \"{DUMMY}\"\n{DUMMY} = [\n"),
+        )
+        .unwrap();
+        let error = panel_table(dir.path(), []).expect_err("the file is not TOML");
+        assert!(!error.contains(DUMMY), "{error}");
+        assert!(
+            error.contains("inc.toml") && error.contains("line"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_directory_named_like_a_dropin_is_not_read() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "include = [\"config.d/*.toml\"]\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(dir.path().join("config.d").join("00-dir.toml")).unwrap();
         std::fs::write(
             dir.path().join("config.d").join("10-keys.toml"),
@@ -637,5 +844,33 @@ mod tests {
             Some(PathBuf::from("/h/.config/evorch"))
         );
         assert_eq!(config_dir_from(None, None), None);
+    }
+
+    /// The cases the core loader (`config` load_suite) runs as well: same files, same result.
+    #[test]
+    fn the_shared_parity_cases_hold_for_the_window_reader() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../config/tests/fixtures/include_parity.toml");
+        let cases: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for case in cases["case"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            for (file, text) in case["files"].as_table().unwrap() {
+                let text = text
+                    .as_str()
+                    .unwrap()
+                    .replace("{dir}", &dir.path().display().to_string());
+                let target = dir.path().join(file);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(target, text).unwrap();
+            }
+            let read = panel_table(dir.path(), []);
+            if case["error"].as_bool().unwrap() {
+                assert!(read.is_err(), "{name}");
+            } else {
+                let expected: BTreeMap<String, String> = case["expect"].clone().try_into().unwrap();
+                assert_eq!(read.expect(name), expected, "{name}");
+            }
+        }
     }
 }

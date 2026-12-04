@@ -48,6 +48,17 @@ pub fn run(value: toml::Value) -> Result<toml::Value, ConfigError> {
 /// - `version` が [`CURRENT_VERSION`] より大きい場合
 ///   ([`ConfigError::UnsupportedVersion`])。
 pub(crate) fn run_layer(value: toml::Value) -> Result<Layer, ConfigError> {
+    run_layer_of(value, false)
+}
+
+/// [`run_layer`] for a file that the main file includes. What the migration says about the
+/// file is counted, not quoted: the field paths and route names it would give come from a file
+/// that is not the main one.
+pub(crate) fn run_included_layer(value: toml::Value) -> Result<Layer, ConfigError> {
+    run_layer_of(value, true)
+}
+
+fn run_layer_of(value: toml::Value, included: bool) -> Result<Layer, ConfigError> {
     let version = match value.as_table().and_then(|table| table.get("version")) {
         None => CURRENT_VERSION,
         Some(raw_version) => match raw_version
@@ -56,9 +67,9 @@ pub(crate) fn run_layer(value: toml::Value) -> Result<Layer, ConfigError> {
         {
             Some(version) => version,
             None => {
-                return Err(ConfigError::Migration(format!(
-                    "version key must be a non-negative integer, got: {raw_version}"
-                )));
+                return Err(ConfigError::Migration(
+                    "version key must be a non-negative integer".to_owned(),
+                ));
             }
         },
     };
@@ -80,15 +91,34 @@ pub(crate) fn run_layer(value: toml::Value) -> Result<Layer, ConfigError> {
     for migration in migrations {
         migrated = migration(migrated)?;
     }
-    for path in remove_role_reasoning_effort(&mut migrated) {
-        tracing::warn!(
-            field = %path,
-            "ignoring removed config field; set reasoning_effort on agents.*.models entries"
-        );
+    let removed = remove_role_reasoning_effort(&mut migrated);
+    if included {
+        if !removed.is_empty() {
+            tracing::warn!(
+                count = removed.len(),
+                "ignoring removed config fields in an included file; set reasoning_effort on agents.*.models entries"
+            );
+        }
+    } else {
+        for path in removed {
+            tracing::warn!(
+                field = %path,
+                "ignoring removed config field; set reasoning_effort on agents.*.models entries"
+            );
+        }
     }
     let chains = chains::move_to_chains(&mut migrated);
-    for warning in chains.warnings {
-        tracing::warn!(%warning, "migrated config to role model chains");
+    if included {
+        if !chains.warnings.is_empty() {
+            tracing::warn!(
+                count = chains.warnings.len(),
+                "migrated an included file to role model chains; see the migration notes for what moved"
+            );
+        }
+    } else {
+        for warning in chains.warnings {
+            tracing::warn!(%warning, "migrated config to role model chains");
+        }
     }
 
     if let Some(table) = migrated.as_table_mut() {

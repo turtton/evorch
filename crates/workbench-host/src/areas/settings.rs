@@ -187,6 +187,11 @@ impl From<SaveError> for Failure {
                 code: ErrorCode::PermissionDenied,
                 message: "Discord integration settings require a verified local human".into(),
             },
+            SaveError::IncludeList => Self {
+                code: ErrorCode::PermissionDenied,
+                message: "Changing the include list of config.toml requires a verified local human"
+                    .into(),
+            },
             SaveError::Io(message) => Self {
                 code: ErrorCode::StorageUnavailable,
                 message,
@@ -589,37 +594,52 @@ impl Inner {
             }
             SettingsCommand::SaveRoute(save) => {
                 let expected = save.expected_revision.clone();
-                self.save_binding_edit(&expected, verified, move |text| {
-                    bindings::save_route_text(text, &save)
-                })
+                self.save_binding_edit(
+                    &expected,
+                    verified,
+                    vec![save.profile.clone()],
+                    move |text| bindings::save_route_text(text, &save),
+                )
                 .await
             }
             SettingsCommand::DeleteRoute(delete) => {
                 let expected = delete.expected_revision.clone();
-                self.save_binding_edit(&expected, verified, move |text| {
-                    bindings::delete_route_text(text, &delete)
-                })
+                self.save_binding_edit(
+                    &expected,
+                    verified,
+                    vec![delete.profile.clone()],
+                    move |text| bindings::delete_route_text(text, &delete),
+                )
                 .await
             }
             SettingsCommand::SaveRoleBinding(save) => {
                 let expected = save.expected_revision.clone();
-                self.save_binding_edit(&expected, verified, move |text| {
-                    bindings::save_role_text(text, &save)
-                })
+                self.save_binding_edit(
+                    &expected,
+                    verified,
+                    vec![save.profile.clone()],
+                    move |text| bindings::save_role_text(text, &save),
+                )
                 .await
             }
             SettingsCommand::CreateRoleProfile(create) => {
                 let expected = create.expected_revision.clone();
-                self.save_binding_edit(&expected, verified, move |text| {
-                    bindings::create_profile_text(text, &create)
-                })
+                self.save_binding_edit(
+                    &expected,
+                    verified,
+                    vec![create.name.trim().to_owned()],
+                    move |text| bindings::create_profile_text(text, &create),
+                )
                 .await
             }
             SettingsCommand::DeleteRoleProfile(delete) => {
                 let expected = delete.expected_revision.clone();
-                self.save_binding_edit(&expected, verified, move |text| {
-                    bindings::delete_profile_text(text, &delete)
-                })
+                self.save_binding_edit(
+                    &expected,
+                    verified,
+                    vec![delete.name.clone()],
+                    move |text| bindings::delete_profile_text(text, &delete),
+                )
                 .await
             }
         }
@@ -633,6 +653,7 @@ impl Inner {
         &self,
         expected: &SettingsRevision,
         verified: Option<crate::issue_submission::VerifiedLocal>,
+        guarded_profiles: Vec<String>,
         edit: impl FnOnce(&str) -> Result<String, SaveError> + Send + 'static,
     ) -> Result<Done, Failure> {
         let store = self.store.clone();
@@ -640,7 +661,15 @@ impl Inner {
         let quoted = expected.clone();
         let revision = Self::blocking(move || {
             let _writer = guard;
-            store.save_edited(&quoted, verified.as_ref(), |text, _| edit(text), |_| Ok(()))
+            store.save_edited(
+                &quoted,
+                verified.as_ref(),
+                |text, _| {
+                    store.refuse_included_profiles(text, &guarded_profiles)?;
+                    edit(text)
+                },
+                |_| Ok(()),
+            )
         })
         .await?
         .map_err(Failure::from)?;
@@ -781,6 +810,7 @@ impl Inner {
             .apply_failure
             .clone_from(&state.snapshot.apply_failure);
         let announce = (state.snapshot.revision != fresh.revision
+            || state.snapshot.include_notices != fresh.include_notices
             || state.snapshot.applied_revision != fresh.applied_revision)
             .then(|| (fresh.revision.clone(), fresh.applied_revision.clone()));
         state.diagnostic_routes = routes;

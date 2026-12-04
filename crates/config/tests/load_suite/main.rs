@@ -5,6 +5,8 @@
 
 mod chain_migration_precedence;
 mod discord;
+mod eval_overlay;
+mod explicit_include;
 mod issue_submission;
 mod load_candidate_text;
 mod load_file_overrides;

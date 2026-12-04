@@ -18,14 +18,58 @@ export EVORCH_BIN=$here/dummy-evorch.sh
 export EVAL_WORK=$scratch/work
 export DUMMY_LOG=$scratch/dummy.log
 
-# make-overlay
+# make-overlay（組み立てと検査は crates/config の example。成功の確認は生成物の実際の読み込みで行う）
 "$ev/scripts/make-overlay.sh" codex-personal 'gpt-6-luna+fast' high "$scratch/ovl" >/dev/null
-check "overlay: config.toml コピー" "cmp -s $scratch/cfg/config.toml $scratch/ovl/config.toml"
+check "overlay: 成功する（provider を確認して作る）" "[ -f $scratch/ovl/config.toml ]"
+check "overlay: include は 1 行だけで、評価レイヤーが最後" "[ \"\$(grep -c '^include' $scratch/ovl/config.toml)\" = 1 ] && grep -qF 'include = [\"config.d/zz-worker.toml\"]' $scratch/ovl/config.toml"
 check "overlay: zz-worker.toml（候補 1 件の eval-pinned route を Worker に割り当てる）" "[ \"\$(cat $scratch/ovl/config.d/zz-worker.toml)\" = \"\$(printf '[[routing.routes.eval-pinned]]\nprofile = \"codex-personal\"\nmodel = \"gpt-6-luna+fast\"\n\n[agents.worker]\nmodels = [{ route = \"eval-pinned\", reasoning_effort = \"high\" }]\n\n[tools.run_js]\nscopes = [\"worker\"]')\" ]"
-check "overlay: リポジトリ内は拒否" "! $ev/scripts/make-overlay.sh codex-personal gpt-sol high $ev/ovl-should-not-exist 2>/dev/null; [ ! -e $ev/ovl-should-not-exist ]"
+check "overlay: 出力は自分だけが読める" "[ \"\$(stat -c %a $scratch/ovl)\" = 700 ] && [ \"\$(stat -c %a $scratch/ovl/config.toml)\" = 600 ]"
+check "overlay: リポジトリ内は拒否" "! $ev/scripts/make-overlay.sh codex-personal gpt-sol high $ev/ovl-should-not-exist 2>/dev/null"
+check "overlay: リポジトリ内には何も作られない" "[ ! -e $ev/ovl-should-not-exist ]"
 check "overlay: 不正な model は拒否" "! $ev/scripts/make-overlay.sh codex-personal 'a\"b' high $scratch/ovl2 2>/dev/null"
-check "overlay: *-work の profile は拒否" "! $ev/scripts/make-overlay.sh codex-work gpt-sol high $scratch/ovl3 2>/dev/null; [ ! -e $scratch/ovl3/config.d ]"
+check "overlay: *-work の profile は拒否" "! $ev/scripts/make-overlay.sh codex-work gpt-sol high $scratch/ovl3 2>/dev/null"
+check "overlay: *-work の profile では何も作られない" "[ ! -e $scratch/ovl3 ]"
 check "overlay: config.toml に無い profile は拒否" "! EVORCH_CONFIG_SRC=$scratch/nocfg $ev/scripts/make-overlay.sh claude-personal claude-opus-5-5 high $scratch/ovl4 2>/dev/null"
+
+# 旧 config.d を include へ移した設定（空白を含むディレクトリ、provider は include 先だけ、include は相対・絶対・~/ の 3 種）
+mig="$scratch/my config"
+mkdir -p "$mig/config.d" "$mig/extra"
+printf '[providers.codex-personal]\ntype = "openai-codex"\n' >"$mig/config.d/10 providers.toml"
+printf '[core]\nidle_grace_secs = 7\n' >"$mig/extra/more.toml"
+printf '# my config\ninclude = [\n  "config.d/*.toml", # providers\n  "%s",\n  \x27~/not-there.toml\x27,\n]\nversion = 3\n\n[diagnostics]\nlog_level = "warn"\n' "$mig/extra/more.toml" >"$mig/config.toml"
+mig_before=$(find "$mig" -type f -exec cksum {} + | sort)
+check "overlay(移行済み・空白を含むパス): 作れる" "EVORCH_CONFIG_SRC='$mig' $ev/scripts/make-overlay.sh codex-personal 'gpt-6-luna+fast' high $scratch/ovl-mig >/dev/null"
+check "overlay(移行済み): 元の include の順序のまま複製し、zz-worker を最後に足す" "[ \"\$(grep -c '^include' $scratch/ovl-mig/config.toml)\" = 1 ] && grep -qF '\"config.d/inc-000.toml\", \"config.d/inc-001.toml\", \"config.d/zz-worker.toml\"' $scratch/ovl-mig/config.toml && grep -q 'providers.codex-personal' $scratch/ovl-mig/config.d/inc-000.toml && grep -q 'idle_grace_secs = 7' $scratch/ovl-mig/config.d/inc-001.toml"
+check "overlay(移行済み): include 以外の行は元のまま" "grep -q '^# my config' $scratch/ovl-mig/config.toml && grep -q '^version = 3' $scratch/ovl-mig/config.toml && grep -q 'log_level = \"warn\"' $scratch/ovl-mig/config.toml"
+check "overlay(移行済み): 元のディレクトリは変わらない" "[ \"\$(find '$mig' -type f -exec cksum {} + | sort)\" = \"$mig_before\" ]"
+
+# 既存の場所は、空のディレクトリでもリンクでも、何も書く前に断る。元の設定も既存の出力も不変。
+mkdir -p "$scratch/same"
+printf 'include = ["a.toml"]\n[providers.codex-personal]\ntype = "openai-codex"\n' >"$scratch/same/config.toml"
+printf '[core]\nidle_grace_secs = 5\n' >"$scratch/same/a.toml"
+mkdir -p "$scratch/emptydir" "$scratch/linkdir"
+ln -s "$scratch/same/config.toml" "$scratch/linkdir/config.toml"
+ln -s "$scratch/same" "$scratch/to-same"
+ln -s "$scratch/nowhere" "$scratch/dangling"
+: >"$scratch/plainfile"
+for target in same emptydir linkdir to-same dangling plainfile; do
+  before_src=$(find "$scratch/same" -type f -exec cksum {} + | sort)
+  before_all=$(cd "$scratch" && ls -lR emptydir linkdir plainfile 2>&1; readlink dangling to-same)
+  EVORCH_CONFIG_SRC=$scratch/same "$ev/scripts/make-overlay.sh" codex-personal gpt-sol high "$scratch/$target" >/dev/null 2>&1
+  code=$?
+  check "overlay: 既存の $target は拒否する（終了コード 2）" "[ $code -eq 2 ]"
+  check "overlay: 既存の $target を拒否しても元の設定は不変" "[ \"\$(find '$scratch/same' -type f -exec cksum {} + | sort)\" = \"$before_src\" ]"
+  check "overlay: 既存の $target を拒否しても既存の出力先は不変" "[ \"\$(cd '$scratch' && ls -lR emptydir linkdir plainfile 2>&1; readlink dangling to-same)\" = \"$before_all\" ]"
+done
+check "overlay: include を読めない元設定の用意" "mkdir -p $scratch/badinc && printf 'include = [\"a.toml\"\\n[providers.codex-personal]\\n' >$scratch/badinc/config.toml"
+check "overlay: include を読めない元設定は拒否する" "! EVORCH_CONFIG_SRC=$scratch/badinc $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/ovl-bad 2>/dev/null"
+check "overlay: include を読めない元設定では出力先が作られない" "[ ! -e $scratch/ovl-bad ]"
+mkdir -p "$scratch/legacy/config.d"
+printf '[metrics]\nretention_days = 3\n' >"$scratch/legacy/config.toml"
+printf '[providers.codex-personal]\ntype = "openai-codex"\n' >"$scratch/legacy/config.d/10-providers.toml"
+check "overlay: 指定のない旧 config.d にだけある provider は見つからず拒否する" "! EVORCH_CONFIG_SRC=$scratch/legacy $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/ovl-legacy 2>/dev/null"
+check "overlay: その場合は未完成の出力先を消さずに残す" "[ -f $scratch/ovl-legacy/config.toml ]"
+check "overlay: その場合はエラーが残した場所を示す" "[[ \"\$(EVORCH_CONFIG_SRC=$scratch/legacy $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/ovl-legacy2 2>&1)\" == *\"left at $scratch/ovl-legacy2\"* ]]"
 for k in gpt-sol gpt-luna-fast gpt-astra claude-opus claude-sonnet; do
   check "models: $k は personal profile に固定" "(. $ev/scripts/models.sh; eval_target $k | grep -Eq '^(codex|claude)-personal ')"
 done

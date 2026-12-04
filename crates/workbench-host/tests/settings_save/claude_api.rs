@@ -523,9 +523,16 @@ var = 'WORK_ANTHROPIC_KEY'\n";
     }
 }
 
+const INCLUDE_ALL: &str = "include = [\"config.d/*.toml\"]\n";
+
 /// Writes the drop-in `name.toml` and has the core read the configuration again, so that the
 /// next snapshot is the one the form would be opened from.
 async fn drop_in(f: &mut Fixture, name: &str, text: &str) {
+    let main_file = f.dir.path().join("config.toml");
+    let main = std::fs::read_to_string(&main_file).unwrap();
+    if !main.starts_with(INCLUDE_ALL) {
+        std::fs::write(&main_file, format!("{INCLUDE_ALL}{main}")).unwrap();
+    }
     let dir = f.dir.path().join("config.d");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{name}.toml")), text).unwrap();
@@ -600,7 +607,7 @@ async fn a_claude_api_profile_a_drop_in_overrides_is_not_renamed_in_the_main_fil
         ),
     )
     .await;
-    failed_with(&state, &f, &["providers.work", "config.d"]);
+    failed_with(&state, &f, &["providers.work", "included file"]);
     assert_eq!(all_files(&f), before);
     let config = layered(&f);
     assert_eq!(config.providers["work"].default_model, "claude-opus-4-7");
@@ -677,7 +684,11 @@ async fn a_claude_api_profile_another_layer_defines_is_not_saved_from_the_screen
                 }
             }
             let state = edit(&mut f, id, "work", input).await;
-            failed_with(&state, &f, &["providers.work", "config.d", "layer.toml"]);
+            failed_with(
+                &state,
+                &f,
+                &["providers.work", "included file", "layer.toml"],
+            );
             let message = f.message.clone().unwrap_or_default();
             for secret in [
                 "WORK_ANTHROPIC_KEY",
@@ -691,6 +702,30 @@ async fn a_claude_api_profile_another_layer_defines_is_not_saved_from_the_screen
         let config = layered(&f);
         assert_eq!(config.providers["work"].default_model, effective_default);
     }
+}
+
+// Given: a config.d file the include list does not name, defining the same profile
+// When: the profile is renamed
+// Then: it is saved: a file that is not read is not another layer
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlisted_config_d_file_does_not_stop_a_rename() {
+    let mut f = Fixture::new(TWO_PROFILES);
+    let dir = f.dir.path().join("config.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("work.toml"),
+        "[providers.work]\ndefault_model = 'claude-opus-4-7'\nmodels = ['claude-opus-4-7']\n",
+    )
+    .unwrap();
+    let input = anthropic(
+        "work-renamed",
+        "https://api.anthropic.com/v1",
+        keyring("work"),
+        &["claude-sonnet-4-6"],
+    );
+    let state = edit(&mut f, "rename-unlisted", "work", input).await;
+    assert_eq!(state, OperationState::Ready, "{state:?} {:?}", f.message);
+    assert!(f.file().contains("work-renamed"));
 }
 
 // Given: a drop-in that overrides another provider only
@@ -888,8 +923,8 @@ async fn a_form_opened_before_a_drop_in_went_away_is_stale() {
         form("https://proxy.example.invalid/v1"),
     )
     .await;
-    failed_with(&refused, &f, &["providers.work", "config.d"]);
-    assert_eq!(f.file(), DROP_IN_BASE);
+    failed_with(&refused, &f, &["providers.work", "included file"]);
+    assert_eq!(f.file(), format!("{INCLUDE_ALL}{DROP_IN_BASE}"));
 
     std::fs::remove_file(f.dir.path().join("config.d/opus.toml")).unwrap();
     let before = all_files(&f);
@@ -912,7 +947,7 @@ async fn a_form_opened_before_a_drop_in_went_away_is_stale() {
         f.message
     );
     assert_eq!(all_files(&f), before);
-    assert_eq!(f.file(), DROP_IN_BASE);
+    assert_eq!(f.file(), format!("{INCLUDE_ALL}{DROP_IN_BASE}"));
 
     let refresh = f
         .finish(

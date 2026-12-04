@@ -43,7 +43,7 @@ fn summary(change: &Change, diff: &str) -> String {
     );
     if !change.overridden.is_empty() {
         text.push_str(&format!(
-            "\nA file in config.d still overrides {}, so that part will not take effect.\n",
+            "\nAn included file still overrides {}, so that part will not take effect.\n",
             change.overridden.join(", ")
         ));
     }
@@ -152,7 +152,7 @@ impl Tool for ApplyConfig {
             "written": change.path,
             "sections": change.sections,
             "diff": metrics::clip(&diff, DIFF_CHARS),
-            "overridden_by_config_d": change.overridden,
+            "overridden_by_included_files": change.overridden,
             "reload_error": reloaded.err(),
             "note": format!("{note} A project's .agents/evorch/config.toml role_profile selection still decides which profile a project uses."),
         })))

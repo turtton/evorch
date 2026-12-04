@@ -223,6 +223,8 @@ fn work_with_a_dropin_override(
     std::fs::create_dir_all(dir.join("config.d")).expect("config directory");
     let path = dir.join("config.toml");
     config::save_codex_provider(&path, &codex("work")).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("include = [\"config.d/*.toml\"]\n{saved}")).unwrap();
     std::fs::write(
         dir.join("config.d/idle.toml"),
         "[compaction.idle.providers.work]\ndelay = 7\n",

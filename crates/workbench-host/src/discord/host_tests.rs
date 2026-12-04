@@ -259,6 +259,7 @@ impl Rig {
             self.config_dir().join("config.toml"),
             format!(
                 r#"
+include = ["config.d/*.toml"]
 [discord.bindings.main]
 enabled = {enabled}
 project_root = "{root}"
@@ -767,7 +768,7 @@ async fn owner_saves_lift_a_stop_by_the_effective_configuration_not_the_main_fil
             .unwrap()
             .is_some()
     };
-    // A drop-in keeps the binding off whatever the main file says.
+    // An included file keeps the binding off whatever the main file says.
     let drop_in = rig.config_dir().join("config.d");
     std::fs::create_dir_all(&drop_in).unwrap();
     std::fs::write(
@@ -784,7 +785,7 @@ async fn owner_saves_lift_a_stop_by_the_effective_configuration_not_the_main_fil
         stopped(),
         "a save without an effective change lifts nothing"
     );
-    // The drop-in goes: now the effective value really changes from off to on.
+    // The included file goes: now the effective value really changes from off to on.
     std::fs::remove_file(drop_in.join("10-off.toml")).unwrap();
     rig.host.owner_saved(&before);
     assert!(

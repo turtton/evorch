@@ -183,7 +183,14 @@ async fn apply_reports_reload_failure_without_undoing_the_save() {
 const IMAGE_PROVIDER: &str = "[providers.codex]\ntype='openai-codex'\nmodels=['chat',{id='studio',enabled=true,kind='image_generation'}]\ndefault_model='chat'\n";
 const STUDIO_WORKER: &str = "[routing.routes]\npool=[{profile='codex',model='studio'}]\n[agents.worker]\nmodels=[{route='pool'}]\n";
 
+const INCLUDE: &str = "include = ['config.d/*.toml']\n";
+
 fn dropin(fixture: &Fixture, text: &str) -> PathBuf {
+    let main_file = fixture.user.path().join("config.toml");
+    let main = std::fs::read_to_string(&main_file).unwrap();
+    if !main.starts_with(INCLUDE) {
+        std::fs::write(&main_file, format!("{INCLUDE}{main}")).unwrap();
+    }
     let directory = fixture.user.path().join("config.d");
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("providers.toml");
@@ -240,7 +247,7 @@ async fn apply_accepts_valid_image_chain_with_explicit_kind_in_dropin() {
 #[tokio::test]
 async fn apply_rejects_image_worker_from_dropin_before_approval_or_write() {
     let fixture = Fixture::new();
-    let main = "version=3\n";
+    let main = "include = ['config.d/*.toml']\nversion=3\n";
     std::fs::write(fixture.user.path().join("config.toml"), main).unwrap();
     let path = dropin(&fixture, IMAGE_PROVIDER);
     let mut events = fixture.bus.subscribe();
@@ -269,7 +276,7 @@ async fn apply_rejects_image_worker_from_dropin_before_approval_or_write() {
 #[tokio::test]
 async fn apply_revalidates_dropin_kind_after_waiting_for_approval() {
     let fixture = Fixture::new();
-    let main = "version=3\n";
+    let main = "include = ['config.d/*.toml']\nversion=3\n";
     std::fs::write(fixture.user.path().join("config.toml"), main).unwrap();
     let path = dropin(
         &fixture,
@@ -305,9 +312,9 @@ async fn apply_revalidates_dropin_kind_after_waiting_for_approval() {
 #[tokio::test]
 async fn apply_commits_exact_preview_bytes_after_valid_dropin_change() {
     let fixture = Fixture::new();
-    let main = saved(&fixture);
     let initial = IMAGE_PROVIDER.replace("image_generation", "chat");
     let path = dropin(&fixture, &initial);
+    let main = saved(&fixture);
     let latest = format!("{initial}\n[agents.worker.generation]\ntemperature=0.8\n");
     let mut events = fixture.bus.subscribe();
     let bus = Arc::clone(&fixture.bus);
@@ -338,7 +345,7 @@ async fn apply_commits_exact_preview_bytes_after_valid_dropin_change() {
         !shown["summary"]
             .as_str()
             .unwrap()
-            .contains("config.d still overrides")
+            .contains("An included file still overrides")
     );
     let result: Value = serde_json::from_str(&result.content).unwrap();
     let after = saved(&fixture);
@@ -362,7 +369,7 @@ async fn apply_commits_exact_preview_bytes_after_valid_dropin_change() {
         reload(&fixture).agents.worker.generation.temperature,
         Some(0.8)
     );
-    assert_eq!(result["overridden_by_config_d"], json!(["agents"]));
+    assert_eq!(result["overridden_by_included_files"], json!(["agents"]));
     assert_eq!(std::fs::read_to_string(path).unwrap(), latest);
     assert!(!fixture.user.path().join("config.toml.tmp").exists());
 }
@@ -385,10 +392,10 @@ async fn apply_preview_and_commit_share_effective_dropin_override_result() {
         shown["summary"]
             .as_str()
             .unwrap()
-            .contains("config.d still overrides agents")
+            .contains("An included file still overrides agents")
     );
     let result: Value = serde_json::from_str(&result.content).unwrap();
-    assert_eq!(result["overridden_by_config_d"], json!(["agents"]));
+    assert_eq!(result["overridden_by_included_files"], json!(["agents"]));
     assert_eq!(
         reload(&fixture).agents.worker.generation.temperature,
         Some(0.8)

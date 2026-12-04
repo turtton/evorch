@@ -13,9 +13,11 @@ pub mod discord_trust;
 mod editor_catalog;
 mod env;
 pub mod error;
+mod include;
 pub mod load;
 pub mod mcp;
 mod merge;
+mod merged_diag;
 mod migrate;
 pub mod model_tool_descriptions;
 pub mod presets;
@@ -43,9 +45,10 @@ pub use discord_epoch::{ConnectionGeneration, DiscordEpochLedger, DiscordEpochs,
 pub use discord_trust::{MessageMentions, RoleResolution, TrustDecision, Visibility};
 pub use editor_catalog::editor_catalog_json;
 pub use error::ConfigError;
+pub use include::{IncludeReport, legacy_step as legacy_include_step};
 pub use load::{
-    LoadOptions, PROJECT_CONFIG_DIR, project_cpu_limit, project_main_config_path,
-    project_role_profile, user_config_dir, user_main_config_path,
+    LoadOptions, PROJECT_CONFIG_DIR, inspect_includes, project_cpu_limit, project_main_config_path,
+    project_role_profile, role_profile_defining_files, user_config_dir, user_main_config_path,
 };
 pub use presets::{PresetOrigin, PresetStore};
 pub use prompt_sources::{AgentPromptSources, resolve_prompt_sources};

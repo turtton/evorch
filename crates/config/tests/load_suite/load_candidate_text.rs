@@ -22,6 +22,9 @@ fn diagnostics(config: &Config) -> Vec<String> {
         .collect()
 }
 
+/// The main file names the drop-in directory: it is not read otherwise.
+const INCLUDE: &str = "include = [\"config.d/*.toml\"]\n";
+
 fn assert_reload_equivalent(
     main: &str,
     dropin: &str,
@@ -30,6 +33,12 @@ fn assert_reload_equivalent(
     overrides: bool,
 ) -> Config {
     let temp = tempfile::tempdir().unwrap();
+    let main = &format!("{INCLUDE}{main}");
+    let candidate = &if target_dropin {
+        candidate.to_owned()
+    } else {
+        format!("{INCLUDE}{candidate}")
+    };
     let main_path = temp.path().join("config.toml");
     let dropin_path = temp.path().join("config.d/50-edit.toml");
     std::fs::create_dir(temp.path().join("config.d")).unwrap();

@@ -5,7 +5,7 @@
 //!   own text composed over the built-in layer): the query handler never reads the disk, and
 //!   the revision it quotes is the hash of the very bytes the view was made from.
 //! * A save edits the text of `config.toml` as the file holds it, not the effective
-//!   configuration: what a drop-in or the environment says is never written into the file.
+//!   configuration: what an included file or the environment says is never written into the file.
 //!   The layered configuration the edit composes is then checked by [`ConfigStore::save_edited`]
 //!   as for every settings save (revision, restart targets, strict load); this module adds no
 //!   rule of its own to that check, so an edit that a higher layer outranks still saves, and
