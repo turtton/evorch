@@ -78,7 +78,11 @@ pub(super) struct Binding {
     pub max_output_tokens: Option<u64>,
     pub effort: Option<String>,
     pub host: HostPosition,
-    pub sdk: SdkPosition,
+    /// The SDK's confirmed position. `None` when none was confirmed at the step this record
+    /// was written at: a tool batch is open (the transcript is still being written) or the
+    /// transcript did not yet hold the whole of the response the host confirmed. Such a
+    /// record is never resumed.
+    pub sdk: Option<SdkPosition>,
     /// Calls of the last assistant batch the host had not answered. They were held
     /// inside a process that is gone: the host's outcome-unknown handling owns them.
     pub pending: Vec<String>,
@@ -247,6 +251,14 @@ impl Binding {
     /// Checks the transcript copy against the position the host recorded for the SDK.
     pub(super) fn check_transcript(&self, transcript: &Transcript) -> Result<(), Refusal> {
         let run = &self.run_id;
+        let Some(confirmed) = &self.sdk else {
+            return Err(refuse(
+                format!(
+                    "The record of {run} holds no confirmed SDK position: it was saved at a step whose response the SDK's own transcript did not yet hold in full, so the copy cannot be vouched for."
+                ),
+                RECOVER_NEW_RUN,
+            ));
+        };
         let found = match transcript {
             Transcript::Missing => {
                 return Err(refuse(
@@ -262,16 +274,16 @@ impl Binding {
             }
             Transcript::Found(found) => found,
         };
-        if *found != self.sdk {
+        if found != confirmed {
             return Err(refuse(
                 format!(
                     "The SDK transcript copy of {run} (fingerprint {}, {} assistant messages ending at {:?}) is not the one the host confirmed (fingerprint {}, {} ending at {:?}): an entry is missing, altered or was added after the last confirmed step, so the copy and the host disagree about the conversation.",
                     short(&found.fingerprint),
                     found.assistant_messages,
                     found.last_assistant_id,
-                    short(&self.sdk.fingerprint),
-                    self.sdk.assistant_messages,
-                    self.sdk.last_assistant_id
+                    short(&confirmed.fingerprint),
+                    confirmed.assistant_messages,
+                    confirmed.last_assistant_id
                 ),
                 RECOVER_NEW_RUN,
             ));
@@ -281,7 +293,7 @@ impl Binding {
 }
 
 fn short(fingerprint: &str) -> &str {
-    &fingerprint[..fingerprint.len().min(12)]
+    fingerprint.get(..12).unwrap_or(fingerprint)
 }
 
 /// Digest of the shapes the host confirmed, in order.
@@ -402,6 +414,65 @@ pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Transcript
     }
 }
 
+/// The position of the transcript copy, if it holds the whole of the assistant message
+/// `message_id` (the response the host just confirmed) as its last one. One assistant message
+/// is written as several lines, one per content block, so the ID of the last line alone does
+/// not say the message is complete: its blocks must be the ones the SDK reported.
+pub(super) fn confirmed_position(
+    config_dir: &Path,
+    session_id: &str,
+    message_id: &str,
+    blocks: &[String],
+) -> Result<SdkPosition, String> {
+    let Transcript::Found(found) = read_transcript(config_dir, session_id) else {
+        return Err("the transcript copy is missing or unreadable".into());
+    };
+    if found.last_assistant_id.as_deref() != Some(message_id) {
+        return Err(format!(
+            "the copy ends at {:?}, the confirmed response is {message_id}",
+            found.last_assistant_id
+        ));
+    }
+    let held = blocks_of(config_dir, session_id, message_id)?;
+    if held != blocks {
+        return Err(format!(
+            "the copy holds {} of the {} blocks of {message_id}",
+            held.len(),
+            blocks.len()
+        ));
+    }
+    Ok(found)
+}
+
+fn blocks_of(config_dir: &Path, session_id: &str, message_id: &str) -> Result<Vec<String>, String> {
+    let file = format!("{session_id}.jsonl");
+    let path = std::fs::read_dir(config_dir.join("projects"))
+        .map_err(|error| error.to_string())?
+        .flatten()
+        .map(|entry| entry.path().join(&file))
+        .find(|path| path.is_file())
+        .ok_or_else(|| "the transcript copy is missing".to_owned())?;
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    Ok(blocks_in(&text, message_id))
+}
+
+/// The content blocks of assistant message `message_id`, in file order, as the keys
+/// `convert::block_key` gives them.
+fn blocks_in(transcript: &str, message_id: &str) -> Vec<String> {
+    transcript
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| entry["type"] == "assistant" && entry["message"]["id"] == message_id)
+        .flat_map(|entry| {
+            entry["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|block| super::convert::block_key(&block))
+        .collect()
+}
+
 /// The conversation of a transcript: its user and assistant entries, each by identity
 /// (`uuid`, API message ID) and full content, in file order. Bookkeeping entries
 /// (queue operations, attachments, request shapes) are not part of the conversation.
@@ -485,11 +556,11 @@ mod tests {
                 messages: 4,
                 fingerprint: fingerprint(&shapes(4)),
             },
-            sdk: SdkPosition {
+            sdk: Some(SdkPosition {
                 assistant_messages: 2,
                 last_assistant_id: Some("msg_2".into()),
                 fingerprint: "transcript-fp".into(),
-            },
+            }),
             pending: Vec::new(),
             turns: 2,
             holder: 0,
@@ -531,7 +602,7 @@ mod tests {
         // The host may be ahead by the new input of this request.
         assert_eq!(b.check_host(&shapes(6)), Ok(()));
         assert_eq!(
-            b.check_transcript(&Transcript::Found(b.sdk.clone())),
+            b.check_transcript(&Transcript::Found(b.sdk.clone().unwrap())),
             Ok(())
         );
     }
@@ -650,6 +721,85 @@ mod tests {
         let error = position_of(&transcript(&[USER_1, truncated])).unwrap_err();
         assert!(error.contains("line 2"), "{error}");
         assert!(position_of(&transcript(&[r#"{"type":"assistant","uuid":"x"}"#])).is_err());
+    }
+
+    fn copy_with(lines: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects").join("-work");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("s.jsonl"), lines.join("\n")).unwrap();
+        dir
+    }
+
+    const ASSISTANT_2_TEXT: &str = r#"{"type":"assistant","uuid":"a2","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"first block"}]}}"#;
+    const ASSISTANT_2_MORE: &str = r#"{"type":"assistant","uuid":"a3","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"second block"}]}}"#;
+    const USER_2: &str =
+        r#"{"type":"user","uuid":"u2","message":{"role":"user","content":"again"}}"#;
+
+    fn reported_blocks() -> Vec<String> {
+        ["first block", "second block"]
+            .iter()
+            .map(|text| {
+                super::super::convert::block_key(&serde_json::json!({"type":"text","text":text}))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_position_is_confirmed_only_when_the_copy_holds_the_whole_response() {
+        let whole = copy_with(&[
+            USER_1,
+            ASSISTANT_1,
+            USER_2,
+            ASSISTANT_2_TEXT,
+            ASSISTANT_2_MORE,
+        ]);
+        let found = confirmed_position(whole.path(), "s", "msg_2", &reported_blocks()).unwrap();
+        assert_eq!(found.last_assistant_id.as_deref(), Some("msg_2"));
+        assert_eq!(found.assistant_messages, 2);
+        // Syntactically sound, the same ID, but the last block line has not been written.
+        let missing_last = copy_with(&[USER_1, ASSISTANT_1, USER_2, ASSISTANT_2_TEXT]);
+        let why =
+            confirmed_position(missing_last.path(), "s", "msg_2", &reported_blocks()).unwrap_err();
+        assert!(why.contains("1 of the 2 blocks"), "{why}");
+        // The copy of the step before.
+        let previous = copy_with(&[USER_1, ASSISTANT_1]);
+        let why =
+            confirmed_position(previous.path(), "s", "msg_2", &reported_blocks()).unwrap_err();
+        assert!(why.contains("msg_1"), "{why}");
+        // An empty copy, and one without any assistant entry.
+        for lines in [&[][..], &[USER_1][..]] {
+            let copy = copy_with(lines);
+            assert!(confirmed_position(copy.path(), "s", "msg_2", &reported_blocks()).is_err());
+        }
+        // A line cut in the middle.
+        let cut = &ASSISTANT_2_MORE[..ASSISTANT_2_MORE.len() - 9];
+        let torn = copy_with(&[USER_1, ASSISTANT_1, USER_2, ASSISTANT_2_TEXT, cut]);
+        assert!(confirmed_position(torn.path(), "s", "msg_2", &reported_blocks()).is_err());
+        // No copy at all.
+        let nothing = tempfile::tempdir().unwrap();
+        assert!(confirmed_position(nothing.path(), "s", "msg_2", &reported_blocks()).is_err());
+    }
+
+    #[test]
+    fn a_record_without_a_confirmed_position_is_never_resumed() {
+        let mut b = binding();
+        b.sdk = None;
+        let found = Transcript::Found(SdkPosition {
+            assistant_messages: 2,
+            last_assistant_id: Some("msg_2".into()),
+            fingerprint: "transcript-fp".into(),
+        });
+        assert!(reason(b.check_transcript(&found)).contains("no confirmed SDK position"));
+    }
+
+    #[test]
+    fn the_diagnosis_of_a_damaged_record_cannot_panic_on_any_digest() {
+        assert_eq!(short("abc"), "abc");
+        assert_eq!(short("0123456789abcdef"), "0123456789ab");
+        // Eleven ASCII characters and a multi-byte one: byte 12 is inside it.
+        assert_eq!(short("0123456789aあ"), "0123456789aあ");
     }
 
     #[test]

@@ -158,8 +158,10 @@ pub(super) struct RunSession {
     /// Call IDs of the last assistant batch, until the host answers them.
     pub pending: Vec<String>,
     pub turns: u64,
-    /// The SDK's own position: distinct assistant messages it produced, and the last.
-    pub sdk: SdkPosition,
+    /// The SDK's own position, confirmed at the end of the last turn (see `Binding::sdk`).
+    pub sdk: Option<SdkPosition>,
+    /// The response ending the last step, until its position is confirmed.
+    pub confirmed: Option<(String, Vec<String>)>,
 }
 
 impl RunSession {
@@ -178,7 +180,8 @@ impl RunSession {
             contents: Vec::new(),
             pending: Vec::new(),
             turns: 0,
-            sdk: SdkPosition::default(),
+            sdk: None,
+            confirmed: None,
         }
     }
 

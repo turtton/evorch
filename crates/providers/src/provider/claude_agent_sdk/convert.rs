@@ -30,6 +30,32 @@ pub(super) fn catalog_of(tools: &[ToolSpec]) -> Vec<CatalogTool> {
         .collect()
 }
 
+/// What identifies a content block of an assistant message, whether the SDK reported it as a
+/// stream result or the CLI wrote it to its transcript: its kind and the content the host
+/// records. Opaque provider state (`redacted_thinking`) has none.
+pub(super) fn block_key(block: &Value) -> Option<String> {
+    match block["type"].as_str()? {
+        "redacted_thinking" => None,
+        "text" => Some(format!(
+            "text:{}",
+            block["text"].as_str().unwrap_or_default()
+        )),
+        "thinking" => Some(format!(
+            "thinking:{}",
+            block["thinking"].as_str().unwrap_or_default()
+        )),
+        "tool_use" => Some(format!(
+            "tool_use:{}",
+            canonical(&serde_json::json!({
+                "id": block["id"],
+                "name": block["name"],
+                "input": block["input"],
+            }))
+        )),
+        other => Some(format!("{other}:")),
+    }
+}
+
 pub(super) fn system_text(messages: &[Message]) -> String {
     messages
         .iter()

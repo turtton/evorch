@@ -318,17 +318,7 @@ async fn drive(
 /// the host is past, and a resume from it is refused instead of guessing.
 fn persist(session: &mut RunSession, reread: bool) {
     if reread {
-        match store::read_transcript(&session.run_dir.config_dir(), &session.identity.session_id) {
-            store::Transcript::Found(found) => session.sdk = found,
-            other => {
-                tracing::warn!(
-                    run = %session.identity.run_id,
-                    state = ?other,
-                    "the SDK transcript copy cannot be vouched for after this step; the run cannot be resumed after a restart"
-                );
-                return;
-            }
-        }
+        session.sdk = confirm_position(session);
     }
     let binding = session.binding(std::process::id());
     if let Err(error) = session.run_dir.write(&binding) {
@@ -337,6 +327,34 @@ fn persist(session: &mut RunSession, reread: bool) {
             run = %binding.run_id,
             "the Claude Agent SDK session record could not be saved; the run cannot be resumed after a restart"
         );
+    }
+}
+
+/// The SDK position to record for the step the host has just confirmed. A position is
+/// confirmed only at the end of a turn, once the transcript copy holds the whole of the
+/// response the SDK reported; while a tool batch is open, or if the copy is behind, there is
+/// none, and the record written says so (a resume of it is refused).
+fn confirm_position(session: &mut RunSession) -> Option<store::SdkPosition> {
+    let confirmed = session.confirmed.take();
+    if !session.pending.is_empty() {
+        return None;
+    }
+    let (message_id, blocks) = confirmed?;
+    match store::confirmed_position(
+        &session.run_dir.config_dir(),
+        &session.identity.session_id,
+        &message_id,
+        &blocks,
+    ) {
+        Ok(position) => Some(position),
+        Err(why) => {
+            tracing::warn!(
+                run = %session.identity.run_id,
+                %why,
+                "the SDK transcript copy cannot be vouched for after this step; the run cannot be resumed after a restart"
+            );
+            None
+        }
     }
 }
 
@@ -434,6 +452,7 @@ async fn run_step(
         .contents
         .push(convert::content_digest(&done.response.message));
     session.pending = done.calls;
+    session.confirmed = done.confirmed;
     Ok((session, done.response))
 }
 
@@ -636,6 +655,10 @@ fn create_session_dir(root: &std::path::Path, dir: &std::path::Path) -> std::io:
 struct Done {
     response: ChatResponse,
     calls: Vec<String>,
+    /// The SDK message ID and block keys of the response that ends a turn: what the transcript
+    /// copy must hold in full before the position is confirmed. `None` while a tool batch is
+    /// open, when no position is confirmed.
+    confirmed: Option<(String, Vec<String>)>,
 }
 
 /// Reads frames until the host has what it asked for: the finished assistant
@@ -649,6 +672,7 @@ async fn pump(
     tx: &mpsc::Sender<Result<StreamEvent, ProviderError>>,
 ) -> Result<Done, ProviderError> {
     let mut finished: Option<convert::Step> = None;
+    let mut finished_message: Option<(String, Vec<String>)> = None;
     let mut window: Option<WindowSeen> = None;
     loop {
         match bridge.next_frame().await.map_err(bridge_error)? {
@@ -659,6 +683,7 @@ async fn pump(
                 }
             }
             BridgeFrame::Completed {
+                message_id,
                 content,
                 stop_reason,
                 usage,
@@ -684,8 +709,13 @@ async fn pump(
                     return Ok(Done {
                         response: step.response,
                         calls: step.calls,
+                        confirmed: None,
                     });
                 }
+                finished_message = Some((
+                    message_id,
+                    content.iter().filter_map(convert::block_key).collect(),
+                ));
                 finished = Some(step);
             }
             BridgeFrame::ToolCall { call_id, .. } => {
@@ -724,6 +754,7 @@ async fn pump(
                     .map(|step| Done {
                         response: step.response,
                         calls: step.calls,
+                        confirmed: finished_message.take(),
                     })
                     .ok_or_else(|| unavailable("the turn ended without a response"));
             }

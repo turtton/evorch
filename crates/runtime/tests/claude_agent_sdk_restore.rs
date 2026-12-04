@@ -96,6 +96,11 @@ async fn a_restarted_chat_resumes_from_its_own_copy_and_the_next_turn_reuses_the
     let released = binding_of(&copy);
     assert_eq!(released["holder"], 0, "no core owns it while stopped");
     assert_eq!(released["pending"], serde_json::json!([]));
+    assert_eq!(
+        released["sdk"]["last_assistant_id"], "msg_mock_2",
+        "the position was confirmed at the end of the turn, at the response the host confirmed"
+    );
+    assert_eq!(released["sdk"]["assistant_messages"], 2);
     assert_eq!(rig.mock.requests().len(), 2);
 
     turn(&rig, &mut events, run, "third question").await;
@@ -411,6 +416,11 @@ async fn a_call_whose_outcome_is_unknown_after_a_restart_is_never_dispatched_aga
     rig.settle().await;
     let copy = rig.copy_of(run).expect("the held step was recorded");
     assert_eq!(binding_of(&copy)["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        binding_of(&copy)["sdk"],
+        Value::Null,
+        "an open tool batch confirms no SDK position, so the record is never resumed"
+    );
 
     let pending = registry.list_pending(None, 1).pop().unwrap();
     registry
