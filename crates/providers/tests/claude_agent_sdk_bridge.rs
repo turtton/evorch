@@ -2156,6 +2156,20 @@ mod block_input {
         }
     }
 
+    /// The cache markers the CLI moves from request to request are not input.
+    fn without_cache_control(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| *key != "cache_control")
+                    .map(|(key, value)| (key.clone(), without_cache_control(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(without_cache_control).collect()),
+            other => other.clone(),
+        }
+    }
+
     /// A short description of blocks for failure messages: no image data, cut text.
     fn outline(blocks: &[Value]) -> String {
         blocks
@@ -2225,27 +2239,64 @@ mod block_input {
         assert!(text_of(&frames).starts_with("Mock reply"), "{frames:#?}");
         let requests = rig.mock.requests();
         assert_eq!(requests.len(), 1);
-        let blocks = last_user_blocks(&requests[0].body);
-        let kinds: Vec<&str> = blocks.iter().filter_map(|b| b["type"].as_str()).collect();
-        let image_at = kinds.iter().position(|k| *k == "image").expect("an image");
-        let find = |text: &str| {
-            blocks
+        // What the host sent, checked on the wire from the host's own inputs: the order,
+        // the text, the image's MIME type and bytes.
+        let check_input = |blocks: &[Value]| {
+            let image_at = blocks
                 .iter()
-                .position(|b| is_text(b, text))
-                .unwrap_or_else(|| panic!("{text:.20} is missing: {}", outline(&blocks)))
+                .position(|b| b["type"] == "image")
+                .expect("an image");
+            let find = |text: &str| {
+                blocks
+                    .iter()
+                    .position(|b| is_text(b, text))
+                    .unwrap_or_else(|| panic!("{text:.20} is missing: {}", outline(blocks)))
+            };
+            let (before, after) = (find("before the picture"), find(&long));
+            assert!(
+                before < image_at && image_at < after,
+                "order: {}",
+                outline(blocks)
+            );
+            assert_eq!(blocks[image_at]["source"]["type"], "base64");
+            assert_eq!(blocks[image_at]["source"]["media_type"], "image/png");
+            assert_eq!(blocks[image_at]["source"]["data"], SMALL_PNG);
         };
-        let (before, after) = (find("before the picture"), find(&long));
-        assert!(before < image_at && image_at < after, "order: {kinds:?}");
-        assert_eq!(blocks[image_at]["source"]["type"], "base64");
-        assert_eq!(blocks[image_at]["source"]["media_type"], "image/png");
-        assert_eq!(blocks[image_at]["source"]["data"], SMALL_PNG);
+        let blocks = last_user_blocks(&requests[0].body);
+        check_input(&blocks);
 
-        // The plain text path is unchanged.
+        // The turn after it is plain text: the earlier text, image and order are still the
+        // prefix of its request, and the cache the input derived reuses all of the first
+        // request's input (the long text keeps a hit on the shared preamble alone from
+        // passing).
         let second = run_turn(&mut rig.session, "t2", "plain follow-up").await;
         assert!(text_of(&second).starts_with("Mock reply"));
         let requests = rig.mock.requests();
         assert_eq!(requests.len(), 2);
         assert!(requests[1].last_user_text.contains("plain follow-up"));
+        let (first, next) = (&requests[0], &requests[1]);
+        let carried = without_cache_control(&next.body["messages"]);
+        let carried = carried.as_array().expect("messages");
+        let sent_first = without_cache_control(&first.body["messages"]);
+        let sent_first = sent_first.as_array().expect("messages");
+        assert_eq!(
+            carried[..sent_first.len()],
+            sent_first[..],
+            "the first request's messages are the exact prefix of the second"
+        );
+        check_input(&last_user_blocks(
+            &json!({"messages": [carried[0].clone()]}),
+        ));
+        assert!(
+            first.prompt_bytes > long.len(),
+            "the first input carries the long text"
+        );
+        assert!(
+            next.cached_bytes + 32 * mock::BYTES_PER_TOKEN >= first.prompt_bytes,
+            "the follow-up reused {} of {} input bytes",
+            next.cached_bytes,
+            first.prompt_bytes
+        );
 
         let ledger = rig.ledger.clone();
         rig.session.shutdown().await.unwrap();

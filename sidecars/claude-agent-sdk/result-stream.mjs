@@ -70,6 +70,8 @@ class BlockStreamAssembler {
     if (open.current >= open.heads.length) throw new ProtocolError(`${label}_chunk after the last block was complete`);
     if (block !== open.current) throw new ProtocolError(`${label}_chunk for block ${block}, expected ${open.current}`);
     if (typeof data !== "string" || data === "") throw new ProtocolError(`${label}_chunk has no data`);
+    // A lone surrogate is not UTF-8: its byte count would not be what the host declared.
+    if (!data.isWellFormed()) throw new ProtocolError(`${label}_chunk is not well-formed UTF-8`);
     const bytes = Buffer.byteLength(data, "utf8");
     if (bytes > MAX_CHUNK_BYTES) throw new ProtocolError(`${label}_chunk of ${bytes} bytes exceeds ${MAX_CHUNK_BYTES}`);
     const head = open.heads[open.current];

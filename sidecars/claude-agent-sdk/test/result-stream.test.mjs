@@ -74,7 +74,8 @@ function* chunksOf(data) {
 }
 
 test("an image and UTF-8 above one frame arrive whole and in the declared order", () => {
-  const picture = Buffer.alloc(3_932_160, 9).toString("base64");
+  // Every chunk differs, so a swap of two chunks of the image changes the result.
+  const picture = Buffer.from(Array.from({ length: 3_932_160 }, (_, i) => (i * 7 + (i >> 10)) & 0xff)).toString("base64");
   const text = `é${"😀日本語".repeat(500_000)}`;
   assert.ok(picture.length > MAX_FRAME_BYTES && Buffer.byteLength(text) > MAX_FRAME_BYTES);
   const a = new InputAssembler();
@@ -164,6 +165,33 @@ test("an input stream with a missing, repeated, misordered or cut-off chunk neve
   a = open();
   a.chunk(inputChunk(0, 0, "ab"));
   assert.equal(a.openId, "i1");
+});
+
+test("a chunk is bounded exactly: the limit passes, one byte more is refused", () => {
+  const stream = (length, data) => {
+    const a = new InputAssembler();
+    a.begin(inputBegin([{ type: "text", length }]));
+    a.chunk(inputChunk(0, 0, data));
+    return a;
+  };
+  assert.equal(stream(MAX_CHUNK_BYTES, "x".repeat(MAX_CHUNK_BYTES)).end(inputEnd).content[0].text.length, MAX_CHUNK_BYTES);
+  assert.throws(() => stream(MAX_CHUNK_BYTES + 1, "x".repeat(MAX_CHUNK_BYTES + 1)), ProtocolError);
+  // The limit counts UTF-8 bytes, not characters.
+  assert.throws(() => stream(MAX_CHUNK_BYTES + 1, "é".repeat(MAX_CHUNK_BYTES / 2) + "x"), ProtocolError);
+  assert.throws(() => new InputAssembler().begin(inputBegin([{ type: "text", length: MAX_RESULT_BYTES + 1 }])), ProtocolError);
+  const blocks = new InputAssembler();
+  blocks.begin(inputBegin(Array.from({ length: MAX_RESULT_BLOCKS }, () => ({ type: "text", length: 0 }))));
+  assert.equal(blocks.end(inputEnd).content.length, MAX_RESULT_BLOCKS);
+});
+
+test("a lone surrogate is refused: the declared byte count could not be met", () => {
+  const a = new InputAssembler();
+  a.begin(inputBegin([{ type: "text", length: 6 }]));
+  a.chunk(inputChunk(0, 0, "ab"));
+  assert.throws(() => a.chunk(inputChunk(0, 2, "\ud83d")), ProtocolError);
+  const b = new InputAssembler();
+  b.begin(inputBegin([{ type: "text", length: 6 }]));
+  assert.throws(() => b.chunk(inputChunk(0, 0, "\ude00\ud83d")), ProtocolError);
 });
 
 test("an input is bounded before anything is kept", () => {

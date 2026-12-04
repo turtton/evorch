@@ -12,6 +12,17 @@ test("a frame round-trips, also when split at every byte", () => {
   assert.equal(decoder.pending, 0);
 });
 
+test("a frame of exactly MAX_FRAME_BYTES is carried and one byte more is refused", () => {
+  const frameOf = (size) => {
+    const empty = Buffer.byteLength(JSON.stringify({ type: "x", data: "" }));
+    return { type: "x", data: "a".repeat(size - empty) };
+  };
+  const exact = encodeFrame(frameOf(MAX_FRAME_BYTES));
+  assert.equal(exact.length, 4 + MAX_FRAME_BYTES);
+  assert.equal(new FrameDecoder().push(exact).length, 1);
+  assert.throws(() => encodeFrame(frameOf(MAX_FRAME_BYTES + 1)), ProtocolError);
+});
+
 test("two frames in one chunk are both returned", () => {
   const a = { type: "a" };
   const b = { type: "b" };
