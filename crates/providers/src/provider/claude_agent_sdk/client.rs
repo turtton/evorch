@@ -410,7 +410,7 @@ fn refused(step: &Step, refusal: store::Refusal) -> ProviderError {
     let diagnosis = step
         .boundary
         .as_ref()
-        .zip(refusal.finding.clone())
+        .zip(refusal.finding())
         .map(|(boundary, finding)| boundary.diagnose(finding));
     tracing::warn!(run = run_id, reason = %refusal.reason, boundary = ?diagnosis.as_ref().map(|d| &d.boundary_id), "a Claude Agent SDK session cannot be resumed");
     unavailable(format!("{run_id} cannot be resumed: {refusal}"))
@@ -564,16 +564,30 @@ async fn open_session(
         .iter()
         .map(|m| convert::content_digest(m))
         .collect();
-    binding
-        .check_owner(&now)
-        .and_then(|()| binding.check_host(&contents))
-        .and_then(|()| {
-            binding.check_transcript(&store::read_transcript(
-                &run_dir.config_dir(),
-                &binding.session_id,
-            ))
+    let seal: Option<Vec<String>> = step.boundary.as_ref().and_then(|boundary| {
+        boundary.facts().iter().find_map(|fact| match fact {
+            crate::sdk_boundary::BoundaryFact::Seal { calls } => Some(calls.clone()),
+            _ => None,
+        })
+    });
+    let evidence = store::Evidence {
+        conversation,
+        seal: seal.as_deref(),
+    };
+    // Whatever this finds, a refusal ends the request here: nothing has been launched, sent
+    // or dispatched, and the next request of the run is judged again from the record.
+    let resume = binding
+        .judge(&now, &evidence, || {
+            store::read_transcript(&run_dir.config_dir(), &binding.session_id)
         })
         .map_err(|refusal| refused(step, refusal))?;
+    if let Some(earlier) = resume.earlier_protocol {
+        tracing::info!(
+            run = %step.run_id,
+            earlier,
+            "resuming a session record written under another frame protocol; the next save names the current one"
+        );
+    }
     // What the host added since the confirmed position must be plain new input: a tail the
     // session did not produce (the host is ahead of an older record) is refused, not replayed.
     convert::plan(conversation, &shapes[..binding.host.messages], &[])
@@ -1004,8 +1018,8 @@ mod tests {
             },
         ]);
         let with = step_on(Some(claimed(&b)), Some(bus.clone()));
-        let error = refused(&with, store::missing_record("run-unit")).to_string();
-        let plain = refused(&step(None), store::missing_record("run-unit")).to_string();
+        let error = refused(&with, copy_missing()).to_string();
+        let plain = refused(&step(None), copy_missing()).to_string();
         assert_eq!(error, plain);
         assert!(!error.contains("boundary"), "{error}");
         assert_eq!(b.diagnosis().unwrap().finding, Finding::CopyMissing);
@@ -1037,9 +1051,83 @@ mod tests {
             plain,
             format!(
                 "request failed: Claude Agent SDK backend: run-unit cannot be resumed: {}",
-                store::missing_record("run-unit")
+                copy_missing()
             )
         );
+    }
+
+    fn candidate_refusal(reason: store::Reason, text: &str) -> store::Refusal {
+        store::Refusal {
+            reason: text.into(),
+            recovery: "start a new run or thread.",
+            cause: store::Cause::Candidate(store::Candidate {
+                reason,
+                catalog_changed: false,
+            }),
+        }
+    }
+
+    fn copy_missing() -> store::Refusal {
+        candidate_refusal(
+            store::Reason::CopyMissing,
+            "The SDK transcript copy of run-unit is missing.",
+        )
+    }
+
+    fn diagnostics(events: &mut event_bus::EventReceiver) -> Vec<event_bus::DiagnosticEvent> {
+        events
+            .drain_pending_snapshot()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                event_bus::EventKind::Diagnostic(diagnostic) => Some(diagnostic),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Given: a completed tool batch the SDK never received (U3), a sealed wait and an outcome
+    // the host does not know, each refused for a run whose request carries a boundary
+    // When: the refusals become the run's error and the boundary's diagnostic
+    // Then: only the completed batch is recorded against the boundary, as its own finding that
+    // names the restart; every error is byte-identical with and without the boundary, the others
+    // report nothing, and the two T4 routes are no candidates
+    #[test]
+    fn a_completed_batch_is_reported_as_its_own_finding_and_the_others_are_not() {
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let b = boundary(vec![cold()]);
+        let with = step_on(Some(claimed(&b)), Some(bus.clone()));
+        let batch = || {
+            candidate_refusal(
+                store::Reason::CompletedBatch,
+                "run-unit stopped after the 1 call(s) of its last step (call-1) were completed on the host and before their results were returned to its SDK session.",
+            )
+        };
+        assert_eq!(
+            refused(&with, batch()).to_string(),
+            refused(&step(None), batch()).to_string()
+        );
+        assert_eq!(b.diagnosis().unwrap().finding, Finding::CompletedBatch);
+        report_boundary_finding(&with);
+        let shown = diagnostics(&mut events);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(
+            shown[0].detail,
+            "boundary b-1 of run-unit (cold): the completed tool batch was not returned to the session"
+        );
+        assert!(!refused(&with, batch()).to_string().contains("boundary"));
+
+        for not_a_batch in [
+            store::missing_record("run-unit"),
+            store::stale_record("run-unit", "x"),
+        ] {
+            let other = boundary(vec![cold()]);
+            let step = step_on(Some(claimed(&other)), Some(bus.clone()));
+            refused(&step, not_a_batch);
+            assert_eq!(other.diagnosis(), None);
+            report_boundary_finding(&step);
+            assert!(diagnostics(&mut events).is_empty());
+        }
     }
 
     #[tokio::test]

@@ -120,6 +120,9 @@ pub enum Finding {
     CopyMissing,
     /// The saved record was written by another version.
     VersionDifference(Vec<VersionField>),
+    /// The completed tool batch of the last step was never returned to the SDK session: the
+    /// host holds every result (b2 plan, U3).
+    CompletedBatch,
 }
 
 /// A finding tied to the boundary (and so the restart) it was made for.
@@ -146,6 +149,9 @@ impl fmt::Display for BoundaryDiagnosis {
         )?;
         match &self.finding {
             Finding::CopyMissing => f.write_str("the session copy is missing"),
+            Finding::CompletedBatch => {
+                f.write_str("the completed tool batch was not returned to the session")
+            }
             Finding::VersionDifference(fields) => write!(
                 f,
                 "the saved session was written by another version ({})",

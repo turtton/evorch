@@ -452,31 +452,41 @@ async fn a_binding_that_cannot_be_read_is_refused_for_that_run_alone() {
     .await;
 }
 
-// Given: a run whose last step called a host tool, held for approval, when its core stopped
-// When: the approval is answered after the restart
-// Then: the call ran once (the host's own approved execution) and is never dispatched again;
-// its result is not delivered to a session that no longer holds the call; the run ends
-// with the reason and a way out; nothing more reached the model; nothing is left behind.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_whose_outcome_is_unknown_after_a_restart_is_never_dispatched_again() {
+// A chat run whose last step called a host tool that is held for approval, next to a chat that
+// is idle, when the core stopped. `damage` may change the held run's record before its approval
+// is answered after the restart. Returns the reason the held run ended with.
+//
+// Nothing is sent for the held run (the model saw one request of its own), nothing is
+// dispatched again, and the neighbouring run resumes and answers.
+async fn a_held_batch_stopped_by_a_restart(damage: impl FnOnce(&std::path::Path)) -> String {
     let mut registry = None;
-    let rig = Rig::start_with(gate_on_read(&mut registry)).await;
+    let rig = Rig::start_with(gate_on_read(&mut registry))
+        .await
+        .with_storage();
     let registry = registry.unwrap();
     let mut events = rig.bus.subscribe();
-    let run = rig.spawn(&format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#));
+    let neighbour = rig.chat("sdk-neighbour", &opening("BBBB-2222"));
+    until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let held = rig.chat(
+        "sdk-held",
+        &format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+    );
     until_approval(&mut events).await;
-    assert_eq!(rig.mock.requests().len(), 1);
+    let requests_before = rig.mock.requests().len();
+    assert_eq!(requests_before, 2, "one request of each run");
     sdk::suspend_all().await;
     rig.settle().await;
-    let copy = rig.copy_of(run).expect("the held step was recorded");
+    let copy = rig.copy_of(held).expect("the held step was recorded");
     assert_eq!(binding_of(&copy)["pending"].as_array().unwrap().len(), 1);
     assert_eq!(
         binding_of(&copy)["sdk"],
         Value::Null,
-        "an open tool batch confirms no SDK position, so the record is never resumed"
+        "an open tool batch confirms no SDK position, so the record is never resumed in place"
     );
+    damage(&copy);
 
     let pending = registry.list_pending(None, 1).pop().unwrap();
+    let mut reasons = rig.bus.subscribe();
     registry
         .resolve(
             &pending.id,
@@ -485,13 +495,8 @@ async fn a_call_whose_outcome_is_unknown_after_a_restart_is_never_dispatched_aga
             ApprovalProvenance::DESKTOP,
         )
         .unwrap();
-    let mut reasons = rig.bus.subscribe();
-    assert_eq!(rig.finish(run).await, AgentRunPhase::Error);
+    assert_eq!(rig.finish(held).await, AgentRunPhase::Error);
     let reason = error_reason(&reasons.drain_pending_snapshot());
-    assert!(
-        reason.contains("unanswered") && reason.contains("Recovery:"),
-        "{reason}"
-    );
     assert_eq!(
         rig.executed.count(),
         1,
@@ -499,13 +504,73 @@ async fn a_call_whose_outcome_is_unknown_after_a_restart_is_never_dispatched_aga
     );
     assert_eq!(
         rig.mock.requests().len(),
-        1,
+        requests_before,
         "no result was delivered and nothing more was inferred"
     );
+
+    turn(&rig, &mut events, neighbour, "still answering").await;
+    let sent = rig.mock.requests();
+    assert_eq!(
+        sent.len(),
+        requests_before + 1,
+        "only the neighbour was served"
+    );
+    assert!(sent[requests_before].body.to_string().contains("BBBB-2222"));
+    assert_eq!(rig.executed.count(), 1, "and nothing was dispatched for it");
+    assert_eq!(sdk::live_sessions(), 1, "only the neighbour has a session");
+
+    stop(&rig, &mut events, neighbour).await;
     rig.settle().await;
     assert!(rig.copy_dirs().is_empty(), "{:?}", rig.copy_dirs());
     assert!(rig.session_dirs().is_empty());
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+    reason
+}
+
+// Given: a run whose last step called a host tool, held for approval, when its core stopped
+// (the approved call then completes on the host, which now holds every result of the batch
+// while its SDK session never received them)
+// When: the run's next request arrives
+// Then: it is the completed-batch case (not an unknown outcome): the run ends with that reason and
+// a way out, the call ran once and is never dispatched again, nothing reached the model for it,
+// the neighbouring run goes on, and nothing is left behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_batch_the_session_never_received_ends_only_its_own_run_with_a_reason() {
+    let reason = a_held_batch_stopped_by_a_restart(|_| {}).await;
+    for needle in [
+        "completed on the host",
+        "never saw them",
+        "Recovery:",
+        "no tool is run again",
+        "cannot be resumed",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    assert!(
+        !reason.contains("unanswered"),
+        "it is not an outcome the host does not know: {reason}"
+    );
+}
+
+// Given: the same held run whose record names a call that is not the batch it ended at
+// When: the run's next request arrives
+// Then: it is refused as a batch the host's results do not answer, with the reason and a way
+// out, and the same guarantees hold
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_names_another_batch_than_the_hosts_results_answer_is_refused() {
+    let reason = a_held_batch_stopped_by_a_restart(|copy| {
+        rewrite_binding(copy, |binding| {
+            binding["pending"] = serde_json::json!(["toolu_not_in_the_batch"]);
+        });
+    })
+    .await;
+    for needle in [
+        "does not answer them as that batch",
+        "not the calls of the step the record ends at",
+        "Recovery:",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
 }
 
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {

@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::protocol::PROTOCOL_VERSION;
+use crate::Message;
 
 /// Raised whenever the file changes. A record of another format is refused, not
 /// migrated (pre-v1 compatibility policy).
-pub(super) const BINDING_FORMAT: u32 = 1;
+pub(super) const BINDING_FORMAT: u32 = 2;
 const BINDING_FILE: &str = "binding.json";
 
 /// Who wrote the session: a resume under any other SDK, Claude Code or Node version could
@@ -78,11 +79,21 @@ pub(super) struct HostPosition {
 /// The SDK's side: the conversation its transcript holds. `fingerprint` covers every user and
 /// assistant entry with its content and identity, in order, so a missing, altered or
 /// appended entry changes it; the count and last ID are for the message shown to the user.
+///
+/// The remaining fields say *where* a copy that is not the confirmed one went wrong, so the
+/// restore judgement can tell a lost tail from an altered entry from a different opaque
+/// block ([`Cause`]); they never loosen the comparison, which is of the whole position.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(super) struct SdkPosition {
     pub assistant_messages: u64,
     pub last_assistant_id: Option<String>,
     pub fingerprint: String,
+    /// User and assistant entries of the transcript.
+    pub entries: u64,
+    /// Content blocks the last assistant message holds (one transcript line each).
+    pub last_blocks: u64,
+    /// Digest of the opaque provider blocks (`thinking`, `redacted_thinking`) in file order.
+    pub opaque: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,13 +124,148 @@ pub(super) struct Binding {
     pub holder: u32,
 }
 
+/// Why a record is not resumed in place. Each case a restore can meet is its own variant, so
+/// what the host does next (resume, a summary continuation once one is connected, or a
+/// refusal that stays) never depends on the wording of a reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// The record file exists but cannot be read (an I/O error, not an absent file).
+    RecordUnreadable,
+    RecordUnparsable,
+    OtherFormat,
+    OtherRun,
+    /// A core that is still running owns the session.
+    ForeignHolder,
+    ProfileChanged,
+    AccountChanged,
+    /// Only the tool catalog differs. A same-session continuation with the new catalog is a
+    /// later path; until then it is refused.
+    CatalogChanged,
+    /// The model, instructions, output limit or reasoning effort differ.
+    SettingsChanged,
+    /// T4, first route: the run has history and no record at all (a fork, or a run that came
+    /// from another backend). Nothing proves who wrote that history.
+    NoRecord,
+    /// T4, second route: the record is sound but the host went on past it with input the
+    /// session did not produce (another profile's turns).
+    UntrustedTail,
+    /// The host history is shorter than the position the record confirmed.
+    HostBehindRecord,
+    /// The host history no longer matches what the record confirmed.
+    HostHistoryChanged,
+    /// The run stopped sealed on a tool wait that the host still holds open
+    /// (`results_confirmed: false`), or whose results it has since confirmed.
+    SealedWait {
+        results_confirmed: bool,
+    },
+    /// Calls of the last step have no result on the host (or only some): the host's
+    /// outcome-unknown handling owns them.
+    OutcomeUnknown,
+    /// The host's results do not line up with the batch the record names.
+    BatchMismatch(BatchFault),
+    /// No unanswered call and no confirmed SDK position either: nothing explains it.
+    UnexplainedNoSdk,
+    /// The transcript copy exists but cannot be read (an I/O error or a damaged file).
+    CopyUnreadable,
+    /// The copy ends before the confirmed position: a lost tail.
+    TailMissing,
+    /// The copy holds entries after the confirmed position.
+    TailAppended,
+    /// The copy has the same shape as the confirmed one with other content (the same IDs).
+    ContentAltered,
+    /// The copy's opaque provider blocks (thinking) are not the confirmed ones.
+    OpaqueMismatch,
+    /// A case a summary continuation could carry once it is connected. Until then the run is
+    /// refused like any other.
+    Candidate(Candidate),
+    /// More than one thing differs (or a candidate came with something that is not one).
+    Composite(Vec<Cause>),
+}
+
+/// A restore a host-authored summary could continue (ADR 0048; b2 plan §1). Identifying it is
+/// all this build does: the run is refused, with nothing sent and nothing dispatched again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub reason: Reason,
+    /// The tool catalog differs as well. Whether that is independently proven is for the
+    /// boundary of the continuation to say, not for this judgement.
+    pub catalog_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Reason {
+    /// The record exists, its transcript copy is truly absent.
+    CopyMissing,
+    /// The copy was written by another SDK, Claude Code or Node.
+    VersionDifference(Vec<crate::sdk_boundary::VersionField>),
+    /// The host holds every result of the last tool batch; the SDK session never received them.
+    CompletedBatch,
+}
+
+/// How the host's results fail to be the answer to the batch the record names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchFault {
+    /// The unanswered calls are not, in order, the calls of the assistant step the record ends at.
+    NotLastBatch,
+    /// The record confirms an SDK position while naming unanswered calls.
+    SdkPositionWithPending,
+    /// A result sits somewhere other than the start of the input that follows the batch.
+    ResultsNotAdjacent,
+    /// A result answers a call that is not in the batch.
+    ResultsForeign,
+    ResultsDuplicated,
+    /// Every call is answered, in another order than the batch's.
+    ResultsReordered,
+    /// The host history after the batch holds something an SDK session did not produce.
+    NotUserInput,
+}
+
+impl BatchFault {
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::NotLastBatch => {
+                "the unanswered calls are not the calls of the step the record ends at"
+            }
+            Self::SdkPositionWithPending => {
+                "the record confirms an SDK position while naming unanswered calls"
+            }
+            Self::ResultsNotAdjacent => "a result is not at the start of the input after the batch",
+            Self::ResultsForeign => "a result answers a call that is not in the batch",
+            Self::ResultsDuplicated => "a call of the batch was answered twice",
+            Self::ResultsReordered => "the results are not in the order of the batch",
+            Self::NotUserInput => "the history after the batch is not user input",
+        }
+    }
+}
+
+impl Cause {
+    /// Whether a summary continuation could carry this once it is connected.
+    pub(super) const fn is_candidate(&self) -> bool {
+        matches!(self, Self::Candidate(_))
+    }
+}
+
 /// Why a record cannot be resumed, and what the user can do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Refusal {
     pub reason: String,
     pub recovery: &'static str,
+    pub cause: Cause,
+}
+
+impl Refusal {
     /// What the refusal found, when it is one a boundary reports against its restart.
-    pub finding: Option<crate::sdk_boundary::Finding>,
+    pub(super) fn finding(&self) -> Option<crate::sdk_boundary::Finding> {
+        use crate::sdk_boundary::Finding;
+        let Cause::Candidate(candidate) = &self.cause else {
+            return None;
+        };
+        Some(match &candidate.reason {
+            Reason::CopyMissing => Finding::CopyMissing,
+            Reason::VersionDifference(fields) => Finding::VersionDifference(fields.clone()),
+            Reason::CompletedBatch => Finding::CompletedBatch,
+        })
+    }
 }
 
 impl std::fmt::Display for Refusal {
@@ -132,24 +278,25 @@ const RECOVER_NEW_RUN: &str = "this run cannot continue on the Claude Agent SDK 
 const RECOVER_VERSION: &str = "run it under the build and bundle that started it, or start a new run or thread; no session is handed to another version or account.";
 const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait for it to finish; the record is left as it is.";
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
+const RECOVER_COMPLETED: &str = "every result stays in the host's record and no tool is run again; continuing a run from results its session never received needs a summary boundary that this build does not connect yet, so start a new run or thread to continue the work.";
 
-fn refuse(reason: impl Into<String>, recovery: &'static str) -> Refusal {
+fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
     Refusal {
         reason: reason.into(),
         recovery,
-        finding: None,
+        cause,
     }
 }
 
-fn refuse_found(
-    finding: crate::sdk_boundary::Finding,
-    reason: impl Into<String>,
-    recovery: &'static str,
-) -> Refusal {
-    Refusal {
-        finding: Some(finding),
-        ..refuse(reason, recovery)
-    }
+fn candidate(reason: Reason, text: impl Into<String>, recovery: &'static str) -> Refusal {
+    refuse(
+        Cause::Candidate(Candidate {
+            reason,
+            catalog_changed: false,
+        }),
+        text,
+        recovery,
+    )
 }
 
 /// What a resume is checked against: the request and the build serving it.
@@ -168,12 +315,81 @@ pub(super) struct Current<'a> {
     pub holder_alive: &'a (dyn Fn(u32) -> bool + Sync),
 }
 
+/// What the host holds that the record is judged against.
+pub(super) struct Evidence<'a> {
+    /// The host conversation (without the instructions), including this request's input.
+    pub conversation: &'a [&'a Message],
+    /// The calls of the request boundary's seal fact, when the restart declared one.
+    pub seal: Option<&'a [String]>,
+}
+
+/// A record that may be resumed in place, under its own SDK session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Resume {
+    /// The frame protocol the record was written under, when it is not the current one. It
+    /// says nothing about the copy; the next save records the current one.
+    pub earlier_protocol: Option<u32>,
+}
+
 impl Binding {
-    /// Checks everything that is known without the host history or the transcript.
-    pub(super) fn check_owner(&self, now: &Current<'_>) -> Result<(), Refusal> {
+    /// Judges the record against the request, the host history and the transcript copy.
+    ///
+    /// Everything is looked at before anything is decided, so that a case is classified by
+    /// *all* it found: one candidate reason alone (a missing copy, another writer's version,
+    /// a completed batch the session never received) is a [`Cause::Candidate`]; anything else
+    /// that differs with it, or any two things, is a [`Cause::Composite`] and no candidate.
+    /// The transcript is read only when nothing else already says no.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] for a record that cannot be resumed in place.
+    pub(super) fn judge(
+        &self,
+        now: &Current<'_>,
+        evidence: &Evidence<'_>,
+        transcript: impl FnOnce() -> Transcript,
+    ) -> Result<Resume, Refusal> {
+        self.check_ownership(now)?;
+        let contents: Vec<String> = evidence
+            .conversation
+            .iter()
+            .map(|message| super::convert::content_digest(message))
+            .collect();
+        let mut found = self.differences(now);
+        let host = self.check_host(&contents);
+        if !self.pending.is_empty() {
+            found.push(if host.is_ok() {
+                self.open_batch(evidence)
+            } else {
+                self.outcome_unknown()
+            });
+        }
+        match host {
+            Err(refusal) => found.push(refusal),
+            Ok(()) if self.pending.is_empty() => match &self.sdk {
+                None => found.push(self.no_sdk_position()),
+                Some(confirmed) if found.iter().all(|r| r.cause == Cause::CatalogChanged) => {
+                    if let Err(refusal) = self.check_transcript(confirmed, &transcript()) {
+                        found.push(refusal);
+                    }
+                }
+                Some(_) => {}
+            },
+            Ok(()) => {}
+        }
+        conclude(found).map(|()| Resume {
+            earlier_protocol: (self.versions.protocol != now.versions.protocol)
+                .then_some(self.versions.protocol),
+        })
+    }
+
+    /// Whose record this is, and whether another core still owns it. Nothing else can be
+    /// trusted when this fails, so it ends the judgement at once.
+    fn check_ownership(&self, now: &Current<'_>) -> Result<(), Refusal> {
         let run = &self.run_id;
         if self.format != BINDING_FORMAT {
             return Err(refuse(
+                Cause::OtherFormat,
                 format!(
                     "The session record of {} has format {}, this build reads {BINDING_FORMAT}.",
                     now.run_id, self.format
@@ -183,6 +399,7 @@ impl Binding {
         }
         if *run != now.run_id {
             return Err(refuse(
+                Cause::OtherRun,
                 format!(
                     "The session record belongs to {run}, not to {}.",
                     now.run_id
@@ -192,6 +409,7 @@ impl Binding {
         }
         if self.holder != 0 && self.holder != now.own_pid && (now.holder_alive)(self.holder) {
             return Err(refuse(
+                Cause::ForeignHolder,
                 format!(
                     "The session of {run} is owned by the running core process {}.",
                     self.holder
@@ -199,8 +417,16 @@ impl Binding {
                 RECOVER_OWNER,
             ));
         }
+        Ok(())
+    }
+
+    /// Every way the record differs from the request, in the order they are reported.
+    fn differences(&self, now: &Current<'_>) -> Vec<Refusal> {
+        let run = &self.run_id;
+        let mut found = Vec::new();
         if self.profile != now.profile {
-            return Err(refuse(
+            found.push(refuse(
+                Cause::ProfileChanged,
                 format!(
                     "The session of {run} was written under profile {:?}, this request uses {:?}.",
                     self.profile, now.profile
@@ -209,7 +435,8 @@ impl Binding {
             ));
         }
         if self.account != now.account {
-            return Err(refuse(
+            found.push(refuse(
+                Cause::AccountChanged,
                 format!(
                     "The session of {run} belongs to account {:?}, the profile now runs as {:?}; a session is never handed to another account.",
                     self.account, now.account
@@ -218,10 +445,8 @@ impl Binding {
             ));
         }
         if !self.versions.same_transcript_writer(now.versions) {
-            return Err(refuse_found(
-                crate::sdk_boundary::Finding::VersionDifference(
-                    self.versions.differs_from(now.versions),
-                ),
+            found.push(candidate(
+                Reason::VersionDifference(self.versions.differs_from(now.versions)),
                 format!(
                     "The session of {run} was written by {:?}, this build runs {:?}.",
                     self.versions, now.versions
@@ -230,7 +455,8 @@ impl Binding {
             ));
         }
         if self.catalog_digest != now.catalog_digest {
-            return Err(refuse(
+            found.push(refuse(
+                Cause::CatalogChanged,
                 format!(
                     "The tool catalog of {run} differs from the one its session was started with (this build ships other tool schemas). A resumed Claude Code keeps the catalog saved in its own transcript, so the model would be shown the old schemas while the host runs the new ones; the resume is refused before anything is sent."
                 ),
@@ -242,31 +468,153 @@ impl Binding {
             || self.max_output_tokens != now.max_output_tokens
             || self.effort.as_deref() != now.effort
         {
-            return Err(refuse(
+            found.push(refuse(
+                Cause::SettingsChanged,
                 format!(
                     "The model, instructions, output limit or reasoning effort of {run} differ from the session's."
                 ),
                 RECOVER_NEW_RUN,
             ));
         }
-        if !self.pending.is_empty() {
-            return Err(refuse(
-                format!(
-                    "{run} stopped while {} tool call(s) of its last step were unanswered ({}); their results cannot be returned to a session that no longer holds those calls.",
-                    self.pending.len(),
-                    self.pending.join(", ")
-                ),
-                RECOVER_OUTCOME,
-            ));
+        found
+    }
+
+    fn outcome_unknown(&self) -> Refusal {
+        refuse(
+            Cause::OutcomeUnknown,
+            format!(
+                "{} stopped while {} tool call(s) of its last step were unanswered ({}); their results cannot be returned to a session that no longer holds those calls.",
+                self.run_id,
+                self.pending.len(),
+                self.pending.join(", ")
+            ),
+            RECOVER_OUTCOME,
+        )
+    }
+
+    fn batch_fault(&self, fault: BatchFault) -> Refusal {
+        refuse(
+            Cause::BatchMismatch(fault),
+            format!(
+                "{} stopped with {} tool call(s) of its last step unanswered ({}), and the host's record does not answer them as that batch: {}.",
+                self.run_id,
+                self.pending.len(),
+                self.pending.join(", "),
+                fault.describe()
+            ),
+            RECOVER_OUTCOME,
+        )
+    }
+
+    /// Classifies a record that names unanswered calls, from what the host holds. The host
+    /// history has already been matched against the record, so the batch's content (names,
+    /// arguments) is the host's own record of it; what is checked here is that the record's
+    /// calls *are* that batch, in order, and that the host's results answer exactly it.
+    fn open_batch(&self, evidence: &Evidence<'_>) -> Refusal {
+        use crate::{ContentBlock, Role};
+        if self.sdk.is_some() {
+            return self.batch_fault(BatchFault::SdkPositionWithPending);
         }
-        Ok(())
+        let conversation = evidence.conversation;
+        let batch: Vec<&str> = self
+            .host
+            .messages
+            .checked_sub(1)
+            .and_then(|last| conversation.get(last))
+            .filter(|message| message.role == Role::Assistant)
+            .map(|message| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if batch.len() != self.pending.len() || batch.iter().zip(&self.pending).any(|(a, b)| a != b)
+        {
+            return self.batch_fault(BatchFault::NotLastBatch);
+        }
+        let tail = &conversation[self.host.messages.min(conversation.len())..];
+        let mut answered: Vec<&str> = Vec::new();
+        let mut closed = false;
+        for (index, message) in tail.iter().enumerate() {
+            if message.role != Role::User {
+                return self.batch_fault(BatchFault::NotUserInput);
+            }
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolResult { tool_call_id, .. } => {
+                        if closed || index > 0 {
+                            return self.batch_fault(BatchFault::ResultsNotAdjacent);
+                        }
+                        answered.push(tool_call_id);
+                    }
+                    ContentBlock::Text { .. } | ContentBlock::Image { .. } => closed = true,
+                    _ => return self.batch_fault(BatchFault::NotUserInput),
+                }
+            }
+        }
+        if answered.iter().any(|id| !batch.contains(id)) {
+            return self.batch_fault(BatchFault::ResultsForeign);
+        }
+        if (1..answered.len()).any(|at| answered[..at].contains(&answered[at])) {
+            return self.batch_fault(BatchFault::ResultsDuplicated);
+        }
+        let sealed = evidence.seal.is_some_and(|calls| {
+            !calls.is_empty() && calls.iter().all(|call| self.pending.contains(call))
+        });
+        let sealed_wait = |results_confirmed: bool| Refusal {
+            cause: Cause::SealedWait { results_confirmed },
+            ..self.outcome_unknown()
+        };
+        if answered.is_empty() {
+            return if sealed {
+                sealed_wait(false)
+            } else {
+                self.outcome_unknown()
+            };
+        }
+        if answered.len() < batch.len() {
+            return self.outcome_unknown();
+        }
+        if answered != batch {
+            return self.batch_fault(BatchFault::ResultsReordered);
+        }
+        if sealed {
+            return sealed_wait(true);
+        }
+        candidate(
+            Reason::CompletedBatch,
+            format!(
+                "{} stopped after the {} call(s) of its last step ({}) were completed on the host and before their results were returned to its SDK session; the host holds every result, the session never saw them.",
+                self.run_id,
+                self.pending.len(),
+                self.pending.join(", ")
+            ),
+            RECOVER_COMPLETED,
+        )
+    }
+
+    fn no_sdk_position(&self) -> Refusal {
+        refuse(
+            Cause::UnexplainedNoSdk,
+            format!(
+                "The record of {} holds no confirmed SDK position: it was saved at a step whose response the SDK's own transcript did not yet hold in full, so the copy cannot be vouched for.",
+                self.run_id
+            ),
+            RECOVER_NEW_RUN,
+        )
     }
 
     /// Checks the host's history against the position the session confirmed.
-    pub(super) fn check_host(&self, contents: &[String]) -> Result<(), Refusal> {
+    fn check_host(&self, contents: &[String]) -> Result<(), Refusal> {
         let run = &self.run_id;
         if contents.len() < self.host.messages {
             return Err(refuse(
+                Cause::HostBehindRecord,
                 format!(
                     "The host history of {run} has {} messages but the session confirmed {}: the record is newer than the host (it was rolled back or the last step was never saved).",
                     contents.len(),
@@ -277,6 +625,7 @@ impl Binding {
         }
         if fingerprint(&contents[..self.host.messages]) != self.host.fingerprint {
             return Err(refuse(
+                Cause::HostHistoryChanged,
                 format!(
                     "The host history of {run} no longer matches the session's first {} messages (it was compacted, edited or answered by another model).",
                     self.host.messages
@@ -288,26 +637,23 @@ impl Binding {
     }
 
     /// Checks the transcript copy against the position the host recorded for the SDK.
-    pub(super) fn check_transcript(&self, transcript: &Transcript) -> Result<(), Refusal> {
+    fn check_transcript(
+        &self,
+        confirmed: &SdkPosition,
+        transcript: &Transcript,
+    ) -> Result<(), Refusal> {
         let run = &self.run_id;
-        let Some(confirmed) = &self.sdk else {
-            return Err(refuse(
-                format!(
-                    "The record of {run} holds no confirmed SDK position: it was saved at a step whose response the SDK's own transcript did not yet hold in full, so the copy cannot be vouched for."
-                ),
-                RECOVER_NEW_RUN,
-            ));
-        };
         let found = match transcript {
             Transcript::Missing => {
-                return Err(refuse_found(
-                    crate::sdk_boundary::Finding::CopyMissing,
+                return Err(candidate(
+                    Reason::CopyMissing,
                     format!("The SDK transcript copy of {run} is missing."),
                     RECOVER_NEW_RUN,
                 ));
             }
             Transcript::Unreadable(why) => {
                 return Err(refuse(
+                    Cause::CopyUnreadable,
                     format!("The SDK transcript copy of {run} cannot be read: {why}."),
                     RECOVER_NEW_RUN,
                 ));
@@ -316,6 +662,7 @@ impl Binding {
         };
         if found != confirmed {
             return Err(refuse(
+                mismatch(found, confirmed),
                 format!(
                     "The SDK transcript copy of {run} (fingerprint {}, {} assistant messages ending at {:?}) is not the one the host confirmed (fingerprint {}, {} ending at {:?}): an entry is missing, altered or was added after the last confirmed step, so the copy and the host disagree about the conversation.",
                     short(&found.fingerprint),
@@ -332,6 +679,56 @@ impl Binding {
     }
 }
 
+/// Where a copy that is not the confirmed one differs. A copy that is both shorter and longer
+/// than the confirmed one (a lost tail and an appended one) was rewritten, not cut.
+fn mismatch(found: &SdkPosition, confirmed: &SdkPosition) -> Cause {
+    let same_last = found.last_assistant_id == confirmed.last_assistant_id;
+    let shorter = found.assistant_messages < confirmed.assistant_messages
+        || found.entries < confirmed.entries
+        || (same_last && found.last_blocks < confirmed.last_blocks);
+    let longer = found.assistant_messages > confirmed.assistant_messages
+        || found.entries > confirmed.entries
+        || (same_last && found.last_blocks > confirmed.last_blocks);
+    match (shorter, longer) {
+        (true, false) => Cause::TailMissing,
+        (false, true) => Cause::TailAppended,
+        (true, true) => Cause::ContentAltered,
+        (false, false) if found.opaque != confirmed.opaque => Cause::OpaqueMismatch,
+        (false, false) => Cause::ContentAltered,
+    }
+}
+
+/// Decides from everything that was found. Exactly one candidate reason with at most a
+/// catalog difference stays a candidate; no difference resumes; one other difference is that
+/// refusal; anything more is a composite whose text is the first difference's.
+fn conclude(mut found: Vec<Refusal>) -> Result<(), Refusal> {
+    let catalog = found.iter().any(|r| r.cause == Cause::CatalogChanged);
+    let others: Vec<&Refusal> = found
+        .iter()
+        .filter(|r| r.cause != Cause::CatalogChanged)
+        .collect();
+    if let [only] = others.as_slice()
+        && only.cause.is_candidate()
+    {
+        let mut refusal = Refusal::clone(only);
+        if let Cause::Candidate(candidate) = &mut refusal.cause {
+            candidate.catalog_changed = catalog;
+        }
+        return Err(refusal);
+    }
+    match found.len() {
+        0 => Ok(()),
+        1 => Err(found.remove(0)),
+        _ => {
+            let first = found[0].clone();
+            Err(Refusal {
+                cause: Cause::Composite(found.into_iter().map(|r| r.cause).collect()),
+                ..first
+            })
+        }
+    }
+}
+
 fn short(fingerprint: &str) -> &str {
     fingerprint.get(..12).unwrap_or(fingerprint)
 }
@@ -345,6 +742,7 @@ pub(super) fn fingerprint(shapes: &[String]) -> String {
 /// session never saw, which cannot be replayed into it.
 pub(super) fn stale_record(run_id: &str, detail: &str) -> Refusal {
     refuse(
+        Cause::UntrustedTail,
         format!(
             "The session record of {run_id} is older than the host's conversation: the host went on without it ({detail})."
         ),
@@ -352,10 +750,11 @@ pub(super) fn stale_record(run_id: &str, detail: &str) -> Refusal {
     )
 }
 
-/// The refusal for a run that has history but no record at all.
+/// The refusal for a run that has history but no record at all (T4, first route). There is no
+/// ownership, host position or restart evidence to verify, so it is never a summary candidate.
 pub(super) fn missing_record(run_id: &str) -> Refusal {
-    refuse_found(
-        crate::sdk_boundary::Finding::CopyMissing,
+    refuse(
+        Cause::NoRecord,
         format!(
             "The SDK session copy and record of {run_id} are missing, but the run has history."
         ),
@@ -388,6 +787,7 @@ impl RunDir {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(refuse(
+                    Cause::RecordUnreadable,
                     format!(
                         "The session record {} cannot be read: {error}.",
                         path.display()
@@ -398,6 +798,7 @@ impl RunDir {
         };
         serde_json::from_slice(&bytes).map(Some).map_err(|error| {
             refuse(
+                Cause::RecordUnparsable,
                 format!(
                     "The session record {} cannot be parsed: {error}.",
                     path.display()
@@ -439,17 +840,45 @@ pub(super) enum Transcript {
 fn transcript_text(config_dir: &Path, session_id: &str) -> Result<String, Transcript> {
     let file = format!("{session_id}.jsonl");
     let projects = config_dir.join("projects");
-    let Ok(entries) = std::fs::read_dir(projects) else {
-        return Err(Transcript::Missing);
+    // Only a path that is truly absent is a missing copy; a failure to look says nothing
+    // about whether the copy exists.
+    let absent = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
     };
-    let Some(path) = entries
-        .flatten()
-        .map(|entry| entry.path().join(&file))
-        .find(|path| path.is_file())
-    else {
-        return Err(Transcript::Missing);
+    let entries = match std::fs::read_dir(&projects) {
+        Ok(entries) => entries,
+        Err(error) if absent(&error) => return Err(Transcript::Missing),
+        Err(error) => {
+            return Err(Transcript::Unreadable(format!(
+                "the projects directory cannot be listed ({error})"
+            )));
+        }
     };
-    std::fs::read_to_string(&path).map_err(|error| Transcript::Unreadable(error.to_string()))
+    let mut failure: Option<String> = None;
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path().join(&file),
+            Err(error) => {
+                failure.get_or_insert(error.to_string());
+                continue;
+            }
+        };
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                return std::fs::read_to_string(&path)
+                    .map_err(|error| Transcript::Unreadable(error.to_string()));
+            }
+            Ok(_) => {}
+            Err(error) if absent(&error) => {}
+            Err(error) => {
+                failure.get_or_insert(error.to_string());
+            }
+        }
+    }
+    Err(failure.map_or(Transcript::Missing, Transcript::Unreadable))
 }
 
 pub(super) fn read_transcript(config_dir: &Path, session_id: &str) -> Transcript {
@@ -513,6 +942,7 @@ fn blocks_in(transcript: &str, message_id: &str) -> Vec<String> {
 fn position_of(transcript: &str) -> Result<SdkPosition, String> {
     let mut ids: Vec<String> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
+    let mut opaque: Vec<String> = Vec::new();
     for (index, line) in transcript.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -537,6 +967,15 @@ fn position_of(transcript: &str) -> Result<SdkPosition, String> {
             if !ids.iter().any(|seen| seen == id) {
                 ids.push(id.to_owned());
             }
+            for block in message["content"].as_array().into_iter().flatten() {
+                if matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                ) && let Some(key) = super::convert::block_key(block)
+                {
+                    opaque.push(key);
+                }
+            }
         }
         let identity = serde_json::json!({
             "type": kind,
@@ -547,18 +986,27 @@ fn position_of(transcript: &str) -> Result<SdkPosition, String> {
         });
         entries.push(super::convert::canonical(&identity));
     }
+    let last_assistant_id = ids.pop();
+    let last_blocks = last_assistant_id
+        .as_deref()
+        .map_or(0, |id| blocks_in(transcript, id).len() as u64);
     Ok(SdkPosition {
-        assistant_messages: ids.len() as u64,
-        last_assistant_id: ids.pop(),
+        assistant_messages: ids.len() as u64 + u64::from(last_assistant_id.is_some()),
+        last_assistant_id,
         fingerprint: super::convert::digest(
             &entries.iter().map(String::as_str).collect::<Vec<_>>(),
         ),
+        entries: entries.len() as u64,
+        last_blocks,
+        opaque: super::convert::digest(&opaque.iter().map(String::as_str).collect::<Vec<_>>()),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sdk_boundary::{Finding, VersionField};
+    use crate::{ContentBlock, Role, ToolResultContent};
 
     fn versions() -> Versions {
         Versions {
@@ -569,11 +1017,75 @@ mod tests {
         }
     }
 
-    fn shapes(n: usize) -> Vec<String> {
-        (0..n).map(|i| format!("shape-{i}")).collect()
+    fn confirmed() -> SdkPosition {
+        SdkPosition {
+            assistant_messages: 2,
+            last_assistant_id: Some("msg_2".into()),
+            fingerprint: "transcript-fp".into(),
+            entries: 4,
+            last_blocks: 1,
+            opaque: "opaque-fp".into(),
+        }
     }
 
-    fn binding() -> Binding {
+    fn text(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    fn call(id: &str, path: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: "read".into(),
+            input: serde_json::json!({ "path": path }),
+        }
+    }
+
+    fn result(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_call_id: id.into(),
+            content: vec![ToolResultContent::Text {
+                text: format!("content of {id}"),
+            }],
+            is_error: false,
+        }
+    }
+
+    fn user(blocks: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::User,
+            content: blocks,
+        }
+    }
+
+    /// The host history the fixtures share: a settled turn (0, 1), a request whose step
+    /// called two tools (2, 3), and the user message answering both (4).
+    fn history() -> Vec<Message> {
+        vec![
+            text(Role::User, "hi"),
+            text(Role::Assistant, "hello"),
+            text(Role::User, "run it"),
+            Message {
+                role: Role::Assistant,
+                content: vec![call("call-1", "a"), call("call-2", "b")],
+            },
+            user(vec![result("call-1"), result("call-2")]),
+        ]
+    }
+
+    fn fingerprint_of(messages: &[Message]) -> String {
+        fingerprint(
+            &messages
+                .iter()
+                .map(super::super::convert::content_digest)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A record saved at the end of a settled turn: two host messages, a confirmed SDK position.
+    fn settled() -> Binding {
         Binding {
             format: BINDING_FORMAT,
             run_id: "run-1".into(),
@@ -587,17 +1099,26 @@ mod tests {
             max_output_tokens: Some(64),
             effort: None,
             host: HostPosition {
-                messages: 4,
-                fingerprint: fingerprint(&shapes(4)),
+                messages: 2,
+                fingerprint: fingerprint_of(&history()[..2]),
             },
-            sdk: Some(SdkPosition {
-                assistant_messages: 2,
-                last_assistant_id: Some("msg_2".into()),
-                fingerprint: "transcript-fp".into(),
-            }),
+            sdk: Some(confirmed()),
             pending: Vec::new(),
-            turns: 2,
+            turns: 1,
             holder: 0,
+        }
+    }
+
+    /// A record saved at the step that called two tools: the batch is open, no SDK position.
+    fn open() -> Binding {
+        Binding {
+            host: HostPosition {
+                messages: 4,
+                fingerprint: fingerprint_of(&history()[..4]),
+            },
+            sdk: None,
+            pending: vec!["call-1".into(), "call-2".into()],
+            ..settled()
         }
     }
 
@@ -617,89 +1138,110 @@ mod tests {
         }
     }
 
-    fn reason(result: Result<(), Refusal>) -> String {
+    fn judged(
+        binding: &Binding,
+        now: &Current<'_>,
+        conversation: &[Message],
+        seal: Option<&[String]>,
+        transcript: Transcript,
+    ) -> Result<Resume, Refusal> {
+        let refs: Vec<&Message> = conversation.iter().collect();
+        binding.judge(
+            now,
+            &Evidence {
+                conversation: &refs,
+                seal,
+            },
+            || transcript,
+        )
+    }
+
+    /// Judges with the current build, a dead holder and the matching copy.
+    fn judge_plain(binding: &Binding, conversation: &[Message]) -> Result<Resume, Refusal> {
+        let v = versions();
+        let alive = |_: u32| false;
+        let transcript = binding
+            .sdk
+            .clone()
+            .map_or(Transcript::Missing, Transcript::Found);
+        judged(binding, &now(&v, &alive), conversation, None, transcript)
+    }
+
+    fn cause(result: Result<Resume, Refusal>) -> Cause {
         let refusal = result.expect_err("refused");
         assert!(
-            !refusal.recovery.is_empty(),
-            "every refusal names a way out"
+            !refusal.recovery.is_empty() && !refusal.reason.is_empty(),
+            "every refusal names its reason and a way out"
         );
-        refusal.reason
+        refusal.cause
     }
 
+    fn candidate_of(reason: Reason) -> Cause {
+        Cause::Candidate(Candidate {
+            reason,
+            catalog_changed: false,
+        })
+    }
+
+    // Given: a record saved at the end of a settled turn and the host history it agreed on
+    // When: it is judged with the host ahead by this request's input
+    // Then: it resumes under its own session, naming no earlier protocol
     #[test]
     fn a_matching_record_resumes() {
-        let v = versions();
-        let alive = |_: u32| false;
-        let b = binding();
-        assert_eq!(b.check_owner(&now(&v, &alive)), Ok(()));
-        assert_eq!(b.check_host(&shapes(4)), Ok(()));
-        // The host may be ahead by the new input of this request.
-        assert_eq!(b.check_host(&shapes(6)), Ok(()));
+        let mut conversation = history()[..2].to_vec();
         assert_eq!(
-            b.check_transcript(&Transcript::Found(b.sdk.clone().unwrap())),
-            Ok(())
+            judge_plain(&settled(), &conversation),
+            Ok(Resume {
+                earlier_protocol: None
+            })
+        );
+        conversation.push(text(Role::User, "more"));
+        assert!(judge_plain(&settled(), &conversation).is_ok());
+    }
+
+    // Given: a record written under another frame protocol, and the same record with one
+    // more thing wrong
+    // When: each is judged
+    // Then: the protocol alone resumes the same session and names the earlier protocol; it
+    // excuses nothing else
+    #[test]
+    fn a_record_of_another_frame_protocol_alone_resumes_the_same_session() {
+        let mut b = settled();
+        b.versions.protocol = PROTOCOL_VERSION - 1;
+        assert_eq!(
+            judge_plain(&b, &history()[..2]),
+            Ok(Resume {
+                earlier_protocol: Some(PROTOCOL_VERSION - 1)
+            })
+        );
+        b.account = "acct-b".into();
+        assert_eq!(
+            cause(judge_plain(&b, &history()[..2])),
+            Cause::AccountChanged
+        );
+        let mut open = open();
+        open.versions.protocol = PROTOCOL_VERSION - 1;
+        assert_eq!(
+            cause(judge_plain(&open, &history())),
+            candidate_of(Reason::CompletedBatch)
         );
     }
 
+    // Given: records written by another SDK, Claude Code or Node, with and without another
+    // protocol
+    // When: each is judged
+    // Then: each is a version candidate naming exactly the parts that differ; the transcript
+    // is not read (the copy was written by a writer this build does not trust)
     #[test]
-    fn another_account_or_profile_or_version_is_refused_before_anything_starts() {
-        let v = versions();
+    fn another_writers_version_is_a_candidate_naming_the_parts_that_differ() {
         let alive = |_: u32| false;
-        let b = binding();
-        let mut other = now(&v, &alive);
-        other.account = "acct-b";
-        assert!(reason(b.check_owner(&other)).contains("another account"));
-        let mut other = now(&v, &alive);
-        other.profile = "other";
-        assert!(reason(b.check_owner(&other)).contains("profile"));
-        let newer = Versions {
-            claude_code: "9".into(),
-            ..versions()
-        };
-        assert!(reason(b.check_owner(&now(&newer, &alive))).contains("written by"));
-        for other in [
-            Versions {
-                sdk: "9".into(),
-                ..versions()
-            },
-            Versions {
-                node: "9".into(),
-                ..versions()
-            },
-            // A different protocol does not excuse a different writer.
-            Versions {
-                protocol: PROTOCOL_VERSION - 1,
-                claude_code: "9".into(),
-                ..versions()
-            },
-        ] {
-            assert!(reason(b.check_owner(&now(&other, &alive))).contains("written by"));
-        }
-        let mut other = now(&v, &alive);
-        other.model = "n";
-        assert!(reason(b.check_owner(&other)).contains("differ"));
-    }
-
-    // Given: records refused for a missing copy, for each part of the version record, for an
-    // unreadable copy, and for another account
-    // When: the refusals are read
-    // Then: only the missing copy and the version differences carry a finding, naming exactly
-    // the parts that differ; an unreadable copy is not a missing one
-    #[test]
-    fn only_a_missing_copy_and_a_version_difference_carry_a_finding() {
-        use crate::sdk_boundary::{Finding, VersionField};
-        let alive = |_: u32| false;
-        let b = binding();
-        let found = |result: Result<(), Refusal>| result.unwrap_err().finding;
         for (other, fields) in [
             (
                 Versions {
-                    protocol: versions().protocol + 1,
                     sdk: "9".into(),
-                    node: "9".into(),
                     ..versions()
                 },
-                vec![VersionField::Sdk, VersionField::Node],
+                vec![VersionField::Sdk],
             ),
             (
                 Versions {
@@ -708,107 +1250,601 @@ mod tests {
                 },
                 vec![VersionField::ClaudeCode],
             ),
+            (
+                Versions {
+                    node: "9".into(),
+                    ..versions()
+                },
+                vec![VersionField::Node],
+            ),
+            (
+                Versions {
+                    protocol: PROTOCOL_VERSION + 1,
+                    sdk: "9".into(),
+                    node: "9".into(),
+                    ..versions()
+                },
+                vec![VersionField::Sdk, VersionField::Node],
+            ),
         ] {
+            let conversation = &history()[..2];
+            let refs: Vec<&Message> = conversation.iter().collect();
+            let refusal = settled()
+                .judge(
+                    &now(&other, &alive),
+                    &Evidence {
+                        conversation: &refs,
+                        seal: None,
+                    },
+                    || panic!("the copy of another writer is not read"),
+                )
+                .unwrap_err();
             assert_eq!(
-                found(b.check_owner(&now(&other, &alive))),
-                Some(Finding::VersionDifference(fields))
+                refusal.cause,
+                candidate_of(Reason::VersionDifference(fields.clone()))
             );
+            assert_eq!(refusal.finding(), Some(Finding::VersionDifference(fields)));
         }
-        let protocol_only = Versions {
-            protocol: versions().protocol + 1,
+    }
+
+    // Given: a record whose transcript copy is truly absent, and others where the copy cannot
+    // be read or listed
+    // When: each is judged
+    // Then: only the absent copy is a candidate; a failure to look is a refusal of its own
+    #[test]
+    fn a_truly_missing_copy_is_a_candidate_and_an_io_failure_is_not() {
+        let b = settled();
+        let conversation = &history()[..2];
+        let missing = judge_plain_with(&b, conversation, Transcript::Missing);
+        assert_eq!(missing, candidate_of(Reason::CopyMissing));
+        assert_eq!(
+            judge_plain_with(&b, conversation, Transcript::Unreadable("EACCES".into())),
+            Cause::CopyUnreadable
+        );
+        let refusal = judged(
+            &b,
+            &now(&versions(), &|_| false),
+            conversation,
+            None,
+            Transcript::Missing,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.finding(), Some(Finding::CopyMissing));
+        let unreadable = judged(
+            &b,
+            &now(&versions(), &|_| false),
+            conversation,
+            None,
+            Transcript::Unreadable("EACCES".into()),
+        )
+        .unwrap_err();
+        assert_eq!(unreadable.finding(), None);
+    }
+
+    fn judge_plain_with(b: &Binding, conversation: &[Message], transcript: Transcript) -> Cause {
+        let v = versions();
+        let alive = |_: u32| false;
+        cause(judged(b, &now(&v, &alive), conversation, None, transcript))
+    }
+
+    // Given: a transcript copy that is absent, empty of the session's file, undecodable, or
+    // in a directory that cannot be listed
+    // When: it is read from disk
+    // Then: an absent path is Missing; a file that cannot be read, and a directory that cannot be
+    // listed, are Unreadable and never read as "missing"
+    #[test]
+    fn reading_the_copy_tells_an_absent_file_from_one_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_transcript(dir.path(), "s"), Transcript::Missing);
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(projects.join("-work")).unwrap();
+        assert_eq!(read_transcript(dir.path(), "s"), Transcript::Missing);
+        std::fs::write(projects.join("-work").join("s.jsonl"), [0xff, 0xfe]).unwrap();
+        assert!(matches!(
+            read_transcript(dir.path(), "s"),
+            Transcript::Unreadable(_)
+        ));
+        std::fs::remove_file(projects.join("-work").join("s.jsonl")).unwrap();
+        // A listing that fails for a reason other than absence.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listable = std::fs::read_dir(&projects).is_ok();
+        let found = read_transcript(dir.path(), "s");
+        std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !listable {
+            assert!(matches!(found, Transcript::Unreadable(_)), "{found:?}");
+        }
+    }
+
+    // Given: the refusals of a run with history but no record, and of a record the host went
+    // past with input the session did not produce (the two T4 routes)
+    // When: their causes are read
+    // Then: each is its own cause, neither is a summary candidate, and neither reports a finding
+    #[test]
+    fn the_two_t4_routes_are_their_own_causes_and_never_candidates() {
+        let none = missing_record("run-1");
+        let tail = stale_record("run-1", "x");
+        assert_eq!(none.cause, Cause::NoRecord);
+        assert_eq!(tail.cause, Cause::UntrustedTail);
+        for refusal in [none, tail] {
+            assert!(!refusal.cause.is_candidate());
+            assert_eq!(refusal.finding(), None);
+            assert!(!refusal.recovery.is_empty());
+        }
+    }
+
+    // Given: another version together with each of another account, profile, model, a rewritten
+    // host history, a second candidate, and a lone catalog difference
+    // When: each is judged
+    // Then: a version alone (or with only a catalog difference) is a candidate; anything else
+    // that differs makes it a composite that names every cause and is no candidate
+    #[test]
+    fn a_candidate_with_another_difference_is_a_composite_and_no_candidate() {
+        let alive = |_: u32| false;
+        let other_writer = Versions {
+            claude_code: "9".into(),
             ..versions()
         };
-        assert!(
-            b.check_owner(&now(&protocol_only, &alive)).is_ok(),
-            "a record of another frame protocol still resumes, with no finding"
+        let conversation = history()[..2].to_vec();
+        let version = candidate_of(Reason::VersionDifference(vec![VersionField::ClaudeCode]));
+        let run = |b: &Binding, v: &Versions, conversation: &[Message]| {
+            judged(
+                b,
+                &now(v, &alive),
+                conversation,
+                None,
+                Transcript::Found(confirmed()),
+            )
+        };
+        let mut account = settled();
+        account.account = "acct-b".into();
+        let refusal = run(&account, &other_writer, &conversation).unwrap_err();
+        assert_eq!(
+            refusal.cause,
+            Cause::Composite(vec![Cause::AccountChanged, version.clone()])
+        );
+        assert_eq!(refusal.finding(), None);
+        assert!(refusal.reason.contains("account"), "{}", refusal.reason);
+        let mut profile = settled();
+        profile.profile = "other".into();
+        assert!(matches!(
+            run(&profile, &other_writer, &conversation).unwrap_err().cause,
+            Cause::Composite(causes) if causes.contains(&Cause::ProfileChanged)
+        ));
+        let mut model = settled();
+        model.model = "n".into();
+        assert!(matches!(
+            run(&model, &other_writer, &conversation).unwrap_err().cause,
+            Cause::Composite(causes) if causes.contains(&Cause::SettingsChanged)
+        ));
+        let mut rewritten = conversation.clone();
+        rewritten[0] = text(Role::User, "edited");
+        assert!(matches!(
+            run(&settled(), &other_writer, &rewritten).unwrap_err().cause,
+            Cause::Composite(causes) if causes.contains(&Cause::HostHistoryChanged)
+        ));
+        // Two candidate reasons together are not one candidate.
+        let refusal = run(&open(), &other_writer, &history()).unwrap_err();
+        assert_eq!(
+            refusal.cause,
+            Cause::Composite(vec![version.clone(), candidate_of(Reason::CompletedBatch)])
+        );
+        // A catalog difference alone is its own refusal; beside one candidate it is a flag.
+        let mut catalog = settled();
+        catalog.catalog_digest = "other".into();
+        assert_eq!(
+            run(&catalog, &versions(), &conversation).unwrap_err().cause,
+            Cause::CatalogChanged
+        );
+        let refusal = run(&catalog, &other_writer, &conversation).unwrap_err();
+        assert_eq!(
+            refusal.cause,
+            Cause::Candidate(Candidate {
+                reason: Reason::VersionDifference(vec![VersionField::ClaudeCode]),
+                catalog_changed: true,
+            })
+        );
+        let copy_missing = judged(
+            &catalog,
+            &now(&versions(), &alive),
+            &conversation,
+            None,
+            Transcript::Missing,
+        )
+        .unwrap_err();
+        assert_eq!(
+            copy_missing.cause,
+            Cause::Candidate(Candidate {
+                reason: Reason::CopyMissing,
+                catalog_changed: true,
+            })
+        );
+        // Neither catalog nor a candidate: the catalog stays a refusal beside a blocker.
+        let mut both = catalog.clone();
+        both.account = "acct-b".into();
+        assert!(matches!(
+            run(&both, &versions(), &conversation).unwrap_err().cause,
+            Cause::Composite(causes) if causes == vec![Cause::AccountChanged, Cause::CatalogChanged]
+        ));
+    }
+
+    // Given: a copy that is the confirmed one with its tail lost, with entries appended, with
+    // an entry altered under the same IDs, with only its opaque blocks different, and one that was
+    // both cut and extended
+    // When: each is compared to the position the host confirmed
+    // Then: each is its own cause, and none is a candidate
+    #[test]
+    fn a_copy_that_is_not_the_confirmed_one_is_told_apart_by_where_it_differs() {
+        let c = confirmed();
+        let with = |edit: &dyn Fn(&mut SdkPosition)| {
+            let mut found = c.clone();
+            found.fingerprint = "another-fp".into();
+            edit(&mut found);
+            found
+        };
+        let lost_message = with(&|p| {
+            p.assistant_messages = 1;
+            p.entries = 2;
+            p.last_assistant_id = Some("msg_1".into());
+        });
+        let lost_block = {
+            let mut p = c.clone();
+            p.last_blocks = 0;
+            p.fingerprint = "another-fp".into();
+            p
+        };
+        let appended_entry = with(&|p| p.entries = 5);
+        let altered = with(&|_| {});
+        let opaque = with(&|p| p.opaque = "another-opaque".into());
+        let rewritten = with(&|p| {
+            p.entries = 5;
+            p.last_blocks = 0;
+        });
+        for (found, expected) in [
+            (lost_message, Cause::TailMissing),
+            (lost_block, Cause::TailMissing),
+            (appended_entry, Cause::TailAppended),
+            (altered, Cause::ContentAltered),
+            (opaque, Cause::OpaqueMismatch),
+            (rewritten, Cause::ContentAltered),
+        ] {
+            let cause = judge_plain_with(
+                &settled(),
+                &history()[..2],
+                Transcript::Found(found.clone()),
+            );
+            assert_eq!(cause, expected, "{found:?}");
+            assert!(!cause.is_candidate());
+        }
+    }
+
+    // Given: real transcripts of a turn with an opaque block, damaged in one way each
+    // When: their positions are compared to the intact one
+    // Then: the position tells a lost tail, an appended entry, an altered entry and a different
+    // opaque block apart, each from the same intact copy
+    #[test]
+    fn the_position_of_a_real_copy_names_where_a_damaged_one_differs() {
+        let thinking = r#"{"type":"assistant","uuid":"a2","message":{"id":"msg_2","role":"assistant","content":[{"type":"thinking","thinking":"mm"}]}}"#;
+        let answer = r#"{"type":"assistant","uuid":"a3","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"answer"}]}}"#;
+        let intact = position_of(&transcript(&[USER_1, ASSISTANT_1, thinking, answer])).unwrap();
+        assert_eq!(
+            (
+                intact.entries,
+                intact.last_blocks,
+                intact.assistant_messages
+            ),
+            (4, 2, 2)
+        );
+        let judge_copy =
+            |lines: &[&str]| mismatch(&position_of(&transcript(lines)).unwrap(), &intact);
+        assert_eq!(
+            judge_copy(&[USER_1, ASSISTANT_1, thinking]),
+            Cause::TailMissing,
+            "the last response lost a block line"
         );
         assert_eq!(
-            found(b.check_transcript(&Transcript::Missing)),
-            Some(Finding::CopyMissing)
+            judge_copy(&[USER_1, ASSISTANT_1]),
+            Cause::TailMissing,
+            "the last response is gone"
         );
-        assert_eq!(missing_record("run-1").finding, Some(Finding::CopyMissing));
+        let appended = r#"{"type":"user","uuid":"u9","message":{"role":"user","content":"x"}}"#;
         assert_eq!(
-            found(b.check_transcript(&Transcript::Unreadable("EACCES".into()))),
-            None
+            judge_copy(&[USER_1, ASSISTANT_1, thinking, answer, appended]),
+            Cause::TailAppended
         );
-        let v = versions();
-        let mut other = now(&v, &alive);
-        other.account = "acct-b";
-        assert_eq!(found(b.check_owner(&other)), None);
-    }
-
-    #[test]
-    fn a_record_of_an_earlier_frame_protocol_still_resumes() {
-        let alive = |_: u32| false;
-        let mut b = binding();
-        b.versions.protocol = PROTOCOL_VERSION - 1;
-        let v = versions();
-        assert_eq!(b.check_owner(&now(&v, &alive)), Ok(()));
-        assert_eq!(b.check_host(&shapes(4)), Ok(()));
+        let edited = answer.replace("answer", "ANSWER");
         assert_eq!(
-            b.check_transcript(&Transcript::Found(b.sdk.clone().unwrap())),
-            Ok(())
+            judge_copy(&[USER_1, ASSISTANT_1, thinking, &edited]),
+            Cause::ContentAltered
         );
-        // Every other check still holds for such a record.
-        b.pending = vec!["toolu_1".into()];
-        assert!(reason(b.check_owner(&now(&v, &alive))).contains("unanswered"));
+        let other_thinking = thinking.replace("mm", "nn");
+        assert_eq!(
+            judge_copy(&[USER_1, ASSISTANT_1, &other_thinking, answer]),
+            Cause::OpaqueMismatch
+        );
+        let redacted = r#"{"type":"assistant","uuid":"a2","message":{"id":"msg_2","role":"assistant","content":[{"type":"redacted_thinking","data":"blob"}]}}"#;
+        assert_eq!(
+            judge_copy(&[USER_1, ASSISTANT_1, redacted, answer]),
+            Cause::OpaqueMismatch
+        );
     }
 
+    // Given: a record with neither an unanswered call nor a confirmed SDK position
+    // When: it is judged
+    // Then: it is the unexplained case, none of the cases of an open batch and no candidate
     #[test]
-    fn a_live_foreign_owner_blocks_but_a_dead_one_does_not() {
-        let v = versions();
-        let mut b = binding();
-        b.holder = 77;
-        assert!(reason(b.check_owner(&now(&v, &|pid| pid == 77))).contains("owned by"));
-        assert_eq!(b.check_owner(&now(&v, &|_| false)), Ok(()));
-        b.holder = 10;
-        assert_eq!(b.check_owner(&now(&v, &|_| true)), Ok(()), "our own pid");
+    fn a_missing_sdk_position_with_no_unanswered_call_is_unexplained() {
+        let mut b = settled();
+        b.sdk = None;
+        assert_eq!(
+            judge_plain_with(&b, &history()[..2], Transcript::Found(confirmed())),
+            Cause::UnexplainedNoSdk
+        );
     }
 
+    // Given: a live foreign owner, a dead one, our own pid, and a record of another format or run
+    // When: each is judged
+    // Then: a live foreign owner, another format and another run each end the judgement as their
+    // own cause; a dead or own owner does not
     #[test]
-    fn unanswered_calls_are_never_resumed_into() {
+    fn ownership_ends_the_judgement_before_anything_else_is_looked_at() {
         let v = versions();
-        let alive = |_: u32| false;
-        let mut b = binding();
-        b.pending = vec!["toolu_1".into()];
-        let text = reason(b.check_owner(&now(&v, &alive)));
-        assert!(text.contains("toolu_1") && text.contains("unanswered"));
+        let conversation = &history()[..2];
+        let held = |holder: u32, alive: &(dyn Fn(u32) -> bool + Sync)| {
+            let mut b = settled();
+            b.holder = holder;
+            judged(
+                &b,
+                &now(&v, alive),
+                conversation,
+                None,
+                Transcript::Found(confirmed()),
+            )
+        };
+        assert_eq!(cause(held(77, &|pid| pid == 77)), Cause::ForeignHolder);
+        assert!(held(77, &|_| false).is_ok());
+        assert!(held(10, &|_| true).is_ok(), "our own pid");
+        let mut other = settled();
+        other.format = BINDING_FORMAT + 1;
+        assert_eq!(cause(judge_plain(&other, conversation)), Cause::OtherFormat);
+        let mut other = settled();
+        other.run_id = "run-2".into();
+        assert_eq!(cause(judge_plain(&other, conversation)), Cause::OtherRun);
     }
 
+    // Given: a record the host history has fallen behind, and one it no longer matches
+    // When: each is judged
+    // Then: each is its own cause
     #[test]
     fn a_record_that_disagrees_with_the_host_is_refused_either_way() {
-        let b = binding();
-        assert!(reason(b.check_host(&shapes(3))).contains("newer than the host"));
-        let mut rewritten = shapes(6);
-        rewritten[1] = "edited".into();
-        assert!(reason(b.check_host(&rewritten)).contains("no longer matches"));
+        let b = settled();
+        assert_eq!(
+            cause(judge_plain(&b, &history()[..1])),
+            Cause::HostBehindRecord
+        );
+        let mut rewritten = history()[..3].to_vec();
+        rewritten[1] = text(Role::Assistant, "edited");
+        assert_eq!(
+            cause(judge_plain(&b, &rewritten)),
+            Cause::HostHistoryChanged
+        );
+    }
+
+    // Given: a record saved at the step that called two tools, and a host that has since
+    // answered both calls, in the order of the batch, with user input beside the results
+    // When: it is judged, with and without another declared seal
+    // Then: it is the completed-batch candidate (U3), and a sealed wait is something else
+    #[test]
+    fn a_completed_batch_the_session_never_received_is_a_candidate_of_its_own() {
+        let refusal = judge_plain(&open(), &history()).unwrap_err();
+        assert_eq!(refusal.cause, candidate_of(Reason::CompletedBatch));
+        assert_eq!(refusal.finding(), Some(Finding::CompletedBatch));
+        assert!(
+            refusal.reason.contains("completed on the host")
+                && refusal.recovery.contains("no tool is run again"),
+            "{refusal}"
+        );
+        // User input that came with the results (and later turns of the user) is allowed.
+        let mut with_input = history();
+        with_input[4].content.push(ContentBlock::Text {
+            text: "and also".into(),
+        });
+        with_input.push(text(Role::User, "later"));
+        assert_eq!(
+            cause(judge_plain(&open(), &with_input)),
+            candidate_of(Reason::CompletedBatch)
+        );
+        // A catalog difference beside it is recorded, not hidden.
+        let mut catalog = open();
+        catalog.catalog_digest = "other".into();
+        assert_eq!(
+            cause(judge_plain(&catalog, &history())),
+            Cause::Candidate(Candidate {
+                reason: Reason::CompletedBatch,
+                catalog_changed: true,
+            })
+        );
+    }
+
+    // Given: the states that look like a completed batch but are not one
+    // When: each is judged
+    // Then: each is its own cause (a sealed wait, an outcome the host does not know, a batch the
+    // host's results do not answer), and none is the completed-batch candidate
+    #[test]
+    fn what_looks_like_a_completed_batch_but_is_not_is_never_the_candidate() {
+        let seal = vec!["call-2".to_owned()];
+        let v = versions();
+        let alive = |_: u32| false;
+        let with_seal = |conversation: &[Message], seal: Option<&[String]>| {
+            cause(judged(
+                &open(),
+                &now(&v, &alive),
+                conversation,
+                seal,
+                Transcript::Missing,
+            ))
+        };
+        // Sealed on a wait the host still holds open, and after the host confirmed its results.
+        assert_eq!(
+            with_seal(&history()[..4], Some(&seal)),
+            Cause::SealedWait {
+                results_confirmed: false
+            }
+        );
+        assert_eq!(
+            with_seal(&history(), Some(&seal)),
+            Cause::SealedWait {
+                results_confirmed: true
+            }
+        );
+        // A seal naming a call that is not in the batch says nothing about this batch.
+        let foreign_seal = vec!["call-9".to_owned()];
+        assert_eq!(
+            with_seal(&history()[..4], Some(&foreign_seal)),
+            Cause::OutcomeUnknown
+        );
+        assert_eq!(
+            with_seal(&history(), Some(&foreign_seal)),
+            candidate_of(Reason::CompletedBatch)
+        );
+        // No result at all, and only some of them.
+        assert_eq!(with_seal(&history()[..4], None), Cause::OutcomeUnknown);
+        let mut partial = history();
+        partial[4].content.pop();
+        assert_eq!(with_seal(&partial, None), Cause::OutcomeUnknown);
+        // A record that confirms an SDK position beside unanswered calls is inconsistent.
+        let mut positioned = open();
+        positioned.sdk = Some(confirmed());
+        assert_eq!(
+            cause(judge_plain(&positioned, &history())),
+            Cause::BatchMismatch(BatchFault::SdkPositionWithPending)
+        );
+    }
+
+    // Given: a completed batch, and each one change that makes the host's record not the answer to
+    // the batch the record names
+    // When: each is judged
+    // Then: each fails for its own reason and no other, and the unchanged control is the candidate
+    #[test]
+    fn each_way_the_results_miss_the_batch_is_refused_for_that_reason_alone() {
+        let control = judge_plain(&open(), &history()).unwrap_err().cause;
+        assert_eq!(control, candidate_of(Reason::CompletedBatch));
+        let fault = |conversation: Vec<Message>, binding: &Binding| {
+            cause(judge_plain(binding, &conversation))
+        };
+        let batch_fault = Cause::BatchMismatch;
+
+        let mut reordered = history();
+        reordered[4].content.reverse();
+        assert_eq!(
+            fault(reordered, &open()),
+            batch_fault(BatchFault::ResultsReordered)
+        );
+
+        let mut foreign = history();
+        foreign[4].content[1] = result("call-9");
+        assert_eq!(
+            fault(foreign, &open()),
+            batch_fault(BatchFault::ResultsForeign)
+        );
+
+        let mut twice = history();
+        twice[4].content[1] = result("call-1");
+        assert_eq!(
+            fault(twice, &open()),
+            batch_fault(BatchFault::ResultsDuplicated)
+        );
+
+        let mut after_text = history();
+        after_text[4].content.insert(
+            1,
+            ContentBlock::Text {
+                text: "between".into(),
+            },
+        );
+        assert_eq!(
+            fault(after_text, &open()),
+            batch_fault(BatchFault::ResultsNotAdjacent)
+        );
+
+        let mut late = history();
+        late[4].content.pop();
+        late.push(user(vec![result("call-2")]));
+        assert_eq!(
+            fault(late, &open()),
+            batch_fault(BatchFault::ResultsNotAdjacent)
+        );
+
+        let mut by_assistant = history();
+        by_assistant.push(text(Role::Assistant, "the host went on"));
+        assert_eq!(
+            fault(by_assistant, &open()),
+            batch_fault(BatchFault::NotUserInput)
+        );
+
+        let mut other_order = open();
+        other_order.pending = vec!["call-2".into(), "call-1".into()];
+        assert_eq!(
+            fault(history(), &other_order),
+            batch_fault(BatchFault::NotLastBatch)
+        );
+        let mut fewer = open();
+        fewer.pending = vec!["call-1".into()];
+        assert_eq!(
+            fault(history(), &fewer),
+            batch_fault(BatchFault::NotLastBatch)
+        );
+        let mut renamed = open();
+        renamed.pending = vec!["call-1".into(), "call-9".into()];
+        assert_eq!(
+            fault(history(), &renamed),
+            batch_fault(BatchFault::NotLastBatch)
+        );
+        let mut not_a_batch = open();
+        not_a_batch.host.messages = 2;
+        not_a_batch.host.fingerprint = fingerprint_of(&history()[..2]);
+        assert_eq!(
+            fault(history(), &not_a_batch),
+            batch_fault(BatchFault::NotLastBatch)
+        );
+    }
+
+    // Given: a completed batch whose calls were changed on the host under the same IDs, and one
+    // whose history was rewritten before it
+    // When: each is judged
+    // Then: the host history no longer matches the record, so the batch is not the original one and
+    // the case is no candidate
+    #[test]
+    fn a_batch_altered_under_the_same_ids_is_not_the_original_batch() {
+        let mut changed = history();
+        changed[3].content[0] = call("call-1", "elsewhere");
+        let refusal = judge_plain(&open(), &changed).unwrap_err();
+        assert!(
+            matches!(&refusal.cause, Cause::Composite(causes)
+                if causes.contains(&Cause::HostHistoryChanged)),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.finding(), None);
+        let mut earlier = history();
+        earlier[0] = text(Role::User, "another question");
+        assert!(
+            !judge_plain(&open(), &earlier)
+                .unwrap_err()
+                .cause
+                .is_candidate()
+        );
     }
 
     #[test]
-    fn a_transcript_that_is_missing_unreadable_or_different_is_refused() {
-        let b = binding();
-        assert!(reason(b.check_transcript(&Transcript::Missing)).contains("missing"));
+    fn a_record_without_a_confirmed_position_is_never_resumed() {
+        let mut b = settled();
+        b.sdk = None;
         assert!(
-            reason(b.check_transcript(&Transcript::Unreadable("line 3".into())))
-                .contains("cannot be read")
+            judge_plain(&b, &history()[..2])
+                .unwrap_err()
+                .reason
+                .contains("no confirmed SDK position")
         );
-        for (count, last, fingerprint) in [
-            (3, "msg_3", "transcript-fp"),
-            (1, "msg_1", "transcript-fp"),
-            (2, "msg_other", "transcript-fp"),
-            // Same count and same last ID, other content.
-            (2, "msg_2", "an-edited-transcript"),
-        ] {
-            let found = SdkPosition {
-                assistant_messages: count,
-                last_assistant_id: Some(last.into()),
-                fingerprint: fingerprint.into(),
-            };
-            assert!(
-                reason(b.check_transcript(&Transcript::Found(found))).contains("disagree"),
-                "{count} {last} {fingerprint}"
-            );
-        }
     }
 
     fn transcript(lines: &[&str]) -> String {
@@ -937,18 +1973,6 @@ mod tests {
     }
 
     #[test]
-    fn a_record_without_a_confirmed_position_is_never_resumed() {
-        let mut b = binding();
-        b.sdk = None;
-        let found = Transcript::Found(SdkPosition {
-            assistant_messages: 2,
-            last_assistant_id: Some("msg_2".into()),
-            fingerprint: "transcript-fp".into(),
-        });
-        assert!(reason(b.check_transcript(&found)).contains("no confirmed SDK position"));
-    }
-
-    #[test]
     fn the_diagnosis_of_a_damaged_record_cannot_panic_on_any_digest() {
         assert_eq!(short("abc"), "abc");
         assert_eq!(short("0123456789abcdef"), "0123456789ab");
@@ -969,13 +1993,13 @@ mod tests {
         let run = RunDir(dir.path().join("a"));
         std::fs::create_dir_all(&run.0).unwrap();
         assert_eq!(run.read().unwrap(), None);
-        run.write(&binding()).unwrap();
-        assert_eq!(run.read().unwrap(), Some(binding()));
+        run.write(&settled()).unwrap();
+        assert_eq!(run.read().unwrap(), Some(settled()));
         std::fs::write(run.0.join(BINDING_FILE), b"{ not json").unwrap();
         assert!(run.read().unwrap_err().reason.contains("cannot be parsed"));
         let other = RunDir(dir.path().join("b"));
         std::fs::create_dir_all(&other.0).unwrap();
-        other.write(&binding()).unwrap();
+        other.write(&settled()).unwrap();
         assert!(other.read().unwrap().is_some());
         run.remove().unwrap();
         run.remove().unwrap();
