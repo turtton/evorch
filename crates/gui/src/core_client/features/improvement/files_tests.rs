@@ -1,0 +1,256 @@
+//! The instruction-review section drawn headless: nothing is read before it is opened, an
+//! observation cannot be applied, and an apply names only the proposal and the digest shown.
+use super::files::{APPLY, CLOSE, CONFIRM, SECTION, START};
+use super::*;
+use crate::core_client::features::{
+    FeatureAction, FeatureRequest,
+    execution::tests::{answer, asked, command_of, screen},
+};
+use egui_kittest::kittest::Queryable;
+use workbench_protocol::{
+    commands::CommandReply,
+    ids::FileProposalId,
+    namespaces::improvement::files::{
+        DiffHunk, DiffLine, DiffLineKind, FileDecision, FileKind, FileProposalDetail,
+        FileProposalList, FileProposalSummary, FileScope, ProposalKind, ProposalState, ReviewStart,
+        ReviewTargetList, ReviewTargetView, StartInstructionReview,
+    },
+};
+
+type TestScreen =
+    egui_kittest::Harness<'static, crate::core_client::features::execution::tests::Screen>;
+
+const DIGEST: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+fn proposal(id: &str, kind: ProposalKind, state: ProposalState) -> FileProposalSummary {
+    FileProposalSummary {
+        proposal: FileProposalId::new(id).unwrap(),
+        kind,
+        state,
+        scope: FileScope::Project,
+        file_kind: FileKind::AgentsMd,
+        target: "AGENTS.md".into(),
+        headline: "Two sentences say the same thing.".into(),
+        digest: DIGEST.into(),
+        created_ms: 1,
+    }
+}
+
+fn detail(summary: FileProposalSummary, truncated: bool) -> FileProposalDetail {
+    FileProposalDetail {
+        summary,
+        reason: "Two sentences say the same thing.".into(),
+        review_rationale: "Checked both.".into(),
+        location: "AGENTS.md".into(),
+        hunks: vec![DiffHunk {
+            lines: vec![
+                DiffLine {
+                    kind: DiffLineKind::Removed,
+                    text: "Run the formatter.".into(),
+                },
+                DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: "Run the formatter before committing.".into(),
+                },
+            ],
+        }],
+        truncated,
+        message: None,
+    }
+}
+
+fn reply(reply: ImprovementReply) -> FeatureReply {
+    FeatureReply::Query(Ok(QueryReply::Improvement(reply)))
+}
+
+fn tag_of(actions: &[FeatureAction], wanted: impl Fn(&ImprovementQuery) -> bool) -> u64 {
+    actions
+        .iter()
+        .find(|action| {
+            matches!(&action.request,
+                FeatureRequest::Query(Query::Improvement(query)) if wanted(query))
+        })
+        .expect("the query was asked")
+        .tag
+}
+
+/// The section opened, with `proposals` listed and one user skill offered.
+fn opened(proposals: Vec<FileProposalSummary>) -> TestScreen {
+    let mut screen = screen(Box::<ImprovementFeature>::default(), None);
+    let first = asked(&mut screen);
+    assert!(
+        first.iter().all(|action| matches!(
+            &action.request,
+            FeatureRequest::Query(Query::Improvement(ImprovementQuery::ListImprovement(_)))
+        )),
+        "the section reads nothing before it is opened"
+    );
+    screen.get_by_label(SECTION).click();
+    let actions = asked(&mut screen);
+    let list = tag_of(&actions, |q| {
+        matches!(q, ImprovementQuery::ListFileProposals(_))
+    });
+    let targets = tag_of(&actions, |q| {
+        matches!(q, ImprovementQuery::ListReviewTargets(_))
+    });
+    answer(
+        &mut screen,
+        list,
+        reply(ImprovementReply::FileProposals(FileProposalList {
+            proposals,
+        })),
+    );
+    answer(
+        &mut screen,
+        targets,
+        reply(ImprovementReply::ReviewTargets(ReviewTargetList {
+            enabled: true,
+            targets: vec![ReviewTargetView {
+                scope: FileScope::User,
+                kind: FileKind::Skill,
+                key: "skill:mine".into(),
+                label: "skill mine".into(),
+                location: "~/.agents/skills/mine/SKILL.md".into(),
+            }],
+        })),
+    );
+    screen
+}
+
+fn open_detail(screen: &mut TestScreen, detail: FileProposalDetail) {
+    screen.get_by_label("AGENTS.md").click();
+    let actions = asked(screen);
+    let tag = tag_of(&actions, |q| {
+        matches!(q, ImprovementQuery::GetFileProposal(_))
+    });
+    answer(
+        screen,
+        tag,
+        reply(ImprovementReply::FileProposal(Box::new(detail))),
+    );
+}
+
+fn started(screen: &mut TestScreen) -> (StartInstructionReview, u64) {
+    screen.get_by_label(START).click();
+    let actions = asked(screen);
+    match command_of(&actions[0]) {
+        Command::Improvement(ImprovementCommand::StartInstructionReview(start)) => {
+            (start.clone(), actions[0].tag)
+        }
+        other => panic!("a review start was expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_user_file_is_reviewed_only_when_it_is_ticked() {
+    let mut screen = opened(vec![]);
+    let (untouched, tag) = started(&mut screen);
+    assert!(untouched.user_files.is_empty());
+    assert!(untouched.memory && untouched.project_instructions && untouched.project_skills);
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::ReviewStart(ReviewStart::Started),
+        )))),
+    );
+    screen
+        .get_by_label_contains("affects every project")
+        .click();
+    screen.run();
+    let (chosen, _) = started(&mut screen);
+    assert_eq!(chosen.user_files.len(), 1);
+    assert_eq!(chosen.user_files[0].key, "skill:mine");
+}
+
+#[test]
+fn an_observation_has_a_close_button_and_no_apply_button() {
+    let mut screen = opened(vec![proposal(
+        "fp-adv",
+        ProposalKind::Advisory,
+        ProposalState::Pending,
+    )]);
+    open_detail(
+        &mut screen,
+        detail(
+            proposal("fp-adv", ProposalKind::Advisory, ProposalState::Pending),
+            false,
+        ),
+    );
+    assert!(screen.query_by_label(APPLY).is_none());
+    screen.get_by_label_contains("Observation only");
+    screen.get_by_label(CLOSE).click();
+    let actions = asked(&mut screen);
+    assert!(matches!(
+        command_of(&actions[0]),
+        Command::Improvement(ImprovementCommand::DismissFileProposal(_))
+    ));
+}
+
+#[test]
+fn an_apply_needs_a_second_click_and_names_only_the_proposal_and_the_digest_shown() {
+    let mut screen = opened(vec![proposal(
+        "fp-1",
+        ProposalKind::FileEdit,
+        ProposalState::Pending,
+    )]);
+    open_detail(
+        &mut screen,
+        detail(
+            proposal("fp-1", ProposalKind::FileEdit, ProposalState::Pending),
+            false,
+        ),
+    );
+    screen.get_by_label("- Run the formatter.");
+    screen.get_by_label("+ Run the formatter before committing.");
+    screen.get_by_label(APPLY).click();
+    screen.run();
+    assert!(
+        asked(&mut screen)
+            .iter()
+            .all(|action| matches!(action.request, FeatureRequest::Query(_))),
+        "the first click writes nothing"
+    );
+    screen.get_by_label(CONFIRM).click();
+    let actions = asked(&mut screen);
+    let Command::Improvement(ImprovementCommand::ConfirmFileProposal(decide)) =
+        command_of(&actions[0])
+    else {
+        panic!("a confirmation was expected");
+    };
+    assert_eq!(decide.proposal.as_str(), "fp-1");
+    assert_eq!(decide.expected_digest, DIGEST);
+    assert_eq!(decide.project.as_str(), "p");
+    let tag = actions[0].tag;
+    answer(
+        &mut screen,
+        tag,
+        FeatureReply::Command(Ok(CommandReply::with_result(CommandResult::Improvement(
+            ImprovementResult::FileDecision(FileDecision {
+                proposal: decide.proposal.clone(),
+                state: ProposalState::Applied,
+                changed: true,
+                message: None,
+            }),
+        )))),
+    );
+    screen.get_by_label("The change was written to the file.");
+}
+
+#[test]
+fn a_change_too_large_to_show_whole_cannot_be_applied() {
+    let mut screen = opened(vec![proposal(
+        "fp-1",
+        ProposalKind::FileEdit,
+        ProposalState::Pending,
+    )]);
+    open_detail(
+        &mut screen,
+        detail(
+            proposal("fp-1", ProposalKind::FileEdit, ProposalState::Pending),
+            true,
+        ),
+    );
+    assert!(screen.query_by_label(APPLY).is_none());
+    screen.get_by_label(super::files::TOO_LARGE);
+}

@@ -48,6 +48,7 @@ use workbench_protocol::{
     queries::{PageRequest, Query, QueryReply},
 };
 
+mod files;
 mod submission;
 
 pub use submission::{SETUP_DISABLED, SetupReport};
@@ -72,6 +73,7 @@ enum Pending {
     /// An update asked for by its operation id.
     Update(OperationId),
     Submission(submission::Request),
+    Files(files::Ask),
 }
 
 #[derive(Default)]
@@ -107,6 +109,7 @@ pub struct ImprovementFeature {
     /// The one setup report being prepared or shown, and the clicks that asked for more.
     setup_report: Option<submission::Tracked>,
     setup_intents: Vec<SetupReport>,
+    files: files::Review,
 }
 
 fn new_operation() -> OperationId {
@@ -234,6 +237,7 @@ impl ImprovementFeature {
         {
             report.invalidate();
         }
+        self.files.switch_project(project.clone());
         self.project = project;
         self.list_read.forget();
         self.detail_read.forget();
@@ -338,6 +342,7 @@ impl Feature for ImprovementFeature {
         // what became of the update. The others are asked for by operation id.
         self.pending
             .retain(|_, pending| matches!(pending, Pending::Command(_) | Pending::Submission(_)));
+        self.files.reset();
         for id in &self.in_flight {
             let sent = self
                 .pending
@@ -404,6 +409,7 @@ impl Feature for ImprovementFeature {
             UiEvent::Improvement(ImprovementEvent::IssueSubmissionChanged { draft_ref }) => {
                 self.submission_changed(draft_ref)
             }
+            UiEvent::Improvement(ImprovementEvent::FileProposalsChanged {}) => self.files.changed(),
             _ => {}
         }
     }
@@ -412,6 +418,10 @@ impl Feature for ImprovementFeature {
         let Some(pending) = self.pending.remove(&tag) else {
             return;
         };
+        if let Pending::Files(ask) = pending {
+            self.files_reply(ask, reply);
+            return;
+        }
         if let Pending::Submission(request) = pending {
             self.submission_reply(request, reply);
             return;
@@ -485,7 +495,10 @@ impl Feature for ImprovementFeature {
                     Pending::Detail { generation } => {
                         self.detail_read.fail(generation, error.message);
                     }
-                    Pending::Command(_) | Pending::Update(_) | Pending::Submission(_) => {}
+                    Pending::Command(_)
+                    | Pending::Update(_)
+                    | Pending::Submission(_)
+                    | Pending::Files(_) => {}
                 }
                 return;
             }
@@ -551,6 +564,8 @@ impl Feature for ImprovementFeature {
             ui.label(NO_PROJECT);
             return;
         };
+
+        self.draw_files(ui, ctx, &project);
 
         ui.horizontal_wrapped(|ui| {
             let before = self.status;
@@ -800,6 +815,8 @@ impl ImprovementFeature {
     }
 }
 
+#[cfg(test)]
+mod files_tests;
 #[cfg(test)]
 mod setup_tests;
 #[cfg(test)]
