@@ -11,6 +11,7 @@ mod claude_agent_sdk_support;
 
 use std::collections::BTreeSet;
 
+use claude_agent_sdk_support::continuity::*;
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
@@ -133,20 +134,51 @@ async fn a_session_that_waited_for_its_slot_keeps_its_input_catalog_and_prefix()
         all.iter().all(|request| request.body["tools"] == catalog),
         "the MCP catalog is the same bytes in the same order on every request"
     );
-    // The whole previous input is reused, before and after the wait.
+    // The whole previous input is reused, before and after the wait, and each request keeps
+    // what the host owns of the one before it.
     for pair in of_second.windows(2) {
         assert_eq!(broken_continuation(pair[0], pair[1]), None);
+        assert_eq!(host_continuity_broken(pair[0], pair[1]), None);
     }
     let of_first = owned_by(&all, "AAAA-1111");
     assert_eq!(of_first.len(), 2);
     assert_eq!(broken_continuation(of_first[0], of_first[1]), None);
-    // The tool call ran once and its result came back under the call's own ID.
+    assert_eq!(host_continuity_broken(of_first[0], of_first[1]), None);
+    // The host's own words of the session that waited arrive as the host wrote them, and none
+    // of them sits in a reminder the comparison leaves out.
+    assert_eq!(
+        host_messages(of_second[0])[0]["content"][0]["text"],
+        opening("BBBB-2222", "bravo")
+    );
+    for request in &of_second {
+        let dropped = dropped_texts(request).join("\n");
+        for host_text in ["BBBB-2222", "bravo again", "contents of b.txt"] {
+            assert!(!dropped.contains(host_text), "{host_text} in {dropped}");
+        }
+    }
+    // The tool call ran once; the call, its result in the next request and the result the
+    // host received carry the ID the mock issued for it.
     assert_eq!(
         rig.executed.calls(),
         [(READ.to_owned(), serde_json::json!({"path":"b.txt"}))]
     );
+    let position = all
+        .iter()
+        .position(|request| std::ptr::eq(request, of_second[2]))
+        .expect("the request is one of those recorded");
+    let issued = format!("toolu_mock{}a", position + 1);
+    let ids = message_ids(of_second[3]);
+    let id_of = |kind: &str| -> Vec<&String> {
+        ids.iter()
+            .filter(|(seen, _)| seen == kind)
+            .map(|(_, id)| id)
+            .collect()
+    };
+    assert_eq!(id_of("assistant:tool_use"), [&issued]);
+    assert_eq!(id_of("user:tool_result"), [&issued]);
     let results = &of_second[3].tool_results;
     assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, issued);
     assert!(!results[0].is_error);
 
     for run in [first, second] {

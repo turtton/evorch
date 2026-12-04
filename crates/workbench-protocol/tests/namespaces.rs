@@ -481,6 +481,7 @@ fn a_client_of_an_earlier_version_fails_the_handshake_as_a_clear_mismatch() {
         ProtocolVersion(18),
         ProtocolVersion(19),
         ProtocolVersion(20),
+        ProtocolVersion(21),
     ] {
         let mut hello = client_hello();
         hello.supported_versions = vec![earlier];

@@ -14,6 +14,12 @@ use super::*;
 
 const SMALL_OUTPUT: u64 = 8_192;
 
+/// A model id of the GPT family, which gets `family-gpt.md`; `cache::MODEL` gets
+/// `family-generic.md`.
+const GPT_MODEL: &str = "gpt-6.1-sol";
+const GENERIC_MARK: &str = "GENERIC-FAMILY-MARK";
+const GPT_MARK: &str = "GPT-FAMILY-MARK";
+
 struct Setup {
     core: BootstrappedHost,
     provider: cache::Provider,
@@ -25,13 +31,26 @@ struct Setup {
 
 /// A running core whose models are composed over `config` with a registry the test owns.
 async fn open(subscription: bool, shape: impl FnOnce(&mut config::Config)) -> Setup {
-    let project = cache::Project::new();
     let provider = cache::Provider::new(subscription).await;
+    open_with(provider, &[], shape).await
+}
+
+/// [`open`] over a given provider mock, with user preset files (`family-*.md`) written before
+/// the core starts.
+async fn open_with(
+    provider: cache::Provider,
+    presets: &[(&str, &str)],
+    shape: impl FnOnce(&mut config::Config),
+) -> Setup {
+    let project = cache::Project::new();
     let mut config = cache::configuration(&provider);
     shape(&mut config);
     let root = project.root().canonicalize().unwrap();
     let user = root.join("user");
-    std::fs::create_dir_all(&user).unwrap();
+    std::fs::create_dir_all(user.join("presets")).unwrap();
+    for (name, text) in presets {
+        std::fs::write(user.join("presets").join(name), text).unwrap();
+    }
     let store = SidebarStore::new(user.join("sidebar.json"));
     let mut document = SidebarDocument::default();
     document
@@ -342,7 +361,8 @@ async fn a_follow_up_that_waits_for_its_slot_keeps_the_sent_prefix_and_the_cache
 }
 
 // Given: a pool [fixture, other] whose first member is full; `other` differs from `fixture` in
-// its output limit and in its file-editing tool, so the two are told apart on the wire.
+// its model family (so its System carries `family-gpt.md` rather than `family-generic.md`),
+// its output limit and its file-editing tool, so the two are told apart on the wire.
 // When: a new run starts, a control run is sent to `other` explicitly, and after `fixture` is
 // free again the first run takes two more turns and a third run starts.
 // Then: the first request of the new run is the one an explicit `other` run sends (same System,
@@ -350,35 +370,48 @@ async fn a_follow_up_that_waits_for_its_slot_keeps_the_sent_prefix_and_the_cache
 // on `other` with that request as their prefix; the cache is reused turn after turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_run_that_starts_on_the_next_member_sends_that_members_input_and_keeps_it() {
-    let mut setup = open(false, |config| {
-        config
-            .providers
-            .get_mut("fixture")
-            .unwrap()
-            .max_concurrent_requests = std::num::NonZeroU32::new(1);
-        let mut other = config.providers["fixture"].clone();
-        other.max_concurrent_requests = None;
-        other.edit_tool = Some(config::EditToolConfig::ApplyPatch);
-        other.models[0].preset = Some("small".into());
-        config.providers.insert("other".into(), other);
-        config.model_presets.insert(
-            "small".into(),
-            config::ModelPresetConfig {
-                max_output_tokens: Some(SMALL_OUTPUT),
-                ..Default::default()
+    let provider = cache::Provider::Api(
+        mock_openai::StreamingMockOpenAi::spawn_with_prompt_cache_models(
+            vec![],
+            vec![cache::MODEL.into(), GPT_MODEL.into()],
+        ),
+    );
+    let mut setup =
+        open_with(
+            provider,
+            &[
+                ("family-generic.md", &format!("{GENERIC_MARK}\n")),
+                ("family-gpt.md", &format!("{GPT_MARK}\n")),
+            ],
+            |config| {
+                config
+                    .providers
+                    .get_mut("fixture")
+                    .unwrap()
+                    .max_concurrent_requests = std::num::NonZeroU32::new(1);
+                let mut other = config.providers["fixture"].clone();
+                other.max_concurrent_requests = None;
+                other.edit_tool = Some(config::EditToolConfig::ApplyPatch);
+                other.models = vec![config::ModelEntryConfig::enabled(GPT_MODEL)];
+                other.default_model = GPT_MODEL.into();
+                other.models[0].preset = Some("small".into());
+                config.providers.insert("other".into(), other);
+                config.model_presets.insert(
+                    "small".into(),
+                    config::ModelPresetConfig {
+                        max_output_tokens: Some(SMALL_OUTPUT),
+                        ..Default::default()
+                    },
+                );
+                config.routing.routes.get_mut("worker").unwrap().push(
+                    config::RouteCandidateConfig {
+                        profile: "other".into(),
+                        ..Default::default()
+                    },
+                );
             },
-        );
-        config
-            .routing
-            .routes
-            .get_mut("worker")
-            .unwrap()
-            .push(config::RouteCandidateConfig {
-                profile: "other".into(),
-                ..Default::default()
-            });
-    })
-    .await;
+        )
+        .await;
     let held = setup
         .capacity
         .try_acquire("fixture")
@@ -430,6 +463,23 @@ async fn a_new_run_that_starts_on_the_next_member_sends_that_members_input_and_k
         "`fixture` offers other tools, so the first wire was `other`'s"
     );
     assert_ne!(output_tokens(fixture), Some(SMALL_OUTPUT));
+
+    // The System of the first wire is `other`'s: its family section is there and `fixture`'s
+    // is not; the run on `fixture` shows the reverse, so the markers tell the members apart.
+    for (name, request) in [("chosen", chosen), ("explicit", explicit)] {
+        let system = system_of(request);
+        assert!(system.contains(GPT_MARK), "{name}: {system}");
+        assert!(!system.contains(GENERIC_MARK), "{name}");
+        assert_eq!(request["model"], GPT_MODEL, "{name}");
+    }
+    let on_fixture = system_of(fixture);
+    assert!(on_fixture.contains(GENERIC_MARK));
+    assert!(!on_fixture.contains(GPT_MARK));
+    assert_eq!(fixture["model"], cache::MODEL);
+    for request in [follow_up, last] {
+        assert_eq!(system_of(request), system_of(chosen));
+        assert_eq!(request["model"], GPT_MODEL);
+    }
 
     let first_run = [chosen.clone(), follow_up.clone(), last.clone()];
     cache::assert_frozen(&setup.provider, &first_run);
