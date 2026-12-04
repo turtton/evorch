@@ -6,6 +6,7 @@
 //! with how to get it. Nothing here skips.
 #![allow(dead_code)]
 
+pub mod continuity;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/mock.rs"]
 pub mod mock;
 #[path = "../../../providers/tests/claude_agent_sdk_bridge/tree.rs"]

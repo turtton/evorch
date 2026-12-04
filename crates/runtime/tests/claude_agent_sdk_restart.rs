@@ -15,6 +15,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use claude_agent_sdk_support::continuity::{catalog, host_continuity_broken};
 use claude_agent_sdk_support::mock::{BYTES_PER_TOKEN, Recorded};
 use claude_agent_sdk_support::*;
 use event_bus::AgentRunPhase;
@@ -34,21 +35,6 @@ fn reuses_previous_input(previous: &Recorded, next: &Recorded) -> bool {
 
 fn binding_of(dir: &std::path::Path) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join("binding.json")).unwrap()).unwrap()
-}
-
-/// The tool definitions the CLI sent, by name in order, each with its schema.
-fn wire_tools(request: &Recorded) -> Vec<(String, Value)> {
-    request.body["tools"]
-        .as_array()
-        .expect("the request carries tools")
-        .iter()
-        .map(|tool| {
-            (
-                tool["name"].as_str().unwrap().to_owned(),
-                tool["input_schema"].clone(),
-            )
-        })
-        .collect()
 }
 
 /// The call IDs and results the request carries: the call/result pairing the model sees.
@@ -401,17 +387,23 @@ async fn plain_resume(mut restarted: Restarted) {
     let all = restarted.rig.mock.requests();
     assert_eq!(all.len(), 5);
     let (original, after, next) = (&restarted.original, &all[3], &all[4]);
-    assert_eq!(wire_tools(original), wire_tools(after));
-    assert_eq!(wire_tools(after), wire_tools(next));
-    let earlier = without_cache_markers(&original.body["messages"]);
-    let earlier = earlier.as_array().unwrap();
-    assert_eq!(
-        &without_cache_markers(&after.body["messages"])
-            .as_array()
-            .unwrap()[..earlier.len()],
-        earlier.as_slice(),
-        "the history the model had is the prefix of what it has now"
-    );
+    // The 1B-a oracle, over both intervals: before the restart -> right after it, and right
+    // after it -> the next normal turn. Only what the SDK owns is left out; the host's
+    // instructions, the ordered catalog with schemas and descriptions, and every earlier
+    // message (calls and results with their IDs) must carry over unchanged.
+    for (previous, following) in [(original, after), (after, next)] {
+        assert_eq!(host_continuity_broken(previous, following), None);
+    }
+    for request in [original, after, next] {
+        for name in [READ, SHOT, BIG, FAIL] {
+            let tool = catalog(request)
+                .into_iter()
+                .find(|tool| tool["name"] == format!("mcp__evorch__{name}"))
+                .unwrap_or_else(|| panic!("{name} is in the catalog"));
+            assert_eq!(tool["description"], HOST_TOOL_DESCRIPTION);
+            assert_eq!(tool["input_schema"], host_tool_schema());
+        }
+    }
     assert_eq!(after.message_count, original.message_count + 2);
     assert_eq!(next.message_count, after.message_count + 2);
     let [(call, result)] = pairing(original).try_into().unwrap();
@@ -677,20 +669,6 @@ async fn cold_boot_of(
             Box::new(launch),
             Box::new(dirs),
         ],
-    }
-}
-
-/// The CLI moves its cache markers to the end of the newest message; they are not content.
-fn without_cache_markers(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(key, _)| key.as_str() != "cache_control")
-                .map(|(key, inner)| (key.clone(), without_cache_markers(inner)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(without_cache_markers).collect()),
-        other => other.clone(),
     }
 }
 

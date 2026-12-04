@@ -131,6 +131,12 @@ async fn a_restarted_chat_resumes_from_its_own_copy_and_the_next_turn_reuses_the
         all[2].prompt_bytes
     );
     assert_eq!(all[2].body["tools"], all[3].body["tools"]);
+    for pair in all.windows(2) {
+        assert_eq!(
+            claude_agent_sdk_support::continuity::host_continuity_broken(&pair[0], &pair[1]),
+            None
+        );
+    }
 
     stop(&rig, &mut events, run).await;
     rig.settle().await;
