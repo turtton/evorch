@@ -651,3 +651,55 @@ excluded_models = [] # none on purpose\n";
         "{text}"
     );
 }
+
+#[test]
+fn save_refuses_a_claude_api_profile_that_the_environment_also_defines() {
+    // Given: a Claude API profile, and an environment variable that overrides its Base URL
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, HANDWRITTEN_CLAUDE_API).unwrap();
+    let options = LoadOptions {
+        user_config_dir: Some(tmp.path().to_path_buf()),
+        read_env: true,
+        env: Some(
+            [(
+                "EVORCH_PROVIDERS__WORK__BASE_URL".to_owned(),
+                "https://env.example.invalid/v1".to_owned(),
+            )]
+            .into(),
+        ),
+        ..LoadOptions::default()
+    };
+    // When: the profile is saved from a form that holds the merged values
+    let result = config::LayeredSaveContext::new(&options).save_anthropic_provider_edit(
+        &path,
+        &claude_api_input("work"),
+        Some("work"),
+        config::UnchangedKeys::default(),
+    );
+    // Then: it is refused naming the profile and the override, and nothing is written
+    let Err(ConfigError::InvalidField {
+        path: field,
+        message,
+    }) = result
+    else {
+        panic!("expected a refusal: {result:?}");
+    };
+    assert_eq!(field, "providers.work");
+    assert!(message.contains("environment"), "{message}");
+    assert!(!message.contains("env.example.invalid"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        HANDWRITTEN_CLAUDE_API
+    );
+    // And a profile the environment does not define is saved as before.
+    let other = claude_api_input("other");
+    config::LayeredSaveContext::new(&options)
+        .save_anthropic_provider_edit(
+            &path,
+            &other,
+            Some("other"),
+            config::UnchangedKeys::default(),
+        )
+        .unwrap();
+}

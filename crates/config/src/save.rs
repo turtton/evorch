@@ -170,9 +170,10 @@ pub fn save_openai_compatible_provider_edit_with_options(
 }
 
 /// Keys of an Anthropic API profile whose value in the input is the effective value the caller
-/// read already (the file with its drop-ins), so an edit of something else leaves them alone.
-/// A drop-in that overrides `models` makes the effective list differ from the file's: writing
-/// it back would replace what the file itself says.
+/// read already, so an edit of something else leaves them as the file has them (defaults the
+/// file leaves out are not written out, and an untouched array keeps its spelling). A profile
+/// that another layer also defines is refused before this matters.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UnchangedKeys {
     pub base_url: bool,
@@ -210,6 +211,12 @@ pub(crate) fn save_provider_edit_keeping(
     validate_openai_compatible_provider_input(input)?;
     let mut doc = read_document(path)?;
 
+    if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
+        && let Some(original) = original_name
+    {
+        refuse_when_defined_in_another_layer(path, &doc, original, scope)?;
+    }
+
     // An Anthropic API profile that is already in this file keeps what the input does not
     // name (`api_protocol`, `edit_tool`, comments, ...): its table is edited, not rebuilt.
     // Everything else (a new profile, one of another type, or one this file lacks) is
@@ -219,12 +226,11 @@ pub(crate) fn save_provider_edit_keeping(
         && update_anthropic_profile_in_place(&mut doc, input, original, quota, unchanged)?
     {
         remove_original_profile(&mut doc, original_name, &input.name);
-        return write_provider_edit_checked(
+        return write_provider_edit(
             path,
             &doc,
             scope,
             original_name.filter(|original| *original != input.name),
-            true,
         );
     }
 
@@ -254,13 +260,85 @@ pub(crate) fn save_provider_edit_keeping(
     profile.insert("default_model", value(input.default_model.as_str()));
     insert_profile(&mut doc, &input.name, original_name, profile, quota)?;
     remove_original_profile(&mut doc, original_name, &input.name);
-    write_provider_edit_checked(
+    write_provider_edit(
         path,
         &doc,
         scope,
         original_name.filter(|original| *original != input.name),
-        input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic,
     )
+}
+
+/// Refuses to save over a profile that a layer other than this file also defines (a `config.d`
+/// drop-in, or an environment or command-line override). What the form holds is the merged
+/// value of those layers; writing it into this file would copy another layer's values here,
+/// replace what this file says, or (for a rename) leave the other definition behind. Whether
+/// another layer defines it is decided on the composition of the document without the
+/// profile, not on values, so a layer that repeats this file's values is found too. Nothing of
+/// the profile (value or credential) is named in the reason.
+fn refuse_when_defined_in_another_layer(
+    path: &Path,
+    doc: &DocumentMut,
+    original: &str,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    let mut without = doc.clone();
+    if let Some(providers) = without
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+    {
+        providers.remove(original);
+    }
+    if !scope
+        .compose(path, &without.to_string())?
+        .providers
+        .contains_key(original)
+    {
+        return Ok(());
+    }
+    let drop_ins = drop_ins_defining(path, original);
+    let places = if drop_ins.is_empty() {
+        "another configuration layer (an environment or command-line override)".to_owned()
+    } else {
+        format!("the config.d drop-in {}", drop_ins.join(", "))
+    };
+    Err(invalid_field(
+        &format!("providers.{original}"),
+        &format!(
+            "this provider is also defined in {places}, so it cannot be saved from the settings screen without overwriting that definition; edit it by hand in {} and in the other place",
+            path.file_name().map_or_else(
+                || "the configuration file".into(),
+                |name| name.to_string_lossy()
+            ),
+        ),
+    ))
+}
+
+/// The `config.d` files next to `path` that have a `[providers.<name>]` table.
+fn drop_ins_defining(path: &Path, name: &str) -> Vec<String> {
+    let Some(dir) = path.parent().map(|dir| dir.join("config.d")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "toml"))
+        .filter(|file| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .is_some_and(|table| {
+                    table
+                        .get("providers")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|providers| providers.contains_key(name))
+                })
+        })
+        .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    found.sort();
+    found
 }
 
 /// Updates the Anthropic API profile `original` of `doc` to `input` in place. Returns `false`,
@@ -760,29 +838,9 @@ pub(crate) fn write_provider_edit(
     scope: SaveScope<'_>,
     removed: Option<&str>,
 ) -> Result<(), ConfigError> {
-    write_provider_edit_checked(path, doc, scope, removed, false)
-}
-
-/// [`write_provider_edit`], and with `must_free_name` a rename is also refused while the
-/// effective configuration still defines `removed`: a definition in another layer (a drop-in)
-/// is not renamed with this file's table, so the profile would silently change under the
-/// renamed one. Whether the name is gone is decided on the composed result, not on values.
-pub(crate) fn write_provider_edit_checked(
-    path: &Path,
-    doc: &DocumentMut,
-    scope: SaveScope<'_>,
-    removed: Option<&str>,
-    must_free_name: bool,
-) -> Result<(), ConfigError> {
     let checked = checked_text_for_save(path, doc, scope)?;
     if let Some(removed) = removed {
         let config = checked.config();
-        if must_free_name && config.providers.contains_key(removed) {
-            return Err(invalid_field(
-                &format!("providers.{removed}"),
-                "this provider is also defined in another configuration layer (such as config.d), so it cannot be renamed in this file alone; rename every definition by hand",
-            ));
-        }
         if !config.providers.contains_key(removed)
             && config.compaction.idle.providers.contains_key(removed)
         {
