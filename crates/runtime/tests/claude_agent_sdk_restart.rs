@@ -474,7 +474,7 @@ const SNAPSHOT_VERSION: u32 = 5;
 
 async fn seal_chat(
     old: &runtime::AgentRuntime,
-    run: RunId,
+    runs: &[RunId],
     identity: &core_instance::ConfigIdentity,
     writer: &storage::StorageHandle,
     old_build: String,
@@ -507,16 +507,21 @@ async fn seal_chat(
     let tx = writer
         .mutate_restart(id.into(), None, RestartMutation::Create(Box::new(metadata)))
         .unwrap();
-    let recipes = BTreeMap::from([(
-        run,
-        RecoveryRecipe {
-            settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
-            policy: ResumePolicy::CoreOwned,
-            goal_id: None,
-            lane: None,
-            descriptor: None,
-        },
-    )]);
+    let recipes: BTreeMap<RunId, RecoveryRecipe> = runs
+        .iter()
+        .map(|run| {
+            (
+                *run,
+                RecoveryRecipe {
+                    settings_reference: runtime::quiesce::CORE_RECOVERY_SETTINGS_REFERENCE.into(),
+                    policy: ResumePolicy::CoreOwned,
+                    goal_id: None,
+                    lane: None,
+                    descriptor: None,
+                },
+            )
+        })
+        .collect();
     let captured = old
         .write_clean_stop_capture(&capture, &recipes, &std::collections::BTreeSet::new(), tx)
         .unwrap();
@@ -541,7 +546,8 @@ async fn cold_boot(changed_read: bool) -> Restarted {
     let rig = Rig::start().await.with_storage();
     let mut events = rig.bus.subscribe();
     let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
-    let mut restarted = cold_boot_of(rig, run, original, session_before, changed_read, true).await;
+    let mut restarted =
+        cold_boot_of(rig, run, original, session_before, changed_read, true, &[]).await;
     until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
     restarted
 }
@@ -578,6 +584,7 @@ async fn cold_boot_of(
     session_before: Value,
     changed_read: bool,
     quiesce: bool,
+    children: &[RunId],
 ) -> Restarted {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let config = storage::StorageConfig {
@@ -586,9 +593,12 @@ async fn cold_boot_of(
     };
     let dirs = test_socket_dir::SplitDir::new();
     let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
+    let members: Vec<RunId> = std::iter::once(run)
+        .chain(children.iter().copied())
+        .collect();
     let sealed = seal_chat(
         &rig.runtime,
-        run,
+        &members,
         &identity,
         &rig.db.as_ref().unwrap().handle(),
         "predecessor-build".into(),
@@ -647,13 +657,19 @@ async fn cold_boot_of(
         .restore_relations_and_continuations(&mut paused)
         .unwrap();
     let authority = CurrentRecoveryAuthority {
-        members: BTreeMap::from([(run, run_config())]),
+        members: members
+            .iter()
+            .map(|member| (*member, run_config()))
+            .collect(),
     };
     let reservation = restarted.reserve_automatic_activation(&manifest).unwrap();
-    let (activated, publication) = restarted
+    let (mut activated, publication) = restarted
         .activate_component(paused, authority, reservation)
         .unwrap();
-    assert_eq!(activated, [run]);
+    activated.sort();
+    let mut expected = members.clone();
+    expected.sort();
+    assert_eq!(activated, expected);
     publication.release();
     Restarted {
         rig,
@@ -716,7 +732,7 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
     let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
     let sealed = seal_chat(
         &rig.runtime,
-        run,
+        &[run],
         &identity,
         &rig.db.as_ref().unwrap().handle(),
         "predecessor-build".into(),
@@ -744,4 +760,95 @@ async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatche
         "nothing more reached the model"
     );
     assert!(rig.children().is_empty(), "{:?}", rig.children());
+}
+
+async fn until_waiting_with(events: &mut event_bus::EventReceiver, run: RunId, needle: &str) {
+    loop {
+        let event = events.recv().await.expect("the bus stays open");
+        if let event_bus::EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+            run_id,
+            to: AgentRunPhase::Waiting,
+            waiting,
+            ..
+        }) = &event.kind
+            && run_id == &run.to_string()
+            && format!("{waiting:?}").contains(needle)
+        {
+            return;
+        }
+    }
+}
+
+// Given: an Orchestrator on the SDK backend that is held in a `wait` (a call with no result
+// yet, which the runtime may seal as a waiting run) next to a child that is idle, sealed by a
+// clean stop and adopted by a new process
+// When: the wait is ended by a message to the parent
+// Then: the parent's record holds an unanswered call, so its resume is refused with the reason
+// and a way out: no further request reaches the model and nothing is dispatched. The child,
+// whose record is complete, is not touched: it resumes and answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_held_in_a_wait_when_the_core_stopped_is_refused_once_the_wait_ends() {
+    let rig = Rig::start().await.with_storage();
+    let mut events = rig.bus.subscribe();
+    let parent = rig.chat_as(runtime::Role::Orchestrator, THREAD, "start");
+    until_phase(&mut events, parent, AgentRunPhase::Waiting).await;
+    let child = rig
+        .runtime
+        .delegate_background_as_child(parent, runtime::Role::Worker, "child task", run_config())
+        .unwrap();
+    until_phase(&mut events, child, AgentRunPhase::Waiting).await;
+    // The first wait takes the child's completion and returns; the second has nothing to
+    // take and stays open.
+    for needle in ["TurnCompleted", "WaitTool"] {
+        rig.runtime
+            .send_message(parent, "go [call-tool:wait:{}]".into())
+            .unwrap();
+        until_waiting_with(&mut events, parent, needle).await;
+    }
+    let held = binding_of(&rig.copy_of(parent).expect("the parent has a copy"));
+    assert_eq!(held["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(held["sdk"], Value::Null);
+    let sent_before = rig.mock.requests().len();
+    let executed_before = rig.executed.count();
+    let original = rig.mock.requests().last().unwrap().clone();
+
+    let mut restarted =
+        cold_boot_of(rig, parent, original, Value::Null, false, true, &[child]).await;
+    until_waiting_with(&mut restarted.events, parent, "WaitTool").await;
+    assert_eq!(restarted.rig.mock.requests().len(), sent_before);
+
+    let mut reasons = restarted.process.bus.subscribe();
+    restarted
+        .process
+        .runtime
+        .send_message(parent, "wake up".into())
+        .unwrap();
+    until_phase(&mut restarted.events, parent, AgentRunPhase::Error).await;
+    let reason = error_reason(&reasons.drain_pending_snapshot());
+    for needle in ["unanswered", "Recovery:", "cannot be resumed"] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
+    }
+    restarted.rig.settle().await;
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        sent_before,
+        "no further request reached the model"
+    );
+    assert_eq!(restarted.rig.executed.count(), executed_before);
+
+    restarted
+        .process
+        .runtime
+        .send_message(child, "after the restart".into())
+        .unwrap();
+    until_phase(&mut restarted.events, child, AgentRunPhase::Waiting).await;
+    assert_eq!(
+        restarted.rig.mock.requests().len(),
+        sent_before + 1,
+        "the child resumed and answered"
+    );
+    restarted.process.runtime.cancel(child).unwrap();
+    restarted.process.runtime.wait(child).await.unwrap();
+    restarted.rig.settle().await;
+    assert!(restarted.rig.children().is_empty());
 }
