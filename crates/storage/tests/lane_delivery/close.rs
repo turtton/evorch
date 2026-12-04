@@ -477,6 +477,7 @@ fn opening_a_v84_close_backfills_the_archive_reason_without_reclosing() {
     {
         let conn = Connection::open(&config.db_path).unwrap();
         conn.execute_batch(concat!(
+            include_str!("../../undo/undo_v104.sql"),
             include_str!("../../undo/undo_v103.sql"),
             include_str!("../../undo/undo_v102.sql"),
             include_str!("../../undo/undo_v101.sql"),
@@ -1526,6 +1527,95 @@ mod reminders {
             .unwrap_or_else(|_| panic!("a retry of the standing close is answered, not refused"));
         assert_eq!(retried.outcome, LaneCloseOutcome::AlreadyClosed);
         assert!(none.is_empty());
+    }
+
+    // Given: thread-1 holds an agent series (its second row open), a human series and a
+    //        pending agent series, and thread-2 holds an agent series
+    // When: the lane of thread-1 is closed explicitly
+    // Then: each agent series loses its one open row (the delivered row stands), a human
+    //       series and other threads are untouched, and nothing can be created afterwards
+    #[test]
+    fn closing_a_lane_ends_the_agent_series_of_its_thread_only() {
+        let f = Fixture::new();
+        started(&f);
+        ready_without_artifact(&f);
+        f.lane(2, LanePolicy::Attached);
+        let hour = 3_600_000_000_000;
+        let series = |thread: &str, key: &str, creator: ReminderCreator| {
+            let h = f.h();
+            h.create_reminder_series(
+                NewReminderSeries {
+                    project_id: "project".into(),
+                    thread_id: thread.into(),
+                    creator,
+                    creation_key: key.into(),
+                    body: format!("note {key}"),
+                    pattern: ReminderPattern::parse("every 1h").unwrap(),
+                    timezone: None,
+                    host_zone: None,
+                    end: ReminderEnd::Count(5),
+                },
+                0,
+                h.observe_reminder_archive().unwrap(),
+            )
+            .unwrap()
+        };
+        let delivered_from = series("thread-1", "delivered", agent("run-1"));
+        let pending = series("thread-1", "pending", agent("run-1"));
+        let human = series("thread-1", "human", ReminderCreator::Human);
+        let elsewhere = series("thread-2", "elsewhere", agent("run-2"));
+        f.h().promote_due_reminders_page(hour, false).unwrap();
+        // The first row of `delivered_from` was received before the close; its next row waits.
+        f.sql()
+            .execute_batch(&format!(
+                "UPDATE reminders SET state='delivered',delivered_at_ns={hour},receiver_run_id='run-1',wake_kind='running',covered_end_index=1,covered_last_due_ns={hour} WHERE id='{id}';
+                 INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creator_run_id,creator_role,creation_key,time_spec,series_id,series_index)
+                  SELECT id||'-2',project_id,thread_id,created_at_ns,{next},body,creator_kind,creator_run_id,creator_role,id||'-2',time_spec,series_id,2 FROM reminders WHERE id='{id}';",
+                id = delivered_from.id,
+                next = 2 * hour,
+            ))
+            .unwrap();
+
+        let (_, cancelled) = f.h().close_lane_with_reminders(close_now(&f)).unwrap();
+        let mut announced: Vec<_> = cancelled.iter().map(|c| c.id.clone()).collect();
+        announced.sort();
+        let mut expected = vec![format!("{}-2", delivered_from.id), pending.id.clone()];
+        expected.sort();
+        assert_eq!(announced, expected);
+        let state = |thread: &str, id: &str| read(&f, thread, id).state;
+        assert_eq!(
+            state("thread-1", &delivered_from.id),
+            ReminderState::Delivered
+        );
+        assert_eq!(
+            state("thread-1", &format!("{}-2", delivered_from.id)),
+            ReminderState::Cancelled
+        );
+        assert_eq!(state("thread-1", &pending.id), ReminderState::Cancelled);
+        assert_eq!(outbox(&f, &pending.id).as_deref(), Some("obsolete"));
+        assert_eq!(state("thread-1", &human.id), ReminderState::Pending);
+        assert_eq!(state("thread-2", &elsewhere.id), ReminderState::Pending);
+        // The closed series cancel idempotently by their ids, and nothing is left to promote.
+        let again = f
+            .h()
+            .cancel_reminder(
+                "project".into(),
+                "thread-1".into(),
+                delivered_from.id.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(again.state, ReminderState::Cancelled);
+        assert_eq!(
+            f.sql()
+                .query_row(
+                    "SELECT COUNT(*) FROM reminders WHERE thread_id='thread-1' AND creator_kind='agent' AND state IN ('scheduled','pending')",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

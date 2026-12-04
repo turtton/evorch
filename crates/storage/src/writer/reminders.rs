@@ -32,6 +32,20 @@ impl StorageHandle {
         })
     }
 
+    pub fn create_reminder_series(
+        &self,
+        new: NewReminderSeries,
+        now: i64,
+        archive: ReminderArchiveFence,
+    ) -> Result<Reminder, StorageError> {
+        self.lane_job(true, move |c| {
+            if !archive.is_current() {
+                return Err(StorageError::StaleMutation);
+            }
+            repo::create_series(c, &new, now)
+        })
+    }
+
     pub fn cancel_reminder(
         &self,
         project: String,

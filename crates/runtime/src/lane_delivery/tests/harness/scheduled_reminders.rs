@@ -491,3 +491,187 @@ async fn a_reminder_whose_root_descriptor_cannot_be_decoded_counts_after_its_cla
         ReminderState::Pending
     );
 }
+
+const HOUR: i64 = 3_600_000_000_000;
+
+/// A five-occurrence hourly series registered at 100ns, promoted at `now`.
+fn series_due(f: &Fixture, target: LaneDeliveryTarget, now: i64) -> (Arc<ReminderHost>, Reminder) {
+    f.sql("INSERT OR IGNORE INTO threads(thread_id,archived,created_at_ns,updated_at_ns,source) VALUES ('delivery-lead',0,1,1,'runtime')");
+    let writer = f.storage.handle();
+    let r = writer
+        .create_reminder_series(
+            NewReminderSeries {
+                project_id: "project".into(),
+                thread_id: THREAD.into(),
+                creator: ReminderCreator::Human,
+                creation_key: "series".into(),
+                body: "check the build".into(),
+                pattern: ReminderPattern::parse("every 1h").unwrap(),
+                timezone: None,
+                host_zone: None,
+                end: ReminderEnd::Count(5),
+            },
+            100,
+            writer.observe_reminder_archive().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(r.due_at_ns, 100 + HOUR);
+    assert_eq!(writer.promote_due_reminders_page(now, false).unwrap(), 1);
+    let host = Arc::new(ReminderHost {
+        thread: THREAD.into(),
+        target,
+        writer,
+        project: "project",
+        now,
+        archived: AtomicBool::new(false),
+        read_unavailable: AtomicBool::new(false),
+        restores: AtomicUsize::new(0),
+        archive_during_wake: AtomicBool::new(false),
+    });
+    *f.runtime.shared.lanes.delivery.host.lock().unwrap() = Some(host.clone());
+    (host, r)
+}
+
+fn reminder_inputs(f: &Fixture, run: RunId) -> Vec<String> {
+    let record = f
+        .runtime
+        .delivery_store()
+        .unwrap()
+        .restore_record(run)
+        .unwrap()
+        .unwrap();
+    let messages: Vec<Message> = serde_json::from_str(&record.messages_json).unwrap();
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if text.starts_with("[Scheduled reminder:") => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// Given: an hourly series whose first row was promoted, and a core that was away for 3h40m
+// When: the reminder is delivered to a waiting or a finished root
+// Then: one input covers the three elapsed occurrences (1st to 3rd) and says so, the series
+//       moves to its 4th occurrence on the original grid, and the occurrences are not
+//       delivered again
+#[tokio::test(start_paused = true)]
+async fn a_series_after_a_gap_is_one_input_for_every_elapsed_occurrence() {
+    for done in [false, true] {
+        let mut f = Fixture::new();
+        let (run, lead) = f.lead().await;
+        if done {
+            f.finish(run).await;
+        }
+        let now = 100 + 3 * HOUR + 40 * 60_000_000_000;
+        let (host, r) = series_due(&f, lead.target.clone(), now);
+        delivered(&f).await;
+        if done {
+            f.runtime.wait(run).await.unwrap();
+        } else {
+            f.phase(run, AgentRunPhase::Waiting).await;
+        }
+        let first = read(&host, &r);
+        assert_eq!(first.state, ReminderState::Delivered);
+        let Some(ReminderSeries::Valid(row)) = &first.series else {
+            panic!("a readable series")
+        };
+        assert_eq!(
+            (row.covered_end_index, row.covered_last_due_ns),
+            (Some(3), Some(100 + 3 * HOUR))
+        );
+        let inputs = reminder_inputs(&f, run);
+        assert_eq!(inputs.len(), 1);
+        let json: serde_json::Value =
+            serde_json::from_str(inputs[0].split_once('\n').unwrap().1).unwrap();
+        assert_eq!(json["body"], "check the build");
+        assert_eq!(json["due_at_ns"], 100 + HOUR);
+        assert_eq!(json["recurring"]["first_occurrence"], 1);
+        assert_eq!(json["recurring"]["last_occurrence"], 3);
+        assert_eq!(json["recurring"]["covered_count"], 3);
+        assert_eq!(json["recurring"]["final"], false);
+        assert_eq!(json["recurring"]["delivered_at_ns"], now);
+        let next = host
+            .writer
+            .reminder(THREAD.into(), format!("{}-4", r.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (next.state, next.due_at_ns),
+            (ReminderState::Scheduled, 100 + 4 * HOUR)
+        );
+        assert_eq!(
+            host.writer.promote_due_reminders_page(now, false).unwrap(),
+            0
+        );
+        assert_eq!(
+            f.runtime.drive_lane_deliveries(THREAD).await.unwrap(),
+            LaneDeliveryOutcome::Empty
+        );
+        assert_eq!(reminder_inputs(&f, run).len(), 1);
+        assert_eq!(host.restores.load(Ordering::SeqCst), usize::from(done));
+    }
+}
+
+// Given: a poisoned series row (its rule cannot be read) due before an ordinary reminder
+//        of the same thread, both promoted
+// When: deliveries are driven
+// Then: the poisoned row alone fails with invalid_recurrence before any receipt, creating
+//       no input and no next row, and the ordinary reminder is then delivered
+#[tokio::test(start_paused = true)]
+async fn a_series_row_that_cannot_be_read_fails_before_receipt_and_does_not_block_the_thread() {
+    let mut f = Fixture::new();
+    let (run, lead) = f.lead().await;
+    let (host, good) = due(&f, lead.target.clone(), "project", "ordinary");
+    f.sql(&format!(
+        "INSERT INTO reminders(id,project_id,thread_id,created_at_ns,due_at_ns,body,creator_kind,creation_key,time_spec,series_id,series_index,recurrence)
+         VALUES('poisoned','project','{THREAD}',0,{},'poison','human','poisoned','{{}}','poisoned',1,'{{\"pattern\":\"*/3 * * * *\"}}')",
+        good.due_at_ns - 1,
+    ));
+    assert_eq!(
+        host.writer
+            .promote_due_reminders_page(host.now, false)
+            .unwrap(),
+        1
+    );
+    let before = requests(&f);
+
+    assert_eq!(
+        f.runtime.drive_lane_deliveries(THREAD).await.unwrap(),
+        LaneDeliveryOutcome::Nacked(LaneDeliveryNack::BindingConflict)
+    );
+    let poisoned = host
+        .writer
+        .reminder(THREAD.into(), "poisoned".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(poisoned.state, ReminderState::Failed);
+    assert_eq!(
+        poisoned.failure_code,
+        Some(ReminderFailure::InvalidRecurrence)
+    );
+    assert!(
+        host.writer
+            .host_input_receipts(&["harness-notice:reminder:poisoned".into()])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        f.storage
+            .handle()
+            .reminder(THREAD.into(), "poisoned-2".into())
+            .unwrap(),
+        None
+    );
+    assert_eq!(requests(&f), before);
+    assert_eq!(read(&host, &good).state, ReminderState::Pending);
+
+    delivered(&f).await;
+    f.phase(run, AgentRunPhase::Waiting).await;
+    assert_eq!(read(&host, &good).state, ReminderState::Delivered);
+    assert_eq!(reminder_inputs(&f, run).len(), 1);
+    assert!(!host.writer.has_pending_reminder(THREAD.into()).unwrap());
+}
