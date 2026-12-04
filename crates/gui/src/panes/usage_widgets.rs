@@ -244,14 +244,24 @@ impl BarHover {
         }
 
         let painter = ui.painter();
+        let font = TextStyle::Body.resolve(ui.style());
         let color = ui.visuals().text_color();
-        let galley = painter.layout(
-            text,
-            TextStyle::Body.resolve(ui.style()),
-            color,
-            inner.width(),
-        );
-        let text_rect = galley.rect.union(galley.mesh_bounds);
+        let mut wrap_width = inner.width();
+        let mut galley = painter.layout(text, font.clone(), color, wrap_width);
+        let text_rect = loop {
+            let rect = galley.rect.union(galley.mesh_bounds);
+            let overflow = rect.width() - inner.width();
+            if overflow <= 0.0 {
+                break rect;
+            }
+            // Wrap width governs glyph advances, not the painted glyph bounds.
+            // Step past egui's sub-point wrap allowance even for tiny overhangs.
+            wrap_width -= overflow.max(1.0);
+            if wrap_width <= 0.0 {
+                return;
+            }
+            galley = painter.layout(galley.text().to_owned(), font.clone(), color, wrap_width);
+        };
         let fit = |rect: Rect| {
             Rect::from_min_max(
                 rect.min - text_rect.min.to_vec2(),
@@ -917,6 +927,37 @@ mod tests {
         }
     }
 
+    fn rightmost_bar(harness: &egui_kittest::Harness<'_>, color: Color32) -> (Rect, Rect) {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(bar) if bar.stroke.color == color => {
+                    Some((bar.rect, shape.clip_rect))
+                }
+                _ => None,
+            })
+            .max_by(|(a, _), (b, _)| a.center().x.total_cmp(&b.center().x))
+            .expect("chart bar")
+    }
+
+    fn hover_labels<'a>(
+        harness: &'a egui_kittest::Harness<'_>,
+        expected: &'a str,
+    ) -> impl Iterator<Item = (&'a egui::epaint::TextShape, Rect)> + 'a {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(move |shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == expected => {
+                    Some((text, shape.clip_rect))
+                }
+                _ => None,
+            })
+    }
+
     fn check_rightmost_bar_hover(
         chart: fn(&mut Ui, &str, LocalDay, &[(LocalDay, UsageCells)]),
         color: Color32,
@@ -938,31 +979,13 @@ mod tests {
             .with_size(vec2(320.0, 190.0))
             .build_ui(|ui| chart(ui, "daily-hover", day, &days));
 
-        let (bar, plot_clip) = harness
-            .output()
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Rect(bar) if bar.stroke.color == color => {
-                    Some((bar.rect, shape.clip_rect))
-                }
-                _ => None,
-            })
-            .max_by(|(a, _), (b, _)| a.center().x.total_cmp(&b.center().x))
-            .expect("chart bar");
+        let (bar, plot_clip) = rightmost_bar(&harness, color);
         harness.hover_at(bar.center());
         harness.step();
-        let (label, clip_rect) = harness
-            .output()
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == expected => {
-                    Some((text.visual_bounding_rect(), shape.clip_rect))
-                }
-                _ => None,
-            })
+        let (label, clip_rect) = hover_labels(&harness, expected)
+            .next()
             .expect("complete hover label for the last bar");
+        let label = label.visual_bounding_rect();
         assert!(
             clip_rect.intersect(plot_clip).contains_rect(label),
             "{expected:?} at {label:?} must fit within the visible plot {plot_clip:?}"
@@ -970,9 +993,7 @@ mod tests {
 
         harness.remove_cursor();
         harness.step();
-        assert!(!harness.output().shapes.iter().any(
-            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
-        ));
+        assert!(hover_labels(&harness, expected).next().is_none());
     }
 
     #[test]
@@ -983,6 +1004,43 @@ mod tests {
     #[test]
     fn daily_cost_hover_label_is_visible_at_the_top_right() {
         check_rightmost_bar_hover(daily_cost_chart, SERIES[0], "2026-10-15 · $1.50");
+    }
+
+    #[test]
+    fn daily_token_hover_label_fits_when_glyphs_overhang_the_wrap_width() {
+        let day = LocalDay::parse("2026-10-14").unwrap();
+        let usage = |cache_write| UsageCells {
+            input: cache_write,
+            cache_write,
+            ..UsageCells::default()
+        };
+        let days = [(day, usage(10)), (day.add_days(1), usage(12_300))];
+        let expected = "2026-10-15 · Cache write: 12.3K";
+        // With the bundled font, glyphs overhang the initial wrap width at 216pt
+        // on one line and at 128pt even after wrapping.
+        for width in [216.0, 128.0] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(vec2(width, 190.0))
+                .build_ui(|ui| {
+                    crate::theme::install(ui.ctx());
+                    ui.set_style(ui.ctx().global_style());
+                    daily_token_chart(ui, "daily-hover", day, &days);
+                });
+
+            let (bar, _) = rightmost_bar(&harness, SERIES[1]);
+            harness.hover_at(pos2(bar.center().x, bar.bottom() - 12.0));
+            harness.step();
+            let mut labels = hover_labels(&harness, expected);
+            let (label, clip_rect) = labels
+                .next()
+                .unwrap_or_else(|| panic!("{width}pt: missing hover label"));
+            assert!(labels.next().is_none(), "{width}pt: duplicate hover label");
+            assert!(!label.galley.elided, "{width}pt: hover label was shortened");
+            assert!(
+                clip_rect.contains_rect(label.visual_bounding_rect()),
+                "{width}pt: hover label extends outside {clip_rect:?}"
+            );
+        }
     }
 
     #[test]
