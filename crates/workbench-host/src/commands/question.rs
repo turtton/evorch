@@ -125,11 +125,15 @@ impl CommandService {
         if active {
             return saved;
         }
-        let messages: Option<Vec<String>> = questions
-            .iter()
-            .map(event_bus::UserQuestion::answer_message)
-            .collect();
-        let Some(text) = messages.map(|messages| messages.join("\n\n")) else {
+        // The resumed conversation reads every stored answer from the questions it
+        // inherits and injects each one once, in creation order, unless its text is already
+        // in the history. The chat input carries the first answer, exactly as a single
+        // question's resume does, so that answer is not injected a second time and the
+        // others follow it; one joined text would match none of them and repeat them all.
+        let Some(text) = questions
+            .first()
+            .and_then(event_bus::UserQuestion::answer_message)
+        else {
             return failed(
                 saved,
                 "Answers saved, but the stored questions have no answer text to resume with".into(),

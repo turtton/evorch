@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use common::{
-    answer_directly, answer_group_command, answer_host_command, cli, host_with_project,
-    offline_question, runtime_with_store, web,
+    answer_directly, answer_group_command, answer_host_command, answer_whole_group_command, cli,
+    host_with_project, offline_group, offline_question, runtime_with_store, web,
 };
 use event_bus::EventBus;
 use providers::{ChatResponse, Message, ToolSpec};
@@ -197,4 +197,41 @@ fn the_conversation_an_answer_resumes_sees_the_same_input_whoever_answered() {
     assert_same(&from_web, &from_cli);
     assert_same(&from_web, &from_desktop);
     assert!(!from_web.contains("web-1"));
+}
+
+#[test]
+fn a_stopped_conversation_resumed_by_a_group_answer_receives_each_answer_once_in_order() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = storage::StorageConfig {
+        db_path: dir.path().join("host.db"),
+        ..Default::default()
+    };
+    let storage = storage::Storage::open(config.clone()).unwrap();
+    let model = Arc::new(RecordingModel::default());
+    let bus = Arc::new(EventBus::new(64));
+    let runtime = AgentRuntime::new(bus.clone(), Arc::new(ToolExecutor::new(bus)), model.clone())
+        .with_run_store(runtime::RunStore::open(&config, storage.handle()).unwrap());
+    let group = offline_group(&rt, dir.path(), &storage, 3);
+    let mut host = host_with_project(&rt, runtime, dir.path());
+
+    host.handle_command(
+        answer_whole_group_command(
+            "thread-1",
+            &group,
+            &["first-ans", "second-ans", "third-ans"],
+        ),
+        web(),
+    )
+    .unwrap();
+    rt.block_on(model.received.notified());
+    let request = model.first_request.lock().unwrap().clone().unwrap();
+
+    let mut at = 0;
+    for answer in ["first-ans", "second-ans", "third-ans"] {
+        assert_eq!(request.matches(answer).count(), 1, "{answer}: {request}");
+        let found = request.find(answer).unwrap();
+        assert!(found >= at, "answers keep their creation order");
+        at = found;
+    }
 }
