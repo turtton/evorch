@@ -1654,6 +1654,63 @@ fn no_note_tells_the_person_to_refresh() {
     assert!(!NOTE_CAPACITY.to_lowercase().contains("refresh"));
 }
 
+// Given: a run with a normal, a failed and a blocked activity line, in every preset
+// When: the pane is drawn before its first frame, and again with a page picture shown
+// Then: without a picture the normal line is that preset's `TEXT`; over a picture it stays white
+// on the scrim; a failed or blocked line is the error colour in both
+#[test]
+fn activity_lines_are_theme_text_without_a_picture_and_white_over_one() {
+    use crate::theme::style::{ThemePreset, install_preset, visuals_for};
+    let normal = "open https://example.test/a";
+    let failed = "click Submit failed: element not found";
+    let blocked = "blocked https://tracker.example/pixel";
+    for preset in [
+        ThemePreset::Graphite,
+        ThemePreset::HighContrast,
+        ThemePreset::TokyoNight,
+    ] {
+        let (palette, error) = (preset.palette(), visuals_for(preset).error_fg_color);
+        let mut rig = Rig::new(&["run-1"]);
+        install_preset(&rig.harness.ctx, preset);
+        rig.core.activity = vec![
+            ObservationActivity::Action {
+                label: "open https://example.test/a".into(),
+                error: None,
+            },
+            ObservationActivity::Action {
+                label: "click Submit".into(),
+                error: Some("element not found".into()),
+            },
+            ObservationActivity::Blocked("https://tracker.example/pixel".into()),
+        ];
+        rig.click("run-1");
+        let colour = |rig: &Rig, line: &str| {
+            rig.harness
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == line => {
+                        Some(text.galley.job.sections[0].format.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{line:?} was not drawn"))
+        };
+        assert!(rig.shown_size().is_none(), "no picture yet");
+        assert_eq!(colour(&rig, normal), palette.TEXT, "{preset:?}");
+        assert_eq!(colour(&rig, failed), error, "{preset:?}");
+        assert_eq!(colour(&rig, blocked), error, "{preset:?}");
+
+        rig.publish(rig.live_tag(), frame(&scope("run-1"), 1, 1));
+        rig.pump();
+        assert_eq!(rig.shown_size(), Some([2, 1]));
+        assert_eq!(colour(&rig, normal), egui::Color32::WHITE, "{preset:?}");
+        assert_eq!(colour(&rig, failed), error, "{preset:?}");
+        assert_eq!(colour(&rig, blocked), error, "{preset:?}");
+    }
+}
+
 // Given: a run with a normal, a failed and a blocked activity line, in Graphite and Tokyo Night
 // When: it is watched before its first frame and again once a light page frame is shown
 // Then: both frames are saved to `EVORCH_CORE_CLIENT_CAPTURE` with `-observation-waiting-<preset>`
