@@ -64,8 +64,6 @@ path = "tests/q2_disposal_retention.rs"
 harness = false
 
 [dev-dependencies]
-# CPU time of the calling thread, for the ignored measurement of one system stats reading.
-rustix = { version = "1", features = ["fs", "time"] }
 mock-openai = { path = "../mock-openai" }
 wiremock = { workspace = true }
 # Integration tests of this crate use the test-support entry points (the
