@@ -386,7 +386,7 @@ impl BridgeSession {
         };
         match session.handshake(&config, launch_started).await {
             Ok(()) => {
-                session.refresh_watch();
+                session.pin_tree();
                 Ok(session)
             }
             Err(error) => {
@@ -530,20 +530,17 @@ impl BridgeSession {
         let frame = self.read_frame().await?;
         if let BridgeFrame::ToolCall { call_id, .. } = &frame {
             self.pending.insert(call_id.clone());
-            self.refresh_watch();
         }
         Ok(frame)
     }
 
-    /// Takes the tree while the bridge runs, or extends what was taken: the tree that
-    /// [`retire`](Self::retire) has to account for can only be traced back to the bridge
-    /// from a look taken while it lived. A failed look keeps what was there; the look at
-    /// retirement decides.
-    fn refresh_watch(&mut self) {
-        match (&mut self.watch, &self.root) {
-            (Some(watch), _) => drop(watch.observe(&LinuxProc)),
-            (None, Ok(root)) => self.watch = TreeWatch::capture(&LinuxProc, *root).ok(),
-            (None, Err(_)) => {}
+    /// Takes the tree while the bridge runs, right after it is ready: its processes and the
+    /// init of its PID namespace, which is what [`retire`](Self::retire) relies on to know
+    /// the tree's end. A failed look is left to the retirement, which tries again while the
+    /// bridge still runs, and otherwise reports the tree as unknown.
+    fn pin_tree(&mut self) {
+        if let Ok(root) = &self.root {
+            self.watch = TreeWatch::capture(&LinuxProc, *root).ok();
         }
     }
 

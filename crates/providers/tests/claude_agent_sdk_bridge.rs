@@ -511,6 +511,10 @@ async fn cancelling_from_the_host_leaves_no_descendant() {
 struct Blind;
 
 impl ProcSource for Blind {
+    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
+        Err(format!("pid {pid}: blind"))
+    }
+
     fn pids(&self) -> Result<Vec<u32>, String> {
         Err("cannot list /proc: blind".to_owned())
     }
@@ -528,6 +532,10 @@ struct ReusedRoot {
 }
 
 impl ProcSource for ReusedRoot {
+    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
+        LinuxProc.ns_pids(pid)
+    }
+
     fn pids(&self) -> Result<Vec<u32>, String> {
         let mut listings = self.listings.lock().unwrap();
         *listings += 1;
@@ -558,6 +566,10 @@ struct Lingering {
 }
 
 impl ProcSource for Lingering {
+    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
+        LinuxProc.ns_pids(pid)
+    }
+
     fn pids(&self) -> Result<Vec<u32>, String> {
         let mut pids = LinuxProc.pids()?;
         if !pids.contains(&self.stuck.pid) {
@@ -626,6 +638,12 @@ async fn retiring_a_session_with_a_held_call_confirms_the_whole_tree_and_answers
 
     let retired = rig.session.retire().await.unwrap();
 
+    assert!(
+        retired
+            .namespace_init
+            .is_some_and(|init| before.contains(&init.pid)),
+        "the init of the session's PID namespace was pinned and ended: {retired:?}"
+    );
     for pid in &before {
         assert!(
             retired.members.iter().any(|m| m.pid == *pid),
@@ -748,34 +766,102 @@ async fn a_reused_pid_is_not_a_survivor_and_the_old_side_stays_silent() {
     assert_ledger_clean(&rig.ledger).await;
 }
 
+/// The failure the test injects itself, so that a panic of any other kind (an `unwrap`, an
+/// assertion) is never taken for it.
+struct InjectedRetireFailure;
+
+/// Holds a retirement at its first look of the process table, which comes before anything is
+/// killed, until the test lets it go, and then fails it with [`InjectedRetireFailure`].
+struct Gate {
+    reached: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ProcSource for Gate {
+    fn ns_pids(&self, pid: u32) -> Result<Option<Vec<u32>>, String> {
+        LinuxProc.ns_pids(pid)
+    }
+
+    fn pids(&self) -> Result<Vec<u32>, String> {
+        if let Some(reached) = self.reached.lock().unwrap().take() {
+            let _ = reached.send(());
+        }
+        self.go
+            .lock()
+            .unwrap()
+            .recv()
+            .expect("the test lets go only by sending");
+        std::panic::panic_any(InjectedRetireFailure)
+    }
+
+    fn stat(&self, pid: u32) -> Result<Option<ProcStat>, String> {
+        LinuxProc.stat(pid)
+    }
+}
+
+/// Which of `ids` run (same PID and start time, not a zombie). A process that cannot be
+/// observed fails the test: it is neither running nor gone.
+fn running_of(ids: &[ProcId]) -> Vec<ProcId> {
+    ids.iter()
+        .copied()
+        .filter(|id| match LinuxProc.stat(id.pid) {
+            Ok(Some(stat)) => stat.start == id.start && !matches!(stat.state, 'Z' | 'X' | 'x'),
+            Ok(None) => false,
+            Err(error) => panic!("{id} cannot be observed: {error}"),
+        })
+        .collect()
+}
+
 #[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owner_that_fails_during_a_retirement_leaves_no_survivor_and_no_further_inference() {
     let mut rig = rig().await;
     let before = hold_a_call(&mut rig).await;
-    let root = rig.session.host_pid().unwrap();
-    let start = LinuxProc.stat(root).unwrap().unwrap().start;
+    let pinned: Vec<ProcId> = before
+        .iter()
+        .map(|pid| ProcId {
+            pid: *pid,
+            start: LinuxProc.stat(*pid).unwrap().unwrap().start,
+        })
+        .collect();
     let Rig {
         mock,
         session,
         ledger,
         _dir,
     } = rig;
-    // The tree is alive (checked by `hold_a_call`), and the retirement's own verdict is
-    // "a member still runs"; the owner then fails with the session and its tree unconfirmed.
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let gate = Gate {
+        reached: std::sync::Mutex::new(Some(reached_tx)),
+        go: std::sync::Mutex::new(go_rx),
+    };
     let owner = tokio::spawn(async move {
         let mut session = session;
-        let lingering = Lingering {
-            stuck: ProcId { pid: root, start },
-        };
-        let error = session
-            .retire_with(&lingering, Duration::ZERO)
-            .await
-            .unwrap_err();
-        panic!("forced failure of the owner: {error}");
+        let _ = session.retire_with(&gate, Duration::from_secs(600)).await;
+        unreachable!("the gate fails the retirement before it returns");
     });
-    assert!(owner.await.unwrap_err().is_panic());
-    assert_all_gone(&before).await;
+
+    // The owner is inside its retirement, nothing killed yet. Seen from outside, every
+    // process of the old tree (the launcher, the namespace's init, node, the CLI) runs.
+    reached_rx.await.expect("the owner reached the first look");
+    assert_eq!(
+        running_of(&pinned),
+        pinned,
+        "the whole old tree lives at the failure"
+    );
+    assert_eq!(mock.requests().len(), 1);
+    go_tx.send(()).unwrap();
+
+    let payload = owner.await.unwrap_err().into_panic();
+    assert!(
+        payload.downcast_ref::<InjectedRetireFailure>().is_some(),
+        "the owner failed by the injected failure and by nothing else"
+    );
+    // Nothing of the tree is a child of this process: it is looked at until all are gone.
+    while !running_of(&pinned).is_empty() {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         mock.requests().len(),
         1,
