@@ -83,7 +83,10 @@ pub enum AnswerQuestionError {
     AlreadyAnswered,
     /// The routing changed since the submitter looked; the group has to be read again.
     #[error("{0}")]
-    Stale(String),
+    Stale(#[source] StorageError),
+    /// Storage refused or failed; nothing was stored.
+    #[error(transparent)]
+    Storage(StorageError),
     #[error("{0}")]
     Failed(String),
 }
@@ -648,8 +651,8 @@ impl AgentRuntime {
         let map_storage = |error: StorageError| match error {
             StorageError::QuestionAlreadyAnswered => AnswerQuestionError::AlreadyAnswered,
             StorageError::QuestionCancelled => AnswerQuestionError::Cancelled,
-            StorageError::StaleRevision { .. } => AnswerQuestionError::Stale(error.to_string()),
-            other => AnswerQuestionError::Failed(other.to_string()),
+            StorageError::StaleRevision { .. } => AnswerQuestionError::Stale(error),
+            other => AnswerQuestionError::Storage(other),
         };
         if answered == members.len() {
             // Even an identical retry must not bypass the canonical responder check

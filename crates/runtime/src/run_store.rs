@@ -334,7 +334,7 @@ impl RunStore {
     ) -> Result<Option<Vec<event_bus::UserQuestion>>, StorageError> {
         self.database
             .lock()
-            .map_err(|e| StorageError::Io(e.to_string()))?
+            .map_err(|_| StorageError::Io("run store database lock poisoned".into()))?
             .user_question_group(group_id)
     }
 

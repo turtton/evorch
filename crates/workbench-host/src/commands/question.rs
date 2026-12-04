@@ -84,7 +84,9 @@ impl CommandService {
                             RejectKind::Conflict
                         }
                         AnswerQuestionError::AlreadyAnswered => RejectKind::AlreadyResolved,
-                        AnswerQuestionError::Failed(_) => RejectKind::Failed,
+                        AnswerQuestionError::Storage(_) | AnswerQuestionError::Failed(_) => {
+                            RejectKind::Failed
+                        }
                     },
                     error.to_string(),
                 );

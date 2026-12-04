@@ -1405,8 +1405,8 @@ pub(crate) fn group_context(
         return Ok(None);
     };
     let asked_at = members[0].created_at_ns;
-    let ids = serde_json::to_string(&members.iter().map(|q| q.id.as_str()).collect::<Vec<_>>())
-        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    let ids =
+        serde_json::json!(members.iter().map(|q| q.id.as_str()).collect::<Vec<_>>()).to_string();
     let lane: Option<(String, String)> = conn
         .query_row(
             "SELECT l.lane_id, l.thread_id FROM lane_question_routes r \
