@@ -811,6 +811,10 @@ impl AgentRuntime {
         if !evidence.boundary {
             return Ok(None);
         }
+        let boundary_fingerprints = (
+            evidence.old_effective_fingerprint.clone(),
+            evidence.new_effective_fingerprint.clone(),
+        );
         let tx = self.read_adopted_recovery(false)?;
         let mutation = match self.shared.cold_adoption.get() {
             Some(cold) => RestartMutation::ConsumeColdTools {
@@ -835,6 +839,22 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(run);
+        // A Claude Agent SDK session cannot change its tool catalog while it lives; the
+        // run's resume may start it under the new one, once, because of this evidence.
+        providers::provider::authorize_agent_sdk_catalog_change(
+            &run.to_string(),
+            providers::provider::AgentSdkCatalogChange {
+                reason: if self.shared.cold_adoption.get().is_some() {
+                    "non-handoff restart onto a build with another effective tool catalog".into()
+                } else {
+                    "verified planned handoff with a tools-only boundary".into()
+                },
+                old_build: tx.metadata.old_build.clone(),
+                new_build: tx.adopted_build.clone().unwrap_or_default(),
+                old_effective_fingerprint: boundary_fingerprints.0,
+                new_effective_fingerprint: boundary_fingerprints.1,
+            },
+        );
         Ok(Some(PlannedToolSchemaBoundary { old, new }))
     }
 }

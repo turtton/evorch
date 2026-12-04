@@ -26,7 +26,7 @@ use sandbox::SpawnLedger;
 
 use super::{
     session::BridgeSession,
-    store::{RunDir, SdkPosition, Versions},
+    store::{CatalogAuthorization, CatalogBoundary, RunDir, SdkPosition, Versions},
 };
 
 /// What the core owns on behalf of every session: the ledger that accounts for each
@@ -60,6 +60,29 @@ static RETIRING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new()
 /// Runs whose end was published while a session or request of theirs was still
 /// alive: whoever drops that session removes the run's persistent directory too.
 static ENDED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Permissions to resume a run under another tool catalog, each consumed by the first
+/// resume of its run (see [`authorize_catalog_change`]).
+static CATALOG_CHANGES: Mutex<Option<HashMap<String, CatalogAuthorization>>> = Mutex::new(None);
+
+fn catalog_changes() -> MutexGuard<'static, Option<HashMap<String, CatalogAuthorization>>> {
+    CATALOG_CHANGES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The runtime consumed the restart's tools-only evidence for `run_id`: its next resume may
+/// start the session under the changed tool catalog, once. Only this call lets a resume pass
+/// a catalog that differs from the saved session's; nothing else about the session may
+/// change. An unused permission is dropped when the run ends.
+pub fn authorize_catalog_change(run_id: &str, authorization: CatalogAuthorization) {
+    catalog_changes()
+        .get_or_insert_with(HashMap::new)
+        .insert(run_id.to_owned(), authorization);
+}
+
+pub(super) fn take_catalog_change(run_id: &str) -> Option<CatalogAuthorization> {
+    catalog_changes().as_mut()?.remove(run_id)
+}
 /// Requests that hold a run's slot: a request abandoned by a cancellation is dropped
 /// on its own task, a moment after the run ended.
 static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -158,6 +181,7 @@ pub(super) struct RunSession {
     /// Call IDs of the last assistant batch, until the host answers them.
     pub pending: Vec<String>,
     pub turns: u64,
+    pub boundaries: Vec<CatalogBoundary>,
     /// The SDK's own position: distinct assistant messages it produced, and the last.
     pub sdk: SdkPosition,
 }
@@ -178,6 +202,7 @@ impl RunSession {
             contents: Vec::new(),
             pending: Vec::new(),
             turns: 0,
+            boundaries: Vec::new(),
             sdk: SdkPosition::default(),
         }
     }
@@ -210,6 +235,7 @@ impl RunSession {
             pending: self.pending.clone(),
             turns: self.turns,
             holder,
+            boundaries: self.boundaries.clone(),
         }
     }
 
@@ -365,6 +391,7 @@ fn remove_run_dir(run_id: &str) {
 /// run that never used the SDK. For a run that only stopped for a restart, nothing
 /// calls this: its copy stays so that it can be resumed.
 pub fn release_run(run_id: &str) {
+    drop(take_catalog_change(run_id));
     // Marked before the slot is taken, so that a request that finishes in between and
     // finds no slot retires its session with the copy.
     ended()
