@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 
 mod apply_patch_description;
 mod ask_user_schema;
+
+/// See [`ask_user_schema::put_back_predecessor_wire`].
+pub(super) fn question_tools_put_back(wire: Wire, tools: &mut Value) -> Value {
+    ask_user_schema::put_back_predecessor_wire(wire, tools)
+}
+
 mod category_schema;
 mod child_completion;
 mod code_symbols;

@@ -88,6 +88,37 @@ pub(super) fn fixed_words(name: &str) -> Option<(String, Value)> {
         })
 }
 
+/// For a catalog digest taken before the question-group change: each rewritten tool of `tools`
+/// (as sent on `wire`) is put back to the predecessor's fixed definition, so the digest of the
+/// result is the old one exactly when nothing else changed. Returns the tools as the build
+/// under test must have sent them by the fixed successor definition, to be compared with `tools`.
+pub(super) fn put_back_predecessor_wire(wire: Wire, tools: &mut Value) -> Value {
+    let mut pinned = tools.clone();
+    take_rewritten_wire(wire, &mut pinned);
+    let name = |tool: &Value| {
+        tool["name"]
+            .as_str()
+            .or_else(|| tool["function"]["name"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let old: Vec<ToolSpec> =
+        serde_json::from_str(include_str!("predecessor-question-group-tools.json")).unwrap();
+    let in_wire = wait_schema::wire_tools(wire, &old);
+    for tool in tools.as_array_mut().unwrap() {
+        if CHANGED.contains(&name(tool).as_str()) {
+            *tool = in_wire
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| name(f) == name(tool))
+                .unwrap()
+                .clone();
+        }
+    }
+    pinned
+}
+
 pub(super) fn old_tools(successor: &[ToolSpec]) -> Vec<ToolSpec> {
     let old: Vec<ToolSpec> =
         serde_json::from_str(include_str!("predecessor-question-group-tools.json")).unwrap();
