@@ -20,7 +20,7 @@ pub enum ProviderCredentialInput {
 pub struct OpenAiCompatibleProviderInput {
     /// 保存先のプロファイル名。
     pub name: String,
-    /// 保存するプロバイダ種別。`openai-compatible`・`kimi-subscription`・`opencode-go`・`neuralwatt` のいずれか。
+    /// 保存するプロバイダ種別。`openai-compatible`・`kimi-subscription`・`opencode-go`・`neuralwatt`・`anthropic` (API キー) のいずれか。
     pub provider_type: crate::types::provider::ProviderTypeConfig,
     /// HTTP または HTTPS のベース URL (前後の空白は除去する)。
     pub base_url: String,
@@ -169,6 +169,20 @@ pub fn save_openai_compatible_provider_edit_with_options(
     )
 }
 
+/// Keys of an Anthropic API profile whose value in the input is the effective value the caller
+/// read already, so an edit of something else leaves them as the file has them (defaults the
+/// file leaves out are not written out, and an untouched array keeps its spelling). A profile
+/// that another layer also defines is refused before this matters.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnchangedKeys {
+    pub base_url: bool,
+    pub credential: bool,
+    pub models: bool,
+    pub excluded_models: bool,
+    pub default_model: bool,
+}
+
 pub(crate) fn save_openai_compatible_provider_edit_inner(
     path: &Path,
     input: &OpenAiCompatibleProviderInput,
@@ -176,8 +190,49 @@ pub(crate) fn save_openai_compatible_provider_edit_inner(
     scope: SaveScope<'_>,
     quota: ShowQuotaEdit,
 ) -> Result<(), ConfigError> {
+    save_provider_edit_keeping(
+        path,
+        input,
+        original_name,
+        scope,
+        quota,
+        UnchangedKeys::default(),
+    )
+}
+
+pub(crate) fn save_provider_edit_keeping(
+    path: &Path,
+    input: &OpenAiCompatibleProviderInput,
+    original_name: Option<&str>,
+    scope: SaveScope<'_>,
+    quota: ShowQuotaEdit,
+    unchanged: UnchangedKeys,
+) -> Result<(), ConfigError> {
     validate_openai_compatible_provider_input(input)?;
     let mut doc = read_document(path)?;
+
+    if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
+        && let Some(original) = original_name
+    {
+        refuse_when_defined_in_another_layer(path, &doc, original, scope)?;
+    }
+
+    // An Anthropic API profile that is already in this file keeps what the input does not
+    // name (`api_protocol`, `edit_tool`, comments, ...): its table is edited, not rebuilt.
+    // Everything else (a new profile, one of another type, or one this file lacks) is
+    // replaced as before, so nothing is carried over from a profile of another type.
+    if input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic
+        && let Some(original) = original_name
+        && update_anthropic_profile_in_place(&mut doc, input, original, quota, unchanged)?
+    {
+        remove_original_profile(&mut doc, original_name, &input.name);
+        return write_provider_edit(
+            path,
+            &doc,
+            scope,
+            original_name.filter(|original| *original != input.name),
+        );
+    }
 
     let mut profile = Table::new();
     profile.insert("type", value(input.provider_type.as_str()));
@@ -211,6 +266,244 @@ pub(crate) fn save_openai_compatible_provider_edit_inner(
         scope,
         original_name.filter(|original| *original != input.name),
     )
+}
+
+/// Refuses to save over a profile that a layer other than this file also defines (a `config.d`
+/// drop-in, or an environment or command-line override). What the form holds is the merged
+/// value of those layers; writing it into this file would copy another layer's values here,
+/// replace what this file says, or (for a rename) leave the other definition behind. Whether
+/// another layer defines it is decided on the merge of the layers with this file's table
+/// removed (nothing is validated, so a reference to the profile elsewhere does not matter), not
+/// on values, so a layer that repeats this file's values is found too. Nothing of the profile
+/// (value or credential) is named in the reason.
+fn refuse_when_defined_in_another_layer(
+    path: &Path,
+    doc: &DocumentMut,
+    original: &str,
+    scope: SaveScope<'_>,
+) -> Result<(), ConfigError> {
+    let mut without = doc.clone();
+    if let Some(providers) = without
+        .get_mut("providers")
+        .and_then(Item::as_table_like_mut)
+    {
+        providers.remove(original);
+    }
+    if !scope.defines_provider(path, &without.to_string(), original)? {
+        return Ok(());
+    }
+    let drop_ins = drop_ins_defining(path, original);
+    let places = if drop_ins.is_empty() {
+        "another configuration layer (an environment or command-line override)".to_owned()
+    } else {
+        format!("the config.d drop-in {}", drop_ins.join(", "))
+    };
+    Err(invalid_field(
+        &format!("providers.{original}"),
+        &format!(
+            "this provider is also defined in {places}, so it cannot be saved from the settings screen without overwriting that definition; edit it by hand in {} and in the other place",
+            path.file_name().map_or_else(
+                || "the configuration file".into(),
+                |name| name.to_string_lossy()
+            ),
+        ),
+    ))
+}
+
+/// The `config.d` files next to `path` that have a `[providers.<name>]` table.
+fn drop_ins_defining(path: &Path, name: &str) -> Vec<String> {
+    let Some(dir) = path.parent().map(|dir| dir.join("config.d")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "toml"))
+        .filter(|file| {
+            std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok())
+                .is_some_and(|table| {
+                    table
+                        .get("providers")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|providers| providers.contains_key(name))
+                })
+        })
+        .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Updates the Anthropic API profile `original` of `doc` to `input` in place. Returns `false`,
+/// leaving `doc` as it was, when the document has no such profile or it is of another type.
+///
+/// Only the keys the input owns are written (`base_url`, the credential reference, `models`,
+/// `excluded_models`, `default_model`); the type spelling, `api_protocol`, `edit_tool`,
+/// `backend`, unknown keys and their comments stay. `show_quota` is touched only for an
+/// explicit [`ShowQuotaEdit::Set`].
+fn update_anthropic_profile_in_place(
+    doc: &mut DocumentMut,
+    input: &OpenAiCompatibleProviderInput,
+    original: &str,
+    quota: ShowQuotaEdit,
+    unchanged: UnchangedKeys,
+) -> Result<bool, ConfigError> {
+    let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) else {
+        return Ok(false);
+    };
+    let is_anthropic = providers
+        .get(original)
+        .and_then(Item::as_table_like)
+        .is_some_and(|table| {
+            ["type", "provider_type"]
+                .iter()
+                .filter_map(|key| table.get(key))
+                .all(|kind| kind.as_str() == Some("anthropic"))
+        });
+    if !is_anthropic {
+        return Ok(false);
+    }
+    let name = input.name.as_str();
+    if name == original {
+        let table = providers
+            .get_mut(original)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
+        update_anthropic_table(table, input, quota, unchanged)?;
+        return Ok(true);
+    }
+    if providers.contains_key(name) {
+        return Err(invalid_field(
+            &format!("providers.{name}"),
+            "a provider with this name already exists",
+        ));
+    }
+    let mut item = providers
+        .remove(original)
+        .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
+    let table = item
+        .as_table_like_mut()
+        .ok_or_else(|| invalid_field("providers", "provider must be a table"))?;
+    update_anthropic_table(table, input, quota, unchanged)?;
+    providers.insert(name, item);
+    Ok(true)
+}
+
+fn update_anthropic_table(
+    table: &mut dyn toml_edit::TableLike,
+    input: &OpenAiCompatibleProviderInput,
+    quota: ShowQuotaEdit,
+    unchanged: UnchangedKeys,
+) -> Result<(), ConfigError> {
+    let base_url = input.base_url.trim();
+    if !unchanged.base_url && table.get("base_url").and_then(Item::as_str) != Some(base_url) {
+        set_item(table, "base_url", value(base_url));
+    }
+    if !unchanged.credential {
+        set_credential(table, &input.credential);
+    }
+    if !unchanged.models {
+        set_item(table, "models", value(model_values(&input.models)?));
+    }
+    let excluded_models = normalized_string_models(&input.excluded_models);
+    let already = match table.get("excluded_models") {
+        None => excluded_models.is_empty(),
+        Some(item) => item.as_array().is_some_and(|array| {
+            array
+                .iter()
+                .map(toml_edit::Value::as_str)
+                .eq(excluded_models.iter().copied().map(Some))
+        }),
+    };
+    if !unchanged.excluded_models && !already {
+        if excluded_models.is_empty() {
+            table.remove("excluded_models");
+        } else {
+            set_item(
+                table,
+                "excluded_models",
+                value(excluded_models.into_iter().collect::<Array>()),
+            );
+        }
+    }
+    if !unchanged.default_model
+        && table.get("default_model").and_then(Item::as_str) != Some(input.default_model.as_str())
+    {
+        set_item(table, "default_model", value(input.default_model.as_str()));
+    }
+    if let ShowQuotaEdit::Set(quota) = quota {
+        table.remove("show_quota");
+        if let Some(quota) = quota {
+            table.insert("show_quota", value(quota));
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the value of an existing key without losing the comments around it.
+fn set_item(table: &mut dyn toml_edit::TableLike, key: &str, new: Item) {
+    let Some(slot) = table.get_mut(key) else {
+        table.insert(key, new);
+        return;
+    };
+    let decor = slot.as_value().map(|old| old.decor().clone());
+    *slot = new;
+    if let (Some(decor), Some(replacement)) = (decor, slot.as_value_mut()) {
+        *replacement.decor_mut() = decor;
+    }
+}
+
+/// Points the profile at `credential`. A reference the profile already holds, in whichever
+/// spelling, stays as written; a different one replaces the old spelling entirely, so
+/// `api_key_env` and `credential` never both remain.
+fn set_credential(table: &mut dyn toml_edit::TableLike, credential: &ProviderCredentialInput) {
+    let sugar = table.get("api_key_env");
+    let reference = table.get("credential");
+    let unchanged = match credential {
+        ProviderCredentialInput::Env { var } => match (sugar, reference) {
+            (Some(sugar), None) => sugar.as_str() == Some(var.as_str()),
+            (None, Some(reference)) => credential_matches(reference, "env", &[("var", var)]),
+            _ => false,
+        },
+        ProviderCredentialInput::Keyring { service, account } => match (sugar, reference) {
+            (None, Some(reference)) => credential_matches(
+                reference,
+                "keyring",
+                &[("service", service), ("account", account)],
+            ),
+            _ => false,
+        },
+    };
+    if unchanged {
+        return;
+    }
+    table.remove("api_key_env");
+    table.remove("credential");
+    match credential {
+        ProviderCredentialInput::Env { var } => {
+            table.insert("api_key_env", value(var.as_str()));
+        }
+        ProviderCredentialInput::Keyring { service, account } => {
+            let mut reference = InlineTable::new();
+            reference.insert("type", "keyring".into());
+            reference.insert("service", service.as_str().into());
+            reference.insert("account", account.as_str().into());
+            table.insert("credential", value(reference));
+        }
+    }
+}
+
+fn credential_matches(item: &Item, kind: &str, fields: &[(&str, &String)]) -> bool {
+    item.as_table_like().is_some_and(|table| {
+        table.get("type").and_then(Item::as_str) == Some(kind)
+            && fields
+                .iter()
+                .all(|(key, expected)| table.get(key).and_then(Item::as_str) == Some(expected))
+    })
 }
 
 pub(crate) fn model_values(input: &[ModelEntryConfig]) -> Result<Array, ConfigError> {

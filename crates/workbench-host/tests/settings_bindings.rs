@@ -1094,9 +1094,10 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
             ProviderKind::KimiSubscription,
             ProviderKind::OpencodeGo,
             ProviderKind::Neuralwatt,
+            ProviderKind::Anthropic,
         ]
     );
-    let (kimi, gateways) = (&templates[4], &templates[5..]);
+    let (kimi, gateways) = (&templates[4], &templates[5..7]);
     assert_eq!(kimi.name_prefix, "kimi");
     assert_eq!(
         kimi.base_url,
@@ -1116,6 +1117,25 @@ async fn the_snapshot_offers_the_templates_of_the_providers_a_screen_can_add() {
         [Some("OPENCODE_API_KEY"), Some("NEURALWATT_API_KEY")]
     );
     assert!(templates[..5].iter().all(|t| t.credential_env.is_none()));
+    // Claude API (an Anthropic API key) comes last, so the kinds before it keep their order.
+    let claude_api = &templates[7];
+    assert_eq!(claude_api.name_prefix, "claude-api");
+    assert_eq!(
+        claude_api.base_url,
+        config::types::provider::CLAUDE_DEFAULT_BASE_URL
+    );
+    assert_eq!(
+        claude_api.models,
+        [config::types::provider::CLAUDE_DEFAULT_MODEL]
+    );
+    assert_eq!(
+        claude_api.default_model,
+        config::types::provider::CLAUDE_DEFAULT_MODEL
+    );
+    assert_eq!(
+        claude_api.credential_env.as_deref(),
+        Some("ANTHROPIC_API_KEY")
+    );
 }
 
 const WITH_IMAGE_MODEL: &str = r#"version = 3

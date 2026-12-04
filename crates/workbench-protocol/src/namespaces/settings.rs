@@ -78,7 +78,8 @@ pub const QUERY_OPERATIONS: &[&str] = &[
 ];
 pub const EVENT_TYPES: &[&str] = &["settings_snapshot_changed", "settings_operation_completed"];
 /// The tagged choice inside `save_provider`'s payload that classification names.
-pub const PROVIDER_INPUT_KINDS: &[&str] = &["openai_compatible", "codex", "subscription"];
+pub const PROVIDER_INPUT_KINDS: &[&str] =
+    &["openai_compatible", "anthropic", "codex", "subscription"];
 pub const NESTED_COMMANDS: &[super::NestedOperation] = &[super::NestedOperation {
     operation: "save_provider",
     pointer: "/provider/type",
@@ -435,6 +436,17 @@ pub enum ProviderInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         show_quota: Option<bool>,
     },
+    /// The Anthropic Messages API with an API key (the `Claude API` entry, not
+    /// the Claude subscription): an environment variable or keychain entry as
+    /// credential. It has no `show_quota`: the API has no quota to show.
+    Anthropic {
+        name: String,
+        base_url: String,
+        credential: CredentialRef,
+        models: Vec<ModelInput>,
+        excluded_models: Vec<String>,
+        default_model: String,
+    },
     /// OpenAI Codex (ChatGPT subscription); the keychain account holds the login.
     Codex {
         name: String,
@@ -480,6 +492,7 @@ impl ProviderInput {
     pub fn name(&self) -> &str {
         match self {
             Self::OpenaiCompatible { name, .. }
+            | Self::Anthropic { name, .. }
             | Self::Codex { name, .. }
             | Self::Subscription { name, .. } => name,
         }
@@ -495,6 +508,14 @@ impl ProviderInput {
                 excluded_models,
                 default_model,
                 ..
+            }
+            | Self::Anthropic {
+                name,
+                base_url,
+                credential,
+                models,
+                excluded_models,
+                default_model,
             } => {
                 credential.validate()?;
                 (
@@ -1031,6 +1052,17 @@ mod tests {
                 default_model: "m".into(),
                 show_quota: None,
             },
+            ProviderInput::Anthropic {
+                name: "a".into(),
+                base_url: "https://x.test".into(),
+                credential: CredentialRef::Keyring {
+                    service: "evorch".into(),
+                    account: "claude-api".into(),
+                },
+                models: vec![],
+                excluded_models: vec![],
+                default_model: "m".into(),
+            },
             ProviderInput::Codex {
                 name: "c".into(),
                 account: "codex".into(),
@@ -1116,5 +1148,36 @@ mod tests {
             text: "x".repeat(MAX_DOCUMENT_BYTES + 1),
         });
         assert!(command.validate().is_err());
+    }
+
+    #[test]
+    fn an_anthropic_provider_input_is_checked_like_the_other_api_key_providers() {
+        let save = |credential| {
+            SettingsCommand::SaveProvider(Box::new(SaveProvider {
+                operation_id: OperationId::new("op").unwrap(),
+                expected_revision: SettingsRevision::from_bytes(&[0; 32]),
+                original_name: None,
+                provider: ProviderInput::Anthropic {
+                    name: "claude-api".into(),
+                    base_url: "https://api.anthropic.com/v1".into(),
+                    credential,
+                    models: vec![],
+                    excluded_models: vec![],
+                    default_model: "claude-sonnet-4-6".into(),
+                },
+            }))
+        };
+        assert!(
+            save(CredentialRef::Env {
+                var: "ANTHROPIC_API_KEY".into()
+            })
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            save(CredentialRef::Env { var: String::new() })
+                .validate()
+                .is_err()
+        );
     }
 }

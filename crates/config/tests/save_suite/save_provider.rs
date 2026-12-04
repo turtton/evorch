@@ -448,3 +448,258 @@ fn hosted_gateway_profiles_round_trip_with_their_kind_credential_and_quota_switc
         assert!(profile.show_quota_enabled());
     }
 }
+
+fn claude_api_input(name: &str) -> OpenAiCompatibleProviderInput {
+    OpenAiCompatibleProviderInput {
+        name: name.into(),
+        provider_type: ProviderTypeConfig::Anthropic,
+        base_url: "https://proxy.example.invalid/v1".into(),
+        credential: config::ProviderCredentialInput::Keyring {
+            service: "evorch".into(),
+            account: "work".into(),
+        },
+        models: vec![ModelEntryConfig::enabled("claude-sonnet-4-6")],
+        default_model: "claude-sonnet-4-6".into(),
+        excluded_models: vec!["claude-haiku-4-5".into()],
+    }
+}
+
+const HANDWRITTEN_CLAUDE_API: &str = "version = 3\n\
+# keep me\n\
+[providers.work]\n\
+# the type\n\
+type = \"anthropic\"\n\
+api_protocol = \"anthropic-messages\" # on purpose\n\
+edit_tool = \"apply-patch\"\n\
+show_quota = false\n\
+base_url = \"https://api.anthropic.com/v1\"\n\
+models = [\"claude-sonnet-4-6\"]\n\
+default_model = \"claude-sonnet-4-6\"\n\
+\n\
+[providers.work.credential]\n\
+type = \"env\"\n\
+var = \"WORK_ANTHROPIC_KEY\"\n\
+\n\
+[providers.other]\n\
+type = \"openai-compatible\"\n\
+base_url = \"http://localhost:1/v1\"\n\
+api_key_env = \"OTHER_KEY\"\n\
+models = [\"m\"]\n\
+default_model = \"m\"\n\
+\n\
+[compaction.idle.providers.work]\n\
+delay = 7\n";
+
+#[test]
+fn save_edits_a_claude_api_table_in_place_and_moves_its_idle_override_on_rename() {
+    // Given: a hand-written Claude API profile with a credential sub-table and keys the input lacks
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("evorch.toml");
+    std::fs::write(&path, HANDWRITTEN_CLAUDE_API).unwrap();
+    // When: it is renamed and moved to a keyring credential
+    config::StandaloneSaveContext
+        .save_openai_compatible_provider_edit(&path, &claude_api_input("work-2"), Some("work"))
+        .unwrap();
+    // Then: only the owned keys changed; the rest of the file is as it was
+    let text = std::fs::read_to_string(&path).unwrap();
+    for kept in [
+        "# keep me",
+        "# the type",
+        "api_protocol = \"anthropic-messages\" # on purpose",
+        "edit_tool = \"apply-patch\"",
+        "show_quota = false",
+        "[providers.other]",
+        "api_key_env = \"OTHER_KEY\"",
+        "[compaction.idle.providers.work-2]",
+    ] {
+        assert!(text.contains(kept), "lost `{kept}`:\n{text}");
+    }
+    assert!(!text.contains("WORK_ANTHROPIC_KEY"), "{text}");
+    assert!(!text.contains("[providers.work]"), "{text}");
+    assert!(!text.contains("[providers.work.credential]"), "{text}");
+    assert!(!text.contains("[compaction.idle.providers.work]"), "{text}");
+    let loaded = Config::load_standalone_text(&text).unwrap();
+    let work = &loaded.providers["work-2"];
+    assert_eq!(work.base_url, "https://proxy.example.invalid/v1");
+    assert_eq!(work.show_quota, Some(false));
+    assert_eq!(work.excluded_models, ["claude-haiku-4-5"]);
+    assert_eq!(
+        work.credential,
+        CredentialRefConfig::Keyring {
+            service: "evorch".into(),
+            account: "work".into()
+        }
+    );
+    assert_eq!(loaded.providers["other"].default_model, "m");
+}
+
+#[test]
+fn save_refuses_to_rename_a_claude_api_table_onto_another_profile() {
+    // Given: two profiles / When: the Claude API one is renamed to the other's name
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("evorch.toml");
+    std::fs::write(&path, HANDWRITTEN_CLAUDE_API).unwrap();
+    let result = config::StandaloneSaveContext.save_openai_compatible_provider_edit(
+        &path,
+        &claude_api_input("other"),
+        Some("work"),
+    );
+    // Then: it is refused and nothing was written
+    assert_field(result, "providers.other");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        HANDWRITTEN_CLAUDE_API
+    );
+}
+
+#[test]
+fn save_over_a_profile_of_another_type_does_not_carry_its_protocol() {
+    // Given: an OpenAI-compatible profile with an explicit protocol
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("evorch.toml");
+    std::fs::write(
+        &path,
+        HANDWRITTEN_CLAUDE_API.replace(
+            "type = \"anthropic\"\napi_protocol = \"anthropic-messages\" # on purpose",
+            "type = \"openai-compatible\"\napi_protocol = \"openai-completions\"",
+        ),
+    )
+    .unwrap();
+    // When: a Claude API input is saved over it
+    config::StandaloneSaveContext
+        .save_openai_compatible_provider_edit(&path, &claude_api_input("work"), Some("work"))
+        .unwrap();
+    // Then: it is rebuilt as an Anthropic profile with that type's default protocol
+    let text = std::fs::read_to_string(&path).unwrap();
+    let loaded = Config::load_standalone_text(&text).unwrap();
+    assert_eq!(
+        loaded.providers["work"].provider_type,
+        ProviderTypeConfig::Anthropic
+    );
+    assert_eq!(
+        loaded.providers["work"].api_protocol,
+        ApiProtocolConfig::AnthropicMessages
+    );
+    assert!(!text.contains("openai-completions"), "{text}");
+}
+
+#[test]
+fn save_leaves_the_keys_named_unchanged_and_an_empty_exclusion_list_as_written() {
+    // Given: a Claude API profile with an empty exclusion list and a comment on it
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    let initial = "version = 3\n\
+[providers.work]\n\
+type = \"anthropic\"\n\
+api_key_env = \"WORK_ANTHROPIC_KEY\"\n\
+base_url = \"https://api.anthropic.com/v1\"\n\
+models = [\"claude-sonnet-4-6\", \"claude-haiku-4-5\"]\n\
+default_model = \"claude-sonnet-4-6\"\n\
+excluded_models = [] # none on purpose\n";
+    std::fs::write(&path, initial).unwrap();
+    let options = LoadOptions {
+        user_config_dir: Some(tmp.path().to_path_buf()),
+        read_env: false,
+        ..LoadOptions::default()
+    };
+    let mut input = claude_api_input("work");
+    input.credential = config::ProviderCredentialInput::Env {
+        var: "WORK_ANTHROPIC_KEY".into(),
+    };
+    input.excluded_models = vec![];
+    input.models = vec![ModelEntryConfig::enabled("claude-opus-4-7")];
+    input.default_model = "claude-opus-4-7".into();
+    // When: only the Base URL is saved and models and default model are named unchanged
+    config::LayeredSaveContext::new(&options)
+        .save_anthropic_provider_edit(
+            &path,
+            &input,
+            Some("work"),
+            config::UnchangedKeys {
+                models: true,
+                excluded_models: false,
+                default_model: true,
+                ..config::UnchangedKeys::default()
+            },
+        )
+        .unwrap();
+    // Then: the models, default model and the empty list with its comment are as written
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text,
+        initial.replace(
+            "\"https://api.anthropic.com/v1\"",
+            "\"https://proxy.example.invalid/v1\""
+        )
+    );
+    // And without the flag the models are written.
+    config::LayeredSaveContext::new(&options)
+        .save_anthropic_provider_edit(
+            &path,
+            &input,
+            Some("work"),
+            config::UnchangedKeys::default(),
+        )
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("claude-opus-4-7") && !text.contains("claude-haiku-4-5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("excluded_models = [] # none on purpose"),
+        "{text}"
+    );
+}
+
+#[test]
+fn save_refuses_a_claude_api_profile_that_the_environment_also_defines() {
+    // Given: a Claude API profile, and an environment variable that overrides its Base URL
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, HANDWRITTEN_CLAUDE_API).unwrap();
+    let options = LoadOptions {
+        user_config_dir: Some(tmp.path().to_path_buf()),
+        read_env: true,
+        env: Some(
+            [(
+                "EVORCH_PROVIDERS__WORK__BASE_URL".to_owned(),
+                "https://env.example.invalid/v1".to_owned(),
+            )]
+            .into(),
+        ),
+        ..LoadOptions::default()
+    };
+    // When: the profile is saved from a form that holds the merged values
+    let result = config::LayeredSaveContext::new(&options).save_anthropic_provider_edit(
+        &path,
+        &claude_api_input("work"),
+        Some("work"),
+        config::UnchangedKeys::default(),
+    );
+    // Then: it is refused naming the profile and the override, and nothing is written
+    let Err(ConfigError::InvalidField {
+        path: field,
+        message,
+    }) = result
+    else {
+        panic!("expected a refusal: {result:?}");
+    };
+    assert_eq!(field, "providers.work");
+    assert!(message.contains("environment"), "{message}");
+    assert!(!message.contains("env.example.invalid"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        HANDWRITTEN_CLAUDE_API
+    );
+    // And a profile the environment does not define is saved as before.
+    let other = claude_api_input("other");
+    config::LayeredSaveContext::new(&options)
+        .save_anthropic_provider_edit(
+            &path,
+            &other,
+            Some("other"),
+            config::UnchangedKeys::default(),
+        )
+        .unwrap();
+}

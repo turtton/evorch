@@ -71,6 +71,19 @@ pub(crate) enum SaveScope<'a> {
 }
 
 impl SaveScope<'_> {
+    /// Whether a layer other than the one `text` stands for defines the provider `name`.
+    pub(crate) fn defines_provider(
+        self,
+        path: &Path,
+        text: &str,
+        name: &str,
+    ) -> Result<bool, ConfigError> {
+        match self {
+            Self::Layered(options) => Config::layers_define_provider(options, path, text, name),
+            Self::Standalone => Ok(false),
+        }
+    }
+
     pub(crate) fn compose(self, path: &Path, text: &str) -> Result<Config, ConfigError> {
         match self {
             Self::Layered(options) => Config::load_unresolved_with_file_text(options, path, text),
@@ -297,6 +310,30 @@ macro_rules! save_methods {
 
 impl LayeredSaveContext<'_> {
     save_methods!();
+
+    /// Saves an Anthropic API profile like [`Self::save_openai_compatible_provider_edit`]
+    /// (the input's type is `anthropic`); `unchanged` names the keys the input holds only as the
+    /// effective values it was read from. An edit in place leaves those keys as the file has
+    /// them. Any other save of the profile ignores `unchanged`.
+    ///
+    /// # Errors
+    /// Rejects invalid input, final model kinds, or I/O failures before writing.
+    pub fn save_anthropic_provider_edit(
+        &self,
+        path: &Path,
+        input: &crate::OpenAiCompatibleProviderInput,
+        original_name: Option<&str>,
+        unchanged: crate::UnchangedKeys,
+    ) -> Result<(), ConfigError> {
+        crate::save::save_provider_edit_keeping(
+            path,
+            input,
+            original_name,
+            self.scope(),
+            self.show_quota_edit(),
+            unchanged,
+        )
+    }
 }
 
 impl StandaloneSaveContext {

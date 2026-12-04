@@ -6,6 +6,7 @@ use workbench_protocol::namespaces::settings::{ProviderKind, ProviderTemplate};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewProvider {
     OpenaiCompatible,
+    ClaudeApi,
     Codex,
     ClaudeSubscription,
     Cursor,
@@ -19,6 +20,7 @@ impl NewProvider {
     pub const fn kind(self) -> ProviderKind {
         match self {
             Self::OpenaiCompatible => ProviderKind::OpenaiCompatible,
+            Self::ClaudeApi => ProviderKind::Anthropic,
             Self::Codex => ProviderKind::OpenaiCodex,
             Self::ClaudeSubscription => ProviderKind::AnthropicSubscription,
             Self::Cursor => ProviderKind::Cursor,
@@ -89,6 +91,27 @@ mod tests {
         assert_eq!(defaults.base_url, "https://kimi.example.test/v1");
         assert_eq!(defaults.models, ["kimi-a"]);
         assert_eq!(defaults.default_model, "kimi-a");
+    }
+
+    #[test]
+    fn claude_api_starts_from_its_template_and_skips_a_taken_name() {
+        let template = ProviderTemplate {
+            kind: ProviderKind::Anthropic,
+            name_prefix: "claude-api".into(),
+            base_url: "https://api.example.test/v1".into(),
+            models: vec!["claude-a".into()],
+            default_model: "claude-a".into(),
+            credential_env: Some("ANTHROPIC_API_KEY".into()),
+        };
+        let defaults = new_provider_defaults(NewProvider::ClaudeApi, &[kimi(), template], |name| {
+            name == "claude-api"
+        });
+        assert_eq!(defaults.name, "claude-api-2");
+        assert_eq!(defaults.default_model, "claude-a");
+        assert_eq!(
+            defaults.credential_env.as_deref(),
+            Some("ANTHROPIC_API_KEY")
+        );
     }
 
     #[test]

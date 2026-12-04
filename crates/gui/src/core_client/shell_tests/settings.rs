@@ -114,15 +114,21 @@ fn snapshot() -> SettingsSnapshot {
             ),
             provider(
                 "api",
-                ProviderKind::Anthropic,
-                &["claude-opus-4-7"],
+                ProviderKind::Openai,
+                &["gpt-5"],
                 CredentialRef::Env {
-                    var: "ANTHROPIC_API_KEY".into(),
+                    var: "OPENAI_API_KEY".into(),
                 },
             ),
         ],
         problem: None,
         provider_templates: [
+            (
+                ProviderKind::Anthropic,
+                "claude-api",
+                "claude-sonnet-4-6",
+                "ANTHROPIC_API_KEY",
+            ),
             (
                 ProviderKind::OpencodeGo,
                 "opencode-go",
@@ -323,6 +329,7 @@ fn the_providers_section_lists_providers_and_confirms_a_delete() {
     for kind in [
         "Codex",
         "Claude",
+        "Claude API",
         "Cursor",
         "Kimi",
         "OpenCode Go",
@@ -393,7 +400,7 @@ fn the_account_card_reads_state_and_expiry_in_english() {
     select(&mut screen, "api");
     let harness = &screen.harness;
     harness.get_by_label("Open Config file");
-    harness.get_by_label("Claude API");
+    harness.get_by_label("OpenAI");
     assert!(
         harness.query_by_label("Save").is_none(),
         "a type the form cannot write has nothing to save"
@@ -1311,4 +1318,176 @@ fn nothing_is_effective_while_compaction_is_turned_off() {
     assert!(screen.harness.query_by_label("55m").is_none());
     assert!(screen.harness.query_by_label("4m").is_none());
     assert_eq!(screen.harness.query_all_by_label("off").count(), 4);
+}
+
+/// The `SaveProvider` among the actions `sent`, if any.
+fn sent_save(
+    sent: Vec<Action>,
+) -> Option<Box<workbench_protocol::namespaces::settings::SaveProvider>> {
+    use workbench_protocol::{commands::Command, namespaces::settings::SettingsCommand};
+    sent.into_iter().find_map(|action| match action {
+        Action::Feature(FeatureAction {
+            request: FeatureRequest::Command(Command::Settings(SettingsCommand::SaveProvider(save))),
+            ..
+        }) => Some(save),
+        _ => None,
+    })
+}
+
+/// Types `text` over the whole text of the text input `label`.
+fn retype(screen: &mut Screen, label: &str, text: &str) {
+    use egui::{Key, Modifiers, accesskit::Role};
+    screen
+        .harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .focus();
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::A);
+    screen.harness.run_steps(2);
+    screen
+        .harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    screen.harness.run_steps(4);
+}
+
+// Given: the Add menu, and a Claude API profile of the file under a name of its own
+// When: Claude API is added and saved as prefilled, and the existing profile is opened and its
+//       Base URL edited and saved
+// Then: the menu keeps Claude API (an API key) apart from Claude (the subscription), both saves
+//       are Anthropic API-key inputs naming only a credential reference, the edit quotes the
+//       original name and revision, and the form has no sign-in and no quota switch
+#[test]
+fn claude_api_add_and_edit() {
+    use egui::accesskit::Role;
+    use workbench_protocol::namespaces::settings::{CredentialRef, ProviderInput};
+
+    let (mut screen, _) = settings("Providers");
+    screen.harness.get_by_label("Add").click();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_role_and_label(Role::Button, "Claude");
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Claude API");
+    screen.capture("claude-api-menu");
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "Claude API")
+        .click();
+    screen.harness.run_steps(8);
+    assert!(
+        screen
+            .harness
+            .query_all_by_value("claude-api")
+            .next()
+            .is_some()
+    );
+    assert!(
+        screen
+            .harness
+            .query_by_label("Show quota in the status bar")
+            .is_none(),
+        "the API has no quota to show"
+    );
+    assert!(screen.harness.query_by_label("Sign in to Claude").is_none());
+    screen.harness.get_by_label("Save").scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Save").click();
+    let added = sent_save(screen.settle()).expect("Save sent a provider");
+    assert_eq!(added.original_name, None);
+    assert_eq!(added.expected_revision.as_str(), "a".repeat(64));
+    assert_eq!(
+        added.provider,
+        ProviderInput::Anthropic {
+            name: "claude-api".into(),
+            base_url: "https://claude-api.example.test/v1".into(),
+            credential: CredentialRef::Env {
+                var: "ANTHROPIC_API_KEY".into()
+            },
+            models: vec![workbench_protocol::namespaces::settings::ModelInput {
+                id: "claude-sonnet-4-6".into(),
+                enabled: true,
+                kind: None,
+                context_override: None,
+            }],
+            excluded_models: vec![],
+            default_model: "claude-sonnet-4-6".into(),
+        }
+    );
+
+    let existing = ProviderView {
+        base_url: "https://api.anthropic.com/v1".into(),
+        ..provider(
+            "claude-work",
+            ProviderKind::Anthropic,
+            &["claude-sonnet-4-6", "claude-opus-4-7"],
+            CredentialRef::Env {
+                var: "WORK_ANTHROPIC_KEY".into(),
+            },
+        )
+    };
+    let (mut screen, before) = settings_with(existing);
+    screen
+        .harness
+        .get_by_role_and_label(Role::Button, "claude-work")
+        .click();
+    screen.harness.run_steps(8);
+    screen.harness.get_by_label("Claude API");
+    assert!(
+        screen.harness.query_by_label("Open Config file").is_none(),
+        "a Claude API profile is edited here"
+    );
+    assert!(screen.harness.query_by_label("Sign in to Claude").is_none());
+    assert!(
+        screen
+            .harness
+            .query_by_label("Show quota in the status bar")
+            .is_none(),
+        "the API has no quota to show"
+    );
+    assert!(
+        screen
+            .harness
+            .query_all_by_value("WORK_ANTHROPIC_KEY")
+            .next()
+            .is_some()
+    );
+    retype(&mut screen, "Base URL", "https://proxy.example.test/v1");
+    screen.capture("claude-api-edit");
+    screen.harness.get_by_label("Save").scroll_to_me();
+    screen.harness.run_steps(4);
+    screen.harness.get_by_label("Save").click();
+    assert_english(&screen, &before);
+    let edited = sent_save(screen.settle()).expect("the edit Save sent a provider");
+    assert_eq!(edited.original_name.as_deref(), Some("claude-work"));
+    assert_eq!(edited.expected_revision.as_str(), "a".repeat(64));
+    let ProviderInput::Anthropic {
+        name,
+        base_url,
+        credential,
+        models,
+        default_model,
+        ..
+    } = edited.provider
+    else {
+        panic!("an Anthropic API-key provider was expected");
+    };
+    assert_eq!(name, "claude-work");
+    assert_eq!(base_url, "https://proxy.example.test/v1");
+    assert_eq!(
+        credential,
+        CredentialRef::Env {
+            var: "WORK_ANTHROPIC_KEY".into()
+        }
+    );
+    assert_eq!(default_model, "claude-sonnet-4-6");
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["claude-sonnet-4-6", "claude-opus-4-7"]
+    );
 }
