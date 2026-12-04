@@ -486,13 +486,20 @@ async fn seal_chat(
     identity: &core_instance::ConfigIdentity,
     writer: &storage::StorageHandle,
     old_build: String,
+    quiesce: bool,
 ) -> storage::recovery::restart::RestartTransaction {
     use storage::recovery::restart::{RestartPurpose, clean_stop::SealCommit};
     let attempt = old.begin_clean_stop().unwrap();
-    old.wait_quiesced().await.unwrap();
     let budget = std::time::Duration::from_secs(24 * 60 * 60);
-    old.interrupt_clean_stop(&attempt, tokio::time::Instant::now() + budget)
-        .unwrap();
+    if quiesce {
+        old.wait_quiesced().await.unwrap();
+        old.interrupt_clean_stop(&attempt, tokio::time::Instant::now() + budget)
+            .unwrap();
+    } else {
+        // The stop budget ran out with the call still held: the run is interrupted as it is.
+        old.interrupt_clean_stop(&attempt, tokio::time::Instant::now())
+            .unwrap();
+    }
     let capture = old.reserve_clean_stop_capture(&attempt).unwrap();
     old.retire_clean_stop(&attempt).unwrap();
     old.join_clean_stop_runs().await.unwrap();
@@ -542,7 +549,9 @@ async fn cold_boot(changed_read: bool) -> Restarted {
     let rig = Rig::start().await.with_storage();
     let mut events = rig.bus.subscribe();
     let (run, original, session_before) = chat_with_history(&rig, &mut events).await;
-    cold_boot_of(rig, run, original, session_before, changed_read).await
+    let mut restarted = cold_boot_of(rig, run, original, session_before, changed_read, true).await;
+    until_phase(&mut restarted.events, run, AgentRunPhase::Waiting).await;
+    restarted
 }
 
 async fn chat_with_history(
@@ -576,6 +585,7 @@ async fn cold_boot_of(
     original: Recorded,
     session_before: Value,
     changed_read: bool,
+    quiesce: bool,
 ) -> Restarted {
     use core_instance::{ConfigIdentity, Instance, LaunchGuard};
     let config = storage::StorageConfig {
@@ -590,6 +600,7 @@ async fn cold_boot_of(
         &identity,
         &rig.db.as_ref().unwrap().handle(),
         "predecessor-build".into(),
+        quiesce,
     )
     .await;
     assert_eq!(sealed.components.len(), 1, "{sealed:?}");
@@ -652,8 +663,6 @@ async fn cold_boot_of(
         .unwrap();
     assert_eq!(activated, [run]);
     publication.release();
-    let mut events = events;
-    until_phase(&mut events, run, AgentRunPhase::Waiting).await;
     Restarted {
         rig,
         process,
@@ -697,4 +706,64 @@ fn error_reason(events: &[event_bus::Event]) -> String {
             _ => None,
         })
         .expect("the run ended in the error phase")
+}
+
+// Given: a run whose last step called a host tool that is held for approval, and a clean stop
+// whose budget ran out with the call still held
+// When: the stop is sealed and the held approval is then answered
+// Then: the run is not part of the seal (an unresolved call is not a position a restart can
+// resume), nothing was dispatched, and nothing more reached the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_held_when_the_clean_stop_ran_out_is_not_sealed_and_not_dispatched() {
+    use core_instance::ConfigIdentity;
+    let mut registry = None;
+    let rig = Rig::start_with(gate_on_read(&mut registry))
+        .await
+        .with_storage();
+    let registry = registry.unwrap();
+    let mut events = rig.bus.subscribe();
+    let run = rig
+        .runtime
+        .delegate_chat(
+            THREAD,
+            runtime::Role::Worker,
+            format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+            run_config(),
+        )
+        .unwrap();
+    until_approval(&mut events).await;
+    assert_eq!(rig.mock.requests().len(), 1);
+    assert_eq!(rig.executed.count(), 0);
+    let dirs = test_socket_dir::SplitDir::new();
+    let identity = ConfigIdentity::new(&dirs.path().join("config")).unwrap();
+    let sealed = seal_chat(
+        &rig.runtime,
+        run,
+        &identity,
+        &rig.db.as_ref().unwrap().handle(),
+        "predecessor-build".into(),
+        false,
+    )
+    .await;
+    assert!(
+        sealed.components.is_empty(),
+        "an unresolved call is not sealed: {sealed:?}"
+    );
+    assert!(
+        registry.list_pending(None, 1).is_empty(),
+        "the interrupted run's approval request did not outlive it"
+    );
+    sdk::suspend_all().await;
+    rig.settle().await;
+    assert_eq!(
+        rig.executed.count(),
+        0,
+        "the held call was never dispatched"
+    );
+    assert_eq!(
+        rig.mock.requests().len(),
+        1,
+        "nothing more reached the model"
+    );
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
 }
