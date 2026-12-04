@@ -209,8 +209,10 @@ pub(super) enum BatchFault {
     NotLastBatch,
     /// The record confirms an SDK position while naming unanswered calls.
     SdkPositionWithPending,
-    /// A result sits somewhere other than the start of the input that follows the batch.
+    /// A result sits after other user input: the results do not run on from the batch.
     ResultsNotAdjacent,
+    /// A result carries no content at all, which a finished call never does.
+    ResultEmpty,
     /// A result answers a call that is not in the batch.
     ResultsForeign,
     ResultsDuplicated,
@@ -229,7 +231,10 @@ impl BatchFault {
             Self::SdkPositionWithPending => {
                 "the record confirms an SDK position while naming unanswered calls"
             }
-            Self::ResultsNotAdjacent => "a result is not at the start of the input after the batch",
+            Self::ResultsNotAdjacent => {
+                "a result comes after other user input, not straight after the batch"
+            }
+            Self::ResultEmpty => "a result has no content",
             Self::ResultsForeign => "a result answers a call that is not in the batch",
             Self::ResultsDuplicated => "a call of the batch was answered twice",
             Self::ResultsReordered => "the results are not in the order of the batch",
@@ -278,7 +283,7 @@ const RECOVER_NEW_RUN: &str = "this run cannot continue on the Claude Agent SDK 
 const RECOVER_VERSION: &str = "run it under the build and bundle that started it, or start a new run or thread; no session is handed to another version or account.";
 const RECOVER_OWNER: &str = "stop the other core that holds this run, or wait for it to finish; the record is left as it is.";
 const RECOVER_OUTCOME: &str = "the unanswered tool calls stay with the host's outcome-unknown record and are not dispatched again; start a new run or thread to continue the work.";
-const RECOVER_COMPLETED: &str = "every result stays in the host's record and no tool is run again; continuing a run from results its session never received needs a summary boundary that this build does not connect yet, so start a new run or thread to continue the work.";
+const RECOVER_COMPLETED: &str = "no summary continuation is connected in this build.";
 
 fn refuse(cause: Cause, reason: impl Into<String>, recovery: &'static str) -> Refusal {
     Refusal {
@@ -366,15 +371,18 @@ impl Binding {
         }
         match host {
             Err(refusal) => found.push(refusal),
-            Ok(()) if self.pending.is_empty() => match &self.sdk {
-                None => found.push(self.no_sdk_position()),
-                Some(confirmed) if found.iter().all(|r| r.cause == Cause::CatalogChanged) => {
-                    if let Err(refusal) = self.check_transcript(confirmed, &transcript()) {
-                        found.push(refusal);
+            Ok(()) if self.pending.is_empty() => {
+                match &self.sdk {
+                    None => found.push(self.no_sdk_position()),
+                    Some(confirmed) if found.iter().all(|r| r.cause == Cause::CatalogChanged) => {
+                        if let Err(refusal) = self.check_transcript(confirmed, &transcript()) {
+                            found.push(refusal);
+                        }
                     }
+                    Some(_) => {}
                 }
-                Some(_) => {}
-            },
+                found.extend(self.untrusted_tail(evidence));
+            }
             Ok(()) => {}
         }
         conclude(found).map(|()| Resume {
@@ -496,13 +504,12 @@ impl Binding {
         refuse(
             Cause::BatchMismatch(fault),
             format!(
-                "{} stopped with {} tool call(s) of its last step unanswered ({}), and the host's record does not answer them as that batch: {}.",
-                self.run_id,
+                "Start a new run or thread to continue; nothing is dispatched again. The record's {} unanswered call(s) ({}) are not answered by the host as that batch: {}.",
                 self.pending.len(),
-                self.pending.join(", "),
+                brief(&self.pending),
                 fault.describe()
             ),
-            RECOVER_OUTCOME,
+            "the record is left as it is.",
         )
     }
 
@@ -540,15 +547,22 @@ impl Binding {
         let tail = &conversation[self.host.messages.min(conversation.len())..];
         let mut answered: Vec<&str> = Vec::new();
         let mut closed = false;
-        for (index, message) in tail.iter().enumerate() {
+        for message in tail {
             if message.role != Role::User {
                 return self.batch_fault(BatchFault::NotUserInput);
             }
             for block in &message.content {
                 match block {
-                    ContentBlock::ToolResult { tool_call_id, .. } => {
-                        if closed || index > 0 {
+                    ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        ..
+                    } => {
+                        if closed {
                             return self.batch_fault(BatchFault::ResultsNotAdjacent);
+                        }
+                        if content.is_empty() {
+                            return self.batch_fault(BatchFault::ResultEmpty);
                         }
                         answered.push(tool_call_id);
                     }
@@ -589,13 +603,28 @@ impl Binding {
         candidate(
             Reason::CompletedBatch,
             format!(
-                "{} stopped after the {} call(s) of its last step ({}) were completed on the host and before their results were returned to its SDK session; the host holds every result, the session never saw them.",
-                self.run_id,
-                self.pending.len(),
-                self.pending.join(", ")
+                "Start a new run or thread to continue; no result is lost and no tool runs again. The {} tool call(s) of its last step finished on the host, but their results never reached its SDK session.",
+                self.pending.len()
             ),
             RECOVER_COMPLETED,
         )
+    }
+
+    /// T4, second route: what the host added after the record must be plain new user input.
+    /// Looked at with every other difference, so that a candidate reason cannot hide a tail the
+    /// session did not produce.
+    fn untrusted_tail(&self, evidence: &Evidence<'_>) -> Option<Refusal> {
+        let held = self.host.messages;
+        if evidence.conversation.len() <= held {
+            return None;
+        }
+        let shapes: Vec<String> = evidence.conversation[..held]
+            .iter()
+            .map(|message| super::convert::shape(message))
+            .collect();
+        super::convert::plan(evidence.conversation, &shapes, &[])
+            .err()
+            .map(|error| stale_record(&self.run_id, &error.to_string()))
     }
 
     fn no_sdk_position(&self) -> Refusal {
@@ -729,6 +758,20 @@ fn conclude(mut found: Vec<Refusal>) -> Result<(), Refusal> {
     }
 }
 
+/// At most one call ID, cut short, then a count: a refusal ends up in a terminal reason that
+/// the runtime cuts at 500 characters, and a long list would push what to do out of it.
+fn brief(calls: &[String]) -> String {
+    let shown: Vec<String> = calls
+        .iter()
+        .take(1)
+        .map(|id| id.chars().take(20).collect())
+        .collect();
+    match calls.len().saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
 fn short(fingerprint: &str) -> &str {
     fingerprint.get(..12).unwrap_or(fingerprint)
 }
@@ -840,8 +883,9 @@ pub(super) enum Transcript {
 fn transcript_text(config_dir: &Path, session_id: &str) -> Result<String, Transcript> {
     let file = format!("{session_id}.jsonl");
     let projects = config_dir.join("projects");
-    // Only a path that is truly absent is a missing copy; a failure to look says nothing
-    // about whether the copy exists.
+    // Only a projects directory that is truly absent is a missing copy; a failure to look, or a
+    // projects entry that is not a directory, says nothing about whether the copy exists. A stray
+    // file among the project directories is skipped.
     let absent = |error: &std::io::Error| {
         matches!(
             error.kind(),
@@ -850,7 +894,9 @@ fn transcript_text(config_dir: &Path, session_id: &str) -> Result<String, Transc
     };
     let entries = match std::fs::read_dir(&projects) {
         Ok(entries) => entries,
-        Err(error) if absent(&error) => return Err(Transcript::Missing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Transcript::Missing);
+        }
         Err(error) => {
             return Err(Transcript::Unreadable(format!(
                 "the projects directory cannot be listed ({error})"
@@ -973,7 +1019,8 @@ fn position_of(transcript: &str) -> Result<SdkPosition, String> {
                     Some("thinking" | "redacted_thinking")
                 ) && let Some(key) = super::convert::block_key(block)
                 {
-                    opaque.push(key);
+                    let signature = block["signature"].as_str().unwrap_or_default();
+                    opaque.push(format!("{key}|{signature}"));
                 }
             }
         }
@@ -1061,7 +1108,8 @@ mod tests {
     }
 
     /// The host history the fixtures share: a settled turn (0, 1), a request whose step
-    /// called two tools (2, 3), and the user message answering both (4).
+    /// called two tools (2, 3), and the user messages answering them, one per call, as the runtime
+    /// records them (4, 5).
     fn history() -> Vec<Message> {
         vec![
             text(Role::User, "hi"),
@@ -1071,8 +1119,17 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![call("call-1", "a"), call("call-2", "b")],
             },
-            user(vec![result("call-1"), result("call-2")]),
+            user(vec![result("call-1")]),
+            user(vec![result("call-2")]),
         ]
+    }
+
+    /// The same answers in one message.
+    fn history_in_one_message() -> Vec<Message> {
+        let mut messages = history();
+        messages.pop();
+        messages[4] = user(vec![result("call-1"), result("call-2")]);
+        messages
     }
 
     fn fingerprint_of(messages: &[Message]) -> String {
@@ -1640,13 +1697,25 @@ mod tests {
         assert_eq!(refusal.cause, candidate_of(Reason::CompletedBatch));
         assert_eq!(refusal.finding(), Some(Finding::CompletedBatch));
         assert!(
-            refusal.reason.contains("completed on the host")
-                && refusal.recovery.contains("no tool is run again"),
+            refusal.reason.starts_with("Start a new run or thread")
+                && refusal.reason.contains("finished on the host")
+                && refusal.recovery.contains("summary continuation"),
             "{refusal}"
         );
+        // The runtime cuts a terminal reason at 500 characters, behind a wrapper of about 150: the
+        // refusal stays short however many calls the batch had, and what to do comes first.
+        let mut many = open();
+        many.pending = (0..40).map(|n| format!("toolu_{n:0>30}")).collect();
+        assert!(refusal.to_string().chars().count() <= 280, "{refusal}");
+        let batch_fault = many.batch_fault(BatchFault::NotLastBatch);
+        assert!(
+            batch_fault.to_string().chars().count() <= 330,
+            "{batch_fault}"
+        );
+        assert!(batch_fault.reason.contains("and 39 more"));
         // User input that came with the results (and later turns of the user) is allowed.
         let mut with_input = history();
-        with_input[4].content.push(ContentBlock::Text {
+        with_input[5].content.push(ContentBlock::Text {
             text: "and also".into(),
         });
         with_input.push(text(Role::User, "later"));
@@ -1710,7 +1779,7 @@ mod tests {
         // No result at all, and only some of them.
         assert_eq!(with_seal(&history()[..4], None), Cause::OutcomeUnknown);
         let mut partial = history();
-        partial[4].content.pop();
+        partial.pop();
         assert_eq!(with_seal(&partial, None), Cause::OutcomeUnknown);
         // A record that confirms an SDK position beside unanswered calls is inconsistent.
         let mut positioned = open();
@@ -1735,45 +1804,52 @@ mod tests {
         let batch_fault = Cause::BatchMismatch;
 
         let mut reordered = history();
-        reordered[4].content.reverse();
+        reordered.swap(4, 5);
         assert_eq!(
             fault(reordered, &open()),
             batch_fault(BatchFault::ResultsReordered)
         );
 
         let mut foreign = history();
-        foreign[4].content[1] = result("call-9");
+        foreign[5] = user(vec![result("call-9")]);
         assert_eq!(
             fault(foreign, &open()),
             batch_fault(BatchFault::ResultsForeign)
         );
 
         let mut twice = history();
-        twice[4].content[1] = result("call-1");
+        twice[5] = user(vec![result("call-1")]);
         assert_eq!(
             fault(twice, &open()),
             batch_fault(BatchFault::ResultsDuplicated)
         );
 
-        let mut after_text = history();
-        after_text[4].content.insert(
+        let mut between = history();
+        between.insert(5, text(Role::User, "between"));
+        assert_eq!(
+            fault(between, &open()),
+            batch_fault(BatchFault::ResultsNotAdjacent)
+        );
+
+        let mut inside = history_in_one_message();
+        inside[4].content.insert(
             1,
             ContentBlock::Text {
                 text: "between".into(),
             },
         );
         assert_eq!(
-            fault(after_text, &open()),
+            fault(inside, &open()),
             batch_fault(BatchFault::ResultsNotAdjacent)
         );
 
-        let mut late = history();
-        late[4].content.pop();
-        late.push(user(vec![result("call-2")]));
-        assert_eq!(
-            fault(late, &open()),
-            batch_fault(BatchFault::ResultsNotAdjacent)
-        );
+        let mut empty = history();
+        empty[5] = user(vec![ContentBlock::ToolResult {
+            tool_call_id: "call-2".into(),
+            content: Vec::new(),
+            is_error: false,
+        }]);
+        assert_eq!(fault(empty, &open()), batch_fault(BatchFault::ResultEmpty));
 
         let mut by_assistant = history();
         by_assistant.push(text(Role::Assistant, "the host went on"));
@@ -1832,6 +1908,149 @@ mod tests {
                 .unwrap_err()
                 .cause
                 .is_candidate()
+        );
+    }
+
+    // Given: the answers to a completed batch in each form the host records them (one message per
+    // call, as the runtime does, and all in one), with an error result, and with the body or the
+    // error flag of a result changed
+    // When: each is judged
+    // Then: every form is the completed-batch candidate; a result that finished with an error is
+    // one too. (The body and the flag are the host's own record: they are held to being present,
+    // not compared with anything else.)
+    #[test]
+    fn the_answers_of_a_completed_batch_are_accepted_in_each_form_the_host_records() {
+        let batch = candidate_of(Reason::CompletedBatch);
+        assert_eq!(cause(judge_plain(&open(), &history())), batch);
+        assert_eq!(
+            cause(judge_plain(&open(), &history_in_one_message())),
+            batch
+        );
+        let mut failed = history();
+        failed[4] = user(vec![ContentBlock::ToolResult {
+            tool_call_id: "call-1".into(),
+            content: vec![ToolResultContent::Text {
+                text: "no such file".into(),
+            }],
+            is_error: true,
+        }]);
+        assert_eq!(cause(judge_plain(&open(), &failed)), batch);
+        let mut other_body = history();
+        other_body[5] = user(vec![ContentBlock::ToolResult {
+            tool_call_id: "call-2".into(),
+            content: vec![ToolResultContent::Text {
+                text: "another body".into(),
+            }],
+            is_error: false,
+        }]);
+        assert_eq!(cause(judge_plain(&open(), &other_body)), batch);
+    }
+
+    // Given: a record that is a candidate on its own (a copy that is missing, another writer's
+    // version, a completed batch), and the same with a host tail the session did not produce
+    // When: each is judged
+    // Then: the tail is a difference of its own, so the case is a composite and no candidate; the
+    // candidate alone stays one
+    #[test]
+    fn an_untrusted_tail_is_not_hidden_behind_a_candidate() {
+        let alive = |_: u32| false;
+        let other_writer = Versions {
+            claude_code: "9".into(),
+            ..versions()
+        };
+        let mut with_tail = history()[..2].to_vec();
+        with_tail.push(text(Role::Assistant, "said by another profile"));
+        let judge_with = |v: &Versions, conversation: &[Message], transcript: Transcript| {
+            judged(&settled(), &now(v, &alive), conversation, None, transcript)
+                .unwrap_err()
+                .cause
+        };
+        for (v, transcript) in [
+            (versions(), Transcript::Missing),
+            (other_writer.clone(), Transcript::Found(confirmed())),
+        ] {
+            assert!(
+                matches!(
+                    judge_with(&v, &with_tail, transcript.clone()),
+                    Cause::Composite(causes) if causes.contains(&Cause::UntrustedTail)
+                ),
+                "{transcript:?}"
+            );
+            let mut plain = history()[..2].to_vec();
+            plain.push(text(Role::User, "a plain new input"));
+            assert!(judge_with(&v, &plain, transcript).is_candidate());
+        }
+        // Alone, with a sound copy, it is the T4 refusal and no candidate.
+        assert_eq!(
+            judge_with(&versions(), &with_tail, Transcript::Found(confirmed())),
+            Cause::UntrustedTail
+        );
+    }
+
+    // Given: the copy's projects entry is a file, not a directory, and a stray file among the
+    // project directories
+    // When: the copy is read
+    // Then: the first is an unreadable copy and no missing one; the second is skipped
+    #[test]
+    fn a_projects_entry_that_is_not_a_directory_is_not_a_missing_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("projects"), b"not a directory").unwrap();
+        assert!(matches!(
+            read_transcript(dir.path(), "s"),
+            Transcript::Unreadable(_)
+        ));
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other.path().join("projects")).unwrap();
+        std::fs::write(other.path().join("projects").join("stray"), b"x").unwrap();
+        assert_eq!(read_transcript(other.path(), "s"), Transcript::Missing);
+    }
+
+    // Given: a turn with a thinking block, and copies that change only its signature, only its
+    // text, and only a redacted block's payload
+    // When: each is compared to the intact position
+    // Then: a signature or a redacted payload alone is the opaque mismatch; the visible text
+    // alone is an altered entry
+    #[test]
+    fn an_opaque_block_is_told_apart_by_its_signature_and_payload() {
+        let signed = |signature: &str, thinking: &str| {
+            format!(
+                r#"{{"type":"assistant","uuid":"a2","message":{{"id":"msg_2","role":"assistant","content":[{{"type":"thinking","thinking":"{thinking}","signature":"{signature}"}}]}}}}"#
+            )
+        };
+        let answer = r#"{"type":"assistant","uuid":"a3","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"answer"}]}}"#;
+        let position = |lines: &[&str]| position_of(&transcript(lines)).unwrap();
+        let intact = position(&[USER_1, ASSISTANT_1, &signed("sig-a", "mm"), answer]);
+        assert_eq!(
+            mismatch(
+                &position(&[USER_1, ASSISTANT_1, &signed("sig-b", "mm"), answer]),
+                &intact
+            ),
+            Cause::OpaqueMismatch
+        );
+        assert_eq!(
+            mismatch(
+                &position(&[
+                    USER_1,
+                    ASSISTANT_1,
+                    &signed("sig-a", "mm"),
+                    &answer.replace("answer", "ANSWER")
+                ]),
+                &intact
+            ),
+            Cause::ContentAltered
+        );
+        let redacted = |data: &str| {
+            format!(
+                r#"{{"type":"assistant","uuid":"a2","message":{{"id":"msg_2","role":"assistant","content":[{{"type":"redacted_thinking","data":"{data}"}}]}}}}"#
+            )
+        };
+        let intact = position(&[USER_1, ASSISTANT_1, &redacted("blob-a"), answer]);
+        assert_eq!(
+            mismatch(
+                &position(&[USER_1, ASSISTANT_1, &redacted("blob-b"), answer]),
+                &intact
+            ),
+            Cause::OpaqueMismatch
         );
     }
 

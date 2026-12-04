@@ -452,13 +452,17 @@ async fn a_binding_that_cannot_be_read_is_refused_for_that_run_alone() {
     .await;
 }
 
-// A chat run whose last step called a host tool that is held for approval, next to a chat that
-// is idle, when the core stopped. `damage` may change the held run's record before its approval
-// is answered after the restart. Returns the reason the held run ended with.
+// A chat run whose last step called `calls` host tools that are held for approval, next to a
+// chat that is idle, when the core stopped. `damage` may change the held run's record before the
+// approvals are answered after the restart. Returns the reason the held run ended with.
 //
-// Nothing is sent for the held run (the model saw one request of its own), nothing is
-// dispatched again, and the neighbouring run resumes and answers.
-async fn a_held_batch_stopped_by_a_restart(damage: impl FnOnce(&std::path::Path)) -> String {
+// Nothing is launched, sent or dispatched for the held run, and the neighbouring run resumes and
+// answers. The approved calls are the only dispatches there are: each ran once, before the held
+// run's refusal and never after it.
+async fn a_held_batch_stopped_by_a_restart(
+    calls: usize,
+    damage: impl FnOnce(&std::path::Path),
+) -> String {
     let mut registry = None;
     let rig = Rig::start_with(gate_on_read(&mut registry))
         .await
@@ -467,46 +471,116 @@ async fn a_held_batch_stopped_by_a_restart(damage: impl FnOnce(&std::path::Path)
     let mut events = rig.bus.subscribe();
     let neighbour = rig.chat("sdk-neighbour", &opening("BBBB-2222"));
     until_phase(&mut events, neighbour, AgentRunPhase::Waiting).await;
+    let marker = if calls == 1 { "call-tool" } else { "call-two" };
     let held = rig.chat(
         "sdk-held",
-        &format!(r#"go [call-tool:{READ}:{{"path":"a.txt"}}]"#),
+        &format!(r#"go [{marker}:{READ}:{{"path":"a.txt"}}]"#),
     );
     until_approval(&mut events).await;
+    let mut tools = rig.bus.subscribe();
     let requests_before = rig.mock.requests().len();
     assert_eq!(requests_before, 2, "one request of each run");
     sdk::suspend_all().await;
     rig.settle().await;
     let copy = rig.copy_of(held).expect("the held step was recorded");
-    assert_eq!(binding_of(&copy)["pending"].as_array().unwrap().len(), 1);
+    let stored: Vec<String> = binding_of(&copy)["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(stored.len(), calls);
     assert_eq!(
         binding_of(&copy)["sdk"],
         Value::Null,
         "an open tool batch confirms no SDK position, so the record is never resumed in place"
     );
     damage(&copy);
+    let launched_before = rig.ledger.child_stats().registered;
 
-    let pending = registry.list_pending(None, 1).pop().unwrap();
     let mut reasons = rig.bus.subscribe();
-    registry
-        .resolve(
-            &pending.id,
-            pending.revision,
-            ApprovalDecision::Approve,
-            ApprovalProvenance::DESKTOP,
-        )
-        .unwrap();
+    for answered in 0..calls {
+        if answered > 0 {
+            until_approval(&mut events).await;
+        }
+        let pending = registry.list_pending(None, 1).pop().unwrap();
+        registry
+            .resolve(
+                &pending.id,
+                pending.revision,
+                ApprovalDecision::Approve,
+                ApprovalProvenance::DESKTOP,
+            )
+            .unwrap();
+    }
     assert_eq!(rig.finish(held).await, AgentRunPhase::Error);
-    let reason = error_reason(&reasons.drain_pending_snapshot());
+    let seen = reasons.drain_pending_snapshot();
+    let reason = error_reason(&seen);
     assert_eq!(
         rig.executed.count(),
-        1,
-        "the approved call ran once, not twice"
+        calls,
+        "each approved call ran once, not twice"
     );
     assert_eq!(
         rig.mock.requests().len(),
         requests_before,
         "no result was delivered and nothing more was inferred"
     );
+    assert_eq!(
+        rig.ledger.child_stats().registered,
+        launched_before,
+        "no process was launched for the refused run, not even one that was reaped at once"
+    );
+
+    // The host's own dispatches: every stored call ID started exactly once, all before the run
+    // ended, and none after the refusal. The bus was followed from before the stop, with no lag.
+    let (observed, lag) = tools.drain_pending_snapshot_counting_lag();
+    assert_eq!(lag, 0, "no event was lost");
+    let started: Vec<(usize, String)> = observed
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match &event.kind {
+            EventKind::Tool(event_bus::ToolEvent::ToolStarted {
+                call_id, run_id, ..
+            }) if run_id.as_deref() == Some(&held.to_string()) => Some((at, call_id.clone())),
+            _ => None,
+        })
+        .collect();
+    for id in &stored {
+        assert_eq!(
+            started.iter().filter(|(_, started)| started == id).count(),
+            1,
+            "{id} was dispatched once"
+        );
+    }
+    assert_eq!(started.len(), calls, "and nothing else was dispatched");
+    let ended = observed
+        .iter()
+        .position(|event| {
+            matches!(
+                &event.kind,
+                EventKind::Lifecycle(event_bus::LifecycleEvent::AgentRunStateChanged {
+                    run_id,
+                    to: AgentRunPhase::Error,
+                    ..
+                }) if run_id == &held.to_string()
+            )
+        })
+        .expect("the held run's end was observed");
+    assert!(
+        started.iter().all(|(at, _)| *at < ended),
+        "nothing was dispatched after the refusal"
+    );
+    // Without a restart boundary there is nothing to report a finding against, and the
+    // reason, which a parent's model may read, carries no diagnostic.
+    assert!(
+        !seen.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Diagnostic(d) if d.source == "providers.claude_agent_sdk"
+        )),
+        "no diagnostic without a boundary"
+    );
+    assert!(!reason.contains("boundary"), "{reason}");
 
     turn(&rig, &mut events, neighbour, "still answering").await;
     let sent = rig.mock.requests();
@@ -516,7 +590,11 @@ async fn a_held_batch_stopped_by_a_restart(damage: impl FnOnce(&std::path::Path)
         "only the neighbour was served"
     );
     assert!(sent[requests_before].body.to_string().contains("BBBB-2222"));
-    assert_eq!(rig.executed.count(), 1, "and nothing was dispatched for it");
+    assert_eq!(
+        rig.executed.count(),
+        calls,
+        "and nothing was dispatched for it"
+    );
     assert_eq!(sdk::live_sessions(), 1, "only the neighbour has a session");
 
     stop(&rig, &mut events, neighbour).await;
@@ -527,21 +605,14 @@ async fn a_held_batch_stopped_by_a_restart(damage: impl FnOnce(&std::path::Path)
     reason
 }
 
-// Given: a run whose last step called a host tool, held for approval, when its core stopped
-// (the approved call then completes on the host, which now holds every result of the batch
-// while its SDK session never received them)
-// When: the run's next request arrives
-// Then: it is the completed-batch case (not an unknown outcome): the run ends with that reason and
-// a way out, the call ran once and is never dispatched again, nothing reached the model for it,
-// the neighbouring run goes on, and nothing is left behind.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_completed_batch_the_session_never_received_ends_only_its_own_run_with_a_reason() {
-    let reason = a_held_batch_stopped_by_a_restart(|_| {}).await;
+// What a parent's model and the user read of a refusal: the runtime cuts the reason at 500
+// characters, so what to do must come early enough to survive the cut.
+fn assert_completed_batch_reason(reason: &str) {
     for needle in [
-        "completed on the host",
-        "never saw them",
+        "Start a new run or thread to continue",
+        "no tool runs again",
+        "finished on the host",
         "Recovery:",
-        "no tool is run again",
         "cannot be resumed",
     ] {
         assert!(reason.contains(needle), "{needle:?} not in {reason:?}");
@@ -552,20 +623,43 @@ async fn a_completed_batch_the_session_never_received_ends_only_its_own_run_with
     );
 }
 
+// Given: a run whose last step called a host tool, held for approval, when its core stopped
+// (the approved call then completes on the host, which now holds every result of the batch
+// while its SDK session never received them)
+// When: the run's next request arrives
+// Then: it is the completed-batch case (not an unknown outcome): the run ends with that reason,
+// whose concrete next step is in the terminal reason as the runtime cuts it, and a way out; the call
+// ran once and is never dispatched again, nothing was launched or sent for it, the neighbouring
+// run goes on, and nothing is left behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_batch_the_session_never_received_ends_only_its_own_run_with_a_reason() {
+    assert_completed_batch_reason(&a_held_batch_stopped_by_a_restart(1, |_| {}).await);
+}
+
+// Given: the same with a batch of two calls, which the runtime records as two result messages
+// When: the run's next request arrives
+// Then: both calls are answered in the batch's order across those messages, so it is the same
+// completed-batch case, with the same guarantees for both stored call IDs
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multi_call_completed_batch_recorded_as_separate_results_is_the_same_case() {
+    assert_completed_batch_reason(&a_held_batch_stopped_by_a_restart(2, |_| {}).await);
+}
+
 // Given: the same held run whose record names a call that is not the batch it ended at
 // When: the run's next request arrives
 // Then: it is refused as a batch the host's results do not answer, with the reason and a way
 // out, and the same guarantees hold
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_that_names_another_batch_than_the_hosts_results_answer_is_refused() {
-    let reason = a_held_batch_stopped_by_a_restart(|copy| {
+    let reason = a_held_batch_stopped_by_a_restart(1, |copy| {
         rewrite_binding(copy, |binding| {
             binding["pending"] = serde_json::json!(["toolu_not_in_the_batch"]);
         });
     })
     .await;
     for needle in [
-        "does not answer them as that batch",
+        "Start a new run or thread to continue",
+        "not answered by the host as that batch",
         "not the calls of the step the record ends at",
         "Recovery:",
     ] {
