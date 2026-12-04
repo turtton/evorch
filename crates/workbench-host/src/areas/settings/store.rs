@@ -276,7 +276,8 @@ fn defines_providers(bytes: &[u8]) -> bool {
     }
 }
 
-/// What a project may select, as the user configuration defines it.
+/// What a project may select, as the user configuration defines it: its main file and the files
+/// that file includes.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ProfileNames {
     /// Named role configurations, by name.

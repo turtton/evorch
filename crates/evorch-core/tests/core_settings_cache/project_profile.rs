@@ -81,7 +81,7 @@ impl World {
         };
         let routes = |chain: &str| format!("worker = [{chain}]\norchestrator = [{chain}]\n");
         let text = format!(
-            "version = {}\n{}{}\n[routing.routes]\n{}\n\
+            "version = {}\ninclude = ['included.toml']\n{}{}\n[routing.routes]\n{}\n\
              [role_profiles.alt.routing.routes]\n{}\n\
              [role_profiles.kept.routing.routes]\n{}",
             config::CURRENT_VERSION,
@@ -92,6 +92,14 @@ impl World {
             routes("{ profile = 'other' }, { profile = 'fixture' }"),
         );
         std::fs::write(user.join("config.toml"), text).unwrap();
+        std::fs::write(
+            user.join("included.toml"),
+            format!(
+                "[role_profiles.team.routing.routes]\n{}",
+                routes("{ profile = 'other' }")
+            ),
+        )
+        .unwrap();
         let store = SidebarStore::new(user.join("sidebar.json"));
         let mut document = SidebarDocument::default();
         for (name, dir) in &roots {
@@ -187,6 +195,7 @@ impl World {
             attachments: vec![],
             model_preference: None,
             fork_seed: None,
+            thread_review: None,
         };
         let run: runtime::RunId = {
             let mut host = self.core.host.lock().unwrap();
@@ -515,6 +524,59 @@ async fn a_child_of_an_old_conversation_uses_the_selection_while_the_parent_does
     cache::assert_usage_reuse(&parent_usage, 3);
     cache::assert_usage_reuse(&usage[1], 1);
     w.finish(&[parent]).await;
+}
+
+// Given: a role configuration that only an included file of the user configuration defines
+// When: the project dialog's view is read and `q` selects it
+// Then: the name is a candidate, the selection is accepted and sends no request, and the run `q`
+//       starts afterwards reaches the endpoint that configuration routes to (wire and cache)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_an_included_file_defines_can_be_selected_and_serves_new_runs() {
+    let mut w = World::open().await;
+    let reply = w
+        .core
+        .host
+        .lock()
+        .unwrap()
+        .handle_query(
+            &SessionId::new("project-profile").unwrap(),
+            &Query::Settings(SettingsQuery::GetProjectRoleProfile {
+                project: ProjectId::new("q").unwrap(),
+            }),
+            &local_desktop(),
+        )
+        .unwrap();
+    let QueryReply::Settings(SettingsReply::ProjectRoleProfile(reply)) = reply else {
+        panic!("{reply:?}");
+    };
+    let candidates = reply.view.expect("readable").candidates;
+    assert!(
+        candidates.iter().any(|name| name == "team"),
+        "{candidates:?}"
+    );
+
+    w.select("q", Some("team")).await;
+    assert!(w.first.requests().is_empty() && w.second.requests().is_empty());
+    let run = w
+        .say(
+            "q",
+            "q1",
+            ComposerRole::Worker,
+            &token("team"),
+            Side::Second,
+            true,
+        )
+        .await;
+    let mut usage = w.usage(1).await;
+    w.carry_on(run, "more from the new q", Side::Second).await;
+    usage.extend(w.usage(1).await);
+    assert!(
+        w.first.requests().is_empty(),
+        "the old endpoint is not used"
+    );
+    cache::assert_frozen(&w.second, &w.of(Side::Second, "team"));
+    cache::assert_usage_reuse(&usage, 2);
+    w.finish(&[run]).await;
 }
 
 /// What the core reported, split into one group per request (each ends with its usage).

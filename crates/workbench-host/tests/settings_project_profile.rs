@@ -936,3 +936,66 @@ async fn a_write_that_fails_leaves_the_file_the_models_and_the_directory_as_they
     assert!(f.applied.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
 }
+
+// Given: a role configuration that only an included file of the user configuration defines
+// When: the project dialog's candidates are read, a project selects it, and the screens try to
+//       create a configuration of that name or delete it
+// Then: it is a candidate and selectable (the models are composed from the project's candidate
+//       text), and the create and delete are refused as that file's, the files untouched
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_an_included_file_defines_is_selectable_and_not_editable() {
+    let main = USER.replacen(
+        "version = 3\n",
+        "version = 3\ninclude = [\"team.toml\"]\n",
+        1,
+    );
+    let team = "[role_profiles.team.routing.routes]\nspare = [{ profile = \"local\" }]\n";
+    let mut f = Fixture::with_projects(&main, |user| {
+        std::fs::write(user.join("team.toml"), team).unwrap();
+        Vec::new()
+    });
+    let root = f.root();
+    let view = f.view(&root);
+    assert_eq!(view.candidates, ["cheap", "team", "wide"]);
+    let (state, message) = f
+        .select("team", "project-1", Some("team"), &view.revision)
+        .await
+        .unwrap();
+    assert_eq!(state, OperationState::Ready, "{message}");
+    assert_eq!(f.view(&root).effective, "team");
+    assert_eq!(*f.applied.lock().unwrap(), std::slice::from_ref(&root));
+
+    let main_revision = || {
+        use sha2::Digest as _;
+        SettingsRevision::from_bytes(&sha2::Sha256::digest(f.user_file().as_bytes()).into())
+    };
+    let revision = main_revision();
+    let commands = [
+        SettingsCommand::CreateRoleProfile(CreateRoleProfile {
+            operation_id: op("create-team"),
+            expected_revision: revision.clone(),
+            source: "cheap".into(),
+            name: "team".into(),
+        }),
+        SettingsCommand::DeleteRoleProfile(DeleteRoleProfile {
+            operation_id: op("delete-team"),
+            expected_revision: revision,
+            name: "team".into(),
+        }),
+    ];
+    for command in commands {
+        let id = command.operation_id().clone();
+        f.host
+            .handle_command(Command::Settings(command), common::web())
+            .unwrap();
+        let view = f.settings.wait_operation(&id).await.unwrap();
+        failed_with(&view.operation.state, ErrorCode::InvalidRequest);
+        let message = view.message.unwrap_or_default();
+        assert!(message.contains("team.toml"), "{message}");
+    }
+    assert_eq!(f.user_file(), main);
+    assert_eq!(
+        std::fs::read_to_string(f.user.path().join("team.toml")).unwrap(),
+        team
+    );
+}
