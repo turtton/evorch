@@ -447,20 +447,23 @@ impl ImprovementFeature {
                 }
                 self.files.changed();
             }
-            (Ask::List, FeatureReply::Query(Ok(QueryReply::Improvement(reply)))) => {
-                if let ImprovementReply::FileProposals(list) = reply {
-                    self.files.proposals = list.proposals;
-                    if let Some(selected) = &self.files.selected
-                        && !self
-                            .files
-                            .proposals
-                            .iter()
-                            .any(|proposal| &proposal.proposal == selected)
-                    {
-                        self.files.selected = None;
-                        self.files.detail = None;
-                        self.files.confirming = None;
-                    }
+            (
+                Ask::List,
+                FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::FileProposals(
+                    list,
+                )))),
+            ) => {
+                self.files.proposals = list.proposals;
+                if let Some(selected) = &self.files.selected
+                    && !self
+                        .files
+                        .proposals
+                        .iter()
+                        .any(|proposal| &proposal.proposal == selected)
+                {
+                    self.files.selected = None;
+                    self.files.detail = None;
+                    self.files.confirming = None;
                 }
             }
             (Ask::Detail, FeatureReply::Query(Ok(QueryReply::Improvement(reply)))) => {
@@ -470,10 +473,13 @@ impl ImprovementFeature {
                     self.files.detail = Some(*detail);
                 }
             }
-            (Ask::Targets, FeatureReply::Query(Ok(QueryReply::Improvement(reply)))) => {
-                if let ImprovementReply::ReviewTargets(list) = reply {
-                    self.files.targets = Some(list);
-                }
+            (
+                Ask::Targets,
+                FeatureReply::Query(Ok(QueryReply::Improvement(ImprovementReply::ReviewTargets(
+                    list,
+                )))),
+            ) => {
+                self.files.targets = Some(list);
             }
             (_, FeatureReply::Query(Err(error))) => {
                 self.files.line = format!("Could not read the proposals: {}", error.message);
