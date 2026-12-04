@@ -111,7 +111,7 @@ $EVAL/evals/run-js/scripts/make-overlay.sh <profile> <model-id> <effort> <outdir
 - `<outdir>/config.d/inc-NNN.toml` — 利用者の `include` が指していたファイルの複製。評価の間、元のファイルは読まず、書かない。
 - `<outdir>/config.d/zz-worker.toml` — 候補が 1 件だけの評価専用 route `eval-pinned`（`profile` と `model` を明示）と、`[agents.worker]` / `models = [{ route = "eval-pinned", reasoning_effort = "<effort>" }]`、`[tools.run_js]` の `scopes = ["worker"]`（上記）。5 つの overlay の違いは Worker のモデルと provider だけ。
 - provider の固定: 利用者の `config.toml` の route（`gpt-luna+fast` など）は `codex-work` が先頭候補で、そのままだと `*-work` に解決される。設定の深マージは配列を置き換えるので、既存 route を上書きせず別名の route を足している。候補が 1 件なので他 profile へのフェイルオーバーも起きない。`<profile>` は `codex-personal` / `claude-personal` のみ受け付け、`config.toml` に定義があることも確認する。
-- `<outdir>` は**まだ存在しない場所**を指す。既存のディレクトリ・ファイル・リンク（宛先のない symlink を含む）は、空でも何も書く前に拒否する。元の設定ディレクトリの中と、このリポジトリの作業ツリーの中にも作れない。自分だけが読める新しいディレクトリとして作り、失敗したら消す。組み立てと検査は `crates/config` の example `eval_overlay`（`cargo run -p config --example eval_overlay`、`EVORCH_OVERLAY_HELPER` で作成済みの実行ファイルも指定できる）で、作った設定を厳格に読み込み、`<profile>` が定義されていることを確かめる。
+- `<outdir>` は**まだ存在しない場所**を指す。既存のディレクトリ・ファイル・リンク（宛先のない symlink を含む）は、空でも何も書く前に拒否する。元の設定ディレクトリの中と、このリポジトリの作業ツリーの中にも作れない。自分だけが読める新しいディレクトリとして作る。組み立てに失敗しても何も消さず、残した場所をエラーで示す。組み立てと検査は `crates/config` の example `eval_overlay`（`cargo run -p config --example eval_overlay`、`EVORCH_OVERLAY_HELPER` で作成済みの実行ファイルも指定できる）で、作った設定を厳格に読み込み、`<profile>` が定義されていることを確かめる。
 - 生成物はリポジトリにコミットしない。`run-one.sh` は run ごとに作って後で消すので、通常は手で作らない。
 
 モデルキーと固定先（`scripts/models.sh`）:

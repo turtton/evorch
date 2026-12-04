@@ -738,3 +738,34 @@ fn the_same_failure_without_an_include_keeps_its_ordinary_text() {
     let shown = everything_shown(&Config::load_strict(&options(user)).unwrap_err());
     assert!(shown.contains("plain-value"), "{shown}");
 }
+
+#[test]
+fn a_model_kind_problem_found_at_save_time_is_told_like_the_loader_tells_it() {
+    const PROVIDER: &str = "dummy-provider-42";
+    const MODEL: &str = "dummy-model-42";
+    let provider = format!(
+        "[providers.{PROVIDER}]\ntype = \"openai-codex\"\nmodels = [{{ id = \"{MODEL}\", enabled = true, kind = \"image_generation\" }}]\ndefault_model = \"{MODEL}\"\n"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let user = dir.path();
+    let main = user.join("config.toml");
+    main_with(user, r#"["inc.toml"]"#, "");
+    write(&user.join("inc.toml"), &provider);
+    let text = std::fs::read_to_string(&main).unwrap();
+    let error = Config::load_checked_with_file_text(&options(user), &main, &text)
+        .expect_err("the default model is an image model");
+    let shown = everything_shown(&error);
+    assert!(
+        !shown.contains(PROVIDER) && !shown.contains(MODEL),
+        "{shown}"
+    );
+    assert!(shown.contains("providers.<name>.default_model"), "{shown}");
+
+    // The same provider in the main file itself: no included file, the ordinary text.
+    let plain = tempfile::tempdir().unwrap();
+    let main = plain.path().join("config.toml");
+    write(&main, &provider);
+    let error = Config::load_checked_with_file_text(&options(plain.path()), &main, &provider)
+        .expect_err("the default model is an image model");
+    assert!(everything_shown(&error).contains(PROVIDER));
+}

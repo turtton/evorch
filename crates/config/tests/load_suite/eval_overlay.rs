@@ -179,7 +179,8 @@ fn load_dir_days(dir: &Path) -> u32 {
 }
 
 #[test]
-fn a_provider_only_in_a_config_d_the_list_does_not_name_is_refused_and_leaves_nothing() {
+fn a_provider_only_in_a_config_d_the_list_does_not_name_is_refused_and_the_unfinished_overlay_is_left()
+ {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("src");
     write(
@@ -194,7 +195,9 @@ fn a_provider_only_in_a_config_d_the_list_does_not_name_is_refused_and_leaves_no
     let out = root.path().join("out");
     let error = build(&args(&source, &out)).unwrap_err();
     assert!(error.contains(PROFILE), "{error}");
-    assert!(!out.exists(), "a failed build leaves no directory");
+    // Nothing is deleted on failure: the unfinished directory stays and the error names it.
+    assert!(error.contains(&out.display().to_string()), "{error}");
+    assert!(out.join("config.toml").is_file());
     assert_eq!(snapshot(&source), before);
 }
 

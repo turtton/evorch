@@ -924,12 +924,11 @@ impl ConfigStore {
     /// `text` composed as the file in the real layers, with the checks every
     /// typed save makes.
     fn compose(&self, text: &str) -> Result<Config, SaveError> {
-        let candidate =
-            Config::load_unresolved_with_file_text(&self.options(), &self.path(), text)?;
-        if let Some(problem) = candidate.model_kind_problems().into_iter().next() {
-            return Err(problem.into());
-        }
-        Ok(candidate)
+        Ok(Config::load_checked_with_file_text(
+            &self.options(),
+            &self.path(),
+            text,
+        )?)
     }
 
     /// Only a verified local human may edit issue submission settings, in
@@ -2457,6 +2456,48 @@ mod tests {
             };
             assert!(!message.contains(DUMMY), "{message}");
             assert!(message.contains("compaction.idle"), "{message}");
+        }
+    }
+    // Given: an included file whose provider fails the model kind check
+    // When: a typed save and a whole-file save are refused because of it
+    // Then: the reason names the key and the kind, and no provider or model name of the file
+    #[test]
+    fn a_model_kind_refusal_over_an_included_file_does_not_name_its_provider_or_model() {
+        const PROVIDER: &str = "dummy-provider-42";
+        const MODEL: &str = "dummy-model-42";
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        std::fs::write(store.path(), "include = ['kinds.toml']\nversion = 3\n").unwrap();
+        std::fs::write(
+            dir.path().join("kinds.toml"),
+            format!(
+                "[providers.{PROVIDER}]\ntype = \"openai-codex\"\nmodels = [{{ id = \"{MODEL}\", enabled = true, kind = \"image_generation\" }}]\ndefault_model = \"{MODEL}\"\n"
+            ),
+        )
+        .unwrap();
+        let revision = store.revision().unwrap();
+        let results = [
+            store
+                .save_provider(&revision, None, &provider_input("local"))
+                .map(|_| ()),
+            store
+                .save_document(
+                    &revision,
+                    "include = ['kinds.toml']\nversion = 3\n# edit\n",
+                    None,
+                )
+                .map(|_| ()),
+        ];
+        for result in results {
+            let Err(SaveError::Invalid(message)) = result else {
+                panic!("expected a refusal, got {result:?}");
+            };
+            assert!(!message.contains(PROVIDER), "{message}");
+            assert!(!message.contains(MODEL), "{message}");
+            assert!(
+                message.contains("providers.<name>.default_model"),
+                "{message}"
+            );
         }
     }
 }

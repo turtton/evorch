@@ -152,7 +152,7 @@ fn every_layered_save_and_preview_accepts_split_config_and_rejects_inactive_kind
                 assert!(
                     error
                         .to_string()
-                        .contains("role_profiles.night.agents.worker.models"),
+                        .contains("role_profiles.<name>.agents.worker.models"),
                     "{operation}: {error}"
                 );
                 assert_eq!(

@@ -86,7 +86,7 @@ impl SaveScope<'_> {
 
     pub(crate) fn compose(self, path: &Path, text: &str) -> Result<Config, ConfigError> {
         match self {
-            Self::Layered(options) => Config::load_unresolved_with_file_text(options, path, text),
+            Self::Layered(options) => Config::load_checked_with_file_text(options, path, text),
             Self::Standalone => Config::load_standalone_text(text),
         }
     }

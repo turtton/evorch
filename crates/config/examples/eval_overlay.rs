@@ -7,7 +7,9 @@
 //!
 //! `<outdir>` must not exist: an existing directory, file or dangling link is refused before
 //! anything is written, so nothing the user owns can be overwritten through a link. The
-//! directory is created exclusively, private to the user, and removed again on failure.
+//! directory is created exclusively and private to the user. If building it fails, it is left as it
+//! is and the error names it: nothing is deleted here, so a path that was swapped in meanwhile
+//! cannot be removed through this tool.
 //!
 //! `cargo run -p config --example eval_overlay -- --source <dir> --profile <name> --model <id> \
 //!  --effort <effort> --out <dir> [--forbid <dir>]...`
@@ -156,13 +158,12 @@ pub fn build(args: &Args) -> Result<(), String> {
         .mode(0o700)
         .create(&args.out)
         .map_err(|error| format!("cannot create {}: {error}", args.out.display()))?;
-    let written = write_overlay(args, &document.to_string(), &copies, &layer);
-    if let Err(error) = written {
-        // The directory is ours: it did not exist a moment ago and was created exclusively.
-        let _ = fs::remove_dir_all(&args.out);
-        return Err(error);
-    }
-    Ok(())
+    write_overlay(args, &document.to_string(), &copies, &layer).map_err(|error| {
+        format!(
+            "{error} (the unfinished overlay was left at {}; remove it by hand)",
+            args.out.display()
+        )
+    })
 }
 
 fn write_overlay(

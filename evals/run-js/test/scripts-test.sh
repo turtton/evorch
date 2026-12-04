@@ -68,7 +68,8 @@ mkdir -p "$scratch/legacy/config.d"
 printf '[metrics]\nretention_days = 3\n' >"$scratch/legacy/config.toml"
 printf '[providers.codex-personal]\ntype = "openai-codex"\n' >"$scratch/legacy/config.d/10-providers.toml"
 check "overlay: 指定のない旧 config.d にだけある provider は見つからず拒否する" "! EVORCH_CONFIG_SRC=$scratch/legacy $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/ovl-legacy 2>/dev/null"
-check "overlay: その場合に出力先は作られない" "[ ! -e $scratch/ovl-legacy ]"
+check "overlay: その場合は未完成の出力先を消さずに残す" "[ -f $scratch/ovl-legacy/config.toml ]"
+check "overlay: その場合はエラーが残した場所を示す" "[[ \"\$(EVORCH_CONFIG_SRC=$scratch/legacy $ev/scripts/make-overlay.sh codex-personal gpt-sol high $scratch/ovl-legacy2 2>&1)\" == *\"left at $scratch/ovl-legacy2\"* ]]"
 for k in gpt-sol gpt-luna-fast gpt-astra claude-opus claude-sonnet; do
   check "models: $k は personal profile に固定" "(. $ev/scripts/models.sh; eval_target $k | grep -Eq '^(codex|claude)-personal ')"
 done

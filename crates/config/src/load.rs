@@ -210,6 +210,25 @@ impl Config {
         Self::load_with_file_text(opts, path, text, false).map(|(config, _)| config)
     }
 
+    /// [`Self::load_unresolved_with_file_text`] followed by the model kind check that every save
+    /// makes. A problem is reported as the load reports a failure: if a file named by `include`
+    /// contributed, from safe information only, so a provider or model name of that file is not
+    /// returned.
+    ///
+    /// # Errors
+    /// Returns the loader's errors, or the first model kind problem of the composed configuration.
+    pub fn load_checked_with_file_text(
+        opts: &LoadOptions,
+        path: &Path,
+        text: &str,
+    ) -> Result<Config, ConfigError> {
+        let (config, included) = Self::load_with_file_text(opts, path, text, false)?;
+        match config.model_kind_problems().into_iter().next() {
+            Some(problem) => Err(crate::merged_diag::Diag::new(included).confine(problem)),
+            None => Ok(config),
+        }
+    }
+
     /// [`Self::load_unresolved_with_file_text`] held to the strict load the core starts with:
     /// the candidate is checked in the real layers without any scratch copy of the files.
     ///
