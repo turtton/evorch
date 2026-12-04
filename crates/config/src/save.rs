@@ -175,6 +175,8 @@ pub fn save_openai_compatible_provider_edit_with_options(
 /// it back would replace what the file itself says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UnchangedKeys {
+    pub base_url: bool,
+    pub credential: bool,
     pub models: bool,
     pub excluded_models: bool,
     pub default_model: bool,
@@ -217,11 +219,12 @@ pub(crate) fn save_provider_edit_keeping(
         && update_anthropic_profile_in_place(&mut doc, input, original, quota, unchanged)?
     {
         remove_original_profile(&mut doc, original_name, &input.name);
-        return write_provider_edit(
+        return write_provider_edit_checked(
             path,
             &doc,
             scope,
             original_name.filter(|original| *original != input.name),
+            true,
         );
     }
 
@@ -251,11 +254,12 @@ pub(crate) fn save_provider_edit_keeping(
     profile.insert("default_model", value(input.default_model.as_str()));
     insert_profile(&mut doc, &input.name, original_name, profile, quota)?;
     remove_original_profile(&mut doc, original_name, &input.name);
-    write_provider_edit(
+    write_provider_edit_checked(
         path,
         &doc,
         scope,
         original_name.filter(|original| *original != input.name),
+        input.provider_type == crate::types::provider::ProviderTypeConfig::Anthropic,
     )
 }
 
@@ -321,10 +325,12 @@ fn update_anthropic_table(
     unchanged: UnchangedKeys,
 ) -> Result<(), ConfigError> {
     let base_url = input.base_url.trim();
-    if table.get("base_url").and_then(Item::as_str) != Some(base_url) {
+    if !unchanged.base_url && table.get("base_url").and_then(Item::as_str) != Some(base_url) {
         set_item(table, "base_url", value(base_url));
     }
-    set_credential(table, &input.credential);
+    if !unchanged.credential {
+        set_credential(table, &input.credential);
+    }
     if !unchanged.models {
         set_item(table, "models", value(model_values(&input.models)?));
     }
@@ -754,9 +760,29 @@ pub(crate) fn write_provider_edit(
     scope: SaveScope<'_>,
     removed: Option<&str>,
 ) -> Result<(), ConfigError> {
+    write_provider_edit_checked(path, doc, scope, removed, false)
+}
+
+/// [`write_provider_edit`], and with `must_free_name` a rename is also refused while the
+/// effective configuration still defines `removed`: a definition in another layer (a drop-in)
+/// is not renamed with this file's table, so the profile would silently change under the
+/// renamed one. Whether the name is gone is decided on the composed result, not on values.
+pub(crate) fn write_provider_edit_checked(
+    path: &Path,
+    doc: &DocumentMut,
+    scope: SaveScope<'_>,
+    removed: Option<&str>,
+    must_free_name: bool,
+) -> Result<(), ConfigError> {
     let checked = checked_text_for_save(path, doc, scope)?;
     if let Some(removed) = removed {
         let config = checked.config();
+        if must_free_name && config.providers.contains_key(removed) {
+            return Err(invalid_field(
+                &format!("providers.{removed}"),
+                "this provider is also defined in another configuration layer (such as config.d), so it cannot be renamed in this file alone; rename every definition by hand",
+            ));
+        }
         if !config.providers.contains_key(removed)
             && config.compaction.idle.providers.contains_key(removed)
         {

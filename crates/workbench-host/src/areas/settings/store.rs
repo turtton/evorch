@@ -1183,6 +1183,8 @@ fn model_entries(
 /// about them, which a drop-in may be overriding.
 fn unchanged_keys(input: &ProviderInput, profile: &ProviderProfileConfig) -> config::UnchangedKeys {
     let ProviderInput::Anthropic {
+        base_url,
+        credential,
         models,
         excluded_models,
         default_model,
@@ -1192,6 +1194,8 @@ fn unchanged_keys(input: &ProviderInput, profile: &ProviderProfileConfig) -> con
         return config::UnchangedKeys::default();
     };
     config::UnchangedKeys {
+        base_url: base_url.trim() == profile.base_url,
+        credential: *credential == credential_ref(&profile.credential),
         models: models.len() == profile.models.len()
             && models.iter().zip(&profile.models).all(|(sent, was)| {
                 let kind = match was.effective_kind() {

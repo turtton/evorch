@@ -619,6 +619,7 @@ excluded_models = [] # none on purpose\n";
                 models: true,
                 excluded_models: false,
                 default_model: true,
+                ..config::UnchangedKeys::default()
             },
         )
         .unwrap();
