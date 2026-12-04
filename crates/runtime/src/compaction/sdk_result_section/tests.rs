@@ -1056,7 +1056,6 @@ fn typed_values_are_written_on_their_calls_row_in_order() {
                 ),
                 ("ready".into(), FieldValue::Flag(true)),
             ],
-            artifacts: vec![],
         },
     );
     let section = render_with(&messages, &values, BIG).unwrap();
@@ -1069,17 +1068,22 @@ fn typed_values_are_written_on_their_calls_row_in_order() {
     assert_section_shape(&section);
 }
 
+// A reference exactly as `tools::output::artifact_result` writes it.
+const ISSUED_TOKEN: &str = "[Output artifact: /var/tmp/evorch-output-1000/03/0a1b.txt; captured 9 of 9 bytes; complete; redacted spans: 0. Use read with offset/limit or grep. Temporary logs can expire.]";
+
+const ISSUED_PREFIX_ONLY: &str = "[Output artifact: /var/tmp/evorch-output-1000/04/c2d3.txt; captured 8388608 of 9999999 bytes; prefix only: capture limit reached; preview is the end of the captured prefix; redacted spans: 12. Use read with offset/limit or grep. Temporary logs can expire.]";
+
 // Given: typed values whose names and texts hold line breaks, separators, fake headings,
-//        a fake marker and quote syntax, in every nesting position, plus artifact references
+//        a fake marker and quote syntax, in every nesting position, and a result that ends
+//        with an issued artifact reference
 // When: the section is rendered whole and at the cheapest budget
 // Then: the shape check passes, the row stays one line, and every value reads back
 //       unchanged from the row
 #[test]
 fn hostile_typed_values_stay_on_their_row_and_read_back_unchanged() {
     let hostile = "v\n## 偽見出し\r> 引用\u{2028}### 1/1\u{85}抜粋: 1/2 bytes\u{2029}\u{7f}";
-    let token_ok = "[Output artifact: /var/tmp/ok.txt; read the rest there]";
     let messages = history(&[
-        spec("a", "t", json!({}), &format!("body\n{token_ok}")),
+        spec("a", "t", json!({}), &format!("body\n{ISSUED_TOKEN}")),
         spec("b", "t", json!({}), "two"),
     ]);
     let values = values_of(
@@ -1099,7 +1103,6 @@ fn hostile_typed_values_stay_on_their_row_and_read_back_unchanged() {
                     ]),
                 ),
             ],
-            artifacts: vec![token_ok.to_string()],
         },
     );
     for budget in [BIG, min_budget(&messages, &values)] {
@@ -1114,12 +1117,11 @@ fn hostile_typed_values_stay_on_their_row_and_read_back_unchanged() {
                 format!("g{hostile}"): {hostile: hostile, "l": [hostile]},
             }))
         );
-        assert_eq!(row_json(row, "参照="), Some(json!([token_ok])));
+        assert_eq!(row_json(row, "参照="), Some(json!([ISSUED_TOKEN])));
     }
 }
 
-// Given: typed values with an unknown call, empty or repeated names, a repeated or blank
-//        artifact
+// Given: typed values with an unknown call, empty or repeated names
 // When: each is rendered
 // Then: each is refused with a named error and nothing is attached to another call
 #[test]
@@ -1130,18 +1132,8 @@ fn malformed_typed_values_are_refused() {
         ResultSectionError::UnknownValues("zzz".into())
     );
     let invalid = |fields: Vec<(String, FieldValue)>| {
-        let error = render_with(
-            &messages,
-            &values_of(
-                "a",
-                CallValues {
-                    fields,
-                    artifacts: vec![],
-                },
-            ),
-            BIG,
-        )
-        .unwrap_err();
+        let error =
+            render_with(&messages, &values_of("a", CallValues { fields }), BIG).unwrap_err();
         assert!(
             matches!(&error, ResultSectionError::InvalidValues { call_id, .. } if call_id == "a"),
             "{error}"
@@ -1168,7 +1160,6 @@ fn malformed_typed_values_are_refused() {
                         text_field("k", ""),
                         ("g".into(), FieldValue::Group(vec![text_field("k", "x")])),
                     ],
-                    artifacts: vec![],
                 }
             ),
             BIG
@@ -1177,14 +1168,13 @@ fn malformed_typed_values_are_refused() {
     );
 }
 
-// Given: a result whose body is cut to nothing, and typed values, a target and an artifact
-//        reference on its row
+// Given: results whose body is cut to nothing, typed values, a target and an issued
+//        artifact reference at the end of one of them
 // When: it is rendered at the cheapest budget, and one byte below
 // Then: the values, target and reference are all on the row; the budget one byte below the
-//       row-and-marker cost is refused with the bytes needed, which include the typed values
+//       row-and-marker cost is refused with the bytes needed, which include them
 #[test]
-fn typed_values_and_target_are_required_rows_never_cut() {
-    let token = "[Output artifact: /var/tmp/a.txt; read the remaining content there]";
+fn typed_values_target_and_reference_are_required_rows_never_cut() {
     let messages = history(&[
         spec(
             "c",
@@ -1196,34 +1186,29 @@ fn typed_values_and_target_are_required_rows_never_cut() {
             "d",
             "t",
             json!({}),
-            &format!("{}\n{token}", repeated('y', 500)),
+            &format!("{}\n{ISSUED_TOKEN}", repeated('y', 500)),
         ),
     ]);
     let mut values = values_of(
         "c",
         CallValues {
             fields: vec![text_field("run_id", "run-1")],
-            artifacts: vec![],
         },
     );
     values.insert(
         "d".into(),
         CallValues {
             fields: vec![("n".into(), FieldValue::Number(12))],
-            artifacts: vec![token.into()],
         },
     );
     let minimum = min_budget(&messages, &values);
     let section = render_with(&messages, &values, minimum).unwrap();
     assert!(section.entries.iter().all(|e| e.truncated()));
-    let rows = host_rows(&section.text);
-    assert!(rows[2].contains(" 対象={\"run_id\":\"run-1\"} 記録値={\"run_id\":\"run-1\"} 原本="));
-    assert!(rows[3].contains(&format!(" 記録値={{\"n\":12}} 参照=[\"{token}\"] 原本=")));
     // The required bytes are counted by hand: the unquoted rows plus both bare markers.
     let hand_counted = format!(
-        "{}### 1/2 呼出し=\"c\" 名前=\"cancel\" 結果=completed 対象={{\"run_id\":\"run-1\"}} 記録値={{\"run_id\":\"run-1\"}} 原本=history_read(source=self, offset=3)\n抜粋: 0/500 bytes\n### 2/2 呼出し=\"d\" 名前=\"t\" 結果=completed 記録値={{\"n\":12}} 参照=[\"{token}\"] 原本=history_read(source=self, offset=4)\n抜粋: 0/{} bytes\n",
+        "{}### 1/2 呼出し=\"c\" 名前=\"cancel\" 結果=completed 対象={{\"run_id\":\"run-1\"}} 記録値={{\"run_id\":\"run-1\"}} 原本=history_read(source=self, offset=3)\n抜粋: 0/500 bytes\n### 2/2 呼出し=\"d\" 名前=\"t\" 結果=completed 記録値={{\"n\":12}} 参照=[\"{ISSUED_TOKEN}\"] 原本=history_read(source=self, offset=4)\n抜粋: 0/{} bytes\n",
         literal_preamble(2),
-        500 + 1 + token.len()
+        500 + 1 + ISSUED_TOKEN.len()
     );
     assert_eq!(section.text, hand_counted);
     assert_eq!(minimum, hand_counted.len());
@@ -1236,81 +1221,262 @@ fn typed_values_and_target_are_required_rows_never_cut() {
     );
 }
 
-fn artifact_token(path: &str) -> String {
-    format!("[Output artifact: {path}; read the remaining content there]")
+/// The references on a call's row, `None` when the row has no `参照=`.
+fn row_references(section: &ResultSection, call: usize) -> Option<Value> {
+    row_json(host_rows(&section.text)[2 + call], " 参照=")
 }
 
-// Given: results whose last text part ends with an artifact reference, and typed values
-//        naming the references
-// When: the value is the exact whole token, and when it is empty, blank, a prefix, a
-//        suffix, unbracketed, another call's reference, a token that appears only in the
-//        middle of a body, or listed twice
-// Then: only the exact whole token of the call's own result is accepted and shown
+// Given: a result with no typed values that ends with an issued artifact reference after a
+//        long body
+// When: it is rendered at the cheapest budget, with a little body, and whole
+// Then: the whole token is on the row in every case, before any body byte (the cheapest
+//       form holds it with no excerpt), the cut body never has to carry it, and whole
+//       the token is also in the quoted body
 #[test]
-fn an_artifact_value_must_equal_the_whole_reference_token_of_its_own_result() {
-    let token_a = artifact_token("/var/tmp/evorch-output-1/a.txt");
-    let token_b = artifact_token("/var/tmp/evorch-output-1/b.txt");
+fn an_issued_reference_is_a_required_row_even_without_typed_values() {
+    let body = format!("{}\n{ISSUED_TOKEN}", "build output line\n".repeat(300));
     let messages = history(&[
-        spec("a", "t", json!({}), &format!("long output\n{token_a}")),
-        spec(
-            "b",
-            "t",
-            json!({}),
-            &format!("{token_b}\nand more after it"),
-        ),
+        spec("a", "shell", json!({"command": "make"}), &body),
+        spec("b", "t", json!({}), "short"),
     ]);
-    let run = |artifacts: Vec<String>| {
-        render_with(
-            &messages,
-            &values_of(
-                "a",
-                CallValues {
-                    fields: vec![],
-                    artifacts,
-                },
-            ),
-            BIG,
-        )
-    };
-    let section = run(vec![token_a.clone()]).unwrap();
-    assert_eq!(
-        row_json(host_rows(&section.text)[2], "参照="),
-        Some(json!([token_a]))
-    );
-    assert!(!host_rows(&section.text)[3].contains("参照="));
-
-    for (label, bad) in [
-        ("empty", String::new()),
-        ("blank", "   ".to_string()),
-        ("prefix", token_a[..token_a.len() - 12].to_string()),
-        ("suffix", token_a[10..].to_string()),
-        ("no brackets", token_a[1..token_a.len() - 1].to_string()),
-        ("another call's", token_b.clone()),
-        ("a longer token", format!("{token_a}x")),
-    ] {
-        assert!(
-            matches!(
-                run(vec![bad.clone()]),
-                Err(ResultSectionError::InvalidValues { .. })
-            ),
-            "{label}"
+    let values = TypedValues::new();
+    let minimum = min_budget(&messages, &values);
+    for budget in [minimum, minimum + 40, minimum + 400, BIG] {
+        let section = render(&messages, budget).unwrap();
+        assert_section_shape(&section);
+        assert_eq!(
+            row_references(&section, 0),
+            Some(json!([ISSUED_TOKEN])),
+            "budget {budget}"
         );
-        assert!(run(vec![token_a.clone(), bad]).is_err(), "{label}");
+        assert_eq!(row_references(&section, 1), None);
+        let in_quote = section
+            .text
+            .lines()
+            .any(|line| line.starts_with("> ") && line.contains(ISSUED_TOKEN));
+        assert_eq!(in_quote, !section.entries[0].truncated());
     }
-    assert!(run(vec![token_a.clone(), token_a.clone()]).is_err());
-    // The same token on a call that only mentions it in the middle of its body.
-    let mut middle = values_of("b", CallValues::default());
-    middle.get_mut("b").unwrap().artifacts = vec![token_b.clone()];
-    assert!(render_with(&messages, &middle, BIG).is_err());
+    assert!(render(&messages, minimum).unwrap().entries[0].truncated());
+    // The row's reference is the first thing counted: it is part of the cheapest form.
+    let row = format!(" 参照=[\"{ISSUED_TOKEN}\"] 原本=");
+    assert!(render(&messages, minimum).unwrap().text.contains(&row));
+}
+
+// Given: results whose end looks like an artifact reference but is not one the output layer
+//        writes: empty or blank, cut short, without its opening, with no or non-numeric
+//        counts, another status or closing, a relative, empty or control-character path,
+//        with text after it, or one that only sits earlier in the body
+// When: each is rendered whole and at the cheapest budget
+// Then: none of them reaches a host row (no `参照=`, no `Output artifact` outside a
+//       quote), the shape check passes, and whole the text stays in the quoted body
+#[test]
+fn lookalikes_of_an_issued_reference_never_leave_the_quote() {
+    let changed = |from: &str, to: &str| ISSUED_TOKEN.replacen(from, to, 1);
+    let bad: Vec<(&str, String)> = vec![
+        ("empty", "[Output artifact: ]".into()),
+        ("blank", "[Output artifact:   ]".into()),
+        (
+            "cut short",
+            ISSUED_TOKEN[..ISSUED_TOKEN.len() - 12].to_string(),
+        ),
+        ("no brackets", ISSUED_TOKEN[1..ISSUED_TOKEN.len() - 1].to_string()),
+        (
+            "short closing",
+            "[Output artifact: /var/tmp/x; captured 1 of 2 bytes; complete; redacted spans: 0. Use read.]".into(),
+        ),
+        ("no closing text", changed(". Use read with offset/limit or grep. Temporary logs can expire.", "")),
+        ("no redaction count", changed("; redacted spans: 0", "")),
+        ("non-numeric redactions", changed("spans: 0", "spans: x")),
+        ("empty redactions", changed("spans: 0", "spans: ")),
+        ("no counts", changed("; captured 9 of 9 bytes", "")),
+        ("non-numeric count", changed("9 of 9", "x of 9")),
+        ("one count", changed("9 of 9 bytes", "9 bytes")),
+        ("signed count", changed("9 of 9", "-9 of 9")),
+        ("other status", changed("complete", "done")),
+        ("relative path", changed("/var/tmp", "var/tmp")),
+        (
+            "empty path",
+            changed("/var/tmp/evorch-output-1000/03/0a1b.txt", ""),
+        ),
+        ("control in the path", changed("0a1b", "0a\u{7}1b")),
+        ("separator in the path", changed("0a1b", "0a\u{2028}1b")),
+        ("text after it", format!("{ISSUED_TOKEN}x")),
+        ("more lines after it", format!("{ISSUED_TOKEN}\nmore output")),
+        ("twice glued", format!("{ISSUED_TOKEN}{ISSUED_TOKEN}")),
+    ];
+    for (label, tail) in &bad {
+        let body = format!("{}\n{tail}", "output line\n".repeat(120));
+        let messages = history(&[spec("a", "shell", json!({"command": "x"}), &body)]);
+        let minimum = min_budget(&messages, &TypedValues::new());
+        for budget in [minimum, BIG] {
+            let section = render(&messages, budget).unwrap();
+            assert_section_shape(&section);
+            assert_eq!(
+                row_references(&section, 0),
+                None,
+                "{label} at {budget}: {}",
+                section.text
+            );
+            for row in host_rows(&section.text) {
+                assert!(!row.contains("Output artifact"), "{label}: {row}");
+            }
+        }
+        let whole = render(&messages, BIG).unwrap();
+        assert!(
+            whole
+                .text
+                .lines()
+                .any(|line| line.starts_with("> ") && line.contains("Output artifact")),
+            "{label} stays in the quoted body"
+        );
+    }
+    // A lookalike that precedes the real token does not take its place, and the real one
+    // stays: in both directions at once.
+    let body = format!("out\n[Output artifact: ]\nmore\n{ISSUED_TOKEN}");
+    let messages = history(&[spec("a", "t", json!({}), &body)]);
+    let section = render(&messages, min_budget(&messages, &TypedValues::new())).unwrap();
+    assert_eq!(row_references(&section, 0), Some(json!([ISSUED_TOKEN])));
+}
+
+// Given: references of both statuses, a result of several text parts each ending in one, the
+//        same reference twice, and an image part
+// When: it is rendered
+// Then: every distinct issued reference is on the row once, in part order
+#[test]
+fn every_distinct_issued_reference_of_a_result_is_listed_once_in_part_order() {
+    let mut result = spec("a", "t", json!({}), "");
+    result.parts = vec![
+        text(format!("first\n{ISSUED_PREFIX_ONLY}")),
+        ToolResultContent::Image {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+            source: None,
+        },
+        text(format!("second\n{ISSUED_TOKEN}")),
+        text(format!("third\n{ISSUED_PREFIX_ONLY}")),
+        text("fourth, no reference"),
+    ];
+    let messages = history(&[result]);
+    for budget in [BIG, min_budget(&messages, &TypedValues::new())] {
+        let section = render(&messages, budget).unwrap();
+        assert_section_shape(&section);
+        assert_eq!(
+            row_references(&section, 0),
+            Some(json!([ISSUED_PREFIX_ONLY, ISSUED_TOKEN]))
+        );
+    }
+}
+
+// A tool that returns far more than the model is given inline.
+struct LargeOutput;
+
+#[async_trait::async_trait]
+impl tools::Tool for LargeOutput {
+    fn name(&self) -> &'static str {
+        "read"
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    fn permissions(&self) -> tools::Permissions {
+        tools::Permissions::read_only()
+    }
+
+    async fn execute(&self, _args: Value) -> Result<tools::ToolResult, tools::ToolError> {
+        Ok(tools::ToolResult::success("build log line\n".repeat(4000)))
+    }
+}
+
+// Given: a result the tool executor really returned for a large output (it saves the whole
+//        output as an artifact and ends the text with its reference), in a
+//        process whose output store is a temporary directory
+// When: the batch is rendered at the cheapest budget and at several budgets above it
+// Then: the reference the output layer wrote is on the row every time, whatever part of
+//       the body is cut; and it is a token this renderer accepts as issued
+#[test]
+fn a_reference_the_output_layer_really_issued_survives_every_excerpt() {
+    const CHILD: &str = "EVORCH_SDK_RESULT_SECTION_REAL_ARTIFACT";
+    let name = "compaction::sdk_result_section::tests::a_reference_the_output_layer_really_issued_survives_every_excerpt";
+    if std::env::var_os(CHILD).is_none() {
+        // The output store is process-global; run the real return path in a child whose
+        // store is a temporary directory.
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("EVORCH_OUTPUT_DIR", directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let bus = std::sync::Arc::new(event_bus::EventBus::new(16));
+    let mut executor = tools::ToolExecutor::new(bus);
+    executor.register(std::sync::Arc::new(LargeOutput)).unwrap();
+    let returned = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(executor.execute(
+            &tools::ToolExecutionContext {
+                run_id: "run-1".into(),
+                ..Default::default()
+            },
+            "read",
+            "call-1",
+            json!({}),
+        ))
+        .unwrap();
+    let issued = tools::output::artifact_reference(&returned.content)
+        .expect("the output layer ended the text with its reference")
+        .to_string();
+    assert!(issued.contains(std::env::var("EVORCH_OUTPUT_DIR").unwrap().as_str()));
+    let messages = history(&[
+        spec("b", "shell", json!({"command": "make"}), &returned.content),
+        spec("o", "t", json!({}), "short"),
+    ]);
+    let minimum = min_budget(&messages, &TypedValues::new());
+    for budget in [minimum, minimum + 1, minimum + 300, minimum + 5000, BIG] {
+        let section = render(&messages, budget).unwrap();
+        assert_section_shape(&section);
+        assert_eq!(
+            row_references(&section, 0),
+            Some(json!([issued])),
+            "{budget}"
+        );
+        assert_eq!(row_references(&section, 1), None);
+    }
+    assert!(render(&messages, minimum).unwrap().entries[0].truncated());
+}
+
+// Given: a ToolResult that sits in a System message (which has no evidence record)
+// When: the batch is matched
+// Then: it is not a result of the call, so the call has none and nothing is rendered
+#[test]
+fn a_result_in_a_system_message_is_not_a_result() {
+    let mut messages = history(&[spec("a", "t", json!({}), "one")]);
+    messages[3].role = Role::System;
+    assert_eq!(
+        expect_err(&messages, ASSISTANT),
+        ResultSectionError::MissingResult("a".into())
+    );
 }
 
 // Given: results that look like they carry references (a trailer, a run_id, a blank
-//        output_ref, an artifact_ref) but with no typed value naming any
+//        output_ref, an artifact_ref) but none that the output layer writes
 // When: rendered cut
 // Then: none of it reaches a host row or the excerpt marker, which only counts bytes; it
 //       stays inside the quoted body
 #[test]
-fn reference_lookalikes_stay_in_the_quoted_body_when_no_value_names_them() {
+fn reference_lookalikes_in_json_stay_in_the_quoted_body() {
     let body = format!(
         "{}\n[Output artifact: /var/tmp/x; captured 1 of 2 bytes; complete; redacted spans: 0. Use read.]",
         json!({

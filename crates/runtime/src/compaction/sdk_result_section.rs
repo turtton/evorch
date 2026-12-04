@@ -69,12 +69,6 @@ pub(crate) enum FieldValue {
 pub(crate) struct CallValues {
     /// Named fields in the order given; names are unique.
     pub(crate) fields: Vec<(String, FieldValue)>,
-    /// Artifact references that already ended one of the call's result text parts when it
-    /// was returned. Each must equal the whole trailing reference token of a text part of
-    /// the call's own result (`tools::output::artifact_reference`); a part of one, a
-    /// lookalike inside a body, or an empty value is refused, and nothing is searched for
-    /// in the body.
-    pub(crate) artifacts: Vec<String>,
 }
 
 /// Typed values by call ID. Calls without an entry have none. An entry for an ID that is
@@ -218,11 +212,18 @@ pub(crate) fn render_result_section(
             .collect();
         let call_values = values.get(found.call.id);
         if let Some(call_values) = call_values {
-            check_values(found, call_values, &texts)?;
+            check_values(found, call_values)?;
         }
         let body = texts.join("\n");
         pieces.push(Piece {
-            head: head_rows(index, total, found, evidence_offset, call_values),
+            head: head_rows(
+                index,
+                total,
+                found,
+                evidence_offset,
+                call_values,
+                &artifact_references(&texts),
+            ),
             body: body.clone(),
         });
         entries.push(ResultEntry {
@@ -386,6 +387,11 @@ fn match_batch(
         if message.role == Role::Assistant {
             break;
         }
+        // A System message has no evidence record, so a result in it has no original to
+        // point at: it is not a result of the batch.
+        if message.role == Role::System {
+            continue;
+        }
         for (block_index, block) in message.content.iter().enumerate() {
             if let ContentBlock::ToolResult {
                 tool_call_id,
@@ -436,11 +442,7 @@ fn match_batch(
 }
 
 /// Shape check of a call's typed values: structure only, never their meaning.
-fn check_values(
-    found: &Matched<'_>,
-    values: &CallValues,
-    texts: &[&str],
-) -> Result<(), ResultSectionError> {
+fn check_values(found: &Matched<'_>, values: &CallValues) -> Result<(), ResultSectionError> {
     let invalid = |detail: String| ResultSectionError::InvalidValues {
         call_id: found.call.id.to_string(),
         detail,
@@ -449,26 +451,75 @@ fn check_values(
     for (name, value) in &values.fields {
         check_nested(name, value).map_err(invalid)?;
     }
-    let mut seen = HashSet::new();
-    for artifact in &values.artifacts {
-        if artifact.trim().is_empty() {
-            return Err(invalid("an artifact reference is empty".into()));
-        }
-        if !seen.insert(artifact.as_str()) {
-            return Err(invalid(format!(
-                "artifact reference {artifact:?} is listed twice"
-            )));
-        }
-        if !texts
-            .iter()
-            .any(|text| tools::output::artifact_reference(text) == Some(artifact.as_str()))
+    Ok(())
+}
+
+const ARTIFACT_OPEN: &str = "[Output artifact: ";
+const ARTIFACT_CLOSE: &str = ". Use read with offset/limit or grep. Temporary logs can expire.]";
+const ARTIFACT_COMPLETE: &str = "complete";
+const ARTIFACT_PREFIX_ONLY: &str =
+    "prefix only: capture limit reached; preview is the end of the captured prefix";
+
+fn is_count(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 20 && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether `token` is, from its first to its last byte, the reference that
+/// `tools::output::artifact_result` writes: an absolute path, the captured and original
+/// byte counts, the capture status and the redaction count, with the fixed closing text.
+/// An empty path, a missing or non-numeric count, another status or any other text makes
+/// it a lookalike. The grammar is the only check there is: nothing records which token
+/// the output layer really issued.
+fn is_issued_artifact_reference(token: &str) -> bool {
+    let Some(inner) = token
+        .strip_prefix(ARTIFACT_OPEN)
+        .and_then(|rest| rest.strip_suffix(ARTIFACT_CLOSE))
+    else {
+        return false;
+    };
+    let Some((rest, redactions)) = inner.rsplit_once("; redacted spans: ") else {
+        return false;
+    };
+    let Some(rest) = [ARTIFACT_COMPLETE, ARTIFACT_PREFIX_ONLY]
+        .iter()
+        .find_map(|status| rest.strip_suffix(&format!("; {status}")))
+    else {
+        return false;
+    };
+    let Some((path, counts)) = rest.rsplit_once("; captured ") else {
+        return false;
+    };
+    let Some((saved, original)) = counts
+        .strip_suffix(" bytes")
+        .and_then(|counts| counts.split_once(" of "))
+    else {
+        return false;
+    };
+    is_count(redactions)
+        && is_count(saved)
+        && is_count(original)
+        && path.starts_with('/')
+        && path.len() > 1
+        && !path.contains(']')
+        && !path.contains("; captured ")
+        && !path.chars().any(needs_escape)
+}
+
+/// The issued artifact references that end the result's text parts, in part order: the
+/// whole trailing token of a part (`tools::output::artifact_reference`) when it is an
+/// issued reference. Nothing else is read from a body: a token anywhere but at the end,
+/// an empty or incomplete one and any lookalike are not references and stay in the quote.
+fn artifact_references(texts: &[&str]) -> Vec<String> {
+    let mut references: Vec<String> = Vec::new();
+    for text in texts {
+        if let Some(token) = tools::output::artifact_reference(text)
+            && is_issued_artifact_reference(token)
+            && !references.iter().any(|known| known == token)
         {
-            return Err(invalid(format!(
-                "no text part of the result ends with the whole reference token {artifact:?}"
-            )));
+            references.push(token.to_string());
         }
     }
-    Ok(())
+    references
 }
 
 fn check_names(fields: &[(String, FieldValue)], what: &str) -> Result<(), String> {
@@ -611,6 +662,7 @@ fn head_rows(
     found: &Matched<'_>,
     evidence_offset: usize,
     values: Option<&CallValues>,
+    references: &[String],
 ) -> String {
     let status = if found.is_error { "error" } else { "completed" };
     let mut head = format!(
@@ -622,16 +674,16 @@ fn head_rows(
     if let Some(targets) = target_identifiers(found.call.input) {
         head.push_str(&format!(" 対象={}", json_value(&targets)));
     }
-    if let Some(values) = values {
-        if !values.fields.is_empty() {
-            let mut fields = String::new();
-            write_fields(&values.fields, &mut fields);
-            head.push_str(&format!(" 記録値={fields}"));
-        }
-        if !values.artifacts.is_empty() {
-            let references: Vec<String> = values.artifacts.iter().map(|r| json_str(r)).collect();
-            head.push_str(&format!(" 参照=[{}]", references.join(",")));
-        }
+    if let Some(values) = values
+        && !values.fields.is_empty()
+    {
+        let mut fields = String::new();
+        write_fields(&values.fields, &mut fields);
+        head.push_str(&format!(" 記録値={fields}"));
+    }
+    if !references.is_empty() {
+        let quoted: Vec<String> = references.iter().map(|r| json_str(r)).collect();
+        head.push_str(&format!(" 参照=[{}]", quoted.join(",")));
     }
     head.push_str(&format!(
         " 原本=history_read(source=self, offset={evidence_offset})\n"
