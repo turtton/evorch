@@ -339,10 +339,10 @@ saving, and an empty field removes the key (no limit). Like any other change to
 a profile it applies at the next configuration reload.
 
 The screen writes the key only when the value it shows differs from the
-effective one: a limit that a `config.d` drop-in (or an environment or
+effective one: a limit that an included file (or an environment or
 command-line override) gives is never copied into `config.toml`, and changing
 or removing a limit that such a layer defines is refused with a message naming
-the drop-in; edit it there. The same goes for a provider that only a drop-in
+the included file; edit it there. The same goes for a provider that only an included file
 defines. A limit the file itself has, with its comment, is kept as it is unless
 the value changes.
 

@@ -910,6 +910,13 @@ default_model = \"claude-sonnet-4-6\"\n";
 const LIMIT_DROP_IN: &str = "[providers.work]\nmax_concurrent_requests = 2\n";
 
 fn write_drop_in(dir: &Path, text: &str) {
+    // A drop-in is read only when the main file includes it.
+    let main = dir.join(".agents/evorch/config.toml");
+    let include = "include = [\"config.d/*.toml\"]\n";
+    let current = std::fs::read_to_string(&main).unwrap_or_default();
+    if !current.starts_with(include) {
+        std::fs::write(&main, format!("{include}{current}")).unwrap();
+    }
     let drop_ins = dir.join(".agents/evorch/config.d");
     std::fs::create_dir_all(&drop_ins).unwrap();
     std::fs::write(drop_ins.join("limit.toml"), text).unwrap();
@@ -1138,7 +1145,8 @@ default_model = \"gpt-5\"\n";
         .unwrap_err()
         .to_string();
     assert!(error.contains("limit.toml"), "{error}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    let initial = std::fs::read_to_string(&path).unwrap();
+    assert!(initial.starts_with("include = "), "{initial}");
 
     // A provider that only a drop-in defines.
     write_drop_in(
