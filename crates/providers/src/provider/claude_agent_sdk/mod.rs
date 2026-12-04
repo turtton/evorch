@@ -7,12 +7,17 @@ mod bundle;
 mod client;
 mod convert;
 mod hub;
+mod limits;
 mod protocol;
 mod session;
 
 pub use bundle::{BridgeBundle, BundleError};
 pub use client::{ClaudeAgentSdkClient, SdkSettings};
 pub use hub::{install_host_services, live_sessions, release_run, wait_retired};
+pub use limits::{
+    ASSUMED_OUTPUT_UPPER, EFFORT_MODELS, OUTPUT_UPPER_ROWS, PINNED_CLAUDE_CODE, SDK_EFFORTS,
+    effort_levels, output_upper,
+};
 pub use protocol::{
     BridgeFrame, CatalogTool, FrameReader, HostFrame, Isolation, MAX_FRAME_BYTES, McpServerStatus,
     PROTOCOL_VERSION, ProtocolError, ToolContent,

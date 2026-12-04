@@ -621,3 +621,209 @@ async fn settings_the_sdk_cannot_honour_are_refused_before_anything_is_sent() {
     rig.settle().await;
     assert!(rig.children().is_empty());
 }
+
+use providers::provider::claude_agent_sdk as sdk;
+
+/// Lists `ids` as models of the SDK profile, each with the output limit of `limit`
+/// (or the host's own default for the model when `None`).
+fn list_models(config: &mut config::Config, ids: &[&str], limit: Option<u64>) {
+    let profile = config.providers.get_mut(PROFILE).unwrap();
+    profile.models.clear();
+    for id in ids {
+        let mut entry = config::ModelEntryConfig::enabled(*id);
+        entry.preset = limit.map(|_| "output-limit".to_owned());
+        profile.models.push(entry);
+    }
+    profile.default_model = ids[0].to_owned();
+    if let Some(limit) = limit {
+        config
+            .model_presets
+            .get_mut("output-limit")
+            .unwrap()
+            .max_output_tokens = Some(limit);
+    }
+}
+
+/// Runs one turn per `(model, effort)` pair, `parallel` sessions at a time, and returns the
+/// request each pair put on the wire. With more than one at a time a request is matched by
+/// its effort (the CLI may rename the model), so only efforts tell the runs of a batch apart.
+async fn requests_for(
+    rig: &Rig,
+    pairs: &[(&str, Option<&str>)],
+    parallel: usize,
+) -> Vec<(
+    String,
+    Option<String>,
+    AgentRunPhase,
+    Option<serde_json::Value>,
+)> {
+    let mut out = Vec::new();
+    for batch in pairs.chunks(parallel) {
+        let before = rig.mock.requests().len();
+        let runs: Vec<_> = batch
+            .iter()
+            .map(|(model, effort)| rig.spawn_model("hello", model, *effort))
+            .collect();
+        let mut phases = Vec::new();
+        for run in runs {
+            phases.push(rig.finish(run).await);
+        }
+        let requests = rig.mock.requests().split_off(before);
+        for ((model, effort), phase) in batch.iter().zip(phases) {
+            let body = requests
+                .iter()
+                .map(|request| request.body.clone())
+                .find(|body| {
+                    parallel == 1
+                        || effort.is_some_and(|effort| {
+                            body["output_config"]["effort"] == effort && body["model"] == *model
+                        })
+                });
+            out.push(((*model).to_owned(), effort.map(str::to_owned), phase, body));
+        }
+    }
+    out
+}
+
+// Given: the host's default output limit of each model it knows by ID
+// When: a run uses a model with no limit configured
+// Then: it is not refused (it is within what the CLI sends) and the request carries it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hosts_default_limits_are_within_what_the_cli_sends() {
+    // The host's own table (`anthropic_output_limits.rs`): the limit a model gets when none is configured.
+    let defaults: &[(&str, u64)] = &[
+        ("claude-fable-5-2", 128_000),
+        ("claude-opus-5-5", 128_000),
+        ("claude-sonnet-5-5", 128_000),
+        ("claude-haiku-5-5", 128_000),
+        ("claude-mythos-5-2", 128_000),
+        ("claude-fable-5-1", 128_000),
+        ("claude-mythos-5-1", 128_000),
+        ("claude-fable-5", 128_000),
+        ("claude-mythos-5", 128_000),
+        ("claude-opus-5", 128_000),
+        ("claude-opus-4-8", 128_000),
+        ("claude-opus-4-7", 128_000),
+        ("claude-opus-4-6", 128_000),
+        ("claude-sonnet-5", 128_000),
+        ("claude-sonnet-4-6", 128_000),
+        ("claude-opus-4-5", 64_000),
+        ("claude-sonnet-4-5", 64_000),
+        ("claude-sonnet-4", 64_000),
+        ("claude-haiku-4-5", 64_000),
+        ("claude-opus-4-1", 32_000),
+        ("claude-opus-4", 32_000),
+        ("claude-an-unlisted-model", 4_096),
+    ];
+    let ids: Vec<&str> = defaults.iter().map(|(id, _)| *id).collect();
+    let rig = Rig::start_configured(|config| list_models(config, &ids, None)).await;
+    let pairs: Vec<_> = ids.iter().map(|id| (*id, None)).collect();
+    for ((model, _, phase, body), (_, default)) in requests_for(&rig, &pairs, 1)
+        .await
+        .into_iter()
+        .zip(defaults)
+    {
+        assert_eq!(phase, AgentRunPhase::Done, "{model} is refused by default");
+        assert_eq!(body.expect("a request")["max_tokens"], *default, "{model}");
+        assert!(*default <= sdk::output_upper(&model), "{model}");
+    }
+    rig.settle().await;
+}
+
+// Given: two models with different upper limits (128,000 and 64,000)
+// When: a run asks for exactly the upper limit, and for one more
+// Then: the upper limit reaches the request unchanged; one more is refused with the
+// reason before anything is sent: nothing reaches the upstream and no process starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_output_limit_is_carried_to_the_models_upper_limit_and_refused_above_it() {
+    for (model, upper) in [("claude-sonnet-4-6", 128_000), ("claude-haiku-4-5", 64_000)] {
+        let rig = Rig::start_configured(|config| list_models(config, &[model], Some(upper))).await;
+        let run = rig.spawn_model("hello", model, None);
+        assert_eq!(rig.finish(run).await, AgentRunPhase::Done, "{model}");
+        let requests = rig.mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body["max_tokens"], upper, "{model}");
+        rig.settle().await;
+
+        let rig =
+            Rig::start_configured(|config| list_models(config, &[model], Some(upper + 1))).await;
+        let mut events = rig.bus.subscribe();
+        let run = rig.spawn_model("hello", model, None);
+        assert_eq!(rig.finish(run).await, AgentRunPhase::Error, "{model}");
+        let reason = error_reason(&events.drain_pending_snapshot());
+        assert!(
+            reason.contains(&(upper + 1).to_string())
+                && reason.contains(&upper.to_string())
+                && reason.contains(sdk::PINNED_CLAUDE_CODE),
+            "{reason}"
+        );
+        assert!(
+            rig.mock.requests().is_empty(),
+            "nothing reached the upstream: {model}"
+        );
+        rig.settle().await;
+        assert!(rig.children().is_empty(), "{:?}", rig.children());
+    }
+}
+
+// Given: every model the host offers an effort for, at every level it offers
+// When: a run asks for it
+// Then: the request the CLI sends carries exactly that effort; and an effort the CLI
+// would drop (a budgeted-thinking model), one the model lacks, or `none` is refused
+// before anything is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effort_is_allowed_exactly_where_the_cli_carries_it() {
+    let ids: Vec<&str> = sdk::EFFORT_MODELS.to_vec();
+    let rig = Rig::start_configured(|config| list_models(config, &ids, Some(64_000))).await;
+    let mut pairs: Vec<(&str, Option<&str>)> = Vec::new();
+    for id in &ids {
+        for level in sdk::effort_levels(id) {
+            pairs.push((id, Some(level)));
+        }
+    }
+    assert!(pairs.len() > 50, "{}", pairs.len());
+    for (model, effort, phase, body) in requests_for(&rig, &pairs, 4).await {
+        let effort = effort.unwrap();
+        assert_eq!(phase, AgentRunPhase::Done, "{model} {effort}");
+        let body = body.unwrap_or_else(|| panic!("{model} {effort}: no request"));
+        assert_eq!(body["output_config"]["effort"], effort, "{model}");
+    }
+    rig.settle().await;
+
+    let refused: &[(&str, &str)] = &[
+        ("claude-haiku-4-5", "low"),
+        ("claude-sonnet-4-5", "high"),
+        ("claude-sonnet-4", "medium"),
+        ("claude-opus-4", "low"),
+        ("claude-opus-4-1", "low"),
+        ("claude-3-7-sonnet", "high"),
+        ("claude-sonnet-4-6", "xhigh"),
+        ("claude-opus-4-6", "none"),
+        ("claude-opus-4-5", "max"),
+        ("claude-sonnet-4-6", "turbo"),
+    ];
+    let models: Vec<&str> = refused.iter().map(|(model, _)| *model).collect();
+    let rig = Rig::start_configured(|config| list_models(config, &models, Some(8_000))).await;
+    for (model, effort) in refused {
+        let mut events = rig.bus.subscribe();
+        let run = rig.spawn_model("hello", model, Some(effort));
+        assert_eq!(
+            rig.finish(run).await,
+            AgentRunPhase::Error,
+            "{model} {effort}"
+        );
+        let reason = error_reason(&events.drain_pending_snapshot());
+        assert!(
+            reason.contains("reasoning effort")
+                && reason.contains(effort)
+                && reason.contains(model),
+            "{reason}"
+        );
+    }
+    assert!(
+        rig.mock.requests().is_empty(),
+        "nothing reached the upstream"
+    );
+    rig.settle().await;
+    assert!(rig.children().is_empty(), "{:?}", rig.children());
+}

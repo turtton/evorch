@@ -957,3 +957,43 @@ async fn a_bundle_of_the_previous_protocol_is_refused_before_anything_is_sent() 
     );
     assert_ledger_clean(&ledger).await;
 }
+
+// Given: every model the pinned Claude Code has an output-limit row for, a model it has
+// none for, and a limit far above all of them (sent straight to the bridge, past the
+// host's own check)
+// When: one turn runs
+// Then: the request carries `output_upper(model)`: the CLI lowers a larger limit to
+// exactly the value the host's table says. This is the re-measurement to repeat, and
+// `limits.rs` to update, whenever the Claude Code pin moves.
+#[ignore = "bwrap と固定済み SDK bundle (EVORCH_CLAUDE_AGENT_SDK_BUNDLE) が必要"]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_cli_lowers_a_larger_limit_to_the_upper_limit_the_host_assumes() {
+    use providers::provider::claude_agent_sdk::{
+        ASSUMED_OUTPUT_UPPER, OUTPUT_UPPER_ROWS, output_upper,
+    };
+    let mut ids: Vec<&str> = OUTPUT_UPPER_ROWS.iter().map(|(id, _)| *id).collect();
+    ids.extend([
+        "claude-sonnet-4-6",
+        "claude-opus-4-1",
+        "claude-opus-4-20250514",
+        "claude-unknown-9",
+    ]);
+    for id in ids {
+        let rig = rig_with(|config| {
+            config.model = id.to_owned();
+            config.max_output_tokens = Some(1_000_000);
+        })
+        .await
+        .unwrap_or_else(|(error, _)| panic!("{id}: {error}"));
+        let mut rig = rig;
+        run_turn(&mut rig.session, "t1", "hello").await;
+        let requests = rig.mock.requests();
+        assert_eq!(requests.len(), 1, "{id}");
+        assert_eq!(
+            requests[0].body["max_tokens"],
+            output_upper(id),
+            "{id}: the CLI's upper limit (rows differ from {ASSUMED_OUTPUT_UPPER}, the rest do not)"
+        );
+        rig.session.shutdown().await.unwrap();
+    }
+}

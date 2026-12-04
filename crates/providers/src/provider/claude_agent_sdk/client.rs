@@ -23,6 +23,7 @@ use super::{
     bundle::BridgeBundle,
     convert::{self, HostResult, Input, WindowSeen},
     hub::{self, Reservation, RunSession, Taken, WorkDir},
+    limits,
     protocol::BridgeFrame,
     session::{BridgeConfig, BridgeError, BridgeSession, LoopbackUpstream},
 };
@@ -104,9 +105,6 @@ pub(super) struct Generation {
     pub effort: Option<String>,
 }
 
-/// The efforts the SDK's `effort` option takes. `none` (thinking off) has no option.
-const SDK_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
 impl Generation {
     fn of(request: &ChatRequest) -> Result<Self, ProviderError> {
         if request.temperature.is_some() {
@@ -114,30 +112,38 @@ impl Generation {
                 "a temperature cannot be honoured (the SDK has no such option); remove it from this profile's role or category",
             ));
         }
-        if request.max_tokens == Some(0) {
-            return Err(unavailable(
-                "an output limit of 0 tokens cannot be honoured",
-            ));
+        if let Some(limit) = request.max_tokens {
+            let upper = limits::output_upper(&request.model);
+            if limit == 0 {
+                return Err(unavailable(
+                    "an output limit of 0 tokens cannot be honoured",
+                ));
+            }
+            if limit > upper {
+                return Err(unavailable(format!(
+                    "the output limit {limit} exceeds {upper}, the most Claude Code {} sends for {}; it would lower it silently, so lower the limit of this model's preset",
+                    limits::PINNED_CLAUDE_CODE,
+                    request.model
+                )));
+            }
         }
         let effort = match request.reasoning_effort.as_deref() {
             None => None,
-            Some(level)
-                if SDK_EFFORTS.contains(&level)
-                    && crate::provider::claude::effort_levels(&request.model).contains(&level) =>
-            {
-                Some(level.to_owned())
-            }
             Some(level) => {
-                return Err(unavailable(format!(
-                    "the reasoning effort {level:?} cannot be honoured for {} (supported here: {})",
-                    request.model,
-                    crate::provider::claude::effort_levels(&request.model)
-                        .iter()
-                        .filter(|level| SDK_EFFORTS.contains(level))
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
+                let carried = limits::effort_levels(&request.model);
+                if !carried.contains(&level) {
+                    return Err(unavailable(format!(
+                        "the reasoning effort {level:?} cannot be honoured for {} (Claude Code {} carries: {})",
+                        request.model,
+                        limits::PINNED_CLAUDE_CODE,
+                        if carried.is_empty() {
+                            "none for this model".to_owned()
+                        } else {
+                            carried.join(", ")
+                        }
+                    )));
+                }
+                Some(level.to_owned())
             }
         };
         Ok(Self {
@@ -667,6 +673,22 @@ mod tests {
         };
         assert!(refused("claude-sonnet-4-6", json!({"temperature": 0.2})).contains("temperature"));
         assert!(refused("claude-sonnet-4-6", json!({"max_tokens": 0})).contains("0 tokens"));
+        // The CLI lowers a larger limit to its own per-model upper limit: exactly the upper
+        // limit is carried, one more is refused.
+        for (model, upper) in [("claude-sonnet-4-6", 128_000), ("claude-haiku-4-5", 64_000)] {
+            let carried = generation(model, json!({"max_tokens": upper})).unwrap();
+            assert_eq!(carried.max_output_tokens, Some(upper));
+            let error = refused(model, json!({"max_tokens": upper + 1}));
+            assert!(
+                error.contains(&(upper + 1).to_string()) && error.contains(&upper.to_string()),
+                "{error}"
+            );
+        }
+        // A model whose thinking is budgeted ignores the SDK's effort: not offered.
+        assert!(
+            refused("claude-haiku-4-5", json!({"reasoning_effort": "low"}))
+                .contains("carries: none for this model")
+        );
         // `none` has no SDK option; `xhigh` is not offered for this model; an unknown model has no efforts.
         for (model, effort) in [
             ("claude-sonnet-4-6", "none"),

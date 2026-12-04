@@ -407,13 +407,18 @@ impl Rig {
     }
 
     pub fn spawn_with_effort(&self, prompt: &str, effort: Option<&str>) -> RunId {
+        self.spawn_model(prompt, MODEL, effort)
+    }
+
+    /// Like [`Self::spawn_with_effort`] for any model the profile lists.
+    pub fn spawn_model(&self, prompt: &str, model: &str, effort: Option<&str>) -> RunId {
         self.runtime.delegate_background(
             Role::Worker,
             prompt.to_owned(),
             RunConfig {
                 model_preference: Some(ModelPreference {
                     profile: PROFILE.into(),
-                    model: Some(MODEL.into()),
+                    model: Some(model.into()),
                     reasoning_effort: effort.map(str::to_owned),
                     daybreak: Default::default(),
                     speed: Default::default(),
